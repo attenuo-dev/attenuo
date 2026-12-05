@@ -34,7 +34,13 @@
 //!
 //! **The lease-prune sweep** lives in the database (`lease_prune_state`, `lease_prune_runs`),
 //! not in the handle as on SQLite, so every handle refuses to revive a run another handle is
-//! deleting.
+//! deleting. Each tenant has its own sweep, as on SQLite: its row of `lease_prune_state`.
+//!
+//! **Tenants** (ADR-0039 section 7). Every statement here names the tenant of the call (`t`):
+//! a lease, a session, a label or a span of another tenant is not read, not walked through and
+//! not changed. A tree is one tenant's: a lease whose parent id is another tenant's lease is
+//! a lease under an unknown parent. Lease ids are unique in the whole store, so a write under
+//! an id another tenant holds is refused ([`AuditError::HeldByOtherTenant`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,22 +62,24 @@ use crate::spans::{distinct_hashes, evictions, SpanHit, MAX_SEQS_PER_PROBE, MAX_
 use crate::sqlite::SpanCountMismatch;
 use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
 
-/// `lease` and its ancestors, nearest first, up to a root or a parent the store does not
-/// know; a cycle stops at its first repeat.
+/// `lease` and its ancestors of tenant `$2`, nearest first, up to a root or a parent the
+/// tenant does not hold; a cycle stops at its first repeat.
 const PATH_UP: &str =
     "WITH RECURSIVE up (id, parent, expires_at, revoked_at, revoke_reason, depth) AS ( \
-         SELECT id, parent, expires_at, revoked_at, revoke_reason, 0 FROM leases WHERE id = $1 \
+         SELECT id, parent, expires_at, revoked_at, revoke_reason, 0 FROM leases \
+         WHERE id = $1 AND tenant = $2 \
        UNION ALL \
          SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason, up.depth + 1 \
-         FROM leases l JOIN up ON l.id = up.parent \
+         FROM leases l JOIN up ON l.id = up.parent AND l.tenant = $2 \
      ) CYCLE id SET cyc USING trail \
      SELECT id, parent, expires_at, revoked_at, revoke_reason FROM up WHERE NOT cyc ORDER BY depth";
 
-/// The ids of `$1` and every lease descended from it (`UNION`, so a cycle ends).
+/// The ids of `$1` and every lease of tenant `$2` descended from it (`UNION`, so a cycle
+/// ends).
 const SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
-         SELECT id FROM leases WHERE id = $1 \
+         SELECT id FROM leases WHERE id = $1 AND tenant = $2 \
        UNION \
-         SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id \
+         SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = $2 \
      ) SELECT id FROM sub";
 
 /// A lease row: `id, parent, expires_at, revoked_at, revoke_reason` from column `at`.
@@ -91,18 +99,27 @@ fn lease_row(r: &Row, at: usize) -> Result<(LeaseId, LeaseRow), AuditError> {
     ))
 }
 
-pub(super) fn get_row(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+pub(super) fn get_row(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<LeaseRow>, AuditError> {
     tx.query_opt(
-        "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases WHERE id = $1",
-        &[&lease.0],
+        "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
+         WHERE id = $1 AND tenant = $2",
+        &[&lease.0, &t],
     )?
     .map(|r| lease_row(&r, 0).map(|(_, row)| row))
     .transpose()
 }
 
 /// `lease` and its ancestors (see [`PATH_UP`]); empty for an unknown lease.
-fn path_up(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Vec<(LeaseId, LeaseRow)>, AuditError> {
-    tx.query(PATH_UP, &[&lease.0])?
+fn path_up(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Vec<(LeaseId, LeaseRow)>, AuditError> {
+    tx.query(PATH_UP, &[&lease.0, &t])?
         .iter()
         .map(|r| lease_row(r, 0))
         .collect()
@@ -112,15 +129,17 @@ fn path_up(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Vec<(LeaseId, LeaseRow)>,
 /// (locked in id order). A path is empty for an unknown lease.
 pub(super) fn lock_roots(
     tx: &mut Tx<'_>,
+    t: &str,
     starts: &[&LeaseId],
 ) -> Result<Vec<Vec<(LeaseId, LeaseRow)>>, AuditError> {
-    lock_roots_above(tx, starts, None)
+    lock_roots_above(tx, t, starts, None)
 }
 
 /// [`lock_roots`], and with `new` an id the store does not know (a lease being registered),
 /// the rows whose parent is `new` too: roots until `new` is stored.
 fn lock_roots_above(
     tx: &mut Tx<'_>,
+    t: &str,
     starts: &[&LeaseId],
     new: Option<&LeaseId>,
 ) -> Result<Vec<Vec<(LeaseId, LeaseRow)>>, AuditError> {
@@ -128,15 +147,18 @@ fn lock_roots_above(
     for _ in 0..16 {
         let paths = starts
             .iter()
-            .map(|s| path_up(tx, s))
+            .map(|s| path_up(tx, t, s))
             .collect::<Result<Vec<_>, _>>()?;
         let mut roots: BTreeSet<String> = paths
             .iter()
             .filter_map(|p| p.last().map(|(id, _)| id.0.clone()))
             .collect();
         if let Some(new) = new {
-            if path_up(tx, new)?.is_empty() {
-                for r in tx.query("SELECT id FROM leases WHERE parent = $1", &[&new.0])? {
+            if path_up(tx, t, new)?.is_empty() {
+                for r in tx.query(
+                    "SELECT id FROM leases WHERE parent = $1 AND tenant = $2",
+                    &[&new.0, &t],
+                )? {
                     roots.insert(get(&r, 0)?);
                 }
             }
@@ -148,8 +170,8 @@ fn lock_roots_above(
         // Only the rows the statement returned are locked: a row deleted meanwhile is not,
         // and the paths are read again.
         for r in tx.query(
-            "SELECT id FROM leases WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-            &[&wanted],
+            "SELECT id FROM leases WHERE id = ANY($1) AND tenant = $2 ORDER BY id FOR UPDATE",
+            &[&wanted, &t],
         )? {
             locked.insert(get(&r, 0)?);
         }
@@ -166,14 +188,15 @@ fn lock_roots_above(
 /// decided again later.
 fn prune_guard(
     tx: &mut Tx<'_>,
+    t: &str,
     path: &[String],
     revived: Option<&LeaseId>,
 ) -> Result<(), AuditError> {
     let revived_id = revived.map(|l| l.0.as_str());
     let rows = tx.query(
-        "SELECT top, deleting FROM lease_prune_runs \
-         WHERE top = ANY($1) OR ($2::text IS NOT NULL AND top_parent = $2) FOR UPDATE",
-        &[&path, &revived_id],
+        "SELECT top, deleting FROM lease_prune_runs WHERE tenant = $3 \
+         AND (top = ANY($1) OR ($2::text IS NOT NULL AND top_parent = $2)) FOR UPDATE",
+        &[&path, &revived_id, &t],
     )?;
     let mut walked = Vec::new();
     for r in rows {
@@ -191,8 +214,8 @@ fn prune_guard(
     }
     if !walked.is_empty() {
         tx.execute(
-            "UPDATE lease_prune_runs SET tainted = true WHERE top = ANY($1)",
-            &[&walked],
+            "UPDATE lease_prune_runs SET tainted = true WHERE top = ANY($1) AND tenant = $2",
+            &[&walked, &t],
         )?;
     }
     Ok(())
@@ -216,30 +239,30 @@ fn refuse_revoked_ancestor(
 
 /// Take the row of `lease` `FOR KEY SHARE` (no prune deletes it before this commits), or
 /// refuse an unknown lease.
-fn known(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<(), AuditError> {
+fn known(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<(), AuditError> {
     match tx.query_opt(
-        "SELECT 1 FROM leases WHERE id = $1 FOR KEY SHARE",
-        &[&lease.0],
+        "SELECT 1 FROM leases WHERE id = $1 AND tenant = $2 FOR KEY SHARE",
+        &[&lease.0, &t],
     )? {
         Some(_) => Ok(()),
         None => Err(AuditError::UnknownLease(lease.0.clone())),
     }
 }
 
-fn binding_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+fn binding_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<Option<String>, AuditError> {
     tx.query_opt(
-        "SELECT binding FROM lease_bindings WHERE id = $1",
-        &[&lease.0],
+        "SELECT binding FROM lease_bindings WHERE id = $1 AND tenant = $2",
+        &[&lease.0, &t],
     )?
     .map(|r| get(&r, 0))
     .transpose()
 }
 
-fn resources_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+fn resources_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
     let have: Option<String> = tx
         .query_opt(
-            "SELECT resources FROM lease_resources WHERE id = $1",
-            &[&lease.0],
+            "SELECT resources FROM lease_resources WHERE id = $1 AND tenant = $2",
+            &[&lease.0, &t],
         )?
         .map(|r| get(&r, 0))
         .transpose()?;
@@ -259,10 +282,10 @@ fn resources_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Vec<String>, AuditEr
     }
 }
 
-fn cnf_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+fn cnf_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
     let have = tx.query_opt(
-        "SELECT member, thumbprint FROM lease_cnf WHERE id = $1",
-        &[&lease.0],
+        "SELECT member, thumbprint FROM lease_cnf WHERE id = $1 AND tenant = $2",
+        &[&lease.0, &t],
     )?;
     let fault = |what: &str| AuditError::Storage(format!("lease_cnf of {}: {what}", lease.0));
     let Some(r) = have else {
@@ -294,10 +317,10 @@ fn cnf_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
 
 type User = (Option<String>, String);
 
-fn user_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Option<User>, AuditError> {
+fn user_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<Option<User>, AuditError> {
     tx.query_opt(
-        "SELECT issuer, subject FROM lease_subjects WHERE id = $1",
-        &[&lease.0],
+        "SELECT issuer, subject FROM lease_subjects WHERE id = $1 AND tenant = $2",
+        &[&lease.0, &t],
     )?
     .map(|r| Ok((get(&r, 0)?, get(&r, 1)?)))
     .transpose()
@@ -305,31 +328,38 @@ fn user_of(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Option<User>, AuditError>
 
 /// The write-once write of `bind`, for a lease known to exist: insert unless a row is there
 /// (a concurrent insert of the same key is waited for), then compare with what is stored.
-fn bind_in(tx: &mut Tx<'_>, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
+fn bind_in(tx: &mut Tx<'_>, t: &str, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
     tx.execute(
-        "INSERT INTO lease_bindings (id, binding) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
-        &[&lease.0, &binding],
+        "INSERT INTO lease_bindings (tenant, id, binding) VALUES ($1, $2, $3) \
+         ON CONFLICT (id) DO NOTHING",
+        &[&t, &lease.0, &binding],
     )?;
-    match binding_of(tx, lease)? {
+    match binding_of(tx, t, lease)? {
         Some(b) if b == binding => Ok(()),
         _ => Err(AuditError::BindingConflict(lease.0.clone())),
     }
 }
 
-fn resources_in(tx: &mut Tx<'_>, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError> {
+fn resources_in(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+    resources: &[String],
+) -> Result<(), AuditError> {
     if resources.is_empty() {
         return Ok(());
     }
     let json = serde_json::to_string(resources)
         .map_err(|e| AuditError::Storage(format!("resources: {e}")))?;
     tx.execute(
-        "INSERT INTO lease_resources (id, resources) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
-        &[&lease.0, &json],
+        "INSERT INTO lease_resources (tenant, id, resources) VALUES ($1, $2, $3) \
+         ON CONFLICT (id) DO NOTHING",
+        &[&t, &lease.0, &json],
     )?;
     let have: Option<String> = tx
         .query_opt(
-            "SELECT resources FROM lease_resources WHERE id = $1",
-            &[&lease.0],
+            "SELECT resources FROM lease_resources WHERE id = $1 AND tenant = $2",
+            &[&lease.0, &t],
         )?
         .map(|r| get(&r, 0))
         .transpose()?;
@@ -342,6 +372,7 @@ fn resources_in(tx: &mut Tx<'_>, lease: &LeaseId, resources: &[String]) -> Resul
 
 fn cnf_in(
     tx: &mut Tx<'_>,
+    t: &str,
     lease: &LeaseId,
     cnf: Option<&attenuo_token::Confirmation>,
 ) -> Result<(), AuditError> {
@@ -350,15 +381,18 @@ fn cnf_in(
         None => (None, None),
     };
     tx.execute(
-        "INSERT INTO lease_cnf (id, member, thumbprint) VALUES ($1, $2, $3) \
+        "INSERT INTO lease_cnf (tenant, id, member, thumbprint) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (id) DO NOTHING",
-        &[&lease.0, &member, &thumbprint],
+        &[&t, &lease.0, &member, &thumbprint],
     )?;
+    // A row of another tenant under this id (it cannot be one of this tenant's leases, which
+    // the caller checked) is not read: no row, and the write is refused as a conflict.
     let have = tx
-        .query_one(
-            "SELECT member, thumbprint FROM lease_cnf WHERE id = $1",
-            &[&lease.0],
-        )
+        .query_opt(
+            "SELECT member, thumbprint FROM lease_cnf WHERE id = $1 AND tenant = $2",
+            &[&lease.0, &t],
+        )?
+        .ok_or_else(|| AuditError::BindingConflict(lease.0.clone()))
         .and_then(|r| Ok((get::<Option<String>>(&r, 0)?, get::<Option<String>>(&r, 1)?)))?;
     if have.0.as_deref() == member && have.1.as_deref() == thumbprint {
         Ok(())
@@ -371,16 +405,17 @@ fn cnf_in(
 /// not compared) or `record_originating_user`.
 fn user_in(
     tx: &mut Tx<'_>,
+    t: &str,
     lease: &LeaseId,
     issuer: Option<&str>,
     subject: &str,
 ) -> Result<(), AuditError> {
     tx.execute(
-        "INSERT INTO lease_subjects (id, subject, issuer) VALUES ($1, $2, $3) \
+        "INSERT INTO lease_subjects (tenant, id, subject, issuer) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (id) DO NOTHING",
-        &[&lease.0, &subject, &issuer],
+        &[&t, &lease.0, &subject, &issuer],
     )?;
-    match user_of(tx, lease)? {
+    match user_of(tx, t, lease)? {
         // A row without an issuer (from before issuers were kept) accepts the same subject
         // and stays as it is.
         Some((i, s))
@@ -393,31 +428,37 @@ fn user_in(
 }
 
 /// The unrevoked leases of the subtree of `lease`.
-fn unrevoked_subtree(tx: &mut Tx<'_>, lease: &LeaseId) -> Result<Vec<LeaseId>, AuditError> {
+fn unrevoked_subtree(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Vec<LeaseId>, AuditError> {
     tx.query(
         "WITH RECURSIVE sub (id) AS ( \
-             SELECT id FROM leases WHERE id = $1 \
+             SELECT id FROM leases WHERE id = $1 AND tenant = $2 \
            UNION \
-             SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id \
-         ) SELECT l.id FROM leases l JOIN sub ON sub.id = l.id WHERE l.revoked_at IS NULL",
-        &[&lease.0],
+             SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = $2 \
+         ) SELECT l.id FROM leases l JOIN sub ON sub.id = l.id \
+         WHERE l.revoked_at IS NULL AND l.tenant = $2",
+        &[&lease.0, &t],
     )?
     .iter()
     .map(|r| get::<String>(r, 0).map(LeaseId))
     .collect()
 }
 
-fn chain_matches(tx: &mut Tx<'_>, root: &LeaseId) -> Result<Vec<LeaseId>, AuditError> {
-    match get_row(tx, root)? {
-        Some(row) if row.parent.is_none() => unrevoked_subtree(tx, root),
+fn chain_matches(tx: &mut Tx<'_>, t: &str, root: &LeaseId) -> Result<Vec<LeaseId>, AuditError> {
+    match get_row(tx, t, root)? {
+        Some(row) if row.parent.is_none() => unrevoked_subtree(tx, t, root),
         _ => Ok(Vec::new()),
     }
 }
 
-fn sessions_of(tx: &mut Tx<'_>, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
+fn sessions_of(tx: &mut Tx<'_>, t: &str, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
     tx.query(
-        "SELECT server, chain_id, bound_at FROM lease_sessions WHERE session = $1 ORDER BY server",
-        &[&session],
+        "SELECT server, chain_id, bound_at FROM lease_sessions \
+         WHERE tenant = $1 AND session = $2 ORDER BY server",
+        &[&t, &session],
     )?
     .iter()
     .map(|r| {
@@ -432,22 +473,23 @@ fn sessions_of(tx: &mut Tx<'_>, session: &str) -> Result<Vec<SessionBinding>, Au
 }
 
 /// The unrevoked leases `selector` names.
-fn matches(tx: &mut Tx<'_>, selector: &LeaseSelector) -> Result<Vec<LeaseId>, AuditError> {
+fn matches(tx: &mut Tx<'_>, t: &str, selector: &LeaseSelector) -> Result<Vec<LeaseId>, AuditError> {
     match selector {
         LeaseSelector::Subject(subject) => tx
             .query(
-                "SELECT l.id FROM lease_subjects s JOIN leases l ON l.id = s.id \
-                 WHERE s.subject = $1 AND l.revoked_at IS NULL ORDER BY l.id",
-                &[subject],
+                "SELECT l.id FROM lease_subjects s JOIN leases l \
+                 ON l.id = s.id AND l.tenant = s.tenant \
+                 WHERE s.subject = $1 AND s.tenant = $2 AND l.revoked_at IS NULL ORDER BY l.id",
+                &[subject, &t],
             )?
             .iter()
             .map(|r| get::<String>(r, 0).map(LeaseId))
             .collect(),
-        LeaseSelector::Chain(root) => chain_matches(tx, root),
+        LeaseSelector::Chain(root) => chain_matches(tx, t, root),
         LeaseSelector::Session(session) => {
             let mut out = Vec::new();
-            for b in sessions_of(tx, session)? {
-                out.extend(chain_matches(tx, &b.chain_id)?);
+            for b in sessions_of(tx, t, session)? {
+                out.extend(chain_matches(tx, t, &b.chain_id)?);
             }
             Ok(out)
         }
@@ -455,11 +497,15 @@ fn matches(tx: &mut Tx<'_>, selector: &LeaseSelector) -> Result<Vec<LeaseId>, Au
 }
 
 /// What `selector` matches and every lease a revocation would change.
-fn selected(tx: &mut Tx<'_>, selector: &LeaseSelector) -> Result<SelectorRevocation, AuditError> {
-    let matched = matches(tx, selector)?;
+fn selected(
+    tx: &mut Tx<'_>,
+    t: &str,
+    selector: &LeaseSelector,
+) -> Result<SelectorRevocation, AuditError> {
+    let matched = matches(tx, t, selector)?;
     let mut cascade = Vec::new();
     for m in &matched {
-        cascade.extend(unrevoked_subtree(tx, m)?);
+        cascade.extend(unrevoked_subtree(tx, t, m)?);
     }
     Ok(SelectorRevocation::from_parts(matched, cascade))
 }
@@ -469,12 +515,13 @@ fn selected(tx: &mut Tx<'_>, selector: &LeaseSelector) -> Result<SelectorRevocat
 /// lock.
 fn revoke_subtree(
     tx: &mut Tx<'_>,
+    t: &str,
     lease: &LeaseId,
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let sub: Vec<String> = tx
-        .query(SUBTREE, &[&lease.0])?
+        .query(SUBTREE, &[&lease.0, &t])?
         .iter()
         .map(|r| get(r, 0))
         .collect::<Result<_, _>>()?;
@@ -482,25 +529,28 @@ fn revoke_subtree(
     let changed = tx
         .query(
             "UPDATE leases SET revoked_at = $2, revoke_reason = $3 \
-             WHERE id = ANY($1) AND revoked_at IS NULL RETURNING id",
-            &[&sub, &now, &reason],
+             WHERE id = ANY($1) AND tenant = $4 AND revoked_at IS NULL RETURNING id",
+            &[&sub, &now, &reason, &t],
         )?
         .len() as u64;
     // A revoked run's span index ends with it, and its count (chain ids are root leases).
-    tx.execute("DELETE FROM run_spans WHERE chain_id = ANY($1)", &[&sub])?;
     tx.execute(
-        "DELETE FROM run_span_counts WHERE chain_id = ANY($1)",
-        &[&sub],
+        "DELETE FROM run_spans WHERE chain_id = ANY($1) AND tenant = $2",
+        &[&sub, &t],
+    )?;
+    tx.execute(
+        "DELETE FROM run_span_counts WHERE chain_id = ANY($1) AND tenant = $2",
+        &[&sub, &t],
     )?;
     // And its run usage; token-limit counters stay readable.
     let usage: Vec<&str> = USAGE_KINDS.to_vec();
     tx.execute(
-        "DELETE FROM budget_counters WHERE kind = ANY($2) AND lease = ANY($1)",
-        &[&sub, &usage],
+        "DELETE FROM budget_counters WHERE kind = ANY($2) AND lease = ANY($1) AND tenant = $3",
+        &[&sub, &usage, &t],
     )?;
     tx.execute(
-        "DELETE FROM budget_charges WHERE kind = ANY($2) AND lease = ANY($1)",
-        &[&sub, &usage],
+        "DELETE FROM budget_charges WHERE kind = ANY($2) AND lease = ANY($1) AND tenant = $3",
+        &[&sub, &usage, &t],
     )?;
     Ok(changed)
 }
@@ -510,6 +560,7 @@ fn revoke_subtree(
 /// Returns the path of `parent` read under them, after the prune guard.
 fn register_locks(
     tx: &mut Tx<'_>,
+    t: &str,
     lease: &LeaseId,
     parent: Option<&LeaseId>,
 ) -> Result<Vec<(LeaseId, LeaseRow)>, AuditError> {
@@ -518,7 +569,7 @@ fn register_locks(
     tx.lock_keys(ids_locked)?;
     let mut starts = vec![lease];
     starts.extend(parent);
-    let paths = lock_roots_above(tx, &starts, Some(lease))?;
+    let paths = lock_roots_above(tx, t, &starts, Some(lease))?;
     let parent_path = paths.get(1).cloned().unwrap_or_default();
     // The lease's run as it is (a lease registered again) and the run it joins.
     let mut guard: Vec<String> = ids(&paths[0]);
@@ -526,8 +577,19 @@ fn register_locks(
     guard.extend(ids(&parent_path));
     guard.sort();
     guard.dedup();
-    prune_guard(tx, &guard, Some(lease))?;
+    prune_guard(tx, t, &guard, Some(lease))?;
     Ok(parent_path)
+}
+
+/// The subject lock of `subject` in tenant `t` (see the module docs): the default tenant's
+/// key is the subject alone, as before tenants; another tenant's names the tenant too, so a
+/// revocation by user in one tenant never waits for an issue in another.
+pub(crate) fn subject_lock<'a>(t: &'a str, subject: &'a str) -> (&'static str, Vec<&'a str>) {
+    if t == attenuo_core::tenant::DEFAULT_TENANT {
+        ("subject", vec![subject])
+    } else {
+        ("subject", vec![t, subject])
+    }
 }
 
 /// The issue of `issued`, in the method's transaction. With `subject_lock`, the subject lock
@@ -536,6 +598,7 @@ fn register_locks(
 /// runs it again with the lock.
 fn issue_in(
     tx: &mut Tx<'_>,
+    t: &str,
     issued: &IssuedLease,
     expires: &str,
     subject_lock: bool,
@@ -547,13 +610,13 @@ fn issue_in(
     // lock, as a revocation by user does; a child is covered by the root-row lock its
     // ancestor check takes.
     let has_ancestor = match parent {
-        Some(p) if !subject_lock => !path_up(tx, p)?.is_empty(),
+        Some(p) if !subject_lock => !path_up(tx, t, p)?.is_empty(),
         _ => false,
     };
     if !has_ancestor {
-        tx.lock_keys([("subject", vec![issued.subject.as_str()])])?;
+        tx.lock_keys([self::subject_lock(t, &issued.subject)])?;
     }
-    let path = register_locks(tx, lease, parent)?;
+    let path = register_locks(tx, t, lease, parent)?;
     if has_ancestor && path.is_empty() {
         return Ok(End::Rollback(None));
     }
@@ -562,21 +625,25 @@ fn issue_in(
     // id is refused. `ON CONFLICT DO NOTHING` waits for a concurrent insert of the same id,
     // which is then compared like any known lease.
     let inserted = tx.execute(
-        "INSERT INTO leases (id, parent, expires_at) VALUES ($1, $2, $3) \
+        "INSERT INTO leases (tenant, id, parent, expires_at) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (id) DO NOTHING",
-        &[&lease.0, &parent_id, &expires],
+        &[&t, &lease.0, &parent_id, &expires],
     )?;
     if inserted == 0 {
-        let row = get_row(tx, lease)?;
+        let row = get_row(tx, t, lease)?;
         let same = match row {
             Some(row) => {
                 row.parent == issued.parent
                     && row.expires_at == parse_time(expires)?
-                    && binding_of(tx, lease)?.as_deref() == Some(issued.binding.as_str())
-                    && resources_of(tx, lease)? == issued.resources
-                    && cnf_of(tx, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
-                    && user_of(tx, lease)?
+                    && binding_of(tx, t, lease)?.as_deref() == Some(issued.binding.as_str())
+                    && resources_of(tx, t, lease)? == issued.resources
+                    && cnf_of(tx, t, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
+                    && user_of(tx, t, lease)?
                         == Some((Some(issued.issuer.clone()), issued.subject.clone()))
+            }
+            // A lease id is unique in the whole store: another tenant holds this one.
+            None if held_elsewhere(tx, t, lease)? => {
+                return Err(AuditError::HeldByOtherTenant(lease.0.clone()))
             }
             None => false,
         };
@@ -586,11 +653,22 @@ fn issue_in(
             Err(AuditError::BindingConflict(lease.0.clone()))
         };
     }
-    resources_in(tx, lease, &issued.resources)?;
-    cnf_in(tx, lease, issued.cnf.as_ref())?;
-    user_in(tx, lease, Some(&issued.issuer), &issued.subject)?;
-    bind_in(tx, lease, &issued.binding)?;
+    resources_in(tx, t, lease, &issued.resources)?;
+    cnf_in(tx, t, lease, issued.cnf.as_ref())?;
+    user_in(tx, t, lease, Some(&issued.issuer), &issued.subject)?;
+    bind_in(tx, t, lease, &issued.binding)?;
     Ok(End::Commit(Some(())))
+}
+
+/// Whether a tenant other than `t` holds a lease with the id `lease`.
+fn held_elsewhere(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM leases WHERE id = $1 AND tenant <> $2)",
+            &[&lease.0, &t],
+        )?,
+        0,
+    )
 }
 
 impl LeaseRegistryIn for PostgresLeaseStore {
@@ -601,26 +679,30 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         parent: Option<&LeaseId>,
         expires_at: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let expires = fmt_time(expires_at)?;
         let parent_id = parent.map(|p| p.0.as_str());
         self.write(|tx| {
-            let path = register_locks(tx, lease, parent)?;
+            let path = register_locks(tx, t, lease, parent)?;
             refuse_revoked_ancestor(parent, &path)?;
-            // Never clears a revocation.
-            tx.execute(
-                "INSERT INTO leases (id, parent, expires_at) VALUES ($1, $2, $3) \
+            // Never clears a revocation. A lease id is unique in the whole store: when another
+            // tenant holds this one, the update does not apply (no row changes) and the
+            // registration is refused, so nothing of the other tenant's lease changes.
+            let n = tx.execute(
+                "INSERT INTO leases (tenant, id, parent, expires_at) VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (id) DO UPDATE SET parent = excluded.parent, \
-                 expires_at = excluded.expires_at",
-                &[&lease.0, &parent_id, &expires],
+                 expires_at = excluded.expires_at WHERE leases.tenant = excluded.tenant",
+                &[&t, &lease.0, &parent_id, &expires],
             )?;
+            if n == 0 {
+                return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
+            }
             Ok(())
         })
     }
 
     fn register_issued(&self, tenant: &TenantId, issued: &IssuedLease) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
-        register_issued_on(self, issued)
+        register_issued_on(self, tenant.as_str(), issued)
     }
 
     fn revoke(
@@ -630,8 +712,7 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        super::default_only(tenant)?;
-        revoke_on(self, lease, reason, now)
+        revoke_on(self, tenant.as_str(), lease, reason, now)
     }
 
     fn renew(
@@ -641,8 +722,7 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
-        renew_on(self, lease, new_expires_at, now)
+        renew_on(self, tenant.as_str(), lease, new_expires_at, now)
     }
 
     fn is_active(
@@ -651,23 +731,23 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         lease: &LeaseId,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         // A fenced read (plan section 2): from PR 7 a node that is no longer the leader
         // answers no lease check.
-        self.fenced_snapshot(|tx| Ok(get_row(tx, lease)?.is_some_and(|r| r.is_active(now))))
+        self.fenced_snapshot(|tx| Ok(get_row(tx, t, lease)?.is_some_and(|r| r.is_active(now))))
     }
 
     fn bind(&self, tenant: &TenantId, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.write(|tx| {
-            known(tx, lease)?;
-            bind_in(tx, lease, binding)
+            known(tx, t, lease)?;
+            bind_in(tx, t, lease, binding)
         })
     }
 
     fn binding(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        super::default_only(tenant)?;
-        self.read(|tx| binding_of(tx, lease))
+        let t = tenant.as_str();
+        self.read(|tx| binding_of(tx, t, lease))
     }
 
     fn record_resources(
@@ -676,19 +756,19 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         lease: &LeaseId,
         resources: &[String],
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         if resources.is_empty() {
             return Ok(());
         }
         self.write(|tx| {
-            known(tx, lease)?;
-            resources_in(tx, lease, resources)
+            known(tx, t, lease)?;
+            resources_in(tx, t, lease, resources)
         })
     }
 
     fn resources(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
-        super::default_only(tenant)?;
-        self.read(|tx| resources_of(tx, lease))
+        let t = tenant.as_str();
+        self.read(|tx| resources_of(tx, t, lease))
     }
 
     fn record_cnf(
@@ -697,17 +777,17 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         lease: &LeaseId,
         cnf: Option<&attenuo_token::Confirmation>,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         crate::approval::check_cnf(cnf)?;
         self.write(|tx| {
-            known(tx, lease)?;
-            cnf_in(tx, lease, cnf)
+            known(tx, t, lease)?;
+            cnf_in(tx, t, lease, cnf)
         })
     }
 
     fn lease_cnf(&self, tenant: &TenantId, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
-        super::default_only(tenant)?;
-        self.read(|tx| cnf_of(tx, lease))
+        let t = tenant.as_str();
+        self.read(|tx| cnf_of(tx, t, lease))
     }
 
     fn record_subject(
@@ -716,10 +796,10 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         lease: &LeaseId,
         subject: &str,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.write(|tx| {
-            known(tx, lease)?;
-            user_in(tx, lease, None, subject)
+            known(tx, t, lease)?;
+            user_in(tx, t, lease, None, subject)
         })
     }
 
@@ -730,10 +810,10 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         issuer: &str,
         subject: &str,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.write(|tx| {
-            known(tx, lease)?;
-            user_in(tx, lease, Some(issuer), subject)
+            known(tx, t, lease)?;
+            user_in(tx, t, lease, Some(issuer), subject)
         })
     }
 
@@ -742,14 +822,14 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         tenant: &TenantId,
         lease: &LeaseId,
     ) -> Result<Option<(String, String)>, AuditError> {
-        super::default_only(tenant)?;
-        let user = self.read(|tx| user_of(tx, lease))?;
+        let t = tenant.as_str();
+        let user = self.read(|tx| user_of(tx, t, lease))?;
         Ok(user.and_then(|(issuer, subject)| Some((issuer?, subject))))
     }
 
     fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        super::default_only(tenant)?;
-        Ok(self.read(|tx| user_of(tx, lease))?.map(|(_, s)| s))
+        let t = tenant.as_str();
+        Ok(self.read(|tx| user_of(tx, t, lease))?.map(|(_, s)| s))
     }
 
     fn subjects(
@@ -757,12 +837,12 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         tenant: &TenantId,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         self.read(|tx| {
             tx.query(
-                "SELECT id, subject FROM lease_subjects WHERE id = ANY($1)",
-                &[&wanted],
+                "SELECT id, subject FROM lease_subjects WHERE id = ANY($1) AND tenant = $2",
+                &[&wanted, &t],
             )?
             .iter()
             .map(|r| Ok((LeaseId(get(r, 0)?), get(r, 1)?)))
@@ -775,8 +855,8 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         tenant: &TenantId,
         selector: &LeaseSelector,
     ) -> Result<SelectorRevocation, AuditError> {
-        super::default_only(tenant)?;
-        self.fenced_snapshot(|tx| selected(tx, selector))
+        let t = tenant.as_str();
+        self.fenced_snapshot(|tx| selected(tx, t, selector))
     }
 
     fn revoke_selected(
@@ -786,8 +866,7 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        super::default_only(tenant)?;
-        revoke_selected_on(self, selector, reason, now)
+        revoke_selected_on(self, tenant.as_str(), selector, reason, now)
     }
 
     fn check_all(
@@ -796,15 +875,15 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         leases: &[&LeaseId],
         now: OffsetDateTime,
     ) -> Result<LeaseStatus, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         // Behind the fence: the lease check of a node that is no longer the leader must fail
         // (ADR-0037 section 11).
         let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-                 WHERE id = ANY($1)",
-                &[&wanted],
+                 WHERE id = ANY($1) AND tenant = $2",
+                &[&wanted, &t],
             )?
             .iter()
             .map(|r| lease_row(r, 0))
@@ -822,22 +901,31 @@ impl LeaseRegistryIn for PostgresLeaseStore {
 /// [`RunState::add_label`] through `w`.
 pub(super) fn add_label_on(
     w: &impl Writer,
+    t: &str,
     chain_id: &LeaseId,
     label: &RunLabel,
 ) -> Result<(), AuditError> {
     let at = fmt_time(label.at)?;
     w.run(|tx| {
-        known(tx, chain_id)?;
+        known(tx, t, chain_id)?;
         let seq = i64::try_from(label.seq)
             .map_err(|_| AuditError::Storage(format!("label seq {} out of range", label.seq)))?;
-        // One row per source: the label with the smallest seq wins.
+        // One row per source: the label with the smallest seq wins. A row of another tenant
+        // under this run's id is never updated.
         tx.execute(
-            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at) \
-             VALUES ($1, $2, $3, $4, $5) \
+            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (chain_id, source) DO UPDATE SET \
                decision_id = excluded.decision_id, seq = excluded.seq, at = excluded.at \
-             WHERE excluded.seq < run_labels.seq",
-            &[&chain_id.0, &label.source, &label.decision_id, &seq, &at],
+             WHERE excluded.seq < run_labels.seq AND run_labels.tenant = excluded.tenant",
+            &[
+                &chain_id.0,
+                &label.source,
+                &label.decision_id,
+                &seq,
+                &at,
+                &t,
+            ],
         )?;
         Ok(())
     })
@@ -848,6 +936,7 @@ impl PostgresLeaseStore {
     pub(super) fn add_spans_on(
         &self,
         w: &impl Writer,
+        t: &str,
         chain_id: &LeaseId,
         seq: u64,
         spans: &[Fingerprint],
@@ -861,8 +950,8 @@ impl PostgresLeaseStore {
             // The run's root row, as every write to the run takes it.
             if tx
                 .query_opt(
-                    "SELECT 1 FROM leases WHERE id = $1 FOR UPDATE",
-                    &[&chain_id.0],
+                    "SELECT 1 FROM leases WHERE id = $1 AND tenant = $2 FOR UPDATE",
+                    &[&chain_id.0, &t],
                 )?
                 .is_none()
             {
@@ -873,8 +962,8 @@ impl PostgresLeaseStore {
             }
             let recorded: u64 = tx
                 .query_opt(
-                    "SELECT spans FROM run_span_counts WHERE chain_id = $1",
-                    &[&chain_id.0],
+                    "SELECT spans FROM run_span_counts WHERE chain_id = $1 AND tenant = $2",
+                    &[&chain_id.0, &t],
                 )?
                 .map(|r| get::<i64>(&r, 0))
                 .transpose()?
@@ -890,9 +979,9 @@ impl PostgresLeaseStore {
                 // against them on the way.
                 let results: Vec<(u64, usize)> = tx
                     .query(
-                        "SELECT seq, count(*) FROM run_spans WHERE chain_id = $1 \
+                        "SELECT seq, count(*) FROM run_spans WHERE chain_id = $1 AND tenant = $2 \
                          GROUP BY seq ORDER BY seq",
-                        &[&chain_id.0],
+                        &[&chain_id.0, &t],
                     )?
                     .iter()
                     .map(|r| {
@@ -925,14 +1014,14 @@ impl PostgresLeaseStore {
             }
             gone.push(seq);
             let deleted = tx.execute(
-                "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1",
-                &[&chain_id.0, &gone],
+                "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1 AND tenant = $3",
+                &[&chain_id.0, &gone, &t],
             )?;
             if deleted > total {
                 let counted: i64 = get(
                     &tx.query_one(
-                        "SELECT count(*) FROM run_spans WHERE chain_id = $1",
-                        &[&chain_id.0],
+                        "SELECT count(*) FROM run_spans WHERE chain_id = $1 AND tenant = $2",
+                        &[&chain_id.0, &t],
                     )?,
                     0,
                 )?;
@@ -944,29 +1033,39 @@ impl PostgresLeaseStore {
                 total = u64::try_from(counted).unwrap_or(0) + deleted;
             }
             let inserted = tx.execute(
-                "INSERT INTO run_spans (chain_id, hash, seq) \
-                 SELECT $1, h, $3 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING",
-                &[&chain_id.0, &hashes, &seq],
+                "INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+                 SELECT $1, h, $3, $4 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING",
+                &[&chain_id.0, &hashes, &seq, &t],
             )?;
             let now = super::big(total - deleted + inserted, "span count")?;
-            tx.execute(
-                "INSERT INTO run_span_counts (chain_id, spans) VALUES ($1, $2) \
-                 ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans",
-                &[&chain_id.0, &now],
+            // Keyed by the run's id, unique in the whole store: a count another tenant keeps
+            // under it is not changed, and the write is refused (rolled back whole).
+            let n = tx.execute(
+                "INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ($1, $2, $3) \
+                 ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans \
+                 WHERE run_span_counts.tenant = excluded.tenant",
+                &[&chain_id.0, &now, &t],
             )?;
+            if n == 0 {
+                return Err(AuditError::HeldByOtherTenant(chain_id.0.clone()));
+            }
             Ok(())
         })
     }
 }
 
 /// [`LeaseRegistry::register_issued`] through `w`.
-pub(super) fn register_issued_on(w: &impl Writer, issued: &IssuedLease) -> Result<(), AuditError> {
+pub(super) fn register_issued_on(
+    w: &impl Writer,
+    t: &str,
+    issued: &IssuedLease,
+) -> Result<(), AuditError> {
     crate::approval::check_cnf(issued.cnf.as_ref())?;
     let expires = fmt_time(issued.expires_at)?;
     // Run again with the subject lock when the parent's tree went away (a prune) between
     // the first read and the locks: the lease is then a run's root after all.
     for subject_lock in [false, true] {
-        if let Some(()) = w.run_with(|tx| issue_in(tx, issued, &expires, subject_lock))? {
+        if let Some(()) = w.run_with(|tx| issue_in(tx, t, issued, &expires, subject_lock))? {
             return Ok(());
         }
     }
@@ -979,48 +1078,52 @@ pub(super) fn register_issued_on(w: &impl Writer, issued: &IssuedLease) -> Resul
 /// [`LeaseRegistry::revoke`] through `w`.
 pub(super) fn revoke_on(
     w: &impl Writer,
+    t: &str,
     lease: &LeaseId,
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
-    w.run(|tx| revoke_in(tx, lease, reason, now))
+    w.run(|tx| revoke_in(tx, t, lease, reason, now))
 }
 
 /// [`LeaseRegistry::revoke_selected`] through `w`.
 pub(super) fn revoke_selected_on(
     w: &impl Writer,
+    t: &str,
     selector: &LeaseSelector,
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<SelectorRevocation, AuditError> {
-    w.run(|tx| revoke_selected_in(tx, selector, reason, now))
+    w.run(|tx| revoke_selected_in(tx, t, selector, reason, now))
 }
 
 /// [`LeaseRegistry::renew`] through `w`.
 pub(super) fn renew_on(
     w: &impl Writer,
+    t: &str,
     lease: &LeaseId,
     new_expires_at: OffsetDateTime,
     _now: OffsetDateTime,
 ) -> Result<(), AuditError> {
     let expires = fmt_time(new_expires_at)?;
     w.run(|tx| {
-        let path = lock_roots(tx, &[lease])?.swap_remove(0);
+        let path = lock_roots(tx, t, &[lease])?.swap_remove(0);
         let Some((_, row)) = path.first() else {
             return Err(AuditError::UnknownLease(lease.0.clone()));
         };
         let revoked = row.revoked_at.is_some();
-        prune_guard(tx, &ids(&path), Some(lease))?;
+        prune_guard(tx, t, &ids(&path), Some(lease))?;
         if revoked {
             return Err(AuditError::LeaseRevoked(lease.0.clone()));
         }
         let renewed = tx.execute(
-            "UPDATE leases SET expires_at = $2 WHERE id = $1 AND revoked_at IS NULL",
-            &[&lease.0, &expires],
+            "UPDATE leases SET expires_at = $2 WHERE id = $1 AND tenant = $3 \
+             AND revoked_at IS NULL",
+            &[&lease.0, &expires, &t],
         )?;
         if renewed == 0 {
             // Revoked (or gone) after the read: never answered as renewed.
-            return Err(match get_row(tx, lease)? {
+            return Err(match get_row(tx, t, lease)? {
                 Some(_) => AuditError::LeaseRevoked(lease.0.clone()),
                 None => AuditError::UnknownLease(lease.0.clone()),
             });
@@ -1033,49 +1136,51 @@ pub(super) fn renew_on(
 /// pending record's, `postgres/pending.rs`).
 pub(super) fn revoke_in(
     tx: &mut Tx<'_>,
+    t: &str,
     lease: &LeaseId,
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
-    let path = lock_roots(tx, &[lease])?.swap_remove(0);
+    let path = lock_roots(tx, t, &[lease])?.swap_remove(0);
     if path.is_empty() {
         return Err(AuditError::UnknownLease(lease.0.clone()));
     }
-    prune_guard(tx, &ids(&path), None)?;
-    revoke_subtree(tx, lease, reason, now)
+    prune_guard(tx, t, &ids(&path), None)?;
+    revoke_subtree(tx, t, lease, reason, now)
 }
 
 /// [`LeaseRegistry::revoke_selected`] in the caller's write transaction.
 pub(super) fn revoke_selected_in(
     tx: &mut Tx<'_>,
+    t: &str,
     selector: &LeaseSelector,
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<SelectorRevocation, AuditError> {
     if let LeaseSelector::Subject(subject) = selector {
-        tx.lock_keys([("subject", vec![subject.as_str()])])?;
+        tx.lock_keys([subject_lock(t, subject)])?;
     }
     // Lock the roots of what the selector names now, then read it again under the locks: a
     // register in one of these trees has committed or waits.
-    let first = matches(tx, selector)?;
+    let first = matches(tx, t, selector)?;
     let starts: Vec<&LeaseId> = first.iter().collect();
-    let paths = lock_roots(tx, &starts)?;
-    let out = selected(tx, selector)?;
+    let paths = lock_roots(tx, t, &starts)?;
+    let out = selected(tx, t, selector)?;
     let mut guard: Vec<String> = paths.iter().flat_map(|p| ids(p)).collect();
     guard.extend(out.revoked.iter().map(|l| l.0.clone()));
     guard.sort();
     guard.dedup();
-    prune_guard(tx, &guard, None)?;
+    prune_guard(tx, t, &guard, None)?;
     for m in &out.matched {
-        revoke_subtree(tx, m, reason, now)?;
+        revoke_subtree(tx, t, m, reason, now)?;
     }
     Ok(out)
 }
 
 impl LeaseTreeIn for PostgresLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        super::default_only(tenant)?;
-        self.fenced_snapshot(|tx| get_row(tx, lease))
+        let t = tenant.as_str();
+        self.fenced_snapshot(|tx| get_row(tx, t, lease))
     }
 
     fn parents(
@@ -1083,15 +1188,15 @@ impl LeaseTreeIn for PostgresLeaseStore {
         tenant: &TenantId,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let mut out = BTreeMap::new();
         // One query per chunk, each on its own, so a long list holds nothing back.
         for chunk in leases.chunks(1000) {
             let wanted: Vec<&str> = chunk.iter().map(|l| l.0.as_str()).collect();
             let rows = self.fenced_snapshot(|tx| {
                 tx.query(
-                    "SELECT id, parent FROM leases WHERE id = ANY($1)",
-                    &[&wanted],
+                    "SELECT id, parent FROM leases WHERE id = ANY($1) AND tenant = $2",
+                    &[&wanted, &t],
                 )
             })?;
             for r in rows {
@@ -1108,23 +1213,25 @@ impl LeaseTreeIn for PostgresLeaseStore {
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.fenced_snapshot(|tx| {
-            let Some(row) = get_row(tx, lease)? else {
+            let Some(row) = get_row(tx, t, lease)? else {
                 return Ok(None);
             };
-            let would_revoke = unrevoked_subtree(tx, lease)?.len() as u64;
+            let would_revoke = unrevoked_subtree(tx, t, lease)?.len() as u64;
             let max_nodes = max_nodes.max(1);
             let fetch = limit(max_nodes.saturating_add(1));
             let found = tx
                 .query(
                     "WITH RECURSIVE sub (id) AS ( \
-                         SELECT id FROM leases WHERE id = $1 \
+                         SELECT id FROM leases WHERE id = $1 AND tenant = $3 \
                        UNION \
                          SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id \
+                         WHERE l.tenant = $3 \
                      ) SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason \
-                     FROM leases l JOIN (SELECT id FROM sub LIMIT $2) s ON s.id = l.id",
-                    &[&lease.0, &fetch],
+                     FROM leases l JOIN (SELECT id FROM sub LIMIT $2) s ON s.id = l.id \
+                     WHERE l.tenant = $3",
+                    &[&lease.0, &fetch, &t],
                 )?
                 .iter()
                 .map(|r| lease_row(r, 0))
@@ -1132,7 +1239,7 @@ impl LeaseTreeIn for PostgresLeaseStore {
             let truncated = found.len() > max_nodes;
             let mut nodes = breadth_first(lease, found);
             nodes.truncate(max_nodes);
-            let ancestors = ancestors_of(lease, &row, |id| get_row(tx, id))?;
+            let ancestors = ancestors_of(lease, &row, |id| get_row(tx, t, id))?;
             Ok(Some(LeaseSubtree {
                 nodes,
                 ancestors,
@@ -1152,14 +1259,14 @@ impl RunStateIn for PostgresLeaseStore {
         chain_id: &LeaseId,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let at = fmt_time(now)?;
         self.write(|tx| {
-            known(tx, chain_id)?;
+            known(tx, t, chain_id)?;
             let n = tx.execute(
-                "INSERT INTO lease_sessions (session, server, chain_id, bound_at) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT (session, server) DO NOTHING",
-                &[&session, &server, &chain_id.0, &at],
+                "INSERT INTO lease_sessions (tenant, session, server, chain_id, bound_at) \
+                 VALUES ($5, $1, $2, $3, $4) ON CONFLICT (tenant, session, server) DO NOTHING",
+                &[&session, &server, &chain_id.0, &at, &t],
             )?;
             Ok(n == 1)
         })
@@ -1170,8 +1277,8 @@ impl RunStateIn for PostgresLeaseStore {
         tenant: &TenantId,
         session: &str,
     ) -> Result<Vec<SessionBinding>, AuditError> {
-        super::default_only(tenant)?;
-        self.fenced_snapshot(|tx| sessions_of(tx, session))
+        let t = tenant.as_str();
+        self.fenced_snapshot(|tx| sessions_of(tx, t, session))
     }
 
     fn add_label(
@@ -1180,17 +1287,16 @@ impl RunStateIn for PostgresLeaseStore {
         chain_id: &LeaseId,
         label: &RunLabel,
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
-        add_label_on(self, chain_id, label)
+        add_label_on(self, tenant.as_str(), chain_id, label)
     }
 
     fn labels(&self, tenant: &TenantId, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT source, decision_id, seq, at FROM run_labels WHERE chain_id = $1 \
-                 ORDER BY seq",
-                &[&chain_id.0],
+                 AND tenant = $2 ORDER BY seq",
+                &[&chain_id.0, &t],
             )?
             .iter()
             .map(|r| {
@@ -1216,8 +1322,7 @@ impl RunStateIn for PostgresLeaseStore {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        super::default_only(tenant)?;
-        self.add_spans_on(self, chain_id, seq, spans)
+        self.add_spans_on(self, tenant.as_str(), chain_id, seq, spans)
     }
 
     fn find_spans(
@@ -1226,7 +1331,7 @@ impl RunStateIn for PostgresLeaseStore {
         chain_id: &LeaseId,
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let hashes: Vec<Vec<u8>> = probes
             .iter()
             .map(|f| self.span_key.hash(f).to_vec())
@@ -1237,9 +1342,9 @@ impl RunStateIn for PostgresLeaseStore {
                 "SELECT p.i, s.seq FROM unnest($2::bytea[]) WITH ORDINALITY AS p (h, i) \
                  CROSS JOIN LATERAL ( \
                      SELECT seq FROM run_spans WHERE chain_id = $1 AND hash = p.h \
-                     ORDER BY seq LIMIT $3 \
+                     AND tenant = $4 ORDER BY seq LIMIT $3 \
                  ) s ORDER BY p.i, s.seq",
-                &[&chain_id.0, &hashes, &per],
+                &[&chain_id.0, &hashes, &per, &t],
             )?
             .iter()
             .map(|r| {
@@ -1259,16 +1364,17 @@ impl RunStateIn for PostgresLeaseStore {
         &self,
         tenant: &TenantId,
     ) -> Result<Vec<SpanCountMismatch>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT coalesce(c.chain_id, r.chain_id), coalesce(r.n, 0), c.spans \
-                 FROM run_span_counts c \
-                 FULL JOIN (SELECT chain_id, count(*) AS n FROM run_spans GROUP BY chain_id) r \
+                 FROM (SELECT chain_id, spans FROM run_span_counts WHERE tenant = $1) c \
+                 FULL JOIN (SELECT chain_id, count(*) AS n FROM run_spans WHERE tenant = $1 \
+                   GROUP BY chain_id) r \
                    ON r.chain_id = c.chain_id \
                  WHERE coalesce(r.n, 0) <> coalesce(c.spans, 0) OR c.spans < 0 \
                  ORDER BY 1",
-                &[],
+                &[&t],
             )?
             .iter()
             .map(|r| {
@@ -1290,6 +1396,8 @@ impl RunStateIn for PostgresLeaseStore {
 /// The Postgres side of [`prune_pass`], inside the pass's transaction.
 struct PgPrune<'a, 'c> {
     tx: &'a mut Tx<'c>,
+    /// The tenant of the pass: it reads and deletes only this tenant's rows.
+    t: &'a str,
 }
 
 impl PruneOps for PgPrune<'_, '_> {
@@ -1307,10 +1415,11 @@ impl PruneOps for PgPrune<'_, '_> {
         self.tx
             .query(
                 "SELECT l.pos, l.id, (l.parent IS NULL OR NOT EXISTS \
-                 (SELECT 1 FROM leases p WHERE p.id = l.parent)), l.parent, l.expires_at, \
-                 l.revoked_at FROM leases l WHERE l.pos > $1 ORDER BY l.pos LIMIT $2 \
+                 (SELECT 1 FROM leases p WHERE p.id = l.parent AND p.tenant = l.tenant)), \
+                 l.parent, l.expires_at, l.revoked_at FROM leases l \
+                 WHERE l.pos > $1 AND l.tenant = $3 ORDER BY l.pos LIMIT $2 \
                  FOR UPDATE OF l SKIP LOCKED",
-                &[&after, &limit],
+                &[&after, &limit, &self.t],
             )?
             .iter()
             .map(|r| {
@@ -1343,11 +1452,11 @@ impl PruneOps for PgPrune<'_, '_> {
         self.tx
             .query(
                 "SELECT l.id, l.expires_at, l.revoked_at, \
-                 EXISTS (SELECT 1 FROM leases c WHERE c.parent = l.id) \
-                 FROM leases l WHERE l.parent = $1 \
-                 AND l.pos > coalesce((SELECT pos FROM leases WHERE id = $2), 0) \
+                 EXISTS (SELECT 1 FROM leases c WHERE c.parent = l.id AND c.tenant = l.tenant) \
+                 FROM leases l WHERE l.parent = $1 AND l.tenant = $4 \
+                 AND l.pos > coalesce((SELECT pos FROM leases WHERE id = $2 AND tenant = $4), 0) \
                  ORDER BY l.pos LIMIT $3",
-                &[&parent.0, &after, &limit],
+                &[&parent.0, &after, &limit, &self.t],
             )?
             .iter()
             .map(|r| {
@@ -1368,28 +1477,28 @@ impl PruneOps for PgPrune<'_, '_> {
     }
 
     fn row(&mut self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        get_row(self.tx, lease)
+        get_row(self.tx, self.t, lease)
     }
 
     fn delete(&mut self, lease: &LeaseId) -> Result<bool, AuditError> {
         // Everything keyed by the lease first, the lease row last.
         for sql in [
-            "DELETE FROM lease_subjects WHERE id = $1",
-            "DELETE FROM lease_bindings WHERE id = $1",
-            "DELETE FROM lease_sessions WHERE chain_id = $1",
-            "DELETE FROM hop_limits WHERE lease = $1",
-            "DELETE FROM lease_resources WHERE id = $1",
-            "DELETE FROM lease_cnf WHERE id = $1",
-            "DELETE FROM run_labels WHERE chain_id = $1",
-            "DELETE FROM run_spans WHERE chain_id = $1",
-            "DELETE FROM run_span_counts WHERE chain_id = $1",
+            "DELETE FROM lease_subjects WHERE id = $1 AND tenant = $2",
+            "DELETE FROM lease_bindings WHERE id = $1 AND tenant = $2",
+            "DELETE FROM lease_sessions WHERE chain_id = $1 AND tenant = $2",
+            "DELETE FROM hop_limits WHERE lease = $1 AND tenant = $2",
+            "DELETE FROM lease_resources WHERE id = $1 AND tenant = $2",
+            "DELETE FROM lease_cnf WHERE id = $1 AND tenant = $2",
+            "DELETE FROM run_labels WHERE chain_id = $1 AND tenant = $2",
+            "DELETE FROM run_spans WHERE chain_id = $1 AND tenant = $2",
+            "DELETE FROM run_span_counts WHERE chain_id = $1 AND tenant = $2",
         ] {
-            self.tx.execute(sql, &[&lease.0])?;
+            self.tx.execute(sql, &[&lease.0, &self.t])?;
         }
-        Ok(self
-            .tx
-            .execute("DELETE FROM leases WHERE id = $1", &[&lease.0])?
-            > 0)
+        Ok(self.tx.execute(
+            "DELETE FROM leases WHERE id = $1 AND tenant = $2",
+            &[&lease.0, &self.t],
+        )? > 0)
     }
 }
 
@@ -1397,19 +1506,21 @@ impl PostgresLeaseStore {
     /// [`StoreRetention::prune_sessions`](crate::StoreRetention::prune_sessions).
     pub(super) fn prune_sessions_pass(
         &self,
+        t: &str,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<SessionPrune, AuditError> {
         let max_rows = max_rows.max(1);
-        let mut cursor = self.session_cursor.lock()?;
+        let mut cursors = self.session_cursor.lock()?;
+        let cursor = cursors.entry(t.to_owned()).or_default();
         let from = *cursor;
         let (seen, pruned, last) = self.write(|tx| {
             let window: Vec<(i64, String)> = tx
                 .query(
-                    "SELECT pos, chain_id FROM lease_sessions WHERE pos > $1 ORDER BY pos \
-                     LIMIT $2 FOR UPDATE SKIP LOCKED",
-                    &[&from, &limit(max_rows)],
+                    "SELECT pos, chain_id FROM lease_sessions WHERE pos > $1 AND tenant = $3 \
+                     ORDER BY pos LIMIT $2 FOR UPDATE SKIP LOCKED",
+                    &[&from, &limit(max_rows), &t],
                 )?
                 .iter()
                 .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
@@ -1420,8 +1531,8 @@ impl PostgresLeaseStore {
             let rows: BTreeMap<String, LeaseRow> = tx
                 .query(
                     "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-                     WHERE id = ANY($1) FOR SHARE",
-                    &[&chains],
+                     WHERE id = ANY($1) AND tenant = $2 FOR SHARE",
+                    &[&chains, &t],
                 )?
                 .iter()
                 .map(|r| lease_row(r, 0).map(|(id, row)| (id.0, row)))
@@ -1431,7 +1542,10 @@ impl PostgresLeaseStore {
                 .filter(|(_, chain)| session_prunable(rows.get(chain), now, retention))
                 .map(|(pos, _)| *pos)
                 .collect();
-            let pruned = tx.execute("DELETE FROM lease_sessions WHERE pos = ANY($1)", &[&gone])?;
+            let pruned = tx.execute(
+                "DELETE FROM lease_sessions WHERE pos = ANY($1) AND tenant = $2",
+                &[&gone, &t],
+            )?;
             Ok((window.len(), pruned, window.last().map(|(p, _)| *p)))
         })?;
         let wrapped = seen < max_rows;
@@ -1450,15 +1564,21 @@ impl PostgresLeaseStore {
     /// state read from and written back to the database in the pass's transaction.
     pub(super) fn prune_leases_pass(
         &self,
+        t: &str,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<LeasePrune, AuditError> {
         self.write(|tx| {
-            // One pass at a time, across every handle.
+            // One pass per tenant at a time, across every handle. The tenant's state row is
+            // made on its first pass.
+            tx.execute(
+                "INSERT INTO lease_prune_state (tenant) VALUES ($1) ON CONFLICT (tenant) DO NOTHING",
+                &[&t],
+            )?;
             let r = tx.query_one(
-                "SELECT cursor, sweep FROM lease_prune_state WHERE id = 1 FOR UPDATE",
-                &[],
+                "SELECT cursor, sweep FROM lease_prune_state WHERE tenant = $1 FOR UPDATE",
+                &[&t],
             )?;
             let cursor: Option<i64> = get(&r, 0)?;
             let sweep: Option<String> = get(&r, 1)?;
@@ -1475,11 +1595,14 @@ impl PostgresLeaseStore {
             if let Some(top) = &old_top {
                 // The run's top row, as every write to the run takes it; then whether a write
                 // touched the run since the last pass.
-                tx.query("SELECT 1 FROM leases WHERE id = $1 FOR UPDATE", &[&top.0])?;
+                tx.query(
+                    "SELECT 1 FROM leases WHERE id = $1 AND tenant = $2 FOR UPDATE",
+                    &[&top.0, &t],
+                )?;
                 let tainted = tx
                     .query_opt(
-                        "SELECT tainted FROM lease_prune_runs WHERE top = $1",
-                        &[&top.0],
+                        "SELECT tainted FROM lease_prune_runs WHERE top = $1 AND tenant = $2",
+                        &[&top.0, &t],
                     )?
                     .map(|r| get::<bool>(&r, 0))
                     .transpose()?
@@ -1494,25 +1617,30 @@ impl PostgresLeaseStore {
                 }
             }
             let pass = prune_pass(
-                &mut PgPrune { tx: &mut *tx },
+                &mut PgPrune { tx: &mut *tx, t },
                 &mut state,
                 now,
                 retention,
                 max_rows,
             )?;
             let new_top = state.sweep.as_ref().and_then(|s| s.top().cloned());
-            if let Some(top) = old_top.filter(|t| Some(t) != new_top.as_ref()) {
-                tx.execute("DELETE FROM lease_prune_runs WHERE top = $1", &[&top.0])?;
+            if let Some(top) = old_top.filter(|o| Some(o) != new_top.as_ref()) {
+                tx.execute(
+                    "DELETE FROM lease_prune_runs WHERE top = $1 AND tenant = $2",
+                    &[&top.0, &t],
+                )?;
             }
             if let Some(s) = &state.sweep {
-                let top = new_top.as_ref().map(|t| t.0.as_str());
+                let top = new_top.as_ref().map(|n| n.0.as_str());
                 let parent = s.top_parent().map(|p| p.0.as_str());
+                // A top is a lease id, and ids are unique across tenants: the row is this
+                // tenant's or new. The `WHERE` keeps another tenant's row as it is all the same.
                 tx.execute(
-                    "INSERT INTO lease_prune_runs (top, top_parent, deleting, tainted) \
-                     VALUES ($1, $2, $3, false) ON CONFLICT (top) DO UPDATE SET \
+                    "INSERT INTO lease_prune_runs (tenant, top, top_parent, deleting, tainted) \
+                     VALUES ($4, $1, $2, $3, false) ON CONFLICT (top) DO UPDATE SET \
                      top_parent = excluded.top_parent, deleting = excluded.deleting, \
-                     tainted = false",
-                    &[&top, &parent, &s.deleting()],
+                     tainted = false WHERE lease_prune_runs.tenant = excluded.tenant",
+                    &[&top, &parent, &s.deleting(), &t],
                 )?;
             }
             let sweep = state
@@ -1521,8 +1649,8 @@ impl PostgresLeaseStore {
                 .map(serde_json::to_string)
                 .transpose()?;
             tx.execute(
-                "UPDATE lease_prune_state SET cursor = $1, sweep = $2 WHERE id = 1",
-                &[&state.cursor, &sweep],
+                "UPDATE lease_prune_state SET cursor = $1, sweep = $2 WHERE tenant = $3",
+                &[&state.cursor, &sweep, &t],
             )?;
             Ok(pass)
         })

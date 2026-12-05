@@ -1,27 +1,30 @@
-//! Every piece of SQL in the SQLite store's code that names a lease-store table also names
-//! `tenant` (ADR-0039, plan PR 3), so that a statement cannot read or change another
-//! tenant's rows by leaving the filter out. [`NO_TENANT`] lists the few statements that work
-//! across every tenant on purpose, each with the reason.
+//! Every piece of SQL in the code of the SQLite and Postgres stores that names a lease-store
+//! table also names `tenant` (ADR-0039, plan PR 3 and 3b), so that a statement cannot read or
+//! change another tenant's rows by leaving the filter out. [`NO_TENANT`] and
+//! [`PG_NO_TENANT`] list the few statements that work across every tenant on purpose, each
+//! with the reason.
 //!
-//! The sources are `attenuo-audit/src/sqlite.rs` and `attenuo-audit/src/sqlite/`, without
-//! test code (see `tests/source_scan/mod.rs`) and without `migrations.rs` and `schema.rs`,
-//! which make the tables. A literal is SQL that names a table when `FROM`, `JOIN`, `INTO` or
-//! `UPDATE` (any case) is followed by the name of a table of [`TABLES`], or by `{` (a table
-//! name filled in at run time). Each such literal must hold the word `tenant`, or contain the
-//! snippet of exactly one entry of [`NO_TENANT`] in that file; each entry must be found
-//! exactly once.
+//! The sources are `attenuo-audit/src/sqlite.rs` and `attenuo-audit/src/sqlite/`, and
+//! `attenuo-audit/src/postgres.rs` (if there is one) and `attenuo-audit/src/postgres/`,
+//! without test code (see `tests/source_scan/mod.rs`) and without `migrations.rs` and
+//! `schema.rs`, which make the tables. A literal is SQL that names a table when `FROM`,
+//! `JOIN`, `INTO` or `UPDATE` (any case) is followed by the name of a table of [`TABLES`], or
+//! by `{` (a table name filled in at run time). Each such literal must hold the word `tenant`,
+//! or contain the snippet of exactly one entry of the store's list in that file; each entry
+//! must be found exactly once.
 //!
 //! What it cannot see: a word `tenant` that is in the literal but does not filter (a column
-//! list only); a statement split over several literals (each is checked alone); and the
-//! Postgres store, which keeps only the default tenant in this release (`postgres::default_only`
-//! refuses any other) and has no `tenant` column yet. That a filter is right, not only
-//! present, is the job of the conformance cases (`tests/conformance/cases/tenants.rs`).
+//! list only); a statement split over several literals (each is checked alone). That a filter
+//! is right, not only present, is the job of the conformance cases
+//! (`tests/conformance/cases/tenants.rs`, and every case run a second time for another
+//! tenant).
 
 mod source_scan;
 
 use source_scan::{ident_byte, literals, workspace_sources};
 
-/// The lease-store tables of the SQLite store that hold a `tenant` column.
+/// The lease-store tables that hold a `tenant` column (the last two on Postgres only, where
+/// the lease-prune sweep state is kept in the database).
 const TABLES: &[&str] = &[
     "leases",
     "lease_bindings",
@@ -38,6 +41,8 @@ const TABLES: &[&str] = &[
     "user_windows",
     "user_window_charges",
     "lease_sessions",
+    "lease_prune_state",
+    "lease_prune_runs",
 ];
 
 /// `(file under crates, snippet, why it needs no tenant)`.
@@ -68,9 +73,8 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT {} FROM {} {filter} ORDER BY {}",
-        "`attenuo store import`: reads every row of the file for the copy to Postgres. The \
-         open has already refused a file that holds a row of any tenant but the default one \
-         (`other_tenant`), so every row read is the default tenant's",
+        "`attenuo store import`: reads every row of the file for the copy to Postgres, every \
+         tenant's rows with their `tenant` (a column of the copy like any other)",
     ),
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
@@ -80,12 +84,70 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// `(file under crates, snippet, why it needs no tenant)`, for the Postgres store.
+const PG_NO_TENANT: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/retention.rs",
+        "FROM leases l WHERE l.parent IS NULL",
+        "audit retention: the oldest audit record any live top lease still needs. The audit \
+         chain is shared by every tenant, so the floor must count the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "INSERT INTO {} ({}){} SELECT {} FROM unnest({})",
+        "`attenuo store import`: the copy of every row of the file into an empty schema, every \
+         tenant's rows with their `tenant` (a column of the copy like any other)",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "CURSOR FOR SELECT {} FROM {} ORDER BY {}",
+        "`attenuo store import`: the digest of every copied table read back, every tenant's \
+         rows, to compare with the digest of the file",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "CASE WHEN EXISTS (SELECT 1 FROM leases) THEN 'leases' END",
+        "`attenuo store import`: the check that the target schema is empty, for every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "NOT EXISTS (SELECT 1 FROM lease_prune_state WHERE cursor IS NOT NULL OR sweep IS NOT NULL)",
+        "`attenuo store import`: the check that no tenant's lease-prune sweep has begun in \
+         the target schema",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "SELECT max(position) FROM approvals",
+        "`attenuo store import`: the identity of `approvals.position` set past the largest \
+         position copied; positions are numbered across every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/tls.rs",
+        "cannot read a private key from {}",
+        "an error message, not SQL: the word `from` is followed by a file name filled in at \
+         run time",
+    ),
+];
+
 /// The SQLite store's sources, as `(path under crates, text)`.
 fn sqlite_sources() -> Vec<(String, String)> {
     workspace_sources()
         .into_iter()
         .filter(|(name, _)| {
             (name == "attenuo-audit/src/sqlite.rs" || name.starts_with("attenuo-audit/src/sqlite/"))
+                && !name.ends_with("/migrations.rs")
+                && !name.ends_with("/schema.rs")
+        })
+        .collect()
+}
+
+/// The Postgres store's sources, as `(path under crates, text)`.
+fn postgres_sources() -> Vec<(String, String)> {
+    workspace_sources()
+        .into_iter()
+        .filter(|(name, _)| {
+            (name == "attenuo-audit/src/postgres.rs"
+                || name.starts_with("attenuo-audit/src/postgres/"))
                 && !name.ends_with("/migrations.rs")
                 && !name.ends_with("/schema.rs")
         })
@@ -194,6 +256,36 @@ fn every_sqlite_statement_on_a_lease_store_table_names_the_tenant() {
     );
 }
 
+#[test]
+fn every_postgres_statement_on_a_lease_store_table_names_the_tenant() {
+    let files = postgres_sources();
+    for must in [
+        "attenuo-audit/src/postgres/leases.rs",
+        "attenuo-audit/src/postgres/budgets.rs",
+        "attenuo-audit/src/postgres/approvals.rs",
+        "attenuo-audit/src/postgres/recorded.rs",
+        "attenuo-audit/src/postgres/retention.rs",
+    ] {
+        assert!(files.iter().any(|(n, _)| n == must), "no source {must}");
+    }
+    let found = literals(&files, names_table).unwrap();
+    let problems = check(&found, PG_NO_TENANT);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let with_tenant = found.iter().filter(|f| names_tenant(&f.2)).count();
+    // A floor, so that a scan that stops finding the SQL fails: 112 statements name the
+    // tenant when this was written.
+    assert!(
+        with_tenant >= 108,
+        "found only {with_tenant} statements that name the tenant ({} in all)",
+        found.len()
+    );
+    println!(
+        "{} statements on lease-store tables; {with_tenant} name the tenant, {} are listed",
+        found.len(),
+        found.len() - with_tenant
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Self-tests.
 
@@ -262,4 +354,17 @@ fn the_scan_reads_the_sqlite_store_only() {
     assert!(!names.iter().any(|n| n.ends_with("sqlite/migrations.rs")));
     assert!(!names.iter().any(|n| n.ends_with("sqlite/schema.rs")));
     assert!(!names.iter().any(|n| n.contains("/postgres")));
+}
+
+#[test]
+fn the_postgres_scan_reads_the_postgres_store_only() {
+    let names: Vec<String> = postgres_sources().into_iter().map(|f| f.0).collect();
+    assert!(names
+        .iter()
+        .any(|n| n == "attenuo-audit/src/postgres/mod.rs"));
+    assert!(names
+        .iter()
+        .any(|n| n == "attenuo-audit/src/postgres/import.rs"));
+    assert!(!names.iter().any(|n| n.ends_with("postgres/migrations.rs")));
+    assert!(!names.iter().any(|n| n.contains("/sqlite")));
 }

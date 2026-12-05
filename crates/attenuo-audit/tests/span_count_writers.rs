@@ -150,7 +150,7 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/postgres/leases.rs",
-        "INSERT INTO run_spans (chain_id, hash, seq)",
+        "INSERT INTO run_spans (chain_id, hash, seq, tenant)",
         Kind::Writer,
         "Postgres add_spans: the new rows",
     ),
@@ -186,7 +186,7 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/postgres/leases.rs",
-        "(SELECT chain_id, count(*) AS n FROM run_spans GROUP BY chain_id)",
+        "count(*) AS n FROM run_spans WHERE tenant = $1",
         Kind::Other,
         "Postgres span_count_mismatches",
     ),
@@ -201,6 +201,12 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans",
         Kind::Other,
         "Postgres migration 10's trigger",
+    ),
+    (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "ALTER TABLE run_spans ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';",
+        Kind::Other,
+        "Postgres migration 11's tenant column, and its index made again with the tenant",
     ),
     (
         "attenuo-audit/src/postgres/migrations.rs",

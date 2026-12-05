@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 10;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 11;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -380,6 +380,55 @@ CREATE TRIGGER audit_export_cursors_guard BEFORE INSERT OR UPDATE ON audit_expor
     FOR EACH ROW EXECUTE FUNCTION audit_export_cursor_guard();
 "#;
 
+/// Version 11: the tenant of every lease-store row (ADR-0039 section 7, "Columns"), as SQLite's
+/// migration 11 has it.
+///
+/// Each table of SQLite's `TENANT_TABLES` (`sqlite/migrations.rs`), and `lease_sessions`,
+/// gets `tenant TEXT NOT NULL DEFAULT 'default'`. A column
+/// with a constant default is added to the catalog only (Postgres 11 and later): a row
+/// written before reads as the default tenant's without being written again, so the step does
+/// not rewrite these tables (`tests/postgres/migrate_tenant.rs` checks each table's file node).
+/// The keys stay as they are, as on SQLite: the tables keyed by an id the server made keep
+/// that key (an id is unique in the whole store) and `user_windows` keeps its digest key.
+///
+/// `lease_sessions` is keyed by what the agent's MCP session and the upstream are called,
+/// which two tenants may share: its key becomes `(tenant, session, server)`. SQLite rebuilds
+/// the table for that; Postgres swaps the key in place, which builds the new key's index (one
+/// read of the table) and does not rewrite it.
+///
+/// `run_spans_seq_idx` is made again with `tenant` as its last column, as on SQLite, so that
+/// the reads and deletes of one run's results, which now filter on the tenant, stay on the
+/// index. This reads the table once to build the index; it does not rewrite the table.
+///
+/// The lease-prune sweep's state is kept per tenant, as SQLite keeps it per tenant in its
+/// handle: `lease_prune_state` loses its single-row `id` (dropping a column does not rewrite
+/// the table either) and is keyed by `tenant`; the row there becomes the default tenant's,
+/// and a pass of another tenant adds that tenant's row. `lease_prune_runs` gets the column and
+/// keeps its key (the run's top, a lease id).
+const V11: &str = "ALTER TABLE leases ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_bindings ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_subjects ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_resources ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_cnf ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE hop_limits ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE run_labels ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE run_spans ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE run_span_counts ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE approvals ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE budget_counters ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE budget_charges ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE user_windows ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE user_window_charges ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_sessions ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_sessions DROP CONSTRAINT lease_sessions_pkey;
+ALTER TABLE lease_sessions ADD PRIMARY KEY (tenant, session, server);
+DROP INDEX run_spans_seq_idx;
+CREATE INDEX run_spans_seq_idx ON run_spans (chain_id, seq, tenant);
+ALTER TABLE lease_prune_state ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE lease_prune_state DROP COLUMN id;
+ALTER TABLE lease_prune_state ADD PRIMARY KEY (tenant);
+ALTER TABLE lease_prune_runs ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -465,6 +514,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
               END $$;
               CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans
                   FOR EACH ROW EXECUTE FUNCTION run_spans_no_update();",
+    },
+    Migration {
+        version: 11,
+        description: "a `tenant` column (text, not null, default 'default') on every lease-store \
+                      table: leases and their bindings, subjects, resources and cnf, hop limits, \
+                      run labels, span index and counts, approvals, run-limit counters and \
+                      charges, per-user windows and their charges, and `lease_sessions`, whose \
+                      key becomes `(tenant, session, server)`; the lease-prune sweep state per \
+                      tenant (ADR-0039); every existing row is the default tenant's",
+        compatible_from: 11,
+        sql: V11,
     },
 ];
 
@@ -652,7 +712,19 @@ pub(crate) fn migrate(
     schema: &str,
     budget: Duration,
 ) -> Result<SchemaVersion, AuditError> {
+    migrate_to(conn, schema, budget, POSTGRES_SCHEMA_VERSION)
+}
+
+/// [`migrate`], stopping at `target` (at most [`POSTGRES_SCHEMA_VERSION`]): tests bring a
+/// schema to an older version to check a later step on it.
+pub(crate) fn migrate_to(
+    conn: &mut PgConn,
+    schema: &str,
+    budget: Duration,
+    target: u32,
+) -> Result<SchemaVersion, AuditError> {
     debug_assert!(super::valid_schema(schema));
+    debug_assert!(target <= POSTGRES_SCHEMA_VERSION);
     let mut migrated_from = None;
     loop {
         let deadline = Deadline::after(budget);
@@ -692,7 +764,10 @@ pub(crate) fn migrate(
                     supported: POSTGRES_SCHEMA_VERSION,
                 });
             }
-            let Some(m) = MIGRATIONS.iter().find(|m| m.version == at + 1) else {
+            let Some(m) = MIGRATIONS
+                .iter()
+                .find(|m| m.version == at + 1 && m.version <= target)
+            else {
                 audit_ready(&mut tx)?;
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
@@ -727,7 +802,7 @@ pub(crate) fn migrate(
         match at {
             None => {
                 return Ok(SchemaVersion {
-                    version: POSTGRES_SCHEMA_VERSION,
+                    version: target,
                     migrated_from,
                 })
             }
@@ -992,10 +1067,7 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
 mod tests {
     use super::*;
 
-    /// The Postgres list has one step for every version of the SQLite list, and no other,
-    /// except SQLite's migration 11 (the `tenant` column), which the Postgres store owes in
-    /// PR 3b of the multi-tenancy plan: until then it keeps the default tenant only and refuses
-    /// any other (`default_only`). When PR 3b adds its step 11, the lists are equal again.
+    /// The Postgres list has one step for every version of the SQLite list, and no other.
     #[test]
     fn both_lists_have_the_same_versions() {
         let sqlite: Vec<u32> = crate::sqlite::MIGRATIONS
@@ -1003,19 +1075,28 @@ mod tests {
             .map(|m| m.version)
             .collect();
         let postgres: Vec<u32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        let owed = [11];
-        let expected: Vec<u32> = sqlite
-            .iter()
-            .copied()
-            .filter(|v| !owed.contains(v))
-            .collect();
-        assert_eq!(postgres, expected);
-        assert_eq!(crate::SCHEMA_VERSION, 11);
-        assert_eq!(POSTGRES_SCHEMA_VERSION, 10);
+        assert_eq!(sqlite, postgres);
+        assert_eq!(POSTGRES_SCHEMA_VERSION, crate::SCHEMA_VERSION);
         for m in MIGRATIONS {
             assert!(!m.description.is_empty());
             assert!(m.compatible_from <= m.version);
         }
+    }
+
+    /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to
+    /// `lease_sessions`, whose key both rebuild with it; each with a constant default, which
+    /// Postgres adds without rewriting the table (ADR-0039 fact 2).
+    #[test]
+    fn version_11_covers_every_tenant_table_of_sqlite() {
+        let mut tables: Vec<&str> = crate::sqlite::TENANT_TABLES.to_vec();
+        tables.push("lease_sessions");
+        assert_eq!(tables.len(), 15);
+        for t in tables {
+            let add = format!("ALTER TABLE {t} ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';");
+            assert_eq!(V11.matches(&add).count(), 1, "{t}");
+        }
+        assert!(V11.contains("ADD PRIMARY KEY (tenant, session, server)"));
+        assert!(V11.contains("ON run_spans (chain_id, seq, tenant)"));
     }
 
     #[test]

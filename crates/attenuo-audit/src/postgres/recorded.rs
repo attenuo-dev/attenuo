@@ -28,6 +28,10 @@
 //! the store together (`OutcomeUnknown { found: true }`); proved absent, neither is; else the
 //! outcome is unknown. Then the head goes to the signer. A unit with no records (a takeover
 //! holds an admin record back for its promotion record) commits its writes alone.
+//!
+//! **Tenants.** A unit is begun for one tenant, and every write of it runs the lease store's
+//! code for that tenant (ADR-0039 section 7): it reads and changes that tenant's rows only.
+//! The records go to the one chain of the store (a chain per tenant is plan PR 5).
 
 use std::cell::RefCell;
 use std::sync::RwLockReadGuard;
@@ -49,17 +53,12 @@ use crate::log::AuditEntry;
 use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
 
 impl RecordedChangesIn for PostgresAudit {
-    /// A unit for a tenant other than the default one is broken from the start: each of its
-    /// writes and its commit fail, and nothing of it is written (`postgres::default_only`).
     fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
         self.ensure_threads();
-        let st = UnitState {
-            broken: super::default_only(tenant).err().map(|e| e.to_string()),
-            ..UnitState::default()
-        };
         Box::new(PgUnit {
             audit: self,
-            st: RefCell::new(st),
+            tenant: tenant.clone(),
+            st: RefCell::new(UnitState::default()),
         })
     }
 
@@ -117,6 +116,7 @@ impl<'a> ClusterChange<'a> {
         Self {
             unit: PgUnit {
                 audit,
+                tenant: TenantId::default_tenant(),
                 st: RefCell::new(UnitState::default()),
             },
             node_id,
@@ -213,6 +213,8 @@ struct Chained {
 /// A unit of [`PostgresAudit`] (see the module docs).
 struct PgUnit<'a> {
     audit: &'a PostgresAudit,
+    /// The tenant every write of the unit is for.
+    tenant: TenantId,
     st: RefCell<UnitState<'a>>,
 }
 
@@ -224,6 +226,11 @@ const CHAIN: &str = "attenuo_chain";
 impl<'a> PgUnit<'a> {
     fn store(&self) -> &'a PostgresLeaseStore {
         &self.audit.inner.store
+    }
+
+    /// The unit's tenant, as the statements name it.
+    fn t(&self) -> &str {
+        self.tenant.as_str()
     }
 
     /// Begin the transaction when it is not open: `BEGIN` and the fence.
@@ -488,11 +495,11 @@ impl Writer for PgUnit<'_> {
 
 impl ChangeUnit for PgUnit<'_> {
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
-        super::leases::register_issued_on(self, issued)
+        super::leases::register_issued_on(self, self.t(), issued)
     }
 
     fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
-        super::budgets::hop_limits_on(self, lease, limits)
+        super::budgets::hop_limits_on(self, self.t(), lease, limits)
     }
 
     fn renew(
@@ -501,7 +508,7 @@ impl ChangeUnit for PgUnit<'_> {
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        super::leases::renew_on(self, lease, new_expires_at, now)
+        super::leases::renew_on(self, self.t(), lease, new_expires_at, now)
     }
 
     fn revoke(
@@ -510,7 +517,7 @@ impl ChangeUnit for PgUnit<'_> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        super::leases::revoke_on(self, lease, reason, now)
+        super::leases::revoke_on(self, self.t(), lease, reason, now)
     }
 
     fn revoke_selected(
@@ -519,14 +526,15 @@ impl ChangeUnit for PgUnit<'_> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        super::leases::revoke_selected_on(self, selector, reason, now)
+        super::leases::revoke_selected_on(self, self.t(), selector, reason, now)
     }
 
     fn hold_run(&self, chain_id: &LeaseId) -> Result<(), AuditError> {
+        let t = self.t();
         self.step(|tx| {
             match tx.query_opt(
-                "SELECT 1 FROM leases WHERE id = $1 FOR UPDATE",
-                &[&chain_id.0],
+                "SELECT 1 FROM leases WHERE id = $1 AND tenant = $2 FOR UPDATE",
+                &[&chain_id.0, &t],
             )? {
                 Some(_) => Ok(End::Commit(())),
                 None => Err(AuditError::UnknownLease(chain_id.0.clone())),
@@ -535,7 +543,7 @@ impl ChangeUnit for PgUnit<'_> {
     }
 
     fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
-        super::leases::add_label_on(self, chain_id, label)
+        super::leases::add_label_on(self, self.t(), chain_id, label)
     }
 
     fn add_spans(
@@ -544,11 +552,12 @@ impl ChangeUnit for PgUnit<'_> {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        self.store().add_spans_on(self, chain_id, seq, spans)
+        self.store()
+            .add_spans_on(self, self.t(), chain_id, seq, spans)
     }
 
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
-        super::approvals::create_on(self, approval)
+        super::approvals::create_on(self, self.t(), approval)
     }
 
     fn decide_approval(
@@ -558,7 +567,7 @@ impl ChangeUnit for PgUnit<'_> {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        super::approvals::decide_on(self, id, grant, approver, now)
+        super::approvals::decide_on(self, self.t(), id, grant, approver, now)
     }
 
     fn take_approval(
@@ -570,7 +579,16 @@ impl ChangeUnit for PgUnit<'_> {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        super::approvals::take_on(self, chain_id, lease, call_hash, holder, decision_id, now)
+        super::approvals::take_on(
+            self,
+            self.t(),
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
     }
 
     fn take_approval_by_id(
@@ -585,6 +603,7 @@ impl ChangeUnit for PgUnit<'_> {
     ) -> Result<ApprovalTake, AuditError> {
         super::approvals::take_by_id_on(
             self,
+            self.t(),
             id,
             chain_id,
             lease,
@@ -596,7 +615,7 @@ impl ChangeUnit for PgUnit<'_> {
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
-        super::approvals::restore_on(self, id, decision_id)
+        super::approvals::restore_on(self, self.t(), id, decision_id)
     }
 
     fn charge_windowed(
@@ -609,12 +628,12 @@ impl ChangeUnit for PgUnit<'_> {
     ) -> Result<(ChargeOutcome, bool), AuditError> {
         // Never deferred: the records commit with the charge, synced.
         self.store()
-            .charge_on(self, decision_id, charges, windows, at)
+            .charge_on(self, &self.tenant, decision_id, charges, windows, at)
             .map(|o| (o, false))
     }
 
     fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
-        super::budgets::refund_on(self, decision_id, at)
+        super::budgets::refund_on(self, self.t(), decision_id, at)
     }
 
     fn chain(

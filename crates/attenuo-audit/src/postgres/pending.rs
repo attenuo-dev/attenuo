@@ -263,10 +263,10 @@ impl PendingRecordsIn for PostgresAudit {
         now: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.recorded(
             |tx| {
-                let n = super::leases::revoke_in(tx, lease, reason, now)?;
+                let n = super::leases::revoke_in(tx, t, lease, reason, now)?;
                 Ok((n, record(n), n > 0))
             },
             false,
@@ -282,10 +282,10 @@ impl PendingRecordsIn for PostgresAudit {
         now: OffsetDateTime,
         record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
     ) -> Result<Recorded<SelectorRevocation>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.recorded(
             |tx| {
-                let r = super::leases::revoke_selected_in(tx, selector, reason, now)?;
+                let r = super::leases::revoke_selected_in(tx, t, selector, reason, now)?;
                 let rec = record(&r);
                 let revoked = !r.revoked.is_empty();
                 Ok((r, rec, revoked))
@@ -302,12 +302,12 @@ impl PendingRecordsIn for PostgresAudit {
         at: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         let when = fmt_time(at)?;
         for _ in 0..2 {
             let mut retry = false;
             let out = self.recorded(
-                |tx| match super::budgets::refund_in(tx, decision_id, &when)? {
+                |tx| match super::budgets::refund_in(tx, t, decision_id, &when)? {
                     super::End::Commit(Some(n)) => Ok((n, record(n), false)),
                     super::End::Commit(None) | super::End::Rollback(_) => {
                         retry = true;
@@ -337,10 +337,10 @@ impl PendingRecordsIn for PostgresAudit {
         now: OffsetDateTime,
         record: &dyn Fn(&Approval) -> DecisionRecord,
     ) -> Result<Recorded<Approval>, AuditError> {
-        super::default_only(tenant)?;
+        let t = tenant.as_str();
         self.recorded(
             |tx| {
-                let a = super::approvals::decide_in(tx, id, true, approver, now)?;
+                let a = super::approvals::decide_in(tx, t, id, true, approver, now)?;
                 let rec = record(&a);
                 Ok((a, rec, false))
             },

@@ -395,13 +395,6 @@ pub trait Factory: Sync {
     fn has(&self, cap: Cap) -> bool {
         self.caps().contains(&cap)
     }
-
-    /// Whether the store keeps the rows of every tenant apart (the tenant column of
-    /// multi-tenancy plan PR 3). Postgres keeps the default tenant only, until plan PR 3b,
-    /// and refuses any other: `cases::tenants` checks the refusal there.
-    fn keeps_every_tenant(&self) -> bool {
-        true
-    }
 }
 
 impl<F: Factory + ?Sized> Factory for &F {
@@ -423,10 +416,6 @@ impl<F: Factory + ?Sized> Factory for &F {
 
     fn edit(&self, db: &Db, edit: Edit) {
         (**self).edit(db, edit);
-    }
-
-    fn keeps_every_tenant(&self) -> bool {
-        (**self).keeps_every_tenant()
     }
 }
 
@@ -457,10 +446,6 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn edit(&self, db: &Db, edit: Edit) {
         self.0.edit(db, edit);
-    }
-
-    fn keeps_every_tenant(&self) -> bool {
-        self.0.keeps_every_tenant()
     }
 }
 
@@ -836,10 +821,6 @@ mod pg {
 
         fn caps(&self) -> &'static [Cap] {
             POSTGRES_CAPS
-        }
-
-        fn keeps_every_tenant(&self) -> bool {
-            false
         }
 
         fn open_with(&self, opts: Options) -> Db {

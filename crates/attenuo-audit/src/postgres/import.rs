@@ -223,6 +223,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("expires_at", Text),
             ("revoked_at", OptText),
             ("revoke_reason", OptText),
+            ("tenant", Text),
         ],
         sqlite_order: "rowid",
         pg_order: "pos",
@@ -230,14 +231,19 @@ pub(crate) const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "lease_bindings",
-        columns: &[("id", Text), ("binding", Text)],
+        columns: &[("id", Text), ("binding", Text), ("tenant", Text)],
         sqlite_order: "id",
         pg_order: "id COLLATE \"C\"",
         overriding: false,
     },
     TableSpec {
         name: "lease_subjects",
-        columns: &[("id", Text), ("subject", Text), ("issuer", OptText)],
+        columns: &[
+            ("id", Text),
+            ("subject", Text),
+            ("issuer", OptText),
+            ("tenant", Text),
+        ],
         sqlite_order: "id",
         pg_order: "id COLLATE \"C\"",
         overriding: false,
@@ -249,6 +255,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("server", Text),
             ("chain_id", Text),
             ("bound_at", Text),
+            ("tenant", Text),
         ],
         sqlite_order: "rowid",
         pg_order: "pos",
@@ -256,21 +263,26 @@ pub(crate) const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "lease_resources",
-        columns: &[("id", Text), ("resources", Text)],
+        columns: &[("id", Text), ("resources", Text), ("tenant", Text)],
         sqlite_order: "id",
         pg_order: "id COLLATE \"C\"",
         overriding: false,
     },
     TableSpec {
         name: "lease_cnf",
-        columns: &[("id", Text), ("member", OptText), ("thumbprint", OptText)],
+        columns: &[
+            ("id", Text),
+            ("member", OptText),
+            ("thumbprint", OptText),
+            ("tenant", Text),
+        ],
         sqlite_order: "id",
         pg_order: "id COLLATE \"C\"",
         overriding: false,
     },
     TableSpec {
         name: "hop_limits",
-        columns: &[("lease", Text), ("limits", Text)],
+        columns: &[("lease", Text), ("limits", Text), ("tenant", Text)],
         sqlite_order: "lease",
         pg_order: "lease COLLATE \"C\"",
         overriding: false,
@@ -283,6 +295,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("decision_id", Text),
             ("seq", Int),
             ("at", Text),
+            ("tenant", Text),
         ],
         sqlite_order: "chain_id, source",
         pg_order: "chain_id COLLATE \"C\", source COLLATE \"C\"",
@@ -290,14 +303,19 @@ pub(crate) const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "run_spans",
-        columns: &[("chain_id", Text), ("hash", Blob), ("seq", Int)],
+        columns: &[
+            ("chain_id", Text),
+            ("hash", Blob),
+            ("seq", Int),
+            ("tenant", Text),
+        ],
         sqlite_order: "chain_id, hash, seq",
         pg_order: "chain_id COLLATE \"C\", hash, seq",
         overriding: false,
     },
     TableSpec {
         name: "run_span_counts",
-        columns: &[("chain_id", Text), ("spans", Int)],
+        columns: &[("chain_id", Text), ("spans", Int), ("tenant", Text)],
         sqlite_order: "chain_id",
         pg_order: "chain_id COLLATE \"C\"",
         overriding: false,
@@ -326,6 +344,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("untrusted_args", OptText),
             ("position", Int),
             ("x5t_s256", OptText),
+            ("tenant", Text),
         ],
         sqlite_order: "position",
         pg_order: "position",
@@ -340,6 +359,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("arg", Text),
             ("value", Text),
             ("used", Int),
+            ("tenant", Text),
         ],
         sqlite_order: "rowid",
         pg_order: "pos",
@@ -357,6 +377,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("amount", Int),
             ("at", Text),
             ("refunded_at", OptText),
+            ("tenant", Text),
         ],
         sqlite_order: "rowid",
         pg_order: "pos",
@@ -371,6 +392,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("tool", Text),
             ("measure", Text),
             ("used", Int),
+            ("tenant", Text),
         ],
         sqlite_order: "\"user\", window_kind, window_start, tool, measure",
         pg_order: "\"user\" COLLATE \"C\", window_kind COLLATE \"C\", window_start, \
@@ -389,6 +411,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("amount", Int),
             ("at", Text),
             ("refunded_at", OptText),
+            ("tenant", Text),
         ],
         sqlite_order: "rowid",
         pg_order: "pos",
@@ -830,13 +853,13 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
-/// sweep state empty; and the keys of `audit_meta` and `budget_meta`.
+/// sweep state of every tenant empty; and the keys of `audit_meta` and `budget_meta`.
 const MADE_BY_MIGRATION: &str = "SELECT \
      (SELECT seq = 0 AND entry_hash = $1 AND epoch = 0 FROM audit_head WHERE id = 1), \
      (SELECT epoch = 0 AND node_id IS NULL FROM cluster_epoch WHERE id = 1), \
      (SELECT epoch = 0 AND node_id IS NULL AND lease_until = '-infinity' \
          FROM cluster_lease WHERE id = 1), \
-     (SELECT cursor IS NULL AND sweep IS NULL FROM lease_prune_state WHERE id = 1), \
+     NOT EXISTS (SELECT 1 FROM lease_prune_state WHERE cursor IS NOT NULL OR sweep IS NOT NULL), \
      ARRAY(SELECT key FROM audit_meta ORDER BY key COLLATE \"C\")::text[], \
      ARRAY(SELECT key FROM budget_meta ORDER BY key COLLATE \"C\")::text[], \
      (SELECT value FROM audit_meta WHERE key = 'import_from_sqlite')";

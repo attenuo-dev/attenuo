@@ -20,11 +20,13 @@ use attenuo_audit::{
     AuditSink, ClusterStore, Durability, ExportSinkSpec, ExportStart, Fence, HopLimit,
     LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox,
     PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
-    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
+    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, TenantScoped, WriterFence,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
-use attenuo_core::{Charge, DecisionRecord, LeaseId, LimitKind, Limits, ToolCall, WindowKind};
+use attenuo_core::{
+    Charge, DecisionRecord, LeaseId, LimitKind, Limits, TenantId, ToolCall, WindowKind,
+};
 use attenuo_token::Issuer;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -497,6 +499,147 @@ fn a_pruned_store_round_trips() {
     refused(again, "not_empty");
 }
 
+/// A file with rows of a second tenant under the same names as the default tenant's (the same
+/// session digest and server, the same user's windows, the same tool's charges): every row
+/// is copied with its `tenant`, the digests match, and on Postgres each tenant's handle reads
+/// its own rows and not the other's (ADR-0039 section 7, plan PR 3b).
+#[test]
+fn another_tenant_keeps_its_rows_and_its_tenant() {
+    let Some((config, issuer, dir)) = setup("another_tenant_keeps_its_rows_and_its_tenant") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    let team = TenantId::parse("team-a").unwrap();
+    let session = "5e55101100000000000000000000000000000000000000000000000000000001";
+    let call = ToolCall::new("bank", "send_money", json!({"amount": 5}));
+    let windows = window_charges(
+        &user("alice"),
+        &call,
+        Some("amount"),
+        &WindowKind::ALL,
+        now(),
+    );
+    let theirs_approval = Approval {
+        id: "00000000-0000-4000-8000-0000000000aa".into(),
+        chain_id: id("a0"),
+        lease: id("a1"),
+        ..approval(1)
+    };
+    {
+        let raw = Arc::new(SqliteLeaseStore::open(&path).unwrap());
+        let a = TenantScoped::new(team.clone(), raw);
+        let exp = now() + Duration::hours(1);
+        a.register(&id("a0"), None, exp).unwrap();
+        a.register(&id("a1"), Some(&id("a0")), exp).unwrap();
+        a.bind(&id("a0"), "chain-digest-a0").unwrap();
+        a.record_originating_user(&id("a0"), "https://idp.example", "alice")
+            .unwrap();
+        a.record_resources(&id("a0"), &["https://api.example/".to_string()])
+            .unwrap();
+        a.record_cnf(&id("a0"), None).unwrap();
+        assert!(a
+            .record_session(session, "github", &id("a0"), now())
+            .unwrap());
+        a.add_label(
+            &id("a0"),
+            &RunLabel {
+                source: "github/read_file".into(),
+                decision_id: "d-label".into(),
+                seq: 5,
+                at: now(),
+            },
+        )
+        .unwrap();
+        a.add_spans(&id("a0"), 6, &[fp("shared value")]).unwrap();
+        a.record_hop_limits(&id("a1"), &[]).unwrap();
+        for n in 0..3 {
+            a.charge(&format!("d-{n}"), &[calls("a1", 30)], now())
+                .unwrap();
+        }
+        a.charge_windowed("d-w", &[], &windows, now(), false)
+            .unwrap();
+        a.create_approval(&theirs_approval).unwrap();
+    }
+    let target = Target::new(&config);
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().batch_rows(5),
+    )
+    .expect("import");
+    assert!(report.verify.ok);
+    // Every table with a `tenant` holds the second tenant's rows, as the file did.
+    for (table, n) in [
+        ("leases", 2),
+        ("lease_bindings", 1),
+        ("lease_subjects", 1),
+        ("lease_sessions", 1),
+        ("lease_resources", 1),
+        ("lease_cnf", 1),
+        ("hop_limits", 1),
+        ("run_labels", 1),
+        ("run_spans", 1),
+        ("run_span_counts", 1),
+        ("approvals", 1),
+        ("budget_counters", 1),
+        ("budget_charges", 3),
+    ] {
+        assert_eq!(
+            target.int(&format!(
+                "SELECT count(*) FROM {table} WHERE tenant = 'team-a'"
+            )),
+            n,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        target.int("SELECT count(*) FROM user_windows WHERE tenant = 'team-a'"),
+        target.int("SELECT count(*) FROM user_windows WHERE tenant = 'default'"),
+    );
+    assert!(target.int("SELECT count(*) FROM user_window_charges WHERE tenant = 'team-a'") > 0);
+
+    // Each tenant's handle reads its own rows only.
+    let fence = lead_for_tests(&target.config).unwrap();
+    let raw = Arc::new(PostgresLeaseStore::open(&target.config, &fence).unwrap());
+    let theirs = TenantScoped::new(team, raw.clone());
+    let mine = TenantScoped::new(TenantId::default_tenant(), raw);
+    let t = time::OffsetDateTime::now_utc();
+    assert!(theirs.is_active(&id("a0"), t).unwrap());
+    assert!(!mine.is_active(&id("a0"), t).unwrap());
+    assert!(!theirs.is_active(&id("r0"), t).unwrap());
+    assert_eq!(
+        theirs.binding(&id("a0")).unwrap().as_deref(),
+        Some("chain-digest-a0")
+    );
+    let chains = |s: &dyn RunState| -> Vec<String> {
+        s.sessions(session)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.chain_id.0)
+            .collect()
+    };
+    assert_eq!(chains(&theirs), ["a0"]);
+    assert_eq!(chains(&mine), ["r0"]);
+    assert_eq!(theirs.budget_used(&[calls("a1", 30)]).unwrap(), [3]);
+    assert_eq!(mine.budget_used(&[calls("a1", 30)]).unwrap(), [0]);
+    assert_eq!(
+        theirs.window_used(&windows).unwrap(),
+        mine.window_used(&windows).unwrap()
+    );
+    assert!(theirs.window_used(&windows).unwrap().iter().all(|&n| n > 0));
+    let ids = |s: &dyn ApprovalStore| -> Vec<String> {
+        s.approvals(None, None, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, a)| a.id)
+            .collect()
+    };
+    assert_eq!(ids(&theirs), std::slice::from_ref(&theirs_approval.id));
+    assert!(!ids(&mine).contains(&theirs_approval.id));
+    assert_eq!(ids(&mine).len(), 7);
+}
+
 /// A store that never pruned copies too: the verify starts at genesis.
 #[test]
 fn an_unpruned_store_round_trips() {
@@ -724,19 +867,20 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("PRAGMA user_version = 99"),
         "schema_version",
     );
-    // A row of a tenant other than the default one (schema 11, ADR-0039): the Postgres store
-    // keeps only the default tenant in this release, so the file is refused, with the table.
-    for (name, table) in [
-        ("tenant-lease.db", "leases"),
-        ("tenant-session.db", "lease_sessions"),
-        ("tenant-window.db", "user_windows"),
+    // A `tenant` that is not a tenant name (schema 11, ADR-0039): no server writes one, so
+    // the file is refused, with the table. A file with rows of another tenant copies
+    // (`another_tenant_keeps_its_rows_and_its_tenant`).
+    for (name, table, tenant) in [
+        ("tenant-lease.db", "leases", "Team A"),
+        ("tenant-session.db", "lease_sessions", ""),
+        ("tenant-window.db", "user_windows", "-x"),
     ] {
         let why = try_copy(
             name,
-            Some(&format!("UPDATE {table} SET tenant = 'team-a'")),
-            "other_tenant",
+            Some(&format!("UPDATE {table} SET tenant = '{tenant}'")),
+            "bad_value",
         );
-        assert!(why.contains(table), "{why}");
+        assert!(why.contains(table) && why.contains("tenant"), "{why}");
     }
     try_copy(
         "latched.db",
