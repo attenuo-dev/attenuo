@@ -871,25 +871,55 @@ async fn the_digests_name_each_loaded_tenant() {
     let disk = crate::cluster_status::on_disk(&state).await.unwrap();
     assert_eq!(disk.digests, memory);
 
-    // acme's policy changes and beta is broken, on disk only.
+    // acme's policy changes, gamma's policy no longer parses as Cedar, and beta names a file
+    // outside its directory, on disk only. The report digests bytes: acme and gamma have
+    // their new digests (nothing is validated, so gamma's bad policy is just bytes), and
+    // beta, whose files cannot be found through the path rule, is `unreadable` with why.
     f.file(
         "acme",
         "policy.cedar",
         "forbid(principal, action, resource);",
     );
-    f.write("beta", "[server]\nlisten = \"0.0.0.0:1\"\n");
+    f.file("gamma", "policy.cedar", POLICY);
+    f.write("gamma", "[policy]\npolicies_path = \"policy.cedar\"\n");
+    let state = {
+        // gamma joins with a valid policy first.
+        let (_, s) = server(&f);
+        s
+    };
+    let memory = crate::cluster_status::in_memory(&state);
+    f.file("gamma", "policy.cedar", "this is not cedar (");
+    f.write(
+        "beta",
+        "[policy]\npolicies_path = \"../acme/policy.cedar\"\n",
+    );
     let disk = crate::cluster_status::on_disk(&state).await.unwrap();
-    assert_eq!(memory.differing(&disk.digests), ["tenant:acme"]);
+    assert_eq!(
+        memory.differing(&disk.digests),
+        ["tenant:beta", "tenant:gamma"]
+    );
+    assert_eq!(
+        disk.digests.0["tenant:beta"],
+        crate::cluster_status::UNREADABLE
+    );
+    let why = &disk.tenant_errors["beta"];
+    assert!(why.contains("tenant `beta`"), "{why}");
+    assert!(!why.contains(&f.dir.display().to_string()), "{why}");
+    let gamma = &disk.digests.0["tenant:gamma"];
+    assert_ne!(gamma, crate::cluster_status::UNREADABLE);
+    assert_eq!(
+        gamma,
+        &spec::files_digest(&f.dir, &attenuo_core::TenantId::parse("gamma").unwrap()).unwrap()
+    );
 
-    // The takeover's reload puts acme's new files in force (beta keeps what it had).
+    // The report's digest of unchanged files is the load's: after the takeover's reload
+    // (which keeps beta's and gamma's old versions, refused) only those two differ.
+    f.file("gamma", "policy.cedar", POLICY);
     crate::takeover::reload_files(&state).await.unwrap();
     let after = crate::cluster_status::in_memory(&state);
-    assert_eq!(after, disk.digests);
-    assert_eq!(
-        state.tenants().others().entries["beta"]
-            .last_error
-            .as_deref()
-            .map(|e| e.contains("platform-only")),
-        Some(true)
-    );
+    let disk = crate::cluster_status::on_disk(&state).await.unwrap();
+    assert_eq!(after.differing(&disk.digests), ["tenant:beta"]);
+    assert!(state.tenants().others().entries["beta"]
+        .last_error
+        .is_some());
 }

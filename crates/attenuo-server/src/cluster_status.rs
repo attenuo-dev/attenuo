@@ -57,6 +57,10 @@ pub const TENANT_PREFIX: &str = "tenant:";
 /// `[server.tls]`).
 pub const NONE: &str = "none";
 
+/// The digest of a tenant whose files this node could not read for its report (the reason is
+/// in the report's `tenant_errors`). It differs from any digest, so it shows as drift.
+pub const UNREADABLE: &str = "unreadable";
+
 /// The digest of a set this node did not read (the keys of `[issuer.vault]`, between
 /// takeovers: reading them connects to Vault).
 pub const UNCHECKED: &str = "unchecked";
@@ -287,15 +291,25 @@ pub(crate) struct OnDisk {
     /// The SHA-256 of the certificate `[server.tls] cert_pem_path` holds now (hex), as a TLS
     /// reload would read it; `None` without `[server.tls]`. Reported, not compared.
     pub(crate) tls_certificate: Option<String>,
+    /// Each tenant whose files could not be read, with why (its digest is [`UNREADABLE`]).
+    pub(crate) tenant_errors: BTreeMap<String, String>,
 }
 
 impl OnDisk {
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "digests": self.digests.0,
             "combined": self.digests.combined(),
             "tls_certificate": self.tls_certificate,
-        })
+        });
+        if !self.tenant_errors.is_empty() {
+            v["tenant_errors"] = json!(self
+                .tenant_errors
+                .iter()
+                .map(|(n, e)| (n.clone(), json!({ "error": e })))
+                .collect::<serde_json::Map<_, _>>());
+        }
+        v
     }
 }
 
@@ -368,17 +382,24 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             .0;
         d.set("agents", agents_digest(&clients));
     }
-    // The tenants: as `POST /admin/tenants/reload` reads them, merged with what is in force
-    // (a tenant whose files it would refuse keeps what it had, so its digest is the one in
-    // memory).
+    // The tenants: the digest of each tenant directory's bytes (`tenant.toml` and the files
+    // it names, through the path rule), with nothing validated or built: this runs every few
+    // seconds. A tenant whose files cannot be read is `unreadable`, with why.
+    let mut tenant_errors = BTreeMap::new();
     if let Some(tenancy) = state.tenancy().cloned() {
-        let now = state.now();
-        let scan = state
-            .blocking(move |_| tenancy.scan(now))
+        let scrub = Arc::clone(&tenancy);
+        let found = state
+            .blocking(move |_| tenancy.files_digests())
             .await
             .map_err(|e| format!("tenants: {e}"))?;
-        let (next, _) = crate::tenancy::merge(&state.tenants().others(), scan, now);
-        d.set_tenants(&next);
+        d.0.retain(|k, _| !k.starts_with(TENANT_PREFIX));
+        for (name, digest) in found {
+            let digest = digest.unwrap_or_else(|e| {
+                tenant_errors.insert(name.clone(), crate::tenancy::admin::scrub(&scrub, &e));
+                UNREADABLE.to_owned()
+            });
+            d.set(&format!("{TENANT_PREFIX}{name}"), digest);
+        }
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
     // certificate is read, as a reload would, to report it and to find a file it would refuse.
@@ -394,6 +415,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         digests: d,
         keys,
         tls_certificate,
+        tenant_errors,
     })
 }
 
@@ -1523,7 +1545,12 @@ fn accept_value(
     leadership: &crate::cluster::Leadership,
     row: &attenuo_audit::InForceRecord,
 ) -> Option<String> {
-    let all_read = files.filter(|f| f.digests.0.values().all(|d| d != UNCHECKED));
+    let all_read = files.filter(|f| {
+        f.digests
+            .0
+            .values()
+            .all(|d| d != UNCHECKED && d != UNREADABLE)
+    });
     if let Some(f) = all_read {
         return Some(
             DigestOverride {
@@ -1765,6 +1792,7 @@ mod tests {
             digests: digests(&[("keys", keys), ("policies", "2")]),
             keys: None,
             tls_certificate: None,
+            tenant_errors: BTreeMap::new(),
         };
         let leadership = crate::cluster::Leadership::manual(None);
         let read = files("1");

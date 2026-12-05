@@ -107,46 +107,78 @@ impl Tenancy {
             caps: self.caps,
             now,
         };
+        let (ids, refused) = self.entries()?;
+        let mut out = Scan {
+            refused,
+            ..Scan::default()
+        };
+        for id in ids {
+            let loaded = spec::load(&self.directory, &id, &cx);
+            out.tenants.insert(id.as_str().to_owned(), loaded);
+        }
+        Ok(out)
+    }
+
+    /// The digest of each tenant directory's files as they are on disk now, by name
+    /// ([`spec::files_digest`]): bytes only, nothing validated or built. For the periodic
+    /// cluster report, which runs every few seconds. Entries that are not tenant directories
+    /// are left out.
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read.
+    pub fn files_digests(&self) -> Result<BTreeMap<String, Result<String, String>>, String> {
+        let (ids, _) = self.entries()?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let d = spec::files_digest(&self.directory, &id);
+                (id.as_str().to_owned(), d)
+            })
+            .collect())
+    }
+
+    /// The entries of the directory, in name order: the tenant names, and each entry that is
+    /// not a tenant directory with why. Names starting with `.` are left alone.
+    fn entries(&self) -> Result<(Vec<TenantId>, RefusedEntries), String> {
         let entries = std::fs::read_dir(&self.directory)
             .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
-        let mut out = Scan::default();
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
             names.push(entry.file_name());
         }
         names.sort();
+        let (mut ids, mut refused) = (Vec::new(), Vec::new());
         for raw in names {
             let shown = raw.to_string_lossy().into_owned();
             if shown.starts_with('.') {
                 continue;
             }
             let Some(name) = raw.to_str() else {
-                out.refused.push((
+                refused.push((
                     shown,
                     "the name is not UTF-8, so it is not a tenant name".into(),
                 ));
                 continue;
             };
-            let id = match TenantId::parse(name) {
-                Ok(id) => id,
-                Err(e) => {
-                    out.refused.push((
-                        shown,
-                        format!(
-                            "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
-                             directory is a tenant directory or starts with `.`"
-                        ),
-                    ));
-                    continue;
-                }
-            };
-            let loaded = spec::load(&self.directory, &id, &cx);
-            out.tenants.insert(id.as_str().to_owned(), loaded);
+            match TenantId::parse(name) {
+                Ok(id) => ids.push(id),
+                Err(e) => refused.push((
+                    shown,
+                    format!(
+                        "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
+                         directory is a tenant directory or starts with `.`"
+                    ),
+                )),
+            }
         }
-        Ok(out)
+        Ok((ids, refused))
     }
 }
+
+/// The entries of the tenants directory that are not tenant directories, each with why.
+type RefusedEntries = Vec<(String, String)>;
 
 /// One reading of the tenants directory.
 #[derive(Debug, Default)]

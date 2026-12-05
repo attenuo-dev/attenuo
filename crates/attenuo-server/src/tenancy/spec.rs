@@ -252,8 +252,35 @@ pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tenant
     load_inner(parent, id, cx).map_err(|e| format!("tenant `{id}`: {e}"))
 }
 
-fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    let mut dir = TenantDir::open(parent, id.clone())?;
+/// The digest of the tenant `id`'s files as they are on disk now, for the periodic cluster
+/// report: `tenant.toml` and every file it names, read through the path rule, as [`load`]
+/// digests them. Nothing else is checked and nothing is built (no policy engine, registry or
+/// client list), so it is cheap enough to run every few seconds. A file that a load would
+/// refuse for its content gives a digest all the same: the report compares bytes.
+///
+/// # Errors
+///
+/// When `tenant.toml` or a file it names cannot be found or read through the path rule, or
+/// `tenant.toml` does not parse; the text starts with ``tenant `<name>`:``.
+pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
+    let inner = || -> Result<String, String> {
+        let mut dir = TenantDir::open(parent, id.clone())?;
+        let (file_path, bytes, text) = read_tenant_file(&dir)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+            format!(
+                "{TENANT_FILE}: {}",
+                crate::config::toml_error_text(&text, &e)
+            )
+        })?;
+        let written = check_paths(&mut dir, &mut file)?;
+        Ok(digest(&digest_files(&dir, &file_path, &bytes, &written)?))
+    };
+    inner().map_err(|e| format!("tenant `{id}`: {e}"))
+}
+
+/// The tenant's `tenant.toml`: its path, bytes and text. Refused when it is a link, not a
+/// regular file, unreadable or not UTF-8.
+fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
     match std::fs::symlink_metadata(&file_path) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -270,6 +297,12 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         .map_err(|e| format!("{TENANT_FILE} {e}"))?;
     let text =
         String::from_utf8(bytes.clone()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
+    Ok((file_path, bytes, text))
+}
+
+fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
+    let mut dir = TenantDir::open(parent, id.clone())?;
+    let (file_path, bytes, text) = read_tenant_file(&dir)?;
     let table: toml::Table = text.parse().map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",

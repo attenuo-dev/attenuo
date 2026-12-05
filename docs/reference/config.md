@@ -1073,7 +1073,7 @@ Refused, with a message that names the tenant, the section and the rule:
 
 **URLs.** Every URL the file names is checked against `[tenancy] egress_allow` when the tenant loads: `[[idps]] jwks_url` (or the `issuer` whose discovery document is fetched), `jwks_url` and `tls_client_spiffe_bundle_url` of `[[agents]]` and `[[peps]]`, `jwks_url` and `spiffe_bundle_url` of `[[actor_trust]]`, `[[upstreams]] url`, `url` of `[approvals.notify]` and `[leases.notify]`, and `[[audit.export]] url`. A URL outside it refuses the tenant.
 
-**Digest.** A tenant's digest is a SHA-256 over its `tenant.toml` and every file it names, by name relative to the tenant's directory, in a stable order. `GET /admin/tenants` shows it with each file's own digest; a node in a cluster publishes it, and a takeover compares it as it compares the platform's files ([high availability](../guides/high-availability.md)).
+**Digest.** A tenant's digest is a SHA-256 over its `tenant.toml` and every file it names, by name relative to the tenant's directory, in a stable order. `GET /admin/tenants` shows it with each file's own digest; a node in a cluster publishes it (its periodic report digests the bytes on disk only, without validating them), and a takeover compares it as it compares the platform's files ([high availability](../guides/high-availability.md)).
 
 A tenant whose files are refused does not stop the others: it keeps what it had loaded (or stays absent), and the reason is shown in `GET /admin/tenants` (`last_error`).
 
