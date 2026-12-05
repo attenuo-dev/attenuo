@@ -705,3 +705,81 @@ fn the_audit_prune_sees_the_live_runs_of_every_tenant() {
     log.prune_through_expecting(20, None, &Default::default(), &limits(), &prune_record)
         .expect("no live run left");
 }
+
+/// The tables the store upserts (`Tx::upsert`), with each one's conflict target and the
+/// first column of its key, which holds `{k}` in [`TABLES`].
+const UPSERTED: &[(&str, &str, &str)] = &[
+    ("leases", "id", "id"),
+    ("hop_limits", "lease", "lease"),
+    ("run_labels", "chain_id, source", "chain_id"),
+    ("run_span_counts", "chain_id", "chain_id"),
+    ("budget_counters", "lease, cap, kind, arg, value", "lease"),
+    (
+        "user_windows",
+        "\"user\", window_kind, window_start, tool, measure",
+        "\"user\"",
+    ),
+    ("lease_prune_runs", "top", "top"),
+];
+
+/// A write under a key another tenant holds, in the two statements of the store's upsert,
+/// changes nothing and raises nothing, on every table the store upserts, so the store answers
+/// `HeldByOtherTenant` from the row counts whatever order Postgres checks things in. The
+/// single-statement shape it replaced, `ON CONFLICT ... DO UPDATE`, is refused by the policy
+/// (`42501`) as soon as its `WHERE` does not stop it first: shown here without the `WHERE`,
+/// which is the order Postgres 17 takes even with it.
+#[test]
+fn an_upsert_under_another_tenants_key_changes_nothing_and_raises_nothing() {
+    let Some(schema) =
+        ready("an_upsert_under_another_tenants_key_changes_nothing_and_raises_nothing")
+    else {
+        return;
+    };
+    let store = &schema.admin;
+    let a = As::Tenant("aa");
+    for (table, target, key) in UPSERTED {
+        store.execute_batch(&insert(table, "bb", "kb")).unwrap();
+        let before = all_rows(&schema, table);
+        let row_of_a = insert(table, "aa", "kb");
+        refused_by_policy(
+            changed(
+                store,
+                a,
+                &format!(
+                    "{row_of_a} ON CONFLICT ({target}) DO UPDATE SET tenant = excluded.tenant"
+                ),
+            ),
+            &format!("{table}: DO UPDATE on another tenant's row"),
+        );
+        assert_eq!(
+            changed(
+                store,
+                a,
+                &format!("{row_of_a} ON CONFLICT ({target}) DO NOTHING")
+            )
+            .unwrap(),
+            0,
+            "{table}: the insert"
+        );
+        assert_eq!(
+            changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = tenant WHERE {key} = 'kb' AND tenant = 'aa'")
+            )
+            .unwrap(),
+            0,
+            "{table}: the update"
+        );
+        assert_eq!(all_rows(&schema, table), before, "{table}");
+        let of_b = schema
+            .admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(&format!(
+                    "SELECT count(*) FROM {table} WHERE {key} = 'kb' AND tenant = 'bb'"
+                ))
+            })
+            .unwrap();
+        assert_eq!(of_b, 1, "{table}: B's row is B's");
+    }
+}

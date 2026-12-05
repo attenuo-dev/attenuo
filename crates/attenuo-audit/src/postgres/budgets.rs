@@ -179,17 +179,18 @@ fn charge_in(
         let after = big(w.after, "counter")?;
         let amount = big(w.amount, "charge")?;
         // Keyed by the lease id, unique in the whole store: a counter another tenant keeps
-        // is not updated, and the charge fails.
-        let n = tx.execute(
+        // is not updated, and the charge fails (`Tx::upsert`).
+        let done = tx.upsert(
             "INSERT INTO budget_counters (lease, cap, kind, arg, value, used, tenant) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (lease, cap, kind, arg, value) DO UPDATE SET used = excluded.used \
-             WHERE budget_counters.tenant = excluded.tenant",
+             ON CONFLICT (lease, cap, kind, arg, value) DO NOTHING",
+            "UPDATE budget_counters SET used = $6 WHERE lease = $1 AND cap = $2 AND kind = $3 \
+             AND arg = $4 AND value = $5 AND tenant = $7",
             &[
                 &key.lease, &key.cap, &key.kind, &key.arg, &key.value, &after, &t,
             ],
         )?;
-        if n == 0 {
+        if done == super::Upsert::NotMine {
             return Err(AuditError::HeldByOtherTenant(key.lease.clone()));
         }
         tx.execute(
@@ -213,13 +214,15 @@ fn charge_in(
         let after = big(after, "window counter")?;
         let amount = big(amount, "window charge")?;
         // The digest key holds the tenant for every tenant but the default, so a window of
-        // another tenant never has this key; should one have it, it is not updated.
-        let n = tx.execute(
+        // another tenant never has this key; should one have it, it is not updated
+        // (`Tx::upsert`).
+        let done = tx.upsert(
             "INSERT INTO user_windows \
              (\"user\", window_kind, window_start, tool, measure, used, tenant) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (\"user\", window_kind, window_start, tool, measure) \
-             DO UPDATE SET used = excluded.used WHERE user_windows.tenant = excluded.tenant",
+             ON CONFLICT (\"user\", window_kind, window_start, tool, measure) DO NOTHING",
+            "UPDATE user_windows SET used = $6 WHERE \"user\" = $1 AND window_kind = $2 \
+             AND window_start = $3 AND tool = $4 AND measure = $5 AND tenant = $7",
             &[
                 &key.user,
                 &key.kind,
@@ -230,7 +233,7 @@ fn charge_in(
                 &t,
             ],
         )?;
-        if n == 0 {
+        if done == super::Upsert::NotMine {
             return Err(AuditError::HeldByOtherTenant(key.user.clone()));
         }
         tx.execute(
@@ -371,16 +374,17 @@ pub(super) fn hop_limits_on(
     let t = tenant.as_str();
     let json = serde_json::to_string(limits)
         .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
-    // Keyed by the lease id, unique in the whole store: another tenant's row is not updated.
-    let n = w.run(tenant, |tx| {
-        tx.execute(
+    // Keyed by the lease id, unique in the whole store: another tenant's row is not updated
+    // (`Tx::upsert`).
+    let done = w.run(tenant, |tx| {
+        tx.upsert(
             "INSERT INTO hop_limits (lease, limits, tenant) VALUES ($1, $2, $3) \
-             ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
-             WHERE hop_limits.tenant = excluded.tenant",
+             ON CONFLICT (lease) DO NOTHING",
+            "UPDATE hop_limits SET limits = $2 WHERE lease = $1 AND tenant = $3",
             &[&lease.0, &json, &t],
         )
     })?;
-    if n == 0 {
+    if done == super::Upsert::NotMine {
         return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
     }
     Ok(())

@@ -300,6 +300,52 @@ fn every_postgres_statement_on_a_lease_store_table_names_the_tenant() {
     );
 }
 
+/// Whether `s` holds `ON CONFLICT ... DO UPDATE` (any case, any spacing).
+fn updates_on_conflict(s: &str) -> bool {
+    let words: Vec<String> = s
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    words.contains(&"conflict".to_string()) && words.windows(2).any(|w| w == ["do", "update"])
+}
+
+/// No statement of the Postgres store on a tenant table is an `INSERT ... ON CONFLICT ... DO
+/// UPDATE` (plan PR 4). Under row-level security such a statement checks the row it meets
+/// against the policy, and on some Postgres versions (17 in CI) before its own `WHERE`, so a
+/// row of another tenant raised `42501` where the store must answer `HeldByOtherTenant`.
+/// Every upsert there is `Tx::upsert`: `ON CONFLICT ... DO NOTHING`, then an `UPDATE` that
+/// names the tenant, neither of which meets a row the policy hides.
+#[test]
+fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
+    assert!(updates_on_conflict(
+        "INSERT INTO leases (id) VALUES ($1) on conflict (id)\n do  UPDATE SET x = 1"
+    ));
+    assert!(!updates_on_conflict(
+        "INSERT INTO leases (id) VALUES ($1) ON CONFLICT (id) DO NOTHING"
+    ));
+    assert!(!updates_on_conflict(
+        "UPDATE leases SET x = 1 WHERE tenant = $1"
+    ));
+    let files = postgres_sources();
+    let found = literals(&files, |s| names_table(s) && updates_on_conflict(s)).unwrap();
+    assert!(
+        found.is_empty(),
+        "upserts on tenant tables with DO UPDATE (use Tx::upsert): {found:?}"
+    );
+    // A floor, so that a scan that stops finding them fails: 7 upserts go through
+    // `Tx::upsert` when this was written, each with its insert and its update.
+    let nothing = literals(&files, |s| {
+        names_table(s) && s.to_ascii_lowercase().contains("do nothing")
+    })
+    .unwrap();
+    assert!(
+        nothing.len() >= 7,
+        "found only {} DO NOTHING inserts",
+        nothing.len()
+    );
+}
+
 /// The code of the Postgres store that names platform scope, the row-level security scope
 /// that reads every tenant's rows (ADR-0039 section 7; plan PR 4): `(file under crates, word,
 /// times, why)`. Comments and strings do not count. Anything else that names it fails

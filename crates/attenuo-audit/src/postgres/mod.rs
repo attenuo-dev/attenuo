@@ -830,6 +830,35 @@ impl Tx<'_> {
         self.conn.execute(sql, params, self.deadline)
     }
 
+    /// An upsert on a tenant table, as two statements so that no statement meets another
+    /// tenant's row through row-level security: `insert` ends `ON CONFLICT ... DO NOTHING`,
+    /// which checks the new row only; when it inserted nothing, `update` names the key and
+    /// the tenant in its `WHERE`, and a row this transaction cannot see is not updated (no
+    /// error). An `ON CONFLICT ... DO UPDATE` instead checks the existing row against the
+    /// policy, and on some Postgres versions before its own `WHERE`, so another tenant's row
+    /// raised `42501` there rather than changing nothing.
+    ///
+    /// [`Upsert::NotMine`] when neither changed a row: the key is taken by a row this tenant
+    /// does not hold (ids are unique in the whole store, so another tenant's), or `update`'s
+    /// own condition did not hold. A row deleted by another transaction between the two
+    /// statements is not mistaken for one: the insert is tried once more.
+    pub(crate) fn upsert(
+        &mut self,
+        insert: &'static str,
+        update: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Upsert, AuditError> {
+        for _ in 0..2 {
+            if self.execute(insert, params)? > 0 {
+                return Ok(Upsert::Inserted);
+            }
+            if self.execute(update, params)? > 0 {
+                return Ok(Upsert::Updated);
+            }
+        }
+        Ok(Upsert::NotMine)
+    }
+
     /// Simple-protocol statements without parameters (DDL).
     pub(crate) fn batch(&mut self, sql: &str) -> Result<(), AuditError> {
         self.conn.batch(sql, self.deadline)
@@ -906,6 +935,18 @@ fn jitter(attempt: u32) -> Duration {
     let mut b = [0u8; 1];
     let _ = ring::rand::SystemRandom::new().fill(&mut b);
     Duration::from_millis((5 + u64::from(b[0]) * 20 / 255) * u64::from(attempt))
+}
+
+/// What [`Tx::upsert`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upsert {
+    /// The row was new.
+    Inserted,
+    /// This tenant's row was updated.
+    Updated,
+    /// No row changed: the key is held by a row this tenant cannot see, or the update's own
+    /// condition did not hold.
+    NotMine,
 }
 
 /// How a write method's transaction ends.

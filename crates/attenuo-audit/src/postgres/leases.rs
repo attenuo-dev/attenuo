@@ -674,15 +674,15 @@ impl LeaseRegistryIn for PostgresLeaseStore {
             let path = register_locks(tx, t, lease, parent)?;
             refuse_revoked_ancestor(parent, &path)?;
             // Never clears a revocation. A lease id is unique in the whole store: when another
-            // tenant holds this one, the update does not apply (no row changes) and the
-            // registration is refused, so nothing of the other tenant's lease changes.
-            let n = tx.execute(
+            // tenant holds this one, nothing is inserted or updated and the registration is
+            // refused, so nothing of the other tenant's lease changes (`Tx::upsert`).
+            let done = tx.upsert(
                 "INSERT INTO leases (tenant, id, parent, expires_at) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (id) DO UPDATE SET parent = excluded.parent, \
-                 expires_at = excluded.expires_at WHERE leases.tenant = excluded.tenant",
+                 ON CONFLICT (id) DO NOTHING",
+                "UPDATE leases SET parent = $3, expires_at = $4 WHERE id = $2 AND tenant = $1",
                 &[&t, &lease.0, &parent_id, &expires],
             )?;
-            if n == 0 {
+            if done == super::Upsert::NotMine {
                 return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
             }
             Ok(())
@@ -904,13 +904,13 @@ pub(super) fn add_label_on(
         let seq = i64::try_from(label.seq)
             .map_err(|_| AuditError::Storage(format!("label seq {} out of range", label.seq)))?;
         // One row per source: the label with the smallest seq wins. A row of another tenant
-        // under this run's id is never updated.
-        tx.execute(
+        // under this run's id is never updated (`Tx::upsert`); the run is this tenant's
+        // (`known` above), so there is none.
+        tx.upsert(
             "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (chain_id, source) DO UPDATE SET \
-               decision_id = excluded.decision_id, seq = excluded.seq, at = excluded.at \
-             WHERE excluded.seq < run_labels.seq AND run_labels.tenant = excluded.tenant",
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain_id, source) DO NOTHING",
+            "UPDATE run_labels SET decision_id = $3, seq = $4, at = $5 \
+             WHERE chain_id = $1 AND source = $2 AND tenant = $6 AND $4 < seq",
             &[
                 &chain_id.0,
                 &label.source,
@@ -1034,13 +1034,13 @@ impl PostgresLeaseStore {
             let now = super::big(total - deleted + inserted, "span count")?;
             // Keyed by the run's id, unique in the whole store: a count another tenant keeps
             // under it is not changed, and the write is refused (rolled back whole).
-            let n = tx.execute(
+            let done = tx.upsert(
                 "INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ($1, $2, $3) \
-                 ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans \
-                 WHERE run_span_counts.tenant = excluded.tenant",
+                 ON CONFLICT (chain_id) DO NOTHING",
+                "UPDATE run_span_counts SET spans = $2 WHERE chain_id = $1 AND tenant = $3",
                 &[&chain_id.0, &now, &t],
             )?;
-            if n == 0 {
+            if done == super::Upsert::NotMine {
                 return Err(AuditError::HeldByOtherTenant(chain_id.0.clone()));
             }
             Ok(())
@@ -1638,12 +1638,13 @@ impl PostgresLeaseStore {
                 let top = new_top.as_ref().map(|n| n.0.as_str());
                 let parent = s.top_parent().map(|p| p.0.as_str());
                 // A top is a lease id, and ids are unique across tenants: the row is this
-                // tenant's or new. The `WHERE` keeps another tenant's row as it is all the same.
-                tx.execute(
+                // tenant's or new. Another tenant's row is kept as it is all the same
+                // (`Tx::upsert`).
+                tx.upsert(
                     "INSERT INTO lease_prune_runs (tenant, top, top_parent, deleting, tainted) \
-                     VALUES ($4, $1, $2, $3, false) ON CONFLICT (top) DO UPDATE SET \
-                     top_parent = excluded.top_parent, deleting = excluded.deleting, \
-                     tainted = false WHERE lease_prune_runs.tenant = excluded.tenant",
+                     VALUES ($4, $1, $2, $3, false) ON CONFLICT (top) DO NOTHING",
+                    "UPDATE lease_prune_runs SET top_parent = $2, deleting = $3, tainted = false \
+                     WHERE top = $1 AND tenant = $4",
                     &[&top, &parent, &s.deleting(), &t],
                 )?;
             }
