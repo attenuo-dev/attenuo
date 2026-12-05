@@ -42,6 +42,7 @@ pub mod postgres;
 mod prune;
 pub mod query;
 pub mod replay;
+pub mod scoped;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
@@ -96,6 +97,7 @@ pub use prune::{
 };
 pub use query::{EntryFilter, Order};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
+pub use scoped::TenantScoped;
 pub use shipped::{
     checkpoint_sha256, cross_check, cross_check_anchors, parse_shipped, parse_shipped_anchors,
     AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
@@ -131,6 +133,6 @@ pub use sqlite::{CommitFault, WalRound, WalTimings};
 pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use store::{
     ApprovalStore, LeaseRegistry, LeaseStore, LeaseTree, NodeMarker, NoticeOutbox, RunLimits,
-    RunState, ServerStore, StoreRetention,
+    RunState, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
 pub use window::{window_prunable, WindowPrune};
