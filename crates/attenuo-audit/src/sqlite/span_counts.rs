@@ -49,48 +49,56 @@ use serde::{Deserialize, Serialize};
 use crate::error::AuditError;
 
 /// The run's count, by its primary key.
-pub(crate) const READ_COUNT: &str = "SELECT spans FROM run_span_counts WHERE chain_id = ?1";
+pub(crate) const READ_COUNT: &str =
+    "SELECT spans FROM run_span_counts WHERE chain_id = ?1 AND tenant = ?2";
 
 /// Whether the run has any index row (asked when it has no count row).
-pub(crate) const HAS_ROWS: &str = "SELECT EXISTS (SELECT 1 FROM run_spans WHERE chain_id = ?1)";
+pub(crate) const HAS_ROWS: &str =
+    "SELECT EXISTS (SELECT 1 FROM run_spans WHERE chain_id = ?1 AND tenant = ?2)";
 
 /// The run's rows, counted.
-pub(crate) const RECOUNT: &str = "SELECT COUNT(*) FROM run_spans WHERE chain_id = ?1";
+pub(crate) const RECOUNT: &str =
+    "SELECT COUNT(*) FROM run_spans WHERE chain_id = ?1 AND tenant = ?2";
 
 /// The run's results oldest first, with their sizes: read only as far as an eviction goes.
 pub(crate) const OLDEST_RESULTS: &str =
-    "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq ORDER BY seq";
+    "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 AND tenant = ?2 \
+     GROUP BY seq ORDER BY seq";
 
 /// One result's rows, deleted (an eviction, or the seq being added again).
-pub(crate) const DELETE_RESULT: &str = "DELETE FROM run_spans WHERE chain_id = ?1 AND seq = ?2";
+pub(crate) const DELETE_RESULT: &str =
+    "DELETE FROM run_spans WHERE chain_id = ?1 AND seq = ?2 AND tenant = ?3";
 
 /// One row of the new result.
 pub(crate) const INSERT_SPAN: &str =
-    "INSERT OR IGNORE INTO run_spans (chain_id, hash, seq) VALUES (?1, ?2, ?3)";
+    "INSERT OR IGNORE INTO run_spans (chain_id, hash, seq, tenant) VALUES (?1, ?2, ?3, ?4)";
 
 /// The count of a run that still has rows.
 pub(crate) const WRITE_COUNT: &str =
-    "INSERT INTO run_span_counts (chain_id, spans) VALUES (?1, ?2) \
-     ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans";
+    "INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES (?1, ?2, ?3) \
+     ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans \
+     WHERE run_span_counts.tenant = excluded.tenant";
 
 /// The count of a run that has none left.
-pub(crate) const DELETE_COUNT: &str = "DELETE FROM run_span_counts WHERE chain_id = ?1";
+pub(crate) const DELETE_COUNT: &str =
+    "DELETE FROM run_span_counts WHERE chain_id = ?1 AND tenant = ?2";
 
 /// Every run whose count differs from its rows, the runs with rows and no count and the counts
 /// with no rows included: `(chain_id, counted rows, recorded count, count rows that hold no
 /// valid count)`. A count that is not a positive integer (a file edited by hand with its
 /// checks off) is read as 0 and counted as invalid, never as an error.
 const MISMATCHES: &str =
-    "SELECT CAST(chain_id AS TEXT), SUM(counted), SUM(recorded), SUM(bad) FROM ( \
-         SELECT chain_id, COUNT(*) AS counted, 0 AS recorded, 0 AS bad FROM run_spans \
-         GROUP BY chain_id \
-         UNION ALL SELECT chain_id, 0, \
+    "SELECT CAST(tenant AS TEXT), CAST(chain_id AS TEXT), SUM(counted), SUM(recorded), SUM(bad) \
+     FROM ( \
+         SELECT tenant, chain_id, COUNT(*) AS counted, 0 AS recorded, 0 AS bad FROM run_spans \
+         WHERE ?1 IS NULL OR tenant = ?1 GROUP BY tenant, chain_id \
+         UNION ALL SELECT tenant, chain_id, 0, \
              CASE WHEN typeof(spans) = 'integer' AND spans > 0 THEN spans ELSE 0 END, \
              CASE WHEN typeof(spans) = 'integer' AND spans > 0 AND typeof(chain_id) = 'text' \
                  THEN 0 ELSE 1 END \
-         FROM run_span_counts \
-     ) GROUP BY CAST(chain_id AS TEXT) HAVING SUM(counted) != SUM(recorded) OR SUM(bad) > 0 \
-     ORDER BY 1";
+         FROM run_span_counts WHERE ?1 IS NULL OR tenant = ?1 \
+     ) GROUP BY CAST(tenant AS TEXT), CAST(chain_id AS TEXT) \
+     HAVING SUM(counted) != SUM(recorded) OR SUM(bad) > 0 ORDER BY 2, 1";
 
 /// Count rows a repair deletes before it writes the right counts: one whose key is not text
 /// (the writes look a run up by its text id) or whose count is not a positive integer.
@@ -133,10 +141,14 @@ pub(crate) enum Recorded {
 }
 
 /// The recorded count of `chain_id`.
-pub(crate) fn read_count(conn: &Connection, chain_id: &str) -> Result<Recorded, AuditError> {
+pub(crate) fn read_count(
+    conn: &Connection,
+    t: &str,
+    chain_id: &str,
+) -> Result<Recorded, AuditError> {
     let v: Option<rusqlite::types::Value> = conn
         .prepare_cached(READ_COUNT)?
-        .query_row(params![chain_id], |r| r.get(0))
+        .query_row(params![chain_id, t], |r| r.get(0))
         .optional()?;
     Ok(match v {
         None => Recorded::Absent,
@@ -146,30 +158,35 @@ pub(crate) fn read_count(conn: &Connection, chain_id: &str) -> Result<Recorded, 
 }
 
 /// Whether `chain_id` has any row in `run_spans`.
-pub(crate) fn has_rows(conn: &Connection, chain_id: &str) -> Result<bool, AuditError> {
+pub(crate) fn has_rows(conn: &Connection, t: &str, chain_id: &str) -> Result<bool, AuditError> {
     Ok(conn
         .prepare_cached(HAS_ROWS)?
-        .query_row(params![chain_id], |r| r.get(0))?)
+        .query_row(params![chain_id, t], |r| r.get(0))?)
 }
 
 /// The rows of `chain_id` in `run_spans`, counted.
-pub(crate) fn recount(conn: &Connection, chain_id: &str) -> Result<u64, AuditError> {
+pub(crate) fn recount(conn: &Connection, t: &str, chain_id: &str) -> Result<u64, AuditError> {
     let n: i64 = conn
         .prepare_cached(RECOUNT)?
-        .query_row(params![chain_id], |r| r.get(0))?;
+        .query_row(params![chain_id, t], |r| r.get(0))?;
     non_negative(n, "a row count")
 }
 
 /// Record `spans` as the count of `chain_id`: its row, or no row at zero.
-pub(crate) fn write_count(conn: &Connection, chain_id: &str, spans: u64) -> Result<(), AuditError> {
+pub(crate) fn write_count(
+    conn: &Connection,
+    t: &str,
+    chain_id: &str,
+    spans: u64,
+) -> Result<(), AuditError> {
     if spans == 0 {
         conn.prepare_cached(DELETE_COUNT)?
-            .execute(params![chain_id])?;
+            .execute(params![chain_id, t])?;
     } else {
         let n = i64::try_from(spans)
             .map_err(|_| AuditError::Storage(format!("span count {spans} out of range")))?;
         conn.prepare_cached(WRITE_COUNT)?
-            .execute(params![chain_id, n])?;
+            .execute(params![chain_id, n, t])?;
     }
     Ok(())
 }
@@ -181,25 +198,32 @@ pub(crate) fn write_count(conn: &Connection, chain_id: &str, spans: u64) -> Resu
 ///
 /// A store fault (a missing `run_span_counts` table is one). A wrong or unreadable count is a
 /// mismatch, never an error.
-pub(crate) fn mismatches(conn: &Connection) -> Result<Vec<SpanCountMismatch>, AuditError> {
+pub(crate) fn mismatches(
+    conn: &Connection,
+    tenant: Option<&str>,
+) -> Result<Vec<(String, SpanCountMismatch)>, AuditError> {
     let mut stmt = conn.prepare(MISMATCHES)?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map([tenant], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
+            r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (chain_id, counted, recorded, bad) = row?;
-        out.push(SpanCountMismatch {
-            counted: non_negative(counted, "a row count")?,
-            recorded: u64::try_from(recorded).unwrap_or_default(),
-            recorded_unreadable: bad > 0,
-            chain_id,
-        });
+        let (t, chain_id, counted, recorded, bad) = row?;
+        out.push((
+            t,
+            SpanCountMismatch {
+                counted: non_negative(counted, "a row count")?,
+                recorded: u64::try_from(recorded).unwrap_or_default(),
+                recorded_unreadable: bad > 0,
+                chain_id,
+            },
+        ));
     }
     Ok(out)
 }
@@ -233,7 +257,14 @@ pub(crate) fn check_at_open(conn: &Connection) -> Result<OpenCheck, AuditError> 
     Ok(OpenCheck {
         table_missing: !table,
         trigger_missing: !trigger,
-        wrong: if table { mismatches(conn)? } else { Vec::new() },
+        wrong: if table {
+            mismatches(conn, None)?
+                .into_iter()
+                .map(|(_, m)| m)
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -251,11 +282,12 @@ pub(crate) fn repair_at_open(conn: &mut Connection) -> Result<Vec<SpanCountMisma
     if found.table_missing || found.trigger_missing {
         super::migrations::restore_span_counts(&tx, found.table_missing, found.trigger_missing)?;
     }
-    let wrong = mismatches(&tx)?;
+    let wrong = mismatches(&tx, None)?;
     tx.execute(DELETE_INVALID, [])?;
-    for m in &wrong {
-        write_count(&tx, &m.chain_id, m.counted)?;
+    for (t, m) in &wrong {
+        write_count(&tx, t, &m.chain_id, m.counted)?;
     }
+    let wrong: Vec<SpanCountMismatch> = wrong.into_iter().map(|(_, m)| m).collect();
     tx.commit()?;
     if found.table_missing {
         tracing::error!(

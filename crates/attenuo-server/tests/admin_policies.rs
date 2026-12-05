@@ -3,6 +3,7 @@
 //! (what the loaded policies say about a call, without leases or audit), driven over HTTP
 //! against a real server with real tokens.
 
+use attenuo_audit::LeaseRegistry;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -446,7 +447,10 @@ async fn dry_run_writes_no_audit_counts_no_decision_and_skips_revoked_leases() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .is_active(&LeaseId::new(&root.lease), OffsetDateTime::now_utc())
         .unwrap());
     let az = h

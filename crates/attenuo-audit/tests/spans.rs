@@ -5,10 +5,11 @@
 
 mod common;
 
-use attenuo_audit::{LeaseStore, RunState, SqliteLeaseStore};
+use attenuo_audit::{RunState, SqliteLeaseStore};
 use attenuo_core::fingerprint::{fingerprints, Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use common::t0;
+use common::TestStore;
 use serde_json::json;
 use time::Duration;
 
@@ -16,7 +17,7 @@ fn fp(text: &str) -> Fingerprint {
     Fingerprint::of(FingerprintKind::Leaf, text)
 }
 
-fn run(store: &dyn LeaseStore, id: &str) -> LeaseId {
+fn run(store: &dyn TestStore, id: &str) -> LeaseId {
     let lease = LeaseId::new(id);
     store
         .register(&lease, None, t0() + Duration::hours(1))

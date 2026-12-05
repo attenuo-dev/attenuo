@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use attenuo_core::limits::MAX_LIMIT;
-use attenuo_core::{Charge, LeaseId, LimitKind, WindowCharge};
+use attenuo_core::{Charge, LeaseId, LimitKind, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use super::{big, fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Writer};
@@ -22,7 +22,7 @@ use crate::budget::{
 };
 use crate::error::AuditError;
 use crate::lease::{run_state_prunable, LeasePrune, RunStatePrune, SessionPrune};
-use crate::store::{RunLimits, StoreRetention};
+use crate::store::{RunLimitsIn, StoreRetention};
 use crate::window::{plan_windows, WindowKey, WindowPrune};
 
 /// An advisory lock key: its kind and parts.
@@ -537,8 +537,9 @@ impl PostgresLeaseStore {
     }
 }
 
-impl RunLimits for PostgresLeaseStore {
-    fn budget_used(&self, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
+impl RunLimitsIn for PostgresLeaseStore {
+    fn budget_used(&self, tenant: &TenantId, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
+        super::default_only(tenant)?;
         let keys = charges
             .iter()
             .map(|c| self.value_key.counter(c))
@@ -549,10 +550,12 @@ impl RunLimits for PostgresLeaseStore {
 
     fn charge(
         &self,
+        tenant: &TenantId,
         decision_id: &str,
         charges: &[Charge],
         at: OffsetDateTime,
     ) -> Result<ChargeOutcome, AuditError> {
+        super::default_only(tenant)?;
         self.charge_with(decision_id, charges, &[], at)
     }
 
@@ -560,19 +563,32 @@ impl RunLimits for PostgresLeaseStore {
     /// server's), and there is no file to share a sync with.
     fn charge_sync_deferred(
         &self,
+        tenant: &TenantId,
         decision_id: &str,
         charges: &[Charge],
         at: OffsetDateTime,
     ) -> Result<(ChargeOutcome, bool), AuditError> {
+        super::default_only(tenant)?;
         self.charge_with(decision_id, charges, &[], at)
             .map(|o| (o, false))
     }
 
-    fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
+    fn refund(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<u64, AuditError> {
+        super::default_only(tenant)?;
         refund_on(self, decision_id, at)
     }
 
-    fn window_used(&self, windows: &[WindowCharge]) -> Result<Vec<u64>, AuditError> {
+    fn window_used(
+        &self,
+        tenant: &TenantId,
+        windows: &[WindowCharge],
+    ) -> Result<Vec<u64>, AuditError> {
+        super::default_only(tenant)?;
         let keys = windows
             .iter()
             .map(|w| self.user_key.key(w))
@@ -582,21 +598,34 @@ impl RunLimits for PostgresLeaseStore {
 
     fn charge_windowed(
         &self,
+        tenant: &TenantId,
         decision_id: &str,
         charges: &[Charge],
         windows: &[WindowCharge],
         at: OffsetDateTime,
         _defer: bool,
     ) -> Result<(ChargeOutcome, bool), AuditError> {
+        super::default_only(tenant)?;
         self.charge_with(decision_id, charges, windows, at)
             .map(|o| (o, false))
     }
 
-    fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
+    fn record_hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        limits: &[HopLimit],
+    ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         hop_limits_on(self, lease, limits)
     }
 
-    fn hop_limits(&self, lease: &LeaseId) -> Result<Option<Vec<HopLimit>>, AuditError> {
+    fn hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<Vec<HopLimit>>, AuditError> {
+        super::default_only(tenant)?;
         let json: Option<String> = self.fenced_snapshot(|tx| {
             tx.query_opt(
                 "SELECT limits FROM hop_limits WHERE lease = $1",
@@ -612,7 +641,12 @@ impl RunLimits for PostgresLeaseStore {
         .transpose()
     }
 
-    fn budget_summary(&self, lease: &LeaseId) -> Result<Vec<CounterSummary>, AuditError> {
+    fn budget_summary(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Vec<CounterSummary>, AuditError> {
+        super::default_only(tenant)?;
         let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT cap, kind, arg, value, used FROM budget_counters WHERE lease = $1",
@@ -841,37 +875,45 @@ impl PostgresLeaseStore {
 impl StoreRetention for PostgresLeaseStore {
     fn prune_sessions(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<SessionPrune, AuditError> {
+        super::default_only(tenant)?;
         self.prune_sessions_pass(now, retention, max_rows)
     }
 
     fn prune_leases(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<LeasePrune, AuditError> {
+        super::default_only(tenant)?;
         self.prune_leases_pass(now, retention, max_rows)
     }
 
     fn prune_run_state(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<RunStatePrune, AuditError> {
+        super::default_only(tenant)?;
         self.prune_run_state_pass(now, retention, max_rows)
     }
 
     fn prune_user_windows(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<WindowPrune, AuditError> {
+        super::default_only(tenant)?;
         self.prune_windows_pass(now, retention, max_rows)
     }
 }

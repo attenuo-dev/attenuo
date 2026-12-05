@@ -3,11 +3,11 @@
 //! decisions used (SR-62). Moved here from `tests/budgets.rs`, unchanged but for the store
 //! they open.
 
-use attenuo_audit::{AuditError, ChargeOutcome, LeaseStore};
+use attenuo_audit::{AuditError, ChargeOutcome};
 use attenuo_core::{Charge, LeaseId, LimitKind};
 
 use crate::common::t0;
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 fn charge(hop: usize, lease: &str, kind: LimitKind, amount: u64, max: u64) -> Charge {
@@ -208,7 +208,7 @@ pub fn refund_restores_what_one_decision_charged_once(f: &dyn Factory) {
 /// one call add up, and a refund takes the decision's values back so they count as new again.
 pub fn distinct_counts_new_values_once_and_refunds_them(f: &dyn Factory) {
     for (name, store) in stores(f) {
-        let count = |s: &dyn LeaseStore| s.budget_used(&[distinct_count("root", 2)]).unwrap()[0];
+        let count = |s: &dyn Leases| s.budget_used(&[distinct_count("root", 2)]).unwrap()[0];
         assert_eq!(
             charged(
                 store
@@ -324,7 +324,7 @@ pub fn distinct_counts_new_values_once_and_refunds_them(f: &dyn Factory) {
 /// reached it), refunding both frees it.
 pub fn a_distinct_refund_keeps_a_value_a_later_call_used_sr62(f: &dyn Factory) {
     for (name, store) in stores(f) {
-        let count = |s: &dyn LeaseStore| s.budget_used(&[distinct_count("root", 1)]).unwrap()[0];
+        let count = |s: &dyn Leases| s.budget_used(&[distinct_count("root", 1)]).unwrap()[0];
         let x = || [distinct("root", "x.example", 1)];
         let y = || [distinct("root", "y.example", 1)];
         assert_eq!(charged(store.charge("a", &x(), t0()).unwrap()), vec![1]);

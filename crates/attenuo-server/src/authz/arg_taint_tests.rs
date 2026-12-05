@@ -3,7 +3,7 @@
 //! named in `context.untrusted_args` and in the record.
 
 use super::*;
-use attenuo_audit::{ApprovalStore, AuditSink, LeaseStore};
+use attenuo_audit::{ApprovalStore, AuditSink, TenantLeaseStore};
 use attenuo_audit::{MemoryAudit, MemoryLeaseStore, SqliteLeaseStore};
 use attenuo_core::fingerprint::{fingerprints, pinned_arguments};
 use attenuo_core::{AgentId, ArgConstraint, Capability, CapabilitySet, OriginatingUser};
@@ -26,11 +26,15 @@ forbid(principal, action, resource)
 when { resource.destructive && context.args_contain_untrusted && !context.approval.present };
 "#;
 
-fn pipeline(leases: Arc<dyn LeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
+fn pipeline(leases: Arc<dyn TenantLeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
     pipeline_with(leases, audit, POLICY)
 }
 
-fn pipeline_with(leases: Arc<dyn LeaseStore>, audit: Arc<dyn AuditSink>, policy: &str) -> Pipeline {
+fn pipeline_with(
+    leases: Arc<dyn TenantLeaseStore>,
+    audit: Arc<dyn AuditSink>,
+    policy: &str,
+) -> Pipeline {
     let catalog = ToolCatalog::new()
         .with("mail", "read", ToolAttrs::new().readonly(true))
         .with(
@@ -49,7 +53,7 @@ fn pipeline_with(leases: Arc<dyn LeaseStore>, audit: Arc<dyn AuditSink>, policy:
 }
 
 /// A run whose `send` capability pins `cc` to Bob's address (so every `send` must carry it).
-fn chain(leases: &dyn LeaseStore, now: OffsetDateTime) -> DelegationChain {
+fn chain(leases: &dyn TenantLeaseStore, now: OffsetDateTime) -> DelegationChain {
     leases
         .register(&LeaseId::new("run"), None, now + Duration::hours(1))
         .unwrap();

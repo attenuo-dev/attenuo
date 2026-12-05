@@ -9,14 +9,15 @@ mod common;
 
 use std::sync::{Arc, Barrier};
 
-use attenuo_audit::{ChargeOutcome, LeaseStore, MemoryLeaseStore, RunLimits, SqliteLeaseStore};
+use attenuo_audit::{ChargeOutcome, MemoryLeaseStore, RunLimits, SqliteLeaseStore};
 use attenuo_core::limits::{usage_charges, MAX_LIMIT};
 use attenuo_core::{Charge, LeaseId, LimitKind, ToolCall};
 use common::t0;
+use common::TestStore;
 use serde_json::json;
 use time::Duration;
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -112,7 +113,7 @@ fn concurrent_siblings_cannot_overspend_parent() {
     }
     // The same through one store shared by threads (the server's case).
     for (name, store) in stores() {
-        let store: Arc<dyn LeaseStore> = Arc::from(store);
+        let store: Arc<dyn TestStore> = Arc::from(store);
         let barrier = Arc::new(Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|i| {
@@ -269,7 +270,7 @@ fn distinct_count(lease: &str, max: u64) -> Charge {
 #[test]
 fn concurrent_new_values_cannot_overspend_distinct() {
     for (name, store) in stores() {
-        let store: Arc<dyn LeaseStore> = Arc::from(store);
+        let store: Arc<dyn TestStore> = Arc::from(store);
         let barrier = Arc::new(Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|i| {
@@ -387,7 +388,7 @@ fn a_refund_after_a_wide_list_charge_frees_only_unshared_values_sr62() {
     let v = |range: std::ops::Range<usize>| -> Vec<String> {
         range.map(|i| format!("v{i}.example")).collect()
     };
-    let counts = |s: &dyn LeaseStore| {
+    let counts = |s: &dyn TestStore| {
         s.budget_used(&[distinct_count("root", max), distinct_count("helper", max)])
             .unwrap()
     };

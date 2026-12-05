@@ -7,6 +7,7 @@
 
 mod common;
 
+use attenuo_audit::LeaseRegistry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -319,7 +320,10 @@ async fn a_run_without_a_recorded_issuer_shows_no_windows() {
     assert!(allowed(&h.pay(&run.token, 30).await));
     let old = attenuo_core::LeaseId::new("lease-from-before-v4");
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(
             &old,
             None,
@@ -327,7 +331,10 @@ async fn a_run_without_a_recorded_issuer_shows_no_windows() {
         )
         .unwrap();
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .record_subject(&old, "alice")
         .unwrap();
     let (status, tree) = h.tree(&old.0, Some(ADMIN)).await;

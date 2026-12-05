@@ -10,8 +10,8 @@
 
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalTake, Approver, AuditEntry, AuditError,
-    ChainOptions, ChargeOutcome, Holder, HopLimit, IssuedLease, LeaseSelector, LeaseStore,
-    RecordedChanges, RunLabel,
+    ChainOptions, ChargeOutcome, Holder, HopLimit, IssuedLease, LeaseSelector, RecordedChanges,
+    RunLabel,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{Charge, DecisionRecord, LeaseId, LimitKind, Limits};
@@ -20,7 +20,7 @@ use time::Duration;
 
 use crate::cases::signed_log::{fill_signed, head, signed};
 use crate::common::{chain, record, t0};
-use crate::factory::{Cap, Factory};
+use crate::factory::{Cap, Factory, Leases};
 use crate::support::revocation;
 
 fn id(s: &str) -> LeaseId {
@@ -92,7 +92,7 @@ fn hop_limits() -> Vec<HopLimit> {
     }]
 }
 
-fn setup(leases: &dyn LeaseStore) {
+fn setup(leases: &dyn Leases) {
     let exp = t0() + Duration::hours(1);
     leases.register(&id("l1"), None, exp).unwrap();
     leases.register(&id("l2"), Some(&id("l1")), exp).unwrap();

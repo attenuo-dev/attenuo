@@ -992,7 +992,10 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
 mod tests {
     use super::*;
 
-    /// The Postgres list has one step for every version of the SQLite list, and no other.
+    /// The Postgres list has one step for every version of the SQLite list, and no other,
+    /// except SQLite's migration 11 (the `tenant` column), which the Postgres store owes in
+    /// PR 3b of the multi-tenancy plan: until then it keeps the default tenant only and refuses
+    /// any other (`default_only`). When PR 3b adds its step 11, the lists are equal again.
     #[test]
     fn both_lists_have_the_same_versions() {
         let sqlite: Vec<u32> = crate::sqlite::MIGRATIONS
@@ -1000,8 +1003,15 @@ mod tests {
             .map(|m| m.version)
             .collect();
         let postgres: Vec<u32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(sqlite, postgres);
-        assert_eq!(POSTGRES_SCHEMA_VERSION, crate::SCHEMA_VERSION);
+        let owed = [11];
+        let expected: Vec<u32> = sqlite
+            .iter()
+            .copied()
+            .filter(|v| !owed.contains(v))
+            .collect();
+        assert_eq!(postgres, expected);
+        assert_eq!(crate::SCHEMA_VERSION, 11);
+        assert_eq!(POSTGRES_SCHEMA_VERSION, 10);
         for m in MIGRATIONS {
             assert!(!m.description.is_empty());
             assert!(m.compatible_from <= m.version);

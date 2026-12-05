@@ -56,7 +56,7 @@
 //!   rows); `tests/postgres/audit_age.rs` runs it with a small cap.
 
 use attenuo_audit::{
-    AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
+    AuditError, ExportProgress, ExportSinkSpec, ExportStart, ReplayOutcome, RunLabel,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
@@ -64,13 +64,13 @@ use time::Duration;
 
 use crate::cases::leases::{known, prune_until_deleting, wide_run, RETAIN};
 use crate::common::{record, t0};
-use crate::factory::{Factory, Memory, Sqlite};
+use crate::factory::{Factory, Leases, Memory, Sqlite};
 use crate::postgres::factory_or_skip;
 
 /// A seq past `i64::MAX`, which an `INTEGER` column cannot hold.
 const HUGE: u64 = i64::MAX as u64 + 1;
 
-fn run(s: &dyn LeaseStore, lease: &str) -> LeaseId {
+fn run(s: &dyn Leases, lease: &str) -> LeaseId {
     let id = LeaseId::new(lease);
     s.register(&id, None, t0() + Duration::hours(1)).unwrap();
     id

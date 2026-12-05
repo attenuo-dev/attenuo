@@ -5,7 +5,7 @@ use attenuo_audit::{
     AuditEntry, AuditError, Durability, LeaseRegistry, MemoryAudit, MemoryLeaseStore, SqliteAudit,
     SqliteLeaseStore, VerifyReport,
 };
-use attenuo_audit::{AuditSink, LeaseStore};
+use attenuo_audit::{AuditSink, TenantLeaseStore};
 use attenuo_core::limits::{
     REASON_BUDGET_ERROR, REASON_BUDGET_EXHAUSTED, REASON_LIMIT_ARG_INVALID,
 };
@@ -68,7 +68,7 @@ fn chain(limits: Limits, now: OffsetDateTime) -> DelegationChain {
     .unwrap()
 }
 
-fn pipeline(leases: Arc<dyn LeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
+fn pipeline(leases: Arc<dyn TenantLeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
     let engine = PolicyEngineBuilder::new()
         .with_catalog(attenuo_policy::ToolCatalog::new().with(
             "bank",

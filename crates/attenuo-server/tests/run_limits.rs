@@ -6,6 +6,7 @@
 
 mod common;
 
+use attenuo_audit::RunLimits;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1054,7 +1055,10 @@ async fn dry_run_with_a_stated_budget_refuses_as_the_live_run_does() {
     let lease = attenuo_core::LeaseId::new(fresh.lease.clone());
     assert!(h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .budget_summary(&lease)
         .unwrap()
         .is_empty());

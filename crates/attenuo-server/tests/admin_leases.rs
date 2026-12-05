@@ -4,6 +4,7 @@
 
 mod common;
 
+use attenuo_audit::{LeaseRegistry, LeaseTree};
 use std::sync::Arc;
 
 use attenuo_core::LeaseId;
@@ -132,7 +133,15 @@ impl Harness {
     fn rows(&self, leases: &[&str]) -> Vec<Option<attenuo_audit::lease::LeaseRow>> {
         leases
             .iter()
-            .map(|l| self.state.unscoped_leases().get(&LeaseId::new(*l)).unwrap())
+            .map(|l| {
+                self.state
+                    .tenants()
+                    .default_tenant()
+                    .stores
+                    .leases
+                    .get(&LeaseId::new(*l))
+                    .unwrap()
+            })
             .collect()
     }
 }
@@ -339,7 +348,10 @@ async fn a_lease_without_an_issuance_record_has_null_issuance_fields() {
     let root = h.mint_root("planner").await;
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(
             &LeaseId::new("orphan"),
             Some(&LeaseId::new(&root.lease)),
@@ -419,7 +431,10 @@ async fn a_lease_registered_before_subjects_has_a_null_subject() {
     let root = h.mint_root("planner").await;
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(
             &LeaseId::new("legacy-child"),
             Some(&LeaseId::new(&root.lease)),
@@ -427,7 +442,10 @@ async fn a_lease_registered_before_subjects_has_a_null_subject() {
         )
         .unwrap();
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(&LeaseId::new("legacy-root"), None, exp)
         .unwrap();
 

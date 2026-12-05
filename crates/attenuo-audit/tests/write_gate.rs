@@ -12,11 +12,11 @@ use std::sync::{mpsc, Arc, Barrier};
 use std::time::Duration;
 
 use attenuo_audit::{
-    AuditSink, ChargeOutcome, Durability, LeaseStore, MemoryAudit, MemoryLeaseStore, RunLabel,
-    RunLimits, SqliteAudit, SqliteLeaseStore, DEFAULT_WAL_CHECKPOINT_INTERVAL,
+    AuditSink, ChargeOutcome, Durability, MemoryAudit, MemoryLeaseStore, RunLabel, RunLimits,
+    SqliteAudit, SqliteLeaseStore, DEFAULT_WAL_CHECKPOINT_INTERVAL,
 };
 use attenuo_core::{Charge, Decision, LeaseId, LimitKind};
-use common::{chain, record_for, t0};
+use common::{chain, record_for, t0, TestStore};
 
 const THREADS: usize = 8;
 const CALLS: usize = 60;
@@ -77,7 +77,7 @@ fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static)
 /// `sum` charge on odd threads, a plain `calls` charge on even ones), the decision append
 /// (synced after a deferred charge), and a run label on every third call; plus a lease
 /// renewal now and then and the lease check in between.
-fn hammer(audit: Arc<dyn AuditSink>, leases: Arc<dyn LeaseStore>) {
+fn hammer(audit: Arc<dyn AuditSink>, leases: Arc<dyn TestStore>) {
     let at = t0() + time::Duration::hours(1);
     leases.register(&LeaseId::new("l1"), None, at).unwrap();
     leases

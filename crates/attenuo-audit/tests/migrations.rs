@@ -155,6 +155,10 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 /// `a_version_1_file_keeps_its_approvals_in_order` checks value for value.
 const FILLED_COLUMNS: &[(&str, &str)] = &[("approvals", "position")];
 
+/// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
+/// `default`, from the column's default, on every lease-store table.
+const DEFAULT_TENANT_TEXT: &str = "t:64656661756c74";
+
 /// Every row of `before` is still in `after`, value for value: every table of `before` is
 /// still there, its columns first and in order, any added column NULL in the old rows (set,
 /// for the columns of [`FILLED_COLUMNS`]). Rows written after the open may be added.
@@ -172,10 +176,18 @@ fn assert_rows_kept(
             .iter()
             .map(|r| {
                 let vals: Vec<&str> = r.split('|').collect();
-                let added_ok = vals[cols.len()..]
-                    .iter()
-                    .zip(&now_cols[cols.len()..])
-                    .all(|(v, c)| (*v == "NULL") != filled(c));
+                let added_ok =
+                    vals[cols.len()..]
+                        .iter()
+                        .zip(&now_cols[cols.len()..])
+                        .all(|(v, c)| {
+                            if c == "tenant" {
+                                // Migration 11: every old row is the default tenant's.
+                                *v == DEFAULT_TENANT_TEXT
+                            } else {
+                                (*v == "NULL") != filled(c)
+                            }
+                        });
                 (vals[..cols.len()].join("|"), added_ok)
             })
             .collect();
@@ -584,14 +596,24 @@ fn version_1_copy(source: &Path, path: &Path) {
     );
 }
 
-/// Take `lease_subjects` back to its shape before migration 4: no `issuer` column.
+/// Take the lease-store tables back to their shape before migration 11: no `tenant` column,
+/// and `lease_sessions` keyed by `(session, server)`. Does nothing on a file without it.
+fn without_tenant(conn: &Connection) {
+    attenuo_audit::sqlite::undo_tenant_column(conn).unwrap();
+}
+
+/// Take `lease_subjects` back to its shape before migration 4: no `issuer` column (and the
+/// tables before migration 11, [`without_tenant`]).
 fn without_subject_issuer(conn: &Connection) {
+    without_tenant(conn);
     conn.execute_batch("ALTER TABLE lease_subjects DROP COLUMN issuer;")
         .unwrap();
 }
 
-/// Take `approvals` back to its shape before migration 6: no `x5t_s256` column.
+/// Take `approvals` back to its shape before migration 6: no `x5t_s256` column (and the
+/// tables before migration 11, [`without_tenant`]).
 fn without_approval_certificate(conn: &Connection) {
+    without_tenant(conn);
     conn.execute_batch("ALTER TABLE approvals DROP COLUMN x5t_s256;")
         .unwrap();
 }
@@ -746,9 +768,9 @@ fn a_version_2_file_gains_the_replay_table() {
         // migration 4's column, without migration 5's table, without migration 6's column and
         // without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
             "DROP TABLE used_credentials; DROP TABLE audit_anchors; \
-             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 2;",
+             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 2;"),
         )
         .unwrap();
         without_subject_issuer(&conn);
@@ -782,9 +804,14 @@ fn a_version_2_file_gains_the_replay_table() {
     assert_eq!(
         after["lease_subjects"],
         (
-            vec!["id".into(), "subject".into(), "issuer".into()],
+            vec![
+                "id".into(),
+                "subject".into(),
+                "issuer".into(),
+                "tenant".into()
+            ],
             vec![format!(
-                "t:{}|t:{}|NULL",
+                "t:{}|t:{}|NULL|{DEFAULT_TENANT_TEXT}",
                 hex::encode("l1"),
                 hex::encode("alice")
             )]
@@ -871,11 +898,15 @@ fn a_version_3_file_gains_the_subject_issuer() {
             "{table} is untouched"
         );
     }
-    assert_eq!(after["lease_subjects"].0, ["id", "subject", "issuer"]);
+    assert_eq!(
+        after["lease_subjects"].0,
+        ["id", "subject", "issuer", "tenant"]
+    );
+    let issuer_unset = format!("|NULL|{DEFAULT_TENANT_TEXT}");
     assert!(after["lease_subjects"]
         .1
         .iter()
-        .all(|r| r.ends_with("|NULL")));
+        .all(|r| r.ends_with(&issuer_unset)));
     assert_eq!(head(&path), head_before);
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
     assert!(report.ok, "{report:?}");
@@ -927,9 +958,9 @@ fn a_version_4_file_gains_the_anchor_table() {
         // Version 4 is the current schema without migration 5's table, migration 6's column
         // and the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
             "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
-             PRAGMA user_version = 4;",
+             PRAGMA user_version = 4;"),
         )
         .unwrap();
         without_approval_certificate(&conn);
@@ -1038,8 +1069,10 @@ fn a_version_5_file_gains_the_approval_certificate() {
             "{table} is untouched"
         );
     }
-    assert_eq!(after["approvals"].0.last().unwrap(), "x5t_s256");
-    assert!(after["approvals"].1.iter().all(|r| r.ends_with("|NULL")));
+    let cols = &after["approvals"].0;
+    assert_eq!(&cols[cols.len() - 2..], ["x5t_s256", "tenant"]);
+    let unbound = format!("|NULL|{DEFAULT_TENANT_TEXT}");
+    assert!(after["approvals"].1.iter().all(|r| r.ends_with(&unbound)));
     assert_eq!(head(&path), head_before);
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
     assert!(report.ok, "{report:?}");
@@ -1125,8 +1158,8 @@ fn a_version_6_file_gains_the_lease_resources() {
     {
         // Version 6 is the current schema without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 6;",
+        conn.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 6;"),
         )
         .unwrap();
     }
@@ -1196,8 +1229,8 @@ fn a_version_7_file_gains_the_lease_cnf() {
     {
         // Version 7 is the current schema without migration 8's table.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 7;",
+        conn.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
+            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 7;"),
         )
         .unwrap();
     }
@@ -1279,7 +1312,7 @@ fn a_version_8_file_gains_the_export_cursors() {
     }
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 8;")
+        conn.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +"DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 8;"))
             .unwrap();
     }
     assert!(!objects(&path).iter().any(|o| o == "audit_export_cursors"));
@@ -1346,8 +1379,9 @@ fn a_version_9_file_gains_the_span_counts() {
         // Version 9 is the current schema without migration 10's table and trigger.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
-             PRAGMA user_version = 9;",
+            &(attenuo_audit::sqlite::undo_tenant_column_sql()
+                + "DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
+             PRAGMA user_version = 9;"),
         )
         .unwrap();
     }
@@ -1367,13 +1401,20 @@ fn a_version_9_file_gains_the_span_counts() {
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     for (table, content) in &rows {
-        assert_eq!(&after[table], content, "{table} is untouched");
+        assert_eq!(
+            &kept_columns(&after[table], content),
+            content,
+            "{table} is untouched"
+        );
     }
     // The migration's own fill, read before the lease store opens (whose repair at open would
     // write the same counts, with errors logged).
     let filled = vec![
-        format!("t:{}|i:{MAX_SPANS_PER_RUN}", hex::encode("l1")),
-        format!("t:{}|i:3", hex::encode("r2")),
+        format!(
+            "t:{}|i:{MAX_SPANS_PER_RUN}|{DEFAULT_TENANT_TEXT}",
+            hex::encode("l1")
+        ),
+        format!("t:{}|i:3|{DEFAULT_TENANT_TEXT}", hex::encode("r2")),
     ];
     assert_eq!(after["run_span_counts"].1, filled);
     // Then the lease store: the file is current and its counts right, so it repairs nothing
@@ -1638,8 +1679,8 @@ fn a_lease_file_from_before_the_approval_columns_is_adopted() {
     assert_rows_kept(&rows, &after);
     let approval_cols = &after["approvals"].0;
     assert_eq!(
-        &approval_cols[approval_cols.len() - 4..],
-        ["jkt", "untrusted_args", "position", "x5t_s256"]
+        &approval_cols[approval_cols.len() - 5..],
+        ["jkt", "untrusted_args", "position", "x5t_s256", "tenant"]
     );
     assert_eq!(objects(&path), current_objects());
     assert_eq!(
@@ -1858,4 +1899,248 @@ fn an_empty_pre_versioning_log_records_the_current_entry_hash() {
         )
         .unwrap();
     assert_eq!(v, ENTRY_HASH_VERSION);
+}
+
+// --- migration 11: the tenant column ----------------------------------------------------------
+
+/// Everything of the default tenant that the stores answer about the leases of
+/// [`write_tenant_rows`], read through the store (the scoped traits answer for the default
+/// tenant in a test build).
+fn tenant_answers(store: &SqliteLeaseStore) -> String {
+    use attenuo_audit::{LeaseTree, RunLimits};
+    let (l1, l2) = (id("l1"), id("l2"));
+    let charge = calls_charge("l1");
+    format!(
+        "{:?} {:?} {:?}",
+        (
+            store.check_all(&[&l1, &l2], t0()).unwrap(),
+            store.binding(&l1).unwrap(),
+            store.subjects(&[&l1, &l2]).unwrap(),
+            store.originating_user(&l2).unwrap(),
+            store.sessions(SESSION).unwrap(),
+            store.labels(&l1).unwrap(),
+        ),
+        (
+            store.approval(&approval(1).id).unwrap(),
+            store.approvals(None, None, None, 10).unwrap(),
+            store.budget_used(std::slice::from_ref(&charge)).unwrap(),
+            store.window_used(&user_windows()).unwrap(),
+            store.hop_limits(&l2).unwrap(),
+            store.budget_summary(&l1).unwrap(),
+        ),
+        (
+            LeaseTree::get(store, &l2).unwrap(),
+            store.subtree(&l1, 10).unwrap(),
+            store.find_spans(&l1, &[span("s-1"), span("s-2")]).unwrap(),
+            store.span_count_mismatches().unwrap(),
+        )
+    )
+}
+
+fn span(s: &str) -> attenuo_core::fingerprint::Fingerprint {
+    attenuo_core::fingerprint::Fingerprint::of(attenuo_core::fingerprint::FingerprintKind::Leaf, s)
+}
+
+fn calls_charge(lease: &str) -> attenuo_core::Charge {
+    attenuo_core::Charge {
+        hop: 0,
+        cap: 0,
+        lease: id(lease),
+        kind: attenuo_core::LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max: 10,
+        usage: false,
+    }
+}
+
+fn user_windows() -> Vec<attenuo_core::WindowCharge> {
+    attenuo_core::windows::window_charges(
+        &common::user("alice"),
+        &attenuo_core::ToolCall::new("bank", "send_money", json!({"amount": 7})),
+        Some("amount"),
+        &attenuo_core::WindowKind::ALL,
+        t0(),
+    )
+}
+
+/// [`write_leases`], and a row in every other table migration 11 gives the column to.
+fn write_tenant_rows(store: &SqliteLeaseStore) {
+    use attenuo_audit::RunLimits;
+    write_leases(store);
+    store
+        .record_originating_user(&id("l2"), "https://idp.example", "alice")
+        .unwrap();
+    store
+        .record_resources(&id("l2"), &["https://api.example/".to_string()])
+        .unwrap();
+    store.record_cnf(&id("l2"), None).unwrap();
+    store
+        .add_label(
+            &id("l1"),
+            &attenuo_audit::RunLabel {
+                source: "github/read_web".into(),
+                decision_id: "d-label".into(),
+                seq: 1,
+                at: t0(),
+            },
+        )
+        .unwrap();
+    store
+        .add_spans(&id("l1"), 3, &[span("s-1"), span("s-2")])
+        .unwrap();
+    store
+        .charge_windowed("d-1", &[calls_charge("l1")], &user_windows(), t0(), false)
+        .unwrap();
+    store
+        .record_hop_limits(
+            &id("l2"),
+            &[attenuo_audit::HopLimit {
+                cap: 0,
+                server: "github".into(),
+                tool: "create_issue".into(),
+                limits: attenuo_core::Limits::default().with_calls(3),
+            }],
+        )
+        .unwrap();
+}
+
+/// A version 10 file (the current schema taken back before migration 11, from rows the
+/// current code wrote) is migrated: every row of the lease-store tables is the default
+/// tenant's, no row is otherwise changed, the store answers as it did before, and the
+/// per-user window digests are the ones stored (the windows keep counting).
+#[test]
+fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v10.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        tenant_answers(&store)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        without_tenant(&conn);
+        conn.pragma_update(None, "user_version", 10).unwrap();
+    }
+    let rows = dump(&path);
+    let windows_before = rows["user_windows"].clone();
+    assert_eq!(
+        rows["lease_sessions"].0,
+        ["session", "server", "chain_id", "bound_at"]
+    );
+    let head_before = head(&path);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(store.schema().migrated_from, Some(10));
+    assert_eq!(objects(&path), current_objects());
+    let after = dump(&path);
+    // Every old row kept, its `tenant` the text `default` (assert_rows_kept checks it).
+    assert_rows_kept(&rows, &after);
+    for table in [
+        "leases",
+        "lease_bindings",
+        "lease_subjects",
+        "lease_resources",
+        "lease_cnf",
+        "hop_limits",
+        "run_labels",
+        "run_spans",
+        "run_span_counts",
+        "approvals",
+        "budget_counters",
+        "budget_charges",
+        "user_windows",
+        "user_window_charges",
+        "lease_sessions",
+    ] {
+        let (cols, table_rows) = &after[table];
+        assert_eq!(cols.last().map(String::as_str), Some("tenant"), "{table}");
+        assert!(!table_rows.is_empty(), "{table} has a row to migrate");
+        assert!(
+            table_rows.iter().all(|r| r.ends_with(DEFAULT_TENANT_TEXT)),
+            "{table}: every row is the default tenant's"
+        );
+    }
+    // The window digests stay as stored: the default tenant digests `[issuer, subject]`.
+    assert_eq!(
+        kept_columns(&after["user_windows"], &windows_before),
+        windows_before
+    );
+    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(head(&path), head_before);
+    // A binary of version 10 refuses the file now: its version is newer than it knows.
+    assert_eq!(user_version(&path), 11);
+}
+
+/// Frames the WAL holds now, read on another connection.
+fn wal_frames(path: &Path) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(1))
+        .unwrap()
+}
+
+/// A version 10 file with `n` rows in the big lease-store tables (leases, subjects, bindings,
+/// approvals, run-limit charges), and a fixed handful in `lease_sessions` and `run_spans`,
+/// checkpointed, so that its WAL is empty.
+fn v10_file_with(path: &Path, n: usize) {
+    {
+        let store = SqliteLeaseStore::open(path).unwrap();
+        write_tenant_rows(&store);
+    }
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n})
+         INSERT INTO leases (id, parent, expires_at)
+             SELECT 'bulk-' || i, NULL, '2030-01-01T00:00:00Z' FROM k;
+         INSERT INTO lease_subjects (id, subject) SELECT id, 'subject-' || id FROM leases
+             WHERE id LIKE 'bulk-%';
+         INSERT INTO lease_bindings (id, binding) SELECT id, 'binding-of-' || id FROM leases
+             WHERE id LIKE 'bulk-%';
+         INSERT INTO budget_charges (decision_id, lease, cap, kind, arg, value, amount, at)
+             SELECT 'd-' || id, id, 0, 'calls', '', '', 1, '2026-10-22T21:00:00Z' FROM leases
+             WHERE id LIKE 'bulk-%';"
+    ))
+    .unwrap();
+    without_tenant(&conn);
+    conn.pragma_update(None, "user_version", 10).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+}
+
+/// ADR-0039 fact 1, on SQLite: migration 11 adds the column without rewriting a table. The
+/// WAL frames the open writes (the migration and nothing else: the store is otherwise idle)
+/// are the same for a file with twenty times the rows in the big tables; a migration that
+/// wrote every row would write frames in proportion. `lease_sessions` (rebuilt for its new
+/// key) and the span index (its index made again) are kept the same size in both files: those
+/// two are rewritten, by design, and are bounded by retention.
+#[test]
+fn migration_11_rewrites_no_big_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = |n: usize| {
+        let path = dir.path().join(format!("rows-{n}.sqlite"));
+        v10_file_with(&path, n);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        assert_eq!(store.schema().migrated_from, Some(10));
+        let frames = wal_frames(&path);
+        drop(store);
+        (size, frames)
+    };
+    let (small_size, small) = frames(500);
+    let (big_size, big) = frames(10_000);
+    assert!(
+        big_size > 5 * small_size,
+        "the big file holds far more pages: {small_size} and {big_size} bytes"
+    );
+    assert!(small > 0, "the migration writes the schema change");
+    assert!(
+        big <= small + 4,
+        "the frames written stay flat as rows grow: {small} for 500 rows, {big} for 10000"
+    );
 }

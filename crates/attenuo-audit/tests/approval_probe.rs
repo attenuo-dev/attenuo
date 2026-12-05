@@ -10,10 +10,10 @@ use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, Durability, LeaseRegistry,
-    LeaseStore, SqliteLeaseStore,
+    SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
-use common::{chain, t0};
+use common::{chain, t0, TestStore};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
@@ -73,7 +73,7 @@ fn approver() -> Approver {
 }
 
 /// A granted approval `n` for `call_hash`, usable for two minutes after t0.
-fn granted(store: &dyn LeaseStore, n: usize, call_hash: &str) -> Approval {
+fn granted(store: &dyn TestStore, n: usize, call_hash: &str) -> Approval {
     let (a, created) = store
         .create_approval(&pending(n, call_hash, Duration::seconds(120)))
         .unwrap();
@@ -83,7 +83,7 @@ fn granted(store: &dyn LeaseStore, n: usize, call_hash: &str) -> Approval {
         .unwrap()
 }
 
-fn take(store: &dyn LeaseStore, hash: &str, decision: &str, now: OffsetDateTime) -> bool {
+fn take(store: &dyn TestStore, hash: &str, decision: &str, now: OffsetDateTime) -> bool {
     store
         .take_approval(
             &id("l1"),

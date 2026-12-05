@@ -14,9 +14,9 @@ use attenuo_core::limits::{
 };
 use attenuo_core::{
     chain_id_of, ApprovalInfo, BudgetCharge, Charge, Decision, DecisionRecord, DelegationChain,
-    LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultInfo, ToolCall,
-    UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED, REASON_APPROVAL_HOLDER_REQUIRED,
-    REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
+    LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultInfo, TenantId,
+    ToolCall, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
+    REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
 };
 use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
@@ -138,6 +138,10 @@ pub struct Pipeline {
     /// budget figures, from reading those figures to charging them (SR-55). See
     /// `Pipeline::run_guard`.
     run_locks: Box<[Mutex<()>]>,
+    /// The tenant whose stores the pipeline holds ([`Pipeline::with_tenant`]): the run and
+    /// user lock stripes are hashed with it, so two tenants' runs of one id, or users of one
+    /// issuer and subject, do not share a lock by name.
+    tenant: TenantId,
     /// The same for every run of one originating user, for calls that keep a per-user window
     /// (run limits phase 3), taken after the run's lock. See `Pipeline::run_guard`.
     user_locks: Box<[Mutex<()>]>,
@@ -227,6 +231,18 @@ const RUN_LOCK_STRIPES: usize = 64;
 #[cfg(test)]
 pub(super) const RUN_LOCK_STRIPES_FOR_TESTS: usize = RUN_LOCK_STRIPES;
 
+/// The stripe of a run's lock: SHA-256 of the chain id, and for a tenant other than the
+/// default one of `tenant`, a NUL byte and the chain id (the default tenant keeps the stripe it
+/// had before tenants). In process only.
+pub(super) fn run_stripe(tenant: &TenantId, chain_id: &str, stripes: usize) -> usize {
+    let digest = if tenant.is_default() {
+        attenuo_core::digest::sha256_bytes(chain_id.as_bytes())
+    } else {
+        attenuo_core::digest::sha256_bytes(format!("{}\0{chain_id}", tenant.as_str()).as_bytes())
+    };
+    usize::from_str_radix(&digest[..8], 16).unwrap_or(0) % stripes.max(1)
+}
+
 impl Pipeline {
     /// A pipeline over this policy, lease store and audit log, with the default approval TTL and
     /// no approval-token verifier or approval notifier (see the `with_*` methods). When the lease
@@ -242,7 +258,7 @@ impl Pipeline {
             (Some(a), Some(b)) if a == b
         );
         let recorded: Arc<dyn RecordedChanges> =
-            Arc::new(TwoStep::over_sink(leases.clone(), audit.clone()));
+            Arc::new(TwoStep::over_tenant(leases.clone(), audit.clone()));
         Self {
             charge_sync_on_append,
             policy,
@@ -257,6 +273,7 @@ impl Pipeline {
             decline_block: time::Duration::ZERO,
             approval_verifier: None,
             run_locks: (0..RUN_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            tenant: TenantId::default_tenant(),
             user_locks: (0..USER_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             approval_notifier: None,
             subject_digest: None,
@@ -330,8 +347,7 @@ impl Pipeline {
             return None;
         }
         let chain_id = chain_id_of(chain)?;
-        let digest = attenuo_core::digest::sha256_bytes(chain_id.as_bytes());
-        let stripe = usize::from_str_radix(&digest[..8], 16).unwrap_or(0) % self.run_locks.len();
+        let stripe = run_stripe(&self.tenant, &chain_id, self.run_locks.len());
         let waiting = Instant::now();
         // A panic while holding the lock leaves nothing half-written that the lock guards.
         let guard = self.run_locks[stripe]
@@ -339,9 +355,10 @@ impl Pipeline {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Run first, then user, from separate arrays: no deadlock and no self-block.
         let user = keeps_user_window(engine, call).then(|| {
-            self.user_locks[user_stripe(&chain.originating_user, self.user_locks.len())]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.user_locks
+                [user_stripe(&self.tenant, &chain.originating_user, self.user_locks.len())]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
         self.metrics.observe_run_lock_wait(waiting.elapsed());
         Some((guard, user))
@@ -434,6 +451,13 @@ impl Pipeline {
     /// then appends its records. `recorded` must be over the same stores as the pipeline.
     pub fn with_recorded(mut self, recorded: Arc<dyn RecordedChanges>) -> Self {
         self.recorded = recorded;
+        self
+    }
+
+    /// The tenant of the pipeline's stores (the default tenant unless set): the lock stripes
+    /// of its runs and users are hashed with it (`run_stripe`, `user_stripe`).
+    pub fn with_tenant(mut self, tenant: TenantId) -> Self {
+        self.tenant = tenant;
         self
     }
 

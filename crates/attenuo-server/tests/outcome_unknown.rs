@@ -8,6 +8,7 @@
 
 mod common;
 
+use attenuo_audit::{ApprovalStore, LeaseRegistry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -222,7 +223,10 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     let now = time::OffsetDateTime::now_utc();
     let lease = LeaseId::new("run0");
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(&lease, None, now + time::Duration::hours(1))
         .unwrap();
     let chain = DelegationChain::root(
@@ -260,7 +264,14 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         jkt: None,
         x5t_s256: None,
     };
-    let (a, _) = h.state.unscoped_leases().create_approval(&a).unwrap();
+    let (a, _) = h
+        .state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .create_approval(&a)
+        .unwrap();
     for (fault, lookup) in [
         (CommitFault::ErrorAfterCommit, true),
         (CommitFault::AutoRolledBack, true),
@@ -268,7 +279,10 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     ] {
         let (a, _) = h
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .create_approval(&Approval {
                 id: uuid::Uuid::new_v4().to_string(),
                 call_hash: format!("{:064x}", fault as u8),
@@ -285,7 +299,14 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
         assert_eq!(v["code"], "audit_outcome_unknown", "{fault:?}: {v}");
         assert!(
-            h.state.unscoped_leases().approval(&a.id).unwrap().is_none(),
+            h.state
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
+                .approval(&a.id)
+                .unwrap()
+                .is_none(),
             "{fault:?}: the approval is removed"
         );
     }
@@ -293,7 +314,10 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     // failure, the approval removed.
     let (b, _) = h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .create_approval(&Approval {
             id: uuid::Uuid::new_v4().to_string(),
             call_hash: "f".repeat(64),
@@ -311,7 +335,15 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     assert_ne!(v["code"], "audit_outcome_unknown", "{v}");
-    assert!(h.state.unscoped_leases().approval(&b.id).unwrap().is_none());
+    assert!(h
+        .state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .approval(&b.id)
+        .unwrap()
+        .is_none());
 }
 
 /// `POST /token` (an exchange) whose issuance record may be in the log: no token is answered
@@ -547,7 +579,10 @@ async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_i
     };
     let live = || {
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .preview_selected(&LeaseSelector::Subject("alice".into()))
             .unwrap()
             .matched
@@ -907,7 +942,10 @@ fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
     let now = h.state.now();
     let lease = LeaseId::new("run0");
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(&lease, None, now + time::Duration::hours(1))
         .unwrap();
     let chain = chain_over(&lease, now);
@@ -972,7 +1010,10 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
     assert_plain_answer(status, &v, &[&id]);
     assert_eq!(
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .approval(&id)
             .unwrap()
             .unwrap()
@@ -995,7 +1036,10 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
     assert_eq!(d.reason, "approval_invalid", "{d:#?}");
     assert_eq!(
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .approval(&id)
             .unwrap()
             .unwrap()

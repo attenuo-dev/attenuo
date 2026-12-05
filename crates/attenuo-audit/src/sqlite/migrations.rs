@@ -45,7 +45,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -130,6 +130,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       run's cap without reading the run's whole index; an update of a \
                       `run_spans` row is refused",
         apply: v10_run_span_counts,
+    },
+    Migration {
+        version: 11,
+        description: "a `tenant` column (text, not null, default 'default') on every lease-store \
+                      table: leases and their bindings, subjects, resources and cnf, hop limits, \
+                      run labels, span index and counts, approvals, run-limit counters and \
+                      charges, per-user windows and their charges; `lease_sessions` rebuilt with \
+                      `(tenant, session, server)` as its key (ADR-0039); every existing row is the \
+                      default tenant's",
+        apply: v11_tenant_column,
     },
 ];
 
@@ -413,6 +423,146 @@ fn v10_run_span_counts(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// The lease-store tables migration 11 adds the `tenant` column to with `ALTER TABLE ... ADD
+/// COLUMN`, which changes only the table's definition: SQLite reads the column of a row written
+/// before as its default, so no row is rewritten and the step takes the same time whatever the
+/// tables hold. `lease_sessions` is not here: its key changes, so it is rebuilt.
+pub(crate) const TENANT_TABLES: &[&str] = &[
+    "leases",
+    "lease_bindings",
+    "lease_subjects",
+    "lease_resources",
+    "lease_cnf",
+    "hop_limits",
+    "run_labels",
+    "run_spans",
+    "run_span_counts",
+    "approvals",
+    "budget_counters",
+    "budget_charges",
+    "user_windows",
+    "user_window_charges",
+];
+
+/// Migration 11: the tenant of every lease-store row (ADR-0039 section 7, "Columns").
+///
+/// Each table of [`TENANT_TABLES`] gets `tenant TEXT NOT NULL DEFAULT 'default'`: every
+/// existing row is the default tenant's, read as such without being written. Keys stay as
+/// they are: the tables keyed by a lease, chain, approval or decision id the server made keep
+/// that key (an id is unique in the whole store), and `user_windows` keeps its digest key,
+/// which takes the tenant into its input for every tenant but the default
+/// ([`crate::window`]). Every statement of the stores filters on the column.
+///
+/// The span index's `(chain_id, seq)` index is made again with `tenant` as its last column, so
+/// that the reads and deletes of one run's results, which now filter on the tenant, stay on
+/// the index alone (`run_spans` has no rowid, and its key does not hold the tenant). This
+/// builds the index again, which reads the table once; it does not rewrite the table.
+///
+/// `lease_sessions` is keyed by what the agent's MCP session and the upstream are called, which
+/// two tenants may share, so it is rebuilt with `(tenant, session, server)` as its key: SQLite's
+/// procedure for a change `ALTER TABLE` cannot make (new table, copy, drop, rename). Each row
+/// keeps its `rowid`, where a session prune pass resumes. The table is pruned and small, so the
+/// copy is short.
+///
+/// The audit tables, `used_credentials`, `notice_outbox`, `budget_meta` and the export cursors
+/// are not changed (plan PRs 5, 11 and 12).
+fn v11_tenant_column(conn: &Connection) -> Result<(), AuditError> {
+    for table in TENANT_TABLES {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';"
+        ))?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE lease_sessions_v11 (
+             session  TEXT NOT NULL,
+             server   TEXT NOT NULL,
+             chain_id TEXT NOT NULL,
+             bound_at TEXT NOT NULL,
+             tenant   TEXT NOT NULL DEFAULT 'default',
+             PRIMARY KEY (tenant, session, server)
+         );
+         INSERT INTO lease_sessions_v11 (rowid, session, server, chain_id, bound_at)
+             SELECT rowid, session, server, chain_id, bound_at FROM lease_sessions ORDER BY rowid;
+         DROP TABLE lease_sessions;
+         ALTER TABLE lease_sessions_v11 RENAME TO lease_sessions;
+         DROP INDEX run_spans_seq_idx;
+         CREATE INDEX run_spans_seq_idx ON run_spans(chain_id, seq, tenant);",
+    )?;
+    Ok(())
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
+/// 10, before migration 11 (the `tenant` column dropped from each table of [`TENANT_TABLES`],
+/// `lease_sessions` rebuilt with its old key), so that a test can make a file of an older
+/// version from a new one. Every row must be the default tenant's.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_column_sql() -> String {
+    let mut sql = String::from("DROP INDEX run_spans_seq_idx; ");
+    sql.extend(
+        TENANT_TABLES
+            .iter()
+            .map(|t| format!("ALTER TABLE {t} DROP COLUMN tenant; ")),
+    );
+    sql.push_str(
+        "CREATE TABLE lease_sessions_v10 (
+             session  TEXT NOT NULL,
+             server   TEXT NOT NULL,
+             chain_id TEXT NOT NULL,
+             bound_at TEXT NOT NULL,
+             PRIMARY KEY (session, server)
+         );
+         INSERT INTO lease_sessions_v10 (rowid, session, server, chain_id, bound_at)
+             SELECT rowid, session, server, chain_id, bound_at FROM lease_sessions ORDER BY rowid;
+         DROP TABLE lease_sessions;
+         ALTER TABLE lease_sessions_v10 RENAME TO lease_sessions;
+         CREATE INDEX run_spans_seq_idx ON run_spans(chain_id, seq); ",
+    );
+    sql
+}
+
+/// Tests only (`testing` feature): [`undo_tenant_column_sql`] on a file that may lack some of
+/// the tables (a test's copy of an older file): only the tables there with a `tenant` column
+/// are changed.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has = |table: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",
+            [table],
+            |r| r.get(0),
+        )
+    };
+    // The index of migration 11 holds the column, so it goes first and comes back after.
+    conn.execute_batch("DROP INDEX IF EXISTS run_spans_seq_idx;")?;
+    for t in TENANT_TABLES {
+        if has(t)? {
+            conn.execute_batch(&format!("ALTER TABLE {t} DROP COLUMN tenant;"))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS run_spans_seq_idx ON run_spans(chain_id, seq);",
+    )?;
+    if has("lease_sessions")? {
+        conn.execute_batch(
+            "CREATE TABLE lease_sessions_v10 (
+                 session  TEXT NOT NULL,
+                 server   TEXT NOT NULL,
+                 chain_id TEXT NOT NULL,
+                 bound_at TEXT NOT NULL,
+                 PRIMARY KEY (session, server)
+             );
+             INSERT INTO lease_sessions_v10 (rowid, session, server, chain_id, bound_at)
+                 SELECT rowid, session, server, chain_id, bound_at FROM lease_sessions
+                 ORDER BY rowid;
+             DROP TABLE lease_sessions;
+             ALTER TABLE lease_sessions_v10 RENAME TO lease_sessions;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Migration 10's objects created again on a current file that lost them (a table dropped by
 /// hand), inside the caller's transaction: the table filled from the index, and the trigger.
 /// The store does this at open ([`super::span_counts::repair_at_open`]).
@@ -422,7 +572,16 @@ pub(super) fn restore_span_counts(
     trigger: bool,
 ) -> Result<(), AuditError> {
     if table {
-        conn.execute_batch(SPAN_COUNT_TABLE)?;
+        // The table as migration 11 left it (with its `tenant`), counted per tenant and run.
+        conn.execute_batch(
+            "CREATE TABLE run_span_counts (
+                 chain_id TEXT    PRIMARY KEY,
+                 spans    INTEGER NOT NULL CHECK (typeof(spans) = 'integer' AND spans > 0),
+                 tenant   TEXT    NOT NULL DEFAULT 'default'
+             ) WITHOUT ROWID;
+             INSERT INTO run_span_counts (tenant, chain_id, spans)
+                 SELECT tenant, chain_id, COUNT(*) FROM run_spans GROUP BY tenant, chain_id;",
+        )?;
     }
     if trigger {
         conn.execute_batch(SPAN_COUNT_TRIGGER)?;

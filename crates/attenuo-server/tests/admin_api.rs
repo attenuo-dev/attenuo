@@ -5,6 +5,7 @@
 //! The fixture appends records straight to the server's audit store, so every field is known
 //! and the expected pages are computed from the fixture table, not from the filter code.
 
+use attenuo_audit::{ApprovalStore, LeaseRegistry};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -731,7 +732,7 @@ async fn malformed_or_foreign_cursors_are_400_invalid_cursor() {
 #[tokio::test]
 async fn one_entry_by_seq_or_by_record_id() {
     let h = Harness::with_fixture().await;
-    let leases = &h.state.unscoped_leases();
+    let leases = &h.state.tenants().default_tenant().stores.leases;
     let far = datetime!(2099-01-01 00:00 UTC);
     leases.register(&LeaseId::new("ab1"), None, far).unwrap();
     leases
@@ -934,7 +935,10 @@ fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec
         let run = format!("run{}", i % runs);
         let lease = LeaseId::new(&run);
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .register(&lease, None, far)
             .unwrap();
         let chain = DelegationChain::root(
@@ -972,14 +976,24 @@ fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec
             jkt: None,
             x5t_s256: None,
         };
-        let (a, created) = h.state.unscoped_leases().create_approval(&a).unwrap();
+        let (a, created) = h
+            .state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .create_approval(&a)
+            .unwrap();
         assert!(created);
         let approver = Approver {
             subject: "urn:attenuo:admin".into(),
             method: ApprovalMethod::AdminToken,
         };
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .decide_approval(&a.id, i.is_multiple_of(2), &approver, now)
             .unwrap();
         ids.push(a.id);
@@ -1098,7 +1112,10 @@ async fn verify_reports_wrong_span_counts_apart_from_the_chain() {
     h.state
         .unscoped_leases()
         .with_connection(|c| {
-            c.execute("INSERT INTO run_span_counts VALUES ('run-ghost', 5)", [])?;
+            c.execute(
+                "INSERT INTO run_span_counts (chain_id, spans) VALUES ('run-ghost', 5)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();

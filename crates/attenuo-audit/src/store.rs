@@ -1,7 +1,8 @@
-//! The lease store's traits, one per concern.
+//! The lease store's traits, one per concern, in two families (ADR-0039 section 7, "One way
+//! into the store").
 //!
-//! The lease store keeps everything the decision pipeline needs to remember between calls. It
-//! is split into five traits so that code which needs one concern names only that one:
+//! **What a request holds: the tenant-scoped traits.** A request reaches the store for one
+//! tenant only, through a [`TenantScoped`](crate::TenantScoped) handle, which implements:
 //!
 //! - [`LeaseRegistry`]: leases, their tree, revocation (one lease or a selector), chain
 //!   bindings and subjects.
@@ -11,25 +12,36 @@
 //!   consumes the grant.
 //! - [`RunLimits`]: run-limit counters and the charge log, per-user windows, and the limits
 //!   kept per hop for display.
-//! - [`StoreRetention`]: the bounded passes that delete what can no longer be used.
+//! - [`LeaseTree`]: reads of the lease tree.
 //!
-//! [`LeaseStore`] is all five together, implemented for every type that implements them, so a
-//! component that needs the whole store (the decision pipeline) keeps taking
-//! `Arc<dyn LeaseStore>`. [`MemoryLeaseStore`](crate::MemoryLeaseStore) and
-//! [`SqliteLeaseStore`](crate::SqliteLeaseStore) implement every trait. Calling a method on a
-//! concrete store needs the trait that declares it in scope; on a `dyn LeaseStore` every method
-//! is available.
+//! None of their methods names a tenant: the handle passes its own. [`TenantLeaseStore`] is the
+//! first four together and [`TenantServerStore`] adds [`LeaseTree`] and [`NoticeOutbox`]; the
+//! decision pipeline and the notifiers take those.
 //!
-//! The server needs three more, which only [`SqliteLeaseStore`](crate::SqliteLeaseStore)
-//! implements: [`LeaseTree`] (reads of the lease tree), [`NoticeOutbox`] (the notifiers'
-//! outbox) and [`NodeMarker`] (the DPoP liveness marker). [`ServerStore`] is those three with
-//! [`LeaseStore`] and [`ReplayStore`], and is what the server holds.
+//! **What a store implements: the tenant-taking traits.** The stores implement
+//! [`LeaseRegistryIn`], [`RunStateIn`], [`ApprovalStoreIn`], [`RunLimitsIn`] and
+//! [`LeaseTreeIn`]: the same methods, each with the tenant as its first argument, and the same
+//! answers within that tenant. A lease, approval, counter, window, session, label, span or hop
+//! limit of one tenant is unknown to every other tenant, and a write of one tenant never
+//! changes a row of another. [`StoreRetention`] (the maintenance passes, platform work with no
+//! scoped twin) takes the tenant too: a pass deletes only rows of the tenant it names.
+//!
+//! So a store has no method that reads or writes a lease-store table without a tenant: code
+//! that holds the unscoped store must name one on every call, and code that holds a handle
+//! cannot name one at all. (Builds with the `testing` feature also give every store the
+//! scoped traits for the default tenant, so that the existing tests keep calling the stores
+//! directly; a build without it, the release build, has no such methods.)
+//!
+//! [`LeaseStore`] is the four tenant-taking traits and [`StoreRetention`] together; [`ServerStore`]
+//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`] and [`NodeMarker`], and is what the
+//! server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
+//! [`SqliteLeaseStore`](crate::SqliteLeaseStore) and the Postgres store implement every trait.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use attenuo_core::fingerprint::Fingerprint;
-use attenuo_core::{Charge, LeaseId, WindowCharge};
+use attenuo_core::{Charge, LeaseId, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
@@ -50,9 +62,10 @@ use crate::{
     window::window_prunable,
 };
 
-/// The whole lease store: [`LeaseRegistry`], [`RunState`], [`ApprovalStore`], [`RunLimits`]
-/// and [`StoreRetention`] together. Implemented for every type that implements all five, so
-/// there is nothing to implement here; take the narrower trait where one concern is enough.
+/// The whole lease store as a store implements it: [`LeaseRegistryIn`], [`RunStateIn`],
+/// [`ApprovalStoreIn`], [`RunLimitsIn`] and [`StoreRetention`] together, every method taking
+/// the tenant. Implemented for every type that implements all five, so there is nothing to
+/// implement here. A request never holds one: it holds a [`TenantLeaseStore`].
 ///
 /// # Errors
 ///
@@ -65,21 +78,20 @@ use crate::{
 /// row cannot be read back. The refusals a method makes on purpose (an unknown lease, a
 /// conflicting binding, an approval that is not pending) are listed on that method.
 pub trait LeaseStore:
-    TenantLeaseStore + LeaseRegistry + RunState + ApprovalStore + RunLimits + StoreRetention
+    LeaseRegistryIn + RunStateIn + ApprovalStoreIn + RunLimitsIn + StoreRetention
 {
 }
 
 impl<T> LeaseStore for T where
-    T: LeaseRegistry + RunState + ApprovalStore + RunLimits + StoreRetention + ?Sized
+    T: LeaseRegistryIn + RunStateIn + ApprovalStoreIn + RunLimitsIn + StoreRetention + ?Sized
 {
 }
 
 /// The part of the lease store a request reaches for one tenant: [`LeaseRegistry`],
-/// [`RunState`], [`ApprovalStore`] and [`RunLimits`], without the retention passes of
-/// [`StoreRetention`], which are platform work. Implemented for every type that implements the
-/// four, so there is nothing to implement here. A [`LeaseStore`] is one, and so is a
-/// [`TenantScoped`](crate::TenantScoped) handle on a store (ADR-0039 section 7): the decision
-/// pipeline takes `Arc<dyn TenantLeaseStore>`.
+/// [`RunState`], [`ApprovalStore`] and [`RunLimits`], none of which names a tenant.
+/// Implemented for every type that implements the four, so there is nothing to implement
+/// here. A [`TenantScoped`](crate::TenantScoped) handle on a [`LeaseStore`] is one (ADR-0039
+/// section 7): the decision pipeline takes `Arc<dyn TenantLeaseStore>`.
 ///
 /// # Errors
 ///
@@ -838,6 +850,11 @@ pub trait RunLimits: Send + Sync {
 /// over the session bindings, the lease registry, the run state (charge log, counters,
 /// approvals) and the per-user windows. Each pass deletes only what can no longer be used.
 ///
+/// Platform work: a [`TenantScoped`](crate::TenantScoped) handle does not offer it. Every pass
+/// names its tenant and looks only at that tenant's rows, judged by that tenant's rows only
+/// (a lease of another tenant never keeps a row alive, and never lets one go); where a pass
+/// resumes is kept per tenant. A job that prunes the whole store runs a pass for each tenant.
+///
 /// # Errors
 ///
 /// Store faults are listed on [`LeaseStore`].
@@ -857,6 +874,7 @@ pub trait StoreRetention: Send + Sync {
     /// nothing is deleted.
     fn prune_sessions(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
@@ -893,6 +911,7 @@ pub trait StoreRetention: Send + Sync {
     /// nothing is deleted.
     fn prune_leases(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
@@ -920,6 +939,7 @@ pub trait StoreRetention: Send + Sync {
     /// nothing is deleted.
     fn prune_run_state(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
@@ -935,11 +955,12 @@ pub trait StoreRetention: Send + Sync {
     /// A store fault (see [`LeaseStore`]); the default never fails.
     fn prune_user_windows(
         &self,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<WindowPrune, AuditError> {
-        let _ = (now, retention, max_rows);
+        let _ = (tenant, now, retention, max_rows);
         Ok(WindowPrune {
             wrapped: true,
             ..WindowPrune::default()
@@ -992,6 +1013,628 @@ pub trait LeaseTree: Send + Sync {
     /// unknown lease is `Ok(None)`.
     fn subtree(
         &self,
+        lease: &LeaseId,
+        max_nodes: usize,
+    ) -> Result<Option<LeaseSubtree>, AuditError>;
+}
+
+/// [`LeaseRegistry`] as a store implements it: every method takes the tenant first and acts
+/// within it. A lease of another tenant is unknown here, as an id that does not exist: it is
+/// not a parent, not found by a selector, not revoked or renewed, and no record is written to
+/// it. A lease id is unique in the whole store, so a write naming an id another tenant holds is
+/// refused and changes nothing.
+pub trait LeaseRegistryIn: Send + Sync {
+    /// [`LeaseRegistry::register`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::register`].
+    fn register(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        parent: Option<&LeaseId>,
+        expires_at: OffsetDateTime,
+    ) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::register_issued`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::register_issued`].
+    fn register_issued(&self, tenant: &TenantId, issued: &IssuedLease) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::revoke`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::revoke`].
+    fn revoke(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, AuditError>;
+
+    /// [`LeaseRegistry::renew`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::renew`].
+    fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        new_expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::is_active`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::is_active`].
+    fn is_active(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// [`LeaseRegistry::bind`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::bind`].
+    fn bind(&self, tenant: &TenantId, lease: &LeaseId, binding: &str) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::binding`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::binding`].
+    fn binding(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError>;
+
+    /// [`LeaseRegistry::record_resources`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::record_resources`].
+    fn record_resources(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        resources: &[String],
+    ) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::resources`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::resources`].
+    fn resources(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Vec<String>, AuditError>;
+
+    /// [`LeaseRegistry::record_cnf`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::record_cnf`].
+    fn record_cnf(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        cnf: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::lease_cnf`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::lease_cnf`].
+    fn lease_cnf(&self, tenant: &TenantId, lease: &LeaseId) -> Result<LeaseCnf, AuditError>;
+
+    /// [`LeaseRegistry::record_subject`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::record_subject`].
+    fn record_subject(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        subject: &str,
+    ) -> Result<(), AuditError>;
+
+    /// [`LeaseRegistry::record_originating_user`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::record_originating_user`].
+    fn record_originating_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), AuditError> {
+        let _ = issuer;
+        self.record_subject(tenant, lease, subject)
+    }
+
+    /// [`LeaseRegistry::originating_user`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::originating_user`].
+    fn originating_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<(String, String)>, AuditError> {
+        let _ = (tenant, lease);
+        Ok(None)
+    }
+
+    /// [`LeaseRegistry::subject`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::subject`].
+    fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError>;
+
+    /// [`LeaseRegistry::subjects`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::subjects`].
+    fn subjects(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+        let mut out = BTreeMap::new();
+        for lease in leases {
+            if let Some(s) = self.subject(tenant, lease)? {
+                out.insert((*lease).clone(), s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`LeaseRegistry::preview_selected`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::preview_selected`].
+    fn preview_selected(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+    ) -> Result<SelectorRevocation, AuditError>;
+
+    /// [`LeaseRegistry::revoke_selected`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::revoke_selected`].
+    fn revoke_selected(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<SelectorRevocation, AuditError>;
+
+    /// [`LeaseRegistry::check_all`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistry::check_all`].
+    fn check_all(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+        now: OffsetDateTime,
+    ) -> Result<LeaseStatus, AuditError>;
+}
+
+/// [`RunState`] as a store implements it: every method takes the tenant first and acts within
+/// it. A session binding is keyed by `(tenant, session, server)`, so two tenants may bind the
+/// same session digest to the same server, each to its own chain; a chain of another tenant is
+/// an unknown lease.
+pub trait RunStateIn: Send + Sync {
+    /// [`RunState::record_session`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::record_session`].
+    fn record_session(
+        &self,
+        tenant: &TenantId,
+        session: &str,
+        server: &str,
+        chain_id: &LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// [`RunState::sessions`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::sessions`].
+    fn sessions(&self, tenant: &TenantId, session: &str)
+        -> Result<Vec<SessionBinding>, AuditError>;
+
+    /// [`RunState::add_label`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::add_label`].
+    fn add_label(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        label: &RunLabel,
+    ) -> Result<(), AuditError>;
+
+    /// [`RunState::labels`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::labels`].
+    fn labels(&self, tenant: &TenantId, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError>;
+
+    /// [`RunState::add_spans`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::add_spans`].
+    fn add_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<(), AuditError>;
+
+    /// [`RunState::find_spans`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::find_spans`].
+    fn find_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        probes: &[Fingerprint],
+    ) -> Result<Vec<SpanHit>, AuditError>;
+
+    /// [`RunState::span_count_mismatches`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::span_count_mismatches`].
+    fn span_count_mismatches(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SpanCountMismatch>, AuditError> {
+        let _ = tenant;
+        Ok(Vec::new())
+    }
+}
+
+/// [`ApprovalStore`] as a store implements it: every method takes the tenant first and acts
+/// within it. An approval of another tenant is unknown here, as an id that does not exist, and
+/// a lease of another tenant is an unknown lease.
+pub trait ApprovalStoreIn: Send + Sync {
+    /// [`ApprovalStore::create_approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::create_approval`].
+    fn create_approval(
+        &self,
+        tenant: &TenantId,
+        approval: &Approval,
+    ) -> Result<(Approval, bool), AuditError>;
+
+    /// [`ApprovalStore::approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::approval`].
+    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError>;
+
+    /// [`ApprovalStore::approvals_for_call`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::approvals_for_call`].
+    fn approvals_for_call(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        Ok(self
+            .approvals(tenant, Some(chain_id), Some(state), None, usize::MAX)?
+            .into_iter()
+            .map(|(_, a)| a)
+            .filter(|a| a.call_hash == call_hash)
+            .collect())
+    }
+
+    /// [`ApprovalStore::approvals`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::approvals`].
+    fn approvals(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, Approval)>, AuditError>;
+
+    /// [`ApprovalStore::decide_approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::decide_approval`].
+    fn decide_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        grant: bool,
+        approver: &Approver,
+        now: OffsetDateTime,
+    ) -> Result<Approval, AuditError>;
+
+    /// [`ApprovalStore::take_approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::take_approval`].
+    #[allow(clippy::too_many_arguments)]
+    fn take_approval(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError>;
+
+    /// [`ApprovalStore::take_approval_by_id`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::take_approval_by_id`].
+    #[allow(clippy::too_many_arguments)]
+    fn take_approval_by_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError>;
+
+    /// [`ApprovalStore::restore_approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::restore_approval`].
+    fn restore_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        decision_id: &str,
+    ) -> Result<(), AuditError>;
+
+    /// [`ApprovalStore::remove_approval`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::remove_approval`].
+    fn remove_approval(&self, tenant: &TenantId, id: &str) -> Result<(), AuditError>;
+
+    /// [`ApprovalStore::pending_approvals`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalStore::pending_approvals`].
+    fn pending_approvals(
+        &self,
+        tenant: &TenantId,
+        limit: usize,
+    ) -> Result<Vec<Approval>, AuditError>;
+}
+
+/// [`RunLimits`] as a store implements it: every method takes the tenant first and acts within
+/// it. Counters, charges and windows of another tenant are not read, charged or refunded; the
+/// per-user window of the same issuer and subject is a different window in each tenant
+/// ([`crate::window`]).
+pub trait RunLimitsIn: Send + Sync {
+    /// [`RunLimits::budget_used`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::budget_used`].
+    fn budget_used(&self, tenant: &TenantId, charges: &[Charge]) -> Result<Vec<u64>, AuditError>;
+
+    /// [`RunLimits::charge`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::charge`].
+    fn charge(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        at: OffsetDateTime,
+    ) -> Result<ChargeOutcome, AuditError>;
+
+    /// [`RunLimits::charge_sync_deferred`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::charge_sync_deferred`].
+    fn charge_sync_deferred(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        at: OffsetDateTime,
+    ) -> Result<(ChargeOutcome, bool), AuditError> {
+        self.charge(tenant, decision_id, charges, at)
+            .map(|o| (o, false))
+    }
+
+    /// [`RunLimits::sync_file`]: the store's own, the same for every tenant.
+    fn sync_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// [`RunLimits::refund`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::refund`].
+    fn refund(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<u64, AuditError>;
+
+    /// [`RunLimits::window_used`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::window_used`].
+    fn window_used(
+        &self,
+        tenant: &TenantId,
+        windows: &[WindowCharge],
+    ) -> Result<Vec<u64>, AuditError> {
+        let _ = (tenant, windows);
+        Err(AuditError::Storage(
+            "this lease store keeps no per-user windows".into(),
+        ))
+    }
+
+    /// [`RunLimits::charge_windowed`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::charge_windowed`].
+    fn charge_windowed(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        windows: &[WindowCharge],
+        at: OffsetDateTime,
+        defer: bool,
+    ) -> Result<(ChargeOutcome, bool), AuditError> {
+        if !windows.is_empty() {
+            return Err(AuditError::Storage(
+                "this lease store keeps no per-user windows".into(),
+            ));
+        }
+        if defer {
+            self.charge_sync_deferred(tenant, decision_id, charges, at)
+        } else {
+            self.charge(tenant, decision_id, charges, at)
+                .map(|o| (o, false))
+        }
+    }
+
+    /// [`RunLimits::record_hop_limits`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::record_hop_limits`].
+    fn record_hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        limits: &[HopLimit],
+    ) -> Result<(), AuditError> {
+        let _ = (tenant, lease, limits);
+        Ok(())
+    }
+
+    /// [`RunLimits::hop_limits`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::hop_limits`].
+    fn hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<Vec<HopLimit>>, AuditError> {
+        let _ = (tenant, lease);
+        Ok(None)
+    }
+
+    /// [`RunLimits::budget_summary`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunLimits::budget_summary`].
+    fn budget_summary(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Vec<CounterSummary>, AuditError> {
+        let _ = (tenant, lease);
+        Ok(Vec::new())
+    }
+}
+
+/// [`LeaseTree`] as a store implements it: every method takes the tenant first and reads
+/// within it. A lease of another tenant is unknown here, and is never a parent, child or
+/// ancestor of a lease of this tenant.
+pub trait LeaseTreeIn: Send + Sync {
+    /// [`LeaseTree::get`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::get`].
+    fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
+
+    /// [`LeaseTree::parents`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::parents`].
+    fn parents(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError>;
+
+    /// [`LeaseTree::subtree`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::subtree`].
+    fn subtree(
+        &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError>;
@@ -1137,8 +1780,8 @@ pub trait NodeMarker: Send + Sync {
 /// The part of [`ServerStore`] a request reaches for one tenant: [`TenantLeaseStore`] with
 /// [`LeaseTree`] and [`NoticeOutbox`] (and `Debug`), without the platform's [`StoreRetention`],
 /// [`ReplayStore`] and [`NodeMarker`]. Implemented for every type that implements them, so
-/// there is nothing to implement here. A [`ServerStore`] is one, and so is a
-/// [`TenantScoped`](crate::TenantScoped) handle on one (ADR-0039 section 7): the notifiers take
+/// there is nothing to implement here. A [`TenantScoped`](crate::TenantScoped) handle on a
+/// [`ServerStore`] is one (ADR-0039 section 7): the notifiers take
 /// `Arc<dyn TenantServerStore>`.
 ///
 /// # Errors
@@ -1150,7 +1793,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTree`], [`NoticeOutbox`] and [`NodeMarker`] together (and `Debug`, which the
+/// [`LeaseTreeIn`], [`NoticeOutbox`] and [`NodeMarker`] together (and `Debug`, which the
 /// server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
@@ -1158,7 +1801,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + TenantServerStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug
+    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -1170,7 +1813,7 @@ pub trait ServerStore:
 
 impl<T> ServerStore for T
 where
-    T: LeaseStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug + 'static,
+    T: LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + Debug + 'static,
 {
     #[cfg(any(test, feature = "testing"))]
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1238,5 +1881,461 @@ impl dyn ServerStore {
         self.as_any()
             .downcast_ref()
             .expect("the test access is that of the SQLite lease store")
+    }
+}
+
+/// Tests only (`testing` feature): every store also answers the scoped traits, for the default
+/// tenant, so that the tests written before tenants keep calling a store directly. A build
+/// without the feature (the release build) has none of this, so shipped code that holds the
+/// unscoped store must name a tenant on every call.
+#[cfg(any(test, feature = "testing"))]
+mod default_tenant {
+    use super::*;
+
+    fn default() -> TenantId {
+        TenantId::default_tenant()
+    }
+
+    impl<S: LeaseRegistryIn + ?Sized> LeaseRegistry for S {
+        fn register(
+            &self,
+            lease: &LeaseId,
+            parent: Option<&LeaseId>,
+            expires_at: OffsetDateTime,
+        ) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::register(self, &default(), lease, parent, expires_at)
+        }
+
+        fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::register_issued(self, &default(), issued)
+        }
+
+        fn revoke(
+            &self,
+            lease: &LeaseId,
+            reason: &str,
+            now: OffsetDateTime,
+        ) -> Result<u64, AuditError> {
+            <S as LeaseRegistryIn>::revoke(self, &default(), lease, reason, now)
+        }
+
+        fn renew(
+            &self,
+            lease: &LeaseId,
+            new_expires_at: OffsetDateTime,
+            now: OffsetDateTime,
+        ) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::renew(self, &default(), lease, new_expires_at, now)
+        }
+
+        fn is_active(&self, lease: &LeaseId, now: OffsetDateTime) -> Result<bool, AuditError> {
+            <S as LeaseRegistryIn>::is_active(self, &default(), lease, now)
+        }
+
+        fn bind(&self, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::bind(self, &default(), lease, binding)
+        }
+
+        fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+            <S as LeaseRegistryIn>::binding(self, &default(), lease)
+        }
+
+        fn record_resources(
+            &self,
+            lease: &LeaseId,
+            resources: &[String],
+        ) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::record_resources(self, &default(), lease, resources)
+        }
+
+        fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+            <S as LeaseRegistryIn>::resources(self, &default(), lease)
+        }
+
+        fn record_cnf(
+            &self,
+            lease: &LeaseId,
+            cnf: Option<&attenuo_token::Confirmation>,
+        ) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::record_cnf(self, &default(), lease, cnf)
+        }
+
+        fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+            <S as LeaseRegistryIn>::lease_cnf(self, &default(), lease)
+        }
+
+        fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::record_subject(self, &default(), lease, subject)
+        }
+
+        fn record_originating_user(
+            &self,
+            lease: &LeaseId,
+            issuer: &str,
+            subject: &str,
+        ) -> Result<(), AuditError> {
+            <S as LeaseRegistryIn>::record_originating_user(
+                self,
+                &default(),
+                lease,
+                issuer,
+                subject,
+            )
+        }
+
+        fn originating_user(
+            &self,
+            lease: &LeaseId,
+        ) -> Result<Option<(String, String)>, AuditError> {
+            <S as LeaseRegistryIn>::originating_user(self, &default(), lease)
+        }
+
+        fn subject(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+            <S as LeaseRegistryIn>::subject(self, &default(), lease)
+        }
+
+        fn subjects(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+            <S as LeaseRegistryIn>::subjects(self, &default(), leases)
+        }
+
+        fn preview_selected(
+            &self,
+            selector: &LeaseSelector,
+        ) -> Result<SelectorRevocation, AuditError> {
+            <S as LeaseRegistryIn>::preview_selected(self, &default(), selector)
+        }
+
+        fn revoke_selected(
+            &self,
+            selector: &LeaseSelector,
+            reason: &str,
+            now: OffsetDateTime,
+        ) -> Result<SelectorRevocation, AuditError> {
+            <S as LeaseRegistryIn>::revoke_selected(self, &default(), selector, reason, now)
+        }
+
+        fn check_all(
+            &self,
+            leases: &[&LeaseId],
+            now: OffsetDateTime,
+        ) -> Result<LeaseStatus, AuditError> {
+            <S as LeaseRegistryIn>::check_all(self, &default(), leases, now)
+        }
+    }
+
+    impl<S: RunStateIn + ?Sized> RunState for S {
+        fn record_session(
+            &self,
+            session: &str,
+            server: &str,
+            chain_id: &LeaseId,
+            now: OffsetDateTime,
+        ) -> Result<bool, AuditError> {
+            <S as RunStateIn>::record_session(self, &default(), session, server, chain_id, now)
+        }
+
+        fn sessions(&self, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
+            <S as RunStateIn>::sessions(self, &default(), session)
+        }
+
+        fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
+            <S as RunStateIn>::add_label(self, &default(), chain_id, label)
+        }
+
+        fn labels(&self, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
+            <S as RunStateIn>::labels(self, &default(), chain_id)
+        }
+
+        fn add_spans(
+            &self,
+            chain_id: &LeaseId,
+            seq: u64,
+            spans: &[Fingerprint],
+        ) -> Result<(), AuditError> {
+            <S as RunStateIn>::add_spans(self, &default(), chain_id, seq, spans)
+        }
+
+        fn find_spans(
+            &self,
+            chain_id: &LeaseId,
+            probes: &[Fingerprint],
+        ) -> Result<Vec<SpanHit>, AuditError> {
+            <S as RunStateIn>::find_spans(self, &default(), chain_id, probes)
+        }
+
+        fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
+            <S as RunStateIn>::span_count_mismatches(self, &default())
+        }
+    }
+
+    impl<S: ApprovalStoreIn + ?Sized> ApprovalStore for S {
+        fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
+            <S as ApprovalStoreIn>::create_approval(self, &default(), approval)
+        }
+
+        fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
+            <S as ApprovalStoreIn>::approval(self, &default(), id)
+        }
+
+        fn approvals_for_call(
+            &self,
+            chain_id: &LeaseId,
+            call_hash: &str,
+            state: ApprovalState,
+        ) -> Result<Vec<Approval>, AuditError> {
+            <S as ApprovalStoreIn>::approvals_for_call(self, &default(), chain_id, call_hash, state)
+        }
+
+        fn approvals(
+            &self,
+            chain_id: Option<&LeaseId>,
+            state: Option<ApprovalState>,
+            before: Option<u64>,
+            limit: usize,
+        ) -> Result<Vec<(u64, Approval)>, AuditError> {
+            <S as ApprovalStoreIn>::approvals(self, &default(), chain_id, state, before, limit)
+        }
+
+        fn decide_approval(
+            &self,
+            id: &str,
+            grant: bool,
+            approver: &Approver,
+            now: OffsetDateTime,
+        ) -> Result<Approval, AuditError> {
+            <S as ApprovalStoreIn>::decide_approval(self, &default(), id, grant, approver, now)
+        }
+
+        fn take_approval(
+            &self,
+            chain_id: &LeaseId,
+            lease: &LeaseId,
+            call_hash: &str,
+            holder: Holder<'_>,
+            decision_id: &str,
+            now: OffsetDateTime,
+        ) -> Result<ApprovalTake, AuditError> {
+            <S as ApprovalStoreIn>::take_approval(
+                self,
+                &default(),
+                chain_id,
+                lease,
+                call_hash,
+                holder,
+                decision_id,
+                now,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn take_approval_by_id(
+            &self,
+            id: &str,
+            chain_id: &LeaseId,
+            lease: &LeaseId,
+            call_hash: &str,
+            holder: Holder<'_>,
+            decision_id: &str,
+            now: OffsetDateTime,
+        ) -> Result<ApprovalTake, AuditError> {
+            <S as ApprovalStoreIn>::take_approval_by_id(
+                self,
+                &default(),
+                id,
+                chain_id,
+                lease,
+                call_hash,
+                holder,
+                decision_id,
+                now,
+            )
+        }
+
+        fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
+            <S as ApprovalStoreIn>::restore_approval(self, &default(), id, decision_id)
+        }
+
+        fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
+            <S as ApprovalStoreIn>::remove_approval(self, &default(), id)
+        }
+
+        fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+            <S as ApprovalStoreIn>::pending_approvals(self, &default(), limit)
+        }
+    }
+
+    impl<S: RunLimitsIn + ?Sized> RunLimits for S {
+        fn budget_used(&self, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
+            <S as RunLimitsIn>::budget_used(self, &default(), charges)
+        }
+
+        fn charge(
+            &self,
+            decision_id: &str,
+            charges: &[Charge],
+            at: OffsetDateTime,
+        ) -> Result<ChargeOutcome, AuditError> {
+            <S as RunLimitsIn>::charge(self, &default(), decision_id, charges, at)
+        }
+
+        fn charge_sync_deferred(
+            &self,
+            decision_id: &str,
+            charges: &[Charge],
+            at: OffsetDateTime,
+        ) -> Result<(ChargeOutcome, bool), AuditError> {
+            <S as RunLimitsIn>::charge_sync_deferred(self, &default(), decision_id, charges, at)
+        }
+
+        fn sync_file(&self) -> Option<&std::path::Path> {
+            <S as RunLimitsIn>::sync_file(self)
+        }
+
+        fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
+            <S as RunLimitsIn>::refund(self, &default(), decision_id, at)
+        }
+
+        fn window_used(&self, windows: &[WindowCharge]) -> Result<Vec<u64>, AuditError> {
+            <S as RunLimitsIn>::window_used(self, &default(), windows)
+        }
+
+        fn charge_windowed(
+            &self,
+            decision_id: &str,
+            charges: &[Charge],
+            windows: &[WindowCharge],
+            at: OffsetDateTime,
+            defer: bool,
+        ) -> Result<(ChargeOutcome, bool), AuditError> {
+            <S as RunLimitsIn>::charge_windowed(
+                self,
+                &default(),
+                decision_id,
+                charges,
+                windows,
+                at,
+                defer,
+            )
+        }
+
+        fn record_hop_limits(
+            &self,
+            lease: &LeaseId,
+            limits: &[HopLimit],
+        ) -> Result<(), AuditError> {
+            <S as RunLimitsIn>::record_hop_limits(self, &default(), lease, limits)
+        }
+
+        fn hop_limits(&self, lease: &LeaseId) -> Result<Option<Vec<HopLimit>>, AuditError> {
+            <S as RunLimitsIn>::hop_limits(self, &default(), lease)
+        }
+
+        fn budget_summary(&self, lease: &LeaseId) -> Result<Vec<CounterSummary>, AuditError> {
+            <S as RunLimitsIn>::budget_summary(self, &default(), lease)
+        }
+    }
+
+    impl<S: LeaseTreeIn + ?Sized> LeaseTree for S {
+        fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+            <S as LeaseTreeIn>::get(self, &default(), lease)
+        }
+
+        fn parents(
+            &self,
+            leases: &[&LeaseId],
+        ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
+            <S as LeaseTreeIn>::parents(self, &default(), leases)
+        }
+
+        fn subtree(
+            &self,
+            lease: &LeaseId,
+            max_nodes: usize,
+        ) -> Result<Option<LeaseSubtree>, AuditError> {
+            <S as LeaseTreeIn>::subtree(self, &default(), lease, max_nodes)
+        }
+    }
+}
+
+/// Whether `$ty` implements `$tr`, as a constant: the inherent constant applies only when the
+/// bound holds, and the trait's otherwise (the way the `impls` crate asks it).
+#[cfg(any(test, not(feature = "testing")))]
+macro_rules! implements {
+    ($ty:ty: $tr:path) => {{
+        struct Probe<T: ?Sized>(core::marker::PhantomData<T>);
+        // Only one of the two constants is read for a given type.
+        #[allow(dead_code)]
+        trait Fallback {
+            const YES: bool = false;
+        }
+        impl<T: ?Sized> Fallback for Probe<T> {}
+        #[allow(dead_code)]
+        impl<T: ?Sized + $tr> Probe<T> {
+            const YES: bool = true;
+        }
+        <Probe<$ty>>::YES
+    }};
+}
+
+/// Whether any of the scoped traits (the tenant-less methods) is implemented by `$ty`.
+#[cfg(any(test, not(feature = "testing")))]
+macro_rules! any_scoped {
+    ($ty:ty) => {
+        implements!($ty: LeaseRegistry)
+            || implements!($ty: RunState)
+            || implements!($ty: ApprovalStore)
+            || implements!($ty: RunLimits)
+            || implements!($ty: LeaseTree)
+            || implements!($ty: crate::pending::RecordedChanges)
+            || implements!($ty: crate::pending::PendingRecords)
+    };
+}
+
+// The shim above is for tests only. A build without the `testing` feature (the release build:
+// no shipped crate turns it on) fails to compile here if a raw store answers a tenant-less
+// method, so code that holds a raw store must name the tenant on every call. A doctest cannot
+// show this: the crate's dev-dependencies turn `testing` on for its doctests and tests.
+#[cfg(not(any(test, feature = "testing")))]
+const _: () = {
+    assert!(
+        !any_scoped!(crate::lease::MemoryLeaseStore),
+        "the memory store answers a tenant-less method outside tests"
+    );
+    assert!(
+        !any_scoped!(crate::sqlite::SqliteLeaseStore),
+        "the SQLite store answers a tenant-less method outside tests"
+    );
+    assert!(
+        !any_scoped!(dyn LeaseStore),
+        "a raw `dyn LeaseStore` answers a tenant-less method outside tests"
+    );
+    assert!(
+        !any_scoped!(dyn ServerStore),
+        "a raw `dyn ServerStore` answers a tenant-less method outside tests"
+    );
+};
+
+#[cfg(all(not(any(test, feature = "testing")), feature = "postgres"))]
+const _: () = assert!(
+    !any_scoped!(crate::postgres::PostgresLeaseStore),
+    "the Postgres store answers a tenant-less method outside tests"
+);
+
+/// The probe of the check above sees the shim when it is there, so the check's `false` is the
+/// shim's absence and not a probe that never answers `true`.
+#[cfg(test)]
+mod shim_probe {
+    use super::*;
+
+    #[test]
+    fn the_probe_sees_the_shim_in_a_test_build() {
+        assert!(implements!(crate::lease::MemoryLeaseStore: LeaseRegistry));
+        assert!(any_scoped!(crate::lease::MemoryLeaseStore));
+        assert!(any_scoped!(crate::sqlite::SqliteLeaseStore));
+        assert!(any_scoped!(dyn ServerStore));
+        // A type with none of the traits: false.
+        assert!(!any_scoped!(String));
+        // The scoped handle has them in every build.
+        assert!(implements!(crate::TenantScoped<crate::lease::MemoryLeaseStore>: LeaseRegistry));
     }
 }

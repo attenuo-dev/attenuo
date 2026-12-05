@@ -6,12 +6,12 @@
 
 use std::sync::{Arc, Barrier};
 
-use attenuo_audit::{AuditError, LeaseStore};
+use attenuo_audit::AuditError;
 use attenuo_core::LeaseId;
 use time::Duration;
 
 use crate::common::t0;
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::other_handle;
 
 fn id(s: &str) -> LeaseId {
@@ -40,7 +40,7 @@ enum Order {
 /// the child's register answered `reg`: which order it was, with everything that order must
 /// leave asserted.
 fn check_round(
-    s: &dyn LeaseStore,
+    s: &dyn Leases,
     fam: &[LeaseId; 3],
     ancestor: usize,
     reg: &Result<(), AuditError>,

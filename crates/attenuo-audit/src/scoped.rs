@@ -13,18 +13,23 @@
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
 //!
-//! It does not implement the traits of platform work, which hold the unscoped store and will
-//! name the tenant on each call: [`StoreRetention`] (the maintenance passes),
+//! It implements them over the store's tenant-taking traits ([`LeaseRegistryIn`] and the rest,
+//! [`RecordedChangesIn`], [`PendingRecordsIn`]; see [`crate::store`]) by passing its own tenant
+//! as the first argument of every call: a handle cannot name another tenant, and a store has no
+//! method that reaches a lease-store table without one. A change unit it begins is bound to its
+//! tenant.
+//!
+//! It does not implement the traits of platform work, which hold the unscoped store and name
+//! the tenant on each call: [`StoreRetention`] (the maintenance passes),
 //! [`ReplayStore`](crate::ReplayStore) (a credential is used once anywhere, so its key stays
 //! global) and [`NodeMarker`](crate::NodeMarker) (the DPoP liveness marker of the node). A
 //! holder of a scoped handle cannot call them through it, and cannot get the store back: the
 //! handle has no accessor for it.
 //!
-//! **Today every call goes to the store as it is.** The traits have no tenant argument yet,
-//! and nothing reaches SQL: PR 3 adds the tenant column and the filter. Each forwarding method
-//! below has the handle's tenant at hand (`self.tenant`), which is where PR 3 passes it on.
-//! Every method is forwarded, the provided ones too, so that a store that overrides one keeps
-//! its own answer (`tests::every_trait_method_is_forwarded`).
+//! The audit-log traits, [`NoticeOutbox`] and the pending records' own chain still reach the
+//! store as it is: the audit tables get a chain per tenant in plan PR 5 and the outbox its
+//! tenant in PR 12. Every method is forwarded, the provided ones too, so that a store that
+//! overrides one keeps its own answer (`tests::every_trait_method_is_forwarded`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,7 +54,7 @@ use crate::lease::{
 };
 use crate::log::{AuditEntry, AuditSink, VerifyReport};
 use crate::pending::{
-    ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, Recorded, RecordedChanges,
+    ChangeUnit, PendingRecords, PendingRecordsIn, Recorded, RecordedChanges, RecordedChangesIn,
 };
 use crate::prune::{
     PlanBound, PruneExpect, PruneLimits, PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
@@ -59,7 +64,10 @@ use crate::spans::SpanHit;
 use crate::sqlite::{
     ExportCursor, ExportProgress, ExportSinkSpec, NewNotice, OutboxNotice, SpanCountMismatch,
 };
-use crate::store::{ApprovalStore, LeaseRegistry, LeaseTree, NoticeOutbox, RunLimits, RunState};
+use crate::store::{
+    ApprovalStore, ApprovalStoreIn, LeaseRegistry, LeaseRegistryIn, LeaseTree, LeaseTreeIn,
+    NoticeOutbox, RunLimits, RunLimitsIn, RunState, RunStateIn,
+};
 #[cfg(doc)]
 use crate::store::{StoreRetention, TenantLeaseStore, TenantServerStore};
 
@@ -85,6 +93,15 @@ impl<S: ?Sized> TenantScoped<S> {
     pub fn tenant(&self) -> &TenantId {
         &self.tenant
     }
+
+    /// Tests only (`testing` feature): the unscoped store, so that a test can reach what has
+    /// no scoped twin (the retention passes, the replay markers). A release build has no way
+    /// out of the handle.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn unscoped(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: std::fmt::Debug + ?Sized> std::fmt::Debug for TenantScoped<S> {
@@ -96,18 +113,18 @@ impl<S: std::fmt::Debug + ?Sized> std::fmt::Debug for TenantScoped<S> {
     }
 }
 
-impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
+impl<S: LeaseRegistryIn + ?Sized> LeaseRegistry for TenantScoped<S> {
     fn register(
         &self,
         lease: &LeaseId,
         parent: Option<&LeaseId>,
         expires_at: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        self.inner.register(lease, parent, expires_at)
+        <S as LeaseRegistryIn>::register(&self.inner, &self.tenant, lease, parent, expires_at)
     }
 
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
-        self.inner.register_issued(issued)
+        <S as LeaseRegistryIn>::register_issued(&self.inner, &self.tenant, issued)
     }
 
     fn revoke(
@@ -116,7 +133,7 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        self.inner.revoke(lease, reason, now)
+        <S as LeaseRegistryIn>::revoke(&self.inner, &self.tenant, lease, reason, now)
     }
 
     fn renew(
@@ -125,27 +142,27 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        self.inner.renew(lease, new_expires_at, now)
+        <S as LeaseRegistryIn>::renew(&self.inner, &self.tenant, lease, new_expires_at, now)
     }
 
     fn is_active(&self, lease: &LeaseId, now: OffsetDateTime) -> Result<bool, AuditError> {
-        self.inner.is_active(lease, now)
+        <S as LeaseRegistryIn>::is_active(&self.inner, &self.tenant, lease, now)
     }
 
     fn bind(&self, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
-        self.inner.bind(lease, binding)
+        <S as LeaseRegistryIn>::bind(&self.inner, &self.tenant, lease, binding)
     }
 
     fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        self.inner.binding(lease)
+        <S as LeaseRegistryIn>::binding(&self.inner, &self.tenant, lease)
     }
 
     fn record_resources(&self, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError> {
-        self.inner.record_resources(lease, resources)
+        <S as LeaseRegistryIn>::record_resources(&self.inner, &self.tenant, lease, resources)
     }
 
     fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
-        self.inner.resources(lease)
+        <S as LeaseRegistryIn>::resources(&self.inner, &self.tenant, lease)
     }
 
     fn record_cnf(
@@ -153,15 +170,15 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         lease: &LeaseId,
         cnf: Option<&attenuo_token::Confirmation>,
     ) -> Result<(), AuditError> {
-        self.inner.record_cnf(lease, cnf)
+        <S as LeaseRegistryIn>::record_cnf(&self.inner, &self.tenant, lease, cnf)
     }
 
     fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
-        self.inner.lease_cnf(lease)
+        <S as LeaseRegistryIn>::lease_cnf(&self.inner, &self.tenant, lease)
     }
 
     fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {
-        self.inner.record_subject(lease, subject)
+        <S as LeaseRegistryIn>::record_subject(&self.inner, &self.tenant, lease, subject)
     }
 
     fn record_originating_user(
@@ -170,23 +187,29 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         issuer: &str,
         subject: &str,
     ) -> Result<(), AuditError> {
-        self.inner.record_originating_user(lease, issuer, subject)
+        <S as LeaseRegistryIn>::record_originating_user(
+            &self.inner,
+            &self.tenant,
+            lease,
+            issuer,
+            subject,
+        )
     }
 
     fn originating_user(&self, lease: &LeaseId) -> Result<Option<(String, String)>, AuditError> {
-        self.inner.originating_user(lease)
+        <S as LeaseRegistryIn>::originating_user(&self.inner, &self.tenant, lease)
     }
 
     fn subject(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        self.inner.subject(lease)
+        <S as LeaseRegistryIn>::subject(&self.inner, &self.tenant, lease)
     }
 
     fn subjects(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, String>, AuditError> {
-        self.inner.subjects(leases)
+        <S as LeaseRegistryIn>::subjects(&self.inner, &self.tenant, leases)
     }
 
     fn preview_selected(&self, selector: &LeaseSelector) -> Result<SelectorRevocation, AuditError> {
-        self.inner.preview_selected(selector)
+        <S as LeaseRegistryIn>::preview_selected(&self.inner, &self.tenant, selector)
     }
 
     fn revoke_selected(
@@ -195,7 +218,7 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        self.inner.revoke_selected(selector, reason, now)
+        <S as LeaseRegistryIn>::revoke_selected(&self.inner, &self.tenant, selector, reason, now)
     }
 
     fn check_all(
@@ -203,11 +226,11 @@ impl<S: LeaseRegistry + ?Sized> LeaseRegistry for TenantScoped<S> {
         leases: &[&LeaseId],
         now: OffsetDateTime,
     ) -> Result<LeaseStatus, AuditError> {
-        self.inner.check_all(leases, now)
+        <S as LeaseRegistryIn>::check_all(&self.inner, &self.tenant, leases, now)
     }
 }
 
-impl<S: RunState + ?Sized> RunState for TenantScoped<S> {
+impl<S: RunStateIn + ?Sized> RunState for TenantScoped<S> {
     fn record_session(
         &self,
         session: &str,
@@ -215,19 +238,19 @@ impl<S: RunState + ?Sized> RunState for TenantScoped<S> {
         chain_id: &LeaseId,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
-        self.inner.record_session(session, server, chain_id, now)
+        <S as RunStateIn>::record_session(&self.inner, &self.tenant, session, server, chain_id, now)
     }
 
     fn sessions(&self, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
-        self.inner.sessions(session)
+        <S as RunStateIn>::sessions(&self.inner, &self.tenant, session)
     }
 
     fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
-        self.inner.add_label(chain_id, label)
+        <S as RunStateIn>::add_label(&self.inner, &self.tenant, chain_id, label)
     }
 
     fn labels(&self, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
-        self.inner.labels(chain_id)
+        <S as RunStateIn>::labels(&self.inner, &self.tenant, chain_id)
     }
 
     fn add_spans(
@@ -236,7 +259,7 @@ impl<S: RunState + ?Sized> RunState for TenantScoped<S> {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        self.inner.add_spans(chain_id, seq, spans)
+        <S as RunStateIn>::add_spans(&self.inner, &self.tenant, chain_id, seq, spans)
     }
 
     fn find_spans(
@@ -244,21 +267,21 @@ impl<S: RunState + ?Sized> RunState for TenantScoped<S> {
         chain_id: &LeaseId,
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
-        self.inner.find_spans(chain_id, probes)
+        <S as RunStateIn>::find_spans(&self.inner, &self.tenant, chain_id, probes)
     }
 
     fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
-        self.inner.span_count_mismatches()
+        <S as RunStateIn>::span_count_mismatches(&self.inner, &self.tenant)
     }
 }
 
-impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
+impl<S: ApprovalStoreIn + ?Sized> ApprovalStore for TenantScoped<S> {
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
-        self.inner.create_approval(approval)
+        <S as ApprovalStoreIn>::create_approval(&self.inner, &self.tenant, approval)
     }
 
     fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
-        self.inner.approval(id)
+        <S as ApprovalStoreIn>::approval(&self.inner, &self.tenant, id)
     }
 
     fn approvals_for_call(
@@ -267,7 +290,13 @@ impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
         call_hash: &str,
         state: ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
-        self.inner.approvals_for_call(chain_id, call_hash, state)
+        <S as ApprovalStoreIn>::approvals_for_call(
+            &self.inner,
+            &self.tenant,
+            chain_id,
+            call_hash,
+            state,
+        )
     }
 
     fn approvals(
@@ -277,7 +306,7 @@ impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
         before: Option<u64>,
         limit: usize,
     ) -> Result<Vec<(u64, Approval)>, AuditError> {
-        self.inner.approvals(chain_id, state, before, limit)
+        <S as ApprovalStoreIn>::approvals(&self.inner, &self.tenant, chain_id, state, before, limit)
     }
 
     fn decide_approval(
@@ -287,7 +316,7 @@ impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        self.inner.decide_approval(id, grant, approver, now)
+        <S as ApprovalStoreIn>::decide_approval(&self.inner, &self.tenant, id, grant, approver, now)
     }
 
     fn take_approval(
@@ -299,8 +328,16 @@ impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        self.inner
-            .take_approval(chain_id, lease, call_hash, holder, decision_id, now)
+        <S as ApprovalStoreIn>::take_approval(
+            &self.inner,
+            &self.tenant,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -314,26 +351,35 @@ impl<S: ApprovalStore + ?Sized> ApprovalStore for TenantScoped<S> {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        self.inner
-            .take_approval_by_id(id, chain_id, lease, call_hash, holder, decision_id, now)
+        <S as ApprovalStoreIn>::take_approval_by_id(
+            &self.inner,
+            &self.tenant,
+            id,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
-        self.inner.restore_approval(id, decision_id)
+        <S as ApprovalStoreIn>::restore_approval(&self.inner, &self.tenant, id, decision_id)
     }
 
     fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
-        self.inner.remove_approval(id)
+        <S as ApprovalStoreIn>::remove_approval(&self.inner, &self.tenant, id)
     }
 
     fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
-        self.inner.pending_approvals(limit)
+        <S as ApprovalStoreIn>::pending_approvals(&self.inner, &self.tenant, limit)
     }
 }
 
-impl<S: RunLimits + ?Sized> RunLimits for TenantScoped<S> {
+impl<S: RunLimitsIn + ?Sized> RunLimits for TenantScoped<S> {
     fn budget_used(&self, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
-        self.inner.budget_used(charges)
+        <S as RunLimitsIn>::budget_used(&self.inner, &self.tenant, charges)
     }
 
     fn charge(
@@ -342,7 +388,7 @@ impl<S: RunLimits + ?Sized> RunLimits for TenantScoped<S> {
         charges: &[Charge],
         at: OffsetDateTime,
     ) -> Result<ChargeOutcome, AuditError> {
-        self.inner.charge(decision_id, charges, at)
+        <S as RunLimitsIn>::charge(&self.inner, &self.tenant, decision_id, charges, at)
     }
 
     fn charge_sync_deferred(
@@ -351,19 +397,25 @@ impl<S: RunLimits + ?Sized> RunLimits for TenantScoped<S> {
         charges: &[Charge],
         at: OffsetDateTime,
     ) -> Result<(ChargeOutcome, bool), AuditError> {
-        self.inner.charge_sync_deferred(decision_id, charges, at)
+        <S as RunLimitsIn>::charge_sync_deferred(
+            &self.inner,
+            &self.tenant,
+            decision_id,
+            charges,
+            at,
+        )
     }
 
     fn sync_file(&self) -> Option<&std::path::Path> {
-        self.inner.sync_file()
+        <S as RunLimitsIn>::sync_file(&self.inner)
     }
 
     fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
-        self.inner.refund(decision_id, at)
+        <S as RunLimitsIn>::refund(&self.inner, &self.tenant, decision_id, at)
     }
 
     fn window_used(&self, windows: &[WindowCharge]) -> Result<Vec<u64>, AuditError> {
-        self.inner.window_used(windows)
+        <S as RunLimitsIn>::window_used(&self.inner, &self.tenant, windows)
     }
 
     fn charge_windowed(
@@ -374,33 +426,40 @@ impl<S: RunLimits + ?Sized> RunLimits for TenantScoped<S> {
         at: OffsetDateTime,
         defer: bool,
     ) -> Result<(ChargeOutcome, bool), AuditError> {
-        self.inner
-            .charge_windowed(decision_id, charges, windows, at, defer)
+        <S as RunLimitsIn>::charge_windowed(
+            &self.inner,
+            &self.tenant,
+            decision_id,
+            charges,
+            windows,
+            at,
+            defer,
+        )
     }
 
     fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
-        self.inner.record_hop_limits(lease, limits)
+        <S as RunLimitsIn>::record_hop_limits(&self.inner, &self.tenant, lease, limits)
     }
 
     fn hop_limits(&self, lease: &LeaseId) -> Result<Option<Vec<HopLimit>>, AuditError> {
-        self.inner.hop_limits(lease)
+        <S as RunLimitsIn>::hop_limits(&self.inner, &self.tenant, lease)
     }
 
     fn budget_summary(&self, lease: &LeaseId) -> Result<Vec<CounterSummary>, AuditError> {
-        self.inner.budget_summary(lease)
+        <S as RunLimitsIn>::budget_summary(&self.inner, &self.tenant, lease)
     }
 }
 
-impl<S: LeaseTree + ?Sized> LeaseTree for TenantScoped<S> {
+impl<S: LeaseTreeIn + ?Sized> LeaseTree for TenantScoped<S> {
     fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        self.inner.get(lease)
+        <S as LeaseTreeIn>::get(&self.inner, &self.tenant, lease)
     }
 
     fn parents(
         &self,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
-        self.inner.parents(leases)
+        <S as LeaseTreeIn>::parents(&self.inner, &self.tenant, leases)
     }
 
     fn subtree(
@@ -408,7 +467,7 @@ impl<S: LeaseTree + ?Sized> LeaseTree for TenantScoped<S> {
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
-        self.inner.subtree(lease, max_nodes)
+        <S as LeaseTreeIn>::subtree(&self.inner, &self.tenant, lease, max_nodes)
     }
 }
 
@@ -740,12 +799,9 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
     }
 }
 
-impl<S: RecordedChanges + ?Sized> RecordedChanges for TenantScoped<S> {
+impl<S: RecordedChangesIn + ?Sized> RecordedChanges for TenantScoped<S> {
     fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
-        Box::new(ScopedChange {
-            tenant: &self.tenant,
-            inner: self.inner.begin_change(),
-        })
+        self.inner.begin_change(&self.tenant)
     }
 
     fn atomic(&self) -> bool {
@@ -761,15 +817,15 @@ impl<S: RecordedChanges + ?Sized> RecordedChanges for TenantScoped<S> {
 /// [`TenantScoped::as_pending`](RecordedChanges::as_pending) hands out the handle only when
 /// the store keeps pending records, so the store always has them here; should it not, the
 /// call fails as a store that is not as it must be, rather than writing anywhere else.
-impl<S: RecordedChanges + ?Sized> TenantScoped<S> {
-    fn pending(&self) -> Result<&dyn PendingRecords, AuditError> {
+impl<S: RecordedChangesIn + ?Sized> TenantScoped<S> {
+    fn pending(&self) -> Result<&dyn PendingRecordsIn, AuditError> {
         self.inner
             .as_pending()
             .ok_or_else(|| AuditError::Storage("the store keeps no pending records".to_owned()))
     }
 }
 
-impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
+impl<S: RecordedChangesIn + ?Sized> PendingRecords for TenantScoped<S> {
     fn revoke_recorded(
         &self,
         lease: &LeaseId,
@@ -777,7 +833,8 @@ impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
         now: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
-        self.pending()?.revoke_recorded(lease, reason, now, record)
+        self.pending()?
+            .revoke_recorded(&self.tenant, lease, reason, now, record)
     }
 
     fn revoke_selected_recorded(
@@ -788,7 +845,7 @@ impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
         record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
     ) -> Result<Recorded<SelectorRevocation>, AuditError> {
         self.pending()?
-            .revoke_selected_recorded(selector, reason, now, record)
+            .revoke_selected_recorded(&self.tenant, selector, reason, now, record)
     }
 
     fn refund_recorded(
@@ -797,7 +854,8 @@ impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
         at: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
-        self.pending()?.refund_recorded(decision_id, at, record)
+        self.pending()?
+            .refund_recorded(&self.tenant, decision_id, at, record)
     }
 
     fn grant_approval_recorded(
@@ -808,7 +866,7 @@ impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
         record: &dyn Fn(&Approval) -> DecisionRecord,
     ) -> Result<Recorded<Approval>, AuditError> {
         self.pending()?
-            .grant_approval_recorded(id, approver, now, record)
+            .grant_approval_recorded(&self.tenant, id, approver, now, record)
     }
 
     fn pending_records(&self) -> Result<u64, AuditError> {
@@ -824,157 +882,6 @@ impl<S: RecordedChanges + ?Sized> PendingRecords for TenantScoped<S> {
     }
 }
 
-/// A change begun through a [`TenantScoped`] handle: each write of the unit has the handle's
-/// tenant at hand, as the handle's own methods do.
-struct ScopedChange<'a> {
-    #[expect(
-        dead_code,
-        reason = "PR 3 of the multi-tenancy plan passes it with each write"
-    )]
-    tenant: &'a TenantId,
-    inner: Box<dyn ChangeUnit + 'a>,
-}
-
-impl ChangeUnit for ScopedChange<'_> {
-    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
-        self.inner.register_issued(issued)
-    }
-
-    fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
-        self.inner.record_hop_limits(lease, limits)
-    }
-
-    fn renew(
-        &self,
-        lease: &LeaseId,
-        new_expires_at: OffsetDateTime,
-        now: OffsetDateTime,
-    ) -> Result<(), AuditError> {
-        self.inner.renew(lease, new_expires_at, now)
-    }
-
-    fn revoke(
-        &self,
-        lease: &LeaseId,
-        reason: &str,
-        now: OffsetDateTime,
-    ) -> Result<u64, AuditError> {
-        self.inner.revoke(lease, reason, now)
-    }
-
-    fn revoke_selected(
-        &self,
-        selector: &LeaseSelector,
-        reason: &str,
-        now: OffsetDateTime,
-    ) -> Result<SelectorRevocation, AuditError> {
-        self.inner.revoke_selected(selector, reason, now)
-    }
-
-    fn hold_run(&self, chain_id: &LeaseId) -> Result<(), AuditError> {
-        self.inner.hold_run(chain_id)
-    }
-
-    fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
-        self.inner.add_label(chain_id, label)
-    }
-
-    fn add_spans(
-        &self,
-        chain_id: &LeaseId,
-        seq: u64,
-        spans: &[Fingerprint],
-    ) -> Result<(), AuditError> {
-        self.inner.add_spans(chain_id, seq, spans)
-    }
-
-    fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
-        self.inner.create_approval(approval)
-    }
-
-    fn decide_approval(
-        &self,
-        id: &str,
-        grant: bool,
-        approver: &Approver,
-        now: OffsetDateTime,
-    ) -> Result<Approval, AuditError> {
-        self.inner.decide_approval(id, grant, approver, now)
-    }
-
-    fn take_approval(
-        &self,
-        chain_id: &LeaseId,
-        lease: &LeaseId,
-        call_hash: &str,
-        holder: Holder<'_>,
-        decision_id: &str,
-        now: OffsetDateTime,
-    ) -> Result<ApprovalTake, AuditError> {
-        self.inner
-            .take_approval(chain_id, lease, call_hash, holder, decision_id, now)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn take_approval_by_id(
-        &self,
-        id: &str,
-        chain_id: &LeaseId,
-        lease: &LeaseId,
-        call_hash: &str,
-        holder: Holder<'_>,
-        decision_id: &str,
-        now: OffsetDateTime,
-    ) -> Result<ApprovalTake, AuditError> {
-        self.inner
-            .take_approval_by_id(id, chain_id, lease, call_hash, holder, decision_id, now)
-    }
-
-    fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
-        self.inner.restore_approval(id, decision_id)
-    }
-
-    fn charge_windowed(
-        &self,
-        decision_id: &str,
-        charges: &[Charge],
-        windows: &[WindowCharge],
-        at: OffsetDateTime,
-        defer: bool,
-    ) -> Result<(ChargeOutcome, bool), AuditError> {
-        self.inner
-            .charge_windowed(decision_id, charges, windows, at, defer)
-    }
-
-    fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
-        self.inner.refund(decision_id, at)
-    }
-
-    fn chain(
-        &self,
-        records: Vec<DecisionRecord>,
-        opts: ChainOptions,
-    ) -> Result<Vec<AuditEntry>, AuditError> {
-        self.inner.chain(records, opts)
-    }
-
-    fn commit(self: Box<Self>) -> Result<(), ChangeFailed> {
-        self.inner.commit()
-    }
-
-    fn abandon(self: Box<Self>, error: AuditError) -> ChangeFailed {
-        self.inner.abandon(error)
-    }
-
-    fn commit_with(
-        self: Box<Self>,
-        records: Vec<DecisionRecord>,
-        opts: ChainOptions,
-    ) -> Result<Vec<AuditEntry>, ChangeFailed> {
-        self.inner.commit_with(records, opts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -984,8 +891,8 @@ mod tests {
 
     use super::TenantScoped;
     use crate::{
-        AuditSink, LeaseRegistry, MemoryAudit, MemoryLeaseStore, RecordedChanges, TenantLeaseStore,
-        TwoStep,
+        AuditSink, LeaseRegistry, LeaseRegistryIn, MemoryAudit, MemoryLeaseStore, RecordedChanges,
+        TenantLeaseStore, TwoStep,
     };
 
     /// The names of the `fn`s declared directly in the block that opens at `open` (the index
@@ -1075,11 +982,6 @@ mod tests {
             );
         }
         assert!(total > 100, "{total}");
-        assert_eq!(
-            impl_fns("ChangeUnit", "ScopedChange<'_>"),
-            trait_fns(include_str!("pending.rs"), "ChangeUnit"),
-            "ScopedChange forwards every method of ChangeUnit"
-        );
     }
 
     /// The check above reads what it must: a trait's provided methods count, and a test hook
@@ -1093,8 +995,8 @@ mod tests {
         assert!(impl_fns("RecordedChanges", "TenantScoped<S>").contains(&"as_pending".to_owned()));
     }
 
-    /// A scoped handle answers as its store does, and what it writes is in the store: it binds
-    /// a tenant and changes nothing else (PR 3 adds the filter).
+    /// A scoped handle answers as its store does for its tenant, and what it writes is in the
+    /// store under that tenant only.
     #[test]
     fn a_handle_reads_and_writes_its_store() {
         let now = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
@@ -1106,36 +1008,57 @@ mod tests {
         scoped
             .register(&root, None, now + Duration::hours(1))
             .unwrap();
-        store
-            .register(&child, Some(&root), now + Duration::hours(1))
-            .unwrap();
-        assert!(store.is_active(&root, now).unwrap());
+        <MemoryLeaseStore as LeaseRegistryIn>::register(
+            &store,
+            &tenant,
+            &child,
+            Some(&root),
+            now + Duration::hours(1),
+        )
+        .unwrap();
+        assert!(
+            <MemoryLeaseStore as LeaseRegistryIn>::is_active(&store, &tenant, &root, now).unwrap()
+        );
         assert!(scoped.is_active(&child, now).unwrap());
+        // The default tenant does not see team-a's leases.
+        assert!(!LeaseRegistry::is_active(&*store, &root, now).unwrap());
         assert_eq!(scoped.revoke(&root, "test", now).unwrap(), 2);
-        assert!(!store.is_active(&child, now).unwrap());
+        assert!(
+            !<MemoryLeaseStore as LeaseRegistryIn>::is_active(&store, &tenant, &child, now)
+                .unwrap()
+        );
         assert_eq!(TenantScoped::new(tenant.clone(), store).tenant(), &tenant);
     }
 
-    /// A change begun through a handle commits to the store and chains its records in the log.
+    /// A change begun through a handle commits to the store, for the handle's tenant.
     #[test]
     fn a_change_through_a_handle_reaches_the_store_and_the_log() {
         let now = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
         let leases = Arc::new(MemoryLeaseStore::new());
         let audit = Arc::new(MemoryAudit::new());
-        let recorded: Arc<dyn RecordedChanges> = Arc::new(TwoStep::over_sink(
+        let recorded = Arc::new(TwoStep::over_sink(
             leases.clone() as Arc<dyn crate::LeaseStore>,
             audit.clone() as Arc<dyn AuditSink>,
         ));
-        let scoped = TenantScoped::new(TenantId::default_tenant(), recorded);
-        assert!(!scoped.atomic());
-        assert!(scoped.as_pending().is_none());
+        let tenant = TenantId::parse("team-a").unwrap();
+        let scoped = TenantScoped::new(tenant.clone(), recorded);
+        assert!(!RecordedChanges::atomic(&scoped));
+        assert!(RecordedChanges::as_pending(&scoped).is_none());
         let lease = LeaseId::new("l");
-        leases
-            .register(&lease, None, now + Duration::hours(1))
-            .unwrap();
-        let unit = scoped.begin_change();
+        <MemoryLeaseStore as LeaseRegistryIn>::register(
+            &leases,
+            &tenant,
+            &lease,
+            None,
+            now + Duration::hours(1),
+        )
+        .unwrap();
+        let unit = RecordedChanges::begin_change(&scoped);
         assert_eq!(unit.revoke(&lease, "test", now).unwrap(), 1);
         unit.commit().unwrap();
-        assert!(!leases.is_active(&lease, now).unwrap());
+        assert!(
+            !<MemoryLeaseStore as LeaseRegistryIn>::is_active(&leases, &tenant, &lease, now)
+                .unwrap()
+        );
     }
 }

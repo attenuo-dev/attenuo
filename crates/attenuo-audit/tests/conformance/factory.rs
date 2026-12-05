@@ -15,11 +15,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditLog, AuditSink, AuditStore, LeaseStore, LeaseTree, MemoryAudit, MemoryLeaseStore,
-    NodeMarker, NoticeOutbox, PendingRecords, RecordedChanges, ReplayStore, SqliteAudit,
-    SqliteLeaseStore, TwoStep,
+    AuditError, AuditLog, AuditSink, AuditStore, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn,
+    MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, PendingRecords, RecordedChanges,
+    RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit,
+    SqliteLeaseStore, StoreRetention, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
+use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
+use time::OffsetDateTime;
 
 /// Something a backend may or may not offer. Each case lists the ones it needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,10 +80,111 @@ impl Cap {
     }
 }
 
-/// The lease store as the cases use it: every lease-store trait and the replay markers.
-pub trait Leases: LeaseStore + ReplayStore + Debug {}
+/// The unscoped lease store a backend implements: every tenant's rows, each call naming its
+/// tenant, and the replay markers.
+pub trait RawLeases: LeaseStore + ReplayStore + LeaseTreeIn + Debug {}
 
-impl<T: LeaseStore + ReplayStore + Debug + ?Sized> Leases for T {}
+impl<T: LeaseStore + ReplayStore + LeaseTreeIn + Debug + ?Sized> RawLeases for T {}
+
+/// What a handle of one tenant forwards that has no scoped twin in the crate: the retention
+/// passes (a platform job names its tenant on each call), for the handle's tenant, and the
+/// replay markers (one set for the whole store).
+pub trait Unscoped {
+    fn prune_sessions(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<SessionPrune, AuditError>;
+    fn prune_leases(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<LeasePrune, AuditError>;
+    fn prune_run_state(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<RunStatePrune, AuditError>;
+    fn prune_user_windows(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<WindowPrune, AuditError>;
+    fn use_all_once(
+        &self,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<ReplayOutcome, AuditError>;
+    fn replay_markers(&self) -> Result<usize, AuditError>;
+    fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError>;
+}
+
+impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
+    fn prune_sessions(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<SessionPrune, AuditError> {
+        self.unscoped()
+            .prune_sessions(self.tenant(), now, retention, max_rows)
+    }
+    fn prune_leases(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<LeasePrune, AuditError> {
+        self.unscoped()
+            .prune_leases(self.tenant(), now, retention, max_rows)
+    }
+    fn prune_run_state(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<RunStatePrune, AuditError> {
+        self.unscoped()
+            .prune_run_state(self.tenant(), now, retention, max_rows)
+    }
+    fn prune_user_windows(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<WindowPrune, AuditError> {
+        self.unscoped()
+            .prune_user_windows(self.tenant(), now, retention, max_rows)
+    }
+    fn use_all_once(
+        &self,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<ReplayOutcome, AuditError> {
+        self.unscoped().use_all_once(keys, now, capacity)
+    }
+    fn replay_markers(&self) -> Result<usize, AuditError> {
+        self.unscoped().replay_markers()
+    }
+    fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {
+        self.unscoped().is_used(key, now)
+    }
+}
+
+/// The lease store as the cases use it: one tenant's handle on the store, with the retention
+/// passes for that tenant and the replay markers.
+pub trait Leases: TenantLeaseStore + Unscoped + Debug {}
+
+impl<T: TenantLeaseStore + Unscoped + Debug + ?Sized> Leases for T {}
+
+/// The tenant the second run of every case uses (`main.rs`).
+pub const OTHER_TENANT: &str = "tenant-b";
 
 /// How to open the audit log.
 #[derive(Clone, Default)]
@@ -89,8 +193,13 @@ pub struct Options {
     pub checkpoints: Option<(DetachedSigner, u64)>,
 }
 
-/// One handle on a database.
+/// One handle on a database, for one tenant.
 pub struct Db {
+    /// The tenant of [`Db::leases`], [`Db::tree`], [`Db::recorded`] and [`Db::pending`].
+    pub tenant: TenantId,
+    /// The unscoped store, every tenant's rows: for the cases that set up two tenants.
+    pub raw: Arc<dyn RawLeases>,
+    /// The tenant's handle on [`Db::raw`].
     pub leases: Arc<dyn Leases>,
     /// `Some` exactly when the factory has [`Cap::Outbox`].
     pub outbox: Option<Arc<dyn NoticeOutbox>>,
@@ -106,6 +215,11 @@ pub struct Db {
     /// Changes written with their records: atomic exactly when the factory has
     /// [`Cap::AtomicRecords`].
     pub recorded: Arc<dyn RecordedChanges>,
+    /// The unscoped side of [`Db::recorded`], for [`Db::in_tenant`].
+    raw_recorded: Arc<dyn RecordedChangesIn>,
+    /// Whether the factory has [`Cap::PendingRecords`] and [`Cap::LeaseTree`].
+    has_pending: bool,
+    has_tree: bool,
     /// The database file, kept alive as long as a handle on it is, and the options it was
     /// opened with, for [`Factory::open_second`].
     file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
@@ -114,18 +228,90 @@ pub struct Db {
     pg: Option<Arc<pg::Schema>>,
 }
 
+/// The parts a factory opens, before they are bound to a tenant.
+struct Parts {
+    raw: Arc<dyn RawLeases>,
+    outbox: Option<Arc<dyn NoticeOutbox>>,
+    log: Arc<dyn AuditSink>,
+    audit: Option<Arc<dyn AuditStore>>,
+    marker: Option<Arc<dyn NodeMarker>>,
+    recorded: Arc<dyn RecordedChangesIn>,
+    has_pending: bool,
+    has_tree: bool,
+    file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
+    #[cfg(feature = "postgres")]
+    pg: Option<Arc<pg::Schema>>,
+}
+
+impl Parts {
+    /// The parts, bound to the default tenant.
+    fn bind(self) -> Db {
+        let tenant = TenantId::default_tenant();
+        let scoped_recorded = Arc::new(TenantScoped::new(tenant.clone(), self.recorded.clone()));
+        Db {
+            leases: Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone())),
+            tree: self.has_tree.then(|| {
+                let tree: Arc<dyn LeaseTree> =
+                    Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone()));
+                tree
+            }),
+            pending: self.has_pending.then(|| {
+                let p: Arc<dyn PendingRecords> = scoped_recorded.clone();
+                p
+            }),
+            recorded: scoped_recorded,
+            tenant,
+            raw: self.raw,
+            outbox: self.outbox,
+            log: self.log,
+            audit: self.audit,
+            marker: self.marker,
+            raw_recorded: self.recorded,
+            has_pending: self.has_pending,
+            has_tree: self.has_tree,
+            file: self.file,
+            #[cfg(feature = "postgres")]
+            pg: self.pg,
+        }
+    }
+}
+
 impl Db {
     /// This handle again, sharing its stores: what a second thread of the same process uses.
     pub fn same(&self) -> Db {
+        self.for_tenant(self.tenant.clone())
+    }
+
+    /// A handle on the same database and stores for `tenant` (made with
+    /// [`TenantScoped::new`], as the server makes a tenant's stores).
+    pub fn in_tenant(&self, tenant: &str) -> Db {
+        self.for_tenant(TenantId::parse(tenant).expect("a tenant name"))
+    }
+
+    fn for_tenant(&self, tenant: TenantId) -> Db {
+        let scoped_recorded =
+            Arc::new(TenantScoped::new(tenant.clone(), self.raw_recorded.clone()));
         Db {
-            leases: self.leases.clone(),
+            leases: Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone())),
+            tree: self.has_tree.then(|| {
+                let tree: Arc<dyn LeaseTree> =
+                    Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone()));
+                tree
+            }),
+            pending: self.has_pending.then(|| {
+                let p: Arc<dyn PendingRecords> = scoped_recorded.clone();
+                p
+            }),
+            recorded: scoped_recorded,
+            tenant,
+            raw: self.raw.clone(),
             outbox: self.outbox.clone(),
             log: self.log.clone(),
             audit: self.audit.clone(),
             marker: self.marker.clone(),
-            pending: self.pending.clone(),
-            tree: self.tree.clone(),
-            recorded: self.recorded.clone(),
+            raw_recorded: self.raw_recorded.clone(),
+            has_pending: self.has_pending,
+            has_tree: self.has_tree,
             file: self.file.clone(),
             #[cfg(feature = "postgres")]
             pg: self.pg.clone(),
@@ -209,6 +395,121 @@ pub trait Factory: Sync {
     fn has(&self, cap: Cap) -> bool {
         self.caps().contains(&cap)
     }
+
+    /// Whether the store keeps the rows of every tenant apart (the tenant column of
+    /// multi-tenancy plan PR 3). Postgres keeps the default tenant only, until plan PR 3b,
+    /// and refuses any other: `cases::tenants` checks the refusal there.
+    fn keeps_every_tenant(&self) -> bool {
+        true
+    }
+}
+
+impl<F: Factory + ?Sized> Factory for &F {
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn caps(&self) -> &'static [Cap] {
+        (**self).caps()
+    }
+
+    fn open_with(&self, opts: Options) -> Db {
+        (**self).open_with(opts)
+    }
+
+    fn open_second(&self, db: &Db) -> Db {
+        (**self).open_second(db)
+    }
+
+    fn edit(&self, db: &Db, edit: Edit) {
+        (**self).edit(db, edit);
+    }
+
+    fn keeps_every_tenant(&self) -> bool {
+        (**self).keeps_every_tenant()
+    }
+}
+
+/// The backend `F`, with every database handed to the cases for [`OTHER_TENANT`], while the
+/// default tenant of the same database holds rows of its own ([`seed_default`]): the second
+/// run of every case (`main.rs`). A store that let a statement reach the other tenant's rows
+/// would see them in an answer, a count or a prune.
+pub struct OtherTenant<F>(pub F);
+
+impl<F: Factory> Factory for OtherTenant<F> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn caps(&self) -> &'static [Cap] {
+        self.0.caps()
+    }
+
+    fn open_with(&self, opts: Options) -> Db {
+        let db = self.0.open_with(opts);
+        seed_default(&*db.leases);
+        db.in_tenant(OTHER_TENANT)
+    }
+
+    fn open_second(&self, db: &Db) -> Db {
+        self.0.open_second(db)
+    }
+
+    fn edit(&self, db: &Db, edit: Edit) {
+        self.0.edit(db, edit);
+    }
+
+    fn keeps_every_tenant(&self) -> bool {
+        self.0.keeps_every_tenant()
+    }
+}
+
+/// Rows in the default tenant under the names the cases use (the subjects, the originating
+/// user, the session digests, a server), on leases of their own: some live, one long expired
+/// (so a retention pass that reached them would take it). Lease ids are unique across a SQL
+/// store, so the leases here are named apart from the cases' own.
+pub fn seed_default(s: &dyn Leases) {
+    use attenuo_audit::RunLabel;
+    use attenuo_core::{Charge, LeaseId, LimitKind};
+    let live = time::macros::datetime!(2100-01-01 00:00 UTC);
+    let old = time::macros::datetime!(2000-01-01 00:00 UTC);
+    let root = LeaseId::new("seed-root");
+    let child = LeaseId::new("seed-child");
+    let gone = LeaseId::new("seed-gone");
+    s.register(&root, None, live).unwrap();
+    s.register(&child, Some(&root), live).unwrap();
+    s.register(&gone, None, old).unwrap();
+    for (l, who) in [(&root, "alice"), (&child, "alice"), (&gone, "bob")] {
+        s.record_subject(l, who).unwrap();
+    }
+    s.record_originating_user(&root, "https://idp.example", "alice")
+        .unwrap();
+    s.bind(&root, "seed-binding").unwrap();
+    for n in 1..=3 {
+        let session = format!("5e5510110000000000000000000000000000000000000000000000000000000{n}");
+        s.record_session(&session, "github", &root, old).unwrap();
+        s.record_session(&session, "fs", &gone, old).unwrap();
+    }
+    let label = RunLabel {
+        source: "github/read_web".into(),
+        decision_id: "seed-label".into(),
+        seq: 1,
+        at: old,
+    };
+    s.add_label(&root, &label).unwrap();
+    s.add_label(&gone, &label).unwrap();
+    let charge = Charge {
+        hop: 0,
+        cap: 0,
+        lease: root.clone(),
+        kind: LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max: 5,
+        usage: false,
+    };
+    s.charge("seed-decision", &[charge], old).unwrap();
 }
 
 /// The memory stores: [`MemoryLeaseStore`] and [`MemoryAudit`].
@@ -220,7 +521,7 @@ impl Factory for Memory {
     }
 
     fn caps(&self) -> &'static [Cap] {
-        &[]
+        &[Cap::LeaseTree]
     }
 
     fn open_with(&self, opts: Options) -> Db {
@@ -230,19 +531,20 @@ impl Factory for Memory {
         );
         let leases = Arc::new(MemoryLeaseStore::new());
         let log = Arc::new(MemoryAudit::new());
-        Db {
-            leases: leases.clone(),
+        Parts {
+            raw: leases.clone(),
             outbox: None,
             log: log.clone(),
             audit: None,
             marker: None,
-            pending: None,
-            tree: None,
             recorded: Arc::new(TwoStep::locked(leases, log)),
+            has_pending: false,
+            has_tree: true,
             file: None,
             #[cfg(feature = "postgres")]
             pg: None,
         }
+        .bind()
     }
 
     fn open_second(&self, _: &Db) -> Db {
@@ -271,19 +573,20 @@ fn sqlite_db(
     let log = Arc::new(log);
     let leases = Arc::new(leases);
     let as_log: Arc<dyn AuditLog> = log.clone();
-    Db {
-        leases: leases.clone(),
+    Parts {
+        raw: leases.clone(),
         outbox: Some(leases.clone()),
         log: log.clone(),
         audit: Some(log),
         marker: Some(leases.clone()),
-        pending: None,
-        tree: Some(leases.clone()),
         recorded: Arc::new(TwoStep::new(leases, as_log)),
+        has_pending: false,
+        has_tree: true,
         file,
         #[cfg(feature = "postgres")]
         pg: None,
     }
+    .bind()
 }
 
 /// Change stored audit rows of a SQLite log behind its back.
@@ -366,7 +669,7 @@ impl Factory for Sqlite {
 
     fn open_second(&self, db: &Db) -> Db {
         let (dir, path, opts) = db.file.clone().expect("a SQLite handle has its file");
-        Self::open_file(dir, path, opts)
+        Self::open_file(dir, path, opts).for_tenant(db.tenant.clone())
     }
 
     fn edit(&self, db: &Db, edit: Edit) {
@@ -433,7 +736,7 @@ mod pg {
 
     use attenuo_audit::{PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore};
 
-    use super::{Db, Edit, Factory, Options, POSTGRES_CAPS};
+    use super::{Db, Edit, Factory, Options, Parts, POSTGRES_CAPS};
     use crate::factory::Cap;
 
     /// [`PostgresLeaseStore`] and [`PostgresAudit`] on a schema of their own per database (a
@@ -505,18 +808,19 @@ mod pg {
                 log = log.with_checkpointing(signer.clone(), *every);
             }
             let log = Arc::new(log);
-            Db {
-                leases: leases.clone(),
+            Parts {
+                raw: leases.clone(),
                 outbox: Some(leases.clone()),
                 log: log.clone(),
                 audit: Some(log.clone()),
-                marker: Some(leases.clone()),
-                pending: Some(log.clone()),
-                tree: Some(leases),
+                marker: Some(leases),
                 recorded: log,
+                has_pending: true,
+                has_tree: true,
                 file: None,
                 pg: Some(schema),
             }
+            .bind()
         }
     }
 
@@ -534,12 +838,17 @@ mod pg {
             POSTGRES_CAPS
         }
 
+        fn keeps_every_tenant(&self) -> bool {
+            false
+        }
+
         fn open_with(&self, opts: Options) -> Db {
             Self::handle(self.schema(opts).expect("a fresh Postgres schema"))
         }
 
         fn open_second(&self, db: &Db) -> Db {
             Self::handle(db.pg.clone().expect("a Postgres handle has its schema"))
+                .for_tenant(db.tenant.clone())
         }
 
         /// The change, as the owner or a superuser could make it: the triggers that keep the

@@ -4,6 +4,7 @@
 
 mod common;
 
+use attenuo_audit::LeaseRegistry;
 use std::sync::Arc;
 
 use attenuo_core::{LeaseId, RecordKind, ToolCall};
@@ -113,7 +114,10 @@ impl Harness {
 
     fn active(&self, lease: &str) -> bool {
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .is_active(&LeaseId::new(lease), time::OffsetDateTime::now_utc())
             .unwrap()
     }
@@ -182,7 +186,10 @@ async fn issued_leases_record_their_originating_user() {
     ] {
         let got = h
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .subject(&LeaseId::new(&lease.lease))
             .unwrap();
         assert_eq!(got.as_deref(), Some(sub));
@@ -401,9 +408,18 @@ async fn the_audit_record_lists_at_most_256_leases() {
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     for i in 0..300 {
         let l = LeaseId::new(format!("bulk-{i:03}"));
-        h.state.unscoped_leases().register(&l, None, exp).unwrap();
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .register(&l, None, exp)
+            .unwrap();
+        h.state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .record_subject(&l, "carol")
             .unwrap();
     }

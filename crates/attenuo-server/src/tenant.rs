@@ -81,7 +81,8 @@
 //! ```
 //! use attenuo_audit::{NodeMarker, StoreRetention};
 //! fn platform(state: &attenuo_server::AppState, now: time::OffsetDateTime) {
-//!     let _ = state.unscoped_leases().prune_leases(now, time::Duration::ZERO, 1);
+//!     let tenant = attenuo_core::TenantId::default_tenant();
+//!     let _ = state.unscoped_leases().prune_leases(&tenant, now, time::Duration::ZERO, 1);
 //!     let _ = state.unscoped_leases().dpop_max_iat();
 //!     let _ = state.unscoped_audit();
 //! }
@@ -90,7 +91,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use attenuo_audit::{AuditStore, RecordedChanges, ServerStore, TenantScoped};
+use attenuo_audit::{AuditStore, RecordedChangesIn, ServerStore, TenantScoped};
 use attenuo_core::TenantId;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -111,7 +112,8 @@ pub const DEFAULT_TENANT: &str = attenuo_core::tenant::DEFAULT_TENANT;
 /// A tenant's handles on the stores: each binds the tenant to every call made through it
 /// ([`TenantScoped`], ADR-0039 section 7, "One way into the store"). They are the only way a
 /// request reaches the stores; the unscoped stores stay on [`AppState`] for platform jobs.
-/// Today every call reaches the stores as before: PR 3 of the plan passes the tenant on.
+/// Each call names the handle's tenant to the store, which keeps each tenant's rows apart
+/// (PR 3 of the plan).
 #[derive(Clone)]
 pub struct TenantStores {
     /// The lease store: leases, run state, approvals, run limits, the lease tree and the
@@ -122,7 +124,7 @@ pub struct TenantStores {
     /// tenant's chain (the one chain there is, until plan PR 5).
     pub audit: Arc<TenantScoped<dyn AuditStore>>,
     /// Change units over the two: a change and its records together.
-    pub recorded: Arc<TenantScoped<dyn RecordedChanges>>,
+    pub recorded: Arc<TenantScoped<dyn RecordedChangesIn>>,
 }
 
 impl TenantStores {
@@ -131,7 +133,7 @@ impl TenantStores {
         tenant: TenantId,
         leases: Arc<dyn ServerStore>,
         audit: Arc<dyn AuditStore>,
-        recorded: Arc<dyn RecordedChanges>,
+        recorded: Arc<dyn RecordedChangesIn>,
     ) -> Self {
         Self {
             leases: Arc::new(TenantScoped::new(tenant.clone(), leases)),

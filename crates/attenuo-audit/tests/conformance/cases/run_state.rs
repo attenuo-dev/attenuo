@@ -2,13 +2,13 @@
 //! the registry, and its passes are bounded and resume. Moved here from `tests/run_state.rs`,
 //! unchanged but for the store they open.
 
-use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, LeaseStore, RunStatePrune};
+use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, RunStatePrune};
 use attenuo_core::{Charge, LeaseId, LimitKind};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use crate::common::{chain, t0};
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 /// The run-state retention under test (the server default).
@@ -78,7 +78,7 @@ fn operator() -> Approver {
 }
 
 /// Run passes of `batch` until one wraps; what they deleted in total.
-fn prune_all(s: &dyn LeaseStore, now: OffsetDateTime, batch: usize) -> RunStatePrune {
+fn prune_all(s: &dyn Leases, now: OffsetDateTime, batch: usize) -> RunStatePrune {
     let mut total = RunStatePrune::default();
     for _ in 0..10_000 {
         let p = s.prune_run_state(now, RETAIN, batch).unwrap();
@@ -96,7 +96,7 @@ fn prune_all(s: &dyn LeaseStore, now: OffsetDateTime, batch: usize) -> RunStateP
 }
 
 /// (counters, charges, approvals) deleted by a full sweep.
-fn sweep(s: &dyn LeaseStore, now: OffsetDateTime) -> (u64, u64, u64) {
+fn sweep(s: &dyn Leases, now: OffsetDateTime) -> (u64, u64, u64) {
     let p = prune_all(s, now, 1000);
     (p.pruned_counters, p.pruned_charges, p.pruned_approvals)
 }
@@ -104,7 +104,7 @@ fn sweep(s: &dyn LeaseStore, now: OffsetDateTime) -> (u64, u64, u64) {
 /// alice's run `r` -> `c` (expiring an hour after t0): two charged decisions, `d1` at t0 on
 /// both hops and `d2` ten minutes later on `c`; three approvals made by `c`, granted then
 /// consumed, declined, and granted but never used.
-fn alice_run(s: &dyn LeaseStore) {
+fn alice_run(s: &dyn Leases) {
     let exp = t0() + Duration::hours(1);
     s.register(&id("r"), None, exp).unwrap();
     s.register(&id("c"), Some(&id("r")), exp).unwrap();
@@ -130,7 +130,7 @@ fn alice_run(s: &dyn LeaseStore) {
     assert!(used.consumed().is_some());
 }
 
-fn approval_ids(s: &dyn LeaseStore, ns: &[u32]) -> Vec<u32> {
+fn approval_ids(s: &dyn Leases, ns: &[u32]) -> Vec<u32> {
     ns.iter()
         .copied()
         .filter(|n| {

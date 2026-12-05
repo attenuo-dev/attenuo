@@ -20,8 +20,6 @@
 //! read from the database (a loop over `sqlite_master`), or taken from outside the code. And
 //! code outside `crates/*/src`: tests, benches, examples, the fuzz crate and scripts.
 
-use std::path::{Path, PathBuf};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// Writes `run_spans`; the code that runs it writes the count in the same transaction.
@@ -41,13 +39,13 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
-        "INSERT OR IGNORE INTO run_spans (chain_id, hash, seq)",
+        "INSERT OR IGNORE INTO run_spans (chain_id, hash, seq, tenant)",
         Kind::Writer,
         "add_spans (span_counts::INSERT_SPAN)",
     ),
     (
         "attenuo-audit/src/sqlite/leases.rs",
-        "DELETE FROM run_spans WHERE chain_id IN (",
+        "DELETE FROM run_spans WHERE tenant = ?2 AND chain_id IN (",
         Kind::Writer,
         "revoke_subtree",
     ),
@@ -60,7 +58,7 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     // Reads.
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
-        "SELECT EXISTS (SELECT 1 FROM run_spans WHERE chain_id = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM run_spans WHERE chain_id = ?1 AND tenant = ?2)",
         Kind::Other,
         "span_counts::HAS_ROWS",
     ),
@@ -72,13 +70,13 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
-        "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq ORDER BY seq",
+        "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 AND tenant = ?2",
         Kind::Other,
         "span_counts::OLDEST_RESULTS",
     ),
     (
         "attenuo-audit/src/sqlite/span_counts.rs",
-        "SELECT chain_id, COUNT(*) AS counted, 0 AS recorded, 0 AS bad FROM run_spans",
+        "SELECT tenant, chain_id, COUNT(*) AS counted, 0 AS recorded, 0 AS bad FROM run_spans",
         Kind::Other,
         "span_counts::MISMATCHES",
     ),
@@ -97,9 +95,39 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/sqlite/migrations.rs",
-        "CREATE TABLE run_span_counts (",
+        "run_spans",
+        Kind::Other,
+        "migration 11's tenant column (a table name in TENANT_TABLES)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "CREATE INDEX run_spans_seq_idx ON run_spans(chain_id, seq, tenant)",
+        Kind::Other,
+        "migration 11's index, made again with the tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "CREATE INDEX run_spans_seq_idx ON run_spans(chain_id, seq); ",
+        Kind::Other,
+        "the tests' way back to version 10 (undo_tenant_column_sql)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "CREATE INDEX IF NOT EXISTS run_spans_seq_idx ON run_spans(chain_id, seq);",
+        Kind::Other,
+        "the tests' way back to version 10 on a partial file (undo_tenant_column)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "SELECT chain_id, COUNT(*) FROM run_spans GROUP BY chain_id",
         Kind::Other,
         "migration 10's table, filled from the index (SPAN_COUNT_TABLE)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "SELECT tenant, chain_id, COUNT(*) FROM run_spans GROUP BY tenant, chain_id",
+        Kind::Other,
+        "the table made again at open, as migration 11 left it (restore_span_counts)",
     ),
     (
         "attenuo-audit/src/sqlite/migrations.rs",
@@ -215,195 +243,9 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
 ];
 
-// ---------------------------------------------------------------------------------------
-// The lexer.
+mod source_scan;
 
-fn ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
-}
-
-fn utf8_len(b: u8) -> usize {
-    match b {
-        0xF0..=0xFF => 4,
-        0xE0..=0xEF => 3,
-        0xC0..=0xDF => 2,
-        _ => 1,
-    }
-}
-
-/// What a source is made of: its string literals (start offset, contents as written), and
-/// the text with every comment, string and char literal blanked (same offsets), for finding
-/// `#[cfg(test)]` modules.
-struct Lexed {
-    strings: Vec<(usize, String)>,
-    code: Vec<u8>,
-}
-
-fn lex(text: &str) -> Result<Lexed, String> {
-    let b = text.as_bytes();
-    let mut code = b.to_vec();
-    let mut strings = Vec::new();
-    let blank = |code: &mut Vec<u8>, from: usize, to: usize| {
-        for c in &mut code[from..to] {
-            if *c != b'\n' {
-                *c = b' ';
-            }
-        }
-    };
-    let line = |at: usize| text[..at].matches('\n').count() + 1;
-    let mut i = 0;
-    while i < b.len() {
-        let prev_ident = i > 0 && ident_byte(b[i - 1]);
-        match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                let end = text[i..].find('\n').map_or(b.len(), |n| i + n);
-                blank(&mut code, i, end);
-                i = end;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let (start, mut depth) = (i, 0usize);
-                loop {
-                    if i + 1 >= b.len() {
-                        return Err(format!("comment from line {} never ends", line(start)));
-                    }
-                    if b[i] == b'/' && b[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if b[i] == b'*' && b[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                blank(&mut code, start, i);
-            }
-            // Raw strings: r"..", r#".."#, br#".."#.
-            b'r' | b'b' if !prev_ident && raw_start(b, i).is_some() => {
-                let (open, hashes) = raw_start(b, i).unwrap_or_default();
-                let close = format!("\"{}", "#".repeat(hashes));
-                let body = open + 1;
-                let end = text[body..]
-                    .find(&close)
-                    .map(|n| body + n)
-                    .ok_or_else(|| format!("raw string from line {} never ends", line(i)))?;
-                strings.push((i, text[body..end].to_string()));
-                blank(&mut code, i, end + close.len());
-                i = end + close.len();
-            }
-            b'"' => {
-                let start = i;
-                i += 1;
-                loop {
-                    match b.get(i) {
-                        None => return Err(format!("string from line {} never ends", line(start))),
-                        Some(b'\\') => i += 2,
-                        Some(b'"') => break,
-                        Some(&c) => i += utf8_len(c),
-                    }
-                }
-                strings.push((start, text[start + 1..i].to_string()));
-                i += 1;
-                blank(&mut code, start, i);
-            }
-            b'\'' => {
-                // A char literal ('x', '\n', '\u{..}', '"'), or a lifetime or label.
-                let start = i;
-                if b.get(i + 1) == Some(&b'\\') {
-                    let end = text[i + 2..]
-                        .find('\'')
-                        .map(|n| i + 2 + n)
-                        .ok_or_else(|| format!("char from line {} never ends", line(start)))?;
-                    i = end + 1;
-                    blank(&mut code, start, i);
-                } else if let Some(&c) = b.get(i + 1) {
-                    let after = i + 1 + utf8_len(c);
-                    if b.get(after) == Some(&b'\'') {
-                        i = after + 1;
-                        blank(&mut code, start, i);
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            c => i += utf8_len(c),
-        }
-    }
-    Ok(Lexed { strings, code })
-}
-
-/// At `i`, the start of a raw string: the offset of its opening quote and its `#` count.
-fn raw_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
-    let mut j = i;
-    if b[j] == b'b' {
-        j += 1;
-    }
-    if b.get(j) != Some(&b'r') {
-        return None;
-    }
-    j += 1;
-    let mut hashes = 0;
-    while b.get(j) == Some(&b'#') {
-        hashes += 1;
-        j += 1;
-    }
-    (b.get(j) == Some(&b'"')).then_some((j, hashes))
-}
-
-/// The byte ranges of `#[cfg(test)]` inline modules in the blanked code, and the names of the
-/// module files declared under `#[cfg(test)]` (`mod tests;`).
-fn test_code(code: &[u8]) -> (Vec<(usize, usize)>, Vec<String>) {
-    let text = String::from_utf8_lossy(code);
-    let mut ranges = Vec::new();
-    let mut files = Vec::new();
-    let mut from = 0;
-    while let Some(n) = text[from..].find("#[cfg(test)]") {
-        let at = from + n;
-        let rest = text[at + "#[cfg(test)]".len()..].trim_start();
-        from = at + 1;
-        let Some(after_mod) = rest
-            .strip_prefix("pub(crate) mod ")
-            .or_else(|| rest.strip_prefix("mod "))
-        else {
-            continue;
-        };
-        let name: String = after_mod
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        let tail = after_mod[name.len()..].trim_start();
-        if tail.starts_with(';') {
-            files.push(name);
-            continue;
-        }
-        if !tail.starts_with('{') {
-            continue;
-        }
-        let open = text.len() - tail.len();
-        let mut depth = 0usize;
-        let mut end = text.len();
-        for (k, c) in text[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = open + k + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        ranges.push((at, end));
-    }
-    (ranges, files)
-}
+use source_scan::{ident_byte, lex, literals, workspace_sources};
 
 fn mentions_table(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
@@ -419,43 +261,7 @@ fn mentions_table(s: &str) -> bool {
 /// Every literal that names `run_spans` in the non-test code of `files`:
 /// `(file, line, literal)`.
 fn mentions(files: &[(String, String)]) -> Result<Vec<(String, usize, String)>, String> {
-    let mut test_files: Vec<String> = Vec::new();
-    let mut lexed = Vec::new();
-    for (name, text) in files {
-        let l = lex(text).map_err(|e| format!("{name}: {e}"))?;
-        let (_, declared) = test_code(&l.code);
-        let dir = Path::new(name)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        // `mod x;` in `a.rs` is `a/x.rs`; in `a/mod.rs` or `lib.rs` it is next to it.
-        let stem = Path::new(name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned());
-        for d in declared {
-            let base = match stem.as_deref() {
-                Some("lib" | "mod" | "main") | None => dir.clone(),
-                Some(s) => dir.join(s),
-            };
-            test_files.push(base.join(format!("{d}.rs")).to_string_lossy().into_owned());
-            test_files.push(base.join(&d).join("mod.rs").to_string_lossy().into_owned());
-        }
-        lexed.push((name.clone(), text.clone(), l));
-    }
-    let mut out = Vec::new();
-    for (name, text, l) in lexed {
-        if test_files.contains(&name) {
-            continue;
-        }
-        let (ranges, _) = test_code(&l.code);
-        for (at, s) in l.strings {
-            if ranges.iter().any(|&(a, e)| at >= a && at < e) || !mentions_table(&s) {
-                continue;
-            }
-            out.push((name.clone(), text[..at].matches('\n').count() + 1, s));
-        }
-    }
-    Ok(out)
+    literals(files, mentions_table)
 }
 
 /// The problems: literals no entry knows or that two entries match, and entries found other
@@ -502,45 +308,6 @@ fn literal_matches(s: &str, snippet: &str) -> bool {
     } else {
         s.contains(snippet)
     }
-}
-
-fn sources(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            sources(&p, root, out);
-        } else if p.extension().is_some_and(|e| e == "rs") {
-            let name = p
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((name, std::fs::read_to_string(&p).unwrap()));
-        }
-    }
-}
-
-/// Every `crates/*/src` of the workspace, as `(path under crates, text)`.
-fn workspace_sources() -> Vec<(String, String)> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the crate sits in crates/")
-        .to_path_buf();
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&crates)
-        .unwrap()
-        .map(|e| e.unwrap().path().join("src"))
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    let mut files = Vec::new();
-    for dir in dirs {
-        sources(&dir, &crates, &mut files);
-    }
-    files
 }
 
 #[test]

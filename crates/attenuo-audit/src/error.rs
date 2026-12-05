@@ -264,6 +264,13 @@ pub enum AuditError {
     /// server does not count it as a failing audit log (`/readyz`).
     #[error("audit record not storable: {0}")]
     Unstorable(String),
+    /// A write under an id (a lease id, the lease of a run-limit counter or of hop limits)
+    /// that another tenant of the store holds: ids are unique in the whole store, and the
+    /// write is refused with nothing changed (ADR-0039). The ids are made by the server, so
+    /// this is a fault, never an answer for a client: the server returns its internal error
+    /// and says nothing about the other tenant.
+    #[error("id `{0}` is held by another tenant of the store")]
+    HeldByOtherTenant(String),
 }
 
 impl AuditError {

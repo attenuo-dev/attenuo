@@ -25,7 +25,7 @@
 
 use std::time::{Duration, Instant};
 
-use attenuo_core::{DecisionRecord, LeaseId};
+use attenuo_core::{DecisionRecord, LeaseId, TenantId};
 use time::OffsetDateTime;
 
 use super::log::{pending_json, seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
@@ -37,7 +37,7 @@ use crate::chain_engine::{self, ChainTx};
 use crate::error::AuditError;
 use crate::lease::{LeaseSelector, SelectorRevocation};
 use crate::log::AuditEntry;
-use crate::pending::{PendingRecords, Recorded};
+use crate::pending::{PendingRecordsIn, Recorded};
 use crate::{ordinary_tail_limit, slack_eligible, slack_tail_limit};
 
 /// The pending rows an append drained.
@@ -254,14 +254,16 @@ impl PostgresAudit {
     }
 }
 
-impl PendingRecords for PostgresAudit {
+impl PendingRecordsIn for PostgresAudit {
     fn revoke_recorded(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         reason: &str,
         now: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
+        super::default_only(tenant)?;
         self.recorded(
             |tx| {
                 let n = super::leases::revoke_in(tx, lease, reason, now)?;
@@ -274,11 +276,13 @@ impl PendingRecords for PostgresAudit {
 
     fn revoke_selected_recorded(
         &self,
+        tenant: &TenantId,
         selector: &LeaseSelector,
         reason: &str,
         now: OffsetDateTime,
         record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
     ) -> Result<Recorded<SelectorRevocation>, AuditError> {
+        super::default_only(tenant)?;
         self.recorded(
             |tx| {
                 let r = super::leases::revoke_selected_in(tx, selector, reason, now)?;
@@ -293,10 +297,12 @@ impl PendingRecords for PostgresAudit {
 
     fn refund_recorded(
         &self,
+        tenant: &TenantId,
         decision_id: &str,
         at: OffsetDateTime,
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
+        super::default_only(tenant)?;
         let when = fmt_time(at)?;
         for _ in 0..2 {
             let mut retry = false;
@@ -325,11 +331,13 @@ impl PendingRecords for PostgresAudit {
 
     fn grant_approval_recorded(
         &self,
+        tenant: &TenantId,
         id: &str,
         approver: &Approver,
         now: OffsetDateTime,
         record: &dyn Fn(&Approval) -> DecisionRecord,
     ) -> Result<Recorded<Approval>, AuditError> {
+        super::default_only(tenant)?;
         self.recorded(
             |tx| {
                 let a = super::approvals::decide_in(tx, id, true, approver, now)?;
