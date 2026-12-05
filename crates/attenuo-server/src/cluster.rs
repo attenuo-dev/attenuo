@@ -1318,6 +1318,14 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "/admin/tls/reload",
         "a reload acts on the leader, with its record",
     ),
+    (
+        "/admin/tenants",
+        "the tenants the leader holds; a standby's may be older (mounted only with tenancy on)",
+    ),
+    (
+        "/admin/tenants/reload",
+        "a reload acts on the leader, with its record (mounted only with tenancy on)",
+    ),
     ("/admin/approvals", "reads approvals"),
     ("/admin/approvals/{id}", "reads or decides an approval"),
     (
@@ -3138,6 +3146,8 @@ mod tests {
             ".loaded_policies.replace(",
             "put_back_memory(",
             "Changing::for_tests(",
+            ".replace_others(",
+            ".put_back_others(",
         ];
         // (file, mutator, how many, why it may run)
         const CALLS: &[(&str, &str, usize, &str)] = &[
@@ -3152,6 +3162,20 @@ mod tests {
             ("takeover.rs", "SignerSwap::commit", 1, PUT_BACK),
             ("takeover.rs", "apply_checkpoint_trust(", 1, PUT_BACK),
             ("takeover.rs", ".loaded_policies.replace(", 1, PUT_BACK),
+            ("takeover.rs", ".put_back_others(", 1, PUT_BACK),
+            ("tenancy/admin.rs", ".replace_others(", 1, GUARDED),
+            (
+                "state.rs",
+                ".replace_others(",
+                1,
+                "the test-only constructor with tenancy (cfg(test)), before the state serves",
+            ),
+            (
+                "state.rs",
+                "Changing::for_tests(",
+                1,
+                "the test-only constructor with tenancy (cfg(test)), before the state serves",
+            ),
             (
                 "takeover.rs",
                 "put_back_memory(",
@@ -3197,7 +3221,8 @@ mod tests {
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
             ("state.rs", 1, "the operators' reload lock"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
-            ("tenant.rs", 6, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, and the registry's other tenants (none yet, never written)"),
+            ("tenancy/mod.rs", 1, "the tenants reload lock"),
+            ("tenant.rs", 6, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, and the registry's other tenants (changed through change_memory by the tenants reload, and put back by a failed takeover)"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),

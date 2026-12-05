@@ -1020,6 +1020,63 @@ It takes the keys of [`[server.tls]`](#servertls) with the same rules: `cert_pem
 | `key_pem_path` | required | As in `[server.tls]`: exactly one private key, with the same owner and mode rule. |
 | `client_certificates` | `"off"` | Only `"off"`. `"optional"` refuses to start: the console takes no client certificates. |
 
+## `[tenancy]`
+
+**Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference.
+
+With tenancy on, `directory` holds one subdirectory per tenant, named after it, each with a [`tenant.toml`](#the-tenant-file-tenanttoml) and the files it names. The tenant `default` is this file and is never in the directory. `POST /admin/tenants/reload` reads the directory again ([Tenants](http-api.md#tenants)).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Turn tenancy on. `true` refuses to start in this release. |
+| `directory` | unset | The tenants directory. Required with tenancy on; must be an existing directory. |
+| `guard_policies` | unset | One Cedar file of `forbid` policies that will apply to every tenant. Checked to be a file outside `directory`; not loaded yet. |
+| `keys_directory` | unset | The directory of the tenants' signing keys, one subdirectory per tenant, outside `directory` (a tenant never names where its key is). Exactly one of this and `[tenancy.vault]` with tenancy on. Checked only; not read yet. |
+| `egress_allow` | `[]` | The hosts and ranges a tenant's URLs may reach: a host name (`idp.example.com`), its subdomains (`*.example.com`), an IP address, or a CIDR range (`10.20.0.0/16`). Required and not empty with tenancy on. Every URL in a `tenant.toml` is checked against it when the tenant loads, by host name or literal address; `localhost` needs a range that holds `127.0.0.1`. A tenant's HTTP client will also check every address it connects to, after DNS, against the ranges, and follows no redirect. The default tenant is not subject to it. |
+| `max_in_flight` | unset | Requests of one tenant in flight at once. Unset: half of `[limits] max_in_flight`. At least 1 and at most `[limits] max_in_flight`. Checked only. |
+| `rate_limit_max_keys` | unset | Callers each rate-limit table of one tenant tracks. Unset: `[limits] rate_limit_max_keys`, which is also its maximum. Checked only. |
+| `replay_capacity` | unset | Replay markers one tenant may hold. Unset: the server's replay capacity, which is also its maximum. Checked only. |
+| `audit_queue_max` | unset | Audit records of one tenant waiting for the writer. Unset: `[audit] append_queue_max`, which is also its maximum. Checked only. |
+| `max_live_leases` | unset | Live leases one tenant may hold. Unset: no cap. Checked only. |
+| `max_pending_approvals` | unset | Pending approvals one tenant may hold. Unset: no cap. Checked only. |
+| `max_policy_bytes` | `1048576` | Largest policy file of one tenant, in bytes; at most 64 MiB. Checked only. |
+
+### `[tenancy.vault]`
+
+Each tenant's signing key is the Vault Transit key named `<key_prefix><tenant>`, on the Vault of `[issuer.vault]`. Checked only in this release.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `key_prefix` | required | 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`. |
+
+No key of `[tenancy]` or `[tenancy.vault]` can be set from an environment override, also when the file has the section ([Environment overrides](#environment-overrides)).
+
+### The tenant file: `tenant.toml`
+
+`<directory>/<name>/tenant.toml` configures the tenant `<name>`. A tenant name is 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter, and is not `default`, `platform` or a name starting with `attenuo`. Every entry of the tenants directory is a tenant directory with such a name, or starts with `.` and is left alone (`.git`, an editor's swap file). Any other entry (a name that breaks the rule, a plain file, a symbolic link) is refused and reported by name in `GET /admin/tenants` (`refused_entries`), never skipped silently; the other tenants still load.
+
+What the file may hold, and nothing else:
+
+- `enabled` (default `true`): `false` keeps the tenant loaded and shown, and marks it disabled. `display_name`: a name for people, 1 to 200 characters, no control character.
+- `[issuer]` with lifetimes only: `default_ttl_seconds` and `lease_interval_seconds`, with the rules of the platform's keys. The issuer URL and audience come from the tenant's name, and the key from `[tenancy] keys_directory` or `[tenancy.vault]`, so `issuer`, `audience`, `private_key_pem_path`, `previous_key_paths` and `[issuer.vault]` are refused.
+- [`[policy]`](#policy), [`[[idps]]`](#idps), [`[[agents]]`](#agents), [`[[peps]]`](#peps), [`[[actor_trust]]`](#actortrust), [`[[root_grants]]`](#rootgrants), [`[[upstreams]]`](#upstreams), [`[[ext_authz]]`](#extauthz), [`[approvals]`](#approvals) with [`[approvals.notify]`](#approvalsnotify), [`[leases.notify]`](#leasesnotify) and [`[[audit.export]]`](#auditexport): the platform's keys, checked by the same code that checks the platform's own sections.
+- `[limits]` with the keys of `[tenancy]`'s caps (`max_in_flight`, `rate_limit_max_keys`, `replay_capacity`, `audit_queue_max`, `max_live_leases`, `max_pending_approvals`, `max_policy_bytes`), each at most the cap `[tenancy]` sets: a tenant may lower its caps, never raise them.
+
+Refused, with a message that names the tenant, the section and the rule:
+
+- every platform-only section: `[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`, `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`, `[oauth_discovery]`, `[tenancy]`, and the other keys of `[audit]` and `[leases]`;
+- `[[operators]]`, `[[console_roles]]` and `[audit.retention]`, which ADR-0039 lists, until the steps that define them;
+- every key that names an environment variable (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`, `secret_env` and `headers` of `[approvals.notify]` and `[leases.notify]`): the variables are the platform's. Use the `*_path` keys, with files in the tenant's directory;
+- any unknown key.
+
+**Paths.** Every path the file names is relative to the tenant's directory, has no `..` component, and must still be inside the tenant's directory once both are resolved (symbolic links followed). A link that points out of it is refused, and so are a `tenant.toml` or a tenant directory that is itself a link. What the tenant keeps is the resolved path that was checked, and the files are read without following a link at the last component. An operator who can write into a tenant's directory can still swap a directory component between the check and the read; give each tenant's directory to an owner who cannot write into another's.
+
+**URLs.** Every URL the file names is checked against `[tenancy] egress_allow` when the tenant loads: `[[idps]] jwks_url` (or the `issuer` whose discovery document is fetched), `jwks_url` and `tls_client_spiffe_bundle_url` of `[[agents]]` and `[[peps]]`, `jwks_url` and `spiffe_bundle_url` of `[[actor_trust]]`, `[[upstreams]] url`, `url` of `[approvals.notify]` and `[leases.notify]`, and `[[audit.export]] url`. A URL outside it refuses the tenant.
+
+**Digest.** A tenant's digest is a SHA-256 over its `tenant.toml` and every file it names, by name relative to the tenant's directory, in a stable order. `GET /admin/tenants` shows it with each file's own digest; a node in a cluster publishes it, and a takeover compares it as it compares the platform's files ([high availability](../guides/high-availability.md)).
+
+A tenant whose files are refused does not stop the others: it keeps what it had loaded (or stays absent), and the reason is shown in `GET /admin/tenants` (`last_error`).
+
 ## Environment overrides
 
 Any scalar key of the file can be set from the environment, so one image and one config file serve several deployments, and a container can change a listen address or a path without a file of its own. The variable is `ATTENUO__`, the section, `__`, the key, with nested sections as more `__` segments:
@@ -1044,6 +1101,7 @@ The rules:
 - **Strict.** A variable that starts with `ATTENUO__` and cannot be applied stops the server: it names no key, its value is empty or does not parse as the key's type, another variable sets the same key, or the key is one of the refused kinds above. Every such variable is listed in one error, by name; the value is never printed, since it may be a secret. A typo in the name of a security setting is an error, never a silently ignored variable.
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` and `[admin_ui.tls]` are refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` or `[admin_ui.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.
+- **`[tenancy]` is refused.** `ATTENUO__TENANCY__ENABLED` and every other key of `[tenancy]` and `[tenancy.vault]` refuse to start, also when the file has the section. Whether the server serves tenants, from which directory, and where they may connect are set in the file.
 - **`[server.forwarded_client_cert]` is refused.** `ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN` and every other key of the section refuse to start, also when the file has the section. Whether a listener trusts forwarded certificate headers, and from which peers, is set in the file.
 - **The older variables.** `ATTENUO_ADMIN_TOKEN` keeps replacing `[admin] token` and `ATTENUO_LOG_FORMAT` keeps overriding `[logging] format`, as before. Setting one of them together with the matching override (`ATTENUO__ADMIN__TOKEN`, `ATTENUO__LOGGING__FORMAT`) refuses to start, so two sources never disagree silently. The `*_env` keys (`secret_env` and `headers` of `[approvals.notify]` and `[leases.notify]`), `ATTENUO_AUDIT_SINK_TOKEN`, the `AWS_*` fallbacks of an S3 sink and the `OTEL_*` variables of `[telemetry]` work as they did; they are applied after the overrides, to the values the overrides produced.
 - **Logged by name.** At startup the server logs, at `info`, `config keys overridden from the environment` with the keys and variables (`[server] listen (ATTENUO__SERVER__LISTEN), ...`), never their values.

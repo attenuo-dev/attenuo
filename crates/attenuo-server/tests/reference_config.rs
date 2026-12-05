@@ -281,6 +281,23 @@ node_name = "node-a"
 prune_url = "postgres://attenuo_prune_a@db.internal:5432/attenuo"
 prune_password_file = "pg-prune.pw"
 prune_password_env = "ATTENUO_STORE_PRUNE_PASSWORD"
+
+[tenancy]
+enabled = false
+directory = "/etc/attenuo/tenants"
+guard_policies = "/etc/attenuo/guard.cedar"
+keys_directory = "/etc/attenuo/tenant-keys"
+egress_allow = ["*.example.com", "10.20.0.0/16"]
+max_in_flight = 64
+rate_limit_max_keys = 1000
+replay_capacity = 1000
+audit_queue_max = 1000
+max_live_leases = 1000
+max_pending_approvals = 100
+max_policy_bytes = 1048576
+
+[tenancy.vault]
+key_prefix = "tenant-"
 "#;
 
 fn page() -> String {

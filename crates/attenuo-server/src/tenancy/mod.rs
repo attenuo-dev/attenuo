@@ -1,0 +1,304 @@
+//! The tenant registry from files (ADR-0039 section 2; PR 6 of the multi-tenancy plan).
+//!
+//! `[tenancy] directory` holds one subdirectory per tenant, named after it, with a
+//! `tenant.toml` ([`spec`]) and the files it names ([`paths`]). Each is loaded into a
+//! validated [`spec::TenantSpec`] and put in the registry's snapshot of the tenants other than
+//! the default ([`crate::tenant::TenantRegistry`]). `POST /admin/tenants/reload` reads the
+//! directory again (`tenancy::admin`).
+//!
+//! **What the directory may hold.** Every entry is a tenant directory whose name is a valid
+//! tenant name ([`attenuo_core::TenantId`]: 1 to 40 of `a-z`, `0-9`, `-`, starting with a
+//! letter; not `default`, `platform` or a name starting with `attenuo`), or starts with `.`
+//! and is left alone (`.git`, an editor's swap file). Anything else (a malformed or reserved
+//! name, a file, a symbolic link) is refused and reported by name, not skipped: a directory
+//! named `Acme` that silently did nothing would look like a tenant that loaded. A refused
+//! entry does not stop the others.
+//!
+//! **Not routed yet.** A tenant other than the default is a [`spec::TenantSpec`]: its checked
+//! config, the caps in force, its digest and whether it is enabled. It has no keys (PR 7), no
+//! pipeline, clients or routes (PR 8), no policy engine of its own beyond the check (PR 9), no
+//! notifiers or export sinks (PR 12). A request always resolves to the default tenant
+//! ([`crate::tenant::TenantCtx`]).
+//!
+//! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
+//! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
+//! tenancy through a test-only constructor.
+
+pub(crate) mod admin;
+pub mod egress;
+pub mod paths;
+pub mod spec;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use attenuo_core::TenantId;
+use time::OffsetDateTime;
+
+use crate::config::{Config, TenantCaps};
+use spec::TenantSpec;
+
+/// The tenancy settings of a server with tenancy on: the canonical directory, the egress rule,
+/// the caps, and the platform config the tenant checks start from.
+pub struct Tenancy {
+    directory: PathBuf,
+    egress: egress::Egress,
+    caps: TenantCaps,
+    platform: Arc<Config>,
+    /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
+    /// reloads cannot cross. Taken owned, as the other reloads' locks.
+    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for Tenancy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tenancy")
+            .field("directory", &self.directory)
+            .field("egress", &self.egress)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tenancy {
+    /// The settings of `config`'s `[tenancy]` with tenancy on, checked
+    /// ([`crate::config::TenancySection::check_enabled`]). `None` without the section or with
+    /// `enabled = false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::config::TenancySection::check_enabled`].
+    pub fn from_config(config: &Config) -> anyhow::Result<Option<Self>> {
+        let Some(section) = config.tenancy.as_ref().filter(|t| t.enabled) else {
+            return Ok(None);
+        };
+        let directory = section.check_enabled(config)?;
+        let allow = egress::EgressAllow::parse(&section.egress_allow)
+            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+        Ok(Some(Self {
+            directory,
+            egress: egress::Egress::new(allow),
+            caps: section.caps(config)?,
+            platform: Arc::new(config.clone()),
+            reload: Arc::new(tokio::sync::Mutex::new(())),
+        }))
+    }
+
+    /// The canonical tenants directory.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// The egress rule of the tenants.
+    pub fn egress(&self) -> &egress::Egress {
+        &self.egress
+    }
+
+    /// Read every entry of the directory and load each tenant. Blocking: it reads files and
+    /// builds what the checks build.
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read: nothing is loaded.
+    pub fn scan(&self, now: OffsetDateTime) -> Result<Scan, String> {
+        let cx = spec::LoadContext {
+            platform: &self.platform,
+            egress: self.egress.allow(),
+            caps: self.caps,
+            now,
+        };
+        let entries = std::fs::read_dir(&self.directory)
+            .map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+        let mut out = Scan::default();
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("the tenants directory cannot be read: {e}"))?;
+            names.push(entry.file_name());
+        }
+        names.sort();
+        for raw in names {
+            let shown = raw.to_string_lossy().into_owned();
+            if shown.starts_with('.') {
+                continue;
+            }
+            let Some(name) = raw.to_str() else {
+                out.refused.push((
+                    shown,
+                    "the name is not UTF-8, so it is not a tenant name".into(),
+                ));
+                continue;
+            };
+            let id = match TenantId::parse(name) {
+                Ok(id) => id,
+                Err(e) => {
+                    out.refused.push((
+                        shown,
+                        format!(
+                            "`{name}` is not a tenant name ({e}); every entry of [tenancy] \
+                             directory is a tenant directory or starts with `.`"
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let loaded = spec::load(&self.directory, &id, &cx);
+            out.tenants.insert(id.as_str().to_owned(), loaded);
+        }
+        Ok(out)
+    }
+}
+
+/// One reading of the tenants directory.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Each entry with a valid tenant name, loaded or refused (the reason names the tenant).
+    pub tenants: BTreeMap<String, Result<TenantSpec, String>>,
+    /// Each entry that is not a tenant directory (a malformed or reserved name), with why.
+    pub refused: Vec<(String, String)>,
+}
+
+/// What the registry holds for one tenant other than the default.
+#[derive(Debug, Clone)]
+pub struct TenantEntry {
+    /// The tenant as loaded last, `None` when it never loaded.
+    pub spec: Option<Arc<TenantSpec>>,
+    /// When [`spec`](Self::spec) was loaded.
+    pub loaded_at: Option<OffsetDateTime>,
+    /// Why the last reading of its files was refused, `None` when it loaded.
+    pub last_error: Option<String>,
+}
+
+impl TenantEntry {
+    /// Whether the tenant is loaded and enabled.
+    pub fn enabled(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| s.enabled)
+    }
+}
+
+/// The registry's snapshot of the tenants other than the default.
+#[derive(Debug, Clone, Default)]
+pub struct Tenants {
+    /// By name.
+    pub entries: BTreeMap<String, TenantEntry>,
+    /// The entries of the directory that are not tenant directories, from the last reading.
+    pub refused: Vec<(String, String)>,
+    /// When the directory was last read; `None` before the first reading.
+    pub scanned_at: Option<OffsetDateTime>,
+}
+
+/// What a reading changed, by tenant name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Changes {
+    /// Loaded for the first time.
+    pub added: Vec<String>,
+    /// Loaded with other files than before, still enabled.
+    pub changed: Vec<String>,
+    /// Loaded with `enabled = false`, enabled before or new.
+    pub disabled: Vec<String>,
+    /// Gone from the directory.
+    pub removed: Vec<String>,
+    /// The same files as before.
+    pub unchanged: Vec<String>,
+    /// Refused: each with why. A tenant that had loaded before keeps what it had.
+    pub refused: Vec<Refused>,
+}
+
+/// A refused tenant or directory entry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Refused {
+    /// The entry's name.
+    pub name: String,
+    /// Why.
+    pub reason: String,
+    /// Whether it keeps what it had loaded before.
+    pub kept_previous: bool,
+}
+
+impl Changes {
+    /// Whether nothing was refused.
+    pub fn complete(&self) -> bool {
+        self.refused.is_empty()
+    }
+}
+
+/// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,
+/// disabled or unchanged); a tenant whose files are refused keeps its old spec, with the
+/// reason; a tenant gone from the directory is removed.
+pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Changes) {
+    let mut next = Tenants {
+        entries: BTreeMap::new(),
+        refused: Vec::new(),
+        scanned_at: Some(now),
+    };
+    let mut changes = Changes::default();
+    for (name, loaded) in scan.tenants {
+        let before = old.entries.get(&name);
+        let before_spec = before.and_then(|e| e.spec.clone());
+        match loaded {
+            Ok(spec) => {
+                let same = before_spec
+                    .as_ref()
+                    .is_some_and(|b| b.digest == spec.digest);
+                if same {
+                    changes.unchanged.push(name.clone());
+                } else if !spec.enabled && before_spec.as_ref().is_none_or(|b| b.enabled) {
+                    changes.disabled.push(name.clone());
+                } else if before_spec.is_none() {
+                    changes.added.push(name.clone());
+                } else {
+                    changes.changed.push(name.clone());
+                }
+                let entry = if same {
+                    TenantEntry {
+                        spec: before_spec,
+                        loaded_at: before.and_then(|e| e.loaded_at),
+                        last_error: None,
+                    }
+                } else {
+                    TenantEntry {
+                        spec: Some(Arc::new(spec)),
+                        loaded_at: Some(now),
+                        last_error: None,
+                    }
+                };
+                next.entries.insert(name, entry);
+            }
+            Err(reason) => {
+                changes.refused.push(Refused {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                    kept_previous: before_spec.is_some(),
+                });
+                next.entries.insert(
+                    name,
+                    TenantEntry {
+                        spec: before_spec,
+                        loaded_at: before.and_then(|e| e.loaded_at),
+                        last_error: Some(reason),
+                    },
+                );
+            }
+        }
+    }
+    for name in old.entries.keys() {
+        if !next.entries.contains_key(name) {
+            changes.removed.push(name.clone());
+        }
+    }
+    for (name, reason) in scan.refused {
+        changes.refused.push(Refused {
+            name: name.clone(),
+            reason: reason.clone(),
+            kept_previous: false,
+        });
+        next.refused.push((name, reason));
+    }
+    (next, changes)
+}
+
+#[cfg(test)]
+mod registry_tests;
+
+// Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
+#[cfg(test)]
+mod cluster_tests;

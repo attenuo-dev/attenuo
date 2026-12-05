@@ -1,0 +1,220 @@
+//! The platform routes of the tenant registry (role `admin`), mounted only when tenancy is on:
+//! `GET /admin/tenants` and `POST /admin/tenants/reload`.
+//!
+//! Neither shows a file's contents or a path outside the tenants directory: a tenant is shown
+//! by name, with its files named relative to its own directory and their digests, and a
+//! refusal's text has the tenants directory's own path replaced by `<tenants>`.
+//!
+//! **A reload that refuses some tenants.** The reload reads the whole directory and puts in
+//! force every tenant that loaded; a tenant whose files are refused keeps what it had (or
+//! stays absent when it never loaded) and is named in `refused` with the reason. The answer is
+//! `200` whenever the new snapshot was put in force, with `"complete": false` when anything was
+//! refused. A `4xx` or `5xx` answer from a reload means, here as for every other reload of the
+//! admin API, that nothing changed; a partly refused reload did change what is in force, so it
+//! is not one. A client that must notice a refusal reads `complete`.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+
+use crate::error::ApiError;
+use crate::operators::AdminIdentity;
+use crate::state::AppState;
+use crate::tenancy::{Changes, Tenancy, TenantEntry, Tenants};
+
+/// The audit record's tool of a tenants reload.
+pub(crate) const RELOAD_TOOL: &str = "admin.tenants.reload";
+
+fn tenancy(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {
+    // The routes are mounted only with tenancy on; fail closed anyway.
+    state
+        .tenancy()
+        .ok_or_else(|| ApiError::not_found("tenancy is not on"))
+}
+
+fn time_text(t: Option<time::OffsetDateTime>) -> Value {
+    t.and_then(|t| t.format(&Rfc3339).ok())
+        .map_or(Value::Null, Value::String)
+}
+
+/// `text` with the tenants directory's path replaced by `<tenants>`, so an answer never shows
+/// where the directory is on the host.
+pub(crate) fn scrub(tenancy: &Tenancy, text: &str) -> String {
+    let dir = tenancy.directory().display().to_string();
+    if dir.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(&dir, "<tenants>")
+}
+
+fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
+    let spec = e.spec.as_deref();
+    json!({
+        "name": name,
+        "display_name": spec.and_then(|s| s.file.display_name.clone()),
+        "loaded": spec.is_some(),
+        "enabled": e.enabled(),
+        "digest": spec.map(|s| s.digest.clone()),
+        "files": spec.map(|s| {
+            s.files
+                .iter()
+                .map(|(n, sha)| json!({ "name": n, "sha256": sha }))
+                .collect::<Vec<_>>()
+        }),
+        "loaded_at": time_text(e.loaded_at),
+        "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
+    })
+}
+
+fn tenants_json(tenancy: &Tenancy, tenants: &Tenants) -> Value {
+    json!({
+        "scanned_at": time_text(tenants.scanned_at),
+        "tenants": tenants
+            .entries
+            .iter()
+            .map(|(n, e)| entry_json(tenancy, n, e))
+            .collect::<Vec<_>>(),
+        "refused_entries": tenants
+            .refused
+            .iter()
+            .map(|(n, r)| json!({ "name": n, "reason": scrub(tenancy, r) }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /admin/tenants` (role `admin`): every tenant other than the default as loaded last,
+/// with whether it is loaded and enabled, the digest of its files, each file by name with its
+/// digest, when it was loaded and why its last reading was refused; and the entries of the
+/// directory that are not tenant directories.
+///
+/// # Errors
+///
+/// `404 not_found` when tenancy is off (the route is then not mounted at all).
+pub(crate) async fn list_tenants(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let tenancy = tenancy(&state)?;
+    let tenants = state.tenants().others();
+    Ok(Json(tenants_json(tenancy, &tenants)))
+}
+
+fn changes_json(tenancy: &Tenancy, c: &Changes) -> Value {
+    json!({
+        "added": c.added,
+        "changed": c.changed,
+        "disabled": c.disabled,
+        "removed": c.removed,
+        "unchanged": c.unchanged,
+        "refused": c
+            .refused
+            .iter()
+            .map(|r| json!({
+                "name": r.name,
+                "reason": scrub(tenancy, &r.reason),
+                "kept_previous": r.kept_previous,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// `POST /admin/tenants/reload` (role `admin`): read `[tenancy] directory` again and put in
+/// force every tenant that loaded: tenants added, changed, disabled (`enabled = false`) and
+/// removed (their directory is gone). A tenant whose files are refused keeps what it had and
+/// is named in `refused` with the reason; the others load. The `admin.tenants.reload` record
+/// (in the default tenant's chain until plan PR 5 gives the platform its own) is written
+/// before the swap, on a leader on Postgres in one transaction with the digests in force
+/// (each tenant's, `tenant:<name>`): when it cannot be, nothing changes.
+///
+/// Answers `200` with what changed, `complete` (whether nothing was refused), the tenants now
+/// in force as `GET /admin/tenants` shows them, and `audit_id`.
+///
+/// # Errors
+///
+/// `500 tenants_directory_unreadable` when the directory cannot be read at all,
+/// `admin_action_not_audited` when the record cannot be written, and
+/// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing changes.
+pub(crate) async fn reload_tenants(
+    State(state): State<Arc<AppState>>,
+    Extension(who): Extension<AdminIdentity>,
+) -> Result<Json<Value>, ApiError> {
+    let tenancy = Arc::clone(tenancy(&state)?);
+    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let now = state.now();
+    let scanning = Arc::clone(&tenancy);
+    let scan = state.blocking(move |_| scanning.scan(now)).await;
+    let scan = scan.map_err(|why| {
+        tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the tenants directory cannot be read; nothing changed (the cause is in the server \
+             log)",
+        )
+        .with_code("tenants_directory_unreadable")
+    })?;
+    let old = state.tenants().others();
+    let (next, changes) = crate::tenancy::merge(&old, scan, now);
+    for r in &changes.refused {
+        tracing::warn!(
+            tenant = %r.name,
+            kept_previous = r.kept_previous,
+            reason = %scrub(&tenancy, &r.reason),
+            "tenants reload: refused"
+        );
+    }
+    let arguments = json!({
+        "changes": changes_json(&tenancy, &changes),
+        "digests": next
+            .entries
+            .iter()
+            .filter_map(|(n, e)| e.spec.as_ref().map(|s| (n.clone(), Value::String(s.digest.clone()))))
+            .collect::<serde_json::Map<_, _>>(),
+    });
+    // The record and the swap: one task on the blocking pool that owns the reload lock, as
+    // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
+    // digest, commit with the record.
+    let audit_id = state
+        .blocking(move |s| {
+            let _reloading = reloading;
+            s.leadership.may_change()?;
+            let (in_force, audit_id) = crate::cluster_status::record_reload_with(
+                s,
+                "tenants",
+                |d| d.set_tenants(&next),
+                None,
+                None,
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: RELOAD_TOOL,
+                    arguments,
+                    now,
+                    taken: None,
+                },
+            )?;
+            s.leadership
+                .change_memory(|c| s.tenants().replace_others(c, next))?;
+            if let Some(w) = in_force {
+                w.done();
+            }
+            Ok::<_, ApiError>(audit_id)
+        })
+        .await?;
+    let tenants = state.tenants().others();
+    tracing::info!(
+        added = ?changes.added,
+        changed = ?changes.changed,
+        disabled = ?changes.disabled,
+        removed = ?changes.removed,
+        refused = changes.refused.len(),
+        "tenants reloaded"
+    );
+    let mut body = tenants_json(&tenancy, &tenants);
+    body["complete"] = json!(changes.complete());
+    body["changes"] = changes_json(&tenancy, &changes);
+    body["audit_id"] = json!(audit_id);
+    Ok(Json(body))
+}

@@ -48,6 +48,11 @@ use crate::state::AppState;
 /// The file sets a takeover reloads, in the order of the reload, as the digests name them.
 pub const SETS: [&str; 5] = ["keys", "policies", "operators", "agents", "tls"];
 
+/// The prefix of a tenant's digest: `tenant:<name>`, one per tenant other than the default
+/// that is loaded (plan PR 6). None without `[tenancy]`, so the digests of a server without
+/// it are what they were.
+pub const TENANT_PREFIX: &str = "tenant:";
+
 /// The digest of a set that has nothing in force (no `policy.policies_path`, no
 /// `[server.tls]`).
 pub const NONE: &str = "none";
@@ -78,26 +83,61 @@ impl Digests {
     }
 
     /// The sets whose digests differ between `self` and `other` (a set missing on one side
-    /// differs).
-    pub fn differing(&self, other: &Self) -> Vec<&'static str> {
-        SETS.into_iter()
-            .filter(|s| self.0.get(*s) != other.0.get(*s))
+    /// differs): the [`SETS`] in order, then each tenant (`tenant:<name>`) either side names,
+    /// in name order. A tenant one side has and the other has not differs, as a set does: an
+    /// older node, which names no tenant, differs from one with tenants loaded.
+    pub fn differing(&self, other: &Self) -> Vec<String> {
+        let tenants: std::collections::BTreeSet<&String> = self
+            .0
+            .keys()
+            .chain(other.0.keys())
+            .filter(|k| k.starts_with(TENANT_PREFIX))
+            .collect();
+        SETS.iter()
+            .map(|s| (*s).to_owned())
+            .chain(tenants.into_iter().cloned())
+            .filter(|s| self.0.get(s) != other.0.get(s))
             .collect()
     }
 
     /// As [`differing`](Self::differing), leaving out a set either side did not read.
-    pub fn drift(&self, other: &Self) -> Vec<&'static str> {
+    pub fn drift(&self, other: &Self) -> Vec<String> {
         self.differing(other)
             .into_iter()
             .filter(|s| {
-                self.0.get(*s).map(String::as_str) != Some(UNCHECKED)
-                    && other.0.get(*s).map(String::as_str) != Some(UNCHECKED)
+                self.0.get(s).map(String::as_str) != Some(UNCHECKED)
+                    && other.0.get(s).map(String::as_str) != Some(UNCHECKED)
             })
+            .collect()
+    }
+
+    /// Every set `differing` compares when nothing can be compared (a record that does not
+    /// verify or parse): the [`SETS`] and each tenant this side names.
+    pub fn all_sets(&self) -> Vec<String> {
+        SETS.iter()
+            .map(|s| (*s).to_owned())
+            .chain(
+                self.0
+                    .keys()
+                    .filter(|k| k.starts_with(TENANT_PREFIX))
+                    .cloned(),
+            )
             .collect()
     }
 
     fn set(&mut self, set: &str, digest: String) {
         self.0.insert(set.to_owned(), digest);
+    }
+
+    /// Replace the tenants' digests with those of `tenants` (each loaded tenant's).
+    pub(crate) fn set_tenants(&mut self, tenants: &crate::tenancy::Tenants) {
+        self.0.retain(|k, _| !k.starts_with(TENANT_PREFIX));
+        for (name, e) in &tenants.entries {
+            if let Some(spec) = &e.spec {
+                self.0
+                    .insert(format!("{TENANT_PREFIX}{name}"), spec.digest.clone());
+            }
+        }
     }
 }
 
@@ -189,8 +229,8 @@ pub(crate) fn agents_digest(clients: &crate::clientauth::ClientSets) -> String {
 
 /// The digests of what this node enforces now, from memory.
 pub fn in_memory(state: &AppState) -> Digests {
-    // The default tenant's sets: the only tenant (PR 6 of the multi-tenancy plan adds the
-    // digests of the others).
+    // The default tenant's sets, then one digest per other tenant loaded (none without
+    // `[tenancy]`).
     let tenant = state.tenants().default_tenant();
     let mut d = Digests::default();
     d.set("keys", keys_digest(&tenant.keys()));
@@ -209,6 +249,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     );
     d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
+    d.set_tenants(&state.tenants().others());
     d
 }
 
@@ -326,6 +367,18 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             .map_err(|e| format!("agents: {e:#}"))?
             .0;
         d.set("agents", agents_digest(&clients));
+    }
+    // The tenants: as `POST /admin/tenants/reload` reads them, merged with what is in force
+    // (a tenant whose files it would refuse keeps what it had, so its digest is the one in
+    // memory).
+    if let Some(tenancy) = state.tenancy().cloned() {
+        let now = state.now();
+        let scan = state
+            .blocking(move |_| tenancy.scan(now))
+            .await
+            .map_err(|e| format!("tenants: {e}"))?;
+        let (next, _) = crate::tenancy::merge(&state.tenants().others(), scan, now);
+        d.set_tenants(&next);
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
     // certificate is read, as a reload would, to report it and to find a file it would refuse.
@@ -698,28 +751,28 @@ async fn promote_on_postgres(
         .clone();
     // What differs from the digests in force: every set when their record does not verify
     // under a key the file lists, or does not parse.
-    let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<&str>) = match &found
-    {
-        None => (None, None, Vec::new()),
-        Some(row) => match (row.verify(&keys), Digests::parse(&row.digests)) {
-            (Ok(()), Some(old)) => {
-                let d = memory.differing(&old);
-                (Some(row.epoch), Some(old), d)
-            }
-            (Err(why), _) => {
-                tracing::error!(
-                    in_force_epoch = row.epoch,
-                    in_force_seq = row.seq,
-                    kid = %row.kid,
-                    why = %why,
-                    "the newest record of the digests in force does not verify under a key \
-                     this node's keys file lists"
-                );
-                (Some(row.epoch), None, SETS.to_vec())
-            }
-            (Ok(()), None) => (Some(row.epoch), None, SETS.to_vec()),
-        },
-    };
+    let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
+        match &found {
+            None => (None, None, Vec::new()),
+            Some(row) => match (row.verify(&keys), Digests::parse(&row.digests)) {
+                (Ok(()), Some(old)) => {
+                    let d = memory.differing(&old);
+                    (Some(row.epoch), Some(old), d)
+                }
+                (Err(why), _) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        kid = %row.kid,
+                        why = %why,
+                        "the newest record of the digests in force does not verify under a key \
+                         this node's keys file lists"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
+                (Ok(()), None) => (Some(row.epoch), None, memory.all_sets()),
+            },
+        };
     // The value that accepts these files over the newest record: what the refusal prints,
     // and what an acceptance must be. With no record at all there is nothing to override.
     let wanted = found.as_ref().map(|row| DigestOverride {
@@ -985,6 +1038,33 @@ pub(crate) fn record_reload<'a>(
     )>,
     record: ReloadRecord,
 ) -> Result<(Option<InForceWrite<'a>>, Option<uuid::Uuid>), ApiError> {
+    record_reload_with(
+        state,
+        set,
+        move |d| d.set(set, digest),
+        signer,
+        ceilings,
+        record,
+    )
+}
+
+/// As [`record_reload`], for a reload whose new digests `edit` makes from those in memory
+/// (`label` names it in the log): the tenants reload replaces every tenant's digest.
+///
+/// # Errors
+///
+/// As [`record_reload`].
+pub(crate) fn record_reload_with<'a>(
+    state: &'a AppState,
+    label: &str,
+    edit: impl FnOnce(&mut Digests),
+    signer: Option<&attenuo_token::DetachedSigner>,
+    ceilings: Option<(
+        &attenuo_audit::CheckpointTrust,
+        &attenuo_audit::CheckpointKeys,
+    )>,
+    record: ReloadRecord,
+) -> Result<(Option<InForceWrite<'a>>, Option<uuid::Uuid>), ApiError> {
     #[cfg(feature = "postgres")]
     if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
         state.leadership.cluster_store(),
@@ -995,9 +1075,9 @@ pub(crate) fn record_reload<'a>(
             store,
             epoch,
         }
-        .record(set, digest, signer, ceilings, record);
+        .record(label, edit, signer, ceilings, record);
     }
-    let _ = (set, digest, signer, ceilings);
+    let _ = (label, edit, signer, ceilings);
     let ReloadRecord {
         actor,
         tool,
@@ -1047,7 +1127,7 @@ impl<'a> Reload<'a> {
     fn record(
         self,
         set: &str,
-        digest: String,
+        edit: impl FnOnce(&mut Digests),
         signer: Option<&attenuo_token::DetachedSigner>,
         ceilings: Option<(
             &attenuo_audit::CheckpointTrust,
@@ -1067,7 +1147,7 @@ impl<'a> Reload<'a> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut digests = in_memory(state);
-        digests.set(set, digest);
+        edit(&mut digests);
         let digests = digests.json();
         let own;
         let signer = match signer {
@@ -1274,7 +1354,7 @@ pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// its files and of what it holds in memory, the sets whose files differ from the digests in
 /// force, and its clock gap.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
+async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
     let files = on_disk(state).await;
     let memory = in_memory(state);
     #[cfg(feature = "postgres")]
@@ -1301,7 +1381,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
         verified = Some(ok);
         match Digests::parse(&row.digests) {
             Some(old) if ok => drift = f.digests.drift(&old),
-            _ => drift = SETS.to_vec(),
+            _ => drift = f.digests.all_sets(),
         }
     }
     #[cfg(not(feature = "postgres"))]
@@ -1357,7 +1437,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
         let counters = state.leadership.counters();
         for (i, set) in SETS.iter().enumerate() {
             counters.digest_drift[i].store(
-                u64::from(drift.contains(set)),
+                u64::from(drift.iter().any(|d| d == set)),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -1504,7 +1584,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         "clock": Value::Null,
         "replication": Value::Null,
         "in_force": Value::Null,
-        "drift": Vec::<&str>::new(),
+        "drift": Vec::<String>::new(),
         "nodes": Vec::<Value>::new(),
         "key_ceilings": Vec::<Value>::new(),
     });
@@ -1556,7 +1636,9 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             });
             body["drift"] = match (&files, &old) {
                 (Ok(f), Some(old)) if verified => json!(f.digests.drift(old)),
-                _ => json!(SETS),
+                _ => json!(files
+                    .as_ref()
+                    .map_or_else(|_| memory.all_sets(), |f| f.digests.all_sets())),
             };
         }
         body["nodes"] = nodes
@@ -1620,6 +1702,47 @@ mod tests {
         assert_ne!(a.combined(), b.combined());
         assert_eq!(Digests::parse(&a.json()), Some(a.clone()));
         assert_eq!(Digests::parse("[1]"), None);
+    }
+
+    /// Each tenant's digest is compared as a set is: after the sets, by name; a tenant one
+    /// side has and the other has not differs (an older node, which names no tenant, differs
+    /// from a node with tenants loaded), and without tenants nothing changes.
+    #[test]
+    fn tenant_digests_are_compared_as_the_sets_are() {
+        let base = [("keys", "1"), ("policies", "2")];
+        let plain = digests(&base);
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut pairs = base.to_vec();
+            pairs.extend_from_slice(extra);
+            digests(&pairs)
+        };
+        let a = with(&[("tenant:acme", "a1"), ("tenant:beta", "b1")]);
+        let b = with(&[("tenant:acme", "a2"), ("tenant:beta", "b1")]);
+        assert_eq!(a.differing(&b), ["tenant:acme"]);
+        // Only on one side, either way.
+        let c = with(&[("tenant:acme", "a1")]);
+        assert_eq!(a.differing(&c), ["tenant:beta"]);
+        assert_eq!(c.differing(&a), ["tenant:beta"]);
+        assert_eq!(plain.differing(&a), ["tenant:acme", "tenant:beta"]);
+        // A tenant's digest moves the combined digest an override names.
+        assert_ne!(a.combined(), b.combined());
+        // `all_sets`: every set, then this side's tenants.
+        assert_eq!(
+            a.all_sets(),
+            [
+                "keys",
+                "policies",
+                "operators",
+                "agents",
+                "tls",
+                "tenant:acme",
+                "tenant:beta"
+            ]
+        );
+        assert_eq!(plain.all_sets(), SETS);
+        // The drift leaves out an unchecked side, for tenants as for sets.
+        let d = with(&[("tenant:acme", UNCHECKED), ("tenant:beta", "b1")]);
+        assert!(a.drift(&d).is_empty());
     }
 
     /// The value `GET /admin/cluster` shows to accept this node's files is the one a takeover
