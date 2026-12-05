@@ -1398,10 +1398,10 @@ async fn a_sink_put_back_after_a_prune_counts_its_gap_and_goes_on() {
     let lines = c.lines();
     assert_eq!(lines[0]["seq"], 21, "{}", lines[0]);
     assert_eq!(lines[0]["stream"]["dropped"], 20, "{}", lines[0]);
-    assert_eq!(
-        srv.status().state,
-        attenuo_server::audit_export::SinkState::Ok
-    );
+    // The receiver holds the last line before its reply reaches the sink, and the sink marks
+    // itself Ok only once it commits that reply, so wait for the commit.
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().state == attenuo_server::audit_export::SinkState::Ok).await;
     srv.down().await;
 }
 
