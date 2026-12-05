@@ -1022,7 +1022,9 @@ It takes the keys of [`[server.tls]`](#servertls) with the same rules: `cert_pem
 
 ### `[admin_ui.oidc]`
 
-**Not accepted at start yet.** Console sign-in through an OpenID Connect provider ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9) is being built in steps ([the plan](../design/multi-tenancy-plan.md), PR 14). This release keeps console sessions in memory, where they would not survive a restart or a failover, so the section refuses to start (`[admin_ui.oidc] is not accepted yet`). A later release stores sessions in the database and accepts it. Without the section nothing changes: the console logs in with an admin token and sets no cookie. The keys below are what the section will take; this table is their reference.
+**Experimental.** Console sign-in through an OpenID Connect provider ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9). The server logs a warning at start when the section is set. It has been tried only against test providers, not against Okta, Entra ID, Auth0, Google or any other real provider. Keep an admin token (`[admin] token` or an `[[admin.operators]]` entry) so that you can still use the console if sign-in fails. Without the section nothing changes: the console logs in with an admin token and sets no cookie. The [admin console guide](../guides/admin-console.md#console-sign-in) shows how to set it up.
+
+Sign-ins in progress and sessions are kept in the server's database (schema version 12; run `attenuo store migrate` on Postgres before you start a new server). So a session survives a restart, and on Postgres a failover. The database holds only SHA-256 digests of the session cookie, the CSRF token, the sign-in's `state` and the login cookie, never the values themselves, and no PKCE verifier or nonce: the server works those out again from the login cookie at the callback. A copy of the database does not let anyone sign in as an operator.
 
 With sign-in on, the console's "Sign in" sends the browser to the provider (authorization code with PKCE) and back to `redirect_uri`, and the server keeps a session in a `__Host-attenuo-session` cookie (`HttpOnly; Secure; SameSite=Strict; Path=/`). The cookie works on the console listener only; the main and admin listeners never read cookies. A request made with the cookie that is not a `GET` must send `Origin` equal to the console's origin, `Content-Type: application/json`, and the session's CSRF token in `X-Attenuo-CSRF` ([Console sign-in](http-api.md#console-sign-in)).
 
@@ -1036,7 +1038,7 @@ The start-up checks: `issuer` is `https://` (or `http://` on a loopback host, fo
 | `client_key_path` | unset | A private key for `private_key_jwt`. Not supported yet: setting it refuses to start. |
 | `redirect_uri` | required | The console's callback as the browser reaches it, registered at the provider: an absolute URL ending in `/admin/ui/callback`, with no query. The console's origin (for the `Origin` check) is taken from it. |
 | `scopes` | `["openid", "profile"]` | The scopes asked for. Must hold `openid`; add the one that makes the provider send the claims the mappings read (`groups`, say). |
-| `session_idle_minutes` | `15` | A session with no request for this long ends. 1 to 1440, at most `session_max_hours`. The server writes the last use at most once a minute. |
+| `session_idle_minutes` | `15` | A session with no request for this long ends. 1 to 1440, at most `session_max_hours`. The server writes the last use at most once a minute. A session whose last use is more than 60 seconds ahead of the server's clock (the clock was set back) ends too. |
 | `session_max_hours` | `8` | A session ends this long after its sign-in, used or not. 1 to 168. |
 | `step_up_max_age_seconds` | `300` | How recent a sign-in sensitive actions will need (step-up, a later release). Checked only: 1 to 86400. |
 | `allow_token_login` | `true` | Keep the console's token form working (break-glass when the provider is down). Each token login on the console is logged as a warning and counted in `console_token_logins_total`. With `false`, a bearer on the console listener is refused with `403 console_token_login_disabled`; the admin listener and the CLI are not affected. |
@@ -1044,6 +1046,8 @@ The start-up checks: `issuer` is `https://` (or `http://` on a loopback host, fo
 #### `[[admin_ui.oidc.roles]]`
 
 Which claim values give which role. A sign-in gets the highest role of the entries that match; one that matches none is refused (`403 console_login_no_role`) and gets no session.
+
+`POST /admin/operators/reload` reads these entries again (and no other key of the section). From the next request on, every session's role is worked out again from the claims kept at sign-in: a session whose role went down has the lower role, and a session whose claims match no entry any more ends. The server keeps only the claims the entries read at sign-in, so an entry on a claim that was not kept matches nothing for sessions made before the reload. Turning sign-in on or off, and every other key of the section, needs a restart.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

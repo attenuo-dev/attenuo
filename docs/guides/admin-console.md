@@ -56,6 +56,66 @@ The token stays in the memory of that browser tab. It is not written to `localSt
 
 Each of these brings back the login screen.
 
+## Console sign-in
+
+**Experimental.** Operators can sign in to the console through an OpenID Connect provider instead of pasting a token. It has been tried only against test providers, not against Okta, Entra ID, Auth0, Google or any other real provider. Try it with yours before you rely on it, and keep an admin token for break-glass.
+
+### What you need
+
+- A provider that supports the authorization code flow with PKCE (`S256`) and `client_secret_basic` at its token endpoint, publishes a discovery document at `<issuer>/.well-known/openid-configuration`, and signs ID tokens with RS256, ES256 or EdDSA.
+- A client registered at the provider for the console, with its client secret, and the redirect URI `https://<console host>/admin/ui/callback` (or `http://localhost:<port>/admin/ui/callback` when you reach the console over a tunnel on loopback).
+- A claim in the ID token that says who may do what, such as `groups`.
+- The console served over HTTPS (`[admin_ui.tls]` or a proxy in front of it), or reached at `http://localhost` over a tunnel: the session cookie is `Secure`.
+- On Postgres, the schema at version 12 (`attenuo store migrate`). On SQLite the server migrates the file at start.
+
+### Turn it on
+
+```toml
+[admin_ui]
+enabled = true
+listen = "127.0.0.1:9101"
+allow_write = true
+
+[admin_ui.oidc]
+issuer = "https://login.example.com"
+client_id = "attenuo-console"
+client_secret_file = "/etc/attenuo/console-client-secret"   # mode 0600
+redirect_uri = "https://console.example.com/admin/ui/callback"
+scopes = ["openid", "profile", "groups"]
+# allow_token_login = true   # the default: the token form stays as break-glass
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "attenuo-admins"
+role = "admin"
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "attenuo-viewers"
+role = "viewer"
+```
+
+Restart the server. It logs a warning that console sign-in is experimental. The console page now shows **Sign in**. A sign-in gets the highest role of the entries that match; someone who matches none is refused and gets no session. Every key is in the [config reference](../reference/config.md#adminuioidc).
+
+### Sessions
+
+- A session ends after 15 minutes without a request (`session_idle_minutes`), 8 hours after the sign-in (`session_max_hours`), on **Sign out**, or when its role mapping is taken away. The page also signs out after 15 minutes without input.
+- Sessions are kept in the server's database, so they survive a restart. On Postgres they survive a failover, and only the leader serves sign-in.
+- The database holds only SHA-256 digests of the cookies and tokens. A copy of the database (a backup, say) does not let anyone sign in as an operator.
+- `attenuo store import` does not copy sessions: after a move from SQLite to Postgres, operators sign in again.
+- At most 8 sessions per account (the least recently used one ends) and 4096 in all (past that a sign-in is refused with 503 `console_sessions_full`).
+- At most 8 sign-ins in progress per client address and 1024 in all. Past that the oldest sign-in of that address gives way; nobody is refused. Behind a reverse proxy every browser has the proxy's address, so they share the 8.
+
+### Change who has which role
+
+Edit `[[admin_ui.oidc.roles]]` in the config file and run `attenuo admin operator reload` (or press the operators reload on the Reload screen). The answer says `console_roles: changed`. From each session's next request on, its role is worked out again: a lower role applies at once, and a session that matches no entry any more ends. Only the role entries are reloaded; any other change to `[admin_ui.oidc]`, and turning sign-in on or off, needs a restart (the answer says `restart_needed` when the file has no `[admin_ui.oidc]`).
+
+To remove one person at once, remove them from the group at the provider, then end their session by reloading a mapping that no longer matches them, or wait for the idle time. A session is not checked against the provider again after the sign-in.
+
+### Break-glass token login
+
+With `allow_token_login = true` (the default) the token form stays under **Sign in**. Use it when the provider is down. Each token login on the console is logged as a warning and counted in `console_token_logins_total`. With `allow_token_login = false` the console refuses tokens (403 `console_token_login_disabled`); the admin listener and the CLI still take them.
+
 ## The screens
 
 ### Audit
@@ -151,7 +211,7 @@ One action writes even when `allow_write` is off, because it changes no lease, p
 ## Security model
 
 - **Separate listener.** The main listener also serves `/mcp/{server}`, where an upstream MCP server chooses the response type. If the console shared that origin, a hostile upstream could answer with HTML and run script next to the admin token. The console's own listener serves only the console files and the admin API. The files are compiled into the server: the page, its stylesheet and scripts, and the brand favicon (`assets/brand/favicon.svg`, served as `image/svg+xml` under `/admin/ui/` and at `/favicon.svg`, with the same headers as the other files).
-- **Same token as the CLI.** The console has no accounts or sessions of its own. Anyone with an admin token can do with `curl` everything the console can with it, and no more: the role is checked by the server.
+- **Same token as the CLI.** Without [console sign-in](#console-sign-in), the console has no accounts or sessions of its own. Anyone with an admin token can do with `curl` everything the console can with it, and no more: the role is checked by the server.
 - **No dev mint.** `POST /admin/root-token` is never mounted on the console listener, whatever `[dev] allow_root_mint` says.
 - **Strict page policy.** Every response carries a Content-Security-Policy that allows only the console's own scripts, styles and requests, no inline script, no framing and no form posts, and turns on Trusted Types. The console builds every element as text; it never turns a string into HTML. A test in the server scans the embedded files for HTML-parsing calls, `eval`, `javascript:` URLs, inline handlers and inline scripts or styles, and fails the build if one appears. So a tool name such as `<img src=x onerror=alert(1)>` in the log shows up as those characters.
 - **No cross-site requests.** No CORS header is ever sent, so another site's page cannot read admin answers. Every `POST` must say `Content-Type: application/json`, which a cross-site form cannot send without a CORS preflight the listener never grants.
@@ -160,7 +220,7 @@ One action writes even when `allow_write` is off, because it changes no lease, p
 
 ## Limits
 
-- Operators log in with bearer tokens, not with an identity provider; there are no sessions, no expiry and no second factor. Admin actions are audited as the operator (`urn:attenuo:admin:<name>`), or as `urn:attenuo:admin` for the shared `[admin] token`. Reads are not audited.
+- Without [console sign-in](#console-sign-in), operators log in with bearer tokens; there are no sessions, no expiry and no second factor. Sign-in through a provider is experimental. Admin actions are audited as the operator (`urn:attenuo:admin:<name>`), or as `urn:attenuo:admin` for the shared `[admin] token`. Reads are not audited.
 - The decision view shows lease states and policy text as they are now, not as they were when the decision was made.
 - The lease page shows run-limit counters and the user's windows as they are now. Refunding a charge is not a console action; use `POST /admin/budgets/refund` on the admin API.
 - Readiness (`/readyz`) is served on the main listener only; the Verify page says so instead of showing it.
