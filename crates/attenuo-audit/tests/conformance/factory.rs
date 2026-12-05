@@ -732,14 +732,34 @@ mod pg {
     /// fresh, random name, migrated by [`Factory::open`] and dropped with the database's last
     /// handle), on the test database. Each handle opens its own stores, as a second server
     /// process would.
+    ///
+    /// **Row-level security.** On a cluster made for the tests
+    /// (`ATTENUO_TEST_POSTGRES_THROWAWAY=1`, as in CI) the handles' stores run as
+    /// [`RLS_ROLE`] (made here when missing): not a superuser and without `BYPASSRLS`, so
+    /// every case runs with the tenant tables' row-level security in force (schema 13), which
+    /// the migration forces on the tables' owner too. A statement that reached another
+    /// tenant's rows, or a transaction that set no tenant, shows as a failed case. The role
+    /// is a member of the test login (the owner of every schema made here) and of
+    /// `attenuo_prune`, so it keeps what the cases had as the test login: the owner's leave to
+    /// write an audit row dated ahead (the prune cases date theirs) and the prune's deletes.
+    /// Elsewhere the handles run as the test login, a superuser, which row-level security
+    /// does not hold.
     pub struct Postgres {
         base: PostgresConfig,
+        /// [`RLS_ROLE`] exists and the handles run as it.
+        roles: bool,
     }
+
+    /// The role the handles' stores run as on a cluster made for the tests.
+    pub const RLS_ROLE: &str = "attenuo_conformance";
 
     /// One database of the suite: its schema, the options its log is opened with, and a
     /// handle that drops the schema when the last [`Db`] on it goes.
     pub(super) struct Schema {
         config: PostgresConfig,
+        /// The config the handles' stores open with: as [`RLS_ROLE`] when
+        /// [`Postgres::roles`], else the test login's.
+        runtime: PostgresConfig,
         opts: Options,
         admin: PostgresLeaseStore,
         /// The schema's leader fence: its lease is taken when the schema is made, and every
@@ -767,8 +787,59 @@ mod pg {
             base.pool_size = 8;
             base.checkout_timeout = std::time::Duration::from_secs(30);
             base.io_timeout = std::time::Duration::from_secs(30);
-            let f = Self { base };
-            f.schema(Options::default()).map_err(|e| e.to_string())?;
+            let mut f = Self { base, roles: false };
+            let probe = f.schema(Options::default()).map_err(|e| e.to_string())?;
+            if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() == Ok("1") {
+                probe
+                    .admin
+                    .execute_batch(
+                        "DO $$ BEGIN IF (SELECT count(*) FROM pg_roles WHERE rolname IN \
+                         ('attenuo_runtime', 'attenuo_prune')) < 2 THEN \
+                         RAISE EXCEPTION 'no roles'; END IF; END $$",
+                    )
+                    .or_else(|_| {
+                        probe
+                            .admin
+                            .execute_batch(attenuo_audit::postgres::ROLES_SQL)
+                    })
+                    .map_err(|e| format!("the roles of roles.sql: {e}"))?;
+                probe
+                    .admin
+                    .execute_batch(&format!(
+                        "DO $$ BEGIN \
+                         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RLS_ROLE}') THEN \
+                         CREATE ROLE {RLS_ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB \
+                         NOCREATEROLE; END IF; \
+                         IF NOT pg_has_role('{RLS_ROLE}', current_user, 'MEMBER') THEN \
+                         EXECUTE format('GRANT %I TO {RLS_ROLE}', current_user); END IF; \
+                         IF NOT pg_has_role('{RLS_ROLE}', 'attenuo_prune', 'MEMBER') THEN \
+                         GRANT attenuo_prune TO {RLS_ROLE}; END IF; END $$"
+                    ))
+                    .map_err(|e| format!("the role {RLS_ROLE}: {e}"))?;
+                f.roles = true;
+                // The cases run under row-level security, or not at all.
+                let probe = f.schema(Options::default()).map_err(|e| e.to_string())?;
+                let store = PostgresLeaseStore::open(&probe.runtime, &probe.fence)
+                    .map_err(|e| e.to_string())?;
+                let active = store
+                    .with_raw_tx(|tx| {
+                        tx.value_text(
+                            "SELECT current_user::text || ' ' || row_security_active('leases')",
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                if active != format!("{RLS_ROLE} true") {
+                    return Err(format!(
+                        "row-level security is not in force for the cases: {active}"
+                    ));
+                }
+            } else {
+                eprintln!(
+                    "conformance: the Postgres cases run as the test login, which row-level \
+                     security does not hold; set ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster \
+                     made for the tests to run them as the runtime role"
+                );
+            }
             Ok(f)
         }
 
@@ -778,8 +849,13 @@ mod pg {
             PostgresLeaseStore::migrate(&config)?;
             let fence = attenuo_audit::postgres::lead_for_tests(&config)?;
             let admin = PostgresLeaseStore::open(&config, &fence)?;
+            let mut runtime = config.clone();
+            if self.roles {
+                runtime.session_role = Some(RLS_ROLE.into());
+            }
             Ok(Arc::new(Schema {
                 config,
+                runtime,
                 opts,
                 admin,
                 fence,
@@ -788,10 +864,10 @@ mod pg {
 
         fn handle(schema: Arc<Schema>) -> Db {
             let leases = Arc::new(
-                PostgresLeaseStore::open(&schema.config, &schema.fence)
+                PostgresLeaseStore::open(&schema.runtime, &schema.fence)
                     .expect("open the Postgres store"),
             );
-            let mut log = PostgresAudit::open(&schema.config, &schema.fence)
+            let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres audit log");
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);

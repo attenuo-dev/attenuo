@@ -493,7 +493,8 @@ impl PostgresAudit {
     ) -> Result<PrunePlan, AuditError> {
         let keys = &self.inner.trust;
         let walk = self.inner.walk;
-        self.inner.store.fenced_snapshot(|tx| {
+        // In platform scope: the floor (`live_run_seq`) counts every tenant's leases.
+        self.inner.store.platform_fenced_snapshot(|tx| {
             let in_progress = trust::prune_blocker(tx, keys)?.is_some();
             let anchor = trust::signed_anchor(tx, keys)?;
             let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
@@ -654,7 +655,9 @@ impl PostgresAudit {
             .load(std::sync::atomic::Ordering::SeqCst);
         // 1. The guards and what is signed, in one snapshot.
         let sink = inner.delivery_sink.as_deref();
-        let start = inner.store.fenced_snapshot(|tx| {
+        // In platform scope: the prune's guards read the floor (`live_run_seq`), which counts
+        // every tenant's leases. Platform scope reads them and can write none.
+        let start = inner.store.platform_fenced_snapshot(|tx| {
             let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
             let mut ctx = PgChainTx::new(tx, false, &inner.trust);
             ctx.walk = inner.walk;
@@ -686,7 +689,7 @@ impl PostgresAudit {
         let kid = current.kid();
         // Run again after a deadlock or a serialization failure, as every write is: the
         // server rolled the attempt back, and the next one checks everything again.
-        let done = inner.store.write_with(|tx| {
+        let done = inner.store.platform_write_with(|tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
             let mut ctx = PgChainTx::new(tx, true, &inner.trust);

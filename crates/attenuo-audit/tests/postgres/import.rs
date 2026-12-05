@@ -559,7 +559,33 @@ fn a_pruned_store_round_trips() {
 /// its own rows and not the other's (ADR-0039 section 7, plan PR 3b).
 #[test]
 fn another_tenant_keeps_its_rows_and_its_tenant() {
-    let Some((config, issuer, dir)) = setup("another_tenant_keeps_its_rows_and_its_tenant") else {
+    import_another_tenant("another_tenant_keeps_its_rows_and_its_tenant", None);
+}
+
+/// The same import with row-level security in force (schema 13): run by a role that acts
+/// as the schema's owner (a member of it, as the migration login is the owner) but is not a
+/// superuser and has no `BYPASSRLS`, which the forced policies hold. The copy writes each
+/// tenant's rows under that tenant's setting and reads every row back in platform scope;
+/// the handles that read the copy run as that role too (plan PR 4).
+#[test]
+fn another_tenant_imports_under_row_level_security() {
+    let test = "another_tenant_imports_under_row_level_security";
+    let Some(config) = base(test) else {
+        return;
+    };
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!("{test}: skipped, it makes a role; set ATTENUO_TEST_POSTGRES_THROWAWAY=1");
+        return;
+    }
+    let probe = Target::new(&config);
+    let role = crate::row_security::owner_member_role(&probe.dropper);
+    import_another_tenant(test, Some(role));
+}
+
+/// [`another_tenant_keeps_its_rows_and_its_tenant`], the import and the reads run as `role`
+/// when one is given.
+fn import_another_tenant(test: &str, role: Option<&str>) {
+    let Some((config, issuer, dir)) = setup(test) else {
         return;
     };
     let path = populated(dir.path(), &issuer, 40, 0);
@@ -615,9 +641,18 @@ fn another_tenant_keeps_its_rows_and_its_tenant() {
         a.create_approval(&theirs_approval).unwrap();
     }
     let target = Target::new(&config);
+    let mut as_role = target.config.clone();
+    as_role.session_role = role.map(str::to_owned);
+    if role.is_some() {
+        let rls: i64 = PostgresLeaseStore::open(&as_role, &Fence::new())
+            .unwrap()
+            .with_raw_tx(|tx| tx.value_i64("SELECT count(*) WHERE row_security_active('leases')"))
+            .unwrap();
+        assert_eq!(rls, 1, "row-level security holds the import's role");
+    }
     let report = import_sqlite(
         &path,
-        &target.config,
+        &as_role,
         &keys(&issuer),
         ImportOptions::default().batch_rows(5),
     )
@@ -655,7 +690,7 @@ fn another_tenant_keeps_its_rows_and_its_tenant() {
 
     // Each tenant's handle reads its own rows only.
     let fence = lead_for_tests(&target.config).unwrap();
-    let raw = Arc::new(PostgresLeaseStore::open(&target.config, &fence).unwrap());
+    let raw = Arc::new(PostgresLeaseStore::open(&as_role, &fence).unwrap());
     let theirs = TenantScoped::new(team, raw.clone());
     let mine = TenantScoped::new(TenantId::default_tenant(), raw);
     let t = time::OffsetDateTime::now_utc();

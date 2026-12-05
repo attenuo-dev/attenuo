@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 12;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 13;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -460,6 +460,39 @@ CREATE INDEX console_sessions_subject_idx ON console_sessions (issuer, subject, 
 CREATE INDEX console_sessions_seen_idx ON console_sessions (last_seen);
 CREATE INDEX console_sessions_expiry_idx ON console_sessions (expires_at);";
 
+/// The statements of version 13 for each table named: row-level security enabled and forced,
+/// and the two policies of [`ROW_POLICIES`](super::ROW_POLICIES), as created.
+macro_rules! row_security {
+    ($($table:literal),* $(,)?) => {
+        concat!($(
+            "ALTER TABLE ", $table, " ENABLE ROW LEVEL SECURITY;\n",
+            "ALTER TABLE ", $table, " FORCE ROW LEVEL SECURITY;\n",
+            "CREATE POLICY tenant_rows ON ", $table, " AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "USING (tenant = NULLIF(current_setting('attenuo.tenant', true), '')) ",
+            "WITH CHECK (tenant = NULLIF(current_setting('attenuo.tenant', true), ''));\n",
+            "CREATE POLICY platform_read ON ", $table, " AS PERMISSIVE FOR SELECT TO PUBLIC ",
+            "USING (current_setting('attenuo.scope', true) = 'platform');\n",
+        )*)
+    };
+}
+
+/// Version 13: row-level security on every table with a `tenant` column (ADR-0039 section 7,
+/// R2), as the second line behind the `tenant = $n` of every statement. Enabled and forced,
+/// so the tables' owner (the migration login, and `attenuo store import`) is held to the
+/// policies too; a superuser and a role with `BYPASSRLS` are not, and the start-up check
+/// refuses both for the server's logins. Two permissive policies for every role:
+///
+/// * `tenant_rows`, for every command: a row is read, changed or written only when its
+///   `tenant` is the transaction's `attenuo.tenant` setting. A missing or empty setting
+///   matches nothing.
+/// * `platform_read`, for `SELECT` only: every row is read when `attenuo.scope` is
+///   `platform`. No policy lets such a transaction change a row (an `UPDATE` or `DELETE`
+///   also needs `tenant_rows`, and an `INSERT` checks only it).
+///
+/// The store sets both settings, transaction-local, in every transaction it begins
+/// (`Scope`). Catalogue changes only: no table is read or rewritten.
+const V13: &str = tenant_tables!(row_security);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -566,6 +599,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 12,
         sql: V12,
     },
+    Migration {
+        version: 13,
+        description: "row-level security (ADR-0039 section 7): enabled and forced on every \
+                      table with a `tenant` column, with a policy that lets a transaction read \
+                      and write only the rows of the tenant in its `attenuo.tenant` setting, \
+                      and one that lets a transaction whose `attenuo.scope` is `platform` read \
+                      every row and write none",
+        compatible_from: 13,
+        sql: V13,
+    },
 ];
 
 const _: () = assert!(
@@ -655,7 +698,8 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
         )),
         Some((found, compatible_from)) => {
             if runs_on(POSTGRES_SCHEMA_VERSION, found, compatible_from) {
-                audit_ready(&mut tx)
+                audit_ready(&mut tx)?;
+                row_security_ready(&mut tx)
             } else if found > POSTGRES_SCHEMA_VERSION {
                 Err(AuditError::SchemaTooNew {
                     found,
@@ -811,6 +855,9 @@ pub(crate) fn migrate_to(
                 .find(|m| m.version == at + 1 && m.version <= target)
             else {
                 audit_ready(&mut tx)?;
+                if at >= 13 {
+                    row_security_ready(&mut tx)?;
+                }
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
             };
@@ -1041,6 +1088,124 @@ fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<()
     Ok(())
 }
 
+/// Refuse a schema whose tenant tables are not as version 13 made them: row-level security
+/// enabled and forced on each of [`TENANT_TABLES`](super::TENANT_TABLES), with exactly the
+/// policies of [`ROW_POLICIES`](super::ROW_POLICIES) (permissive, for every role, the same
+/// command and expressions) and no other. A policy dropped, changed or added, or security
+/// turned off or not forced on one table, stops the store from opening.
+pub(super) fn row_security_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    let problems = row_security_problems(tx)?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(AuditError::Storage(format!(
+        "the Postgres schema's row-level security is not as the migration made it ({}): a \
+         tenant's rows would not be kept from another tenant's transactions; restore the \
+         schema from a migration and run `attenuo store migrate` (ADR-0039 section 7)",
+        problems.join("; ")
+    )))
+}
+
+/// What [`row_security_ready`] finds wrong, one line each; empty when nothing is.
+pub(super) fn row_security_problems(tx: &mut Tx<'_>) -> Result<Vec<String>, AuditError> {
+    let names: Vec<&str> = super::TENANT_TABLES.to_vec();
+    let rows = tx.query(
+        "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity \
+         FROM pg_catalog.pg_class c \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+           AND c.relkind IN ('r', 'p') AND c.relname = ANY($1)",
+        &[&names],
+    )?;
+    let mut tables = Vec::with_capacity(rows.len());
+    for r in &rows {
+        tables.push((get::<String>(r, 0)?, get::<bool>(r, 1)?, get::<bool>(r, 2)?));
+    }
+    let rows = tx.query(
+        "SELECT c.relname::text, p.polname::text, p.polcmd::text, p.polpermissive, \
+         p.polroles = ARRAY[0]::oid[], pg_catalog.pg_get_expr(p.polqual, p.polrelid), \
+         pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) \
+         FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid = p.polrelid \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+           AND c.relname = ANY($1)",
+        &[&names],
+    )?;
+    let mut policies = Vec::with_capacity(rows.len());
+    for r in &rows {
+        policies.push(PolicyRow {
+            table: get(r, 0)?,
+            name: get(r, 1)?,
+            command: get(r, 2)?,
+            permissive: get(r, 3)?,
+            public: get(r, 4)?,
+            using: get(r, 5)?,
+            check: get(r, 6)?,
+        });
+    }
+    Ok(row_security_verdict(&tables, &policies))
+}
+
+/// One policy on a tenant table, as the catalogue holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PolicyRow {
+    pub(super) table: String,
+    pub(super) name: String,
+    /// `pg_policy.polcmd`: `*` for every command, `r` for `SELECT`.
+    pub(super) command: String,
+    pub(super) permissive: bool,
+    /// The policy is for `PUBLIC` only.
+    pub(super) public: bool,
+    pub(super) using: Option<String>,
+    pub(super) check: Option<String>,
+}
+
+/// The problems of `tables` (`(name, enabled, forced)` each) and `policies`, against
+/// [`TENANT_TABLES`](super::TENANT_TABLES) and [`ROW_POLICIES`](super::ROW_POLICIES).
+pub(super) fn row_security_verdict(
+    tables: &[(String, bool, bool)],
+    policies: &[PolicyRow],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for t in super::TENANT_TABLES {
+        match tables.iter().find(|(name, _, _)| name == t) {
+            None => problems.push(format!("table {t} is missing")),
+            Some((_, enabled, forced)) => {
+                if !enabled {
+                    problems.push(format!("row-level security is off on {t}"));
+                } else if !forced {
+                    problems.push(format!("row-level security is not forced on {t}"));
+                }
+            }
+        }
+        for (name, command, using, check) in super::ROW_POLICIES {
+            let found: Vec<&PolicyRow> = policies
+                .iter()
+                .filter(|p| p.table == *t && p.name == *name)
+                .collect();
+            let right = |p: &PolicyRow| {
+                p.permissive
+                    && p.public
+                    && p.command == command.to_string()
+                    && p.using.as_deref() == Some(*using)
+                    && p.check.as_deref() == *check
+            };
+            match found.as_slice() {
+                [] => problems.push(format!("policy {name} on {t} is missing")),
+                [p] if right(p) => {}
+                _ => problems.push(format!("policy {name} on {t} differs")),
+            }
+        }
+    }
+    for p in policies {
+        if !super::ROW_POLICIES.iter().any(|(name, ..)| p.name == *name) {
+            problems.push(format!(
+                "policy {} on {} was not made by the migration",
+                p.name, p.table
+            ));
+        }
+    }
+    problems
+}
+
 /// Whether the cluster has the role `name`.
 fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
     get(
@@ -1154,6 +1319,156 @@ mod tests {
         }
         assert!(V11.contains("ADD PRIMARY KEY (tenant, session, server)"));
         assert!(V11.contains("ON run_spans (chain_id, seq, tenant)"));
+    }
+
+    /// Version 13 enables, forces and makes both policies on every table with a `tenant`
+    /// column and on no other: the tables of migration 11, the two lease-prune tables that
+    /// got the column there, and nothing that holds no `tenant`.
+    #[test]
+    fn version_13_covers_every_tenant_table() {
+        let mut tables: Vec<&str> = crate::sqlite::TENANT_TABLES.to_vec();
+        tables.extend(["lease_sessions", "lease_prune_state", "lease_prune_runs"]);
+        let mut want: Vec<&str> = super::super::TENANT_TABLES.to_vec();
+        tables.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(tables, want);
+        for t in super::super::TENANT_TABLES {
+            for line in [
+                format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
+                format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),
+                format!("CREATE POLICY tenant_rows ON {t} AS PERMISSIVE FOR ALL TO PUBLIC "),
+                format!("CREATE POLICY platform_read ON {t} AS PERMISSIVE FOR SELECT TO PUBLIC "),
+            ] {
+                assert_eq!(V13.matches(&line).count(), 1, "{line}");
+            }
+        }
+        assert_eq!(V13.matches("ENABLE ROW LEVEL SECURITY").count(), want.len());
+        assert_eq!(V13.matches("CREATE POLICY").count(), 2 * want.len());
+        for t in [
+            "used_credentials",
+            "notice_outbox",
+            "console_sessions",
+            "audit",
+        ] {
+            assert!(!V13.contains(&format!(" {t} ")), "{t}");
+        }
+    }
+
+    fn clean_catalogue() -> (Vec<(String, bool, bool)>, Vec<PolicyRow>) {
+        let tables = super::super::TENANT_TABLES
+            .iter()
+            .map(|t| ((*t).to_owned(), true, true))
+            .collect();
+        let mut policies = Vec::new();
+        for t in super::super::TENANT_TABLES {
+            for (name, command, using, check) in super::super::ROW_POLICIES {
+                policies.push(PolicyRow {
+                    table: (*t).to_owned(),
+                    name: (*name).to_owned(),
+                    command: command.to_string(),
+                    permissive: true,
+                    public: true,
+                    using: Some((*using).to_owned()),
+                    check: check.map(str::to_owned),
+                });
+            }
+        }
+        (tables, policies)
+    }
+
+    /// The verdict passes the catalogue the migration makes and refuses each way one table's
+    /// row-level security can be weakened.
+    #[test]
+    fn row_security_verdict_refuses_each_weakening() {
+        let (tables, policies) = clean_catalogue();
+        assert!(row_security_verdict(&tables, &policies).is_empty());
+        type Change = fn(&mut Vec<(String, bool, bool)>, &mut Vec<PolicyRow>);
+        let cases: Vec<(Change, &str)> = vec![
+            (
+                |t, _| t[3].1 = false,
+                "row-level security is off on lease_resources",
+            ),
+            (|t, _| t[0].2 = false, "not forced on leases"),
+            (
+                |t, _| {
+                    t.remove(5);
+                },
+                "table hop_limits is missing",
+            ),
+            (
+                |_, p| {
+                    p.remove(0);
+                },
+                "policy tenant_rows on leases is missing",
+            ),
+            (
+                |_, p| p[2].check = None,
+                "policy tenant_rows on lease_bindings differs",
+            ),
+            (
+                |_, p| {
+                    p[0].using = Some(
+                        "(tenant = COALESCE(NULLIF(current_setting('attenuo.tenant'::text, \
+                         true), ''::text), 'default'::text))"
+                            .into(),
+                    );
+                },
+                "policy tenant_rows on leases differs",
+            ),
+            (
+                |_, p| p[1].command = "*".into(),
+                "policy platform_read on leases differs",
+            ),
+            (
+                |_, p| p[1].permissive = false,
+                "policy platform_read on leases differs",
+            ),
+            (
+                |_, p| p[1].public = false,
+                "policy platform_read on leases differs",
+            ),
+            (
+                |_, p| {
+                    let mut extra = p[0].clone();
+                    extra.name = "open".into();
+                    extra.using = Some("true".into());
+                    p.push(extra);
+                },
+                "policy open on leases was not made by the migration",
+            ),
+            (
+                |_, p| {
+                    let twice = p[0].clone();
+                    p.push(twice);
+                },
+                "policy tenant_rows on leases differs",
+            ),
+        ];
+        for (change, needle) in cases {
+            let (mut t, mut p) = clean_catalogue();
+            change(&mut t, &mut p);
+            let found = row_security_verdict(&t, &p);
+            assert!(
+                found.iter().any(|f| f.contains(needle)),
+                "{needle}: {found:?}"
+            );
+        }
+        // Every table is judged: security not forced, or a policy missing, on any one of
+        // them is found.
+        for (i, table) in super::super::TENANT_TABLES.iter().enumerate() {
+            let (mut t, p) = clean_catalogue();
+            t[i].2 = false;
+            assert_eq!(
+                row_security_verdict(&t, &p),
+                [format!("row-level security is not forced on {table}")]
+            );
+            let (t, mut p) = clean_catalogue();
+            p.retain(|r| !(r.table == *table && r.name == "platform_read"));
+            assert_eq!(
+                row_security_verdict(&t, &p),
+                [format!("policy platform_read on {table} is missing")]
+            );
+        }
     }
 
     #[test]

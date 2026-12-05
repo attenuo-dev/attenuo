@@ -16,7 +16,14 @@
 //! - holds a privilege on a table, column or sequence of the schema beyond the ones the
 //!   migration grants its group role ([`granted`]): `TRIGGER` (a trigger of its own on an
 //!   audit table), `TRUNCATE`, `REFERENCES`, a `DELETE` or `UPDATE` the role split keeps
-//!   from it, and so on.
+//!   from it, and so on;
+//! - has a role or database setting of `attenuo.tenant` or `attenuo.scope`, the settings
+//!   row-level security reads (ADR-0039 section 7);
+//! - finds a schema at version 13 or later whose tenant tables do not have row-level
+//!   security enabled and forced, or whose policies are not exactly the migration's
+//!   (`migrations::row_security_problems`). A superuser or a role with `BYPASSRLS` (refused
+//!   above) is not held to the policies, and neither is an owner of a table (refused above
+//!   too, though the migration forces row-level security on the owner as well).
 //!
 //! Both the session user (the login) and the current user are checked, and with them every
 //! role either reaches through role memberships, at any depth and whatever the membership's
@@ -99,6 +106,12 @@ pub struct Facts {
     /// Privileges on the schema's tables, columns and sequences beyond [`granted`], each as
     /// `PRIVILEGE table` or `PRIVILEGE table(column)`.
     pub beyond_grants: Vec<String>,
+    /// `pg_db_role_setting` sets `attenuo.tenant` or `attenuo.scope` for the login, the
+    /// current user or every role, in any database.
+    pub tenant_setting: bool,
+    /// What is wrong with the row-level security of the schema's tenant tables, one line
+    /// each (a schema at version 13 or later only).
+    pub row_security: Vec<String>,
 }
 
 /// The verdict on `facts` for `login`: every refusal, joined, or the warnings.
@@ -141,6 +154,27 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
         "has a role or database setting of session_replication_role (it turns the audit \
          triggers off; remove it with ALTER ROLE or ALTER DATABASE ... RESET)",
     );
+    refuse(
+        facts.tenant_setting,
+        "has a role or database setting of attenuo.tenant or attenuo.scope (row-level \
+         security reads them; remove it with ALTER ROLE or ALTER DATABASE ... RESET)",
+    );
+    if !facts.row_security.is_empty() {
+        let mut list = facts.row_security.clone();
+        let more = list.len().saturating_sub(BEYOND_SHOWN);
+        list.truncate(BEYOND_SHOWN);
+        if more > 0 {
+            list.push(format!("{more} more"));
+        }
+        refuse(
+            true,
+            &format!(
+                "finds the row-level security of {schema} not as the migration made it ({}; \
+                 restore the schema from a migration and run `attenuo store migrate`)",
+                list.join(", ")
+            ),
+        );
+    }
     if !facts.beyond_grants.is_empty() {
         let mut list = facts.beyond_grants.clone();
         let more = list.len().saturating_sub(BEYOND_SHOWN);
@@ -312,6 +346,24 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
     if let Some(r) = rows.first() {
         facts.replication_role_setting = get::<bool>(r, 0)?;
     }
+    let rows = conn.query(TENANT_SETTING_ROWS, &[], deadline)?;
+    if let Some(r) = rows.first() {
+        facts.tenant_setting = get::<bool>(r, 0)?;
+    }
+    if facts.schema_exists {
+        let mut tx = super::Tx {
+            conn: &mut conn,
+            deadline,
+            schema,
+            open: false,
+            epoch: None,
+        };
+        // An older schema is refused at open, with the step to take; its tables have no
+        // row-level security to judge yet.
+        if super::migrations::current(&mut tx)?.is_some_and(|(v, _)| v >= 13) {
+            facts.row_security = super::migrations::row_security_problems(&mut tx)?;
+        }
+    }
     let warnings = judge(login, schema, &facts)?;
     Ok(PrivilegeReport {
         login: session,
@@ -455,6 +507,16 @@ const REPLICATION_ROLE_SETTING: &str = "SELECT EXISTS (SELECT 1 FROM \
      WHERE r.rolname IN (session_user, current_user))) \
      AND pg_catalog.lower(c) LIKE 'session\\_replication\\_role=%')";
 
+/// A `pg_db_role_setting` entry that sets `attenuo.tenant` or `attenuo.scope` for the session
+/// user, the current user or every role, in any database. The store sets both in every
+/// transaction it begins, so such a default changes nothing it does; a session outside the
+/// store's code would start with it, and the store's logins must not carry one.
+const TENANT_SETTING_ROWS: &str = "SELECT EXISTS (SELECT 1 FROM \
+     pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c \
+     WHERE (s.setrole = 0 OR s.setrole IN (SELECT r.oid FROM pg_catalog.pg_roles r \
+     WHERE r.rolname IN (session_user, current_user))) \
+     AND (pg_catalog.lower(c) LIKE 'attenuo.tenant=%' OR pg_catalog.lower(c) LIKE 'attenuo.scope=%'))";
+
 /// How many transactions [`check_backend_pid`] compares.
 pub const PID_PROBES: usize = 4;
 
@@ -573,6 +635,15 @@ mod tests {
             (
                 |f| f.beyond_grants = vec!["TRIGGER audit".into()],
                 "does not grant (TRIGGER audit;",
+            ),
+            (
+                |f| f.tenant_setting = true,
+                "setting of attenuo.tenant or attenuo.scope",
+            ),
+            (
+                |f| f.row_security = vec!["row-level security is not forced on leases".into()],
+                "row-level security of attenuo not as the migration made it (row-level \
+                 security is not forced on leases;",
             ),
         ];
         for login in [Login::Runtime, Login::Prune] {

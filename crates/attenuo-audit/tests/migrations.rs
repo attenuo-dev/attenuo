@@ -2036,7 +2036,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2075,7 +2075,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
     // A binary of version 10 refuses the file now: its version is newer than it knows.
-    assert_eq!(user_version(&path), 12);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
 }
 
 /// A version 11 file (the current schema taken back before migration 12) is migrated: it gains
@@ -2103,7 +2103,7 @@ fn a_version_11_file_gains_the_console_tables() {
     assert!(!rows.contains_key("console_sessions"));
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(store.schema().version, 12);
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(11));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2135,7 +2135,38 @@ fn a_version_11_file_gains_the_console_tables() {
         store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
         Some(login)
     );
-    assert_eq!(user_version(&path), 12);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+}
+
+/// A version 12 file is migrated to 13, which on SQLite changes nothing but `user_version`
+/// (version 13 is row-level security on Postgres): every table, index and row is as it was.
+#[test]
+fn a_version_12_file_changes_only_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v12.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        tenant_answers(&store)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 12).unwrap();
+    }
+    let rows = dump(&path);
+    let objects_before = objects(&path);
+    let head_before = head(&path);
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(store.schema().version, 13);
+    assert_eq!(store.schema().migrated_from, Some(12));
+    assert_eq!(objects(&path), objects_before);
+    assert_eq!(dump(&path), rows);
+    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(head(&path), head_before);
+    assert_eq!(user_version(&path), 13);
 }
 
 /// Frames the WAL holds now, read on another connection.

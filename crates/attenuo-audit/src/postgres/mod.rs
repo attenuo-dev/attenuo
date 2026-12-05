@@ -40,6 +40,51 @@
 //! (`schema_migrations`); [`PostgresLeaseStore::open`] only checks that it is current, so the
 //! server never migrates a Postgres database. `roles.sql` creates the roles (ADR-0037
 //! section 8).
+//!
+//! **Row-level security** (ADR-0039 section 7, R2; schema 13). Every table with a `tenant`
+//! column (`TENANT_TABLES`) has row-level security enabled and forced, with two policies: a
+//! row is seen and written only when its `tenant` is the transaction's `attenuo.tenant`
+//! setting, and is seen (never written) by every transaction whose `attenuo.scope` setting
+//! is `platform`. The store sets both, transaction-local (`SET LOCAL`), in the same round trip
+//! as `BEGIN`, from the `Scope` of the call: the [`TenantId`] of a tenant method, nothing for
+//! the audit, cluster and console tables, `platform` for the audit retention floor and the
+//! reads of `attenuo store import` only. A setting that is missing or empty matches no row,
+//! so a transaction that did not set it reads nothing and writes nothing on those tables.
+//! This is a second line behind the `tenant = $n` filter every statement keeps, inside one
+//! database.
+
+/// Calls the macro `$then` with the name of every table with a `tenant` column, so that the
+/// one list makes both [`TENANT_TABLES`] and the statements of migration 13.
+macro_rules! tenant_tables {
+    ($then:ident) => {
+        $then!(
+            "leases",
+            "lease_bindings",
+            "lease_subjects",
+            "lease_resources",
+            "lease_cnf",
+            "hop_limits",
+            "run_labels",
+            "run_spans",
+            "run_span_counts",
+            "approvals",
+            "budget_counters",
+            "budget_charges",
+            "user_windows",
+            "user_window_charges",
+            "lease_sessions",
+            "lease_prune_state",
+            "lease_prune_runs",
+        )
+    };
+}
+
+/// The names given, as a slice.
+macro_rules! table_names {
+    ($($table:literal),* $(,)?) => {
+        &[$($table),*]
+    };
+}
 
 mod approvals;
 mod budgets;
@@ -77,6 +122,8 @@ use time::OffsetDateTime;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Row;
+
+use attenuo_core::TenantId;
 
 use crate::budget::ValueKey;
 use crate::error::AuditError;
@@ -653,6 +700,77 @@ impl Manage for Connector {
     }
 }
 
+/// The tables with a `tenant` column: row-level security is enabled and forced on each, with
+/// the policies of [`ROW_POLICIES`] (schema 13). The start-up check refuses a schema where
+/// one of them differs.
+pub(crate) const TENANT_TABLES: &[&str] = tenant_tables!(table_names);
+
+/// The transaction setting that names the tenant whose rows a transaction may reach.
+pub(crate) const TENANT_SETTING: &str = "attenuo.tenant";
+
+/// The transaction setting that, set to `platform`, lets a transaction read every tenant's
+/// rows (never write them).
+pub(crate) const SCOPE_SETTING: &str = "attenuo.scope";
+
+/// The policies of every tenant table: `(name, command, USING, WITH CHECK)`, the expressions
+/// as Postgres prints them back (`pg_get_expr`), so the start-up check compares them as
+/// text. Both are permissive and for every role (`PUBLIC`). `NULLIF` makes an empty setting
+/// (what a transaction-local setting reads as once its transaction ended) match nothing, as a
+/// missing one does: no row has a NULL tenant.
+pub(crate) const ROW_POLICIES: &[(&str, char, &str, Option<&str>)] = &[
+    (
+        "tenant_rows",
+        '*',
+        "(tenant = NULLIF(current_setting('attenuo.tenant'::text, true), ''::text))",
+        Some("(tenant = NULLIF(current_setting('attenuo.tenant'::text, true), ''::text))"),
+    ),
+    (
+        "platform_read",
+        'r',
+        "(current_setting('attenuo.scope'::text, true) = 'platform'::text)",
+        None,
+    ),
+];
+
+/// Which rows of the tenant tables ([`TENANT_TABLES`]) a transaction may reach under
+/// row-level security: what the store sets in it, transaction-local, with `BEGIN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope<'a> {
+    /// None: the transaction works on the audit, cluster or console tables only. Both
+    /// settings are set empty, so a value a session or a role default gave them is not used.
+    None,
+    /// The rows of one tenant, to read and write.
+    Tenant(&'a TenantId),
+    /// Every tenant's rows, to read only (the policies let no write through): the audit
+    /// retention floor, which counts the leases of every tenant, since the audit chain is
+    /// shared. `attenuo store import` sets it in its own transactions (`import.rs`).
+    Platform,
+}
+
+impl Scope<'_> {
+    /// The `SET LOCAL` statements of the scope. A tenant name is put in the statement as a
+    /// literal, so it is checked again here to hold only `a-z`, `0-9` and `-`, which
+    /// [`TenantId`] guarantees: the check never fails for a name the store was given.
+    pub(crate) fn settings_sql(self) -> Result<String, AuditError> {
+        let (tenant, scope) = match self {
+            Self::None => ("", ""),
+            Self::Tenant(t) => (t.as_str(), ""),
+            Self::Platform => ("", "platform"),
+        };
+        if !tenant
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(AuditError::Storage(
+                "a tenant name holds only a-z, 0-9 and '-'".into(),
+            ));
+        }
+        Ok(format!(
+            " SET LOCAL {TENANT_SETTING} = '{tenant}'; SET LOCAL {SCOPE_SETTING} = '{scope}';"
+        ))
+    }
+}
+
 /// One transaction (or, for [`PostgresLeaseStore::read`], a read without one) on a pooled
 /// connection, every call under the method's deadline.
 pub(crate) struct Tx<'c> {
@@ -801,26 +919,33 @@ pub(crate) enum End<R> {
 /// Where a write method of the lease store runs its transaction: a transaction of its own
 /// ([`PostgresLeaseStore`]), or a step of a change unit, in the unit's transaction
 /// (`recorded.rs`), so that the change and its audit record commit together.
+///
+/// Every call names the tenant whose rows it reads and writes: the store's own transaction is
+/// begun for it (row-level security, [`Scope::Tenant`]); a unit's transaction was begun for
+/// its tenant, and a call for another tenant is refused.
 pub(crate) trait Writer {
-    /// Run `f` as one write: commit or roll back as it says, run again on a deadlock or a
-    /// serialization failure (see [`PostgresLeaseStore::write_with`]).
+    /// Run `f` as one write of `tenant`'s rows: commit or roll back as it says, run again on a
+    /// deadlock or a serialization failure (see [`PostgresLeaseStore::write_with`]).
     fn run_with<R>(
         &self,
+        tenant: &TenantId,
         f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
     ) -> Result<R, AuditError>;
 
     /// [`run_with`](Self::run_with) for a write that commits whenever `f` succeeds.
     fn run<R>(
         &self,
+        tenant: &TenantId,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        self.run_with(|tx| f(tx).map(End::Commit))
+        self.run_with(tenant, |tx| f(tx).map(End::Commit))
     }
 
-    /// A read a write method makes before its write, in a fenced snapshot of its own; a unit
-    /// runs it in its transaction, which holds the fence already.
+    /// A read of `tenant`'s rows a write method makes before its write, in a fenced snapshot
+    /// of its own; a unit runs it in its transaction, which holds the fence already.
     fn read_first<R>(
         &self,
+        tenant: &TenantId,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError>;
 }
@@ -828,16 +953,18 @@ pub(crate) trait Writer {
 impl Writer for PostgresLeaseStore {
     fn run_with<R>(
         &self,
+        tenant: &TenantId,
         f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
     ) -> Result<R, AuditError> {
-        self.write_with(f)
+        self.scoped_write_with(Scope::Tenant(tenant), f)
     }
 
     fn read_first<R>(
         &self,
+        tenant: &TenantId,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        self.fenced_snapshot(f)
+        self.tenant_fenced_snapshot(tenant, f)
     }
 }
 
@@ -1143,12 +1270,15 @@ impl PostgresLeaseStore {
         self.pool.manager().config.io_timeout
     }
 
-    /// `BEGIN` with the transaction's timeouts, in one round trip.
+    /// `BEGIN` with the transaction's timeouts and the row-level security settings of `scope`,
+    /// in one round trip. The settings are `SET LOCAL`: they end with the transaction, so a
+    /// connection goes back to the pool without them.
     fn begin<'c>(
         &'c self,
         conn: &'c mut PgConn,
         deadline: Deadline,
         mode: &str,
+        scope: Scope<'_>,
     ) -> Result<Tx<'c>, AuditError> {
         let c = &self.pool.manager().config;
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
@@ -1172,6 +1302,7 @@ impl PostgresLeaseStore {
                 ms(c.transaction_timeout)
             ));
         }
+        sql.push_str(&scope.settings_sql()?);
         let mut tx = Tx {
             conn,
             deadline,
@@ -1275,11 +1406,39 @@ impl PostgresLeaseStore {
         Ok(epoch)
     }
 
-    /// Run `f` in one `READ COMMITTED` write transaction: the fence first, then `f`, then
-    /// `COMMIT` (or `ROLLBACK`, as `f` says, or on an error). Run again from the start, at
-    /// most [`MAX_RETRIES`] times, when a statement of `f` fails with `40P01` or `40001`.
+    /// Run `f` in one `READ COMMITTED` write transaction that reaches no tenant's rows
+    /// ([`Scope::None`]): the fence first, then `f`, then `COMMIT` (or `ROLLBACK`, as `f`
+    /// says, or on an error). Run again from the start, at most [`MAX_RETRIES`] times, when a
+    /// statement of `f` fails with `40P01` or `40001`.
     pub(crate) fn write_with<R>(
         &self,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_write_with(Scope::None, f)
+    }
+
+    /// [`write_with`](Self::write_with) for `tenant`'s rows.
+    pub(crate) fn tenant_write_with<R>(
+        &self,
+        tenant: &TenantId,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_write_with(Scope::Tenant(tenant), f)
+    }
+
+    /// [`write_with`](Self::write_with) in a transaction that may read every tenant's rows
+    /// and write none of them: the audit prune, whose floor counts every tenant's leases.
+    pub(crate) fn platform_write_with<R>(
+        &self,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_write_with(Scope::Platform, f)
+    }
+
+    /// [`write_with`](Self::write_with) in `scope`.
+    fn scoped_write_with<R>(
+        &self,
+        scope: Scope<'_>,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
     ) -> Result<R, AuditError> {
         let mut attempt = 0;
@@ -1291,7 +1450,8 @@ impl PostgresLeaseStore {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut conn = self.pool.get()?;
             let deadline = Deadline::after(self.io_timeout());
-            let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+            let mut tx =
+                self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED", scope)?;
             let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
             match out {
                 Ok(End::Commit(r)) => {
@@ -1339,6 +1499,15 @@ impl PostgresLeaseStore {
         self.write_with(|tx| f(tx).map(End::Commit))
     }
 
+    /// [`write`](Self::write) for `tenant`'s rows.
+    pub(crate) fn tenant_write<R>(
+        &self,
+        tenant: &TenantId,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.tenant_write_with(tenant, |tx| f(tx).map(End::Commit))
+    }
+
     /// Run `f` in one `READ COMMITTED` write transaction with no fence: only for the row a
     /// node writes about itself whether or not it leads (`cluster_nodes`, through the
     /// function that guards it, `nodes.rs`). Not retried.
@@ -1348,7 +1517,12 @@ impl PostgresLeaseStore {
     ) -> Result<R, AuditError> {
         let mut conn = self.pool.get()?;
         let deadline = Deadline::after(self.io_timeout());
-        let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+        let mut tx = self.begin(
+            &mut conn,
+            deadline,
+            "ISOLATION LEVEL READ COMMITTED",
+            Scope::None,
+        )?;
         match f(&mut tx) {
             Ok(r) => {
                 #[cfg(any(test, feature = "testing"))]
@@ -1366,10 +1540,28 @@ impl PostgresLeaseStore {
         }
     }
 
-    /// Run `f` in one `REPEATABLE READ` read-only transaction, so every statement of it reads
-    /// the same snapshot.
+    /// Run `f` in one `REPEATABLE READ` read-only transaction that reaches no tenant's rows
+    /// ([`Scope::None`]), so every statement of it reads the same snapshot.
     pub(crate) fn snapshot<R>(
         &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_snapshot(Scope::None, f)
+    }
+
+    /// [`snapshot`](Self::snapshot) of `tenant`'s rows.
+    pub(crate) fn tenant_snapshot<R>(
+        &self,
+        tenant: &TenantId,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_snapshot(Scope::Tenant(tenant), f)
+    }
+
+    /// [`snapshot`](Self::snapshot) in `scope`.
+    fn scoped_snapshot<R>(
+        &self,
+        scope: Scope<'_>,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         let mut conn = self.pool.get()?;
@@ -1378,6 +1570,7 @@ impl PostgresLeaseStore {
             &mut conn,
             deadline,
             "ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            scope,
         )?;
         match f(&mut tx) {
             Ok(r) => {
@@ -1399,7 +1592,33 @@ impl PostgresLeaseStore {
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        self.snapshot(|tx| {
+        self.scoped_fenced_snapshot(Scope::None, f)
+    }
+
+    /// [`fenced_snapshot`](Self::fenced_snapshot) of `tenant`'s rows.
+    pub(crate) fn tenant_fenced_snapshot<R>(
+        &self,
+        tenant: &TenantId,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_fenced_snapshot(Scope::Tenant(tenant), f)
+    }
+
+    /// [`fenced_snapshot`](Self::fenced_snapshot) that may read every tenant's rows: the
+    /// audit prune's plan, whose floor counts every tenant's leases.
+    pub(crate) fn platform_fenced_snapshot<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_fenced_snapshot(Scope::Platform, f)
+    }
+
+    fn scoped_fenced_snapshot<R>(
+        &self,
+        scope: Scope<'_>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_snapshot(scope, |tx| {
             self.fence(tx, false)?;
             f(tx)
         })
@@ -1444,6 +1663,19 @@ impl PostgresLeaseStore {
         ];
         let found = self.read(|tx| settings(tx, &["lock_timeout", "statement_timeout"]))?;
         compare(&found, &session, "outside a transaction")?;
+        // Row-level security reads two settings, which the store sets in each transaction it
+        // begins. A session that starts with one (a role or database setting, or an option
+        // of the connection) is refused: nothing of the store's should depend on them
+        // outside its transactions.
+        let (tenant, scope) = self.session_row_settings()?;
+        if tenant.is_some_and(|v| !v.is_empty()) || scope.is_some_and(|v| !v.is_empty()) {
+            return Err(AuditError::Storage(format!(
+                "Postgres: the store's login starts its sessions with {TENANT_SETTING} or \
+                 {SCOPE_SETTING} set; remove the setting (ALTER ROLE or ALTER DATABASE ... \
+                 RESET, or the connection's options): the store sets both in every \
+                 transaction (ADR-0039 section 7)"
+            )));
+        }
         self.check_backend_kept()?;
         let mut want = vec![
             ("lock_timeout", c.lock_timeout),
@@ -1536,6 +1768,19 @@ impl PostgresLeaseStore {
             }
         }
         Ok(())
+    }
+
+    /// `attenuo.tenant` and `attenuo.scope` as a pooled connection's session has them outside
+    /// a transaction: `None` when never set, empty when set only transaction-local before.
+    fn session_row_settings(&self) -> Result<(Option<String>, Option<String>), AuditError> {
+        self.read(|tx| {
+            let r = tx.query_one(
+                "SELECT current_setting('attenuo.tenant', true), \
+                 current_setting('attenuo.scope', true)",
+                &[],
+            )?;
+            Ok((get(&r, 0)?, get(&r, 1)?))
+        })
     }
 
     /// Run `f`, whose statements need no common snapshot, outside a transaction. The session's
@@ -1683,9 +1928,41 @@ impl PostgresLeaseStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
+    /// Tests: `attenuo.tenant` and `attenuo.scope` as a pooled connection has them outside a
+    /// transaction (with a pool of one, the connection the last call used): row-level
+    /// security's settings must not outlive the transaction that set them.
+    #[doc(hidden)]
+    pub fn session_row_settings_for_tests(
+        &self,
+    ) -> Result<(Option<String>, Option<String>), AuditError> {
+        self.session_row_settings()
+    }
+
+    /// Tests: run `f` in a read-only snapshot the store begins for `tenant`, as every tenant
+    /// method's: `f` sees what row-level security lets that transaction see.
+    #[doc(hidden)]
+    pub fn with_tenant_tx_for_tests<R>(
+        &self,
+        tenant: &TenantId,
+        f: impl FnOnce(&mut TestTx<'_, '_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.tenant_snapshot(tenant, |tx| f(&mut TestTx(tx)))
+    }
+
+    /// Tests: run `f` in a read-only snapshot in platform scope, as the audit retention
+    /// floor's.
+    #[doc(hidden)]
+    pub fn with_platform_tx_for_tests<R>(
+        &self,
+        f: impl FnOnce(&mut TestTx<'_, '_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_snapshot(Scope::Platform, |tx| f(&mut TestTx(tx)))
+    }
+
     /// Tests: run `f` in one `READ COMMITTED` transaction of its own, with no fence: what a
     /// login that skips the store's code can do. Commits when `f` answers `Ok`, and answers
-    /// what the `COMMIT` answered.
+    /// what the `COMMIT` answered. The transaction reaches no tenant's rows until `f` sets
+    /// `attenuo.tenant` or `attenuo.scope` itself.
     #[doc(hidden)]
     pub fn with_raw_tx<R>(
         &self,
@@ -1693,7 +1970,12 @@ impl PostgresLeaseStore {
     ) -> Result<R, AuditError> {
         let mut conn = self.pool.get()?;
         let deadline = Deadline::after(self.io_timeout());
-        let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+        let mut tx = self.begin(
+            &mut conn,
+            deadline,
+            "ISOLATION LEVEL READ COMMITTED",
+            Scope::None,
+        )?;
         match f(&mut TestTx(&mut tx)) {
             Ok(r) => {
                 Self::finish(&mut tx, "COMMIT")?;

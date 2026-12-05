@@ -21,7 +21,7 @@
 
 mod source_scan;
 
-use source_scan::{ident_byte, literals, workspace_sources};
+use source_scan::{ident_byte, lex, literals, workspace_sources};
 
 /// The lease-store tables that hold a `tenant` column (the last two on Postgres only, where
 /// the lease-prune sweep state is kept in the database).
@@ -298,6 +298,83 @@ fn every_postgres_statement_on_a_lease_store_table_names_the_tenant() {
         found.len(),
         found.len() - with_tenant
     );
+}
+
+/// The code of the Postgres store that names platform scope, the row-level security scope
+/// that reads every tenant's rows (ADR-0039 section 7; plan PR 4): `(file under crates, word,
+/// times, why)`. Comments and strings do not count. Anything else that names it fails
+/// [`platform_scope_is_named_only_where_listed`].
+const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "Scope::Platform",
+        1,
+        "`attenuo store import`: its transactions check that the target is empty and read the \
+         copy back for its digest, every tenant's rows; it writes each tenant's rows under \
+         that tenant's setting, which platform scope does not replace",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "Scope::Platform",
+        3,
+        "the scope's two methods below, and a test hook built only with the `testing` feature",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "platform_fenced_snapshot",
+        1,
+        "its definition",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "platform_write_with",
+        1,
+        "its definition",
+    ),
+    (
+        "attenuo-audit/src/postgres/retention.rs",
+        "platform_fenced_snapshot",
+        2,
+        "the audit prune's plan and its first step read the retention floor, the first \
+         record any live top lease of any tenant still needs: the chain is shared",
+    ),
+    (
+        "attenuo-audit/src/postgres/retention.rs",
+        "platform_write_with",
+        1,
+        "the audit prune's write, which checks the same floor again before it deletes audit \
+         rows; it writes no tenant table",
+    ),
+];
+
+/// Platform scope is named only where [`PLATFORM_SCOPE`] lists it, as many times as listed:
+/// a new caller of it is a new path that reads every tenant's rows, and must be listed with
+/// its reason.
+#[test]
+fn platform_scope_is_named_only_where_listed() {
+    let words = [
+        "Scope::Platform",
+        "platform_fenced_snapshot",
+        "platform_write_with",
+    ];
+    let mut found = Vec::new();
+    for (name, text) in postgres_sources() {
+        let code = String::from_utf8(lex(&text).unwrap().code).unwrap();
+        for w in words {
+            let n = code.matches(w).count();
+            if n > 0 {
+                found.push((name.clone(), w, n));
+            }
+        }
+    }
+    let want: Vec<(String, &str, usize)> = PLATFORM_SCOPE
+        .iter()
+        .map(|(f, w, n, why)| {
+            assert!(!why.is_empty());
+            ((*f).to_owned(), *w, *n)
+        })
+        .collect();
+    assert_eq!(found, want);
 }
 
 // ---------------------------------------------------------------------------------------

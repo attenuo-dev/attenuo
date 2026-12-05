@@ -236,6 +236,13 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "the table of the trigger run_spans_no_update, in the list audit_ready checks",
     ),
     (
+        "attenuo-audit/src/postgres/mod.rs",
+        "run_spans",
+        Kind::Other,
+        "the tables with a tenant column (tenant_tables!), which migration 13 secures and the \
+         start-up check reads",
+    ),
+    (
         "attenuo-audit/src/postgres/privileges.rs",
         "run_spans",
         Kind::Other,

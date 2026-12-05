@@ -1362,6 +1362,10 @@ fn begin<'c>(
     if conn.server_version >= 170_000 {
         sql.push_str(" SET LOCAL transaction_timeout = 0;");
     }
+    // Row-level security (schema 13): the checks and the digests read every tenant's rows
+    // (platform scope, read only); each tenant's rows are written under that tenant's
+    // setting ([`copy_table`]).
+    sql.push_str(&super::Scope::Platform.settings_sql()?);
     let mut tx = Tx {
         conn,
         deadline: Deadline::after(budget),
@@ -1937,6 +1941,13 @@ fn copy_table(
     let (insert, _, _) = table_sql(spec);
     let mut digest = Digester::new(spec.name);
     let mut batch = Batch::new(spec);
+    // A table with a `tenant` column has row-level security (schema 13): a row is written
+    // only under its own tenant's setting, so a batch holds one tenant's rows, and the
+    // setting changes (transaction-local) between batches. No policy lets the import write
+    // a row for any tenant at once. The source refused a tenant that is not a tenant name
+    // when it was opened; the name is passed as a parameter, not in the SQL.
+    let tenant_at = spec.columns.iter().position(|(c, _)| *c == "tenant");
+    let mut batch_tenant: Option<String> = None;
     let mut flush = |tx: &mut Tx<'_>, batch: &mut Batch| -> Result<(), ImportError> {
         if batch.rows == 0 {
             return Ok(());
@@ -1951,6 +1962,19 @@ fn copy_table(
     };
     source.rows(spec, |values| {
         row_check(spec, &values, head_seq)?;
+        if let Some(i) = tenant_at {
+            let Value::Text(t) = &values[i] else {
+                return Err(refuse(
+                    "bad_value",
+                    format!("{}: a row has no tenant", spec.name),
+                ));
+            };
+            if batch_tenant.as_deref() != Some(t.as_str()) {
+                flush(tx, &mut batch)?;
+                tx.query("SELECT set_config('attenuo.tenant', $1, true)", &[t])?;
+                batch_tenant = Some(t.clone());
+            }
+        }
         digest.row(&values);
         batch.push(values);
         if batch.full(max_rows) {
@@ -1959,6 +1983,9 @@ fn copy_table(
         Ok(())
     })?;
     flush(tx, &mut batch)?;
+    if batch_tenant.is_some() {
+        tx.query("SELECT set_config('attenuo.tenant', '', true)", &[])?;
+    }
     Ok(digest.finish())
 }
 

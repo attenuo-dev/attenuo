@@ -489,3 +489,58 @@ fn the_tenant_column_is_covered_by_the_runtime_grants() {
     let e = prune.check(Login::Prune).unwrap_err();
     assert!(e.contains("SELECT leases(tenant)"), "{e}");
 }
+
+/// Row-level security (ADR-0039 section 7): a role or database setting of `attenuo.tenant`
+/// or `attenuo.scope` for the login refuses the start, and the store's open refuses a session
+/// that starts with one in effect; a schema whose tenant table lost its forced row-level
+/// security, or one of its policies, refuses the start of a login that is otherwise plain.
+#[test]
+fn row_level_security_settings_and_schema_are_checked_for_the_login() {
+    let Some(schema) = ready("row_level_security_settings_and_schema_are_checked_for_the_login")
+    else {
+        return;
+    };
+    for setting in ["attenuo.tenant = 'team-a'", "attenuo.scope = 'platform'"] {
+        let login = TestLogin::new(
+            &schema,
+            "IN ROLE attenuo_runtime",
+            &[&format!("ALTER ROLE {{r}} SET {setting}")],
+        );
+        let e = login.check(Login::Runtime).expect_err(setting);
+        assert!(
+            e.contains("setting of attenuo.tenant or attenuo.scope"),
+            "{setting}: {e}"
+        );
+        let e = match PostgresLeaseStore::open(&login.config, &schema.fence) {
+            Ok(_) => panic!("a store whose sessions start with {setting} was opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            e.contains("starts its sessions with attenuo.tenant or attenuo.scope"),
+            "{e}"
+        );
+    }
+    let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    assert_eq!(login.check(Login::Runtime), Ok(vec![]));
+    for (weaken, undo, needle) in [
+        (
+            "ALTER TABLE {s}.approvals NO FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE {s}.approvals FORCE ROW LEVEL SECURITY",
+            "row-level security is not forced on approvals",
+        ),
+        (
+            "DROP POLICY tenant_rows ON {s}.user_windows",
+            "CREATE POLICY tenant_rows ON {s}.user_windows AS PERMISSIVE FOR ALL TO PUBLIC \
+             USING (tenant = NULLIF(current_setting('attenuo.tenant', true), '')) \
+             WITH CHECK (tenant = NULLIF(current_setting('attenuo.tenant', true), ''))",
+            "policy tenant_rows on user_windows is missing",
+        ),
+    ] {
+        login.sql(weaken);
+        let e = login.check(Login::Runtime).expect_err(needle);
+        assert!(e.contains("row-level security of"), "{e}");
+        assert!(e.contains(needle), "{e}");
+        login.sql(undo);
+    }
+    assert_eq!(login.check(Login::Runtime), Ok(vec![]));
+}

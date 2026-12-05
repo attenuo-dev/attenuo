@@ -46,7 +46,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -150,6 +150,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       of its CSRF token, who signed in, the claims the role mappings read, the \
                       role, times), platform tables with no `tenant` column; both empty",
         apply: v12_console_sessions,
+    },
+    Migration {
+        version: 13,
+        description: "no change on SQLite: version 13 is row-level security on the Postgres \
+                      tenant tables (ADR-0039 section 7), which SQLite does not have; the step \
+                      keeps the two lists at the same versions",
+        apply: v13_nothing,
     },
 ];
 
@@ -506,6 +513,13 @@ fn v11_tenant_column(conn: &Connection) -> Result<(), AuditError> {
 /// operators.
 fn v12_console_sessions(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(CONSOLE_SCHEMA)?;
+    Ok(())
+}
+
+/// Version 13 changes nothing on SQLite: it only moves `user_version`, so that a version names
+/// the same point in both schemas (Postgres adds row-level security at 13, `postgres/migrations.rs`).
+#[allow(clippy::unnecessary_wraps)]
+fn v13_nothing(_conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
