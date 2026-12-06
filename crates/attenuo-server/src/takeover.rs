@@ -265,7 +265,11 @@ impl InForce {
                 tls.put_back(material, c);
             }
             state.tenants().put_back_others(c, self.tenants);
-            replaced = Some(state.tenants().replace_keyring(c, Arc::clone(&self.keyring)));
+            replaced = Some(
+                state
+                    .tenants()
+                    .replace_keyring(c, Arc::clone(&self.keyring)),
+            );
         });
         // Each tenant's chain signs and trusts with the keys put back.
         if let Some(replaced) = replaced {

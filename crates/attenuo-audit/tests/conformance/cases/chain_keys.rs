@@ -44,7 +44,11 @@ pub fn a_chain_given_its_own_key_is_signed_by_it_alone(f: &dyn Factory) {
     );
     assert_eq!(log.chain_signer_kid(&a), Some(own.key_id()), "{name}");
     assert_eq!(log.chain_signer_kid(&b), Some(platform.key_id()), "{name}");
-    assert_eq!(log.checkpoint_signer_kid(), Some(platform.key_id()), "{name}");
+    assert_eq!(
+        log.checkpoint_signer_kid(),
+        Some(platform.key_id()),
+        "{name}"
+    );
     assert_eq!(kids(&log.chain_trust(&a)), vec![own.key_id()], "{name}");
 
     log.chain_append(&a, record(0), PLAIN).unwrap();
@@ -180,7 +184,10 @@ pub fn own_keys_required_leave_a_keyless_chain_unsigned(f: &dyn Factory) {
             break;
         }
     }
-    assert!(stopped.is_some(), "{name}: B was never stopped at its bound");
+    assert!(
+        stopped.is_some(),
+        "{name}: B was never stopped at its bound"
+    );
 
     // A goes on under its own key, the default chain under the store's signer.
     for i in 0..5 {
@@ -243,7 +250,11 @@ pub fn a_tenant_handle_changes_only_its_own_chain(f: &dyn Factory) {
     assert_eq!(scoped.checkpoint_signer_kid(), Some(own.key_id()), "{name}");
     assert_eq!(raw.chain_signer_kid(&a), Some(own.key_id()), "{name}");
     assert_eq!(raw.chain_signer_kid(&b), Some(platform.key_id()), "{name}");
-    assert_eq!(raw.checkpoint_signer_kid(), Some(platform.key_id()), "{name}");
+    assert_eq!(
+        raw.checkpoint_signer_kid(),
+        Some(platform.key_id()),
+        "{name}"
+    );
 
     scoped.trust_checkpoint_keys(&keys(&more)).unwrap();
     let mut both = vec![own.key_id(), more.key_id()];
@@ -258,7 +269,11 @@ pub fn a_tenant_handle_changes_only_its_own_chain(f: &dyn Factory) {
 
     let plan = scoped.plan_checkpoint_trust(&keys(&more)).unwrap();
     scoped.apply_checkpoint_trust(plan);
-    assert_eq!(kids(&raw.chain_trust(&a)), both, "{name}: its own signer stays");
+    assert_eq!(
+        kids(&raw.chain_trust(&a)),
+        both,
+        "{name}: its own signer stays"
+    );
     assert_eq!(kids(&raw.checkpoint_trust()), store_trust, "{name}");
 
     let swap = scoped
@@ -266,7 +281,11 @@ pub fn a_tenant_handle_changes_only_its_own_chain(f: &dyn Factory) {
         .unwrap();
     assert_eq!(swap.commit().unwrap(), own.key_id(), "{name}");
     assert_eq!(raw.chain_signer_kid(&a), Some(more.key_id()), "{name}");
-    assert_eq!(raw.checkpoint_signer_kid(), Some(platform.key_id()), "{name}");
+    assert_eq!(
+        raw.checkpoint_signer_kid(),
+        Some(platform.key_id()),
+        "{name}"
+    );
 }
 
 /// On every store, the signed or not: a chain's key and trust are kept for that chain alone,

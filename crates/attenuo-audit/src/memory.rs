@@ -251,9 +251,10 @@ impl AuditChainsIn for MemoryAudit {
     }
 
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
-        (*self
-            .keys
-            .trust_of(tenant, &std::sync::Arc::new(crate::CheckpointTrust::default())))
+        (*self.keys.trust_of(
+            tenant,
+            &std::sync::Arc::new(crate::CheckpointTrust::default()),
+        ))
         .clone()
     }
 

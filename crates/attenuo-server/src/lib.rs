@@ -1989,7 +1989,8 @@ mod maintenance_tests {
         // A's chain under its own key (plan PR 7); C's has none, and is not signed at all
         // (the server requires own keys), without holding up A's.
         let own = attenuo_token::Issuer::generate(crate::state::issuer_config(&cfg).unwrap());
-        log.chain_set_signer(&a, Some(own.detached_signer())).unwrap();
+        log.chain_set_signer(&a, Some(own.detached_signer()))
+            .unwrap();
         let c = TenantId::parse("gamma").unwrap();
         log.append(record()).unwrap();
         log.chain_append(&a, record(), opts).unwrap();

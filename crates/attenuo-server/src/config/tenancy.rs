@@ -315,7 +315,9 @@ impl TenancySection {
                 check_key_prefix(&v.key_prefix)?;
                 for (name, pin) in &v.tenants {
                     attenuo_core::TenantId::parse(name).map_err(|e| {
-                        anyhow::anyhow!("[tenancy.vault.tenants] `{name}` is not a tenant name: {e}")
+                        anyhow::anyhow!(
+                            "[tenancy.vault.tenants] `{name}` is not a tenant name: {e}"
+                        )
                     })?;
                     if pin.expected_kids.is_empty() {
                         anyhow::bail!(

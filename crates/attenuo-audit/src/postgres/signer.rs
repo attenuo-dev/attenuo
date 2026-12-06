@@ -1194,7 +1194,7 @@ impl Inner {
                 crate::chain_keys::ChainSigner::None
             )
         };
-        let (ask, dropped) = ask.without(&keyless);
+        let (ask, dropped) = ask.without(keyless);
         let ask = &ask;
         let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = dropped
             .into_iter()

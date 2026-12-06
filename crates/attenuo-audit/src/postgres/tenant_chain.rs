@@ -1206,7 +1206,11 @@ impl PostgresAudit {
                 if self.inner.chain_keys.is_own(&t) {
                     continue;
                 }
-                out.extend(trust::tenant_named_kids(tx, &self.inner.trust, &ChainRef::of(&t))?);
+                out.extend(trust::tenant_named_kids(
+                    tx,
+                    &self.inner.trust,
+                    &ChainRef::of(&t),
+                )?);
             }
             Ok(out)
         })
@@ -1274,7 +1278,10 @@ mod chain_key_tests {
         plan.ceilings.insert(capped, 7);
         keys.put_trust_pg(&t, plan);
         let trust = keys
-            .trust_of(&t, &std::sync::Arc::new(super::super::trust::Trust::default()))
+            .trust_of(
+                &t,
+                &std::sync::Arc::new(super::super::trust::Trust::default()),
+            )
             .state();
         assert_eq!(trust.kids().collect::<Vec<_>>(), vec![free.as_str()]);
         assert_eq!(trust.ceilings().count(), 0);

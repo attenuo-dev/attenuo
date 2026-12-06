@@ -430,14 +430,12 @@ async fn on_blocking_pool<T: Send + 'static>(
     path: &Path,
 ) -> Result<T, KeyFileError> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(f)
-        .await
-        .unwrap_or_else(|e| {
-            Err(KeyFileError::Unreadable {
-                path,
-                why: format!("the read was stopped: {e}"),
-            })
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
+        Err(KeyFileError::Unreadable {
+            path,
+            why: format!("the read was stopped: {e}"),
         })
+    })
 }
 
 /// Read the signing key at `signing` and the retired keys at `previous` for a key reload,

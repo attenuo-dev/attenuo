@@ -387,13 +387,15 @@ impl FullCheck {
                     .map(|s| {
                         // Whoever can write to the sink cannot make a reference: it must
                         // verify under a key this node trusts, as a checkpoint of this chain.
-                        self.keys_for(chain).verify_in(chain, &s.checkpoint).map_err(|why| {
-                            format!(
-                                "the newest checkpoint in the sink (seq {}) does not verify \
+                        self.keys_for(chain)
+                            .verify_in(chain, &s.checkpoint)
+                            .map_err(|why| {
+                                format!(
+                                    "the newest checkpoint in the sink (seq {}) does not verify \
                                  under a key this node trusts: {why}",
-                                s.checkpoint.seq
-                            )
-                        })?;
+                                    s.checkpoint.seq
+                                )
+                            })?;
                         Ok(Reference {
                             seq: s.checkpoint.seq,
                             head_hash: s.checkpoint.head_hash,

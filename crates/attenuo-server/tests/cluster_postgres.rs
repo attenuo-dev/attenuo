@@ -5292,19 +5292,19 @@ fn a_tenant_record() -> attenuo_core::DecisionRecord {
     };
     let now = time::OffsetDateTime::now_utc();
     let chain = DelegationChain::root(
-                OriginatingUser {
-                    subject: "alice".into(),
-                    issuer: "idp".into(),
-                    authenticated_at: now,
-                    attributes: Default::default(),
-                },
-                AgentId::new("planner"),
-                CapabilitySet::from_iter([Capability::new("github", "read_file")]),
-                now,
-                time::Duration::hours(1),
-                attenuo_core::LeaseId::new("l1"),
-            )
-            .unwrap();
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "idp".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+        now,
+        time::Duration::hours(1),
+        attenuo_core::LeaseId::new("l1"),
+    )
+    .unwrap();
     let call = ToolCall::new("github", "read_file", serde_json::json!({}));
     DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
 }
@@ -6709,7 +6709,12 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         "{out:?}"
     );
     assert_eq!(
-        check(vec![("acme", signed_for("beta", 3))], vec![acme.clone()], false).await,
+        check(
+            vec![("acme", signed_for("beta", 3))],
+            vec![acme.clone()],
+            false
+        )
+        .await,
         Ok(None)
     );
     // A checkpoint of acme's chain signed by the platform's key, which the node trusts for
@@ -6725,7 +6730,12 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         "{out:?}"
     );
     assert_eq!(
-        check(vec![("acme", signed_with("k1.pem", "acme", 3))], vec![acme], false).await,
+        check(
+            vec![("acme", signed_with("k1.pem", "acme", 3))],
+            vec![acme],
+            false
+        )
+        .await,
         Ok(None)
     );
 }

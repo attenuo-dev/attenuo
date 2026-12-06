@@ -1017,10 +1017,10 @@ impl AuditChainsIn for SqliteAudit {
         if tenant.is_default() {
             return crate::CheckpointTrust::default();
         }
-        (*self
-            .inner
-            .chain_keys
-            .trust_of(tenant, &std::sync::Arc::new(crate::AuditLog::checkpoint_trust(self))))
+        (*self.inner.chain_keys.trust_of(
+            tenant,
+            &std::sync::Arc::new(crate::AuditLog::checkpoint_trust(self)),
+        ))
         .clone()
     }
 

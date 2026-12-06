@@ -350,8 +350,15 @@ async fn refused(
     let tenant = tenant.clone();
     let written = state
         .blocking(move |s| {
-            let record =
-                crate::routes::admin_record(&who, TOOL, Decision::Deny, &reason, Vec::new(), args, now);
+            let record = crate::routes::admin_record(
+                &who,
+                TOOL,
+                Decision::Deny,
+                &reason,
+                Vec::new(),
+                args,
+                now,
+            );
             attenuo_audit::AuditSink::append(s.stores_of(tenant).audit.as_ref(), record)
         })
         .await;

@@ -947,7 +947,7 @@ impl Inner {
             )
         };
         let mut results: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
-        let (ask, dropped) = ask.without(&keyless);
+        let (ask, dropped) = ask.without(keyless);
         let ask = &ask;
         // Answered now: no pass serves them.
         answer(

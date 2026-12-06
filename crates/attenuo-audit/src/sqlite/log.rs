@@ -2280,7 +2280,9 @@ impl AuditLog for SqliteAudit {
             "SELECT tenant, kid FROM tenant_checkpoints \
              UNION SELECT tenant, kid FROM tenant_audit_anchors",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
             let (tenant, kid) = row?;
             let own = attenuo_core::TenantId::parse(&tenant)

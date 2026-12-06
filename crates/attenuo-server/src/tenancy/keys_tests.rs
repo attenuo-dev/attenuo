@@ -194,7 +194,10 @@ fn a_token_of_one_tenant_is_refused_by_another_by_iss_and_by_signature() {
     assert!(b.verifier.verify(&default_iss, now).is_err());
     // And the platform refuses tenants' tokens.
     assert!(platform.verifier.verify(&theirs, now).is_err());
-    assert!(a.verifier.verify(&token(&platform.issuer, now), now).is_err());
+    assert!(a
+        .verifier
+        .verify(&token(&platform.issuer, now), now)
+        .is_err());
 }
 
 /// Plan test: A's approval token is refused at B.
@@ -295,7 +298,10 @@ fn an_unreadable_key_fails_that_tenant_closed_only() {
     );
     keys_of(&state, "alpha");
     let audit = state.unscoped_audit();
-    let (a, b) = (TenantId::parse("alpha").unwrap(), TenantId::parse("beta").unwrap());
+    let (a, b) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
     assert_eq!(audit.chain_signer_kid(&b), None);
     assert!(audit.chain_trust(&b).kids().next().is_none());
     assert_eq!(
@@ -367,7 +373,10 @@ async fn an_id_jag_for_one_tenant_is_refused_at_another() {
     assert_eq!(err.description(), "audience_mismatch");
     // One for the platform's issuer is refused at a tenant's intake too.
     let platform = idp.id_jag(&f.config.issuer.issuer);
-    let err = ra.verify(&platform, kind, "planner", now).await.unwrap_err();
+    let err = ra
+        .verify(&platform, kind, "planner", now)
+        .await
+        .unwrap_err();
     assert_eq!(err.description(), "audience_mismatch");
 }
 
@@ -398,7 +407,10 @@ async fn a_key_reload_in_one_tenant_leaves_the_other_verifying() {
     .await
     .unwrap();
     assert_eq!(answer["signing_kid"], json!(next.key_id()));
-    assert_eq!(answer["previous_signing_kid"], json!(a_before.issuer.key_id()));
+    assert_eq!(
+        answer["previous_signing_kid"],
+        json!(a_before.issuer.key_id())
+    );
     assert_eq!(answer["changed"], json!(true));
     assert!(answer["audit_id"].is_string(), "{answer}");
 
@@ -411,7 +423,10 @@ async fn a_key_reload_in_one_tenant_leaves_the_other_verifying() {
     assert!(b.verifier.verify(&token(&a.issuer, now), now).is_err());
 
     let audit = state.unscoped_audit();
-    let (ta, tb) = (TenantId::parse("alpha").unwrap(), TenantId::parse("beta").unwrap());
+    let (ta, tb) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
     assert_eq!(audit.chain_signer_kid(&ta), Some(next.key_id()));
     assert_eq!(audit.chain_signer_kid(&tb), Some(b.issuer.key_id()));
     let mut trusted: Vec<String> = audit.chain_trust(&ta).kids().map(str::to_owned).collect();
@@ -439,22 +454,42 @@ async fn a_tenant_keys_reload_refuses_what_the_default_one_refuses() {
     };
     let code = |r: Result<Value, crate::error::ApiError>| r.unwrap_err().stable_code().to_owned();
 
-    assert_eq!(code(reload("nobody", Default::default()).await), "tenant_unknown");
-    assert_eq!(code(reload("default", Default::default()).await), "tenant_unknown");
+    assert_eq!(
+        code(reload("nobody", Default::default()).await),
+        "tenant_unknown"
+    );
+    assert_eq!(
+        code(reload("default", Default::default()).await),
+        "tenant_unknown"
+    );
 
     // The platform's key.
     let dir = f.key_dir("alpha");
     let pem = std::fs::read_to_string(dir.join(SIGNING_FILE)).unwrap();
-    let platform_pem = state.tenants().default_tenant().keys().issuer.private_key_pem();
+    let platform_pem = state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .issuer
+        .private_key_pem();
     std::fs::write(dir.join(SIGNING_FILE), &platform_pem).unwrap();
-    assert_eq!(code(reload("alpha", Default::default()).await), "tenant_key_shared");
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "tenant_key_shared"
+    );
     // Beta's key.
     let beta_pem = std::fs::read_to_string(f.key_dir("beta").join(SIGNING_FILE)).unwrap();
     std::fs::write(dir.join(SIGNING_FILE), &beta_pem).unwrap();
-    assert_eq!(code(reload("alpha", Default::default()).await), "tenant_key_shared");
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "tenant_key_shared"
+    );
     // A missing key: a reload never makes one.
     std::fs::remove_file(dir.join(SIGNING_FILE)).unwrap();
-    assert_eq!(code(reload("alpha", Default::default()).await), "key_file_unreadable");
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "key_file_unreadable"
+    );
     assert!(!dir.join(SIGNING_FILE).exists());
     // A new key without the current one among the retired keys.
     let next = Issuer::generate(tenant_config(&state, "alpha"));
@@ -522,12 +557,20 @@ async fn a_reload_gives_keys_to_a_tenant_that_had_none() {
     let f = Fixture::new(&["alpha"]);
     std::fs::write(f.key_dir("alpha"), b"not a directory").unwrap();
     let state = f.state();
-    assert!(state.tenants().tenant_keys("alpha").unwrap().keys().is_err());
+    assert!(state
+        .tenants()
+        .tenant_keys("alpha")
+        .unwrap()
+        .keys()
+        .is_err());
     std::fs::remove_file(f.key_dir("alpha")).unwrap();
     std::fs::create_dir(f.key_dir("alpha")).unwrap();
     let key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
-    crate::state::write_private_key(&f.key_dir("alpha").join(SIGNING_FILE), &key.private_key_pem())
-        .unwrap();
+    crate::state::write_private_key(
+        &f.key_dir("alpha").join(SIGNING_FILE),
+        &key.private_key_pem(),
+    )
+    .unwrap();
     let answer = reload_tenant_keys(
         &state,
         "alpha",
@@ -541,7 +584,10 @@ async fn a_reload_gives_keys_to_a_tenant_that_had_none() {
     assert_eq!(a.issuer.key_id(), key.key_id());
     assert_eq!(a.issuer.config().issuer, format!("{PUBLIC_URL}/t/alpha"));
     let ta = TenantId::parse("alpha").unwrap();
-    assert_eq!(state.unscoped_audit().chain_signer_kid(&ta), Some(key.key_id()));
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&ta),
+        Some(key.key_id())
+    );
 }
 
 fn record() -> DecisionRecord {
@@ -576,23 +622,42 @@ fn a_tenants_checkpoints_are_its_own_and_a_keyless_chain_fails_closed() {
     let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
     let platform = state.tenants().default_tenant().keys();
 
-    audit.chain_append(&ta, record(), ChainOptions::default()).unwrap();
+    audit
+        .chain_append(&ta, record(), ChainOptions::default())
+        .unwrap();
     let cp = audit.chain_checkpoint_signed(&ta, now).unwrap();
     assert_eq!(cp.kid, a.issuer.key_id());
-    a.checkpoint_keys.verify_in(&ChainRef::of(&ta), &cp).unwrap();
-    assert!(b.checkpoint_keys.verify_in(&ChainRef::of(&ta), &cp).is_err());
-    assert!(platform.checkpoint_keys.verify_in(&ChainRef::of(&ta), &cp).is_err());
-    assert!(audit
-        .chain_verify_signed(&ta, &a.checkpoint_keys)
-        .unwrap()
-        .ok);
-    assert!(!audit
-        .chain_verify_signed(&ta, &platform.checkpoint_keys)
-        .unwrap()
-        .ok);
+    a.checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .unwrap();
+    assert!(b
+        .checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .is_err());
+    assert!(platform
+        .checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .is_err());
+    assert!(
+        audit
+            .chain_verify_signed(&ta, &a.checkpoint_keys)
+            .unwrap()
+            .ok
+    );
+    assert!(
+        !audit
+            .chain_verify_signed(&ta, &platform.checkpoint_keys)
+            .unwrap()
+            .ok
+    );
     // B signs with its own key.
-    audit.chain_append(&tb, record(), ChainOptions::default()).unwrap();
-    assert_eq!(audit.chain_checkpoint_signed(&tb, now).unwrap().kid, b.issuer.key_id());
+    audit
+        .chain_append(&tb, record(), ChainOptions::default())
+        .unwrap();
+    assert_eq!(
+        audit.chain_checkpoint_signed(&tb, now).unwrap().kid,
+        b.issuer.key_id()
+    );
 
     // Gamma has no key: refused at its bound.
     let mut stopped = false;
@@ -606,10 +671,15 @@ fn a_tenants_checkpoints_are_its_own_and_a_keyless_chain_fails_closed() {
         }
     }
     assert!(stopped, "a chain with no key was never stopped");
-    assert!(audit.chain_checkpoints_between(&tg, 0, u64::MAX).unwrap().is_empty());
+    assert!(audit
+        .chain_checkpoints_between(&tg, 0, u64::MAX)
+        .unwrap()
+        .is_empty());
     // The others go on.
     for _ in 0..8 {
-        audit.chain_append(&ta, record(), ChainOptions::default()).unwrap();
+        audit
+            .chain_append(&ta, record(), ChainOptions::default())
+            .unwrap();
     }
     audit.append(record()).unwrap();
     assert_eq!(
@@ -635,14 +705,17 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
     let source = KeySource::Vault {
         prefix: "tenant-".into(),
         pins: [("alpha".to_string(), pin)].into(),
-        connection: Some(connection.clone()),
+        connection: Some(Box::new(connection.clone())),
     };
     let alpha = TenantId::parse("alpha").unwrap();
     let s = source.vault_section(&alpha).unwrap();
     assert_eq!(s.key, "tenant-alpha");
     assert_eq!(s.key_version, crate::config::VaultKeyVersion::Number(3));
     assert_eq!(s.expected_kids, vec!["alpha-kid".to_string()]);
-    assert_eq!((s.address, s.mount), (connection.address.clone(), connection.mount.clone()));
+    assert_eq!(
+        (s.address, s.mount),
+        (connection.address.clone(), connection.mount.clone())
+    );
     let beta = TenantId::parse("beta").unwrap();
     assert_eq!(
         source.vault_section(&beta).unwrap_err().code(),

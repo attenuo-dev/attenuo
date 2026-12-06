@@ -777,9 +777,10 @@ impl AppState {
         state
             .tenants
             .replace_others(&crate::in_force::Changing::for_tests(), tenants);
-        state
-            .tenants
-            .replace_keyring(&crate::in_force::Changing::for_tests(), Arc::clone(&keyring));
+        state.tenants.replace_keyring(
+            &crate::in_force::Changing::for_tests(),
+            Arc::clone(&keyring),
+        );
         state.tenancy = Some(Arc::new(tenancy));
         install_chain_keys(&state, &keyring, &crate::tenancy::keys::Keyring::new());
         Ok(state)

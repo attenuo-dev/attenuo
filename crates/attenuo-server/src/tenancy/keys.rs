@@ -28,8 +28,9 @@
 //! tenant's is refused the same way: no tenant ever verifies with a key that is not its own.
 //!
 //! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
-//! and the checkpoint keys, swapped whole by its keys reload ([`reload_tenant_keys`]); and the
-//! signer and the trusted keys of its audit chain in the store
+//! and the checkpoint keys, swapped whole by its keys reload
+//! ([`reload_tenant_keys`](crate::tenancy::key_reload::reload_tenant_keys)); and the signer
+//! and the trusted keys of its audit chain in the store
 //! (`crate::state::install_chain_keys`), so its
 //! checkpoints and anchors are signed with its own key and count only under its own keys.
 //! The DPoP nonce key and the subject digest key stay the platform's (ADR-0039).
@@ -78,7 +79,7 @@ pub enum KeySource {
         pins: BTreeMap<String, TenantVaultKey>,
         /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
         /// `None` when the platform has none, and then no tenant has a key.
-        connection: Option<VaultSignerSection>,
+        connection: Option<Box<VaultSignerSection>>,
     },
 }
 
@@ -145,13 +146,14 @@ impl KeySource {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no [tenancy]"))?;
         match (&section.keys_directory, &section.vault) {
-            (Some(dir), None) => Ok(Self::Directory(std::fs::canonicalize(dir).map_err(
-                |e| anyhow::anyhow!("[tenancy] keys_directory cannot be used: {e}"),
-            )?)),
+            (Some(dir), None) => Ok(Self::Directory(
+                std::fs::canonicalize(dir)
+                    .map_err(|e| anyhow::anyhow!("[tenancy] keys_directory cannot be used: {e}"))?,
+            )),
             (None, Some(v)) => Ok(Self::Vault {
                 prefix: v.key_prefix.clone(),
                 pins: v.tenants.clone(),
-                connection: config.issuer.vault.clone(),
+                connection: config.issuer.vault.clone().map(Box::new),
             }),
             _ => anyhow::bail!(
                 "[tenancy] needs exactly one of keys_directory and [tenancy.vault]: the platform \
@@ -212,7 +214,7 @@ impl KeySource {
                  tenant's Vault key, and a tenant with no pin has no key"
             ))
         })?;
-        let mut section = connection.clone();
+        let mut section = (**connection).clone();
         section.key = format!("{prefix}{tenant}");
         section.key_version = pin.key_version;
         section.expected_kids = pin.expected_kids.clone();
@@ -362,7 +364,10 @@ pub fn issuer_config(platform: &Config, spec: &TenantSpec) -> anyhow::Result<Iss
 /// # Errors
 ///
 /// As [`issuer_config`], and when an entry is refused (it was checked at load).
-pub fn idp_registry(platform: &Config, spec: &TenantSpec) -> anyhow::Result<crate::idp::IdpRegistry> {
+pub fn idp_registry(
+    platform: &Config,
+    spec: &TenantSpec,
+) -> anyhow::Result<crate::idp::IdpRegistry> {
     let config = issuer_config(platform, spec)?;
     crate::idp::IdpRegistry::from_config(&spec.file.idps, &config.issuer)
 }
@@ -522,9 +527,8 @@ pub(crate) fn next_keyring(
                 &name,
                 &kids_of(&k.snapshot()),
                 platform_kids,
-                next.iter().filter_map(|(n, e)| {
-                    e.keys().ok().map(|k| (n.as_str(), kids_of(&k)))
-                }),
+                next.iter()
+                    .filter_map(|(n, e)| e.keys().ok().map(|k| (n.as_str(), kids_of(&k)))),
             ),
             Err(_) => None,
         };
@@ -539,4 +543,3 @@ pub(crate) fn next_keyring(
     }
     next
 }
-
