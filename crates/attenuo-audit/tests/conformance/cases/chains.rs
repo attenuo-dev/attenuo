@@ -4,11 +4,14 @@
 //! default chain as it was. With a signer, a tenant's checkpoints are version 2 checkpoints of
 //! that tenant, which do not verify for another chain.
 
-use attenuo_audit::{genesis_v2, AuditError, ChainOptions, ChainRef, CheckpointKeys, GENESIS_HASH};
-use attenuo_core::TenantId;
+use attenuo_audit::{
+    genesis_v2, AuditEntry, AuditError, ChainOptions, ChainRef, CheckpointKeys, EntryFilter, Order,
+    GENESIS_HASH,
+};
+use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, TenantId};
 
 use crate::cases::signed_log::{limits, now, signed};
-use crate::common::record;
+use crate::common::{chain, record, record_for};
 use crate::factory::{Cap, Factory};
 use crate::support::{keys, prune_record};
 
@@ -520,4 +523,307 @@ pub fn a_tenants_export_never_yields_another_tenants_row(f: &dyn Factory) {
     let b_all = export(&b, 1, bhead);
     only_of(&b_all, &b, "B, whole");
     assert!(b_all.header.and_then(|h| h.anchor).is_none(), "{name}");
+}
+
+/// The records of one run, as `kinds` says: a root token (lease l1), an exchange (l2), then
+/// decisions and exchanges; every record has an id of its own.
+fn run_records(kinds: &[(RecordKind, Decision)]) -> Vec<DecisionRecord> {
+    let run = chain("user:mudit", ("l1", "l2"));
+    let one = DelegationChain {
+        hops: run.hops[..1].to_vec(),
+        ..run.clone()
+    };
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, decision))| {
+            let c = if *kind == RecordKind::RootToken {
+                &one
+            } else {
+                &run
+            };
+            record_for(c, i, decision.clone()).with_kind(*kind)
+        })
+        .collect()
+}
+
+fn seqs(entries: &[AuditEntry]) -> Vec<u64> {
+    entries.iter().map(|e| e.seq).collect()
+}
+
+const RUN: &[(RecordKind, Decision)] = &[
+    (RecordKind::RootToken, Decision::Allow),
+    (RecordKind::Exchange, Decision::Allow),
+    (RecordKind::Decision, Decision::Deny),
+    (RecordKind::Decision, Decision::Allow),
+];
+
+/// The filtered and indexed reads of a tenant's chain (multi-tenancy plan PR 5, the reads of
+/// part 5c) never yield a row of another chain. Tenant B, the default chain and tenant A hold
+/// the same records, ids included, written in turns with B and the default chain first, and B
+/// and the default chain hold more after A's head: a read of A that left its tenant would
+/// find theirs first. Each read of A answers A's own entries, as A's range reads them (whose
+/// hashes no other chain has); the default tenant has no such reads here (its chain is the
+/// log).
+pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
+    let db = f.open();
+    let log = &*db.raw_log;
+    let (a, b, c) = (tenant("chain-a"), tenant("chain-b"), tenant("chain-c"));
+    let name = f.name();
+    let records = run_records(RUN);
+    for r in &records {
+        log.chain_append(&b, r.clone(), PLAIN).unwrap();
+        log.append(r.clone()).unwrap();
+        log.chain_append(&a, r.clone(), PLAIN).unwrap();
+    }
+    // Past A's head: a deny of the same run in B and in the default chain only.
+    let later = run_records(&[
+        (RecordKind::RootToken, Decision::Allow),
+        (RecordKind::Exchange, Decision::Allow),
+        (RecordKind::Decision, Decision::Deny),
+    ]);
+    for r in &later {
+        log.chain_append(&b, r.clone(), PLAIN).unwrap();
+        log.append(r.clone()).unwrap();
+    }
+    let own = log.chain_range(&a, 1, 100).unwrap();
+    assert_eq!(seqs(&own), [1, 2, 3, 4], "{name}");
+    let tool = records[2].tool.clone();
+    let all = EntryFilter::default();
+    let deny = EntryFilter {
+        decision: Some(Decision::Deny),
+        ..EntryFilter::default()
+    };
+    let exchange = EntryFilter {
+        kinds: vec![RecordKind::Exchange],
+        chain_id: Some("l1".into()),
+        ..EntryFilter::default()
+    };
+
+    // By filter, both ways, and a window and a limit.
+    let read = |t: &TenantId, lo, hi, f: &EntryFilter, order, n| {
+        log.chain_entries_matching(t, lo, hi, f, order, n).unwrap()
+    };
+    assert_eq!(read(&a, 1, 100, &all, Order::Ascending, 100), own, "{name}");
+    let mut back = own.clone();
+    back.reverse();
+    assert_eq!(
+        read(&a, 1, 100, &all, Order::Descending, 100),
+        back,
+        "{name}"
+    );
+    assert_eq!(
+        read(&a, 1, 100, &deny, Order::Ascending, 100),
+        own[2..3],
+        "{name}"
+    );
+    assert_eq!(
+        read(&a, 1, 100, &exchange, Order::Ascending, 100),
+        own[1..2],
+        "{name}"
+    );
+    assert_eq!(
+        read(&a, 2, 3, &all, Order::Descending, 1),
+        own[2..3],
+        "{name}"
+    );
+    assert!(
+        read(&a, 5, 100, &all, Order::Ascending, 100).is_empty(),
+        "{name}"
+    );
+    assert_eq!(
+        seqs(&read(&b, 1, 100, &deny, Order::Ascending, 100)),
+        [3, 7],
+        "{name}"
+    );
+    // By record id: the same id in B and in the default chain is not A's.
+    for (i, r) in records.iter().enumerate() {
+        let id = r.id.to_string();
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id).unwrap().as_ref(),
+            Some(&own[i]),
+            "{name}"
+        );
+        assert_eq!(
+            log.chain_entry_by_record_id(&b, &id)
+                .unwrap()
+                .map(|e| e.seq),
+            Some(i as u64 + 1),
+            "{name}"
+        );
+    }
+    for r in &later {
+        let id = r.id.to_string();
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id).unwrap(),
+            None,
+            "{name}"
+        );
+    }
+    // The first of a kind after a seq: B's and the default chain's later deny is not A's.
+    let first = |t: &TenantId, after, d: &Decision| {
+        log.chain_first_entry_after(t, after, RecordKind::Decision, &tool, d)
+            .unwrap()
+    };
+    assert_eq!(
+        first(&a, 0, &Decision::Deny).as_ref(),
+        Some(&own[2]),
+        "{name}"
+    );
+    assert_eq!(first(&a, 3, &Decision::Deny), None, "{name}");
+    assert_eq!(
+        first(&a, 3, &Decision::Allow).as_ref(),
+        Some(&own[3]),
+        "{name}"
+    );
+    assert_eq!(
+        first(&b, 3, &Decision::Deny).map(|e| e.seq),
+        Some(7),
+        "{name}"
+    );
+    // A run's issuance records: A's own, though B issued the same leases again.
+    let (l1, l2) = (LeaseId::new("l1"), LeaseId::new("l2"));
+    assert_eq!(
+        log.chain_issuance_records(&a, "l1", &[&l1, &l2]).unwrap(),
+        own[..2],
+        "{name}"
+    );
+    assert!(
+        log.chain_issuance_records(&a, "nope", &[&l1])
+            .unwrap()
+            .is_empty(),
+        "{name}"
+    );
+    assert_eq!(
+        seqs(&log.chain_issuance_records(&b, "l1", &[&l1, &l2]).unwrap()),
+        [1, 2],
+        "{name}"
+    );
+    for e in &own {
+        assert_eq!(e.record.tenant.as_deref(), Some("chain-a"), "{name}");
+    }
+
+    // A chain never written answers nothing, not another chain's rows.
+    assert!(
+        read(&c, 1, 100, &all, Order::Ascending, 100).is_empty(),
+        "{name}"
+    );
+    let id = records[0].id.to_string();
+    assert_eq!(
+        log.chain_entry_by_record_id(&c, &id).unwrap(),
+        None,
+        "{name}"
+    );
+    assert_eq!(first(&c, 0, &Decision::Deny), None, "{name}");
+    assert!(
+        log.chain_issuance_records(&c, "l1", &[&l1])
+            .unwrap()
+            .is_empty(),
+        "{name}"
+    );
+
+    // The default tenant's chain is the log: none of these reach it.
+    let d = TenantId::default_tenant();
+    let refused = [
+        log.chain_entries_matching(&d, 1, 100, &all, Order::Ascending, 100)
+            .err(),
+        log.chain_entry_by_record_id(&d, &id).err(),
+        log.chain_first_entry_after(&d, 0, RecordKind::Decision, &tool, &Decision::Deny)
+            .err(),
+        log.chain_issuance_records(&d, "l1", &[&l1]).err(),
+    ];
+    for err in refused {
+        assert!(
+            matches!(err, Some(AuditError::ChainNotServed(_))),
+            "{name}: {err:?}"
+        );
+    }
+}
+
+/// A tenant's filtered and indexed reads start after its own anchor from the commit of its
+/// prune on, before and after the prune's deletes, as the default chain's do; another
+/// tenant's chain, which holds the same records, is read whole.
+pub fn a_tenants_reads_start_at_its_anchor(f: &dyn Factory) {
+    let (_switch, _issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let name = f.name();
+    // 1 root token, 2 exchange, 3 deny, 4 allow, 5 exchange (l2 again), 6 deny.
+    let records = run_records(&[
+        (RecordKind::RootToken, Decision::Allow),
+        (RecordKind::Exchange, Decision::Allow),
+        (RecordKind::Decision, Decision::Deny),
+        (RecordKind::Decision, Decision::Allow),
+        (RecordKind::Exchange, Decision::Allow),
+        (RecordKind::Decision, Decision::Deny),
+    ]);
+    for r in &records {
+        log.chain_append(&a, r.clone(), PLAIN).unwrap();
+        log.chain_append(&b, r.clone(), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_settle_checkpoints(&b).unwrap();
+    let tool = records[2].tool.clone();
+    let id = |seq: usize| records[seq - 1].id.to_string();
+    let (l1, l2) = (LeaseId::new("l1"), LeaseId::new("l2"));
+    let all = EntryFilter::default();
+    let ra = log.chain_retention(&a).unwrap();
+    ra.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    for done in [false, true] {
+        if done {
+            while !ra.prune_step(100).unwrap().done {}
+        }
+        let up = log
+            .chain_entries_matching(&a, 1, 100, &all, Order::Ascending, 100)
+            .unwrap();
+        assert_eq!(seqs(&up), [5, 6, 7], "{name} done {done}");
+        let down = log
+            .chain_entries_matching(&a, 1, 4, &all, Order::Descending, 100)
+            .unwrap();
+        assert!(down.is_empty(), "{name} done {done}: {down:?}");
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id(2)).unwrap(),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id(5))
+                .unwrap()
+                .map(|e| e.seq),
+            Some(5),
+            "{name} done {done}"
+        );
+        assert_eq!(
+            log.chain_first_entry_after(&a, 0, RecordKind::Decision, &tool, &Decision::Deny)
+                .unwrap()
+                .map(|e| e.seq),
+            Some(6),
+            "{name} done {done}"
+        );
+        let issued = log.chain_issuance_records(&a, "l1", &[&l1, &l2]).unwrap();
+        assert_eq!(seqs(&issued), [5], "{name} done {done}");
+
+        // B holds the same records and no anchor: read whole.
+        let b_all = log
+            .chain_entries_matching(&b, 1, 100, &all, Order::Ascending, 100)
+            .unwrap();
+        assert_eq!(seqs(&b_all), [1, 2, 3, 4, 5, 6], "{name} done {done}");
+        assert_eq!(
+            log.chain_entry_by_record_id(&b, &id(2))
+                .unwrap()
+                .map(|e| e.seq),
+            Some(2),
+            "{name}"
+        );
+        assert_eq!(
+            log.chain_first_entry_after(&b, 0, RecordKind::Decision, &tool, &Decision::Deny)
+                .unwrap()
+                .map(|e| e.seq),
+            Some(3),
+            "{name}"
+        );
+        let issued = log.chain_issuance_records(&b, "l1", &[&l1, &l2]).unwrap();
+        assert_eq!(seqs(&issued), [1, 2], "{name}");
+    }
 }

@@ -7,14 +7,14 @@
 //! lease store's tenant-taking traits do (`crate::store`). A request never calls them: it holds
 //! a [`TenantScoped`](crate::TenantScoped) handle, which sends its own tenant's appends,
 //! reads and verifies here, and refuses with [`AuditError::ChainNotServed`] what a tenant's
-//! chain does not serve yet (prunes, anchors, exports, the timer's checkpoints, the queries).
+//! chain does not serve yet (the export cursors, the key changes of the store's signer).
 //!
 //! What a tenant's chain is bound to (its genesis, the `tenant` field of its records, the
 //! version 2 checkpoints) is in [`crate::chain`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use attenuo_core::{DecisionRecord, TenantId};
+use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
 use crate::audit_store::AuditRetention;
@@ -23,6 +23,7 @@ use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, VerifyReport};
 use crate::pending::ChainOptions;
+use crate::query::{EntryFilter, Order};
 
 /// The chains of the tenants other than the default (see the module docs). Every method
 /// refuses the default tenant ([`tenant_chain`]): its chain is the store's log itself.
@@ -214,6 +215,111 @@ pub trait AuditChainsIn: Send + Sync {
         &'a self,
         tenant: &TenantId,
     ) -> Result<Box<dyn AuditRetention + 'a>, AuditError>;
+
+    /// Up to `limit` entries of the chain of `tenant` with `lo <= seq <= hi` that match
+    /// `filter`, in `order`, as [`AuditLog::entries_matching`](crate::AuditLog::entries_matching)
+    /// for the default chain: above the chain's newest anchor (a prune's rows are gone to a
+    /// reader from its commit on), at or below its head, every row decoded and matched again.
+    /// Only that tenant's rows are read, and a row whose record names another tenant is an
+    /// error, never an answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditLog::entries_matching`](crate::AuditLog::entries_matching);
+    /// [`AuditError::Corrupt`] for a row whose record does not name the tenant;
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_entries_matching(
+        &self,
+        tenant: &TenantId,
+        lo: u64,
+        hi: u64,
+        filter: &EntryFilter,
+        order: Order,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError>;
+
+    /// The entry of the chain of `tenant` whose record has id `id`, above the chain's newest
+    /// anchor, as [`AuditLog::entry_by_record_id`](crate::AuditLog::entry_by_record_id). The
+    /// same id in another chain is not found here.
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_entries_matching`](Self::chain_entries_matching).
+    fn chain_entry_by_record_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<AuditEntry>, AuditError>;
+
+    /// The first entry of the chain of `tenant` after `after` of `kind` with this `tool` and
+    /// `decision`, above the chain's newest anchor, as
+    /// [`AuditLog::first_entry_after`](crate::AuditLog::first_entry_after).
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_entries_matching`](Self::chain_entries_matching).
+    fn chain_first_entry_after(
+        &self,
+        tenant: &TenantId,
+        after: u64,
+        kind: RecordKind,
+        tool: &str,
+        decision: &Decision,
+    ) -> Result<Option<AuditEntry>, AuditError>;
+
+    /// The issuance record of each lease of `leases` in the run `chain_id` of the chain of
+    /// `tenant`, above the chain's newest anchor, as
+    /// [`AuditLog::issuance_records`](crate::AuditLog::issuance_records).
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_entries_matching`](Self::chain_entries_matching).
+    fn chain_issuance_records(
+        &self,
+        tenant: &TenantId,
+        chain_id: &str,
+        leases: &[&LeaseId],
+    ) -> Result<Vec<AuditEntry>, AuditError>;
+}
+
+/// `entries`, read for the chain of `tenant`, each checked to be a record of that tenant: a
+/// read of a tenant's chain never answers with a row of another chain, even if a statement
+/// lost its tenant filter (the filter is the first layer, this the second).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] at the first entry whose record does not name `tenant`.
+pub(crate) fn own_entries(
+    tenant: &TenantId,
+    entries: Vec<AuditEntry>,
+) -> Result<Vec<AuditEntry>, AuditError> {
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.record.tenant.as_deref() != Some(tenant.as_str()))
+    {
+        return Err(AuditError::Corrupt {
+            seq: e.seq,
+            detail: format!("a row read for the chain of tenant `{tenant}` is not a record of it"),
+        });
+    }
+    Ok(entries)
+}
+
+/// The issuance record of each lease of `wanted` among `entries` (the issuance rows of one
+/// run, in seq order): the earliest whose last lease it is, as the default chain's read
+/// picks it.
+pub(crate) fn issuance_of(entries: Vec<AuditEntry>, wanted: &[&LeaseId]) -> Vec<AuditEntry> {
+    let wanted: BTreeSet<&LeaseId> = wanted.iter().copied().collect();
+    let mut found: BTreeMap<LeaseId, AuditEntry> = BTreeMap::new();
+    for entry in entries {
+        let Some(last) = entry.record.leases.last() else {
+            continue;
+        };
+        if wanted.contains(last) && !found.contains_key(last) {
+            found.insert(last.clone(), entry);
+        }
+    }
+    found.into_values().collect()
 }
 
 /// The chain of `tenant`, a tenant other than the default.

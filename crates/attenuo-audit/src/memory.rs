@@ -3,17 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use attenuo_core::{DecisionRecord, TenantId};
+use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
 use crate::chain::ChainRef;
-use crate::chains::{stamped, tenant_chain, AuditChainsIn};
+use crate::chains::{issuance_of, own_entries, stamped, tenant_chain, AuditChainsIn};
 use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
 use crate::log::{verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport};
 use crate::pending::ChainOptions;
+use crate::query::{EntryFilter, Order};
 
 /// A `Mutex<Vec<AuditEntry>>`. Appends are serialized by the lock, so the chain never forks.
 /// The chains of tenants other than the default ([`AuditChainsIn`]) are kept apart, one
@@ -224,5 +225,81 @@ impl AuditChainsIn for MemoryAudit {
     ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
         tenant_chain(tenant)?;
         Err(crate::chains::not_served(tenant, "audit retention"))
+    }
+
+    /// The tenant's own list, filtered in the process. It is never pruned, so there is no
+    /// anchor to clamp to.
+    fn chain_entries_matching(
+        &self,
+        tenant: &TenantId,
+        lo: u64,
+        hi: u64,
+        filter: &EntryFilter,
+        order: Order,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let mut entries: Vec<AuditEntry> = self
+            .chain_entries(tenant)?
+            .into_iter()
+            .filter(|e| e.seq >= lo && e.seq <= hi && filter.matches(&e.record))
+            .collect();
+        if order == Order::Descending {
+            entries.reverse();
+        }
+        entries.truncate(limit);
+        own_entries(tenant, entries)
+    }
+
+    fn chain_entry_by_record_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        let found: Vec<AuditEntry> = self
+            .chain_entries(tenant)?
+            .into_iter()
+            .filter(|e| e.record.id.to_string() == id)
+            .take(1)
+            .collect();
+        Ok(own_entries(tenant, found)?.pop())
+    }
+
+    fn chain_first_entry_after(
+        &self,
+        tenant: &TenantId,
+        after: u64,
+        kind: RecordKind,
+        tool: &str,
+        decision: &Decision,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        let found: Vec<AuditEntry> = self
+            .chain_entries(tenant)?
+            .into_iter()
+            .filter(|e| {
+                e.seq > after
+                    && e.record.kind == kind
+                    && e.record.tool == tool
+                    && e.record.decision == *decision
+            })
+            .take(1)
+            .collect();
+        Ok(own_entries(tenant, found)?.pop())
+    }
+
+    fn chain_issuance_records(
+        &self,
+        tenant: &TenantId,
+        chain_id: &str,
+        leases: &[&LeaseId],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let rows: Vec<AuditEntry> = self
+            .chain_entries(tenant)?
+            .into_iter()
+            .filter(|e| {
+                e.record.chain_id.as_deref() == Some(chain_id)
+                    && matches!(e.record.kind, RecordKind::RootToken | RecordKind::Exchange)
+            })
+            .collect();
+        Ok(issuance_of(own_entries(tenant, rows)?, leases))
     }
 }

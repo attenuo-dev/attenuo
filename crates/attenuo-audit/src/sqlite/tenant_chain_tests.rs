@@ -435,3 +435,74 @@ fn the_default_tenant_has_no_tenant_chain() {
         "0"
     );
 }
+
+/// The second layer of a tenant's filtered and indexed reads: a row in A's part of
+/// `tenant_audit` whose record is B's (written past the guard, as a writer of the file can)
+/// is an error of each read, never an answer. The statements are what the conformance cases
+/// test; this pins the check behind them.
+#[test]
+fn a_row_of_another_tenant_in_a_tenants_rows_is_no_answer_of_its_reads() {
+    use crate::query::{EntryFilter, Order};
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let r = record(0).with_kind(attenuo_core::RecordKind::Exchange);
+    let id = r.id.to_string();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    log.chain_append(&b, record(2), PLAIN).unwrap();
+    log.chain_append(&b, r.clone(), PLAIN).unwrap();
+    exec(&log, "DROP TRIGGER tenant_audit_chain").unwrap();
+    exec(&log, &copy_row("chain-b", 2, "chain-a", 2, "'x'")).unwrap();
+    let corrupt = |r: Result<String, AuditError>| {
+        assert!(
+            matches!(r, Err(AuditError::Corrupt { seq: 2, .. })),
+            "{r:?}"
+        );
+    };
+    let all = EntryFilter::default();
+    corrupt(
+        log.chain_entries_matching(&a, 1, 10, &all, Order::Ascending, 10)
+            .map(|e| format!("{e:?}")),
+    );
+    corrupt(
+        log.chain_entry_by_record_id(&a, &id)
+            .map(|e| format!("{e:?}")),
+    );
+    corrupt(
+        log.chain_first_entry_after(&a, 1, r.kind, &r.tool, &r.decision)
+            .map(|e| format!("{e:?}")),
+    );
+    let chain_id = r.chain_id.clone().unwrap();
+    let leases: Vec<&attenuo_core::LeaseId> = r.leases.iter().collect();
+    corrupt(
+        log.chain_issuance_records(&a, &chain_id, &leases)
+            .map(|e| format!("{e:?}")),
+    );
+    // B's own reads are untouched.
+    assert_eq!(
+        log.chain_entry_by_record_id(&b, &id)
+            .unwrap()
+            .map(|e| e.seq),
+        Some(2)
+    );
+}
+
+/// The tenant statements read the same columns as the default chain's, and look a record id
+/// up by the expression of the record id index.
+#[test]
+fn the_tenant_read_statements_read_the_entry_columns() {
+    let columns = super::log::ENTRY_COLUMNS
+        .split_whitespace()
+        .collect::<String>();
+    for sql in super::tenant_chain::READ_STATEMENTS {
+        assert!(
+            sql.split_whitespace()
+                .collect::<String>()
+                .contains(&columns),
+            "{sql}"
+        );
+        assert!(sql.contains("tenant = ?1"), "{sql}");
+        assert!(sql.contains("FROM tenant_audit WHERE"), "{sql}");
+        assert!(sql.contains("n.tenant = ?1"), "{sql}");
+    }
+    assert!(super::tenant_chain::READ_STATEMENTS[2].contains(super::schema::RECORD_ID_EXPR));
+}

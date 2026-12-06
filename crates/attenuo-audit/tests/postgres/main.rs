@@ -45,6 +45,7 @@ mod replication;
 mod row_security;
 mod tenant_chain;
 mod tenant_keep;
+mod tenant_reads;
 mod tenant_ship;
 
 use std::io::{Read, Write};
