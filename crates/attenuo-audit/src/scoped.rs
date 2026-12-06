@@ -13,11 +13,12 @@
 //!   store's log as it is, so the default chain and every answer about it are unchanged.
 //!   Another tenant's handle sends its appends, reads, verifies and checkpoints to that
 //!   tenant's chain ([`AuditChainsIn`]), the timer's checkpoints, settling, the checkpoint
-//!   reads, prunes, anchors and exports included ([`AuditChainsIn::chain_retention`]), and
-//!   refuses with [`AuditError::ChainNotServed`] what a tenant's chain does not serve yet: the
-//!   export cursors and the filtered and indexed reads (owed after plan PR 5, part 5c), and the
-//!   key changes of the store's signer, which is the platform's and signs every chain (plan
-//!   PR 7). Each is listed at its method. It never answers one of those from the default chain;
+//!   reads, the filtered and indexed reads, prunes, anchors and exports included
+//!   ([`AuditChainsIn::chain_retention`], [`AuditChainsIn::chain_entries_matching`] and the
+//!   rest), and refuses with [`AuditError::ChainNotServed`] what a tenant's chain does not
+//!   serve yet: the export cursors (plan PR 12), and the key changes of the store's signer,
+//!   which is the platform's and signs every chain (plan PR 7). Each is listed at its method.
+//!   It never answers one of those from the default chain;
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
 //!
@@ -741,8 +742,18 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         filter: &RecordFilter,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        self.default_only("a filtered read of the log")?;
-        self.inner.range_filtered(from_seq, to_seq, filter, limit)
+        match self.other_chain() {
+            None => self.inner.range_filtered(from_seq, to_seq, filter, limit),
+            // As both stores read the default chain's: the same filter, oldest first.
+            Some(t) => self.inner.chain_entries_matching(
+                t,
+                from_seq,
+                to_seq,
+                &EntryFilter::from(filter),
+                Order::Ascending,
+                limit,
+            ),
+        }
     }
 
     fn entries_matching(
@@ -753,8 +764,12 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         order: Order,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        self.default_only("a filtered read of the log")?;
-        self.inner.entries_matching(lo, hi, filter, order, limit)
+        match self.other_chain() {
+            None => self.inner.entries_matching(lo, hi, filter, order, limit),
+            Some(t) => self
+                .inner
+                .chain_entries_matching(t, lo, hi, filter, order, limit),
+        }
     }
 
     fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
@@ -769,8 +784,10 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError> {
-        self.default_only("a read of the log by record id")?;
-        self.inner.entry_by_record_id(id)
+        match self.other_chain() {
+            None => self.inner.entry_by_record_id(id),
+            Some(t) => self.inner.chain_entry_by_record_id(t, id),
+        }
     }
 
     fn first_entry_after(
@@ -780,8 +797,12 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         tool: &str,
         decision: &attenuo_core::Decision,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        self.default_only("a filtered read of the log")?;
-        self.inner.first_entry_after(after, kind, tool, decision)
+        match self.other_chain() {
+            None => self.inner.first_entry_after(after, kind, tool, decision),
+            Some(t) => self
+                .inner
+                .chain_first_entry_after(t, after, kind, tool, decision),
+        }
     }
 
     fn issuance_records(
@@ -789,8 +810,10 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         chain_id: &str,
         leases: &[&LeaseId],
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        self.default_only("a read of a run's issuance records")?;
-        self.inner.issuance_records(chain_id, leases)
+        match self.other_chain() {
+            None => self.inner.issuance_records(chain_id, leases),
+            Some(t) => self.inner.chain_issuance_records(t, chain_id, leases),
+        }
     }
 
     fn flush_storage(&self) -> Result<Option<StorageFlush>, AuditError> {

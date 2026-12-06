@@ -29,20 +29,21 @@
 
 use std::collections::BTreeMap;
 
-use attenuo_core::{DecisionRecord, TenantId};
+use attenuo_core::{DecisionRecord, LeaseId, TenantId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
-use super::log::{entry_from_row, SqliteAudit, SqliteTx, ENTRY_COLUMNS};
+use super::log::{entry_from_row, query_entries, SqliteAudit, SqliteTx, ENTRY_COLUMNS};
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{self, ChainTx, CheckpointTx};
-use crate::chains::{stamped, tenant_chain, AuditChainsIn};
+use crate::chains::{issuance_of, own_entries, stamped, tenant_chain, AuditChainsIn};
 use crate::checkpoint::{version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
+use crate::query::{like_contains, EntryFilter, Order};
 
 /// Migration 14: the tables of the tenants' chains and their guards. Every table is `WITHOUT
 /// ROWID`, keyed by the tenant first, so `attenuo audit compact` has no rowid to keep.
@@ -970,7 +971,237 @@ impl AuditChainsIn for SqliteAudit {
             tenant: tenant.clone(),
         }))
     }
+
+    /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and
+    /// [`TENANT_RETAINED`] in place of the default chain's floor. The seq range is the primary
+    /// key `(tenant, seq)`; the columns narrow it with `=` and escaped `LIKE`s only, and every
+    /// row is matched again in Rust.
+    fn chain_entries_matching(
+        &self,
+        tenant: &TenantId,
+        lo: u64,
+        hi: u64,
+        filter: &EntryFilter,
+        order: Order,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let sql = match order {
+            Order::Ascending => MATCHING_ASC,
+            Order::Descending => MATCHING_DESC,
+        };
+        let kinds = if filter.kinds.is_empty() {
+            None
+        } else {
+            let names: Vec<&str> = filter.kinds.iter().map(|k| k.as_str()).collect();
+            Some(serde_json::to_string(&names)?)
+        };
+        let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
+        // The columns hold JSON arrays of strings: look for the element as a quoted string.
+        let agent = match &filter.agent {
+            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
+            None => None,
+        };
+        let lease = match &filter.lease {
+            Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
+            None => None,
+        };
+        let since = filter.since.map(fmt_time).transpose()?;
+        let until = filter.until.map(fmt_time).transpose()?;
+        let batch = i64::try_from(limit).unwrap_or(i64::MAX);
+        let t = tenant.as_str();
+        let mut lo = i64::try_from(lo).unwrap_or(i64::MAX);
+        let mut hi = i64::try_from(hi).unwrap_or(i64::MAX);
+        while lo <= hi {
+            let rows = {
+                let conn = self.read_conn()?;
+                query_entries(
+                    &conn,
+                    sql,
+                    &[
+                        &t,
+                        &lo,
+                        &hi,
+                        &kinds,
+                        &decision,
+                        &filter.reason,
+                        &filter.subject,
+                        &agent,
+                        &lease,
+                        &filter.server,
+                        &filter.tool,
+                        &filter.chain_id,
+                        &since,
+                        &until,
+                        &batch,
+                    ],
+                )?
+            };
+            let rows = own_entries(tenant, rows)?;
+            let read_all = rows.len() < limit;
+            for entry in rows {
+                let seq = seq_to_i64(entry.seq)?;
+                match order {
+                    Order::Ascending => lo = seq + 1,
+                    Order::Descending => hi = seq - 1,
+                }
+                if filter.matches(&entry.record) {
+                    out.push(entry);
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+            if read_all {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Through `tenant_audit_record_id_idx (tenant, record id)`.
+    fn chain_entry_by_record_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let conn = self.read_conn()?;
+        let found = own_entries(
+            tenant,
+            query_entries(&conn, BY_RECORD_ID, &[&tenant.as_str(), &id])?,
+        )?;
+        Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
+    }
+
+    /// Through the primary key `(tenant, seq)` from `after` on: there is no index on a tenant
+    /// row's kind (the default chain has one on `kind`), so the walk grows with the rows of
+    /// the chain past `after` until a match.
+    fn chain_first_entry_after(
+        &self,
+        tenant: &TenantId,
+        after: u64,
+        kind: attenuo_core::RecordKind,
+        tool: &str,
+        decision: &attenuo_core::Decision,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(None);
+        };
+        let conn = self.read_conn()?;
+        let found = query_entries(
+            &conn,
+            FIRST_AFTER,
+            &[
+                &tenant.as_str(),
+                &kind.as_str(),
+                &tool,
+                &decision.as_str(),
+                &after,
+            ],
+        )?;
+        Ok(own_entries(tenant, found)?.pop())
+    }
+
+    /// Through `tenant_audit_chain_id_idx (tenant, chain_id, seq)`.
+    fn chain_issuance_records(
+        &self,
+        tenant: &TenantId,
+        chain_id: &str,
+        leases: &[&LeaseId],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let conn = self.read_conn()?;
+        let rows = query_entries(&conn, ISSUANCE, &[&tenant.as_str(), &chain_id])?;
+        Ok(issuance_of(own_entries(tenant, rows)?, leases))
+    }
 }
+
+/// The condition that keeps a row of a tenant's chain (`?1`) in what a read sees: above that
+/// tenant's newest anchor, as [`RETAINED`](super::log::RETAINED) is for the default chain.
+macro_rules! tenant_retained {
+    () => {
+        "seq > COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n \
+         WHERE n.tenant = ?1), 0)"
+    };
+}
+
+/// The columns of a tenant's entry, as [`ENTRY_COLUMNS`] (checked equal in the tests).
+macro_rules! tenant_columns {
+    () => {
+        "seq, prev_hash, entry_hash, decision, reason, originating_subject, \
+         agents, chain_depth, chain_digest, leases, server, tool, arguments_digest, session_id, \
+         policy_ids, record_json, kind, chain_id"
+    };
+}
+
+/// [`AuditChainsIn::chain_entries_matching`]'s first cut, oldest first.
+macro_rules! matching {
+    ($direction:literal) => {
+        concat!(
+            "SELECT ",
+            tenant_columns!(),
+            " FROM tenant_audit WHERE tenant = ?1 AND seq >= ?2 AND seq <= ?3 \
+             AND (?4 IS NULL OR kind IN (SELECT value FROM json_each(?4))) \
+             AND (?5 IS NULL OR decision = ?5) \
+             AND (?6 IS NULL OR reason = ?6) \
+             AND (?7 IS NULL OR originating_subject = ?7) \
+             AND (?8 IS NULL OR agents LIKE ?8 ESCAPE '\\') \
+             AND (?9 IS NULL OR leases LIKE ?9 ESCAPE '\\') \
+             AND (?10 IS NULL OR server = ?10) \
+             AND (?11 IS NULL OR tool = ?11) \
+             AND (?12 IS NULL OR chain_id = ?12) \
+             AND (?13 IS NULL OR julianday(at) >= julianday(?13) - 1.0 / 86400) \
+             AND (?14 IS NULL OR julianday(at) <= julianday(?14) + 1.0 / 86400) \
+             AND ",
+            tenant_retained!(),
+            " ORDER BY seq ",
+            $direction,
+            " LIMIT ?15"
+        )
+    };
+}
+
+const MATCHING_ASC: &str = matching!("ASC");
+const MATCHING_DESC: &str = matching!("DESC");
+const BY_RECORD_ID: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant_audit WHERE tenant = ?1 AND \
+     CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END = ?2 AND ",
+    tenant_retained!(),
+    " ORDER BY seq"
+);
+const FIRST_AFTER: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant_audit WHERE tenant = ?1 AND kind = ?2 AND tool = ?3 AND decision = ?4 \
+     AND seq > ?5 AND ",
+    tenant_retained!(),
+    " ORDER BY seq LIMIT 1"
+);
+/// Every read statement of a tenant's chain above, for the tests.
+#[cfg(test)]
+pub(super) const READ_STATEMENTS: [&str; 5] = [
+    MATCHING_ASC,
+    MATCHING_DESC,
+    BY_RECORD_ID,
+    FIRST_AFTER,
+    ISSUANCE,
+];
+const ISSUANCE: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant_audit WHERE tenant = ?1 AND chain_id = ?2 \
+     AND kind IN ('root_token', 'exchange') AND ",
+    tenant_retained!(),
+    " ORDER BY seq"
+);
 
 /// The oldest checkpoint of `tenant`'s chain at or past `seq`, read on `conn`.
 fn covering_in(
