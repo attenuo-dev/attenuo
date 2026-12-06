@@ -29,10 +29,14 @@ use attenuo_core::{DecisionRecord, LeaseId, TenantId};
 use time::OffsetDateTime;
 
 use super::log::{pending_json, seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
+use super::tenant_chain::PgTenantTx;
 use super::trust::Trust;
 use super::{fmt_time, get, Tx};
 use crate::approval::{Approval, Approver};
+use tokio_postgres::Row;
+
 use crate::audit_store::AuditLog;
+use crate::chain::ChainRef;
 use crate::chain_engine::{self, ChainTx};
 use crate::error::AuditError;
 use crate::lease::{LeaseSelector, SelectorRevocation};
@@ -49,27 +53,96 @@ pub(super) struct Drained {
     pub(super) entries: Vec<AuditEntry>,
 }
 
-/// Drain the pending rows that fit under the bound into the chain of `ctx` (see the module
-/// docs). The head is locked already.
+/// The pending rows of one chain's transaction: those of its tenant only (`audit_pending`'s
+/// `tenant`, schema 15), each drained into that chain and no other.
+pub(super) trait DrainTx: ChainTx {
+    /// The tenant's pending rows the statement sees, `(id, record_id, record_json, slack)`:
+    /// at most [`MAX_DRAIN`] ordinary rows and [`MAX_DRAIN`] slack rows, in id order.
+    fn pending_rows(&mut self) -> Result<Vec<Row>, AuditError>;
+
+    /// A record id of `ids` that this chain holds already, if any.
+    fn chained_already(&mut self, ids: &[String]) -> Result<Option<String>, AuditError>;
+
+    /// Delete the tenant's pending rows `ids`: how many went.
+    fn delete_pending(&mut self, ids: &[i64]) -> Result<u64, AuditError>;
+}
+
+/// The pending rows of `tenant` (see [`DrainTx::pending_rows`]).
+fn pending_rows_of(tx: &mut Tx<'_>, tenant: &str) -> Result<Vec<Row>, AuditError> {
+    tx.query(
+        "SELECT id, record_id, record_json, slack FROM ( \
+           (SELECT id, record_id, record_json, slack FROM audit_pending \
+            WHERE tenant = $2 AND NOT slack ORDER BY id LIMIT $1) \
+           UNION ALL \
+           (SELECT id, record_id, record_json, slack FROM audit_pending \
+            WHERE tenant = $2 AND slack ORDER BY id LIMIT $1)) p ORDER BY id",
+        &[&MAX_DRAIN, &tenant],
+    )
+}
+
+/// Delete the pending rows `ids` of `tenant`: how many went.
+fn delete_pending_of(tx: &mut Tx<'_>, tenant: &str, ids: &[i64]) -> Result<u64, AuditError> {
+    let ids = ids.to_vec();
+    tx.execute(
+        "DELETE FROM audit_pending WHERE tenant = $2 AND id = ANY($1)",
+        &[&ids, &tenant],
+    )
+}
+
+impl DrainTx for PgChainTx<'_, '_> {
+    fn pending_rows(&mut self) -> Result<Vec<Row>, AuditError> {
+        pending_rows_of(self.tx, attenuo_core::tenant::DEFAULT_TENANT)
+    }
+
+    fn chained_already(&mut self, ids: &[String]) -> Result<Option<String>, AuditError> {
+        self.tx
+            .query_opt(
+                "SELECT record_id FROM audit WHERE record_id = ANY($1) LIMIT 1",
+                &[&ids],
+            )?
+            .map(|r| get(&r, 0))
+            .transpose()
+    }
+
+    fn delete_pending(&mut self, ids: &[i64]) -> Result<u64, AuditError> {
+        delete_pending_of(self.tx, attenuo_core::tenant::DEFAULT_TENANT, ids)
+    }
+}
+
+impl DrainTx for PgTenantTx<'_, '_> {
+    fn pending_rows(&mut self) -> Result<Vec<Row>, AuditError> {
+        let t = self.tenant_name().to_owned();
+        pending_rows_of(self.tx_mut(), &t)
+    }
+
+    fn chained_already(&mut self, ids: &[String]) -> Result<Option<String>, AuditError> {
+        let t = self.tenant_name().to_owned();
+        self.tx_mut()
+            .query_opt(
+                "SELECT record_id FROM tenant_audit WHERE tenant = $2 AND record_id = ANY($1) \
+                 LIMIT 1",
+                &[&ids, &t],
+            )?
+            .map(|r| get(&r, 0))
+            .transpose()
+    }
+
+    fn delete_pending(&mut self, ids: &[i64]) -> Result<u64, AuditError> {
+        let t = self.tenant_name().to_owned();
+        delete_pending_of(self.tx_mut(), &t, ids)
+    }
+}
+
+/// Drain the pending rows of `ctx`'s tenant that fit under the bound into its chain (see the
+/// module docs). The head is locked already.
 ///
 /// # Errors
 ///
 /// A store fault, or [`AuditError::Corrupt`] for a pending row that does not decode or names
 /// another record id: the append fails, and the row stays.
-pub(super) fn drain_in(
-    ctx: &mut PgChainTx<'_, '_>,
-    every: Option<u64>,
-) -> Result<Drained, AuditError> {
+pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Drained, AuditError> {
     let (head, _) = ctx.head_link()?;
-    let rows = ctx.tx.query(
-        "SELECT id, record_id, record_json, slack FROM ( \
-           (SELECT id, record_id, record_json, slack FROM audit_pending WHERE NOT slack \
-            ORDER BY id LIMIT $1) \
-           UNION ALL \
-           (SELECT id, record_id, record_json, slack FROM audit_pending WHERE slack \
-            ORDER BY id LIMIT $1)) p ORDER BY id",
-        &[&MAX_DRAIN],
-    )?;
+    let rows = ctx.pending_rows()?;
     if rows.is_empty() {
         return Ok(Drained::default());
     }
@@ -126,11 +199,7 @@ pub(super) fn drain_in(
     // A pending record whose id is in the log already is not chained a second time: its row
     // was written beside one that is there (fail closed, as for a row that does not decode).
     let taken: Vec<String> = records.iter().map(|r| r.id.to_string()).collect();
-    if let Some(r) = ctx.tx.query_opt(
-        "SELECT record_id FROM audit WHERE record_id = ANY($1) LIMIT 1",
-        &[&taken],
-    )? {
-        let id: String = get(&r, 0)?;
+    if let Some(id) = ctx.chained_already(&taken)? {
         return Err(AuditError::Corrupt {
             seq: 0,
             detail: format!("pending record {id} is in the audit log already"),
@@ -148,12 +217,11 @@ pub(super) fn drain_in(
 /// # Errors
 ///
 /// A store fault, or [`AuditError::Storage`] when not every row was there to delete.
-pub(super) fn delete_drained(tx: &mut Tx<'_>, ids: &[i64]) -> Result<(), AuditError> {
+pub(super) fn delete_drained<T: DrainTx>(ctx: &mut T, ids: &[i64]) -> Result<(), AuditError> {
     if ids.is_empty() {
         return Ok(());
     }
-    let ids = ids.to_vec();
-    let n = tx.execute("DELETE FROM audit_pending WHERE id = ANY($1)", &[&ids])?;
+    let n = ctx.delete_pending(ids)?;
     if usize::try_from(n).ok() != Some(ids.len()) {
         return Err(AuditError::Storage(format!(
             "{} pending records were drained, {n} deleted",
@@ -163,13 +231,15 @@ pub(super) fn delete_drained(tx: &mut Tx<'_>, ids: &[i64]) -> Result<(), AuditEr
     Ok(())
 }
 
-/// The bound of a refund or a grant (see the module docs), in its transaction.
+/// The bound of a refund or a grant (see the module docs), in its transaction, on the chain
+/// of `tenant`: that chain's unsigned tail and that tenant's pending rows only.
 ///
 /// # Errors
 ///
 /// [`AuditError::Signer`] (kind `unavailable`) at the bound; a store fault.
 pub(super) fn check_bound(
     tx: &mut Tx<'_>,
+    tenant: &TenantId,
     every: Option<u64>,
     backend: &'static str,
     trust: &Trust,
@@ -177,16 +247,37 @@ pub(super) fn check_bound(
     let Some(every) = every.filter(|e| *e > 0) else {
         return Ok(());
     };
-    tx.lock_keys([("audit_pending_bound", vec![])])?;
-    tx.query_one("SELECT seq FROM audit_head WHERE id = 1 FOR SHARE", &[])?;
-    // New statements, so new snapshots, taken with the head locked.
-    let r = tx.query_one(
-        "SELECT (SELECT seq FROM audit_head WHERE id = 1), (SELECT count(*) FROM audit_pending)",
-        &[],
-    )?;
-    let head = seq_of(get(&r, 0)?)?;
-    let pending = seq_of(get(&r, 1)?)?;
-    let last = super::trust::newest_signed_seq(tx, trust)?;
+    let (head, pending, last) = if tenant.is_default() {
+        tx.lock_keys([("audit_pending_bound", vec![])])?;
+        tx.query_one("SELECT seq FROM audit_head WHERE id = 1 FOR SHARE", &[])?;
+        // New statements, so new snapshots, taken with the head locked.
+        let r = tx.query_one(
+            "SELECT (SELECT seq FROM audit_head WHERE id = 1), \
+             (SELECT count(*) FROM audit_pending WHERE tenant = $1)",
+            &[&attenuo_core::tenant::DEFAULT_TENANT],
+        )?;
+        let head = seq_of(get(&r, 0)?)?;
+        let pending = seq_of(get(&r, 1)?)?;
+        (head, pending, super::trust::newest_signed_seq(tx, trust)?)
+    } else {
+        // The tenant's own lock and head: one tenant's refunds wait for its own appends, not
+        // for another's.
+        tx.lock_keys([("audit_pending_bound", vec![tenant.as_str()])])?;
+        let chain = ChainRef::of(tenant);
+        let (head, last) = {
+            let mut ctx = PgTenantTx::new(tx, &chain, trust, true).ok_or_else(|| {
+                AuditError::ChainNotServed("the default chain is not a tenant chain".into())
+            })?;
+            let (head, _) = ctx.head_link()?;
+            (head, ctx.newest_checkpoint_seq()?)
+        };
+        let t = tenant.as_str();
+        let r = tx.query_one(
+            "SELECT count(*) FROM audit_pending WHERE tenant = $1",
+            &[&t],
+        )?;
+        (head, seq_of(get(&r, 0)?)?, last)
+    };
     let tail = head.saturating_sub(last);
     // `pending` counts this record's row: the drain chains every one of them at the seqs
     // after the head, the last at `head + pending`, which must stay below the limit.
@@ -203,10 +294,12 @@ pub(super) fn check_bound(
     Ok(())
 }
 
-/// Insert the pending row of `record`, in the effect's transaction: its record id.
+/// Insert the pending row of `record` for `tenant`, in the effect's transaction: its record
+/// id. The record of a tenant other than the default names it already (`recorded`).
 fn insert_pending(
     audit: &PostgresAudit,
     tx: &mut Tx<'_>,
+    tenant: &TenantId,
     record: &DecisionRecord,
     slack: bool,
     now: OffsetDateTime,
@@ -214,10 +307,11 @@ fn insert_pending(
     let (id, json) = pending_json(record);
     super::log::storable(&json)?;
     let at = fmt_time(now)?;
+    let t = tenant.as_str();
     tx.execute(
-        "INSERT INTO audit_pending (record_id, record_json, slack, created_at) \
-         VALUES ($1, $2, $3, $4)",
-        &[&id, &json, &slack, &at],
+        "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+        &[&t, &id, &json, &slack, &at],
     )?;
     #[cfg(any(test, feature = "testing"))]
     super::log::take_hook(&audit.inner.hooks.on_pending_insert);
@@ -236,24 +330,29 @@ impl PostgresAudit {
         bounded: bool,
         now: OffsetDateTime,
     ) -> Result<Recorded<T>, AuditError> {
-        // A pending record drains into the default chain: refused for another tenant until a
-        // pending row names its chain and the drain and the delete guard follow it (a schema
-        // change, owed: see the plan's PR 5). Nothing is written.
-        if !tenant.is_default() {
-            return Err(crate::chains::not_served(
-                tenant,
-                "a pending record (it would drain into the default chain)",
-            ));
-        }
+        // The record of another tenant names it (its chain's guard and the pending row's
+        // insert guard both check it), and its row drains into that tenant's chain only.
+        let chain = if tenant.is_default() {
+            None
+        } else {
+            Some(crate::chains::tenant_chain(tenant)?)
+        };
+        let stamp = |r: DecisionRecord| -> Result<DecisionRecord, AuditError> {
+            match &chain {
+                None => Ok(r),
+                Some(c) => crate::chains::stamped(c, r),
+            }
+        };
         self.ensure_threads();
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();
         let out = self.inner.store.tenant_write(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let (value, record, slack) = f(tx)?;
-            let record_id = insert_pending(self, tx, &record, slack, now)?;
+            let record = stamp(record)?;
+            let record_id = insert_pending(self, tx, tenant, &record, slack, now)?;
             if bounded {
-                check_bound(tx, every, backend, &self.inner.trust)?;
+                check_bound(tx, tenant, every, backend, &self.inner.trust)?;
                 #[cfg(any(test, feature = "testing"))]
                 super::log::take_hook(&self.inner.hooks.after_bound_check);
             }
@@ -363,10 +462,14 @@ impl PendingRecordsIn for PostgresAudit {
         )
     }
 
-    fn pending_records(&self) -> Result<u64, AuditError> {
-        self.inner.store.fenced_snapshot(|tx| {
+    fn pending_records(&self, tenant: &TenantId) -> Result<u64, AuditError> {
+        let t = tenant.as_str();
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
             seq_of(get(
-                &tx.query_one("SELECT count(*) FROM audit_pending", &[])?,
+                &tx.query_one(
+                    "SELECT count(*) FROM audit_pending WHERE tenant = $1",
+                    &[&t],
+                )?,
                 0,
             )?)
         })
@@ -374,21 +477,34 @@ impl PendingRecordsIn for PostgresAudit {
 
     fn wait_recorded(
         &self,
+        tenant: &TenantId,
         record_id: &str,
         timeout: Duration,
     ) -> Result<Option<AuditEntry>, AuditError> {
+        let chain = if tenant.is_default() {
+            None
+        } else {
+            Some(crate::chains::tenant_chain(tenant)?)
+        };
         self.ensure_threads();
         let deadline = Instant::now() + timeout;
         // A drain on this thread first: the usual case answers at once. Its error is the
         // timer's to retry.
-        let _ = self.inner.drain_now();
+        let _ = match &chain {
+            None => self.inner.drain_now(),
+            Some(c) => self.inner.drain_tenant_now(c, tenant),
+        };
         loop {
             let seen = *self
                 .inner
                 .commits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(e) = self.entry_by_record_id(record_id)? {
+            let found = match tenant.is_default() {
+                true => self.entry_by_record_id(record_id)?,
+                false => self.tenant_entry_by_record_id(tenant, record_id)?,
+            };
+            if let Some(e) = found {
                 return Ok(Some(e));
             }
             let left = deadline.saturating_duration_since(Instant::now());

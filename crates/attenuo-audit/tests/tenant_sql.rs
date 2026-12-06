@@ -25,8 +25,8 @@ use source_scan::{ident_byte, lex, literals, workspace_sources};
 
 /// The lease-store tables that hold a `tenant` column (`lease_prune_state` and
 /// `lease_prune_runs` on Postgres only, where the lease-prune sweep state is kept in the
-/// database), and the tables of the tenants' audit chains (schema 14; `tenant_audit_heads` on
-/// Postgres only).
+/// database), the tables of the tenants' audit chains (schema 14; `tenant_audit_heads` on
+/// Postgres only), and the pending records (schema 15, Postgres only).
 const TABLES: &[&str] = &[
     "leases",
     "lease_bindings",
@@ -50,6 +50,7 @@ const TABLES: &[&str] = &[
     "tenant_audit_heads",
     "tenant_checkpoints",
     "tenant_audit_anchors",
+    "audit_pending",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
@@ -424,6 +425,13 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          rows; it writes no tenant table",
     ),
     (
+        "attenuo-audit/src/postgres/signer.rs",
+        "platform_snapshot",
+        1,
+        "the drain timer lists the tenants whose pending records wait (`audit_pending`'s \
+         `tenant` only); each tenant's rows are then drained in a transaction of that tenant",
+    ),
+    (
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "platform_fenced_snapshot",
         1,
@@ -434,10 +442,13 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/tenant_chain.rs",
         "platform_snapshot",
-        1,
+        2,
         "the store's signing kids, which cover every chain the store's signer signed: the \
          same list of chains, read with no fence because a standby checks the signing keys \
-         at start-up too; the kids are read through `trust.rs` only",
+         at start-up too; the kids are read through `trust.rs` only. And the names of the \
+         tenant chains (`chain_meta`, `tenant_audit_heads`), read with no fence by the full \
+         rollback check, which a standby and a node taking over run; each chain is then read \
+         in a transaction of its own tenant",
     ),
 ];
 

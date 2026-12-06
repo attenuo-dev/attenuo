@@ -1290,11 +1290,15 @@ impl Inner {
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
         };
         let deadline = Deadline::after(store.io_timeout());
+        // The default tenant's scope: the pending rows it drains are the default tenant's
+        // rows of `audit_pending`, under row-level security (schema 15). The default chain's
+        // own tables have none.
+        let default = attenuo_core::TenantId::default_tenant();
         let mut tx = match store.begin(
             &mut conn,
             deadline,
             "ISOLATION LEVEL READ COMMITTED",
-            super::Scope::None,
+            super::Scope::Tenant(&default),
         ) {
             Ok(tx) => tx,
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
@@ -1328,7 +1332,7 @@ impl Inner {
             if let Err(e) = ctx.flush() {
                 return Err(CommitFailure::NotCommitted(e, back(appended)));
             }
-            if let Err(e) = super::pending::delete_drained(ctx.tx, &drained.ids) {
+            if let Err(e) = super::pending::delete_drained(&mut ctx, &drained.ids) {
                 return Err(CommitFailure::NotCommitted(e, back(appended)));
             }
             #[cfg(any(test, feature = "testing"))]

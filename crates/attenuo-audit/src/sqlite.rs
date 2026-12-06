@@ -59,6 +59,9 @@ mod span_counts;
 mod tenant_chain;
 #[cfg(test)]
 mod tenant_chain_tests;
+mod tenant_retention;
+#[cfg(test)]
+mod tenant_retention_tests;
 #[cfg(test)]
 mod tenant_signer_tests;
 #[cfg(test)]
@@ -72,7 +75,7 @@ pub use crate::prune::{
 pub use backup::{backup, backup_with_timeout, BackupError, BackupReport, BACKUP_BUSY_TIMEOUT};
 pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
-    TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
+    TableDigest, TenantChainWalk, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
 pub use connection::Durability;
 #[cfg(any(test, feature = "testing"))]
@@ -97,6 +100,7 @@ pub use log::{
 #[doc(hidden)]
 pub use migrations::{
     undo_console_tables_sql, undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql,
+    undo_tenant_prune_sql,
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 /// The SQLite list, for the Postgres store's check that both lists have the same versions.

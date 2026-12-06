@@ -20,7 +20,7 @@ use crate::common::record;
 
 /// A leader of a fresh schema at epoch 1 (lease of 30 s) and its signed audit log, a
 /// checkpoint every 4 entries, kept for the sink `sink`.
-fn led_log(
+pub(crate) fn led_log(
     db: &Bare,
     sink: &str,
     signer: &attenuo_token::Issuer,
@@ -35,7 +35,7 @@ fn led_log(
 }
 
 /// Append until a signed checkpoint covers seq `at` or more; its seq and head hash.
-fn checkpointed(log: &PostgresAudit, at: u64) -> (u64, String) {
+pub(crate) fn checkpointed(log: &PostgresAudit, at: u64) -> (u64, String) {
     let mut i = 0;
     loop {
         if let Some(cp) = log.last_checkpoint().unwrap().filter(|c| c.seq >= at) {

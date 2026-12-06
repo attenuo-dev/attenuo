@@ -832,6 +832,76 @@ fn refused_on_a_broken_chain() {
     assert!(detail.contains("first bad seq 4"), "{detail}");
 }
 
+/// A tenant's chain is walked too (multi-tenancy plan PR 5, part 5c): a file whose default
+/// chain verifies but whose tenant chain is broken is refused by name, and a tenant chain
+/// pruned through an anchor is walked from that anchor and compacts as it was.
+#[test]
+fn a_tenant_chain_is_walked_too() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let issuer = issuer();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let pruned = |dir: &Path| {
+        let path = small_file(dir, &issuer);
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        log.start_checkpoint_signer();
+        for i in 0..6 {
+            log.chain_append(&acme, record(i), plain).unwrap();
+        }
+        log.chain_settle_checkpoints(&acme).unwrap();
+        let r = log.chain_retention(&acme).unwrap();
+        r.prune_through_expecting(
+            2,
+            None,
+            &Default::default(),
+            &PruneLimits {
+                min_age: Duration::days(90),
+                sink: None,
+                now: now(),
+            },
+            &prune_record,
+        )
+        .unwrap();
+        while !r.prune_step(100).unwrap().done {}
+        drop(r);
+        drop(log);
+        path
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = pruned(dir.path());
+    let report = compact(&path, options()).unwrap();
+    let after = report.after.as_ref().unwrap();
+    let walks = &after.tenant_chains;
+    assert_eq!(walks.len(), 1, "{walks:?}");
+    assert_eq!(walks[0].tenant, "acme");
+    assert!(walks[0].chain.ok, "{walks:?}");
+    assert_eq!(walks[0].chain.unauthenticated_start, Some(2));
+    assert_eq!(&report.before.tenant_chains, walks);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = pruned(dir.path());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER tenant_audit_no_update; \
+             UPDATE tenant_audit SET record_json = replace(record_json, 'policy_', 'policy-') \
+             WHERE tenant = 'acme' AND seq = 5",
+        )
+        .unwrap();
+    let before = bytes(&path);
+    let (code, detail) = refused(compact(&path, options()));
+    assert_eq!(code, "chain_broken");
+    assert!(detail.contains("tenant `acme`"), "{detail}");
+    assert!(detail.contains("first bad seq 5"), "{detail}");
+    assert_eq!(bytes(&path), before, "a refusal leaves the file as it was");
+}
+
 /// A table `VACUUM` may give new rowids (no `INTEGER PRIMARY KEY`, no index) is refused by
 /// name. None of attenuo's own tables is one; this one was added by hand.
 #[test]

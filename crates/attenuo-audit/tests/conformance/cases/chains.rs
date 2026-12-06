@@ -7,10 +7,10 @@
 use attenuo_audit::{genesis_v2, AuditError, ChainOptions, ChainRef, CheckpointKeys, GENESIS_HASH};
 use attenuo_core::TenantId;
 
-use crate::cases::signed_log::{now, signed};
+use crate::cases::signed_log::{limits, now, signed};
 use crate::common::record;
 use crate::factory::{Cap, Factory};
-use crate::support::keys;
+use crate::support::{keys, prune_record};
 
 fn tenant(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
@@ -331,4 +331,193 @@ pub fn tenant_chains_are_signed_on_their_own(f: &dyn Factory) {
             "{name}: {err:?}"
         );
     }
+}
+
+/// Plan test 9 (multi-tenancy plan PR 5, part 5c): a prune of one tenant's chain deletes that
+/// chain's rows and checkpoints below its boundary and leaves its own version 2 anchor, and
+/// leaves another tenant's rows and anchor, and the default chain, as they were. The pruned
+/// chain still verifies from its anchor.
+pub fn a_tenants_prune_leaves_the_other_chains(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let keys = keys(&issuer);
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let name = f.name();
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.chain_append(&b, record(10 + i), PLAIN).unwrap();
+        log.append(record(20 + i)).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_settle_checkpoints(&b).unwrap();
+    log.settle_checkpoints().unwrap();
+    let seqs = |t: &TenantId| -> Vec<u64> {
+        log.chain_range(t, 1, 100)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect()
+    };
+    // B first, through 2, so that it holds an anchor of its own.
+    let rb = log.chain_retention(&b).unwrap();
+    rb.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !rb.prune_step(100).unwrap().done {}
+    let b_rows = log.chain_range(&b, 1, 100).unwrap();
+    let b_anchor = rb.newest_anchor().unwrap().expect("B's anchor");
+    let b_checkpoints = log.chain_checkpoints_between(&b, 0, u64::MAX).unwrap();
+    assert_eq!(seqs(&b), vec![3, 4, 5, 6, 7], "{name}");
+    let default_rows = log.range(1, 100).unwrap();
+
+    let ra = log.chain_retention(&a).unwrap();
+    let out = ra
+        .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    assert_eq!(out.anchor.anchor.through_seq, 4, "{name}");
+    assert_eq!(
+        out.checkpoint_after.map(|c| (c.seq, c.tenant)),
+        Some((7, Some("chain-a".to_string()))),
+        "{name}: the \"after\" checkpoint is A's"
+    );
+    while !ra.prune_step(100).unwrap().done {}
+
+    // A: its rows and checkpoints below the boundary are gone; its anchor is its own.
+    assert_eq!(seqs(&a), vec![5, 6, 7], "{name}");
+    assert_eq!(ra.pruned_through().unwrap(), Some(4), "{name}");
+    assert_eq!(ra.first_retained_seq().unwrap(), 5, "{name}");
+    let anchor = ra.newest_anchor().unwrap().expect("A's anchor").anchor;
+    assert_eq!(anchor.tenant.as_deref(), Some("chain-a"), "{name}");
+    assert_eq!(anchor.context(), "attenuo-audit-anchor-v2", "{name}");
+    keys.verify_anchor_in(&ChainRef::of(&a), &anchor).unwrap();
+    assert!(
+        keys.verify_anchor_in(&ChainRef::of(&b), &anchor).is_err(),
+        "{name}"
+    );
+    assert!(
+        keys.verify_anchor_in(&ChainRef::default_chain(), &anchor)
+            .is_err(),
+        "{name}"
+    );
+    assert!(log.chain_checkpoints_between(&a, 0, 3).unwrap().is_empty());
+    let report = log.chain_verify_signed(&a, &keys).unwrap();
+    assert!(report.ok, "{name}: {report:?}");
+    let report = ra.verify_retained_through(7, &keys).unwrap();
+    assert!(report.ok, "{name}: {report:?}");
+    // The prune record is A's, at its head.
+    let head = log.chain_head(&a).unwrap().unwrap();
+    assert_eq!(head.seq, 7, "{name}");
+    assert_eq!(head.record.tenant.as_deref(), Some("chain-a"), "{name}");
+
+    // B and the default chain are as they were.
+    assert_eq!(log.chain_range(&b, 1, 100).unwrap(), b_rows, "{name}");
+    assert_eq!(rb.newest_anchor().unwrap(), Some(b_anchor), "{name}");
+    assert_eq!(
+        log.chain_checkpoints_between(&b, 0, u64::MAX).unwrap(),
+        b_checkpoints,
+        "{name}"
+    );
+    assert_eq!(rb.pruned_through().unwrap(), Some(2), "{name}");
+    assert!(log.chain_verify_signed(&b, &keys).unwrap().ok, "{name}");
+    assert_eq!(log.range(1, 100).unwrap(), default_rows, "{name}");
+    assert_eq!(log.pruned_through().unwrap(), None, "{name}");
+    // The default tenant's chain is the log: it has no chain retention of its own here.
+    assert!(
+        log.chain_retention(&TenantId::default_tenant()).is_err(),
+        "{name}"
+    );
+}
+
+/// Plan test 10: an export of tenant A's chain never yields a row or a checkpoint of B, though
+/// both chains hold the same seqs; and after A's prune its export starts at A's anchor.
+pub fn a_tenants_export_never_yields_another_tenants_row(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let keys = keys(&issuer);
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let name = f.name();
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.chain_append(&b, record(i), PLAIN).unwrap();
+        log.append(record(i)).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_settle_checkpoints(&b).unwrap();
+    log.settle_checkpoints().unwrap();
+    let export = |t: &TenantId, from: u64, through: u64| {
+        let mut out = Vec::new();
+        let n = log
+            .chain_retention(t)
+            .unwrap()
+            .write_export(from, through, "then".to_string(), &mut out)
+            .unwrap();
+        let e = attenuo_audit::parse_export(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(n, e.entries.len() as u64, "{name}");
+        e
+    };
+    let only_of = |e: &attenuo_audit::Export, t: &TenantId, label: &str| {
+        let others: std::collections::BTreeSet<String> = [&a, &b]
+            .into_iter()
+            .filter(|o| *o != t)
+            .flat_map(|o| log.chain_range(o, 1, 100).unwrap())
+            .map(|x| x.entry_hash)
+            .chain(log.range(1, 100).unwrap().into_iter().map(|x| x.entry_hash))
+            .collect();
+        for x in &e.entries {
+            assert_eq!(
+                x.record.tenant.as_deref(),
+                Some(t.as_str()),
+                "{name} {label}"
+            );
+            assert!(!others.contains(&x.entry_hash), "{name} {label}: {x:?}");
+        }
+        for c in &e.checkpoints {
+            assert_eq!(c.tenant.as_deref(), Some(t.as_str()), "{name} {label}");
+            keys.verify_in(&ChainRef::of(t), c).unwrap();
+        }
+    };
+
+    let head = log.chain_head(&a).unwrap().unwrap().seq;
+    let all = export(&a, 1, head);
+    only_of(&all, &a, "A, whole");
+    assert_eq!(
+        all.entries,
+        log.chain_range(&a, 1, usize::try_from(head).unwrap())
+            .unwrap(),
+        "{name}"
+    );
+    assert_eq!(
+        all.checkpoints,
+        log.chain_checkpoints_between(&a, 1, head).unwrap(),
+        "{name}"
+    );
+    assert!(!all.checkpoints.is_empty(), "{name}");
+    let part = export(&b, 2, 5);
+    only_of(&part, &b, "B, part");
+    assert_eq!(part.entries, log.chain_range(&b, 2, 4).unwrap(), "{name}");
+
+    // After A's prune through 2, A's export starts at its anchor and B's is unchanged.
+    let ra = log.chain_retention(&a).unwrap();
+    ra.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !ra.prune_step(100).unwrap().done {}
+    let head = log.chain_head(&a).unwrap().unwrap().seq;
+    let kept = export(&a, 3, head);
+    only_of(&kept, &a, "A, pruned");
+    let anchor = kept.header.as_ref().and_then(|h| h.anchor.clone());
+    assert_eq!(
+        anchor.as_ref().and_then(|x| x.tenant.as_deref()),
+        Some("chain-a"),
+        "{name}"
+    );
+    keys.verify_anchor_in(&ChainRef::of(&a), &anchor.unwrap())
+        .unwrap();
+    assert!(
+        ra.write_export(1, head, "then".to_string(), &mut Vec::new())
+            .is_err(),
+        "{name}: a pruned seq is not exported"
+    );
+    let bhead = log.chain_head(&b).unwrap().unwrap().seq;
+    let b_all = export(&b, 1, bhead);
+    only_of(&b_all, &b, "B, whole");
+    assert!(b_all.header.and_then(|h| h.anchor).is_none(), "{name}");
 }

@@ -26,7 +26,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::connection::with_full_sync;
-use super::log::{checkpoint_at, checkpoint_from_row, head_link, SqliteTx};
+use super::log::{checkpoint_at, checkpoint_from_row, SqliteTx};
 use super::{parse_time, seq_to_i64, usize_to_i64, SqliteAudit};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::chain_engine::{self, age_cutoff, fmt_utc, PruneTx};
@@ -52,15 +52,15 @@ fn db_size_of(conn: &Connection) -> Result<(u64, u64), AuditError> {
     ))
 }
 
-const ANCHOR_COLUMNS: &str = "through_seq, through_hash, prune_seq, prune_entry_hash, \
+pub(super) const ANCHOR_COLUMNS: &str = "through_seq, through_hash, prune_seq, prune_entry_hash, \
                               previous_through_seq, archive_sha256, at, kid, signature, state, \
                               shipped_at";
 
-fn u64_of(v: i64) -> u64 {
+pub(super) fn u64_of(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-fn anchor_from_row(row: &Row<'_>) -> rusqlite::Result<StoredAnchor> {
+pub(super) fn anchor_from_row(row: &Row<'_>) -> rusqlite::Result<StoredAnchor> {
     let state: String = row.get(9)?;
     Ok(StoredAnchor {
         anchor: Anchor {
@@ -457,154 +457,17 @@ impl SqliteAudit {
     ) -> Result<PrunePlan, AuditError> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
-        let anchor = newest_anchor(&tx)?;
-        let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
-        let head = head_link(&tx)?.0;
-        let (requested, before) = match bound {
-            PlanBound::Through(b) => (b.min(head), None),
-            PlanBound::Before(t) => (head, Some(t)),
-        };
-        let cutoff = age_cutoff(limits);
-        let live = live_run_seq(&tx)?;
-        let in_progress = deleting_anchor(&tx)?.is_some();
-        let sink = limits.sink;
-        let anchor_undelivered =
-            sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
-        let mut guards = PlanGuards {
-            requested,
-            before: before.map(fmt_utc),
-            min_age_cutoff: fmt_utc(cutoff),
-            live_run_seq: live,
-            sink_delivered_through: sink.and_then(|s| s.delivered_through),
-            sink_degraded: sink.is_some_and(|s| s.degraded),
-            in_progress,
-            anchor_undelivered,
-            limited_by: None,
-        };
-        // The bounds that do not depend on the entry's time, tightest first.
-        let mut upper = requested;
-        let mut limit = |bound: u64, code: &'static str, upper: &mut u64| {
-            if bound < *upper {
-                *upper = bound;
-                guards.limited_by = Some(code);
-            }
-        };
-        if in_progress {
-            limit(0, PruneGuard::InProgress.code(), &mut upper);
-        }
-        if let Some(s) = sink {
-            let delivered = if s.degraded || anchor_undelivered {
-                0
-            } else {
-                s.delivered_through.unwrap_or(0)
-            };
-            limit(delivered, PruneGuard::SinkBehind.code(), &mut upper);
-        }
-        if let Some((b, _)) = super::export_cursor::prune_bound(&tx, head)? {
-            limit(b, PruneGuard::ExportBehind.code(), &mut upper);
-        }
-        if let Some(l) = live {
-            limit(l.saturating_sub(1), PruneGuard::LiveRun.code(), &mut upper);
-        }
-        // The newest entry that is old enough (and older than `before`), found by a binary
-        // search on seq, so that the checkpoint scan below starts near it and not at the head
-        // of a busy log. Entry times are in seq order but for clock steps; the scan checks
-        // each checkpoint's own entry again, so a step can only make the plan smaller.
-        if upper > floor {
-            let old_enough = |seq: u64| -> Result<Option<&'static str>, AuditError> {
-                let Some((_, at)) = entry_link(&tx, seq)? else {
-                    return Ok(Some(PruneGuard::NotAtCheckpoint.code()));
-                };
-                let t = parse_time(&at)?;
-                Ok(if t > cutoff {
-                    Some(PruneGuard::TooRecent.code())
-                } else if before.is_some_and(|b| t >= b) {
-                    Some("before")
-                } else {
-                    None
-                })
-            };
-            if let Some(code) = old_enough(upper)? {
-                let (mut lo, mut hi) = (floor, upper - 1);
-                // The largest seq in (floor, upper) that is old enough, or `floor`.
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    if old_enough(mid)?.is_none() {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                limit(lo, code, &mut upper);
-            }
-        }
-        // The newest checkpoint at or below `upper` that matches its entry and is old
-        // enough (and older than `before`). Why the first one looked at was passed over says
-        // which guard limited the plan, unless a bound above did already.
-        let mut found: Option<(Checkpoint, String)> = None;
-        let mut passed_over: Option<&'static str> = None;
-        if upper > floor {
-            let mut stmt = tx.prepare_cached(
-                "SELECT c.seq, c.head_hash, c.at, c.kid, c.signature, a.entry_hash, a.at \
-                 FROM checkpoints c JOIN audit a ON a.seq = c.seq \
-                 WHERE c.seq <= ?1 AND c.seq > ?2 ORDER BY c.seq DESC LIMIT ?3",
-            )?;
-            let mut rows = stmt.query(params![
-                i64::try_from(upper).unwrap_or(i64::MAX),
-                i64::try_from(floor).unwrap_or(i64::MAX),
-                scan
-            ])?;
-            while let Some(row) = rows.next()? {
-                let cp = checkpoint_from_row(row)?;
-                let hash: String = row.get(5)?;
-                let at: String = row.get(6)?;
-                let t = parse_time(&at)?;
-                let why = if hash != cp.head_hash {
-                    Some(PruneGuard::NotAtCheckpoint.code())
-                } else if t > cutoff {
-                    Some(PruneGuard::TooRecent.code())
-                } else if before.is_some_and(|b| t >= b) {
-                    Some("before")
-                } else {
-                    None
-                };
-                match why {
-                    None => {
-                        if cp.seq < upper {
-                            passed_over.get_or_insert(PruneGuard::NotAtCheckpoint.code());
-                        }
-                        found = Some((cp, at));
-                        break;
-                    }
-                    Some(code) => {
-                        passed_over.get_or_insert(code);
-                    }
-                }
-            }
-        }
-        if guards.limited_by.is_none() {
-            guards.limited_by = passed_over.or_else(|| {
-                found.is_none().then_some(if upper <= floor {
-                    PruneGuard::AlreadyPruned.code()
-                } else {
-                    PruneGuard::NotAtCheckpoint.code()
-                })
-            });
-        }
-        let through = found.as_ref().map(|(cp, _)| cp.seq);
-        if through == Some(requested) {
-            guards.limited_by = None;
-        }
+        let plan = plan_in(
+            &mut SqliteTx {
+                conn: &tx,
+                log: None,
+            },
+            bound,
+            limits,
+            scan,
+        )?;
         drop(tx);
-        Ok(PrunePlan {
-            from: floor + 1,
-            entries: through.map_or(0, |t| t - floor),
-            through,
-            at: found.as_ref().map(|(_, at)| at.clone()),
-            checkpoint: found.map(|(cp, _)| cp),
-            guards,
-            anchor,
-        })
+        Ok(plan)
     }
 
     /// Prune the log through `through` (see the module docs): check the guards, sign the
@@ -846,6 +709,198 @@ impl SqliteAudit {
     fn fail_prune_at(&self, _step: u8) -> Result<(), AuditError> {
         Ok(())
     }
+}
+
+/// The checkpoints a prune plan looks at ([`plan_in`]), on one chain's tables.
+pub(super) trait PlanScan {
+    /// Each checkpoint with `floor < seq <= upper`, newest first, at most `scan` of them, with
+    /// the `entry_hash` and `at` of the entry at its seq (a checkpoint with no entry is not
+    /// visited), until `visit` answers `true`.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or what `visit` answers.
+    fn scan_checkpoints(
+        &mut self,
+        upper: u64,
+        floor: u64,
+        scan: i64,
+        visit: &mut dyn FnMut(Checkpoint, String, String) -> Result<bool, AuditError>,
+    ) -> Result<(), AuditError>;
+}
+
+impl PlanScan for SqliteTx<'_> {
+    fn scan_checkpoints(
+        &mut self,
+        upper: u64,
+        floor: u64,
+        scan: i64,
+        visit: &mut dyn FnMut(Checkpoint, String, String) -> Result<bool, AuditError>,
+    ) -> Result<(), AuditError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.seq, c.head_hash, c.at, c.kid, c.signature, a.entry_hash, a.at \
+             FROM checkpoints c JOIN audit a ON a.seq = c.seq \
+             WHERE c.seq <= ?1 AND c.seq > ?2 ORDER BY c.seq DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![
+            i64::try_from(upper).unwrap_or(i64::MAX),
+            i64::try_from(floor).unwrap_or(i64::MAX),
+            scan
+        ])?;
+        while let Some(row) = rows.next()? {
+            let cp = checkpoint_from_row(row)?;
+            if visit(cp, row.get(5)?, row.get(6)?)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The largest boundary the guards allow at or below `bound` ([`AuditRetention::prune_plan`]),
+/// read in `tx` on one chain's tables: the default chain's ([`SqliteTx`]) or a tenant's
+/// (`tenant_chain::TenantTx`).
+pub(super) fn plan_in<T: PruneTx + PlanScan>(
+    tx: &mut T,
+    bound: PlanBound,
+    limits: &PruneLimits,
+    scan: i64,
+) -> Result<PrunePlan, AuditError> {
+    let anchor = tx.newest_anchor()?;
+    let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
+    let head = tx.head_link()?.0;
+    let (requested, before) = match bound {
+        PlanBound::Through(b) => (b.min(head), None),
+        PlanBound::Before(t) => (head, Some(t)),
+    };
+    let cutoff = age_cutoff(limits);
+    let live = tx.live_run_seq()?;
+    let in_progress = tx.deleting_anchor()?.is_some();
+    let sink = limits.sink;
+    let anchor_undelivered =
+        sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
+    let mut guards = PlanGuards {
+        requested,
+        before: before.map(fmt_utc),
+        min_age_cutoff: fmt_utc(cutoff),
+        live_run_seq: live,
+        sink_delivered_through: sink.and_then(|s| s.delivered_through),
+        sink_degraded: sink.is_some_and(|s| s.degraded),
+        in_progress,
+        anchor_undelivered,
+        limited_by: None,
+    };
+    // The bounds that do not depend on the entry's time, tightest first.
+    let mut upper = requested;
+    let mut limit = |bound: u64, code: &'static str, upper: &mut u64| {
+        if bound < *upper {
+            *upper = bound;
+            guards.limited_by = Some(code);
+        }
+    };
+    if in_progress {
+        limit(0, PruneGuard::InProgress.code(), &mut upper);
+    }
+    if let Some(s) = sink {
+        let delivered = if s.degraded || anchor_undelivered {
+            0
+        } else {
+            s.delivered_through.unwrap_or(0)
+        };
+        limit(delivered, PruneGuard::SinkBehind.code(), &mut upper);
+    }
+    if let Some((b, _)) = tx.export_prune_bound(head)? {
+        limit(b, PruneGuard::ExportBehind.code(), &mut upper);
+    }
+    if let Some(l) = live {
+        limit(l.saturating_sub(1), PruneGuard::LiveRun.code(), &mut upper);
+    }
+    // The newest entry that is old enough (and older than `before`), found by a binary
+    // search on seq, so that the checkpoint scan below starts near it and not at the head
+    // of a busy log. Entry times are in seq order but for clock steps; the scan checks
+    // each checkpoint's own entry again, so a step can only make the plan smaller.
+    if upper > floor {
+        let mut old_enough = |seq: u64| -> Result<Option<&'static str>, AuditError> {
+            let Some((_, at)) = tx.entry_link(seq)? else {
+                return Ok(Some(PruneGuard::NotAtCheckpoint.code()));
+            };
+            let t = parse_time(&at)?;
+            Ok(if t > cutoff {
+                Some(PruneGuard::TooRecent.code())
+            } else if before.is_some_and(|b| t >= b) {
+                Some("before")
+            } else {
+                None
+            })
+        };
+        if let Some(code) = old_enough(upper)? {
+            let (mut lo, mut hi) = (floor, upper - 1);
+            // The largest seq in (floor, upper) that is old enough, or `floor`.
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if old_enough(mid)?.is_none() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            limit(lo, code, &mut upper);
+        }
+    }
+    // The newest checkpoint at or below `upper` that matches its entry and is old
+    // enough (and older than `before`). Why the first one looked at was passed over says
+    // which guard limited the plan, unless a bound above did already.
+    let mut found: Option<(Checkpoint, String)> = None;
+    let mut passed_over: Option<&'static str> = None;
+    if upper > floor {
+        tx.scan_checkpoints(upper, floor, scan, &mut |cp, hash, at| {
+            let t = parse_time(&at)?;
+            let why = if hash != cp.head_hash {
+                Some(PruneGuard::NotAtCheckpoint.code())
+            } else if t > cutoff {
+                Some(PruneGuard::TooRecent.code())
+            } else if before.is_some_and(|b| t >= b) {
+                Some("before")
+            } else {
+                None
+            };
+            Ok(match why {
+                None => {
+                    if cp.seq < upper {
+                        passed_over.get_or_insert(PruneGuard::NotAtCheckpoint.code());
+                    }
+                    found = Some((cp, at));
+                    true
+                }
+                Some(code) => {
+                    passed_over.get_or_insert(code);
+                    false
+                }
+            })
+        })?;
+    }
+    if guards.limited_by.is_none() {
+        guards.limited_by = passed_over.or_else(|| {
+            found.is_none().then_some(if upper <= floor {
+                PruneGuard::AlreadyPruned.code()
+            } else {
+                PruneGuard::NotAtCheckpoint.code()
+            })
+        });
+    }
+    let through = found.as_ref().map(|(cp, _)| cp.seq);
+    if through == Some(requested) {
+        guards.limited_by = None;
+    }
+    Ok(PrunePlan {
+        from: floor + 1,
+        entries: through.map_or(0, |t| t - floor),
+        through,
+        at: found.as_ref().map(|(_, at)| at.clone()),
+        checkpoint: found.map(|(cp, _)| cp),
+        guards,
+        anchor,
+    })
 }
 
 /// Most checkpoints a plan looks at below the tightest bound before it gives up.

@@ -91,7 +91,7 @@ const EARLIEST: OffsetDateTime = time::macros::datetime!(0001-01-01 0:00 UTC);
 /// the clock), so the times of the rows do not grow with their seqs. Postgres compares the
 /// times at microseconds, so the query takes the rows from a millisecond before either bound
 /// and the times are compared here, as the guard compares them. Each statement covers at most
-/// `walk.window` seqs.
+/// `walk.window` seqs. With `tenant`, the rows of that tenant's chain (`tenant_audit`).
 pub(super) fn first_too_new(
     tx: &mut Tx<'_>,
     walk: AgeWalk,
@@ -99,6 +99,7 @@ pub(super) fn first_too_new(
     through: u64,
     cutoff: OffsetDateTime,
     before: Option<OffsetDateTime>,
+    tenant: Option<&str>,
 ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
     let from = before.map_or(cutoff, |b| b.min(cutoff)).max(EARLIEST);
     let from = super::fmt_time(from)?;
@@ -108,12 +109,21 @@ pub(super) fn first_too_new(
     while lo < end {
         let hi = lo.saturating_add(window).min(end);
         loop {
-            let rows = tx.query(
-                "SELECT seq, at FROM audit WHERE seq > $1 AND seq <= $2 \
-                 AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
-                 ORDER BY seq LIMIT $4",
-                &[&lo, &hi, &from, &AGE_PAGE],
-            )?;
+            let rows = match tenant {
+                None => tx.query(
+                    "SELECT seq, at FROM audit WHERE seq > $1 AND seq <= $2 \
+                     AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
+                     ORDER BY seq LIMIT $4",
+                    &[&lo, &hi, &from, &AGE_PAGE],
+                )?,
+                Some(t) => tx.query(
+                    "SELECT seq, at FROM tenant_audit WHERE tenant = $5 AND seq > $1 \
+                     AND seq <= $2 \
+                     AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
+                     ORDER BY seq LIMIT $4",
+                    &[&lo, &hi, &from, &AGE_PAGE, &t],
+                )?,
+            };
             for r in &rows {
                 let seq: i64 = get(r, 0)?;
                 let at = parse_time(&get::<String>(r, 1)?)?;
@@ -186,7 +196,7 @@ impl PruneTx for PgChainTx<'_, '_> {
                 ),
             ));
         }
-        first_too_new(self.tx, self.walk, floor, through, cutoff, None)
+        first_too_new(self.tx, self.walk, floor, through, cutoff, None, None)
     }
 
     fn live_run_seq(&mut self) -> Result<Option<u64>, AuditError> {
@@ -561,7 +571,9 @@ impl PostgresAudit {
                 &mut upper,
             );
             if upper > floor {
-                if let Some((seq, at)) = first_too_new(tx, walk, floor, upper, cutoff, before)? {
+                if let Some((seq, at)) =
+                    first_too_new(tx, walk, floor, upper, cutoff, before, None)?
+                {
                     let code = if at > cutoff {
                         PruneGuard::TooRecent.code()
                     } else {

@@ -219,7 +219,7 @@ fn migration_14_adds_the_tenant_chains_and_rewrites_nothing() {
     };
     let before = filenodes();
     let rows_before = int(&format!("SELECT count(*) FROM {s}.leases"));
-    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    let done = PostgresLeaseStore::migrate_to_for_tests(&config, 14).unwrap();
     assert_eq!(done.version, 14);
     assert_eq!(done.migrated_from, Some(13));
     assert_eq!(filenodes(), before, "migration 14 rewrote a table");
@@ -251,6 +251,8 @@ fn migration_14_adds_the_tenant_chains_and_rewrites_nothing() {
             "{t}"
         );
     }
+    // This build opens schema 15 only.
+    PostgresLeaseStore::migrate(&config).unwrap();
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
     let log = PostgresAudit::open(&config, &fence).unwrap();
     assert_eq!(log.append(crate::common::record(9)).unwrap().seq, 1);
@@ -260,6 +262,122 @@ fn migration_14_adds_the_tenant_chains_and_rewrites_nothing() {
         .chain_append(&tenant, crate::common::record(10), ChainOptions::default())
         .unwrap();
     assert_eq!(e.seq, 1);
+    assert!(log.chain_verify(&tenant).unwrap().ok);
+    drop(log);
+    let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+    drop_schema(&dropper, &config);
+    drop_schema(&admin, &admin_config);
+}
+
+/// Migration 15 on a populated schema at version 14 (plan PR 5, part 5c): the default chain,
+/// a tenant's chain and a pending record are there; no table is rewritten (each keeps its file
+/// node); the pending record becomes the default tenant's, under row-level security forced
+/// with both policies; every row is kept; the prune guards of a tenant's chain are the twins
+/// of the default chain's; a delivery row names no chain.
+#[test]
+fn migration_15_gives_the_pending_records_their_tenant_and_rewrites_nothing() {
+    use attenuo_audit::{AuditChainsIn, AuditSink, ChainOptions, PostgresAudit};
+    let Some(base) =
+        base("migration_15_gives_the_pending_records_their_tenant_and_rewrites_nothing")
+    else {
+        return;
+    };
+    let mut admin_config = base.clone();
+    admin_config.schema = fresh("pgadmin");
+    PostgresLeaseStore::migrate(&admin_config).unwrap();
+    let admin = PostgresLeaseStore::open(&admin_config, &Fence::new()).unwrap();
+    let mut config = base;
+    config.schema = fresh("pgkeep");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 14).unwrap();
+    assert_eq!(at.version, 14);
+    let s = &config.schema;
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let text = |sql: &str| admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    // A pending record as a build of schema 14 wrote it (the superuser is not held to
+    // row-level security, and the table had none).
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.audit_pending (record_id, record_json, slack, created_at) \
+             VALUES ('p1', '{{\"id\":\"p1\"}}', false, '2026-10-24T12:00:00Z')"
+        ))
+        .unwrap();
+    let tables = [
+        "audit_pending",
+        "audit",
+        "checkpoints",
+        "audit_anchors",
+        "audit_head",
+        "checkpoint_deliveries",
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+        "tenant_audit_heads",
+        "chain_meta",
+    ];
+    let filenodes = || -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!((done.version, done.migrated_from), (15, Some(14)));
+    assert_eq!(filenodes(), before, "migration 15 rewrote a table");
+    assert_eq!(
+        text(&format!(
+            "SELECT tenant || ':' || record_id FROM {s}.audit_pending"
+        )),
+        "default:p1"
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_class c WHERE c.oid = '{s}.audit_pending'::regclass \
+             AND c.relrowsecurity AND c.relforcerowsecurity"
+        )),
+        1
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_policy p WHERE p.polrelid = '{s}.audit_pending'::regclass"
+        )),
+        2
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgname IN \
+             ('tenant_audit_delete', 'tenant_checkpoints_delete', 'tenant_audit_anchors_insert', \
+              'tenant_audit_anchors_update', 'tenant_audit_anchors_no_delete') \
+             AND t.tgrelid::regclass::text LIKE '{s}.%'"
+        )),
+        5
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_proc p WHERE p.proname = 'tenant_audit_not_pruned' \
+             AND p.pronamespace = to_regnamespace('{s}')"
+        )),
+        0
+    );
+    // The pending row cannot be drained (it holds no record): it is removed as the owner
+    // repairs one, with the tenant named, so the store opens on a clean schema.
+    admin
+        .execute_batch(&format!(
+            "SET session_replication_role = replica; DELETE FROM {s}.audit_pending; \
+             SET session_replication_role = DEFAULT"
+        ))
+        .unwrap();
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let log = PostgresAudit::open(&config, &fence).unwrap();
+    assert_eq!(log.append(crate::common::record(9)).unwrap().seq, 1);
+    let tenant = attenuo_core::TenantId::parse("team-a").unwrap();
+    assert_eq!(
+        log.chain_append(&tenant, crate::common::record(10), ChainOptions::default())
+            .unwrap()
+            .seq,
+        1
+    );
+    assert!(log.verify_chain().unwrap().ok);
     assert!(log.chain_verify(&tenant).unwrap().ok);
     drop(log);
     let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();

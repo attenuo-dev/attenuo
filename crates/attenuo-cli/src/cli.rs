@@ -1355,6 +1355,13 @@ pub(crate) enum AuditCmd {
         /// each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
+        /// With `--file`: the files are exports of this tenant's audit chain, not of the
+        /// default chain. The chain starts from the tenant's own genesis, every entry must
+        /// name the tenant, and every checkpoint and prune anchor must be signed for it
+        /// (version 2). Not with `--checkpoints`: shipped items are checked for the default
+        /// chain only.
+        #[arg(long, requires = "file", conflicts_with = "checkpoints")]
+        tenant: Option<String>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.

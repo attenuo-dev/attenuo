@@ -26,13 +26,15 @@
 //! ([`SignerState::check_head_chain`](super::signer::SignerState::check_head_chain)). The
 //! list of chains is the one read under the platform scope here ([`list_chain_heads`]).
 //!
-//! What this release does not do for a tenant's chain is refused with
-//! [`AuditError::ChainNotServed`]: the prune and its anchors, the export (part 5c).
+//! The prune, its anchors and the export of a tenant's chain are in `tenant_retention.rs`
+//! ([`AuditChainsIn::chain_retention`]). What this release does not do for a tenant's chain
+//! (the filtered and indexed reads, the export cursors) is refused with
+//! [`AuditError::ChainNotServed`].
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
-use super::log::{entry_of, seq_of, storable, PostgresAudit};
+use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
 use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
@@ -46,6 +48,7 @@ use crate::checkpoint::{
 use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport};
 use crate::pending::ChainOptions;
+use crate::prune::StoredAnchor;
 
 /// The columns of a tenant's entry, in the order [`entry_of`] reads them.
 macro_rules! tenant_entry_columns {
@@ -64,10 +67,12 @@ const VERIFY_PAGE: i64 = 1000;
 /// transaction) and kept; rows are buffered and written by [`PgTenantTx::flush`] before any
 /// other read and before the commit.
 pub(super) struct PgTenantTx<'a, 'c> {
-    tx: &'a mut Tx<'c>,
-    chain: &'a ChainRef,
-    tenant: &'a TenantId,
-    trust: &'a Trust,
+    pub(super) tx: &'a mut Tx<'c>,
+    pub(super) chain: &'a ChainRef,
+    pub(super) tenant: &'a TenantId,
+    pub(super) trust: &'a Trust,
+    /// How a prune's age check walks the chain's rows (`retention.rs`).
+    pub(super) walk: super::retention::AgeWalk,
     /// A write transaction: the head is made when missing and locked `FOR UPDATE`.
     lock: bool,
     head: Option<(u64, String)>,
@@ -89,11 +94,22 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             chain,
             tenant,
             trust,
+            walk: super::retention::AgeWalk::default(),
             lock,
             head: None,
             last: None,
             rows: Vec::new(),
         })
+    }
+
+    /// The tenant's name, for the statements of its pending rows (`pending.rs`).
+    pub(super) fn tenant_name(&self) -> &str {
+        self.tenant.as_str()
+    }
+
+    /// The transaction, for the statements of the tenant's pending rows (`pending.rs`).
+    pub(super) fn tx_mut(&mut self) -> &mut Tx<'c> {
+        self.tx
     }
 
     fn epoch(&self) -> Result<i64, AuditError> {
@@ -306,13 +322,15 @@ impl CheckpointTx for PgTenantTx<'_, '_> {
             .transpose()
     }
 
-    /// A tenant's chain has no anchor in this release (its insert is refused).
+    /// The newest anchor of the chain whose signature verifies as one of this chain
+    /// (`trust::tenant_signed_anchor`).
     fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
-        Ok(None)
+        self.flush()?;
+        trust::tenant_signed_anchor(self.tx, self.trust, self.chain)
     }
 }
 
-impl PostgresAudit {
+impl Inner {
     /// One append transaction on the chain of `chain`'s tenant (see the module docs).
     fn commit_tenant(
         &self,
@@ -321,7 +339,7 @@ impl PostgresAudit {
         records: Vec<DecisionRecord>,
         slack: bool,
     ) -> Committed {
-        let inner = &self.inner;
+        let inner = self;
         let _gate = inner
             .gate
             .read()
@@ -343,53 +361,66 @@ impl PostgresAudit {
         };
         let every = inner.every();
         let mut records = Some(records);
-        let body = (|| -> Result<chain_engine::Appended, CommitFailure> {
-            let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
-                CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
-            };
-            store
-                .fence(&mut tx, true)
-                .and_then(|_| tx.batch("SET LOCAL synchronous_commit = on"))
-                .map_err(|e| not(e, &mut records))?;
-            let Some(mut ctx) = PgTenantTx::new(&mut tx, chain, &inner.trust, true) else {
-                return Err(not(
-                    AuditError::ChainNotServed("the default chain is not a tenant chain".into()),
-                    &mut records,
-                ));
-            };
-            let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
-            inner
-                .signer
-                .check_head_chain(tenant, (head.0, &head.1))
-                .map_err(|e| not(e, &mut records))?;
-            let appended =
-                chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
-                    .map_err(CommitFailure::from)?;
-            let back = |appended: chain_engine::Appended| {
-                let mut r: Vec<DecisionRecord> =
-                    appended.entries.into_iter().map(|e| e.record).collect();
-                r.extend(appended.rest);
-                r
-            };
-            if let Err(e) = ctx.flush() {
-                return Err(CommitFailure::NotCommitted(e, back(appended)));
-            }
-            if !store.leader_fence().admitted_here() {
-                let e = AuditError::LeaderFenced {
-                    epoch: store.leader_fence().held_epoch(),
+        let body =
+            (|| -> Result<(super::pending::Drained, chain_engine::Appended), CommitFailure> {
+                let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                    CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
                 };
-                return Err(CommitFailure::NotCommitted(e, back(appended)));
-            }
-            Ok(appended)
-        })();
-        let appended = match body {
+                store
+                    .fence(&mut tx, true)
+                    .and_then(|_| tx.batch("SET LOCAL synchronous_commit = on"))
+                    .map_err(|e| not(e, &mut records))?;
+                let Some(mut ctx) = PgTenantTx::new(&mut tx, chain, &inner.trust, true) else {
+                    return Err(not(
+                        AuditError::ChainNotServed(
+                            "the default chain is not a tenant chain".into(),
+                        ),
+                        &mut records,
+                    ));
+                };
+                let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
+                inner
+                    .signer
+                    .check_head_chain(tenant, (head.0, &head.1))
+                    .map_err(|e| not(e, &mut records))?;
+                // The tenant's pending records first, into its own chain only (schema 15).
+                let drained =
+                    super::pending::drain_in(&mut ctx, every).map_err(|e| not(e, &mut records))?;
+                let appended = chain_engine::append_in(
+                    &mut ctx,
+                    records.take().unwrap_or_default(),
+                    every,
+                    slack,
+                )
+                .map_err(CommitFailure::from)?;
+                let back = |appended: chain_engine::Appended| {
+                    let mut r: Vec<DecisionRecord> =
+                        appended.entries.into_iter().map(|e| e.record).collect();
+                    r.extend(appended.rest);
+                    r
+                };
+                if let Err(e) = ctx.flush() {
+                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                }
+                if let Err(e) = super::pending::delete_drained(&mut ctx, &drained.ids) {
+                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                }
+                if !store.leader_fence().admitted_here() {
+                    let e = AuditError::LeaderFenced {
+                        epoch: store.leader_fence().held_epoch(),
+                    };
+                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                }
+                Ok((drained, appended))
+            })();
+        let (drained, appended) = match body {
             Ok(a) => a,
             Err(e) => {
                 let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
                 return Err(e);
             }
         };
-        if appended.entries.is_empty() {
+        if appended.entries.is_empty() && drained.entries.is_empty() {
             let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
             return Ok((appended.entries, appended.rest));
         }
@@ -397,19 +428,32 @@ impl PostgresAudit {
             Ok(()) => {
                 drop(tx);
                 drop(conn);
-                self.after_commit_tenant(tenant, &appended);
+                self.after_commit_tenant(tenant, &drained.entries, &appended);
                 return Ok((appended.entries, appended.rest));
             }
             Err(e) => e,
         };
         drop(tx);
         drop(conn);
-        let last: Vec<AuditEntry> = appended.entries.last().cloned().into_iter().collect();
+        // As for the default chain: the last entry is looked up, and a batch of drained
+        // pending rows only is found, not ours (another drain wrote the same entries).
+        let last: Vec<AuditEntry> = appended
+            .entries
+            .last()
+            .or(drained.entries.last())
+            .cloned()
+            .into_iter()
+            .collect();
         let found = self.lookup_tenant(tenant, &last);
-        let outcome = chain_engine::settle_commit(&last, left_open, found);
+        let mut outcome = chain_engine::settle_commit(&last, left_open, found);
+        if appended.entries.is_empty() {
+            if let chain_engine::Outcome::Committed { ours } = &mut outcome {
+                *ours = false;
+            }
+        }
         if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
             // Committed after all: handed over to the signer as any commit.
-            self.after_commit_tenant(tenant, &appended);
+            self.after_commit_tenant(tenant, &drained.entries, &appended);
         }
         tracing::error!(
             chain = %chain,
@@ -427,19 +471,108 @@ impl PostgresAudit {
     }
 
     /// After a commit on `tenant`'s chain: its head and newest boundary handed to the signer,
-    /// which is woken when a checkpoint is owed.
-    pub(super) fn after_commit_tenant(&self, tenant: &TenantId, appended: &chain_engine::Appended) {
-        let Some(head) = appended.entries.last() else {
+    /// which is woken when a checkpoint is owed, and the waiters of a pending record woken.
+    /// `drained` are the tenant's pending records the commit chained before `appended`.
+    pub(super) fn after_commit_tenant(
+        &self,
+        tenant: &TenantId,
+        drained: &[AuditEntry],
+        appended: &chain_engine::Appended,
+    ) {
+        let Some(head) = appended.entries.last().or(drained.last()) else {
             return;
         };
-        self.inner.signer.hand_off_chain(
-            tenant,
-            (head.seq, head.entry_hash.clone()),
-            appended.boundary.clone(),
-        );
-        if appended.owes {
-            self.inner.signer.wake();
+        let every = self.every().filter(|e| *e > 0);
+        let boundary = appended.boundary.clone().or_else(|| {
+            let every = every?;
+            drained
+                .iter()
+                .rev()
+                .find(|e| e.seq % every == 0)
+                .map(|e| (e.seq, e.entry_hash.clone()))
+        });
+        self.signer
+            .hand_off_chain(tenant, (head.seq, head.entry_hash.clone()), boundary);
+        let owes =
+            appended.owes || every.is_some_and(|every| head.seq - head.seq % every > appended.last);
+        if owes {
+            self.signer.wake();
         }
+        if !drained.is_empty() {
+            let mut n = self
+                .commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *n += 1;
+            drop(n);
+            self.committed.notify_all();
+        }
+    }
+
+    /// One append of no records of its own on `tenant`'s chain: it drains that tenant's
+    /// pending records that fit (the drain timer, and a wait for a pending record).
+    ///
+    /// # Errors
+    ///
+    /// The append's error.
+    pub(super) fn drain_tenant_now(
+        &self,
+        chain: &ChainRef,
+        tenant: &TenantId,
+    ) -> Result<(), AuditError> {
+        match self.commit_tenant(chain, tenant, Vec::new(), false) {
+            Ok(_) => Ok(()),
+            Err(CommitFailure::NotCommitted(e, _)) => Err(e),
+            Err(CommitFailure::Uncertain(u)) => Err(u.error),
+        }
+    }
+
+    /// `(seq, entry_hash)` of the row of `tenant`'s chain that holds the record id of the
+    /// first of `entries` at its seq, or else the first such row, read in a new transaction
+    /// of that tenant.
+    pub(super) fn lookup_tenant(
+        &self,
+        tenant: &TenantId,
+        entries: &[AuditEntry],
+    ) -> Result<Option<(u64, String)>, AuditError> {
+        let Some(first) = entries.first() else {
+            return Ok(None);
+        };
+        let id = first.record.id.to_string();
+        let seq = big(first.seq, "seq")?;
+        let t = tenant.as_str();
+        self.store.tenant_snapshot(tenant, |tx| {
+            tx.query_opt(
+                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = $1 AND record_id = $2 \
+                 ORDER BY seq = $3 DESC, seq LIMIT 1",
+                &[&t, &id, &seq],
+            )?
+            .map(|r| Ok((seq_of(get(&r, 0)?)?, get(&r, 1)?)))
+            .transpose()
+        })
+    }
+}
+
+impl PostgresAudit {
+    /// The entry of `tenant`'s chain that holds the record `record_id`, if it is there.
+    pub(super) fn tenant_entry_by_record_id(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        let t = tenant.as_str();
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            tx.query_opt(
+                concat!(
+                    "SELECT ",
+                    tenant_entry_columns!(),
+                    " FROM tenant_audit WHERE tenant = $1 AND record_id = $2 ORDER BY seq LIMIT 1"
+                ),
+                &[&t, &record_id],
+            )?
+            .map(|r| entry_of(&r))
+            .transpose()
+        })
     }
 
     /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
@@ -464,38 +597,12 @@ impl PostgresAudit {
         )
     }
 
-    /// `(seq, entry_hash)` of the row of `tenant`'s chain that holds the record id of the
-    /// first of `entries` at its seq, or else the first such row, read in a new transaction
-    /// of that tenant.
-    pub(super) fn lookup_tenant(
+    /// `(head seq, newest row seq, checkpoints and anchors as stored)` of `tenant`'s chain, in
+    /// one fenced snapshot of that tenant.
+    pub(super) fn tenant_verify_snapshot(
         &self,
         tenant: &TenantId,
-        entries: &[AuditEntry],
-    ) -> Result<Option<(u64, String)>, AuditError> {
-        let Some(first) = entries.first() else {
-            return Ok(None);
-        };
-        let id = first.record.id.to_string();
-        let seq = big(first.seq, "seq")?;
-        let t = tenant.as_str();
-        self.inner.store.tenant_snapshot(tenant, |tx| {
-            tx.query_opt(
-                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = $1 AND record_id = $2 \
-                 ORDER BY seq = $3 DESC, seq LIMIT 1",
-                &[&t, &id, &seq],
-            )?
-            .map(|r| Ok((seq_of(get(&r, 0)?)?, get(&r, 1)?)))
-            .transpose()
-        })
-    }
-
-    /// `(head seq, newest row seq, checkpoints as stored)` of `tenant`'s chain, in one fenced
-    /// snapshot of that tenant. An anchor of the chain (none is ever written in this release)
-    /// is a fault.
-    fn tenant_verify_snapshot(
-        &self,
-        tenant: &TenantId,
-    ) -> Result<(u64, u64, Vec<Checkpoint>), AuditError> {
+    ) -> Result<(u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
         let chain = tenant_chain(tenant)?;
         let t = tenant.as_str();
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
@@ -507,39 +614,36 @@ impl PostgresAudit {
             let head = get::<Option<i64>>(&r, 0)?.map_or(Ok(0), seq_of)?;
             let top = seq_of(get(&r, 1)?)?;
             let (rows, anchors) = trust::tenant_rows_for_verify(tx, &chain)?;
-            if anchors > 0 {
-                return Err(AuditError::Corrupt {
-                    seq: 0,
-                    detail: format!(
-                        "the chain of tenant `{tenant}` holds an anchor, which this version \
-                         never writes"
-                    ),
-                });
-            }
             let cps = rows
                 .into_iter()
                 .map(trust::Unverified::for_verify)
                 .collect();
-            Ok((head, top, cps))
+            let anchors = anchors
+                .into_iter()
+                .map(trust::Unverified::for_verify)
+                .collect();
+            Ok((head, top, cps, anchors))
         })
     }
 
-    /// Every entry of `tenant`'s chain with `seq <= head`, in order, a page at a time, each
-    /// page in its own fenced snapshot of the tenant; then, as for the default chain, a break
-    /// where the walk ends below the head or the table holds a row past it.
-    fn tenant_entries_through<'a>(
+    /// Every entry of `tenant`'s chain with `after < seq <= head` (from seq 1 when `after` is
+    /// `None`), in order, a page at a time, each page in its own fenced snapshot of the tenant;
+    /// then, as for the default chain, a break where the walk ends below the head or the table
+    /// holds a row past it.
+    pub(super) fn tenant_entries_through<'a>(
         &'a self,
         tenant: &'a TenantId,
+        after: Option<u64>,
         head: u64,
         newest: u64,
     ) -> impl Iterator<Item = Result<AuditEntry, AuditError>> + 'a {
-        let mut next: i64 = 1;
+        let mut next: i64 = after.map_or(1, |a| bound_of(a).saturating_add(1));
         let upper = bound_of(head);
         let mut page: std::collections::VecDeque<Result<AuditEntry, AuditError>> =
             std::collections::VecDeque::new();
         let mut done = false;
         let mut checked = false;
-        let mut last: u64 = 0;
+        let mut last: u64 = after.unwrap_or(0);
         std::iter::from_fn(move || loop {
             if let Some(item) = page.pop_front() {
                 return Some(item);
@@ -611,6 +715,67 @@ impl PostgresAudit {
     }
 }
 
+impl PostgresAudit {
+    /// The signed verify of `tenant`'s chain through `head` (`top` its newest row): from its
+    /// genesis when it has no anchor, else from its newest anchor
+    /// (`chain_engine::verify_pruned_in`), every anchor and checkpoint a version 2 one of the
+    /// tenant.
+    pub(super) fn tenant_verify_from(
+        &self,
+        chain: &ChainRef,
+        tenant: &TenantId,
+        (head, top): (u64, u64),
+        checkpoints: &[Checkpoint],
+        anchors: &[StoredAnchor],
+        keys: &CheckpointKeys,
+    ) -> Result<SignedVerifyReport, AuditError> {
+        if anchors.is_empty() {
+            return verify_with_checkpoints_in(
+                chain,
+                self.tenant_entries_through(tenant, None, head, top),
+                checkpoints,
+                keys,
+                Start::Genesis,
+            );
+        }
+        chain_engine::verify_pruned_in(
+            chain,
+            |after| self.tenant_entries_through(tenant, after, head, top),
+            checkpoints,
+            anchors,
+            keys,
+        )
+    }
+}
+
+/// The entry of the tenant chain `chain` at `seq`, read on `tx`.
+///
+/// # Errors
+///
+/// A store fault, or a row that does not decode.
+pub(super) fn tenant_entry_at(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<Option<AuditEntry>, AuditError> {
+    let Some(t) = chain.tenant().map(TenantId::as_str) else {
+        return Ok(None);
+    };
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(None);
+    };
+    tx.query_opt(
+        concat!(
+            "SELECT ",
+            tenant_entry_columns!(),
+            " FROM tenant_audit WHERE tenant = $1 AND seq = $2"
+        ),
+        &[&t, &seq],
+    )?
+    .map(|r| entry_of(&r))
+    .transpose()
+}
+
 /// Every tenant's chain with its head seq, in tenant order, read under the platform scope (the
 /// policies let it read every tenant's rows and write none): the signer's list of chains
 /// (`signer.rs`), the timer's (`chains_checkpoint_if_new`) and the store's signing kids. It
@@ -624,6 +789,20 @@ pub(super) fn list_chain_heads(
     store: &PostgresLeaseStore,
 ) -> Result<Vec<(TenantId, u64)>, AuditError> {
     with_chain_heads(store, |_, heads| Ok(heads))
+}
+
+impl PostgresAudit {
+    /// Every tenant chain but the default's, by name, read with no fence (a standby and a
+    /// node taking over read it): the chains the full rollback check compares with the sink
+    /// (ADR-0037 section 7, per chain from plan PR 5, part 5c).
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn tenant_chains(&self) -> Result<Vec<TenantId>, AuditError> {
+        let heads = self.inner.store.platform_snapshot(chain_heads_in)?;
+        Ok(heads.into_iter().map(|(t, _)| t).collect())
+    }
 }
 
 /// [`list_chain_heads`], and `f` run in the same platform snapshot with what it read.
@@ -662,6 +841,18 @@ fn bound_of(v: u64) -> i64 {
 }
 
 impl AuditChainsIn for PostgresAudit {
+    fn chain_retention<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        Ok(Box::new(super::tenant_retention::PgTenantRetention {
+            audit: self,
+            chain,
+            tenant: tenant.clone(),
+        }))
+    }
+
     fn chain_append(
         &self,
         tenant: &TenantId,
@@ -675,7 +866,7 @@ impl AuditChainsIn for PostgresAudit {
         let mut out = chain_engine::append_batch(
             vec![record],
             &[opts.slack],
-            |records, slack| self.commit_tenant(&chain, tenant, records, slack),
+            |records, slack| self.inner.commit_tenant(&chain, tenant, records, slack),
             || self.request_chains_pass(std::slice::from_ref(tenant), deadline, None),
         );
         out.pop()
@@ -705,10 +896,15 @@ impl AuditChainsIn for PostgresAudit {
         from_seq: u64,
         n: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        tenant_chain(tenant)?;
+        let chain = tenant_chain(tenant)?;
         let t = tenant.as_str();
-        let from = bound_of(from_seq);
+        let trust = &self.inner.trust;
         let rows = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            // Above the chain's trusted anchor, as the default chain's reads are: the rows a
+            // prune still deletes are gone to a reader already.
+            let floor = trust::tenant_trusted_anchor(tx, trust, &chain)?
+                .map_or(0, |a| a.anchor.through_seq);
+            let from = bound_of(from_seq.max(floor.saturating_add(1)));
             tx.query(
                 concat!(
                     "SELECT ",
@@ -725,8 +921,25 @@ impl AuditChainsIn for PostgresAudit {
 
     fn chain_verify(&self, tenant: &TenantId) -> Result<VerifyReport, AuditError> {
         let chain = tenant_chain(tenant)?;
-        let (head, top, _) = self.tenant_verify_snapshot(tenant)?;
-        verify_entries_in(&chain, self.tenant_entries_through(tenant, head, top))
+        let (head, top, _, anchors) = self.tenant_verify_snapshot(tenant)?;
+        match anchors.last() {
+            None => verify_entries_in(&chain, self.tenant_entries_through(tenant, None, head, top)),
+            // Without keys the anchor's signature cannot be checked: the chain is walked from
+            // where it says the chain starts, as for the default chain.
+            Some(a) => crate::log::walk_entries(
+                &chain,
+                self.tenant_entries_through(tenant, Some(a.anchor.through_seq), head, top),
+                Some((
+                    a.anchor.through_seq.saturating_add(1),
+                    a.anchor.through_hash.clone(),
+                )),
+                |_| {},
+            )
+            .map(|mut r| {
+                r.unauthenticated_start = Some(a.anchor.through_seq);
+                r
+            }),
+        }
     }
 
     fn chain_verify_signed(
@@ -735,20 +948,14 @@ impl AuditChainsIn for PostgresAudit {
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
         let chain = tenant_chain(tenant)?;
-        let (head, top, checkpoints) = self.tenant_verify_snapshot(tenant)?;
-        verify_with_checkpoints_in(
-            &chain,
-            self.tenant_entries_through(tenant, head, top),
-            &checkpoints,
-            keys,
-            Start::Genesis,
-        )
+        let (head, top, checkpoints, anchors) = self.tenant_verify_snapshot(tenant)?;
+        self.tenant_verify_from(&chain, tenant, (head, top), &checkpoints, &anchors, keys)
     }
 
     /// The head read in a fenced snapshot of the tenant; when it has no checkpoint, one asked
     /// of the handle's signer, as for the default chain, and the first checkpoint at or past
-    /// the head read back. Not handed to the checkpoint hook: the sink keeps one prefix per
-    /// chain only from part 5c on.
+    /// the head read back. A checkpoint the pass stores is handed to the checkpoint hook,
+    /// which names the tenant (the sink keeps one prefix per chain, plan PR 5, part 5c).
     fn chain_checkpoint_signed(
         &self,
         tenant: &TenantId,

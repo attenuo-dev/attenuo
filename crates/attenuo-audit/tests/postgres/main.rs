@@ -44,6 +44,8 @@ mod recorded;
 mod replication;
 mod row_security;
 mod tenant_chain;
+mod tenant_keep;
+mod tenant_ship;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -541,26 +543,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (15, 14, 'a later step this build can run on')",
+         VALUES (16, 15, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (16, 16, 'a later step this build cannot run on')",
+         VALUES (17, 17, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 16, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 17, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 14")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 15")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 13"), "{err}");
+    assert!(err.to_string().contains("version 14"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the

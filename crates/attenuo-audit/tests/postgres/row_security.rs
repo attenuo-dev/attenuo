@@ -271,6 +271,8 @@ fn every_tenant_table_is_checked() {
         .unwrap();
     let mut want: Vec<&str> = TABLES.iter().map(|(t, _)| *t).collect();
     want.extend(CHAIN_TABLES);
+    // Schema 15: the pending records, which go to their own tenant's chain.
+    want.push("audit_pending");
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }

@@ -3751,6 +3751,10 @@ struct Hook {
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
     /// What `GET` answers in place of the newest checkpoint accepted ([`Hook::plant`]).
     planted: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The same for a tenant's chain, `GET` with `tenant=<t>` ([`Hook::plant_for`]).
+    planted_for: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    /// `GET` answers as if no `tenant=<t>` were given ([`Hook::ignore_tenant`]).
+    ignores_tenant: std::sync::atomic::AtomicBool,
 }
 
 impl Hook {
@@ -3769,11 +3773,23 @@ impl Hook {
             axum::http::StatusCode::OK
         }
         // `reference_url`: the newest checkpoint taken, as the sink posted it; 404 for none.
+        // With `tenant=<t>`, the newest of that tenant's chain (plan PR 5, part 5c).
         async fn newest(
             axum::extract::State(h): axum::extract::State<Arc<Hook>>,
+            axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
         ) -> axum::response::Response {
             use axum::response::IntoResponse;
-            if let Some(body) = h.planted.lock().unwrap().clone() {
+            let tenant = q
+                .get("tenant")
+                .filter(|_| !h.ignores_tenant.load(Ordering::SeqCst))
+                .cloned();
+            let planted = match &tenant {
+                None => h.planted.lock().unwrap().clone(),
+                Some(t) => h.planted_for.lock().unwrap().get(t).cloned(),
+            };
+            if let Some(body) = planted {
                 return body.into_response();
             }
             let got = h.got.lock().unwrap().clone();
@@ -3788,6 +3804,8 @@ impl Hook {
                 })
                 .filter_map(|l| {
                     let v: Value = serde_json::from_str(&l).ok()?;
+                    let of = v["checkpoint"]["tenant"].as_str().map(str::to_owned);
+                    (of == tenant).then_some(())?;
                     Some((v["checkpoint"]["seq"].as_u64()?, l))
                 })
                 .max_by_key(|(seq, _)| *seq);
@@ -3815,6 +3833,21 @@ impl Hook {
     /// database lost.
     fn plant(&self, shipped: &attenuo_audit::ShippedCheckpoint) {
         *self.planted.lock().unwrap() = Some(shipped.to_canonical_json());
+    }
+
+    /// [`plant`](Self::plant) for the chain of `tenant`.
+    fn plant_for(&self, tenant: &str, shipped: &attenuo_audit::ShippedCheckpoint) {
+        self.planted_for
+            .lock()
+            .unwrap()
+            .insert(tenant.to_owned(), shipped.to_canonical_json());
+    }
+
+    /// Answer every `GET` as for the default chain from now on, as a receiver that does not
+    /// keep the tenants' places apart.
+    fn ignore_tenant(&self) {
+        self.ignores_tenant
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Requests that arrived, accepted or not.
@@ -5181,6 +5214,183 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     assert_eq!(metric(&a, "cluster_rollback_detected"), 0);
 }
 
+/// Three entries in the chain of each of `tenants`, written through `a`'s store (tenancy
+/// cannot be turned on yet), and a checkpoint of each head: the heads' seqs.
+async fn three_entries_in(a: &Node, tenants: &'static [&'static str]) -> Vec<u64> {
+    use attenuo_audit::ChainOptions;
+    use attenuo_core::{
+        AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain,
+        OriginatingUser, TenantId, ToolCall,
+    };
+    let log = a.state().unscoped_audit().clone();
+    // In the scope of the server's own threads, which act while the node serves.
+    tokio::task::spawn_blocking(move || {
+        attenuo_audit::FenceScope::Serving.run(|| {
+            let now = time::OffsetDateTime::now_utc();
+            let chain = DelegationChain::root(
+                OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: "idp".into(),
+                    authenticated_at: now,
+                    attributes: Default::default(),
+                },
+                AgentId::new("planner"),
+                CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+                now,
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new("l1"),
+            )
+            .unwrap();
+            let record = || {
+                let call = ToolCall::new("github", "read_file", serde_json::json!({}));
+                DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+            };
+            let opts = ChainOptions {
+                slack: false,
+                synced: false,
+            };
+            let mut heads = Vec::new();
+            for t in tenants {
+                let t = TenantId::parse(t).unwrap();
+                for _ in 0..3 {
+                    log.chain_append(&t, record(), opts).unwrap();
+                }
+                heads.push(
+                    log.chain_checkpoint_signed(&t, time::OffsetDateTime::now_utc())
+                        .unwrap()
+                        .seq,
+                );
+            }
+            heads
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// Plan PR 5, test 6 (part 5c): one tenant's chain rolled back while the default chain and
+/// another tenant's chain stay is found at a takeover and at start. Each chain's checkpoints
+/// are shipped under its own name, and each chain's reference is read from its own place in
+/// the sink (`reference_url` with `tenant=<t>`) and compared with that chain's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
+    use attenuo_core::TenantId;
+    let Some(mut db) =
+        Db::new("one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    // Two tenant chains, written through the store (tenancy cannot be turned on yet), each
+    // checkpointed at every entry and shipped under its own name.
+    let heads = three_entries_in(&a, &["acme", "beta"]).await;
+    assert_eq!(heads, vec![3, 3]);
+    let shipped_for = |t: &str| -> u64 {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter(|v| v["checkpoint"]["tenant"].as_str() == Some(t))
+            .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        eventually(|| shipped_for("acme") == 3 && shipped_for("beta") == 3).await,
+        "the tenants' checkpoints were not shipped: {:?}",
+        hook.accepted()
+    );
+    // The sink holds a checkpoint of acme's chain that its database does not: acme's chain
+    // lost entries. The default chain and beta's chain are whole.
+    let ahead = attenuo_audit::Checkpoint::sign_in(
+        &signer_of(&db, "k1.pem"),
+        &attenuo_audit::ChainRef::of(&TenantId::parse("acme").unwrap()),
+        13,
+        &"ab".repeat(32),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    hook.plant_for("acme", &attenuo_audit::ShippedCheckpoint::new(&ahead, None));
+    b.state().leadership.pause_ticks(false);
+    a.state().leadership.pause_ticks(true);
+    assert!(eventually(|| a.serving().is_none()).await);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
+        // A request would run the owed takeover; so does this.
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let why = b
+        .state()
+        .leadership
+        .rollback_detected()
+        .expect("the takeover's check found nothing");
+    assert!(why.contains("tenant `acme`"), "{why}");
+    assert!(why.contains("below the checkpoint"), "{why}");
+    assert!(!why.contains("beta"), "{why}");
+    assert_eq!(b.ready().await, None, "b serves");
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["replication"]["last_full_check"]["when"], "takeover",
+        "{v}"
+    );
+    assert_eq!(
+        v["replication"]["last_full_check"]["result"], "rollback",
+        "{v}"
+    );
+    // A node started now does not start.
+    let err = db.try_node("c").await.err().expect("c must not start");
+    assert!(err.contains("audit_rollback_detected"), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+}
+
+/// A webhook receiver whose `reference_url` ignores `tenant=<t>` answers the default chain's
+/// newest checkpoint in a tenant's place. That is no reference for the tenant's chain: a
+/// version 1 checkpoint does not verify as a checkpoint of the tenant, so the full check at
+/// start finds the tenant's reference unreadable (and, required, does not start) and never
+/// compares the default chain's checkpoint with the tenant's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reference_url_that_ignores_the_tenant_is_no_reference_for_a_tenant_chain() {
+    let Some(mut db) =
+        Db::new("a_reference_url_that_ignores_the_tenant_is_no_reference_for_a_tenant_chain").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    assert_eq!(three_entries_in(&a, &["acme"]).await, vec![3]);
+    let shipped_for = |t: Option<&str>| -> u64 {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter(|v| v["checkpoint"]["tenant"].as_str() == t)
+            .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        eventually(|| shipped_for(Some("acme")) == 3 && shipped_for(None) > 0).await,
+        "the checkpoints were not shipped: {:?}",
+        hook.accepted()
+    );
+    // Each chain's place holds its own: a node starts.
+    drop(db.try_node("c").await.expect("c starts"));
+    hook.ignore_tenant();
+    let err = db.try_node("d").await.err().expect("d must not start");
+    assert!(err.contains("could not be made at start"), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+    assert!(err.contains("does not verify"), "{err}");
+    assert!(!err.contains("audit_rollback_detected"), "{err}");
+}
+
 /// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread
 /// steps down. Here the lease thread is stalled, so the fence still admits the term; the
 /// node serves nothing all the same and answers `503 audit_rollback_detected`.
@@ -6251,4 +6461,150 @@ async fn a_request_whose_record_would_hold_nul_is_denied_before_its_record() {
     assert_eq!(record["decision"], json!("deny"), "{record}");
     assert_eq!(record["reason"], json!("invalid_name"), "{record}");
     assert_eq!(record["tool"], json!("readfile"), "{record}");
+}
+
+/// A sink reader that answers from a map: the newest checkpoint of each chain (`None` key:
+/// the default chain), or nothing.
+struct MapReference(std::collections::BTreeMap<Option<String>, attenuo_audit::ShippedCheckpoint>);
+
+impl attenuo_server::sink::reference::ReadReference for MapReference {
+    fn newest_in(
+        &self,
+        tenant: Option<&str>,
+        _hint: u64,
+    ) -> Result<Option<attenuo_audit::ShippedCheckpoint>, String> {
+        Ok(self.0.get(&tenant.map(str::to_owned)).cloned())
+    }
+
+    fn kind(&self) -> &'static str {
+        "map"
+    }
+}
+
+/// The checkpoint keys of the key file `file`, as a JWKS would give them.
+fn keys_of(db: &Db, file: &str) -> attenuo_audit::CheckpointKeys {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let pem = std::fs::read_to_string(db.path(file)).unwrap();
+    let issuer = attenuo_token::Issuer::from_pem(
+        attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        },
+        &pem,
+    )
+    .unwrap();
+    let keys: Vec<Value> = issuer
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = STANDARD.decode(b64).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                   "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    attenuo_audit::CheckpointKeys::from_jwks(&json!({ "keys": keys })).unwrap()
+}
+
+/// The full check judges the registered tenants too, not only the chains the database lists
+/// (plan PR 5, part 5c): a database restored from before a tenant's chain was born holds no
+/// row of it. A checkpoint of that chain in the sink that verifies is a rollback; a sink that
+/// holds nothing for it passes; a checkpoint that does not verify for it is no reference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
+    use attenuo_audit::{ChainRef, Checkpoint, RollbackVerdict, ShippedCheckpoint};
+    use attenuo_core::TenantId;
+    use attenuo_server::rollback::{FullCheck, SharedFacts, When};
+    let Some(db) = Db::new("a_registered_tenant_whose_chain_the_database_lost_is_a_rollback").await
+    else {
+        return;
+    };
+    let config = db.config.clone();
+    let audit = tokio::task::spawn_blocking(move || {
+        Arc::new(attenuo_audit::PostgresAudit::open(&config, &Fence::new()).unwrap())
+    })
+    .await
+    .unwrap();
+    let acme = TenantId::parse("acme").unwrap();
+    let signed_for = |t: &str, seq: u64| {
+        let c = Checkpoint::sign_in(
+            &signer_of(&db, "k1.pem"),
+            &ChainRef::of(&TenantId::parse(t).unwrap()),
+            seq,
+            &"ab".repeat(32),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        ShippedCheckpoint::new(&c, None)
+    };
+    let keys = keys_of(&db, "k1.pem");
+    let check = |sink: Vec<(&str, ShippedCheckpoint)>, registered: Vec<TenantId>, required| {
+        let map = sink
+            .into_iter()
+            .map(|(t, s)| (Some(t.to_owned()), s))
+            .collect();
+        let audit = Arc::clone(&audit);
+        let keys = keys.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                FullCheck::new(
+                    audit,
+                    Some(Box::new(MapReference(map))),
+                    keys,
+                    required,
+                    SharedFacts::default(),
+                    registered,
+                )
+                .run(When::Start)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // The sink holds nothing for acme: it passes, required or not.
+    for required in [true, false] {
+        assert_eq!(check(vec![], vec![acme.clone()], required).await, Ok(None));
+    }
+    // The sink holds acme's checkpoint and the database no chain of acme: a rollback.
+    let out = check(
+        vec![("acme", signed_for("acme", 3))],
+        vec![acme.clone()],
+        true,
+    )
+    .await;
+    let Err(RollbackVerdict::Rollback(why)) = out else {
+        panic!("{out:?}");
+    };
+    assert!(why.contains("tenant `acme`"), "{why}");
+    assert!(why.contains("seq 3"), "{why}");
+    let out = check(
+        vec![("acme", signed_for("acme", 3))],
+        vec![acme.clone()],
+        false,
+    )
+    .await;
+    assert!(matches!(out, Err(RollbackVerdict::Rollback(_))), "{out:?}");
+    // Unregistered, the database alone does not name acme: nothing judges it.
+    assert_eq!(
+        check(vec![("acme", signed_for("acme", 3))], vec![], true).await,
+        Ok(None)
+    );
+    // A checkpoint in acme's place that is beta's does not verify for acme: no reference.
+    let out = check(
+        vec![("acme", signed_for("beta", 3))],
+        vec![acme.clone()],
+        true,
+    )
+    .await;
+    assert!(
+        matches!(out, Err(RollbackVerdict::Unavailable(_))),
+        "{out:?}"
+    );
+    assert_eq!(
+        check(vec![("acme", signed_for("beta", 3))], vec![acme], false).await,
+        Ok(None)
+    );
 }

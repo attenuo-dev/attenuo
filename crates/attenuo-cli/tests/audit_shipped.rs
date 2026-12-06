@@ -158,3 +158,90 @@ fn audit_verify_cross_checks_shipped_checkpoints_sr21() {
         }
     }
 }
+
+/// `audit verify --file <export> --tenant <name>` verifies an export of that tenant's chain
+/// (multi-tenancy plan PR 5, part 5c): it passes for its own tenant and fails as the default
+/// chain's or as another tenant's, since the chain starts from the tenant's own genesis and
+/// its checkpoints are signed for it.
+#[test]
+fn audit_verify_checks_a_named_tenants_export() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let issuer = Issuer::generate(IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    let keys: Vec<Value> = issuer
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = STANDARD.decode(b64).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                   "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n);
+    std::fs::write(path("jwks.json"), json!({ "keys": keys }).to_string()).unwrap();
+
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    log.start_checkpoint_signer();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    for i in 0..6 {
+        log.chain_append(&acme, audit_common::record(i), plain)
+            .unwrap();
+    }
+    log.chain_settle_checkpoints(&acme).unwrap();
+    let mut out = Vec::new();
+    log.chain_retention(&acme)
+        .unwrap()
+        .write_export(1, 6, "2026-10-23T00:00:00Z".into(), &mut out)
+        .unwrap();
+    std::fs::write(path("acme.jsonl"), out).unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut c = attenuo();
+        c.args(["audit", "verify", "--file"])
+            .arg(path("acme.jsonl"))
+            .arg("--jwks")
+            .arg(path("jwks.json"))
+            .args(extra)
+            .arg("--json");
+        let out = c.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (
+            out.status.code(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, v, err) = run(&["--tenant", "acme"]);
+    assert_eq!(code, Some(0), "{v} {err}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["checkpoints"], 3, "{v}");
+    for other in [
+        &[][..],
+        &["--tenant", "default"][..],
+        &["--tenant", "beta"][..],
+    ] {
+        let (code, v, err) = run(other);
+        assert_eq!(code, Some(2), "{other:?}: {v} {err}");
+        assert_eq!(v["ok"], false, "{other:?}: {v}");
+    }
+    // Shipped items are checked for the default chain only: the two are refused together.
+    let (code, _, err) = run(&["--tenant", "acme", "--checkpoints", "x"]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--checkpoints"), "{err}");
+    // A name that is no tenant's is refused before anything is read.
+    let (code, _, err) = run(&["--tenant", "Not A Tenant"]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--tenant"), "{err}");
+}

@@ -1318,12 +1318,32 @@ fn gate_checkpoint_sink(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = audit.mark_anchor_shipped(a.through_seq, clock.now_utc()) {
+        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
             // Read again at the next term and shipped again; a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
     sink.gate(gate.clone());
+}
+
+/// Record that the sink delivered the anchor `a`, on the chain it names (plan PR 5, part 5c):
+/// a tenant's anchor is marked in that tenant's chain, never in the default chain's.
+fn mark_anchor_shipped(
+    audit: &dyn AuditStore,
+    a: &attenuo_audit::Anchor,
+    at: time::OffsetDateTime,
+) -> Result<(), attenuo_audit::AuditError> {
+    match a.tenant.as_deref() {
+        None => audit.mark_anchor_shipped(a.through_seq, at),
+        Some(t) => {
+            let tenant = attenuo_core::TenantId::parse(t).map_err(|e| {
+                attenuo_audit::AuditError::ChainNotServed(format!("the anchor's tenant: {e}"))
+            })?;
+            audit
+                .chain_retention(&tenant)?
+                .mark_anchor_shipped(a.through_seq, at)
+        }
+    }
 }
 
 /// The highest checkpoint seq whose delivery the database records (Postgres), when it can be
@@ -1362,7 +1382,16 @@ fn record_deliveries(
                 a.anchor.through_hash.as_str(),
             ),
         };
-        if let Err(e) = audit.record_delivery(kind, seq, digest) {
+        // A tenant's item is recorded on its own chain (plan PR 5, part 5c).
+        let chain = match item.tenant().map(attenuo_core::TenantId::parse) {
+            None => attenuo_audit::ChainRef::default_chain(),
+            Some(Ok(t)) => attenuo_audit::ChainRef::of(&t),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, seq, "a delivered item names no tenant this version accepts");
+                return;
+            }
+        };
+        if let Err(e) = audit.record_delivery_in(&chain, kind, seq, digest) {
             // Not recorded: the prune guard waits for a later delivery, and a new leader
             // ships it again; a second copy is harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
@@ -1391,7 +1420,7 @@ fn ship_unshipped_anchors(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = audit.mark_anchor_shipped(a.through_seq, clock.now_utc()) {
+        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
             // The anchor is queued again at the next start; a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
@@ -1808,6 +1837,9 @@ fn open_postgres(
         checkpoint_keys.clone(),
         pg.rollback_reference == attenuo_audit::RollbackReference::Required,
         facts,
+        // The tenants registered from files: none while tenancy cannot be turned on (the
+        // registry is loaded after this, and only with tenancy on). PR 13 passes them here.
+        Vec::new(),
     );
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => tracing::info!(

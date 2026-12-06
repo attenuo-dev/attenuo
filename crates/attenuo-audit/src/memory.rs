@@ -216,4 +216,13 @@ impl AuditChainsIn for MemoryAudit {
     fn chains_checkpoint_if_new(&self, _now: OffsetDateTime) -> Result<usize, AuditError> {
         Ok(0)
     }
+
+    /// The memory store keeps no signed log on any chain: nothing to prune.
+    fn chain_retention<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
+        tenant_chain(tenant)?;
+        Err(crate::chains::not_served(tenant, "audit retention"))
+    }
 }

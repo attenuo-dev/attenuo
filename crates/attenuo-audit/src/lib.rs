@@ -76,8 +76,9 @@ pub use console::{
 pub use error::{AuditError, DatabaseError};
 pub use export::{
     checkpoint_line, entry_line, header_line, link_exports, parse_export, to_json_form,
-    verify_export, verify_export_file, verify_export_with, Export, ExportFileReport, ExportHeader,
-    ExportReport, LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT,
+    verify_export, verify_export_file, verify_export_in, verify_export_with, Export,
+    ExportFileReport, ExportHeader, ExportReport, LinkProblem, RecordFilter, VerifyOptions,
+    EXPORT_FORMAT,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -121,8 +122,8 @@ pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{
     backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
-    CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, AFTER_VACUUM_STEPS,
-    BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
+    CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, TenantChainWalk,
+    AFTER_VACUUM_STEPS, BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,

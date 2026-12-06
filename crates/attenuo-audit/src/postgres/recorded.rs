@@ -421,6 +421,7 @@ impl<'a> PgUnit<'a> {
         let every = inner.every();
         let deadline = Instant::now() + signer_wait(self.store().io_timeout());
         let other = self.tenant.clone().filter(|t| !t.is_default());
+        let unscoped = self.tenant.is_none();
         loop {
             st.gate = Some(
                 inner
@@ -446,26 +447,42 @@ impl<'a> PgUnit<'a> {
                         .into_iter()
                         .map(|r| crate::chains::stamped(&chain, r))
                         .collect::<Result<Vec<_>, _>>()?;
+                    // The tenant's pending records first, into its own chain only.
+                    let drained = super::pending::drain_in(&mut ctx, every)?;
                     let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
                         .map_err(|(e, _)| e)?;
                     if !appended.rest.is_empty() {
                         return Ok(Err(appended));
                     }
                     ctx.flush()?;
-                    return Ok(Ok((super::pending::Drained::default(), appended)));
+                    super::pending::delete_drained(&mut ctx, &drained.ids)?;
+                    return Ok(Ok((drained, appended)));
                 }
-                let mut ctx = PgChainTx::new(tx, true, &inner.trust);
-                let head = ctx.head_link()?;
-                inner.signer.check_head(&head)?;
-                let drained = super::pending::drain_in(&mut ctx, every)?;
-                let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
-                    .map_err(|(e, _)| e)?;
-                if !appended.rest.is_empty() {
-                    return Ok(Err(appended));
+                // A unit of no tenant (the cluster's rows, `ClusterChange`) drains the default
+                // tenant's pending records first as any default unit does: `audit_pending` has
+                // row-level security (schema 15), so this step runs in the default tenant's
+                // scope, and the unit's scope is put back right after it.
+                if unscoped {
+                    tx.batch(&super::Scope::Tenant(&TenantId::default_tenant()).settings_sql()?)?;
                 }
-                ctx.flush()?;
-                super::pending::delete_drained(ctx.tx, &drained.ids)?;
-                Ok(Ok((drained, appended)))
+                let out = (|| {
+                    let mut ctx = PgChainTx::new(tx, true, &inner.trust);
+                    let head = ctx.head_link()?;
+                    inner.signer.check_head(&head)?;
+                    let drained = super::pending::drain_in(&mut ctx, every)?;
+                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
+                        .map_err(|(e, _)| e)?;
+                    if !appended.rest.is_empty() {
+                        return Ok(Err(appended));
+                    }
+                    ctx.flush()?;
+                    super::pending::delete_drained(&mut ctx, &drained.ids)?;
+                    Ok(Ok((drained, appended)))
+                })();
+                if unscoped && out.is_ok() {
+                    tx.batch(&super::Scope::None.settings_sql()?)?;
+                }
+                out
             })?;
             match out {
                 Ok(Ok((drained, appended))) => {
@@ -815,7 +832,7 @@ impl ChangeUnit for PgUnit<'_> {
         #[cfg(any(test, feature = "testing"))]
         super::log::take_hook(&inner.hooks.before_lookup);
         let lookup = |last: &[AuditEntry]| match &c.tenant {
-            Some(t) => self.audit.lookup_tenant(t, last),
+            Some(t) => self.audit.inner.lookup_tenant(t, last),
             None => inner.lookup(last),
         };
         #[cfg(any(test, feature = "testing"))]
@@ -852,7 +869,10 @@ impl PgUnit<'_> {
     /// After the commit: the records' head handed to the signer of their chain.
     fn after_commit(&self, c: &Chained) {
         match &c.tenant {
-            Some(t) => self.audit.after_commit_tenant(t, &c.appended),
+            Some(t) => self
+                .audit
+                .inner
+                .after_commit_tenant(t, &c.drained, &c.appended),
             None => self.audit.inner.after_commit(&c.drained, &c.appended),
         }
     }

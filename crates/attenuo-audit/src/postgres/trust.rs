@@ -233,6 +233,18 @@ impl Trust {
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
+    /// Whether `cp`, the checkpoint row of the tenant chain `chain` at the seq of the rollback
+    /// check's reference, verifies under the rule the check applies to the reference itself
+    /// ([`crate::CheckpointKeys::verify_in`]): a version 2 checkpoint of that chain signed by a
+    /// key this handle trusts, whatever its ceiling. A ceiling is a seq of the default chain,
+    /// so [`Trust::tenant_checkpoint`] refuses such a key outright; judging the row so while
+    /// the reference signed by the same key passes would call a healthy chain rolled back.
+    fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
+        chain.tenant().is_some()
+            && crate::checkpoint::version_problem(chain, cp.tenant.as_deref()).is_none()
+            && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
+    }
+
     /// Whether `a` carries a valid signature by a trusted key, its prune record at or below
     /// that key's ceiling.
     fn anchor(&self, a: &Anchor) -> bool {
@@ -240,14 +252,28 @@ impl Trust {
             && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
 
-    /// Whether the delivery row `d` carries a valid signature by a trusted key, its seq at
-    /// or below that key's ceiling (plan PR 8).
-    pub(super) fn delivery(&self, d: &super::deliveries::Delivery) -> bool {
-        !self.above_ceiling(&d.kid, d.seq)
+    /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
+    /// a trusted key over the payload of that chain (plan PR 8; schema 15). For the default
+    /// chain its seq is at or below the key's ceiling; for a tenant's chain a key with any
+    /// ceiling counts for nothing, as for that chain's checkpoints and anchors (a ceiling is a
+    /// seq of the default chain).
+    pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
+        let ceiling_ok = match chain.tenant() {
+            None => !self.above_ceiling(&d.kid, d.seq),
+            Some(_) => !self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ceilings
+                .contains_key(&d.kid),
+        };
+        ceiling_ok
             && self.verifies(
                 &d.kid,
                 super::deliveries::DELIVERY_CONTEXT,
-                &super::deliveries::Delivery::signing_payload(d.kind, d.seq, &d.digest, &d.sink),
+                &super::deliveries::Delivery::signing_payload_in(
+                    chain, d.kind, d.seq, &d.digest, &d.sink,
+                ),
                 &d.signature,
             )
     }
@@ -880,9 +906,7 @@ pub(super) enum AnchorList {
 ///
 /// A store fault.
 #[allow(clippy::type_complexity)]
-pub(super) fn rows_for_verify(
-    tx: &mut Tx<'_>,
-) -> Result<(Vec<Unverified<Checkpoint>>, Vec<Unverified<StoredAnchor>>), AuditError> {
+pub(super) fn rows_for_verify(tx: &mut Tx<'_>) -> Result<VerifyRows, AuditError> {
     let checkpoints = tx
         .query(
             concat!(
@@ -1181,8 +1205,11 @@ pub(super) fn tenant_named_kids(
     Ok(out)
 }
 
-/// Every checkpoint row of the tenant chain `chain`, unverified, for a signed verify, and the
-/// number of its anchor rows (this version writes none, so any is a fault the caller reports).
+/// The checkpoint and anchor rows of a chain, as stored, for its verify.
+type VerifyRows = (Vec<Unverified<Checkpoint>>, Vec<Unverified<StoredAnchor>>);
+
+/// Every checkpoint and anchor row of the tenant chain `chain`, oldest first, unverified: for
+/// a signed verify only.
 ///
 /// # Errors
 ///
@@ -1190,7 +1217,7 @@ pub(super) fn tenant_named_kids(
 pub(super) fn tenant_rows_for_verify(
     tx: &mut Tx<'_>,
     chain: &ChainRef,
-) -> Result<(Vec<Unverified<Checkpoint>>, i64), AuditError> {
+) -> Result<VerifyRows, AuditError> {
     let t = tenant_of(chain)?;
     let checkpoints = tx
         .query(
@@ -1204,13 +1231,18 @@ pub(super) fn tenant_rows_for_verify(
         .iter()
         .map(|r| tenant_checkpoint_of(chain, r).map(Unverified))
         .collect::<Result<Vec<_>, _>>()?;
-    let anchors: i64 = get(
-        &tx.query_one(
-            "SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1",
+    let anchors = tx
+        .query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 ORDER BY through_seq"
+            ),
             &[&t],
-        )?,
-        0,
-    )?;
+        )?
+        .iter()
+        .map(|r| tenant_anchor_of(chain, r).map(Unverified))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((checkpoints, anchors))
 }
 
@@ -1235,6 +1267,486 @@ pub(super) fn tenant_insert_checkpoint(
         &[&t, &seq, &cp.head_hash, &cp.at, &cp.kid, &cp.signature],
     )?;
     Ok(n == 1)
+}
+
+/// An anchor row of the chain of a tenant (`tenant_audit_anchors`): a version 2 anchor of that
+/// tenant, as the row's `tenant` column says (multi-tenancy plan PR 5, part 5c).
+fn tenant_anchor_of(chain: &ChainRef, row: &Row) -> Result<StoredAnchor, AuditError> {
+    let mut a = anchor_of(row)?;
+    a.anchor.tenant = chain.tenant().map(|t| t.as_str().to_string());
+    Ok(a)
+}
+
+impl Trust {
+    /// Whether `a` is an anchor of the tenant chain `chain` (a version 2 anchor naming its
+    /// tenant, signed over that payload) with a valid signature by a trusted key that has no
+    /// ceiling: as [`Trust::tenant_checkpoint`], a key's ceiling is a seq of the default chain.
+    pub(super) fn tenant_anchor(&self, chain: &ChainRef, a: &Anchor) -> bool {
+        chain.tenant().is_some()
+            && crate::checkpoint::version_problem(chain, a.tenant.as_deref()).is_none()
+            && !self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ceilings
+                .contains_key(&a.kid)
+            && self.verifies(&a.kid, a.context(), &a.signing_payload(), &a.signature)
+    }
+
+    /// [`Trust::anchor_trusted`] for a tenant's chain.
+    fn tenant_anchor_trusted(&self, chain: &ChainRef, a: &StoredAnchor) -> bool {
+        a.state == AnchorState::Done || self.tenant_anchor(chain, &a.anchor)
+    }
+}
+
+/// The anchors of `chain` below `below`, newest first, a page at most, of state `state` when
+/// it is given.
+fn tenant_anchors_below(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    below: i64,
+    state: Option<&str>,
+) -> Result<Vec<StoredAnchor>, AuditError> {
+    let t = tenant_of(chain)?;
+    match state {
+        None => tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $3 AND through_seq < $1 \
+                 ORDER BY through_seq DESC LIMIT $2"
+            ),
+            &[&below, &PAGE, &t],
+        )?,
+        Some(s) => tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $3 AND through_seq < $1 \
+                 AND state = $4 ORDER BY through_seq DESC LIMIT $2"
+            ),
+            &[&below, &PAGE, &t, &s],
+        )?,
+    }
+    .iter()
+    .map(|r| tenant_anchor_of(chain, r))
+    .collect()
+}
+
+/// [`trusted_anchor`] for the tenant chain `chain`: its newest anchor marked done, or a newer
+/// one that verifies as an anchor of that chain ([`Trust::tenant_anchor`]).
+///
+/// # Errors
+///
+/// As [`trusted_anchor`].
+pub(super) fn tenant_trusted_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let done = tenant_anchors_below(tx, chain, i64::MAX, Some("done"))?
+        .into_iter()
+        .next();
+    let floor = done.as_ref().map_or(-1, |a| bound(a.anchor.through_seq));
+    let mut below = i64::MAX;
+    let mut passed = 0usize;
+    loop {
+        let rows = tenant_anchors_below(tx, chain, below, Some("deleting"))?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+        for a in rows {
+            let t = bound(a.anchor.through_seq);
+            if t <= floor {
+                return Ok(done);
+            }
+            below = t;
+            if trust.tenant_anchor(chain, &a.anchor) {
+                return Ok(Some(a));
+            }
+            passed += 1;
+            if passed > ANCHOR_SCAN_MAX {
+                return Err(too_many_unsigned(done.map_or(0, |d| d.anchor.through_seq)));
+            }
+        }
+        if !full {
+            return Ok(done);
+        }
+    }
+}
+
+/// [`signed_anchor`] for the tenant chain `chain`.
+///
+/// # Errors
+///
+/// As [`trusted_anchor`].
+pub(super) fn tenant_signed_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    Ok(tenant_trusted_anchor(tx, trust, chain)?.filter(|a| trust.tenant_anchor(chain, &a.anchor)))
+}
+
+/// [`prune_blocker`] for the tenant chain `chain`.
+///
+/// # Errors
+///
+/// As [`prune_blocker`].
+pub(super) fn tenant_prune_blocker(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    if let Some(top) = tenant_anchors_below(tx, chain, i64::MAX, None)?
+        .into_iter()
+        .next()
+    {
+        if !trust.tenant_anchor(chain, &top.anchor) {
+            return Err(untrusted(top.anchor.through_seq));
+        }
+    }
+    let t = tenant_of(chain)?;
+    let Some(oldest) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 AND state = 'deleting' \
+                 ORDER BY through_seq LIMIT 1"
+            ),
+            &[&t],
+        )?
+        .map(|r| tenant_anchor_of(chain, &r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    if !trust.tenant_anchor(chain, &oldest.anchor) {
+        return Err(untrusted(oldest.anchor.through_seq));
+    }
+    Ok(Some(oldest))
+}
+
+/// [`anchor_at`] for the tenant chain `chain`.
+///
+/// # Errors
+///
+/// As [`anchor_at`].
+pub(super) fn tenant_anchor_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    through: u64,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let t = tenant_of(chain)?;
+    let Ok(at) = i64::try_from(through) else {
+        return Ok(None);
+    };
+    let Some(a) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 AND through_seq = $2"
+            ),
+            &[&t, &at],
+        )?
+        .map(|r| tenant_anchor_of(chain, &r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    if !trust.tenant_anchor(chain, &a.anchor) {
+        return Err(untrusted(through));
+    }
+    Ok(Some(a))
+}
+
+/// [`any_deleting`] for the tenant chain `chain`.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_any_deleting(tx: &mut Tx<'_>, chain: &ChainRef) -> Result<bool, AuditError> {
+    let t = tenant_of(chain)?;
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM tenant_audit_anchors \
+             WHERE tenant = $1 AND state = 'deleting')",
+            &[&t],
+        )?,
+        0,
+    )
+}
+
+/// [`lock_deleting_anchor`] for the tenant chain `chain`: its oldest anchor still deleting,
+/// row-locked and checked against that chain's own checkpoint, prune record and previous
+/// anchor before any delete.
+///
+/// # Errors
+///
+/// As [`lock_deleting_anchor`].
+pub(super) fn tenant_lock_deleting_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let t = tenant_of(chain)?;
+    let Some(a) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 AND state = 'deleting' \
+                 ORDER BY through_seq LIMIT 1 FOR UPDATE"
+            ),
+            &[&t],
+        )?
+        .map(|r| tenant_anchor_of(chain, &r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let anchor = &a.anchor;
+    let refuse = |why: &str| {
+        AuditError::Storage(format!(
+            "the prune anchor of {} through seq {} is not trusted ({why}); nothing was deleted",
+            chain.describe(),
+            anchor.through_seq
+        ))
+    };
+    if !trust.tenant_anchor(chain, anchor) {
+        return Err(refuse("its signature does not verify under a trusted key"));
+    }
+    let cp = tenant_signed_checkpoint_at(tx, trust, chain, anchor.through_seq)?;
+    if !cp.is_some_and(|cp| cp.head_hash == anchor.through_hash) {
+        return Err(refuse("no signed checkpoint of its hash at its boundary"));
+    }
+    let record = super::tenant_chain::tenant_entry_at(tx, chain, anchor.prune_seq)?;
+    if !record.is_some_and(|e| {
+        e.entry_hash == anchor.prune_entry_hash && anchor.check_prune_record(&e).is_ok()
+    }) {
+        return Err(refuse("its prune record is not in its chain"));
+    }
+    let through = big(anchor.through_seq, "seq")?;
+    let previous: Option<i64> = get(
+        &tx.query_one(
+            "SELECT max(through_seq) FROM tenant_audit_anchors \
+             WHERE tenant = $1 AND through_seq < $2",
+            &[&t, &through],
+        )?,
+        0,
+    )?;
+    if previous.map(seq_of).transpose()? != anchor.previous_through_seq {
+        return Err(refuse("it does not name the anchor before it"));
+    }
+    Ok(Some(a))
+}
+
+/// [`listed_anchors`] for the tenant chain `chain`.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_listed_anchors(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    list: AnchorList,
+) -> Result<Vec<StoredAnchor>, AuditError> {
+    let mut out = Vec::new();
+    match list {
+        AnchorList::Before(before, n) => {
+            let mut below = bound(before);
+            while out.len() < n {
+                let rows = tenant_anchors_below(tx, chain, below, None)?;
+                let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+                for a in rows {
+                    below = bound(a.anchor.through_seq);
+                    if trust.tenant_anchor_trusted(chain, &a) {
+                        out.push(a);
+                        if out.len() >= n {
+                            break;
+                        }
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        AnchorList::Unshipped => {
+            let t = tenant_of(chain)?;
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    anchor_columns!(),
+                    " FROM tenant_audit_anchors WHERE tenant = $1 AND shipped_at IS NULL \
+                     ORDER BY through_seq"
+                ),
+                &[&t],
+            )?;
+            for row in &rows {
+                let a = tenant_anchor_of(chain, row)?;
+                if trust.tenant_anchor_trusted(chain, &a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The checkpoints of `chain` with `lo <= seq <= hi` that verify, newest first, among the
+/// newest `max_rows` rows there: the boundaries a prune's plan looks at.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_down(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    lo: u64,
+    hi: u64,
+    max_rows: i64,
+) -> Result<Vec<Checkpoint>, AuditError> {
+    let t = tenant_of(chain)?;
+    let (lo, hi) = (bound(lo), bound(hi));
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq >= $2 AND seq <= $3 \
+             ORDER BY seq DESC LIMIT $4"
+        ),
+        &[&t, &lo, &hi, &max_rows],
+    )?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let cp = tenant_checkpoint_of(chain, row)?;
+        if trust.tenant_checkpoint(chain, &cp) {
+            out.push(cp);
+        }
+    }
+    Ok(out)
+}
+
+/// Store the anchor `a` of the tenant chain `chain` with `state`, in a prune's transaction
+/// (the insert trigger of schema 15 holds it to the prune).
+///
+/// # Errors
+///
+/// A store fault; the trigger's refusal.
+pub(super) fn tenant_insert_anchor(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    a: &Anchor,
+    state: AnchorState,
+) -> Result<(), AuditError> {
+    let t = tenant_of(chain)?;
+    let through = big(a.through_seq, "seq")?;
+    let prune = big(a.prune_seq, "seq")?;
+    let previous = a.previous_through_seq.map(|p| big(p, "seq")).transpose()?;
+    tx.execute(
+        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+         shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)",
+        &[
+            &t,
+            &through,
+            &a.through_hash,
+            &prune,
+            &a.prune_entry_hash,
+            &previous,
+            &a.archive_sha256,
+            &a.at,
+            &a.kid,
+            &a.signature,
+            &state.as_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// The end of a prune's deletes on the tenant chain `chain` under the anchor through `b`: its
+/// checkpoints below `b` deleted and the anchor marked done (the prune role's, schema 15).
+///
+/// # Errors
+///
+/// A store fault; the triggers' refusal.
+pub(super) fn tenant_finish_prune(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    b: i64,
+) -> Result<(), AuditError> {
+    let t = tenant_of(chain)?;
+    tx.execute(
+        "DELETE FROM tenant_checkpoints WHERE tenant = $1 AND seq < $2",
+        &[&t, &b],
+    )?;
+    tx.execute(
+        "UPDATE tenant_audit_anchors SET state = 'done' WHERE tenant = $1 AND through_seq = $2",
+        &[&t, &b],
+    )?;
+    Ok(())
+}
+
+/// Mark the anchor of the tenant chain `chain` through `through` shipped at `at`, once.
+///
+/// # Errors
+///
+/// A store fault; the trigger's refusal of a role that is not the prune role.
+pub(super) fn tenant_mark_anchor_shipped(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    through: i64,
+    at: &str,
+) -> Result<(), AuditError> {
+    let t = tenant_of(chain)?;
+    tx.execute(
+        "UPDATE tenant_audit_anchors SET shipped_at = $3 \
+         WHERE tenant = $1 AND through_seq = $2 AND shipped_at IS NULL",
+        &[&t, &through, &at],
+    )?;
+    Ok(())
+}
+
+/// What the rollback check reads of the checkpoint row of the tenant chain `chain` at `seq`:
+/// `None` when there is none, its `(head_hash, signature)` when it verifies as one of that
+/// chain under the rule of the reference ([`Trust::tenant_checkpoint_as_reference`]: a key's
+/// ceiling does not count here), and two empty strings when it does not (a row that differs
+/// from the sink's).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_checkpoint_row_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<Option<(String, String)>, AuditError> {
+    let t = tenant_of(chain)?;
+    let Ok(at) = i64::try_from(seq) else {
+        return Ok(None);
+    };
+    let Some(row) = tx.query_opt(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq = $2"
+        ),
+        &[&t, &at],
+    )?
+    else {
+        return Ok(None);
+    };
+    let cp = tenant_checkpoint_of(chain, &row)?;
+    Ok(Some(if trust.tenant_checkpoint_as_reference(chain, &cp) {
+        (cp.head_hash, cp.signature)
+    } else {
+        (String::new(), String::new())
+    }))
 }
 
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
@@ -1423,6 +1935,7 @@ mod tests {
         "postgres/migrations.rs",
         "postgres/triggers.sql",
         "postgres/tenant_chains.sql",
+        "postgres/tenant_prune.sql",
         "postgres/roles.sql",
         "sqlite/",
     ];
@@ -1442,6 +1955,8 @@ mod tests {
         // and the list of tenant tables row-level security covers. They read no row.
         ("postgres/privileges.rs", "tenant_checkpoints"),
         ("postgres/privileges.rs", "tenant_audit_anchors"),
+        ("postgres/privileges.rs", "tenant_audit_anchors(state)"),
+        ("postgres/privileges.rs", "tenant_audit_anchors(shipped_at)"),
         ("postgres/mod.rs", "tenant_checkpoints"),
         ("postgres/mod.rs", "tenant_audit_anchors"),
         // `attenuo store import` refuses a target that holds rows of a tenant's chain: the

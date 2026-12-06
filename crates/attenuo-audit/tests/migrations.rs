@@ -2036,7 +2036,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2152,7 +2152,8 @@ fn a_version_11_file_gains_the_console_tables() {
 /// A version 12 file (the current schema taken back before migration 14) is migrated to 13,
 /// which on SQLite changes nothing but `user_version` (version 13 is row-level security on
 /// Postgres), then to 14, which adds the four empty tenant chain tables and their triggers and
-/// nothing else: every other table, index and row is as it was.
+/// nothing else, then to 15, which changes only their triggers and adds an index on one of
+/// them: every other table, index and row is as it was.
 #[test]
 fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let dir = tempfile::tempdir().unwrap();
@@ -2174,8 +2175,8 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 14);
-    assert_eq!(store.schema().version, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(store.schema().version, 15);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
@@ -2203,7 +2204,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     }
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 15);
     let log = SqliteAudit::open(&path).unwrap();
     assert!(log.verify_chain().unwrap().ok);
 }
@@ -2238,6 +2239,63 @@ fn a_version_13_file_gains_the_tenant_chain_tables_and_keeps_every_row() {
     assert!(log.chain_verify(&tenant).unwrap().ok);
     assert_eq!(log.append(record(9)).unwrap().seq, 9);
     assert!(log.verify_chain().unwrap().ok);
+}
+
+/// A version 14 file (the current schema taken back before migration 15) is migrated to 15,
+/// which changes only the guards of the tenant tables and adds `tenant_audit_chain_id_idx`
+/// (multi-tenancy plan PR 5, part 5c): every row is kept, a tenant's rows written at version 14
+/// stay, its chain verifies, and its delete guard now asks for an anchor instead of refusing
+/// every delete.
+#[test]
+fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
+    use attenuo_audit::AuditChainsIn;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v14.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let tenant = attenuo_core::TenantId::parse("tenant-b").unwrap();
+    {
+        let log = SqliteAudit::open(&path).unwrap();
+        for i in 0..3 {
+            log.chain_append(&tenant, record(i), attenuo_audit::ChainOptions::default())
+                .unwrap();
+        }
+    }
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_prune_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+    }
+    let rows = dump(&path);
+    let objects_before = objects(&path);
+    let head_before = head(&path);
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, Some(14));
+    let objects_after = objects(&path);
+    assert_eq!(objects_after, current_objects());
+    let changed: Vec<&String> = objects_after
+        .iter()
+        .filter(|o| !objects_before.contains(o))
+        .chain(objects_before.iter().filter(|o| !objects_after.contains(o)))
+        .collect();
+    assert!(changed.iter().all(|o| o.contains("tenant_")), "{changed:?}");
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len());
+    assert_eq!(after["tenant_audit"].1.len(), 3);
+    assert_eq!(head(&path), head_before);
+    assert!(log.chain_verify(&tenant).unwrap().ok);
+    assert!(log.verify_chain().unwrap().ok);
+    let err = Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM tenant_audit WHERE tenant = 'tenant-b' AND seq = 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not covered by its tenant's prune anchor"),
+        "{err}"
+    );
 }
 
 /// Frames the WAL holds now, read on another connection.

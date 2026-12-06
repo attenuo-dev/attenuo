@@ -10,10 +10,12 @@
 //!
 //! How: the log's `on_created` hook runs after the commit that wrote the checkpoint was synced
 //! (SR-50) and calls [`SinkHandle::push`], which only queues. The queue is bounded
-//! (`queue_capacity`); when it is full the oldest queued checkpoint is dropped, because every
-//! later checkpoint covers the entries an earlier one does, and
-//! `attenuo_audit_sink_dropped_total` counts it. A prune's anchor is never dropped (see
-//! below). One background thread, with its own
+//! (`queue_capacity`); when it is full the oldest queued checkpoint that a later checkpoint of
+//! the same chain covers is dropped (a later checkpoint covers the entries an earlier one of
+//! its chain does, never another chain's), and `attenuo_audit_sink_dropped_total` counts it.
+//! A chain's newest queued checkpoint is never dropped, so with many chains the queue can
+//! hold more than its capacity: one checkpoint a chain at most beyond it. A prune's anchor is
+//! never dropped (see below). One background thread, with its own
 //! single-threaded Tokio runtime, delivers the queue in order. A failed delivery is retried
 //! with exponential backoff and full jitter between half and all of the delay (`initial_backoff_ms`
 //! doubling up to `max_backoff_seconds`) until it succeeds; it is never skipped, so a sink
@@ -89,6 +91,15 @@ impl Shipped {
         }
     }
 
+    /// The tenant whose chain this belongs to: `None` for the default chain (plan PR 5, part
+    /// 5c). A tenant's items go under a place of their own in the sink.
+    pub fn tenant(&self) -> Option<&str> {
+        match self {
+            Self::Checkpoint(c) => c.checkpoint.tenant.as_deref(),
+            Self::Anchor(a) => a.anchor.tenant.as_deref(),
+        }
+    }
+
     /// The checkpoint, when this is one.
     pub fn checkpoint(&self) -> Option<&ShippedCheckpoint> {
         match self {
@@ -122,6 +133,13 @@ pub trait QueueItem: Send + Sync + 'static {
     /// capacity. Default false.
     fn keep(&self) -> bool {
         false
+    }
+
+    /// The group whose later item covers this one: a full queue drops an item only in favour
+    /// of a later item (queued, or the one pushed) of the same group, so each group's newest
+    /// stays. Default: one group for every item, so the oldest goes.
+    fn group(&self) -> String {
+        String::new()
     }
 }
 
@@ -179,9 +197,13 @@ pub trait Settle<T>: Send + Sync + std::fmt::Debug {
 
 impl QueueItem for Shipped {
     fn log_id(&self) -> String {
-        match self {
+        let id = match self {
             Self::Checkpoint(c) => format!("checkpoint seq {}", c.checkpoint.seq),
             Self::Anchor(a) => format!("anchor through seq {}", a.anchor.through_seq),
+        };
+        match self.tenant() {
+            Some(t) => format!("{id} of tenant {t}"),
+            None => id,
         }
     }
 
@@ -189,6 +211,12 @@ impl QueueItem for Shipped {
     /// dropped (ADR-0015).
     fn keep(&self) -> bool {
         matches!(self, Self::Anchor(_))
+    }
+
+    /// A later checkpoint covers the entries of an earlier one of the same chain only: one
+    /// chain's checkpoints never push out another chain's newest.
+    fn group(&self) -> String {
+        self.tenant().unwrap_or_default().to_owned()
     }
 }
 
@@ -329,7 +357,8 @@ impl Jitter {
 /// Queue limits and timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkLimits {
-    /// Most items queued; pushing onto a full queue drops the oldest.
+    /// Most items queued; pushing onto a full queue drops the oldest that a later item of its
+    /// group covers ([`QueueItem::group`]).
     pub capacity: usize,
     /// Lag (or failing time) past which [`SinkStatus::degraded`] is set.
     pub max_lag: Duration,
@@ -469,8 +498,9 @@ impl<T> Clone for QueueHandle<T> {
 
 impl<T: QueueItem> QueueHandle<T> {
     /// Queue `item` for delivery. Never blocks on the network or on disk. When the queue is
-    /// full the oldest queued item that is not [kept](QueueItem::keep) is dropped and
-    /// counted.
+    /// full the oldest queued item that is not [kept](QueueItem::keep) and that a later item
+    /// of its [group](QueueItem::group) covers is dropped and counted; with none, the queue
+    /// grows past its capacity.
     pub fn push(&self, item: T) {
         let term = self
             .shared
@@ -488,7 +518,21 @@ impl<T: QueueItem> QueueHandle<T> {
         };
         let mut dropped = None;
         if st.queue.len() >= self.shared.limits.capacity {
-            let oldest = st.queue.iter().position(|q| !q.item.keep());
+            // The oldest item not kept that a later item of its group covers: walk from the
+            // newest, the pushed item first, noting the groups seen.
+            let mut seen = std::collections::HashSet::from([item.group()]);
+            let mut oldest = None;
+            for (i, q) in st.queue.iter().enumerate().rev() {
+                if q.item.keep() {
+                    continue;
+                }
+                let group = q.item.group();
+                if seen.contains(&group) {
+                    oldest = Some(i);
+                } else {
+                    seen.insert(group);
+                }
+            }
             if let Some(old) = oldest.and_then(|i| st.queue.remove(i)) {
                 self.shared.role.dropped(&self.shared.metrics);
                 tracing::error!(
@@ -656,7 +700,30 @@ pub struct SinkHandle {
     queue: QueueHandle<Shipped>,
     public_url: Option<String>,
     delivered_through: Arc<AtomicU64>,
+    tenants_delivered: Arc<TenantsDelivered>,
     anchors: Arc<AnchorTracking>,
+}
+
+/// The highest checkpoint seq delivered since start of each tenant chain other than the
+/// default (plan PR 5, part 5c): a tenant's prune waits for its own chain's checkpoints.
+#[derive(Debug, Default)]
+struct TenantsDelivered(Mutex<std::collections::BTreeMap<String, u64>>);
+
+impl TenantsDelivered {
+    fn note(&self, tenant: &str, seq: u64) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(tenant.to_string()).or_insert(0);
+        *n = (*n).max(seq);
+    }
+
+    fn of(&self, tenant: &str) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tenant)
+            .copied()
+            .filter(|n| *n > 0)
+    }
 }
 
 /// Told of each anchor the sink delivered ([`CheckpointSink::on_anchor_delivered`]).
@@ -671,14 +738,22 @@ struct AnchorTracking {
     on_delivered: std::sync::OnceLock<AnchorDelivered>,
 }
 
-/// Anchors by `through_seq`. An anchor is in at most one set, and moves from `pending` to
+/// Anchors by chain (`None` for the default chain) and `through_seq`. An anchor is in at most
+/// one set, and moves from `pending` to
 /// `delivered` in one step, so a push never finds it in neither while it is on its way: a
 /// repeated prune, or the prune's own hook after a repeat queued the anchor first, cannot
 /// ship it a second time. `delivered` holds one number per prune of this process's life.
 #[derive(Debug, Default)]
 struct AnchorSets {
-    pending: std::collections::BTreeSet<u64>,
-    delivered: std::collections::BTreeSet<u64>,
+    pending: std::collections::BTreeSet<AnchorKey>,
+    delivered: std::collections::BTreeSet<AnchorKey>,
+}
+
+/// An anchor's chain (`None` for the default chain) and `through_seq`.
+type AnchorKey = (Option<String>, u64);
+
+fn anchor_key(a: &Anchor) -> AnchorKey {
+    (a.tenant.clone(), a.through_seq)
 }
 
 impl std::fmt::Debug for AnchorTracking {
@@ -699,8 +774,8 @@ impl AnchorTracking {
     fn delivered(&self, a: &Anchor) {
         {
             let mut t = self.lock();
-            t.pending.remove(&a.through_seq);
-            t.delivered.insert(a.through_seq);
+            t.pending.remove(&anchor_key(a));
+            t.delivered.insert(anchor_key(a));
         }
         if let Some(f) = self.on_delivered.get() {
             f(a);
@@ -724,7 +799,8 @@ impl SinkHandle {
     pub fn push_anchor(&self, a: &Anchor) -> bool {
         let fresh = {
             let mut t = self.anchors.lock();
-            !t.delivered.contains(&a.through_seq) && t.pending.insert(a.through_seq)
+            let key = anchor_key(a);
+            !t.delivered.contains(&key) && t.pending.insert(key)
         };
         if fresh {
             self.queue.push(Shipped::Anchor(ShippedAnchor::new(
@@ -737,13 +813,22 @@ impl SinkHandle {
 
     /// The anchor through `through_seq` is queued and not yet delivered.
     pub fn anchor_pending(&self, through_seq: u64) -> bool {
-        self.anchors.lock().pending.contains(&through_seq)
+        self.anchors.lock().pending.contains(&(None, through_seq))
     }
 
     /// This process delivered the anchor through `through_seq`. A repeated prune that finds
     /// the delivery not recorded (`shipped_at` is null) records it rather than ship again.
     pub fn anchor_delivered(&self, through_seq: u64) -> bool {
-        self.anchors.lock().delivered.contains(&through_seq)
+        self.anchors.lock().delivered.contains(&(None, through_seq))
+    }
+
+    /// [`anchor_delivered`](Self::anchor_delivered) for the chain of `tenant` (`None`: the
+    /// default chain).
+    pub fn anchor_delivered_in(&self, tenant: Option<&str>, through_seq: u64) -> bool {
+        self.anchors
+            .lock()
+            .delivered
+            .contains(&(tenant.map(str::to_string), through_seq))
     }
 
     /// The highest checkpoint seq delivered since start; `None` before the first. The prune's
@@ -752,6 +837,16 @@ impl SinkHandle {
         match self.delivered_through.load(Ordering::Acquire) {
             0 => None,
             n => Some(n),
+        }
+    }
+
+    /// [`delivered_through`](Self::delivered_through) for the chain of `tenant` (`None`: the
+    /// default chain). A tenant's checkpoints never count for the default chain, nor the
+    /// default chain's for a tenant.
+    pub fn delivered_through_in(&self, tenant: Option<&str>) -> Option<u64> {
+        match tenant {
+            None => self.delivered_through(),
+            Some(t) => self.tenants_delivered.of(t),
         }
     }
 
@@ -779,6 +874,7 @@ pub struct CheckpointSink {
     public_url: Option<String>,
     kind: SinkKind,
     delivered_through: Arc<AtomicU64>,
+    tenants_delivered: Arc<TenantsDelivered>,
     anchors: Arc<AnchorTracking>,
     term: Arc<SinkTerm>,
     on_delivered: Arc<DeliveredHook>,
@@ -832,8 +928,8 @@ impl Settle<Shipped> for Arc<SinkTerm> {
             .filter(|s| match s {
                 // Delivered by this process already (its record may not be written): not again.
                 Shipped::Anchor(a) => {
-                    let seq = a.anchor.through_seq;
-                    !sets.delivered.contains(&seq) && sets.pending.insert(seq)
+                    let key = anchor_key(&a.anchor);
+                    !sets.delivered.contains(&key) && sets.pending.insert(key)
                 }
                 Shipped::Checkpoint(_) => true,
             })
@@ -846,6 +942,7 @@ impl Settle<Shipped> for Arc<SinkTerm> {
 struct Tracked {
     inner: Box<dyn Deliver>,
     delivered_through: Arc<AtomicU64>,
+    tenants_delivered: Arc<TenantsDelivered>,
     anchors: Arc<AnchorTracking>,
     on_delivered: Arc<DeliveredHook>,
 }
@@ -855,10 +952,13 @@ impl Deliver for Tracked {
     async fn deliver(&self, item: &Shipped) -> Result<(), String> {
         self.inner.deliver(item).await?;
         match item {
-            Shipped::Checkpoint(c) => {
-                self.delivered_through
-                    .fetch_max(c.checkpoint.seq, Ordering::AcqRel);
-            }
+            Shipped::Checkpoint(c) => match c.checkpoint.tenant.as_deref() {
+                None => {
+                    self.delivered_through
+                        .fetch_max(c.checkpoint.seq, Ordering::AcqRel);
+                }
+                Some(t) => self.tenants_delivered.note(t, c.checkpoint.seq),
+            },
             Shipped::Anchor(a) => self.anchors.delivered(&a.anchor),
         }
         if let Some(f) = self.on_delivered.0.get() {
@@ -917,11 +1017,13 @@ impl CheckpointSink {
         metrics: Arc<Metrics>,
     ) -> anyhow::Result<Self> {
         let delivered_through = Arc::new(AtomicU64::new(0));
+        let tenants_delivered = Arc::new(TenantsDelivered::default());
         let anchors = Arc::new(AnchorTracking::default());
         let on_delivered = Arc::new(DeliveredHook::default());
         let deliver = Box::new(Tracked {
             inner: deliver,
             delivered_through: delivered_through.clone(),
+            tenants_delivered: tenants_delivered.clone(),
             anchors: anchors.clone(),
             on_delivered: on_delivered.clone(),
         });
@@ -940,6 +1042,7 @@ impl CheckpointSink {
             public_url,
             kind: SinkKind::Webhook,
             delivered_through,
+            tenants_delivered,
             anchors,
             term,
             on_delivered,
@@ -971,6 +1074,7 @@ impl CheckpointSink {
             queue: self.queue.handle(),
             public_url: self.public_url.clone(),
             delivered_through: self.delivered_through.clone(),
+            tenants_delivered: self.tenants_delivered.clone(),
             anchors: self.anchors.clone(),
         }
     }
@@ -999,6 +1103,11 @@ impl CheckpointSink {
             0 => None,
             n => Some(n),
         }
+    }
+
+    /// [`SinkHandle::delivered_through_in`].
+    pub fn delivered_through_in(&self, tenant: Option<&str>) -> Option<u64> {
+        self.handle().delivered_through_in(tenant)
     }
 
     /// The configured kind (`webhook`, `file` or `s3`).
@@ -1414,7 +1523,7 @@ impl Deliver for WebhookDeliver {
             .client
             .post(&self.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        let mut req = match s {
+        let req = match s {
             Shipped::Checkpoint(c) => req
                 .header("x-attenuo-checkpoint-seq", c.checkpoint.seq.to_string())
                 .header("x-attenuo-checkpoint-sha256", &c.checkpoint_sha256),
@@ -1424,6 +1533,12 @@ impl Deliver for WebhookDeliver {
                     a.anchor.through_seq.to_string(),
                 )
                 .header("x-attenuo-anchor-sha256", &a.anchor_sha256),
+        };
+        // A tenant's item names its chain in a header too (the body names it already): the
+        // receiver keeps each chain apart. The default chain's requests are as before.
+        let mut req = match s.tenant() {
+            Some(t) => req.header("x-attenuo-tenant", t),
+            None => req,
         }
         .body(s.to_canonical_json());
         if let Some(t) = &self.bearer {
@@ -1440,10 +1555,29 @@ impl Deliver for WebhookDeliver {
     }
 }
 
-/// Append one JSON line per checkpoint and sync it.
+/// Append one JSON line per checkpoint and sync it. A tenant's items go to a file of the same
+/// name in a directory named after the tenant, next to the file: `<dir>/<tenant>/<name>`.
 #[derive(Debug)]
 pub struct FileDeliver {
     path: PathBuf,
+}
+
+impl FileDeliver {
+    /// The file the items of `tenant`'s chain go to (`None`: the default chain, the
+    /// configured file itself).
+    pub fn path_for(&self, tenant: Option<&str>) -> PathBuf {
+        match tenant {
+            None => self.path.clone(),
+            Some(t) => {
+                let dir = self
+                    .path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(""));
+                let name = self.path.file_name().unwrap_or_default();
+                dir.join(t).join(name)
+            }
+        }
+    }
 }
 
 impl FileDeliver {
@@ -1471,12 +1605,18 @@ fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 impl Deliver for FileDeliver {
     async fn deliver(&self, s: &Shipped) -> Result<(), String> {
         // Opened per line, so an operator's rotation (rename, new file) is picked up.
+        let path = self.path_for(s.tenant());
         let write = || -> std::io::Result<()> {
-            let mut f = open_append(&self.path)?;
+            if s.tenant().is_some() {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+            }
+            let mut f = open_append(&path)?;
             f.write_all(s.to_line().as_bytes())?;
             f.sync_data()
         };
-        write().map_err(|e| format!("{}: {e}", self.path.display()))
+        write().map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -1587,23 +1727,34 @@ impl S3Deliver {
     }
 
     /// The object key for `s`: `<prefix><seq>-<sha16>.json` for a checkpoint,
-    /// `<prefix>anchor-<through_seq>-<sha16>.json` for an anchor (seqs in 20 digits).
+    /// `<prefix>anchor-<through_seq>-<sha16>.json` for an anchor (seqs in 20 digits). A
+    /// tenant's items go under a prefix of their own, `<prefix><tenant>/` (plan PR 5, part
+    /// 5c); the default chain's keys are as before. A tenant name starts with a letter, so a
+    /// tenant's keys sort after every checkpoint key of the default chain.
     pub fn key(&self, s: &Shipped) -> String {
         let short = |h: &str| h[..16.min(h.len())].to_string();
+        let prefix = chain_prefix(&self.prefix, s.tenant());
         match s {
             Shipped::Checkpoint(c) => format!(
-                "{}{:020}-{}.json",
-                self.prefix,
+                "{prefix}{:020}-{}.json",
                 c.checkpoint.seq,
                 short(&c.checkpoint_sha256)
             ),
             Shipped::Anchor(a) => format!(
-                "{}anchor-{:020}-{}.json",
-                self.prefix,
+                "{prefix}anchor-{:020}-{}.json",
                 a.anchor.through_seq,
                 short(&a.anchor_sha256)
             ),
         }
+    }
+}
+
+/// The S3 prefix of a chain's objects: `prefix` for the default chain, `<prefix><tenant>/` for
+/// a tenant's.
+pub(crate) fn chain_prefix(prefix: &str, tenant: Option<&str>) -> String {
+    match tenant {
+        None => prefix.to_string(),
+        Some(t) => format!("{prefix}{t}/"),
     }
 }
 
@@ -2093,6 +2244,161 @@ mod tests {
         assert_eq!(h.delivered_through(), Some(31));
         assert_eq!(sink.delivered_through(), Some(31));
         sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Plan PR 5, part 5c: a tenant's checkpoints move only that tenant's progress, never the
+    /// default chain's (which the default prune's guard reads), nor another tenant's; an anchor
+    /// of a tenant is tracked apart from the default chain's anchor at the same seq.
+    #[test]
+    fn each_chain_has_its_own_progress_and_anchors() {
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let of = |t: &str, seq: u64| Checkpoint {
+            tenant: Some(t.into()),
+            ..cp(seq)
+        };
+        h.push(&cp(4));
+        h.push(&of("acme", 90));
+        h.push(&of("beta", 7));
+        assert!(h.push_anchor(&anchor(20)));
+        let tenant_anchor = Anchor {
+            tenant: Some("acme".into()),
+            ..anchor(20)
+        };
+        assert!(
+            h.push_anchor(&tenant_anchor),
+            "the default chain's anchor hid acme's"
+        );
+        wait_until(|| h.delivered() == 5);
+        assert_eq!(h.delivered_through(), Some(4));
+        assert_eq!(h.delivered_through_in(None), Some(4));
+        assert_eq!(h.delivered_through_in(Some("acme")), Some(90));
+        assert_eq!(sink.delivered_through_in(Some("beta")), Some(7));
+        assert_eq!(h.delivered_through_in(Some("other")), None);
+        assert!(h.anchor_delivered(20));
+        assert!(h.anchor_delivered_in(Some("acme"), 20));
+        assert!(!h.anchor_delivered_in(Some("beta"), 20));
+        assert!(
+            !h.push_anchor(&tenant_anchor),
+            "delivered: not queued again"
+        );
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Plan PR 5, part 5c: a full queue drops a checkpoint only in favour of a later one of
+    /// its own chain. A busy tenant pushes out its own older checkpoints, never the default
+    /// chain's only queued one; with only each chain's newest queued, the queue grows.
+    #[test]
+    fn a_full_queue_drops_a_checkpoint_only_for_a_later_one_of_its_chain() {
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let metrics = Metrics::new();
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(2, Duration::from_secs(3600)),
+            None,
+            metrics.clone(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let of = |t: &str, seq: u64| Checkpoint {
+            tenant: Some(t.into()),
+            ..cp(seq)
+        };
+        h.push(&cp(1));
+        // Seq 1 is in flight (failing); acme's 101 and the default chain's 2 fill the queue.
+        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
+        h.push(&of("acme", 101));
+        h.push(&cp(2));
+        // acme floods: each push drops acme's older one, never the default chain's 2.
+        for s in 102..=105 {
+            h.push(&of("acme", s));
+        }
+        assert_eq!(h.status().queued, 2);
+        assert!(metrics
+            .render()
+            .contains("attenuo_audit_sink_dropped_total 4\n"));
+        // beta's first checkpoint covers nothing queued: kept, past the capacity.
+        h.push(&of("beta", 7));
+        assert_eq!(h.status().queued, 3);
+        assert!(metrics
+            .render()
+            .contains("attenuo_audit_sink_dropped_total 4\n"));
+        fake.fail.store(false, Ordering::SeqCst);
+        wait_until(|| h.delivered() == 4);
+        assert_eq!(*fake.got.lock().unwrap(), vec![1, 2, 105, 7]);
+        assert_eq!(h.delivered_through_in(None), Some(2));
+        assert_eq!(h.delivered_through_in(Some("acme")), Some(105));
+        assert_eq!(h.delivered_through_in(Some("beta")), Some(7));
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Plan PR 5, part 5c: a tenant's items go under a place of their own: the S3 prefix
+    /// `<prefix><tenant>/`, the file `<dir>/<tenant>/<name>`; the default chain's are where
+    /// they were.
+    #[test]
+    fn a_tenants_items_go_to_a_place_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ckpt.jsonl");
+        let d = FileDeliver::new(path.clone()).unwrap();
+        assert_eq!(d.path_for(None), path);
+        assert_eq!(
+            d.path_for(Some("acme")),
+            dir.path().join("acme").join("ckpt.jsonl")
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mine = Checkpoint {
+            tenant: Some("acme".into()),
+            ..cp(5)
+        };
+        for c in [cp(4), mine.clone()] {
+            rt.block_on(d.deliver(&Shipped::Checkpoint(ShippedCheckpoint::new(&c, None))))
+                .unwrap();
+        }
+        let default =
+            attenuo_audit::parse_shipped(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            default.iter().map(|c| c.checkpoint.seq).collect::<Vec<_>>(),
+            [4]
+        );
+        let acme = attenuo_audit::parse_shipped(
+            &std::fs::read_to_string(d.path_for(Some("acme"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acme.len(), 1);
+        assert_eq!(acme[0].checkpoint, mine);
+        let s3 = S3Deliver::new(
+            "http://127.0.0.1:9000".into(),
+            "b".into(),
+            "us-east-1".into(),
+            "p/".into(),
+            example_creds(),
+            Duration::from_secs(1),
+            &[],
+        )
+        .unwrap();
+        assert!(s3
+            .key(&Shipped::Checkpoint(ShippedCheckpoint::new(&cp(5), None)))
+            .starts_with("p/00000000000000000005-"));
+        assert!(s3
+            .key(&Shipped::Checkpoint(ShippedCheckpoint::new(&mine, None)))
+            .starts_with("p/acme/00000000000000000005-"));
+        let tenant_anchor = Anchor {
+            tenant: Some("acme".into()),
+            ..anchor(20)
+        };
+        assert!(s3
+            .key(&Shipped::Anchor(ShippedAnchor::new(&tenant_anchor, None)))
+            .starts_with("p/acme/anchor-00000000000000000020-"));
     }
 
     /// An anchor this process delivered is not queued again: a repeated prune that read

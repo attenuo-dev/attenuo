@@ -634,3 +634,66 @@ fn a_cluster_change_commits_its_rows_with_its_record_or_none() {
     drop(change.abandon(attenuo_audit::AuditError::Storage("given up".into())));
     assert_eq!(rows(), (1, 1, 2));
 }
+
+/// A cluster change unit (no tenant) drains the default tenant's pending records before its
+/// own records, as at schema 14: `audit_pending` has row-level security from schema 15, so the
+/// unit drains in the default tenant's scope. The log runs as a member of the owner, which
+/// row-level security holds (a superuser would see the row either way).
+#[test]
+fn a_cluster_change_chains_the_default_pending_records_first() {
+    use attenuo_audit::{AuditSink, ChainOptions, PostgresAudit};
+    let Some(db) = Bare::new("a_cluster_change_chains_the_default_pending_records_first") else {
+        return;
+    };
+    let (lease, store) = led(&db, "a");
+    let mut config = db.config.clone();
+    config.session_role = Some(crate::row_security::owner_member_role(&db.admin).into());
+    let audit = std::sync::Arc::new(
+        PostgresAudit::open(&config, &lease.fence())
+            .unwrap()
+            .with_drain_interval(std::time::Duration::from_secs(3600)),
+    );
+    let first = audit.append(record(0)).unwrap();
+    let store = store.with_records(std::sync::Arc::clone(&audit));
+    let signer = issuer().detached_signer();
+    let change = store.begin_change().unwrap();
+    change.record_in_force(1, "{}", &signer).unwrap();
+    // A pending record of the default tenant, as a revocation leaves it, planted here so that
+    // no drain is woken for it.
+    let pending = record(5);
+    let json = attenuo_audit::canonical_record_json(&pending).replace('\'', "''");
+    db.sql(&format!(
+        "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+         VALUES ('default', '{}', '{json}', false, '2026-10-23T00:00:00Z')",
+        pending.id
+    ))
+    .unwrap();
+    let own = record(1);
+    change
+        .chain(
+            vec![own.clone()],
+            ChainOptions {
+                slack: false,
+                synced: false,
+            },
+        )
+        .unwrap();
+    change.commit().unwrap();
+    let ids: Vec<String> = audit
+        .range(1, 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.id.to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            first.record.id.to_string(),
+            pending.id.to_string(),
+            own.id.to_string()
+        ],
+        "the pending record goes first"
+    );
+    assert_eq!(db.value("SELECT count(*) FROM audit_pending"), 0);
+    assert!(audit.verify_chain().unwrap().ok);
+}
