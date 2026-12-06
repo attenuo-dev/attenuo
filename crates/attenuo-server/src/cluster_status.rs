@@ -1070,6 +1070,24 @@ pub(crate) fn record_reload<'a>(
     )
 }
 
+/// Whether a keys reload that drops a key is applied only with its record here, as
+/// [`record_reload`] applies the default tenant's: on a leader on Postgres serving a term.
+/// Elsewhere (SQLite, a node with no cluster store, a takeover's own reloads) a reload that
+/// passed its checks is applied even when its record cannot be written.
+pub(crate) fn drops_need_record(state: &AppState) -> bool {
+    #[cfg(feature = "postgres")]
+    if state.leadership.cluster_store().is_some()
+        && matches!(
+            crate::cluster::Scope::current(),
+            Some(crate::cluster::Scope::Term { .. })
+        )
+    {
+        return true;
+    }
+    let _ = state;
+    false
+}
+
 /// As [`record_reload`], for a reload whose new digests `edit` makes from those in memory
 /// (`label` names it in the log): the tenants reload replaces every tenant's digest.
 ///

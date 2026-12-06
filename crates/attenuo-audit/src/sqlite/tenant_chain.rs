@@ -986,14 +986,8 @@ impl AuditChainsIn for SqliteAudit {
         signer: Option<attenuo_token::DetachedSigner>,
     ) -> Result<Option<String>, AuditError> {
         tenant_chain(tenant)?;
-        if let (Some(c), Some(s)) = (&self.inner.checkpointing, &signer) {
-            // A key this store signed with: what it did not store itself is checked against
-            // these before it excuses a row of this process that is gone.
-            c.known
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(s.kid(), s.public_key());
-        }
+        // The store's set of known keys excuses a missing row of the default chain only, so a
+        // tenant's key never joins it: a tenant key must not vouch for the default chain.
         Ok(self.inner.chain_keys.set_signer_plain(tenant, signer))
     }
 
@@ -1023,6 +1017,24 @@ impl AuditChainsIn for SqliteAudit {
             &std::sync::Arc::new(crate::AuditLog::checkpoint_trust(self)),
         ))
         .clone()
+    }
+
+    fn chain_kids(&self) -> std::collections::BTreeSet<String> {
+        self.inner
+            .chain_keys
+            .given()
+            .iter()
+            .flat_map(|t| {
+                let trust = self.chain_trust(t);
+                let mut kids: Vec<String> = trust.kids().map(str::to_owned).collect();
+                kids.extend(self.inner.chain_keys.own_kid(t));
+                kids
+            })
+            .collect()
+    }
+
+    fn chains_own_keys_required(&self) -> bool {
+        self.inner.chain_keys.own_required()
     }
 
     fn chains_require_own_keys(&self) {

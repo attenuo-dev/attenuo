@@ -209,3 +209,80 @@ fn a_delivery_names_a_checkpoint_and_an_anchor_of_its_own_chain() {
     insert("checkpoint", cp.seq, &cp.head_hash, "acme").unwrap();
     insert("anchor", anchor.through_seq, &anchor.through_hash, "acme").unwrap();
 }
+
+/// Plan PR 7: the delivery rows of a tenant's chain are signed by the node's key, not by the
+/// tenant's (the node records what its sink delivered). A tenant's prune plan reads them under
+/// the node's trust, as its prune does: with acme under a key of its own, the plan sees what
+/// the sink delivered of acme's chain.
+#[test]
+fn a_tenant_prune_plan_reads_its_delivery_rows_under_the_node_key() {
+    let Some(db) = Bare::new("a_tenant_prune_plan_reads_its_delivery_rows_under_the_node_key")
+    else {
+        return;
+    };
+    let (node, own) = (issuer(), issuer());
+    let (mut lease, log) = led_log(&db, "sink-a", &node);
+    log.chains_require_own_keys();
+    let acme = t("acme");
+    let chain = ChainRef::of(&acme);
+    log.chain_set_signer(&acme, Some(own.detached_signer()))
+        .unwrap();
+    for i in 0..8 {
+        log.chain_append(&acme, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&acme).unwrap();
+    let cp = log
+        .chain_checkpoints_between(&acme, 1, 100)
+        .unwrap()
+        .last()
+        .expect("a checkpoint of acme")
+        .clone();
+    assert_eq!(cp.kid, own.key_id());
+    lease.tick().unwrap();
+    assert!(log
+        .record_delivery_in(&chain, DeliveryKind::Checkpoint, cp.seq, &cp.head_hash)
+        .unwrap());
+    let plan = log
+        .chain_retention(&acme)
+        .unwrap()
+        .prune_plan(
+            attenuo_audit::PlanBound::Through(cp.seq),
+            &attenuo_audit::PruneLimits {
+                sink: Some(attenuo_audit::SinkProgress {
+                    degraded: false,
+                    delivered_through: None,
+                }),
+                ..limits()
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.guards.sink_delivered_through, Some(cp.seq), "{plan:?}");
+    assert!(!plan.guards.sink_degraded, "{plan:?}");
+    // The anchor of a prune, once its delivery row is written, is shipped in the plan too.
+    let ra = log.chain_retention(&acme).unwrap();
+    ra.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    let anchor = ra.newest_anchor().unwrap().expect("acme's anchor").anchor;
+    lease.tick().unwrap();
+    assert!(log
+        .record_delivery_in(
+            &chain,
+            DeliveryKind::Anchor,
+            anchor.through_seq,
+            &anchor.through_hash
+        )
+        .unwrap());
+    let plan = ra
+        .prune_plan(
+            attenuo_audit::PlanBound::Through(cp.seq),
+            &attenuo_audit::PruneLimits {
+                sink: Some(attenuo_audit::SinkProgress {
+                    degraded: false,
+                    delivered_through: None,
+                }),
+                ..limits()
+            },
+        )
+        .unwrap();
+    assert!(!plan.guards.anchor_undelivered, "{plan:?}");
+}

@@ -347,6 +347,11 @@ impl Db {
         self.for_tenant(TenantId::parse(tenant).expect("a tenant name"))
     }
 
+    /// The default tenant's handles on the same database, whichever tenant this one is.
+    pub fn in_default(&self) -> Db {
+        self.for_tenant(TenantId::default_tenant())
+    }
+
     fn for_tenant(&self, tenant: TenantId) -> Db {
         bound(
             tenant,

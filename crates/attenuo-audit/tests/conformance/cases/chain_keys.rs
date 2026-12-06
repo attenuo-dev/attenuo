@@ -315,8 +315,118 @@ pub fn chain_keys_are_kept_per_chain(f: &dyn Factory) {
     assert_eq!(kids(&log.chain_trust(&c)), vec![more.key_id()], "{name}");
     assert_eq!(kids(&log.chain_trust(&a)), vec![own.key_id()], "{name}");
 
+    // Every key a chain given keys signs with or trusts, across the chains.
+    let mut all = vec![own.key_id(), more.key_id()];
+    all.sort();
+    assert_eq!(
+        log.chain_kids().into_iter().collect::<Vec<_>>(),
+        all,
+        "{name}"
+    );
+
     log.chains_require_own_keys();
     assert_eq!(log.chain_signer_kid(&b), None, "{name}");
     assert!(kids(&log.chain_trust(&b)).is_empty(), "{name}");
     assert_eq!(log.chain_signer_kid(&a), Some(own.key_id()), "{name}");
+}
+
+/// No key serves two chains: a tenant's handle refuses the store's signer and a key the
+/// store's chain trusts, as a signer or as a key to trust; the default handle refuses a key a
+/// tenant's chain signs with or trusts. Each refusal changes nothing.
+pub fn no_key_serves_two_chains(f: &dyn Factory) {
+    let (_switch, platform, db) = signed(f, 1000);
+    let raw = db.raw_audit();
+    let default = db.in_default();
+    let store = default.audit.as_ref().expect("a signed log");
+    let (_own_switch, own) = switched_issuer();
+    let (_trusted_switch, trusted) = switched_issuer();
+    let a = tenant("keys-a");
+    let name = f.name();
+    let handle = db.in_tenant("keys-a");
+    let scoped = handle.audit.as_ref().expect("a signed log");
+    let refused = |r: Result<(), AuditError>, what: &str| {
+        assert!(
+            matches!(r, Err(AuditError::KeyOfAnotherChain(_))),
+            "{name}: {what}: {r:?}"
+        );
+    };
+    assert!(raw.chain_kids().is_empty(), "{name}");
+    // Before own keys are required a chain never given keys is the store signer's by design;
+    // from then on no key serves two chains.
+    assert!(!raw.chains_own_keys_required(), "{name}");
+    raw.chains_require_own_keys();
+    assert!(raw.chains_own_keys_required(), "{name}");
+
+    // The store's signer, to a tenant's chain.
+    refused(
+        scoped
+            .set_checkpoint_signer(platform.detached_signer())
+            .map(drop),
+        "signer",
+    );
+    refused(
+        scoped
+            .prepare_checkpoint_signer(platform.detached_signer())
+            .map(drop),
+        "prepared signer",
+    );
+    refused(
+        scoped.plan_checkpoint_trust(&keys(&platform)).map(drop),
+        "planned trust",
+    );
+    refused(
+        scoped.listed_checkpoint_trust(&keys(&platform)).map(drop),
+        "listed trust",
+    );
+    refused(scoped.trust_checkpoint_keys(&keys(&platform)), "trust");
+    assert_eq!(raw.chain_signer_kid(&a), None, "{name}");
+    // A key the store's chain trusts, where the store keeps a trust of its own (Postgres).
+    store.trust_checkpoint_keys(&keys(&trusted)).unwrap();
+    if kids(&raw.checkpoint_trust()).contains(&trusted.key_id()) {
+        refused(
+            scoped.trust_checkpoint_keys(&keys(&trusted)),
+            "a trusted key",
+        );
+        refused(
+            scoped
+                .set_checkpoint_signer(trusted.detached_signer())
+                .map(drop),
+            "a trusted key as signer",
+        );
+    }
+
+    // A key of its own goes in; the store's chain cannot take it then.
+    scoped.set_checkpoint_signer(own.detached_signer()).unwrap();
+    assert!(raw.chain_kids().contains(&own.key_id()), "{name}");
+    refused(
+        store.set_checkpoint_signer(own.detached_signer()).map(drop),
+        "the tenant's key as the store's signer",
+    );
+    refused(
+        store
+            .prepare_checkpoint_signer(own.detached_signer())
+            .map(drop),
+        "the tenant's key prepared",
+    );
+    refused(
+        store.plan_checkpoint_trust(&keys(&own)).map(drop),
+        "the tenant's key planned",
+    );
+    refused(
+        store.listed_checkpoint_trust(&keys(&own)).map(drop),
+        "the tenant's key listed",
+    );
+    refused(
+        store.trust_checkpoint_keys(&keys(&own)),
+        "the tenant's key trusted",
+    );
+    assert_eq!(
+        raw.checkpoint_signer_kid(),
+        Some(platform.key_id()),
+        "{name}"
+    );
+    assert!(
+        !kids(&raw.checkpoint_trust()).contains(&own.key_id()),
+        "{name}"
+    );
 }

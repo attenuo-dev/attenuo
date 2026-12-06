@@ -772,7 +772,6 @@ impl AppState {
             &state.metrics,
             &crate::tenancy::keys::Keyring::new(),
             &tenants,
-            &changes,
         ));
         state
             .tenants

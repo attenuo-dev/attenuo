@@ -878,6 +878,24 @@ impl AuditChainsIn for PostgresAudit {
         self.inner.trust_of(tenant).state()
     }
 
+    fn chain_kids(&self) -> std::collections::BTreeSet<String> {
+        self.inner
+            .chain_keys
+            .given()
+            .iter()
+            .flat_map(|t| {
+                let trust = self.chain_trust(t);
+                let mut kids: Vec<String> = trust.kids().map(str::to_owned).collect();
+                kids.extend(self.inner.chain_keys.own_kid(t));
+                kids
+            })
+            .collect()
+    }
+
+    fn chains_own_keys_required(&self) -> bool {
+        self.inner.chain_keys.own_required()
+    }
+
     fn chains_require_own_keys(&self) {
         self.inner.chain_keys.require_own();
     }

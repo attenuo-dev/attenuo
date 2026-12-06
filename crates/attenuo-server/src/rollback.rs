@@ -327,7 +327,10 @@ impl FullCheck {
 
     /// The check of a registered tenant whose chain the database does not hold: a checkpoint
     /// of that chain in the sink that verifies means the chain was born and the database lost
-    /// it (a rollback); a sink that holds nothing for it passes.
+    /// it (a rollback); a sink that holds nothing for it passes. A checkpoint in the sink with
+    /// no key to judge it by (a tenant whose keys could not be read: its chain trusts nothing)
+    /// is not passed, whatever `required` says: it is the only evidence there is, and the node
+    /// cannot tell a lost chain from a forged checkpoint.
     fn judge_unborn(&self, chain: &ChainRef) -> Result<(), RollbackVerdict> {
         let tenant = chain.tenant().map(TenantId::as_str);
         let read = match &self.reference {
@@ -338,9 +341,15 @@ impl FullCheck {
             ),
             Some(r) => r.newest_in(tenant, 0),
         };
+        let keys = self.keys_for(chain);
         match read {
             Ok(None) => Ok(()),
-            Ok(Some(s)) => match self.keys_for(chain).verify_in(chain, &s.checkpoint) {
+            Ok(Some(s)) if keys.is_empty() => Err(RollbackVerdict::Unavailable(format!(
+                "the database holds no such chain, and the sink holds its checkpoint at seq {}, \
+                 but the node holds no key of the chain to judge it by",
+                s.checkpoint.seq
+            ))),
+            Ok(Some(s)) => match keys.verify_in(chain, &s.checkpoint) {
                 Ok(()) => Err(RollbackVerdict::Rollback(format!(
                     "the database holds no such chain, but the sink holds its checkpoint at \
                      seq {}: the database lost a chain that was attested outside it",

@@ -134,6 +134,47 @@ impl<S: ?Sized> TenantScoped<S> {
     }
 }
 
+impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
+    /// Refuse `kids`, keys about to be given to this handle's chain, when one is a key of
+    /// another chain of the store (ADR-0039 section 6; plan PR 7): for a tenant's chain, the
+    /// key that signs the store's own chain or a key that chain trusts; for the default chain,
+    /// a key a tenant's chain signs with or trusts ([`AuditChainsIn::chain_kids`]).
+    ///
+    /// Only once own keys are required ([`AuditChainsIn::chains_own_keys_required`], as the
+    /// server requires them of every store): before, a chain never given keys is the store
+    /// signer's and trusts the store's keys by design (the store tests of plan PR 5).
+    fn refuse_foreign_kids<'k>(
+        &self,
+        kids: impl IntoIterator<Item = &'k str>,
+    ) -> Result<(), AuditError> {
+        if !self.inner.chains_own_keys_required() {
+            return Ok(());
+        }
+        let (theirs, whose): (std::collections::BTreeSet<String>, &str) = match self.other_chain() {
+            Some(_) => {
+                let mut store: std::collections::BTreeSet<String> = self
+                    .inner
+                    .checkpoint_trust()
+                    .kids()
+                    .map(str::to_owned)
+                    .collect();
+                store.extend(self.inner.checkpoint_signer_kid());
+                (store, "the store's own chain")
+            }
+            None => (self.inner.chain_kids(), "a tenant's chain"),
+        };
+        for kid in kids {
+            if theirs.contains(kid) {
+                return Err(AuditError::KeyOfAnotherChain(format!(
+                    "the key `{kid}` given to the chain of tenant `{}` is a key of {whose}",
+                    self.tenant
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<S: std::fmt::Debug + ?Sized> std::fmt::Debug for TenantScoped<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantScoped")
@@ -633,6 +674,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<String, AuditError> {
+        self.refuse_foreign_kids([signer.kid().as_str()])?;
         match self.other_chain() {
             None => self.inner.set_checkpoint_signer(signer),
             Some(t) => {
@@ -656,6 +698,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<SignerSwap<'_>, AuditError> {
+        self.refuse_foreign_kids([signer.kid().as_str()])?;
         match self.other_chain() {
             None => self.inner.prepare_checkpoint_signer(signer),
             Some(t) => {
@@ -677,6 +720,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.refuse_foreign_kids(keys.kids())?;
         match self.other_chain() {
             None => self.inner.plan_checkpoint_trust(keys),
             Some(_) => Ok(crate::CheckpointTrust::of_keys(keys)),
@@ -688,6 +732,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.refuse_foreign_kids(keys.kids())?;
         match self.other_chain() {
             None => self.inner.listed_checkpoint_trust(keys),
             Some(_) => Ok(crate::CheckpointTrust::of_keys(keys)),
@@ -710,6 +755,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) -> Result<(), AuditError> {
+        self.refuse_foreign_kids(keys.kids())?;
         match self.other_chain() {
             None => self.inner.trust_checkpoint_keys(keys),
             Some(t) => {

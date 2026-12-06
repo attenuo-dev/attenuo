@@ -147,6 +147,8 @@ struct Flags {
     last_refused: Option<u64>,
     /// The chains of the tenants other than the default (ADR-0039 section 6, point 7).
     chains: ChainBook<PassError>,
+    /// Tests: the wait before a failed pass is tried again, in place of [`RETRY_EVERY`].
+    retry_every: Option<Duration>,
 }
 
 /// What a handle handed over to the signer: read in one piece before a snapshot starts.
@@ -210,9 +212,10 @@ impl SignerState {
         let f = self.flags();
         // A pass the leader fence refused is no fault of the signer: the node does not lead.
         let failed = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
+        // Nor is a chain with no key (plan PR 7): it fails closed on its own.
         let chain_failed = f
             .chains
-            .any_failed_but(|e| matches!(e, PassError::Fenced { .. }));
+            .any_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey));
         (
             failed || chain_failed || f.latched.is_some() || f.start_failed,
             f.latched,
@@ -259,6 +262,12 @@ impl SignerState {
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_chains_per_pass(&self, cap: usize) {
         self.flags().chains.set_cap(cap);
+    }
+
+    /// Tests: wait `every` before a failed pass is tried again.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_retry_every(&self, every: Duration) {
+        self.flags().retry_every = Some(every);
     }
 
     /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each
@@ -485,7 +494,7 @@ impl SignerState {
 
     fn next_pass(&self, failing: bool) -> bool {
         let mut f = self.flags();
-        let until = Instant::now() + RETRY_EVERY;
+        let until = Instant::now() + f.retry_every.unwrap_or(RETRY_EVERY);
         while !f.wake && !f.stop {
             if failing {
                 let left = until.saturating_duration_since(Instant::now());
@@ -818,7 +827,7 @@ impl Inner {
         let mut f = state.flags();
         let was_failing = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }))
             || f.chains
-                .any_failed_but(|e| matches!(e, PassError::Fenced { .. }));
+                .any_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey));
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
             Err((head, e)) => (head, Err(e)),
@@ -861,11 +870,14 @@ impl Inner {
         let mut f = state.flags();
         f.finished += 1;
         f.last = Some(result.clone());
-        let again = (chains.more && !chains.failed) || f.chains.has_waiters();
+        let again = f.chains.after_pass(pass, chains.more, |e| {
+            matches!(e, PassError::NoKey | PassError::Fenced { .. })
+        }) || f.chains.has_waiters();
         if again {
             // A chain was left out of this pass (the cap), or a caller waits on one it did not
-            // serve: the next pass at once. A pass that failed leaves the chains it left out
-            // to the retry, so that a signer that is down is not asked again at once.
+            // serve: the next pass at once. The chains whose pass failed rest until the round
+            // ends (`ChainBook::after_pass`), so a key that is down is not asked again at
+            // once and the chains after them in the round are not held back by it.
             f.wake = true;
         }
         drop(f);
@@ -1203,10 +1215,11 @@ impl Inner {
         let heads = match super::tenant_chain::list_chain_heads(&self.store) {
             Ok(h) => h,
             Err(e) => {
+                // The retry reads the chains again: nothing goes on at once.
                 return ChainsDone {
                     failed: refuse_wanted(PassError::of(e)),
-                    more: true,
-                }
+                    more: false,
+                };
             }
         };
         let may_owe: Vec<TenantId> = heads
@@ -1214,12 +1227,7 @@ impl Inner {
             .filter(|(t, head)| ask.may_owe(t, *head) && !keyless(t))
             .map(|(t, _)| t.clone())
             .collect();
-        let mut owed = may_owe.clone();
-        owed.extend(ask.wanted.iter().cloned());
-        owed.sort();
-        owed.dedup();
-        let chosen = ask.chosen(may_owe);
-        let more = owed.len() > chosen.len();
+        let (chosen, more) = ask.chosen(may_owe);
         let every = c.every;
         let mut results = Vec::with_capacity(chosen.len());
         let mut to_sign = Vec::with_capacity(chosen.len());

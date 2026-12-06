@@ -853,6 +853,14 @@ impl PostgresAudit {
         self
     }
 
+    /// Tests: wait `every` before a failed signer pass is tried again (one second otherwise).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_signer_retry_every(self, every: std::time::Duration) -> Self {
+        self.inner.signer.set_retry_every(every);
+        self
+    }
+
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
     #[doc(hidden)]
     pub fn gate_waits(&self) -> u64 {

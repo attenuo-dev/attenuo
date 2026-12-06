@@ -81,6 +81,10 @@ pub(crate) struct ChainBook<E> {
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
     /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
     cap: usize,
+    /// The chains whose pass failed while the round goes on at once for the chains a pass
+    /// left out (the cap): they wait for the retry, so a key that is down is not asked again
+    /// at once, and the chains left out are not held back by it.
+    resting: std::collections::BTreeSet<TenantId>,
 }
 
 impl<E> Default for ChainBook<E> {
@@ -93,6 +97,7 @@ impl<E> Default for ChainBook<E> {
             handed: BTreeMap::new(),
             served: BTreeMap::new(),
             cap: CHAINS_PER_PASS,
+            resting: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -113,6 +118,9 @@ pub(crate) struct PassAsk {
     pub(crate) ok: std::collections::BTreeSet<TenantId>,
     /// The cap of this pass.
     pub(crate) cap: usize,
+    /// The chains this pass leaves out: their last pass failed while the round goes on at
+    /// once ([`ChainBook::after_pass`]).
+    pub(crate) resting: std::collections::BTreeSet<TenantId>,
 }
 
 impl PassAsk {
@@ -129,6 +137,7 @@ impl PassAsk {
             cursor: self.cursor.clone(),
             ok: self.ok.clone(),
             cap: self.cap,
+            resting: self.resting.clone(),
         };
         (ask, dropped)
     }
@@ -142,16 +151,20 @@ impl PassAsk {
     }
 
     /// The chains this pass serves, in order, from the chains that owe a boundary
-    /// (`boundary_owed`) and those a caller waits on ([`round_robin`]).
+    /// (`boundary_owed`) and those a caller waits on ([`round_robin`]), the resting ones left
+    /// out; and whether it leaves out a chain that owes and is not resting (the cap).
     pub(crate) fn chosen(
         &self,
         boundary_owed: impl IntoIterator<Item = TenantId>,
-    ) -> Vec<TenantId> {
+    ) -> (Vec<TenantId>, bool) {
         let mut owed: Vec<TenantId> = boundary_owed.into_iter().collect();
         owed.extend(self.wanted.iter().cloned());
+        owed.retain(|t| !self.resting.contains(t));
         owed.sort();
         owed.dedup();
-        round_robin(&owed, self.cursor.as_ref(), self.cap)
+        let chosen = round_robin(&owed, self.cursor.as_ref(), self.cap);
+        let more = owed.len() > chosen.len();
+        (chosen, more)
     }
 }
 
@@ -201,7 +214,28 @@ impl<E: Clone> ChainBook<E> {
                 .map(|(t, _)| t.clone())
                 .collect(),
             cap: self.cap,
+            resting: self.resting.clone(),
         }
+    }
+
+    /// Pass `pass` ended, `more` when it left out a chain that owes (the cap): whether the
+    /// next pass runs at once. It does when `more`, and then the chains whose pass failed in
+    /// this pass (with an error `skip` does not pass over) rest until the round ends, so the
+    /// chains left out are served at once and the failed ones wait for the retry. A round
+    /// that ends lets every chain be served again.
+    pub(crate) fn after_pass(&mut self, pass: u64, more: bool, skip: impl Fn(&E) -> bool) -> bool {
+        if !more {
+            self.resting.clear();
+            return false;
+        }
+        let failed: Vec<TenantId> = self
+            .served
+            .iter()
+            .filter(|(_, (p, r))| *p == pass && r.as_ref().is_err_and(|e| !skip(e)))
+            .map(|(t, _)| t.clone())
+            .collect();
+        self.resting.extend(failed);
+        true
     }
 
     /// Pass `pass` served `tenant` with `result`; it read the chain's head at `head` when it
@@ -234,13 +268,7 @@ impl<E: Clone> ChainBook<E> {
             .map(|(_, r)| r.clone())
     }
 
-    /// Whether any chain's last pass failed.
-    pub(crate) fn any_failed(&self) -> bool {
-        self.served.values().any(|(_, r)| r.is_err())
-    }
-
     /// Whether any chain's last pass failed with an error `skip` does not pass over.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn any_failed_but(&self, skip: impl Fn(&E) -> bool) -> bool {
         self.served
             .values()
@@ -313,12 +341,43 @@ mod tests {
         let owed = [t("a"), t("b"), t("c")];
         let mut order = Vec::new();
         for pass in 1..=4 {
-            let chosen = b.begin(pass).chosen(owed.iter().cloned());
+            let (chosen, _) = b.begin(pass).chosen(owed.iter().cloned());
             assert_eq!(chosen.len(), 1);
             b.served(pass, &chosen[0], None, Ok(()));
             order.push(chosen[0].clone());
         }
         assert_eq!(order, [t("a"), t("b"), t("c"), t("a")]);
+    }
+
+    /// Plan PR 7: a chain whose pass fails while the cap left chains out rests until the
+    /// round ends: the next pass, at once, serves the chains left out and not it, and once the
+    /// round ends every chain is served again.
+    #[test]
+    fn a_failed_chain_rests_while_the_round_goes_on_at_once() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(1);
+        let owed = [t("a"), t("b")];
+        let (chosen, more) = b.begin(1).chosen(owed.iter().cloned());
+        assert_eq!((chosen.clone(), more), (vec![t("a")], true));
+        b.served(1, &t("a"), None, Err("down".into()));
+        assert!(
+            b.after_pass(1, more, |_| false),
+            "the round goes on at once"
+        );
+        let (chosen, more) = b.begin(2).chosen(owed.iter().cloned());
+        assert_eq!(
+            (chosen, more),
+            (vec![t("b")], false),
+            "a rests, b is served"
+        );
+        b.served(2, &t("b"), None, Ok(()));
+        assert!(!b.after_pass(2, more, |_| false), "the round ended");
+        let (chosen, _) = b.begin(3).chosen(owed.iter().cloned());
+        assert_eq!(chosen, [t("a")], "a is served again after the round");
+        // An error `skip` passes over does not rest.
+        b.served(3, &t("a"), None, Err("no key".into()));
+        assert!(b.after_pass(3, true, |e| e == "no key"));
+        assert!(b.begin(4).resting.is_empty());
     }
 
     /// The round starts past the key given, wraps, and takes at most `cap`.

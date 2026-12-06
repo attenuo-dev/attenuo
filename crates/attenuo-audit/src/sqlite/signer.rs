@@ -488,7 +488,9 @@ impl SignerState {
             failing: matches!(f.last, Some(Err(_)))
                 || f.latched.is_some()
                 || f.start_failed
-                || f.chains.any_failed(),
+                // A chain with no key is answered `NoKey`: it fails closed on its own and is
+                // no failure of the signer (plan PR 7).
+                || f.chains.any_failed_but(|e| matches!(e, PassError::NoKey)),
             failed_passes: f.failed_passes,
             refused_rows: f.refused_rows,
             latched_at: f.latched,
@@ -867,11 +869,18 @@ impl Inner {
                 more: false,
             }
         });
-        if (chains.more && !chains.failed) || state.flags().chains.has_waiters() {
+        let again = {
+            let mut f = state.flags();
+            f.chains
+                .after_pass(pass, chains.more, |e| matches!(e, PassError::NoKey))
+                || f.chains.has_waiters()
+        };
+        if again {
             // A chain was left out of this pass (the cap), or a caller waits on one this pass
-            // did not serve: the next pass at once. A pass that failed leaves the chains it
-            // left out to the retry, so that a signer that is down is not asked again at
-            // once; a caller waiting is still answered, within one round.
+            // did not serve: the next pass at once. The chains whose pass failed rest until
+            // the round ends (`ChainBook::after_pass`), so that a key that is down is not
+            // asked again at once and the chains after them are not held back by it; a caller
+            // waiting is still answered, within one round.
             state.wake();
         }
         match result {
@@ -967,12 +976,7 @@ impl Inner {
                 .filter(|(t, _, _)| !keyless(t))
                 .map(|(t, _, _)| t.clone())
                 .collect();
-            let mut owed: Vec<TenantId> = boundary.clone();
-            owed.extend(ask.wanted.iter().cloned());
-            owed.sort();
-            owed.dedup();
-            let chosen = ask.chosen(boundary);
-            let more = owed.len() > chosen.len();
+            let (chosen, more) = ask.chosen(boundary);
             let mut per = Vec::with_capacity(chosen.len());
             for t in chosen {
                 let chain = ChainRef::of(&t);
@@ -1018,7 +1022,11 @@ impl Inner {
                         .map(|t| (t.clone(), None, Err(e.clone())))
                         .collect(),
                 );
-                return ChainsDone { failed, more: true };
+                // The retry reads the chains again: nothing goes on at once.
+                return ChainsDone {
+                    failed,
+                    more: false,
+                };
             }
         };
         // A latch found on any chain stops every chain of this pass.

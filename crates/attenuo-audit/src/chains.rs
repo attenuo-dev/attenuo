@@ -253,6 +253,16 @@ pub trait AuditChainsIn: Send + Sync {
     /// given keys (own keys not required), nothing for a chain with no keys.
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust;
 
+    /// Every `kid` a tenant's chain that was given keys signs with or trusts (its own signer
+    /// is among what it trusts), across every tenant: the keys a key of the store's own chain
+    /// must not be ([`crate::TenantScoped`] refuses one). Empty when no chain was given keys.
+    fn chain_kids(&self) -> BTreeSet<String>;
+
+    /// Whether [`chains_require_own_keys`](Self::chains_require_own_keys) was called: then no
+    /// key serves two chains ([`crate::TenantScoped`] refuses one), where before a chain never
+    /// given keys was the store signer's and trusted the store's keys.
+    fn chains_own_keys_required(&self) -> bool;
+
     /// From now on, a tenant's chain that was never given keys has none
     /// ([`crate::chain_keys`]): the store's signer signs no tenant's chain and the store's keys
     /// count for none. The server requires this of every store it opens. It cannot be undone.

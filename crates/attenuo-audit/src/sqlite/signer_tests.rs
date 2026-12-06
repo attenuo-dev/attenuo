@@ -2527,6 +2527,51 @@ fn an_anchor_that_does_not_verify_does_not_excuse_a_missing_row() {
     assert!(is_latched_at(&r, 6), "{r:?}");
 }
 
+/// Plan PR 7: a tenant's key is no key of the default chain. A prune anchor of the default
+/// chain over a missing row, genuinely signed by a key that signs a tenant's chain of this
+/// store (a version 1 payload names no chain, so the signature itself verifies), does not
+/// excuse the row: the store latches.
+#[test]
+fn a_tenant_key_does_not_excuse_a_missing_row_of_the_default_chain() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer();
+    crate::chains::AuditChainsIn::chains_require_own_keys(&log);
+    let tenant_key = super::tests::issuer().detached_signer();
+    crate::chains::AuditChainsIn::chain_set_signer(
+        &log,
+        &attenuo_core::TenantId::parse("acme").unwrap(),
+        Some(tenant_key.clone()),
+    )
+    .unwrap();
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    delete_row(&log, 6);
+    let forged = crate::checkpoint::Anchor {
+        through_seq: 6,
+        through_hash: "cd".repeat(32),
+        prune_seq: 6,
+        prune_entry_hash: "cd".repeat(32),
+        previous_through_seq: None,
+        archive_sha256: None,
+        at: "2026-11-01T00:00:00Z".into(),
+        kid: tenant_key.kid(),
+        signature: String::new(),
+        tenant: None,
+    };
+    let signature = tenant_key
+        .sign(forged.context(), &forged.signing_payload())
+        .unwrap();
+    plant_anchor(&log, 6, &tenant_key.kid(), &signature);
+    let r = log
+        .checkpoint_signed(datetime!(2026-11-01 00:00 UTC))
+        .map(|_| ());
+    assert!(is_latched_at(&r, 6), "{r:?}");
+}
+
 /// Review 4 L-C: a genuine prune by another handle on the same file, through a row this
 /// handle handed over and never signed, is excused by its anchor: no false latch.
 #[test]

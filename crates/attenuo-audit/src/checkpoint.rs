@@ -599,6 +599,11 @@ impl CheckpointKeys {
         self.keys.is_empty()
     }
 
+    /// The `kid`s of these keys.
+    pub fn kids(&self) -> impl Iterator<Item = &str> {
+        self.keys.keys().map(String::as_str)
+    }
+
     /// Whether the set holds the key `kid`.
     pub fn contains(&self, kid: &str) -> bool {
         self.keys.contains_key(kid)

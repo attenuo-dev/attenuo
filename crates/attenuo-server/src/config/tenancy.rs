@@ -313,6 +313,23 @@ impl TenancySection {
             }
             (None, Some(v)) => {
                 check_key_prefix(&v.key_prefix)?;
+                // The platform's own Vault key is never a tenant's: `<key_prefix><tenant>` must
+                // not name it for any tenant there is or may be.
+                if let Some(rest) = platform
+                    .issuer
+                    .vault
+                    .as_ref()
+                    .and_then(|pv| pv.key.strip_prefix(v.key_prefix.as_str()))
+                {
+                    if attenuo_core::TenantId::parse(rest).is_ok_and(|t| !t.is_default()) {
+                        anyhow::bail!(
+                            "[tenancy.vault] key_prefix `{}` names the platform's own key \
+                             ([issuer.vault] key) as the key of tenant `{rest}`: a tenant signs \
+                             with a key of its own only",
+                            v.key_prefix
+                        );
+                    }
+                }
                 for (name, pin) in &v.tenants {
                     attenuo_core::TenantId::parse(name).map_err(|e| {
                         anyhow::anyhow!(
@@ -494,6 +511,46 @@ mod tests {
             tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),
         });
         s.check_enabled(&platform).unwrap();
+        // Version 0 is not a Vault key version.
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "ok_prefix-".into(),
+            tenants: [(
+                "acme".to_string(),
+                TenantVaultKey {
+                    key_version: crate::config::VaultKeyVersion::Number(0),
+                    expected_kids: vec!["k".into()],
+                },
+            )]
+            .into(),
+        });
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("key_version starts at 1"), "{e}");
+        // A prefix that names the platform's own Vault key as some tenant's is refused; one
+        // that names it as no tenant's is not.
+        let mut with_vault = platform.clone();
+        with_vault.issuer.vault = Some(
+            toml::from_str(
+                "address = \"https://vault.example:8200\"\nmount = \"transit\"\n\
+                 key = \"tenant-acme\"\nkey_version = 1\nexpected_kids = [\"p\"]\n\
+                 token_env = \"VAULT_TOKEN\"\n",
+            )
+            .unwrap(),
+        );
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "tenant-".into(),
+            ..TenancyVaultSection::default()
+        });
+        let e = s.check_enabled(&with_vault).unwrap_err().to_string();
+        assert!(e.contains("names the platform's own key"), "{e}");
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "tenants_".into(),
+            ..TenancyVaultSection::default()
+        });
+        s.check_enabled(&with_vault).unwrap();
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "ok_prefix-".into(),
+            tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),
+        });
         // The guard must be a file outside the tenants' directory.
         let guard = tmp.path().join("guard.cedar");
         std::fs::write(&guard, "").unwrap();

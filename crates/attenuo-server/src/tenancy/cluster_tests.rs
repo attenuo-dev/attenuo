@@ -98,6 +98,39 @@ impl Db {
     /// A node named `name` from the shared files, with tenancy on over the tenants directory
     /// (the config file itself has no `[tenancy]`: a real start refuses it).
     async fn node(&self, name: &str) -> Node {
+        self.node_in(
+            name,
+            TenancySection {
+                vault: Some(TenancyVaultSection {
+                    key_prefix: "tenant-".into(),
+                    ..TenancyVaultSection::default()
+                }),
+                ..TenancySection::default()
+            },
+        )
+        .await
+    }
+
+    /// The tenants' keys directory beside the tenants directory (made on first use).
+    fn keys(&self) -> std::path::PathBuf {
+        let keys = self.dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::canonicalize(keys).unwrap()
+    }
+
+    /// As [`node`](Self::node), the tenants' keys in files under [`keys`](Self::keys).
+    async fn node_with_key_files(&self, name: &str) -> Node {
+        self.node_in(
+            name,
+            TenancySection {
+                keys_directory: Some(self.keys()),
+                ..TenancySection::default()
+            },
+        )
+        .await
+    }
+
+    async fn node_in(&self, name: &str, keys: TenancySection) -> Node {
         let cfg = Config::load(&self.dir.path().join("attenuo.toml")).unwrap();
         let mut with = cfg.clone();
         with.server.public_url = Some("https://attenuo.example".into());
@@ -105,12 +138,8 @@ impl Db {
             enabled: true,
             directory: Some(self.tenants()),
             egress_allow: vec!["10.0.0.0/8".into()],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
             max_live_leases: Some(1000),
-            ..TenancySection::default()
+            ..keys
         });
         let mut leader = LeaderConfig::new(name);
         leader.ttl = Duration::from_millis(2_000);
@@ -300,5 +329,183 @@ async fn a_takeover_with_other_tenant_files_is_refused() {
             .display_name
             .as_deref(),
         Some("Acme Corp")
+    );
+}
+
+fn refuse(db: &Db, table: &str, when: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: refused'; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON {table} FOR EACH ROW \
+             WHEN ({when}) EXECUTE FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+fn unrefuse(db: &Db, table: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "DROP TRIGGER test_refuse ON {table}; DROP FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+/// A tenant's keys reload on the leader, as a request of the term it serves.
+async fn reload_in_term(
+    node: &Node,
+    tenant: &'static str,
+    opts: crate::tenancy::key_reload::TenantKeysReloadBody,
+) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            crate::tenancy::key_reload::reload_tenant_keys(
+                &state,
+                tenant,
+                crate::operators::AdminIdentity::legacy(),
+                opts,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+fn signing_kid(node: &Node, tenant: &str) -> String {
+    node.state()
+        .tenants()
+        .tenant_keys(tenant)
+        .unwrap()
+        .keys()
+        .unwrap()
+        .issuer
+        .key_id()
+}
+
+fn new_key() -> attenuo_token::Issuer {
+    attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.example/t/acme".into(),
+        audience: "https://attenuo.example/t/acme".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    })
+}
+
+/// On a leader on Postgres, a tenant's keys reload that drops a key is applied only with its
+/// record, as the default tenant's is: when the record cannot be written it is refused and
+/// nothing changes. One that drops no key is applied without its record, as everywhere. A key
+/// the store's chain trusts is refused to a tenant (`tenant_key_shared`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_keys_reload_that_drops_a_key_needs_its_record_on_postgres() {
+    let Some(db) =
+        Db::new("a_tenant_keys_reload_that_drops_a_key_needs_its_record_on_postgres").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let k0 = signing_kid(&a, "acme");
+    let dir = db.keys().join("acme");
+    let signing = dir.join(super::keys::SIGNING_FILE);
+    let prev = dir.join(super::keys::PREVIOUS_DIR);
+    let drop_both = || crate::tenancy::key_reload::TenantKeysReloadBody {
+        allow_drop_current: true,
+        allow_drop_audit_key: true,
+    };
+
+    // A new signing key, the old one dropped; its record refused: nothing changes.
+    let k1 = new_key();
+    let old_pem = std::fs::read(&signing).unwrap();
+    std::fs::write(&signing, k1.private_key_pem()).unwrap();
+    refuse(&db, "tenant_audit", "NEW.tool = 'admin.keys.reload'");
+    let e = reload_in_term(&a, "acme", drop_both()).await.unwrap_err();
+    assert_eq!(e.stable_code(), "admin_action_not_audited", "{e:?}");
+    assert_eq!(signing_kid(&a, "acme"), k0);
+
+    // Adding a key drops none: applied, unrecorded.
+    std::fs::write(&signing, &old_pem).unwrap();
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("1.pem"), k1.private_key_pem()).unwrap();
+    let answer = reload_in_term(&a, "acme", drop_both()).await.unwrap();
+    assert_eq!(answer["audit_id"], Value::Null, "{answer}");
+    assert_eq!(answer["added"], json!([k1.key_id()]), "{answer}");
+    unrefuse(&db, "tenant_audit");
+
+    // Recorded, the drop goes in.
+    std::fs::remove_file(prev.join("1.pem")).unwrap();
+    let answer = reload_in_term(&a, "acme", drop_both()).await.unwrap();
+    assert!(answer["audit_id"].is_string(), "{answer}");
+    assert_eq!(answer["removed"], json!([k1.key_id()]), "{answer}");
+
+    // A key the store's chain trusts (a retired platform key, say) is the platform's.
+    let k2 = new_key();
+    let state = Arc::clone(a.state());
+    let copy =
+        attenuo_token::Issuer::from_pem(new_key().config().clone(), &k2.private_key_pem()).unwrap();
+    let keys = crate::issuer_keys::IssuerKeys::new(copy)
+        .unwrap()
+        .checkpoint_keys
+        .clone();
+    let (term, epoch) = state.leadership.serving().unwrap();
+    crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), async {
+        let state = Arc::clone(&state);
+        state
+            .blocking(move |s| s.unscoped_audit().trust_checkpoint_keys(&keys))
+            .await
+    })
+    .await
+    .unwrap();
+    std::fs::write(&signing, k2.private_key_pem()).unwrap();
+    let e = reload_in_term(&a, "acme", drop_both()).await.unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_key_shared", "{e:?}");
+    assert_eq!(signing_kid(&a, "acme"), k0);
+}
+
+/// A takeover reads every tenant's keys again after its tenants reload, and fails closed: a
+/// tenant whose key files changed on this node's disk since it started serves with the new
+/// ones, and a tenant whose key cannot be read has no keys (its chain no signer), not the keys
+/// it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_reads_every_tenants_keys_again() {
+    let Some(db) = Db::new("a_takeover_reads_every_tenants_keys_again").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let k0 = signing_kid(&b, "acme");
+    assert_eq!(k0, signing_kid(&a, "acme"), "one key file, read by both");
+
+    // acme's key rotates on disk; beta's cannot be read any more.
+    let k1 = new_key();
+    let acme = db.keys().join("acme");
+    std::fs::write(acme.join(super::keys::SIGNING_FILE), k1.private_key_pem()).unwrap();
+    let beta = db.keys().join("beta");
+    std::fs::remove_dir_all(&beta).unwrap();
+    std::fs::write(&beta, b"not a directory").unwrap();
+    assert_eq!(signing_kid(&b, "acme"), k0, "a standby reads nothing yet");
+
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(signing_kid(&b, "acme"), k1.key_id());
+    let entry = b.state().tenants().tenant_keys("beta").unwrap();
+    assert_eq!(entry.keys().unwrap_err().code(), "key_file_unreadable");
+    let tb = attenuo_core::TenantId::parse("beta").unwrap();
+    assert_eq!(b.state().unscoped_audit().chain_signer_kid(&tb), None);
+    let ta = attenuo_core::TenantId::parse("acme").unwrap();
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&ta),
+        Some(k1.key_id())
     );
 }

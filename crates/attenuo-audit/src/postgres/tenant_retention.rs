@@ -194,12 +194,15 @@ impl PgTenantRetention<'_> {
             let cutoff = age_cutoff(limits);
             let live = live_run_seq(tx, t)?;
             let delivery_sink = inner.delivery_sink.as_deref();
+            // Delivery rows are signed by the node's key (it records what its sink delivered),
+            // so they verify under the store's trust, as in the prune itself (plan PR 7).
+            let node = &*inner.trust;
             let durable =
-                super::deliveries::durable_limits_in(tx, keys, chain, delivery_sink, limits)?;
+                super::deliveries::durable_limits_in(tx, node, chain, delivery_sink, limits)?;
             let sink = durable.sink;
             let mut anchor = anchor;
             if let (Some(id), Some(a)) = (delivery_sink, anchor.as_mut()) {
-                super::deliveries::mark_shipped_in(tx, keys, chain, id, a)?;
+                super::deliveries::mark_shipped_in(tx, node, chain, id, a)?;
             }
             let anchor_undelivered =
                 sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());

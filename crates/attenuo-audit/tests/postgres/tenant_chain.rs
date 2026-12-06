@@ -607,3 +607,117 @@ fn a_flood_in_one_chain_does_not_hold_back_anothers_checkpoint() {
     assert_eq!(cps.iter().map(|c| c.seq).collect::<Vec<_>>(), [2]);
     assert!(log.chain_verify_signed(&a, &keys(&issuer)).unwrap().ok);
 }
+
+/// Plan PR 7: in one pass of the signer, a tenant's key that fails holds back only the chains
+/// that key signs. Own keys required, two chains a pass: A's key goes down once A owes a
+/// checkpoint, D (another key) owes one too, and both are served in one pass, A first. D's
+/// head is signed by D's key, and A is answered with its signer's error.
+#[test]
+fn a_failing_key_holds_back_only_its_own_chains_in_a_pass() {
+    let Some(schema) = ready("a_failing_key_holds_back_only_its_own_chains_in_a_pass") else {
+        return;
+    };
+    let platform = issuer();
+    let log = signed(&schema, &platform, 3).with_chains_per_pass(2);
+    log.chains_require_own_keys();
+    let (switch, own_a) = crate::audit::switched_issuer();
+    let own_d = issuer();
+    let (a, d) = (t("a-down"), t("d-good"));
+    log.chain_set_signer(&a, Some(own_a.detached_signer()))
+        .unwrap();
+    log.chain_set_signer(&d, Some(own_d.detached_signer()))
+        .unwrap();
+    // Below the boundary: no pass is asked for yet.
+    for i in 0..2 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        log.chain_append(&d, record(i), PLAIN).unwrap();
+    }
+    switch.set_down(true);
+    // One pass for both heads, A first in the round.
+    let r = log.chains_checkpoint_if_new(now());
+    assert!(matches!(r, Err(AuditError::Signer(_))), "{r:?}");
+    let cp = log
+        .chain_checkpoint_covering(&d, 2)
+        .unwrap()
+        .expect("D's head is checkpointed in the same pass");
+    assert_eq!((cp.seq, cp.kid), (2, own_d.key_id()));
+    assert!(log.chain_checkpoint_covering(&a, 2).unwrap().is_none());
+    switch.set_down(false);
+}
+
+/// Plan PR 7: a chain whose pass fails does not hold back the chains the cap left out of that
+/// pass: the round goes on at once for them, and the failed chain waits for the retry. One
+/// chain a pass, the retry an hour away: A's key is down, A and D both owe a boundary (written
+/// by another handle, so no pass is asked for), and one pass serves A first. D's boundary is
+/// signed by the next pass, at once, not at the retry.
+#[test]
+fn a_failed_chain_does_not_hold_back_the_chains_the_cap_left_out() {
+    let Some(schema) = ready("a_failed_chain_does_not_hold_back_the_chains_the_cap_left_out")
+    else {
+        return;
+    };
+    let platform = issuer();
+    let log = signed(&schema, &platform, 3)
+        .with_chains_per_pass(1)
+        .with_signer_retry_every(std::time::Duration::from_secs(3600));
+    log.chains_require_own_keys();
+    let (switch, own_a) = crate::audit::switched_issuer();
+    let own_d = issuer();
+    let (a, d) = (t("a-down"), t("d-good"));
+    log.chain_set_signer(&a, Some(own_a.detached_signer()))
+        .unwrap();
+    log.chain_set_signer(&d, Some(own_d.detached_signer()))
+        .unwrap();
+    // The signer's thread runs, and its passes so far had no tenant chain to serve.
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    // Another handle writes both chains past a boundary: it asks this handle for nothing.
+    let writer = crate::audit::log(&schema);
+    switch.set_down(true);
+    for i in 0..3 {
+        writer.chain_append(&a, record(i), PLAIN).unwrap();
+        writer.chain_append(&d, record(i), PLAIN).unwrap();
+    }
+    // One pass: the default chain's head, then A (first in the round, its key down).
+    log.append(record(1)).unwrap();
+    let _ = log.checkpoint_signed(now());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let cp = loop {
+        if let Some(cp) = log.chain_checkpoint_covering(&d, 3).unwrap() {
+            break cp;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "D's boundary waits for the retry of A's failed pass"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!((cp.seq, cp.kid), (3, own_d.key_id()));
+    assert!(log.chain_checkpoint_covering(&a, 3).unwrap().is_none());
+    switch.set_down(false);
+}
+
+/// Plan PR 7: a chain with no key fails closed on its own and is no failure of the signer:
+/// its waiters are answered `NoCheckpointSigner`, and the signer is not reported failing.
+#[test]
+fn a_keyless_chain_does_not_make_the_signer_failing() {
+    let Some(schema) = ready("a_keyless_chain_does_not_make_the_signer_failing") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    log.chains_require_own_keys();
+    let (keyless, own) = (t("keyless"), t("owned"));
+    log.chain_set_signer(&own, Some(issuer().detached_signer()))
+        .unwrap();
+    for i in 0..3 {
+        log.chain_append(&own, record(i), PLAIN).unwrap();
+        log.chain_append(&keyless, record(i), PLAIN).unwrap();
+    }
+    let r = log.chain_settle_checkpoints(&keyless);
+    assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+    log.chain_settle_checkpoints(&own).unwrap();
+    assert!(
+        !log.signer_state().0,
+        "a keyless chain is no failure of the signer"
+    );
+}

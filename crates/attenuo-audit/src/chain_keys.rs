@@ -228,6 +228,16 @@ impl<T: Default> ChainKeys<T> {
             .map(|k| Arc::clone(&k.trust))
     }
 
+    /// The tenants whose chain was given keys (a signer, none, or a trust).
+    pub(crate) fn given(&self) -> Vec<TenantId> {
+        self.chains
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// The `kid` of the chain's own key, `None` when it has none (or was never given keys).
     pub(crate) fn own_kid(&self, tenant: &TenantId) -> Option<String> {
         self.chains

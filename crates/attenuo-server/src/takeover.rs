@@ -7,7 +7,9 @@
 //! Each reload runs as its route would, with its audit record, as the operator
 //! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
 //! `[[agents]]` and `[[peps]]` (with their CRLs), the `[server.tls]` certificate, and, with
-//! `[tenancy]` on, the tenants directory (`POST /admin/tenants/reload`). The
+//! `[tenancy]` on, the tenants directory (`POST /admin/tenants/reload`) and then every
+//! tenant's keys, read again and failing closed
+//! (`tenancy::key_reload::reread_for_takeover`). The
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
 //! after, are signed with the key the file names, and so that the node trusts the keys the
 //! file lists (current and previous), and no others (a key the file dropped vouches only for
@@ -244,6 +246,9 @@ impl InForce {
             };
         let tenant = state.tenants().default_tenant();
         let mut replaced = None;
+        // The keys of the platform and the tenants go back under the keyring lock, as every
+        // change of them is made.
+        let _keyring = state.tenants().lock_keyring();
         let put_back = state.leadership.put_back_memory(|c| {
             tenant.pipeline.policy().swap(self.policy, c);
             tenant.loaded_policies.replace(c, self.loaded);
@@ -335,6 +340,12 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
         outcome(
             "tenants",
             crate::tenancy::admin::reload_tenants(State(state.clone()), Extension(who())).await,
+        )?;
+        // Then every tenant's keys, read again and failing closed: the tenants reload keeps
+        // the keys a tenant had, and only this re-read makes them the ones on this node's disk.
+        outcome(
+            "tenant keys",
+            crate::tenancy::key_reload::reread_for_takeover(state).await,
         )?;
     }
     tracing::info!("takeover reload: every file set is the one on disk");

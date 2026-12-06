@@ -6738,4 +6738,20 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         .await,
         Ok(None)
     );
+    // Beta is registered with no key (its key could not be read: its chain trusts nothing),
+    // and the sink holds a checkpoint of its chain: there is no key to judge it by, so the
+    // check cannot pass, required or not.
+    let beta = TenantId::parse("beta").unwrap();
+    for required in [true, false] {
+        let out = check(
+            vec![("beta", signed_for("beta", 2))],
+            vec![beta.clone()],
+            required,
+        )
+        .await;
+        let Err(RollbackVerdict::Unavailable(why)) = out else {
+            panic!("required {required}: {out:?}");
+        };
+        assert!(why.contains("no key of the chain"), "{why}");
+    }
 }

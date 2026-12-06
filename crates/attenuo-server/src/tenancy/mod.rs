@@ -52,7 +52,16 @@ pub struct Tenancy {
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
+    /// checked the key, right before it takes the keyring lock, so a test can make another
+    /// reload run in between.
+    #[cfg(test)]
+    pub(crate) before_keyring_lock: std::sync::Mutex<Option<TestHook>>,
 }
+
+/// Tests: a hook of [`Tenancy::before_keyring_lock`].
+#[cfg(test)]
+pub(crate) type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for Tenancy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,6 +94,8 @@ impl Tenancy {
             caps: section.caps(config)?,
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            before_keyring_lock: std::sync::Mutex::new(None),
         }))
     }
 
@@ -108,24 +119,16 @@ impl Tenancy {
         &self.platform
     }
 
-    /// The keyring for `next`, a snapshot of the tenants about to be put in force from
-    /// `old_keys` ([`keys::next_keyring`]): the tenants `changes` names as added, changed or
-    /// disabled read their keys again. Blocking.
+    /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
+    /// `old_keys` ([`keys::next_keyring`]): a tenant with an entry keeps it, an enabled tenant
+    /// with none gets its first keys, and a disabled or removed tenant has none. Blocking.
     pub(crate) fn keyring_for(
         &self,
         platform_kids: &std::collections::BTreeSet<String>,
         metrics: &Arc<crate::metrics::Metrics>,
         old_keys: &keys::Keyring,
         next: &Tenants,
-        changes: &Changes,
     ) -> keys::Keyring {
-        let changed: std::collections::BTreeSet<String> = changes
-            .added
-            .iter()
-            .chain(&changes.changed)
-            .chain(&changes.disabled)
-            .cloned()
-            .collect();
         keys::next_keyring(
             &self.keys,
             &self.platform,
@@ -133,7 +136,6 @@ impl Tenancy {
             metrics,
             old_keys,
             next,
-            &changed,
         )
     }
 

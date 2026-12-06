@@ -73,7 +73,9 @@ pub struct KeysReloadBody {
 /// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read, holds no Ed25519
-/// key of the kind wanted, or holds the same key as another; 422 `keys_reload_drops_current`
+/// key of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
+/// that is a tenant's (with tenancy on; checked under the keyring lock); 404 `tenant_unknown`
+/// for a tenant other than the default; 422 `keys_reload_drops_current`
 /// without `allow_drop_current`; 422 `keys_reload_drops_audit_key` without
 /// `allow_drop_audit_key`; 500 `server_error` when the file cannot be compared with the config
 /// in force (not expected). The 422s are audited as a `deny`; the 400, 409 and 500s are not.
@@ -83,6 +85,7 @@ pub async fn reload_keys(
     Extension(who): Extension<AdminIdentity>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
+    platform_tenant_only(tenant.id())?;
     let opts: KeysReloadBody = if body.is_empty() {
         KeysReloadBody::default()
     } else {
@@ -380,9 +383,27 @@ pub async fn reload_keys(
     );
     let restart = restart_needed.clone();
     let in_tenant = tenant.clone();
-    let (audit_signing_kid, audit_id) = tenant
+    let new_kid_set: BTreeSet<String> = new_kids.iter().cloned().collect();
+    let who_refused = who.clone();
+    let shared_args = kid_args();
+    let done = tenant
         .blocking(&state, move |state, tenant| {
             let _reloading = reloading;
+            // From the check below to the swaps, under the keyring lock: no tenant's keys
+            // reload can put one of these keys in force meanwhile, nor this reload one of a
+            // tenant's.
+            let (_keyring, clash) =
+                crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
+            if let Some((tenant, kid)) = clash {
+                return Ok(Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tenant_key_shared",
+                    format!(
+                        "the key `{kid}` is a key of tenant `{tenant}`: the platform signs and \
+                         verifies with keys of its own only; {unchanged}"
+                    ),
+                )));
+            }
             // What the swaps wait for or read is done first, with no lock of the leadership
             // held: the signer swap waits for a checkpoint or prune transaction that holds
             // the key (and holds the next ones off until it is committed or dropped), and the
@@ -481,9 +502,25 @@ pub async fn reload_keys(
                 "issuer keys reloaded"
             );
             let kid = tenant.stores.audit.checkpoint_signer_kid();
-            Ok::<_, ApiError>((kid, audit_id))
+            Ok::<_, ApiError>(Ok((kid, audit_id)))
         })
         .await?;
+    let (audit_signing_kid, audit_id) = match done {
+        Ok(done) => done,
+        Err(refusal) => {
+            return Err(audited_refusal_with(
+                &state,
+                &tenant,
+                who_refused,
+                TOOL,
+                &path,
+                shared_args,
+                refusal,
+                now,
+            )
+            .await);
+        }
+    };
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -497,6 +534,21 @@ pub async fn reload_keys(
         "warnings": warnings,
         "audit_id": audit_id,
     })))
+}
+
+/// `Ok` for the default tenant, whose keys this reload reads from the config file; for any
+/// other, `404 tenant_unknown`: a tenant's keys reload is its own
+/// ([`crate::tenancy::key_reload::reload_tenant_keys`]) and reads no config file.
+pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<(), ApiError> {
+    if tenant.is_default() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "tenant_unknown",
+        "this reload is the platform's (the default tenant's); a tenant's keys are reloaded by \
+         its own keys reload",
+    ))
 }
 
 /// Where a reload takes the signing key from.

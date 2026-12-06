@@ -259,6 +259,23 @@ impl AuditChainsIn for MemoryAudit {
         .clone()
     }
 
+    fn chain_kids(&self) -> std::collections::BTreeSet<String> {
+        self.keys
+            .given()
+            .iter()
+            .flat_map(|t| {
+                let trust = self.chain_trust(t);
+                let mut kids: Vec<String> = trust.kids().map(str::to_owned).collect();
+                kids.extend(self.keys.own_kid(t));
+                kids
+            })
+            .collect()
+    }
+
+    fn chains_own_keys_required(&self) -> bool {
+        self.keys.own_required()
+    }
+
     fn chains_require_own_keys(&self) {
         self.keys.require_own();
     }

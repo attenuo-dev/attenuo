@@ -310,6 +310,12 @@ pub struct TenantRegistry {
     /// [`crate::tenancy::keys`]): kept across reloads of the tenants, so a tenant's key is
     /// read once and swapped only by its own keys reload or a change of its files.
     keyring: InForce<crate::tenancy::keys::Keyring>,
+    /// Held by everything that changes the keys of a tenant or of the platform (a tenants
+    /// reload, a tenant's keys reload, the default tenant's keys reload, a takeover's re-read
+    /// and its put-back) from its last check to its swap: a key is checked against the keys of
+    /// every other owner as they are when it goes in force, never against ones that change
+    /// meanwhile. The order is: the reload's own lock, then this one, then the leadership's.
+    keyring_lock: std::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -332,7 +338,15 @@ impl TenantRegistry {
             default: Arc::new(default),
             others: InForce::new(Arc::new(Tenants::default())),
             keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
+            keyring_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
+    pub(crate) fn lock_keyring(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.keyring_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The keys of the tenant `name` (a tenant other than the default): its issuer URL and its

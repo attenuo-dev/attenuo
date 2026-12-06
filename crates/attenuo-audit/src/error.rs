@@ -277,6 +277,13 @@ pub enum AuditError {
     /// cannot be turned on yet, so no server reaches this from a request.
     #[error("audit chain: {0}")]
     ChainNotServed(String),
+    /// A key given to one audit chain of the store is a key of another: a tenant's chain
+    /// given the store's signer or a key the store's chain trusts, or the store's chain given
+    /// a key a tenant's chain signs with or trusts (ADR-0039 section 6; multi-tenancy plan
+    /// PR 7). Nothing changed. The server refuses such a key before it reaches the store
+    /// (`tenant_key_shared`), so this is a fault, never an answer for a client.
+    #[error("audit chain key: {0}")]
+    KeyOfAnotherChain(String),
 }
 
 impl AuditError {
