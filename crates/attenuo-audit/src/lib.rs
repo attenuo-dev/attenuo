@@ -31,6 +31,7 @@ pub mod budget;
 pub mod chain;
 mod chain_book;
 mod chain_engine;
+pub mod chain_keys;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;

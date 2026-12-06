@@ -39,6 +39,7 @@ const PAGE: &str = "docs/reference/config.md";
 const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("policy.catalog", Some("<server>")),
     ("policy.catalog.*", Some("<tool>")),
+    ("tenancy.vault.tenants", Some("<tenant>")),
     ("policy.catalog.*.*.inputs", None),
     ("policy.user_attributes", None),
     ("telemetry.resource_attributes", None),
@@ -316,6 +317,10 @@ max_policy_bytes = 1048576
 
 [tenancy.vault]
 key_prefix = "tenant-"
+
+[tenancy.vault.tenants.acme]
+key_version = 2
+expected_kids = ["acme-v1", "acme-v2"]
 "#;
 
 fn page() -> String {

@@ -230,6 +230,15 @@ macro_rules! with_cases {
             chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
+            // The keys of the tenants' chains (multi-tenancy plan PR 7).
+            chain_keys_are_kept_per_chain => cases::chain_keys::chain_keys_are_kept_per_chain, [];
+            chain_keys_a_chain_given_its_own_key_is_signed_by_it_alone => cases::chain_keys::a_chain_given_its_own_key_is_signed_by_it_alone, [SignedLog];
+            chain_keys_a_store_signed_checkpoint_stops_counting_under_own_keys => cases::chain_keys::a_store_signed_checkpoint_stops_counting_under_own_keys, [SignedLog];
+            chain_keys_own_keys_required_leave_a_keyless_chain_unsigned => cases::chain_keys::own_keys_required_leave_a_keyless_chain_unsigned, [SignedLog];
+            chain_keys_a_tenant_handle_changes_only_its_own_chain => cases::chain_keys::a_tenant_handle_changes_only_its_own_chain, [SignedLog];
+            chain_keys_no_key_serves_two_chains => cases::chain_keys::no_key_serves_two_chains, [SignedLog];
+            chain_keys_a_tenant_chain_refuses_a_key_of_another_tenant_chain => cases::chain_keys::a_tenant_chain_refuses_a_key_of_another_tenant_chain, [];
+            chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];
             chains_a_tenants_reads_never_yield_another_chains_row => cases::chains::a_tenants_reads_never_yield_another_chains_row, [];
             chains_a_tenants_reads_start_at_its_anchor => cases::chains::a_tenants_reads_start_at_its_anchor, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).

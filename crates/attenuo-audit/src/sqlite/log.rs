@@ -446,6 +446,10 @@ pub(super) struct Inner {
     /// Shared with the WAL checkpointer, which holds it briefly to pause appends.
     pub(super) conn: Arc<Mutex<Connection>>,
     pub(super) checkpointing: Option<Checkpointing>,
+    /// The keys of the tenants' chains (plan PR 7, [`crate::chain_keys`]): which key signs
+    /// each, and what it trusts. A transaction that stores a checkpoint or anchor of a
+    /// tenant's chain holds them from its `kid` check to its commit.
+    pub(super) chain_keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
     /// What the checkpoint signer's passes and their callers share (`signer.rs`).
     pub(super) signer: super::signer::SignerState,
     /// `head - newest checkpoint` as of the last commit or checkpoint of this store
@@ -1992,6 +1996,7 @@ impl SqliteAudit {
             inner: Arc::new(Inner {
                 conn: Arc::new(Mutex::new(conn)),
                 checkpointing: None,
+                chain_keys: crate::chain_keys::ChainKeys::default(),
                 signer: super::signer::SignerState::default(),
                 unsigned_tail: AtomicU64::new(0),
                 #[cfg(test)]
@@ -2246,6 +2251,14 @@ impl AuditLog for SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        // No key of a tenant's chain signs the store's own (once own keys are required), from
+        // the check to the swap.
+        let _changing = self.inner.chain_keys.changing();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &[signer.kid()],
+        )?;
         c.known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2261,16 +2274,71 @@ impl AuditLog for SqliteAudit {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
     }
 
+    /// As the default, with a key of a tenant's chain refused at once
+    /// ([`crate::AuditChainsIn::chain_check_kids`]); the swap checks it again.
+    fn prepare_checkpoint_signer(
+        &self,
+        signer: attenuo_token::DetachedSigner,
+    ) -> Result<crate::SignerSwap<'_>, AuditError> {
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &[signer.kid()],
+        )?;
+        Ok(crate::SignerSwap::new(move || {
+            self.set_checkpoint_signer(signer)
+        }))
+    }
+
+    /// Plans nothing (the SQLite log keeps every checkpoint row as signed), but refuses a key
+    /// of a tenant's chain as the default does not ([`crate::AuditChainsIn::chain_check_kids`]).
+    fn plan_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &kids,
+        )?;
+        Ok(crate::CheckpointTrust::default())
+    }
+
+    /// As [`plan_checkpoint_trust`](Self::plan_checkpoint_trust).
+    fn listed_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.plan_checkpoint_trust(keys)
+    }
+
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT kid FROM checkpoints WHERE {RETAINED_CHECKPOINT} \
-             UNION SELECT kid FROM audit_anchors \
-             UNION SELECT kid FROM tenant_checkpoints \
-             UNION SELECT kid FROM tenant_audit_anchors"
+             UNION SELECT kid FROM audit_anchors"
         ))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut kids: std::collections::BTreeSet<String> = rows.collect::<Result<_, _>>()?;
+        // The tenants' chains that the store's signer signs (plan PR 7): a chain under its own
+        // keys answers for its own.
+        let mut stmt = conn.prepare_cached(
+            "SELECT tenant, kid FROM tenant_checkpoints \
+             UNION SELECT tenant, kid FROM tenant_audit_anchors",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (tenant, kid) = row?;
+            let own = attenuo_core::TenantId::parse(&tenant)
+                .map_or(true, |t| self.inner.chain_keys.is_own(&t));
+            if !own {
+                kids.insert(kid);
+            }
+        }
+        Ok(kids)
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {

@@ -170,7 +170,8 @@ impl PgTenantRetention<'_> {
     /// the chain that verify only.
     fn plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError> {
         let inner = &self.audit.inner;
-        let keys = &inner.trust;
+        // The chain's own trust (plan PR 7).
+        let keys = &*inner.trust_of(&self.tenant);
         let walk = inner.walk;
         let chain = &self.chain;
         let t = self.tenant.as_str();
@@ -193,12 +194,15 @@ impl PgTenantRetention<'_> {
             let cutoff = age_cutoff(limits);
             let live = live_run_seq(tx, t)?;
             let delivery_sink = inner.delivery_sink.as_deref();
+            // Delivery rows are signed by the node's key (it records what its sink delivered),
+            // so they verify under the store's trust, as in the prune itself (plan PR 7).
+            let node = &*inner.trust;
             let durable =
-                super::deliveries::durable_limits_in(tx, keys, chain, delivery_sink, limits)?;
+                super::deliveries::durable_limits_in(tx, node, chain, delivery_sink, limits)?;
             let sink = durable.sink;
             let mut anchor = anchor;
             if let (Some(id), Some(a)) = (delivery_sink, anchor.as_mut()) {
-                super::deliveries::mark_shipped_in(tx, keys, chain, id, a)?;
+                super::deliveries::mark_shipped_in(tx, node, chain, id, a)?;
             }
             let anchor_undelivered =
                 sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
@@ -345,11 +349,14 @@ impl PgTenantRetention<'_> {
             }
         };
         let sink = inner.delivery_sink.as_deref();
+        // The chain's checkpoints and anchors verify under its own trust (plan PR 7); the
+        // delivery rows, which the node signs, under the store's.
+        let chain_trust = inner.trust_of(tenant);
         // 1. The guards and what is signed, in one snapshot of the tenant.
         let start = inner.store.tenant_fenced_snapshot(tenant, |tx| {
             let limits =
                 super::deliveries::durable_limits_in(tx, &inner.trust, chain, sink, limits)?;
-            let mut ctx = PgTenantTx::new(tx, chain, &inner.trust, false)
+            let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, false)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             ctx.walk = inner.walk;
             inner.check_handed_off_chain(&mut ctx)?;
@@ -370,19 +377,29 @@ impl PgTenantRetention<'_> {
             chain_engine::PruneStart::Prepared(p) => p,
         };
         // 2. The two signatures, version 2 for this chain, with no transaction open.
-        let signed = chain_engine::prune_sign_in(&prepared, &c.signer(), chain, limits.now)?;
+        // With the chain's own key (plan PR 7), or the store's for a chain never given keys.
+        let signer = match inner.chain_keys.signer_for(tenant) {
+            crate::chain_keys::ChainSigner::Store => c.signer(),
+            crate::chain_keys::ChainSigner::Own(s) => s,
+            crate::chain_keys::ChainSigner::None => return Err(AuditError::NoCheckpointSigner),
+        };
+        let signed = chain_engine::prune_sign_in(&prepared, &signer, chain, limits.now)?;
         // 3. Everything checked again, then written, in one transaction of the tenant that
         // locks its head first. The key in force is held from its kid read to the commit.
         let current = c
             .signer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kid = current.kid();
+        let held = inner.chain_keys.hold();
+        let kid = inner
+            .chain_keys
+            .kid_in(&held, tenant, &current.kid())
+            .ok_or(AuditError::NoCheckpointSigner)?;
         let done = inner.store.tenant_write_with(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let limits =
                 super::deliveries::durable_limits_in(tx, &inner.trust, chain, sink, limits)?;
-            let mut ctx = PgTenantTx::new(tx, chain, &inner.trust, true)
+            let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, true)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             ctx.walk = inner.walk;
             ctx.head_link()?;
@@ -396,6 +413,7 @@ impl PgTenantRetention<'_> {
                 super::End::Rollback(pruned)
             })
         });
+        drop(held);
         drop(current);
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
             inner.signer.hand_off_chain(
@@ -450,7 +468,7 @@ impl AuditRetention for PgTenantRetention<'_> {
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
         let inner = &self.audit.inner;
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
-            trust::tenant_trusted_anchor(tx, &inner.trust, &self.chain)
+            trust::tenant_trusted_anchor(tx, &inner.trust_of(&self.tenant), &self.chain)
         })
     }
 
@@ -459,10 +477,11 @@ impl AuditRetention for PgTenantRetention<'_> {
             return Ok(Vec::new());
         }
         let inner = &self.audit.inner;
+        let chain_trust = inner.trust_of(&self.tenant);
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
             trust::tenant_listed_anchors(
                 tx,
-                &inner.trust,
+                &chain_trust,
                 &self.chain,
                 AnchorList::Before(before, n),
             )
@@ -474,10 +493,11 @@ impl AuditRetention for PgTenantRetention<'_> {
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
         let inner = &self.audit.inner;
         let sink = inner.delivery_sink.as_deref();
+        let chain_trust = inner.trust_of(&self.tenant);
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
             let mut out = Vec::new();
             for mut a in
-                trust::tenant_listed_anchors(tx, &inner.trust, &self.chain, AnchorList::Unshipped)?
+                trust::tenant_listed_anchors(tx, &chain_trust, &self.chain, AnchorList::Unshipped)?
             {
                 if let Some(id) = sink {
                     super::deliveries::mark_shipped_in(tx, &inner.trust, &self.chain, id, &mut a)?;
@@ -633,10 +653,11 @@ impl AuditRetention for PgTenantRetention<'_> {
         }
         let n = limit(batch_rows.max(1));
         let t = self.tenant.as_str();
+        let chain_trust = inner.trust_of(&self.tenant);
         store.tenant_write(&self.tenant, |tx| {
             // Row-locked, and checked: nothing is deleted under an anchor that does not check
             // out as one of this chain.
-            let Some(a) = trust::tenant_lock_deleting_anchor(tx, &inner.trust, chain)? else {
+            let Some(a) = trust::tenant_lock_deleting_anchor(tx, &chain_trust, chain)? else {
                 return Ok(PruneStep::default());
             };
             let b = super::big(a.anchor.through_seq, "seq")?;

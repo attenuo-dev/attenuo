@@ -3,6 +3,7 @@
 pub mod approvals;
 pub mod audit_chain;
 pub mod audit_reads;
+pub mod chain_keys;
 pub mod chains;
 pub mod console;
 pub mod export;

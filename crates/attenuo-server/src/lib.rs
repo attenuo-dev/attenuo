@@ -1945,8 +1945,8 @@ mod maintenance_tests {
     }
 
     /// The checkpoint timer signs the head of each tenant's chain that moved, not only the
-    /// default chain's (ADR-0039 section 6, point 7), and nothing for a chain that did not
-    /// move.
+    /// default chain's (ADR-0039 section 6, point 7), each with the chain's own key (plan PR
+    /// 7), and nothing for a chain that did not move or has no key.
     #[test]
     fn the_checkpoint_timer_signs_the_heads_of_the_tenant_chains_too() {
         use attenuo_audit::ChainOptions;
@@ -1986,14 +1986,26 @@ mod maintenance_tests {
             slack: false,
             synced: false,
         };
+        // A's chain under its own key (plan PR 7); C's has none, and is not signed at all
+        // (the server requires own keys), without holding up A's.
+        let own = attenuo_token::Issuer::generate(crate::state::issuer_config(&cfg).unwrap());
+        log.chain_set_signer(&a, Some(own.detached_signer()))
+            .unwrap();
+        let c = TenantId::parse("gamma").unwrap();
         log.append(record()).unwrap();
         log.chain_append(&a, record(), opts).unwrap();
         log.chain_append(&a, record(), opts).unwrap();
+        log.chain_append(&c, record(), opts).unwrap();
         let (default, tenants) = checkpoint_tick(&state);
         assert_eq!(default.unwrap().unwrap().seq, 1);
         assert_eq!(tenants.unwrap(), 1);
         let signed = log.chain_checkpoints_between(&a, 0, u64::MAX).unwrap();
         assert_eq!(signed.iter().map(|c| c.seq).collect::<Vec<_>>(), [2]);
+        assert_eq!(signed[0].kid, own.key_id());
+        assert!(log
+            .chain_checkpoints_between(&c, 0, u64::MAX)
+            .unwrap()
+            .is_empty());
         assert!(log
             .chain_checkpoints_between(&b, 0, u64::MAX)
             .unwrap()

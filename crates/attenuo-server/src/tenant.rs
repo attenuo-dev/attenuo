@@ -306,6 +306,37 @@ pub(crate) type Tenants = crate::tenancy::Tenants;
 pub struct TenantRegistry {
     default: Arc<TenantState>,
     others: InForce<Tenants>,
+    /// The keys of the tenants other than the default (plan PR 7,
+    /// [`crate::tenancy::keys`]): kept across reloads of the tenants, so a tenant's key is
+    /// read once and swapped only by its own keys reload or a change of its files.
+    keyring: InForce<crate::tenancy::keys::Keyring>,
+    /// Held by everything that changes the keys of a tenant or of the platform (a tenants
+    /// reload, a tenant's keys reload, the default tenant's keys reload, a takeover's re-read
+    /// and its put-back) from its last check to its swap: a key is checked against the keys of
+    /// every other owner as they are when it goes in force, never against ones that change
+    /// meanwhile. Nothing that can wait on a tenant's chain (an append, which waits at the
+    /// chain's bound for the signing budget) runs under it, so one tenant cannot hold the
+    /// others' changes off: a tenant's keys reload writes its records outside it.
+    ///
+    /// The lock order, each taken only while the ones before it may be held and never the other
+    /// way round:
+    ///
+    /// 1. the reload's own lock (a tenant's keys reload lock, `TenantKeys::reload`, or the
+    ///    tenants reload's, or the default tenant's keys reload's; a takeover's re-read holds
+    ///    every tenant's);
+    /// 2. this keyring lock;
+    /// 3. the audit store's signer write lock (the default tenant's keys reload prepares its
+    ///    signer swap under the keyring lock and holds it to the swap);
+    /// 4. the lock of the digests in force (`Leadership::in_force_lock`, held by a reload's
+    ///    record on a leader on Postgres to its swap);
+    /// 5. the leadership's lock of changes in memory (`Leadership::change_memory` and
+    ///    `put_back_memory`).
+    ///
+    /// Inside the store, its lock of chain key changes (`attenuo_audit` `ChainKeys::changing`,
+    /// held from a key's check that no other chain holds it to its swap) comes before its
+    /// signer write lock and takes no lock of the server's, so a swap committed under 5 may
+    /// take it.
+    keyring_lock: std::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -327,7 +358,46 @@ impl TenantRegistry {
         Self {
             default: Arc::new(default),
             others: InForce::new(Arc::new(Tenants::default())),
+            keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
+            keyring_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
+    pub(crate) fn lock_keyring(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.keyring_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tests: whether the keyring lock is held now.
+    #[cfg(test)]
+    pub(crate) fn keyring_locked(&self) -> bool {
+        matches!(
+            self.keyring_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    /// The keys of the tenant `name` (a tenant other than the default): its issuer URL and its
+    /// keys, or why it has none. `None` for a tenant the registry holds no keys for (unknown,
+    /// never loaded, or the default, whose keys are [`TenantState::keys`]).
+    pub fn tenant_keys(&self, name: &str) -> Option<Arc<crate::tenancy::keys::TenantKeys>> {
+        self.keyring.snapshot().get(name).cloned()
+    }
+
+    /// Every tenant's keys, by name.
+    pub fn keyring(&self) -> Arc<crate::tenancy::keys::Keyring> {
+        self.keyring.snapshot()
+    }
+
+    /// Put `keyring` in force; returns what it replaces.
+    pub(crate) fn replace_keyring(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        keyring: Arc<crate::tenancy::keys::Keyring>,
+    ) -> Arc<crate::tenancy::keys::Keyring> {
+        self.keyring.replace(changing, keyring)
     }
 
     /// The default tenant, which every registry holds. For platform jobs (the takeover, the
@@ -470,6 +540,7 @@ mod tests {
         "state.rs",
         "tenant.rs",
         "tenancy/admin.rs",
+        "tenancy/key_reload.rs",
     ];
 
     /// What a handler module must not name: the registry, its default entry, or the
@@ -491,6 +562,7 @@ mod tests {
         "unscoped_recorded",
         "TenantScoped::new",
         "TenantStores::new",
+        "stores_of",
     ];
 
     /// The only modules whose code (tests apart) may name the unscoped stores: the platform
@@ -504,6 +576,9 @@ mod tests {
         "takeover.rs",
         "state.rs",
         "tenant.rs",
+        // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to
+        // its own handles (`stores_of`), for a tenant that has no `TenantState` yet.
+        "tenancy/key_reload.rs",
     ];
 
     fn src() -> PathBuf {

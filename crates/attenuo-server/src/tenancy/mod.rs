@@ -26,6 +26,8 @@
 
 pub(crate) mod admin;
 pub mod egress;
+pub mod key_reload;
+pub mod keys;
 pub mod paths;
 pub mod spec;
 
@@ -44,12 +46,39 @@ use spec::TenantSpec;
 pub struct Tenancy {
     directory: PathBuf,
     egress: egress::Egress,
+    keys: keys::KeySource,
     caps: TenantCaps,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
+    /// checked the key, right before it takes the keyring lock, so a test can make another
+    /// reload run in between.
+    #[cfg(test)]
+    pub(crate) before_keyring_lock: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with the tenant's name on the blocking thread that reads a tenant's key at a
+    /// takeover or a tenants reload ([`key_reload::read_keys`]), before it reads, so a test
+    /// can hold a read past its deadline.
+    #[cfg(test)]
+    pub(crate) before_key_read: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: the deadline of one tenant's key read in place of
+    /// [`key_reload::KEY_READ_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) key_read_deadline: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: the bound of all of one reading of tenants' keys, in place of
+    /// [`key_reload::KEY_READS_TOTAL`].
+    #[cfg(test)]
+    pub(crate) key_reads_total: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: run with the tenant's name right before a tenant's keys reload appends a record
+    /// (its `allow` or a `deny`) to the tenant's chain.
+    #[cfg(test)]
+    pub(crate) before_tenant_record: std::sync::Mutex<Option<TestHook>>,
 }
+
+/// Tests: a hook of [`Tenancy::before_keyring_lock`].
+#[cfg(test)]
+pub(crate) type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for Tenancy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -78,9 +107,20 @@ impl Tenancy {
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
+            keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            before_keyring_lock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_key_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            key_read_deadline: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            key_reads_total: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_tenant_record: std::sync::Mutex::new(None),
         }))
     }
 
@@ -92,6 +132,52 @@ impl Tenancy {
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
+    }
+
+    /// Where the tenants' keys are.
+    pub fn key_source(&self) -> &keys::KeySource {
+        &self.keys
+    }
+
+    /// The platform config the tenants are loaded against.
+    pub fn platform(&self) -> &Config {
+        &self.platform
+    }
+
+    /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
+    /// `old_keys` ([`keys::next_keyring`]): a tenant with an entry keeps it, an enabled tenant
+    /// with none gets its first keys from `read` ([`Tenancy::read_first_loads`]), and a
+    /// disabled or removed tenant has none. Reads nothing.
+    pub(crate) fn keyring_for(
+        &self,
+        platform_kids: &std::collections::BTreeSet<String>,
+        metrics: &crate::metrics::Metrics,
+        old_keys: &keys::Keyring,
+        next: &Tenants,
+        read: std::collections::BTreeMap<String, keys::KeyRead>,
+    ) -> keys::Keyring {
+        keys::next_keyring(platform_kids, metrics, old_keys, next, read)
+    }
+
+    /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
+    /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
+    /// nothing else waits. A reload reads them with deadlines
+    /// ([`crate::tenancy::key_reload::read_keys`]). Tests: tenancy is refused at a real start
+    /// (plan PR 13 starts it).
+    #[cfg(test)]
+    pub(crate) fn read_first_loads(
+        &self,
+        metrics: &Arc<crate::metrics::Metrics>,
+        old_keys: &keys::Keyring,
+        next: &Tenants,
+    ) -> std::collections::BTreeMap<String, keys::KeyRead> {
+        keys::first_loads(old_keys, next)
+            .into_iter()
+            .map(|spec| {
+                let read = keys::read_key(&self.keys, &self.platform, &spec, metrics, true);
+                (spec.id.as_str().to_owned(), read)
+            })
+            .collect()
     }
 
     /// Read every entry of the directory and load each tenant. Blocking: it reads files and

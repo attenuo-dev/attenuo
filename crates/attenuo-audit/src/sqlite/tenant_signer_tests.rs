@@ -371,3 +371,26 @@ fn the_store_wide_signing_kids_include_the_tenant_checkpoints() {
     );
     assert!(log.checkpoints_between(0, u64::MAX).unwrap().is_empty());
 }
+
+/// Plan PR 7: a chain with no key fails closed on its own and is no failure of the signer:
+/// its waiters are answered `NoCheckpointSigner`, and the signer is not reported failing
+/// (`audit_checkpoint_signer_failing` stays 0) while the other chains are signed.
+#[test]
+fn a_keyless_chain_does_not_make_the_signer_failing() {
+    let (_switch, _external, log) = switched_log(3);
+    log.chains_require_own_keys();
+    let (keyless, own) = (t("keyless"), t("owned"));
+    log.chain_set_signer(&own, Some(issuer().detached_signer()))
+        .unwrap();
+    for i in 0..3 {
+        log.chain_append(&own, record(i), PLAIN).unwrap();
+        log.chain_append(&keyless, record(i), PLAIN).unwrap();
+    }
+    let r = log.chain_settle_checkpoints(&keyless);
+    assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+    log.chain_settle_checkpoints(&own).unwrap();
+    assert!(
+        !log.signer_stats().failing,
+        "a keyless chain is no failure of the signer"
+    );
+}

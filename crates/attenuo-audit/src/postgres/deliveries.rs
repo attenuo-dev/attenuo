@@ -517,6 +517,9 @@ impl PostgresAudit {
             return self.rollback_view(reference_seq);
         };
         let trust = &self.inner.trust;
+        // The chain's checkpoints and anchor under its own trust (plan PR 7); the delivery
+        // rows, which the node signs, under the store's.
+        let chain_trust = self.inner.trust_of(tenant);
         let sink = self.inner.delivery_sink.clone();
         let t = tenant.as_str();
         self.inner.store.tenant_snapshot(tenant, |tx| {
@@ -540,9 +543,9 @@ impl PostgresAudit {
                 view.entry_at_reference =
                     super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
                 view.checkpoint_at_reference =
-                    super::trust::tenant_checkpoint_row_at(tx, trust, chain, seq)?;
+                    super::trust::tenant_checkpoint_row_at(tx, &chain_trust, chain, seq)?;
             }
-            view.anchor = super::trust::tenant_signed_anchor(tx, trust, chain)?
+            view.anchor = super::trust::tenant_signed_anchor(tx, &chain_trust, chain)?
                 .map(|a| (a.anchor.through_seq, a.anchor.through_hash));
             if let Some(sink) = &sink {
                 view.delivered_seq =

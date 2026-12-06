@@ -1,0 +1,1478 @@
+//! Tests of each tenant's issuer and keys (plan PR 7): tokens, approval tokens, the JWKS, the
+//! ID-JAG audience, the keys reload of one tenant, the chain keys, and the failures that close
+//! one tenant only. Every key is made at run time.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use attenuo_audit::{ChainOptions, ChainRef};
+use attenuo_core::{
+    AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain, LeaseId,
+    OriginatingUser, TenantId, ToolCall,
+};
+use attenuo_token::{Issuer, IssuerConfig};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::config::{Config, TenancySection};
+use crate::operators::AdminIdentity;
+use crate::state::AppState;
+use crate::tenancy::key_reload::{reload_tenant_keys, TenantKeysReloadBody};
+
+const PUBLIC_URL: &str = "https://attenuo.example";
+
+/// A tenants directory and a keys directory beside it, and a platform config with tenancy on
+/// over them.
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    tenants: PathBuf,
+    keys: PathBuf,
+    config: Config,
+}
+
+impl Fixture {
+    fn new(names: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (tenants, keys) = (root.join("tenants"), root.join("keys"));
+        std::fs::create_dir(&tenants).unwrap();
+        std::fs::create_dir(&keys).unwrap();
+        let mut config = Config::from_toml(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC_URL}\"\n\
+             [audit]\ncheckpoint_every = 4\n"
+        ))
+        .unwrap();
+        config.tenancy = Some(TenancySection {
+            enabled: true,
+            directory: Some(tenants.clone()),
+            egress_allow: vec!["mcp.example.com".into()],
+            keys_directory: Some(keys.clone()),
+            ..TenancySection::default()
+        });
+        let f = Self {
+            _tmp: tmp,
+            tenants,
+            keys,
+            config,
+        };
+        for n in names {
+            f.tenant(n);
+        }
+        f
+    }
+
+    /// A tenant with the smallest file there is.
+    fn tenant(&self, name: &str) {
+        let dir = self.tenants.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::tenancy::spec::TENANT_FILE),
+            format!("display_name = \"{name}\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn key_dir(&self, tenant: &str) -> PathBuf {
+        self.keys.join(tenant)
+    }
+
+    /// The platform's state with the tenants loaded (and their keys made where missing).
+    fn state(&self) -> Arc<AppState> {
+        Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap())
+    }
+
+    /// As [`state`](Self::state), with `before` run on the platform's state first.
+    fn state_with(&self, before: impl FnOnce(&AppState)) -> Arc<AppState> {
+        let mut base = self.config.clone();
+        base.tenancy = None;
+        let state = AppState::from_config(&base).unwrap();
+        before(&state);
+        Arc::new(state.with_tenancy_for_tests(&self.config).unwrap())
+    }
+}
+
+fn keys_of(state: &AppState, tenant: &str) -> Arc<IssuerKeys> {
+    state
+        .tenants()
+        .tenant_keys(tenant)
+        .unwrap_or_else(|| panic!("no entry for `{tenant}`"))
+        .keys()
+        .unwrap_or_else(|e| panic!("`{tenant}` has no keys: {e}"))
+}
+
+fn user(now: OffsetDateTime) -> OriginatingUser {
+    OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.example".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    }
+}
+
+fn caps() -> CapabilitySet {
+    CapabilitySet::from_iter([Capability::new("github", "read_file")])
+}
+
+/// A root token of `issuer`.
+fn token(issuer: &Issuer, now: OffsetDateTime) -> String {
+    issuer
+        .issue_root(user(now), AgentId::new("planner"), caps(), None, now)
+        .unwrap()
+        .token
+}
+
+/// An issuer with the key of `keys` and the `iss` and `aud` of `config`.
+fn with_key(keys: &IssuerKeys, config: IssuerConfig) -> Issuer {
+    Issuer::from_pem(config, &keys.issuer.private_key_pem()).unwrap()
+}
+
+fn tenant_config(state: &AppState, tenant: &str) -> IssuerConfig {
+    keys_of(state, tenant).issuer.config().clone()
+}
+
+#[test]
+fn each_tenant_has_its_own_issuer_url_as_iss_and_aud() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    for t in ["alpha", "beta"] {
+        let entry = state.tenants().tenant_keys(t).unwrap();
+        let want = format!("{PUBLIC_URL}/t/{t}");
+        assert_eq!(entry.issuer_url(), want);
+        let k = entry.keys().unwrap();
+        assert_eq!(k.issuer.config().issuer, want);
+        assert_eq!(k.issuer.config().audience, want);
+        assert_eq!(k.verifier.issuer(), want);
+        assert_eq!(k.verifier.audience(), want);
+        assert_ne!(
+            k.issuer.key_id(),
+            state.tenants().default_tenant().keys().issuer.key_id(),
+            "`{t}` signs with a key of its own"
+        );
+    }
+    // The default tenant is unchanged.
+    let default = state.tenants().default_tenant().keys();
+    assert_eq!(default.issuer.config().issuer, f.config.issuer.issuer);
+    assert!(state.tenants().tenant_keys("default").is_none());
+}
+
+/// Plan test: A's token is refused by B's verifier, by `iss` alone and by signature alone;
+/// a token of B's key with the platform's `iss` is refused by B too.
+#[test]
+fn a_token_of_one_tenant_is_refused_by_another_by_iss_and_by_signature() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let now = OffsetDateTime::now_utc();
+    let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+
+    let theirs = token(&a.issuer, now);
+    a.verifier.verify(&theirs, now).unwrap();
+    assert!(b.verifier.verify(&theirs, now).is_err());
+
+    // By `iss` alone: B's own key, A's `iss` and `aud`.
+    let iss_only = token(&with_key(&b, tenant_config(&state, "alpha")), now);
+    let err = b.verifier.verify(&iss_only, now).unwrap_err();
+    assert!(
+        matches!(err, attenuo_token::TokenError::WrongIssuer),
+        "{err:?}"
+    );
+
+    // By signature alone: B's `iss` and `aud`, A's key.
+    let key_only = token(&with_key(&a, tenant_config(&state, "beta")), now);
+    let err = b.verifier.verify(&key_only, now).unwrap_err();
+    assert!(
+        !matches!(
+            err,
+            attenuo_token::TokenError::WrongIssuer | attenuo_token::TokenError::WrongAudience
+        ),
+        "refused for its key, not its claims: {err:?}"
+    );
+
+    // B's key with the platform's `iss`: refused, so B never compares with the default issuer.
+    let platform = state.tenants().default_tenant().keys();
+    let default_iss = token(&with_key(&b, platform.issuer.config().clone()), now);
+    assert!(b.verifier.verify(&default_iss, now).is_err());
+    // And the platform refuses tenants' tokens.
+    assert!(platform.verifier.verify(&theirs, now).is_err());
+    assert!(a
+        .verifier
+        .verify(&token(&platform.issuer, now), now)
+        .is_err());
+}
+
+/// Plan test: A's approval token is refused at B.
+#[test]
+fn an_approval_token_of_one_tenant_is_refused_at_another() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let now = OffsetDateTime::now_utc();
+    let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+    let grant = attenuo_token::ApprovalGrant {
+        approval_id: "apr-1",
+        approver: "alice",
+        by: "user",
+        chain_id: "chain-1",
+        lease: "lease-1",
+        call_hash: "hash-1",
+        granted_at: now,
+        expires_at: now + time::Duration::minutes(5),
+        jkt: None,
+        x5t_s256: None,
+    };
+    let approval = a.issuer.issue_approval(&grant).unwrap();
+    a.verifier.verify_approval(&approval, now).unwrap();
+    assert!(b.verifier.verify_approval(&approval, now).is_err());
+    let iss_only = with_key(&b, tenant_config(&state, "alpha"))
+        .issue_approval(&grant)
+        .unwrap();
+    assert!(matches!(
+        b.verifier.verify_approval(&iss_only, now),
+        Err(attenuo_token::TokenError::WrongIssuer)
+    ));
+    let platform = state.tenants().default_tenant().keys();
+    assert!(platform.verifier.verify_approval(&approval, now).is_err());
+}
+
+/// Plan test: B's JWKS holds none of A's keys, and none of the platform's.
+#[test]
+fn the_jwks_of_one_tenant_holds_none_of_another_or_the_platform() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    // A retired key of A's: listed in A's JWKS, in no other.
+    let retired = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let prev = f.key_dir("alpha").join(PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("old.pem"), retired.private_key_pem()).unwrap();
+    let state = f.state();
+    let kids = |jwks: &Value| -> Vec<String> {
+        jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+    let platform = state.tenants().default_tenant().keys();
+    let (ka, kb, kp) = (kids(&a.jwks), kids(&b.jwks), kids(&platform.jwks));
+    assert_eq!(ka, vec![a.issuer.key_id(), retired.key_id()]);
+    assert_eq!(kb, vec![b.issuer.key_id()]);
+    for k in &ka {
+        assert!(!kb.contains(k) && !kp.contains(k), "`{k}`");
+    }
+    assert!(!kb.iter().any(|k| kp.contains(k)));
+    // Each tenant's checkpoint keys are its JWKS.
+    assert!(a.checkpoint_keys.contains(&retired.key_id()));
+    assert!(!b.checkpoint_keys.contains(&a.issuer.key_id()));
+}
+
+/// The key is made once, mode 0600 in a directory of mode 0700, and read back as it is.
+#[test]
+fn a_missing_key_is_made_at_the_first_load_and_kept() {
+    let f = Fixture::new(&["alpha"]);
+    let first = keys_of(&f.state(), "alpha").issuer.key_id();
+    let file = f.key_dir("alpha").join(SIGNING_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&f.key_dir("alpha")), 0o700);
+    }
+    assert_eq!(keys_of(&f.state(), "alpha").issuer.key_id(), first);
+}
+
+/// A tenant whose key cannot be read fails closed: no keys, its chain signed by nothing; the
+/// others and the default keep theirs.
+#[test]
+fn an_unreadable_key_fails_that_tenant_closed_only() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    // Where beta's directory should be, a file: nothing can be read or made there.
+    std::fs::write(f.key_dir("beta"), b"not a directory").unwrap();
+    let state = f.state();
+    let entry = state.tenants().tenant_keys("beta").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert_eq!(err.code(), "key_file_unreadable");
+    assert!(
+        !err.to_string().contains(&f.keys.display().to_string()),
+        "the keys directory is not shown: {err}"
+    );
+    keys_of(&state, "alpha");
+    let audit = state.unscoped_audit();
+    let (a, b) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
+    assert_eq!(audit.chain_signer_kid(&b), None);
+    assert!(audit.chain_trust(&b).kids().next().is_none());
+    assert_eq!(
+        audit.chain_signer_kid(&a),
+        Some(keys_of(&state, "alpha").issuer.key_id())
+    );
+    // The default tenant still signs.
+    let now = OffsetDateTime::now_utc();
+    let platform = state.tenants().default_tenant().keys();
+    platform
+        .verifier
+        .verify(&token(&platform.issuer, now), now)
+        .unwrap();
+}
+
+/// A tenant whose key is the platform's, or another tenant's, is refused. At the first load
+/// neither of two tenants with the same key held it before, so both are refused it, whatever
+/// their names.
+#[test]
+fn a_key_shared_with_the_platform_or_another_tenant_is_refused() {
+    let f = Fixture::new(&["alpha", "beta", "gamma"]);
+    let state = f.state_with(|platform| {
+        // gamma's retired keys hold the platform's key.
+        let prev = f.key_dir("gamma").join(PREVIOUS_DIR);
+        std::fs::create_dir_all(&prev).unwrap();
+        std::fs::write(
+            prev.join("platform.pem"),
+            platform
+                .tenants()
+                .default_tenant()
+                .keys()
+                .issuer
+                .private_key_pem(),
+        )
+        .unwrap();
+        // beta's signing key is alpha's.
+        let a = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+        for t in ["alpha", "beta"] {
+            std::fs::create_dir_all(f.key_dir(t)).unwrap();
+            std::fs::write(f.key_dir(t).join(SIGNING_FILE), a.private_key_pem()).unwrap();
+        }
+    });
+    for t in ["alpha", "beta", "gamma"] {
+        let entry = state.tenants().tenant_keys(t).unwrap();
+        assert_eq!(entry.keys().unwrap_err().code(), "tenant_key_shared", "{t}");
+    }
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_keys_shared_total 2\n"));
+}
+
+/// Plan test: an ID-JAG made for A's issuer is refused at B's intake, and taken at A's.
+#[tokio::test]
+async fn an_id_jag_for_one_tenant_is_refused_at_another() {
+    let idp = FakeIdp::start().await;
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let others = state.tenants().others();
+    let spec = |t: &str| -> TenantSpec {
+        let mut s = (*others.entries[t].spec.clone().unwrap()).clone();
+        s.file.idps = vec![idp.config()];
+        s
+    };
+    let (ra, rb) = (
+        idp_registry(&f.config, &spec("alpha")).unwrap(),
+        idp_registry(&f.config, &spec("beta")).unwrap(),
+    );
+    let now = OffsetDateTime::now_utc();
+    let jag = idp.id_jag(&format!("{PUBLIC_URL}/t/alpha"));
+    let kind = crate::idp::CredentialKind::IdJag;
+    ra.verify(&jag, kind, "planner", now).await.unwrap();
+    let err = rb.verify(&jag, kind, "planner", now).await.unwrap_err();
+    assert_eq!(err.description(), "audience_mismatch");
+    // One for the platform's issuer is refused at a tenant's intake too.
+    let platform = idp.id_jag(&f.config.issuer.issuer);
+    let err = ra
+        .verify(&platform, kind, "planner", now)
+        .await
+        .unwrap_err();
+    assert_eq!(err.description(), "audience_mismatch");
+}
+
+/// Plan test: a keys reload in A leaves B's tokens verifying; A's old token still verifies
+/// while its key is among A's retired keys; the chain of A signs with the new key, B's with
+/// its own as before.
+#[tokio::test]
+async fn a_key_reload_in_one_tenant_leaves_the_other_verifying() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let now = OffsetDateTime::now_utc();
+    let (a_before, b_before) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+    let (old_a, old_b) = (token(&a_before.issuer, now), token(&b_before.issuer, now));
+
+    // A rotates: its key moves to the retired keys, a new one signs.
+    let dir = f.key_dir("alpha");
+    std::fs::create_dir_all(dir.join(PREVIOUS_DIR)).unwrap();
+    std::fs::rename(dir.join(SIGNING_FILE), dir.join(PREVIOUS_DIR).join("1.pem")).unwrap();
+    let next = Issuer::generate(tenant_config(&state, "alpha"));
+    crate::state::write_private_key(&dir.join(SIGNING_FILE), &next.private_key_pem()).unwrap();
+
+    let answer = reload_tenant_keys(
+        &state,
+        "alpha",
+        AdminIdentity::legacy(),
+        TenantKeysReloadBody::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["signing_kid"], json!(next.key_id()));
+    assert_eq!(
+        answer["previous_signing_kid"],
+        json!(a_before.issuer.key_id())
+    );
+    assert_eq!(answer["changed"], json!(true));
+    assert!(answer["audit_id"].is_string(), "{answer}");
+
+    let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+    assert_eq!(a.issuer.key_id(), next.key_id());
+    assert_eq!(b.issuer.key_id(), b_before.issuer.key_id());
+    b.verifier.verify(&old_b, now).unwrap();
+    a.verifier.verify(&old_a, now).unwrap();
+    a.verifier.verify(&token(&a.issuer, now), now).unwrap();
+    assert!(b.verifier.verify(&token(&a.issuer, now), now).is_err());
+
+    let audit = state.unscoped_audit();
+    let (ta, tb) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
+    assert_eq!(audit.chain_signer_kid(&ta), Some(next.key_id()));
+    assert_eq!(audit.chain_signer_kid(&tb), Some(b.issuer.key_id()));
+    let mut trusted: Vec<String> = audit.chain_trust(&ta).kids().map(str::to_owned).collect();
+    trusted.sort();
+    let mut want = vec![next.key_id(), a_before.issuer.key_id()];
+    want.sort();
+    assert_eq!(trusted, want);
+    // The record is in A's chain, and in no other.
+    let head = audit.chain_head(&ta).unwrap().unwrap();
+    assert_eq!(head.record.tool, "admin.keys.reload");
+    assert!(audit.chain_head(&tb).unwrap().is_none());
+}
+
+/// A reload never makes a key, never takes the platform's or another tenant's, never drops
+/// the current key or a key the chain holds unless told, and knows only the tenants it has
+/// keys for. Each refusal changes nothing and is audited in the tenant's chain.
+#[tokio::test]
+async fn a_tenant_keys_reload_refuses_what_the_default_one_refuses() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let before = keys_of(&state, "alpha").issuer.key_id();
+    let reload = |t: &'static str, opts: TenantKeysReloadBody| {
+        let state = Arc::clone(&state);
+        async move { reload_tenant_keys(&state, t, AdminIdentity::legacy(), opts).await }
+    };
+    let code = |r: Result<Value, crate::error::ApiError>| r.unwrap_err().stable_code().to_owned();
+
+    assert_eq!(
+        code(reload("nobody", Default::default()).await),
+        "tenant_unknown"
+    );
+    assert_eq!(
+        code(reload("default", Default::default()).await),
+        "tenant_unknown"
+    );
+
+    // The platform's key.
+    let dir = f.key_dir("alpha");
+    let pem = std::fs::read_to_string(dir.join(SIGNING_FILE)).unwrap();
+    let platform_pem = state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .issuer
+        .private_key_pem();
+    std::fs::write(dir.join(SIGNING_FILE), &platform_pem).unwrap();
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "tenant_key_shared"
+    );
+    // Beta's key.
+    let beta_pem = std::fs::read_to_string(f.key_dir("beta").join(SIGNING_FILE)).unwrap();
+    std::fs::write(dir.join(SIGNING_FILE), &beta_pem).unwrap();
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "tenant_key_shared"
+    );
+    // A missing key: a reload never makes one.
+    std::fs::remove_file(dir.join(SIGNING_FILE)).unwrap();
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "key_file_unreadable"
+    );
+    assert!(!dir.join(SIGNING_FILE).exists());
+    // A new key without the current one among the retired keys.
+    let next = Issuer::generate(tenant_config(&state, "alpha"));
+    std::fs::write(dir.join(SIGNING_FILE), next.private_key_pem()).unwrap();
+    assert_eq!(
+        code(reload("alpha", Default::default()).await),
+        "keys_reload_drops_current"
+    );
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+
+    // A key that signed the chain: dropped only when told.
+    let ta = TenantId::parse("alpha").unwrap();
+    let audit = state.unscoped_audit();
+    audit
+        .chain_append(&ta, record(), ChainOptions::default())
+        .unwrap();
+    audit
+        .chain_checkpoint_signed(&ta, OffsetDateTime::now_utc())
+        .unwrap();
+    let drop_current = TenantKeysReloadBody {
+        allow_drop_current: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        code(reload("alpha", drop_current).await),
+        "keys_reload_drops_audit_key"
+    );
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+    let refusals: Vec<String> = audit
+        .chain_range(&ta, 1, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.record.tool == "admin.keys.reload")
+        .map(|e| e.record.reason)
+        .collect();
+    assert_eq!(
+        refusals,
+        [
+            "tenant_key_shared",
+            "tenant_key_shared",
+            "key_file_unreadable",
+            "keys_reload_drops_current",
+            "keys_reload_drops_audit_key"
+        ]
+    );
+    // Both overrides: applied.
+    let answer = reload(
+        "alpha",
+        TenantKeysReloadBody {
+            allow_drop_current: true,
+            allow_drop_audit_key: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["signing_kid"], json!(next.key_id()));
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
+    drop(pem);
+}
+
+/// A tenant that had no keys gets them from a reload that reads them, and its chain is signed
+/// again.
+#[tokio::test]
+async fn a_reload_gives_keys_to_a_tenant_that_had_none() {
+    let f = Fixture::new(&["alpha"]);
+    std::fs::write(f.key_dir("alpha"), b"not a directory").unwrap();
+    let state = f.state();
+    assert!(state
+        .tenants()
+        .tenant_keys("alpha")
+        .unwrap()
+        .keys()
+        .is_err());
+    std::fs::remove_file(f.key_dir("alpha")).unwrap();
+    std::fs::create_dir(f.key_dir("alpha")).unwrap();
+    let key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    crate::state::write_private_key(
+        &f.key_dir("alpha").join(SIGNING_FILE),
+        &key.private_key_pem(),
+    )
+    .unwrap();
+    let answer = reload_tenant_keys(
+        &state,
+        "alpha",
+        AdminIdentity::legacy(),
+        TenantKeysReloadBody::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["previous_signing_kid"], Value::Null);
+    let a = keys_of(&state, "alpha");
+    assert_eq!(a.issuer.key_id(), key.key_id());
+    assert_eq!(a.issuer.config().issuer, format!("{PUBLIC_URL}/t/alpha"));
+    let ta = TenantId::parse("alpha").unwrap();
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&ta),
+        Some(key.key_id())
+    );
+}
+
+fn record() -> DecisionRecord {
+    let now = OffsetDateTime::now_utc();
+    let chain = DelegationChain::root(
+        user(now),
+        AgentId::new("planner"),
+        caps(),
+        now,
+        time::Duration::hours(1),
+        LeaseId::new("l1"),
+    )
+    .unwrap();
+    let call = ToolCall::new("github", "read_file", json!({}));
+    DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+}
+
+/// A's checkpoints are signed with A's key and verify for A only, under A's keys only; a
+/// tenant with no key has its appends stopped at its bound while A and the default go on.
+#[test]
+fn a_tenants_checkpoints_are_its_own_and_a_keyless_chain_fails_closed() {
+    let f = Fixture::new(&["alpha", "beta", "gamma"]);
+    std::fs::write(f.key_dir("gamma"), b"not a directory").unwrap();
+    let state = f.state();
+    let audit = state.unscoped_audit();
+    let now = OffsetDateTime::now_utc();
+    let (ta, tb, tg) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+        TenantId::parse("gamma").unwrap(),
+    );
+    let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
+    let platform = state.tenants().default_tenant().keys();
+
+    audit
+        .chain_append(&ta, record(), ChainOptions::default())
+        .unwrap();
+    let cp = audit.chain_checkpoint_signed(&ta, now).unwrap();
+    assert_eq!(cp.kid, a.issuer.key_id());
+    a.checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .unwrap();
+    assert!(b
+        .checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .is_err());
+    assert!(platform
+        .checkpoint_keys
+        .verify_in(&ChainRef::of(&ta), &cp)
+        .is_err());
+    assert!(
+        audit
+            .chain_verify_signed(&ta, &a.checkpoint_keys)
+            .unwrap()
+            .ok
+    );
+    assert!(
+        !audit
+            .chain_verify_signed(&ta, &platform.checkpoint_keys)
+            .unwrap()
+            .ok
+    );
+    // B signs with its own key.
+    audit
+        .chain_append(&tb, record(), ChainOptions::default())
+        .unwrap();
+    assert_eq!(
+        audit.chain_checkpoint_signed(&tb, now).unwrap().kid,
+        b.issuer.key_id()
+    );
+
+    // Gamma has no key: refused at its bound.
+    let mut stopped = false;
+    for _ in 0..16 {
+        if audit
+            .chain_append(&tg, record(), ChainOptions::default())
+            .is_err()
+        {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "a chain with no key was never stopped");
+    assert!(audit
+        .chain_checkpoints_between(&tg, 0, u64::MAX)
+        .unwrap()
+        .is_empty());
+    // The others go on.
+    for _ in 0..8 {
+        audit
+            .chain_append(&ta, record(), ChainOptions::default())
+            .unwrap();
+    }
+    audit.append(record()).unwrap();
+    assert_eq!(
+        audit.checkpoint_signed(now).unwrap().kid,
+        platform.issuer.key_id()
+    );
+}
+
+/// The Vault key of a tenant is `<key_prefix><tenant>`, reached with the connection of
+/// `[issuer.vault]`, with the version and the kids the platform pins for it; a tenant with no
+/// pin, or a platform with no `[issuer.vault]`, has no key.
+#[test]
+fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
+    let connection: VaultSignerSection = toml::from_str(
+        "address = \"https://vault.example:8200\"\nmount = \"transit\"\nkey = \"platform\"\nkey_version = 1\n\
+         expected_kids = [\"platform-kid\"]\ntoken_env = \"VAULT_TOKEN\"\n",
+    )
+    .unwrap();
+    let pin = TenantVaultKey {
+        key_version: crate::config::VaultKeyVersion::Number(3),
+        expected_kids: vec!["alpha-kid".into()],
+    };
+    let source = KeySource::Vault {
+        prefix: "tenant-".into(),
+        pins: [("alpha".to_string(), pin)].into(),
+        connection: Some(Box::new(connection.clone())),
+    };
+    let alpha = TenantId::parse("alpha").unwrap();
+    let s = source.vault_section(&alpha).unwrap();
+    assert_eq!(s.key, "tenant-alpha");
+    assert_eq!(s.key_version, crate::config::VaultKeyVersion::Number(3));
+    assert_eq!(s.expected_kids, vec!["alpha-kid".to_string()]);
+    assert_eq!(
+        (s.address, s.mount),
+        (connection.address.clone(), connection.mount.clone())
+    );
+    let beta = TenantId::parse("beta").unwrap();
+    assert_eq!(
+        source.vault_section(&beta).unwrap_err().code(),
+        "keys_signer_failed"
+    );
+    let none = KeySource::Vault {
+        prefix: "tenant-".into(),
+        pins: Default::default(),
+        connection: None,
+    };
+    assert!(none.vault_section(&alpha).is_err());
+    // A tenant whose key name would be the platform's own is refused.
+    let mut platform_named = connection.clone();
+    platform_named.key = "tenant-alpha".into();
+    let clash = KeySource::Vault {
+        prefix: "tenant-".into(),
+        pins: [(
+            "alpha".to_string(),
+            TenantVaultKey {
+                key_version: crate::config::VaultKeyVersion::Number(1),
+                expected_kids: vec!["alpha-kid".into()],
+            },
+        )]
+        .into(),
+        connection: Some(Box::new(platform_named)),
+    };
+    assert_eq!(
+        clash.vault_section(&alpha).unwrap_err().code(),
+        "tenant_key_shared"
+    );
+}
+
+/// `POST /admin/tenants/reload`, as the operator of the tests.
+async fn reload_tenants(state: &Arc<AppState>) -> Value {
+    crate::tenancy::admin::reload_tenants(
+        axum::extract::State(Arc::clone(state)),
+        axum::Extension(AdminIdentity::legacy()),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+/// A tenant's keys reload with no overrides, on its own task.
+fn spawn_reload(
+    state: &Arc<AppState>,
+    tenant: &'static str,
+) -> tokio::task::JoinHandle<Result<Value, crate::error::ApiError>> {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        reload_tenant_keys(&state, tenant, AdminIdentity::legacy(), Default::default()).await
+    })
+}
+
+/// A tenant's keys reload held right before it takes the keyring lock: `reached` resolves
+/// once the reload of `tenant` is there, and it goes on when `go` is sent.
+struct Pause {
+    reached: tokio::sync::oneshot::Receiver<()>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+fn pause_before_keyring_lock(state: &AppState, tenant: &'static str) -> Pause {
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let reached_tx = std::sync::Mutex::new(Some(reached_tx));
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name != tenant {
+            return;
+        }
+        if let Some(tx) = reached_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        }
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    Pause { reached, go }
+}
+
+/// Move the signing key of `tenant` to its retired keys and write `next` as its signing key:
+/// a rotation that keeps the old key verifying.
+fn rotate_to(f: &Fixture, tenant: &str, next: &Issuer) {
+    let dir = f.key_dir(tenant);
+    let prev = dir.join(PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    let n = std::fs::read_dir(&prev).unwrap().count();
+    std::fs::rename(dir.join(SIGNING_FILE), prev.join(format!("{n}.pem"))).unwrap();
+    std::fs::write(dir.join(SIGNING_FILE), next.private_key_pem()).unwrap();
+}
+
+/// A tenants reload never changes the keys of a tenant that has an entry, even when its files
+/// and its key files changed: only its own keys reload does. A tenant whose keys were refused
+/// stays refused until then too. A disabled or removed tenant loses its entry and its chain's
+/// key; a tenant added, or enabled again, gets its first keys.
+#[tokio::test]
+async fn a_tenants_reload_keeps_the_keys_of_every_tenant_that_has_them() {
+    let f = Fixture::new(&["alpha", "beta", "delta"]);
+    std::fs::write(f.key_dir("beta"), b"not a directory").unwrap();
+    let state = f.state();
+    let alpha = state.tenants().tenant_keys("alpha").unwrap();
+    let k0 = keys_of(&state, "alpha").issuer.key_id();
+    assert!(state.tenants().tenant_keys("beta").unwrap().keys().is_err());
+
+    // Alpha's file changes and its key rotates on disk; beta's key becomes readable.
+    std::fs::write(
+        f.tenants
+            .join("alpha")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"Alpha, renamed\"\n",
+    )
+    .unwrap();
+    let k1 = Issuer::generate(tenant_config(&state, "alpha"));
+    rotate_to(&f, "alpha", &k1);
+    std::fs::remove_file(f.key_dir("beta")).unwrap();
+    std::fs::create_dir(f.key_dir("beta")).unwrap();
+    let beta_key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::write(
+        f.key_dir("beta").join(SIGNING_FILE),
+        beta_key.private_key_pem(),
+    )
+    .unwrap();
+    // Delta is disabled, gamma added.
+    std::fs::write(
+        f.tenants
+            .join("delta")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        "enabled = false\n",
+    )
+    .unwrap();
+    f.tenant("gamma");
+    let answer = reload_tenants(&state).await;
+    assert_eq!(answer["changes"]["changed"], json!(["alpha"]), "{answer}");
+
+    let kept = state.tenants().tenant_keys("alpha").unwrap();
+    assert!(Arc::ptr_eq(&kept, &alpha), "alpha's entry was replaced");
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), k0);
+    assert!(
+        state.tenants().tenant_keys("beta").unwrap().keys().is_err(),
+        "beta's refusal stands until its own keys reload"
+    );
+    keys_of(&state, "gamma");
+    assert!(state.tenants().tenant_keys("delta").is_none());
+    let audit = state.unscoped_audit();
+    let td = TenantId::parse("delta").unwrap();
+    assert_eq!(audit.chain_signer_kid(&td), None);
+    assert!(audit.chain_trust(&td).kids().next().is_none());
+
+    // Only the tenant's own keys reload changes them.
+    reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), k1.key_id());
+    reload_tenant_keys(&state, "beta", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta_key.key_id());
+    // A disabled tenant has no keys to reload.
+    let gone = reload_tenant_keys(&state, "delta", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(gone.stable_code(), "tenant_unknown");
+
+    // Removed: its entry and its chain's key go.
+    std::fs::remove_dir_all(f.tenants.join("gamma")).unwrap();
+    reload_tenants(&state).await;
+    assert!(state.tenants().tenant_keys("gamma").is_none());
+    let tg = TenantId::parse("gamma").unwrap();
+    assert_eq!(audit.chain_signer_kid(&tg), None);
+    // Delta enabled again: its first keys, read from its key files.
+    f.tenant("delta");
+    reload_tenants(&state).await;
+    assert_eq!(
+        audit.chain_signer_kid(&td),
+        Some(keys_of(&state, "delta").issuer.key_id())
+    );
+}
+
+/// Two tenants whose keys reloads read the same key at once cannot both put it in force: the
+/// second to take the keyring lock checks the key again against the keys in force then, and
+/// is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_tenants_reloading_one_key_at_once_cannot_both_have_it() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let before = keys_of(&state, "alpha").issuer.key_id();
+    let shared = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    rotate_to(&f, "alpha", &shared);
+    rotate_to(&f, "beta", &shared);
+    let pause = pause_before_keyring_lock(&state, "alpha");
+    let alpha = spawn_reload(&state, "alpha");
+    pause.reached.await.unwrap();
+    // Alpha has read and checked the key; beta puts it in force meanwhile.
+    reload_tenant_keys(&state, "beta", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), shared.key_id());
+    pause.go.send(()).unwrap();
+    let refused = alpha.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+    let ta = TenantId::parse("alpha").unwrap();
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&ta), Some(before));
+    // The refusal is audited in alpha's chain.
+    let head = state.unscoped_audit().chain_head(&ta).unwrap().unwrap();
+    assert_eq!(
+        (head.record.tool.as_str(), head.record.reason.as_str()),
+        ("admin.keys.reload", "tenant_key_shared")
+    );
+}
+
+/// A key the platform's store chain started signing with while a tenant's keys reload held
+/// the same key is refused to the tenant: the platform's keys are read under the keyring lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_put_in_force_meanwhile_is_refused_to_a_tenant() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let before = keys_of(&state, "alpha").issuer.key_id();
+    let next = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    rotate_to(&f, "alpha", &next);
+    let pause = pause_before_keyring_lock(&state, "alpha");
+    let alpha = spawn_reload(&state, "alpha");
+    pause.reached.await.unwrap();
+    // The store's own chain is signed with that key from now on.
+    let store = Arc::clone(state.unscoped_audit());
+    let signer = next.detached_signer();
+    tokio::task::spawn_blocking(move || store.set_checkpoint_signer(signer).unwrap())
+        .await
+        .unwrap();
+    pause.go.send(()).unwrap();
+    let refused = alpha.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+}
+
+/// A tenant disabled by a tenants reload while its keys reload runs gets no keys from it: the
+/// reload checks, under the keyring lock, that the tenant is still registered and enabled
+/// with the entry it began with. So does a tenant removed and loaded again meanwhile, whose
+/// entry is a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_disabled_while_its_keys_reload_runs_gets_no_keys() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    std::fs::write(f.key_dir("alpha"), b"not a directory").unwrap();
+    let state = f.state();
+    std::fs::remove_file(f.key_dir("alpha")).unwrap();
+    std::fs::create_dir(f.key_dir("alpha")).unwrap();
+    let key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::write(f.key_dir("alpha").join(SIGNING_FILE), key.private_key_pem()).unwrap();
+
+    let pause = pause_before_keyring_lock(&state, "alpha");
+    let alpha = spawn_reload(&state, "alpha");
+    pause.reached.await.unwrap();
+    std::fs::write(
+        f.tenants
+            .join("alpha")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        "enabled = false\n",
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    pause.go.send(()).unwrap();
+    let refused = alpha.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_unknown");
+    assert!(state.tenants().tenant_keys("alpha").is_none());
+    let ta = TenantId::parse("alpha").unwrap();
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&ta), None);
+
+    // Beta, which has keys, is removed and loaded again while its reload waits: the entry in
+    // force is not the one the reload began with, so nothing is swapped.
+    let before = keys_of(&state, "beta").issuer.key_id();
+    let next = Issuer::generate(tenant_config(&state, "beta"));
+    let pause = pause_before_keyring_lock(&state, "beta");
+    let beta = spawn_reload(&state, "beta");
+    pause.reached.await.unwrap();
+    let saved = std::fs::read(
+        f.tenants
+            .join("beta")
+            .join(crate::tenancy::spec::TENANT_FILE),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(f.tenants.join("beta")).unwrap();
+    reload_tenants(&state).await;
+    std::fs::create_dir(f.tenants.join("beta")).unwrap();
+    std::fs::write(
+        f.tenants
+            .join("beta")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        saved,
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    rotate_to(&f, "beta", &next);
+    pause.go.send(()).unwrap();
+    let refused = beta.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_unknown");
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), before);
+}
+
+/// The default tenant's keys reload refuses a key that is a tenant's, under the keyring lock:
+/// the platform signs and verifies with none of a tenant's keys. A key of its own goes in.
+#[tokio::test]
+async fn the_platform_keys_reload_refuses_a_tenants_key() {
+    let f = Fixture::new(&["alpha"]);
+    let path = f.keys.parent().unwrap().join("attenuo.toml");
+    let mut config = f.config.clone();
+    config.source_path = Some(path.clone());
+    let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
+    let before = state.tenants().default_tenant().keys().issuer.key_id();
+    let write = |signing: &std::path::Path| {
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC_URL}\"\n\
+                 [issuer]\nprivate_key_pem_path = {:?}\n[audit]\ncheckpoint_every = 4\n",
+                signing.display().to_string()
+            ),
+        )
+        .unwrap();
+    };
+    let reload = || {
+        let state = Arc::clone(&state);
+        async move {
+            crate::routes::keys::reload_keys(
+                axum::extract::State(Arc::clone(&state)),
+                crate::tenant::TenantCtx::of(Arc::clone(state.tenants().default_tenant())),
+                axum::Extension(AdminIdentity::legacy()),
+                crate::routes::extract::Body(axum::body::Bytes::from_static(
+                    br#"{"allow_mismatch": true, "allow_drop_current": true, "allow_drop_audit_key": true}"#,
+                )),
+            )
+            .await
+        }
+    };
+    write(&f.key_dir("alpha").join(SIGNING_FILE));
+    let refused = reload().await.unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared", "{refused:?}");
+    assert_eq!(
+        state.tenants().default_tenant().keys().issuer.key_id(),
+        before
+    );
+
+    let own = f.keys.parent().unwrap().join("platform.pem");
+    let key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::write(&own, key.private_key_pem()).unwrap();
+    write(&own);
+    let answer = reload().await.unwrap().0;
+    assert_eq!(answer["signing_kid"], json!(key.key_id()));
+    assert_eq!(
+        state.tenants().default_tenant().keys().issuer.key_id(),
+        key.key_id()
+    );
+}
+
+/// The platform's keys reload is the default tenant's alone: for another tenant it answers
+/// `tenant_unknown` before it reads anything, and it does so as its first step.
+#[test]
+fn the_platform_keys_reload_answers_tenant_unknown_for_another_tenant() {
+    let other = TenantId::parse("alpha").unwrap();
+    let e = crate::routes::keys::platform_tenant_only(&other).unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_unknown");
+    crate::routes::keys::platform_tenant_only(&TenantId::default_tenant()).unwrap();
+    let src = include_str!("../routes/keys.rs");
+    let body = &src[src.find("pub async fn reload_keys(").unwrap()..];
+    let body = &body[body.find(") -> Result<").unwrap()..];
+    let first = body.lines().nth(1).unwrap().trim();
+    assert_eq!(first, "platform_tenant_only(tenant.id())?;");
+}
+
+/// A retired key file whose name does not end in `.pem` is refused, and the tenant fails
+/// closed; names starting with `.` are left alone.
+#[test]
+fn a_retired_key_file_not_named_pem_is_refused() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    for (t, name) in [("alpha", "old.key"), ("beta", ".hidden")] {
+        std::fs::create_dir_all(f.key_dir(t).join(PREVIOUS_DIR)).unwrap();
+        std::fs::write(f.key_dir(t).join(PREVIOUS_DIR).join(name), b"x").unwrap();
+    }
+    let state = f.state();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert_eq!(err.code(), "key_file_invalid", "{err}");
+    assert!(err.to_string().contains("does not end in `.pem`"), "{err}");
+    keys_of(&state, "beta");
+}
+
+/// A tenant's keys reload puts a changed lifetime of its spec in force even when its keys are
+/// the same: the answer and the record say `config_changed`, and the issuer in force uses the
+/// lifetime of the spec in force, not the one the keys were read with.
+#[tokio::test]
+async fn a_keys_reload_puts_a_changed_lifetime_in_force_with_the_same_keys() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let kid = keys_of(&state, "alpha").issuer.key_id();
+    let before = keys_of(&state, "alpha").issuer.config().default_ttl;
+    let ttl = before.whole_seconds() + 77;
+    std::fs::write(
+        f.tenants
+            .join("alpha")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        format!("[issuer]\ndefault_ttl_seconds = {ttl}\n"),
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    // The tenants reload keeps the keys, and with them the lifetime they were read with.
+    assert_eq!(keys_of(&state, "alpha").issuer.config().default_ttl, before);
+    let answer = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["changed"], json!(false), "{answer}");
+    assert_eq!(answer["config_changed"], json!(true), "{answer}");
+    let now_in_force = keys_of(&state, "alpha");
+    assert_eq!(now_in_force.issuer.key_id(), kid);
+    assert_eq!(
+        now_in_force.issuer.config().default_ttl,
+        time::Duration::seconds(ttl)
+    );
+    let ta = TenantId::parse("alpha").unwrap();
+    let head = state.unscoped_audit().chain_head(&ta).unwrap().unwrap();
+    assert_eq!(
+        (head.record.tool.as_str(), head.record.decision),
+        ("admin.keys.reload", Decision::Allow)
+    );
+    // Nothing changed since: an allow that changes nothing.
+    let again = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(again["config_changed"], json!(false), "{again}");
+}
+
+/// A public key of tenant beta planted among tenant acme's retired keys: at a takeover's
+/// re-read the tenant that held the key before (beta) keeps it, and the newcomer (acme) is
+/// refused it and fails closed, though acme comes first by name; logged and counted.
+#[tokio::test]
+async fn a_planted_key_fails_the_newcomer_closed_not_the_tenant_that_held_it() {
+    let f = Fixture::new(&["acme", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta");
+    let prev = f.key_dir("acme").join(PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("planted.pem"), beta.issuer.public_key_pem()).unwrap();
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys_of(&state, "beta").issuer.key_id(),
+        beta.issuer.key_id()
+    );
+    let acme = state.tenants().tenant_keys("acme").unwrap();
+    let err = acme.keys().unwrap_err();
+    assert_eq!(err.code(), "tenant_key_shared", "{err}");
+    assert!(err.to_string().contains("held it before"), "{err}");
+    let audit = state.unscoped_audit();
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("acme").unwrap()),
+        None
+    );
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("beta").unwrap()),
+        Some(beta.issuer.key_id())
+    );
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_keys_shared_total 1\n"));
+}
+
+/// A key that moves from one tenant to another in one change of the keyring (zeta gave it up
+/// on disk, alpha took it) goes in on alpha's chain, though alpha comes first by name and the
+/// store refuses a key another chain still holds: alpha's chain is set again once zeta's is.
+#[tokio::test]
+async fn a_key_that_moves_between_tenants_goes_in_on_the_new_owners_chain() {
+    let f = Fixture::new(&["alpha", "zeta"]);
+    let state = f.state();
+    let zeta_old = keys_of(&state, "zeta");
+    std::fs::write(
+        f.key_dir("alpha").join(SIGNING_FILE),
+        zeta_old.issuer.private_key_pem(),
+    )
+    .unwrap();
+    let fresh = Issuer::generate(tenant_config(&state, "zeta"));
+    std::fs::write(
+        f.key_dir("zeta").join(SIGNING_FILE),
+        fresh.private_key_pem(),
+    )
+    .unwrap();
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let audit = state.unscoped_audit();
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("alpha").unwrap()),
+        Some(zeta_old.issuer.key_id())
+    );
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("zeta").unwrap()),
+        Some(fresh.key_id())
+    );
+}
+
+/// A hook that holds the key read of `tenant` until the test ends (the returned sender is
+/// dropped) and records whether the keyring lock was held when the read began.
+fn hold_key_read(
+    state: &Arc<AppState>,
+    tenant: &'static str,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Arc<std::sync::Mutex<Vec<bool>>>,
+) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let locked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&locked);
+    let weak = Arc::downgrade(state);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if let Some(s) = weak.upgrade() {
+            seen.lock().unwrap().push(s.tenants().keyring_locked());
+        }
+        if name == tenant {
+            let _ = wait.lock().unwrap().recv();
+        }
+    });
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.before_key_read.lock().unwrap() = Some(hook);
+    *tenancy.key_read_deadline.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+    (release, locked)
+}
+
+/// A key read that does not end within its deadline (a slow Vault) fails that tenant closed,
+/// logged and counted, and the takeover's re-read goes on for the others; the keys are read
+/// with the keyring lock free. A tenants reload's first load is bounded the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_key_read_fails_that_tenant_closed_and_the_rest_goes_on() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta").issuer.key_id();
+    let (release, locked) = hold_key_read(&state, "alpha");
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(err.to_string().contains("not read within 200 ms"), "{err}");
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta);
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&TenantId::parse("alpha").unwrap()),
+        None
+    );
+    assert_eq!(
+        *locked.lock().unwrap(),
+        [false, false],
+        "read under the keyring lock"
+    );
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_key_reads_late_total 1\n"));
+    drop(release);
+
+    // A tenant added: its first keys are read before the keyring lock, within the deadline.
+    f.tenant("gamma");
+    let (release, locked) = hold_key_read(&state, "gamma");
+    reload_tenants(&state).await;
+    let entry = state.tenants().tenant_keys("gamma").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(err.to_string().contains("not read within 200 ms"), "{err}");
+    assert_eq!(*locked.lock().unwrap(), [false]);
+    drop(release);
+}
+
+/// Chain keys the store still refuses once every other tenant's went in (another chain holds
+/// one) leave that tenant's chain with no key, failing closed, not with the keys it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let (ta, tb) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
+    let alpha = keys_of(&state, "alpha").issuer.key_id();
+    assert!(state.unscoped_audit().chain_signer_kid(&tb).is_some());
+    // beta's next keys are alpha's, which alpha's chain holds and keeps.
+    let pem = std::fs::read_to_string(f.key_dir("alpha").join(SIGNING_FILE)).unwrap();
+    let issuer = Issuer::from_pem(keys_of(&state, "beta").issuer.config().clone(), &pem).unwrap();
+    let before = state.tenants().keyring();
+    let mut next = (*before).clone();
+    let entry = state.tenants().tenant_keys("beta").unwrap();
+    next.insert(
+        "beta".to_owned(),
+        Arc::new(entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap())),
+    );
+    crate::state::install_chain_keys(&state, &next, &before);
+    let audit = state.unscoped_audit();
+    assert_eq!(audit.chain_signer_kid(&tb), None, "beta's chain kept a key");
+    assert_eq!(audit.chain_trust(&tb).kids().count(), 0);
+    assert_eq!(audit.chain_signer_kid(&ta), Some(alpha));
+}
+
+/// All of one reading of tenants' keys is bounded too ([`crate::tenancy::key_reload::KEY_READS_TOTAL`]):
+/// a read still running at the bound, even inside its own deadline, fails its tenant closed,
+/// logged and counted, and the takeover's re-read ends with the others in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reads_of_every_tenants_key_end_at_their_bound() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta").issuer.key_id();
+    let (release, _locked) = hold_key_read(&state, "alpha");
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.key_read_deadline.lock().unwrap() = Some(std::time::Duration::from_secs(3600));
+    *tenancy.key_reads_total.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not read within 200 ms, the bound of reading every tenant's key"),
+        "{err}"
+    );
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta);
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_key_reads_late_total 1\n"));
+    drop(release);
+}
+
+/// A tenant's keys reload writes its records (the `allow`, and the `deny` that follows it when
+/// a check under the keyring lock refuses it) with the keyring lock free: an append can wait at
+/// the tenant chain's bound, and must not hold the other changes of keys off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_keys_reload_writes_its_records_outside_the_keyring_lock() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let shared = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    rotate_to(&f, "alpha", &shared);
+    rotate_to(&f, "beta", &shared);
+    let locked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&locked);
+    let weak = Arc::downgrade(&state);
+    let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        if let Some(s) = weak.upgrade() {
+            seen.lock().unwrap().push(s.tenants().keyring_locked());
+        }
+    });
+    *state
+        .tenancy()
+        .unwrap()
+        .before_tenant_record
+        .lock()
+        .unwrap() = Some(hook);
+    let pause = pause_before_keyring_lock(&state, "alpha");
+    let alpha = spawn_reload(&state, "alpha");
+    pause.reached.await.unwrap();
+    reload_tenant_keys(&state, "beta", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    pause.go.send(()).unwrap();
+    let refused = alpha.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    // beta's allow, alpha's allow, alpha's deny.
+    assert_eq!(*locked.lock().unwrap(), [false, false, false]);
+    let ta = TenantId::parse("alpha").unwrap();
+    let head = state.unscoped_audit().chain_head(&ta).unwrap().unwrap();
+    assert_eq!(head.record.reason, "tenant_key_shared");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A fake identity provider: a JWKS of one Ed25519 key made here, and ID-JAGs signed with it.
+// ---------------------------------------------------------------------------------------------
+
+struct FakeIdp {
+    issuer: String,
+    encoding: jsonwebtoken::EncodingKey,
+    _task: Abort,
+}
+
+struct Abort(tokio::task::JoinHandle<()>);
+
+impl Drop for Abort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl FakeIdp {
+    async fn start() -> Self {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
+        let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+                                    "use": "sig", "kid": "k1", "x": x}]});
+        let discovery = json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")});
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || {
+                    let d = discovery.clone();
+                    async move { axum::Json(d) }
+                }),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(move || {
+                    let j = jwks.clone();
+                    async move { axum::Json(j) }
+                }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            issuer,
+            encoding: jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref()),
+            _task: Abort(task),
+        }
+    }
+
+    fn config(&self) -> crate::config::IdpConfig {
+        crate::config::IdpConfig {
+            issuer: self.issuer.clone(),
+            audience: "attenuo-client".into(),
+            jwks_url: None,
+            allowed_algs: vec!["EdDSA".into()],
+            attribute_claims: Vec::new(),
+            jwks_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+            tenant: None,
+            id_jag_ceiling: None,
+            credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            ca_pem_path: None,
+            client_ids: Default::default(),
+        }
+    }
+
+    /// An ID-JAG for the authorization server `aud`.
+    fn id_jag(&self, aud: &str) -> String {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let claims = json!({
+            "iss": self.issuer, "aud": aud, "sub": "alice", "client_id": "planner",
+            "jti": uuid::Uuid::new_v4().to_string(), "iat": now, "exp": now + 300,
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        header.typ = Some(crate::idp::ID_JAG_TYP.into());
+        jsonwebtoken::encode(&header, &claims, &self.encoding).unwrap()
+    }
+}

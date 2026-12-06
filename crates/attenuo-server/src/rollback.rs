@@ -314,9 +314,29 @@ impl FullCheck {
         Ok(seq)
     }
 
+    /// The keys a checkpoint of `chain` in the sink must verify under: the node's keys for the
+    /// default chain; for a tenant's chain, the keys the store holds for that chain alone
+    /// (plan PR 7), so a checkpoint signed by another tenant's key or by the platform key is
+    /// no reference for it.
+    fn keys_for(&self, chain: &ChainRef) -> CheckpointKeys {
+        match chain.tenant() {
+            None => self.keys.clone(),
+            Some(t) => attenuo_audit::AuditChainsIn::chain_trust(&*self.audit, t).uncapped_keys(),
+        }
+    }
+
     /// The check of a registered tenant whose chain the database does not hold: a checkpoint
     /// of that chain in the sink that verifies means the chain was born and the database lost
-    /// it (a rollback); a sink that holds nothing for it passes.
+    /// it (a rollback); a sink that holds nothing for it passes. A checkpoint in the sink with
+    /// no key to judge it by (a tenant whose keys could not be read: its chain trusts nothing)
+    /// cannot tell a lost chain from one planted by whoever can write to the sink. With a
+    /// reference required it is not passed (`Unavailable`). With none required it is passed,
+    /// logged and counted (`cluster_rollback_unjudged_total`): refusing it would let a writer to
+    /// the sink stop the whole node's start and takeover by planting an object at a keyless
+    /// tenant's place, which a missing reference is already allowed to do nothing about. That
+    /// tenant's chain has no key meanwhile, so it fails closed at its bound; once its keys are
+    /// back the next full check (start, takeover, reconnect) judges the checkpoint. Holding the
+    /// tenant until then is not built (a known limit, in the threat model).
     fn judge_unborn(&self, chain: &ChainRef) -> Result<(), RollbackVerdict> {
         let tenant = chain.tenant().map(TenantId::as_str);
         let read = match &self.reference {
@@ -327,9 +347,33 @@ impl FullCheck {
             ),
             Some(r) => r.newest_in(tenant, 0),
         };
+        let keys = self.keys_for(chain);
         match read {
             Ok(None) => Ok(()),
-            Ok(Some(s)) => match self.keys.verify_in(chain, &s.checkpoint) {
+            Ok(Some(s)) if keys.is_empty() && self.required => {
+                Err(RollbackVerdict::Unavailable(format!(
+                    "the database holds no such chain, and the sink holds its checkpoint at seq \
+                     {}, but the node holds no key of the chain to judge it by",
+                    s.checkpoint.seq
+                )))
+            }
+            Ok(Some(s)) if keys.is_empty() => {
+                tracing::error!(
+                    tenant = tenant.unwrap_or_default(),
+                    seq = s.checkpoint.seq,
+                    "the full rollback check passed a checkpoint in the sink it could not judge: \
+                     the database holds no chain of this tenant and this node holds none of its \
+                     keys, so a lost chain cannot be told from a planted object; no rollback \
+                     reference is required. The tenant fails closed until its keys are back, \
+                     and the next full check judges it then"
+                );
+                self.facts
+                    .1
+                    .rollback_unjudged
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(Some(s)) => match keys.verify_in(chain, &s.checkpoint) {
                 Ok(()) => Err(RollbackVerdict::Rollback(format!(
                     "the database holds no such chain, but the sink holds its checkpoint at \
                      seq {}: the database lost a chain that was attested outside it",
@@ -376,13 +420,15 @@ impl FullCheck {
                     .map(|s| {
                         // Whoever can write to the sink cannot make a reference: it must
                         // verify under a key this node trusts, as a checkpoint of this chain.
-                        self.keys.verify_in(chain, &s.checkpoint).map_err(|why| {
-                            format!(
-                                "the newest checkpoint in the sink (seq {}) does not verify \
+                        self.keys_for(chain)
+                            .verify_in(chain, &s.checkpoint)
+                            .map_err(|why| {
+                                format!(
+                                    "the newest checkpoint in the sink (seq {}) does not verify \
                                  under a key this node trusts: {why}",
-                                s.checkpoint.seq
-                            )
-                        })?;
+                                    s.checkpoint.seq
+                                )
+                            })?;
                         Ok(Reference {
                             seq: s.checkpoint.seq,
                             head_hash: s.checkpoint.head_hash,

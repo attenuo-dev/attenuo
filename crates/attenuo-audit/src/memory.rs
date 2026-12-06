@@ -24,6 +24,9 @@ use crate::query::{EntryFilter, Order};
 pub struct MemoryAudit {
     entries: Mutex<Vec<AuditEntry>>,
     tenants: Mutex<BTreeMap<TenantId, Vec<AuditEntry>>>,
+    /// The keys each tenant's chain was given (plan PR 7): kept and answered, though the
+    /// memory log signs nothing.
+    keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
 }
 
 impl MemoryAudit {
@@ -225,6 +228,75 @@ impl AuditChainsIn for MemoryAudit {
     ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
         tenant_chain(tenant)?;
         Err(crate::chains::not_served(tenant, "audit retention"))
+    }
+
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        tenant_chain(tenant)?;
+        let _changing = self.keys.changing();
+        if let Some(s) = &signer {
+            self.chain_check_kids(tenant, &[s.kid()])?;
+        }
+        Ok(self.keys.set_signer_plain(tenant, signer))
+    }
+
+    /// The chain's own key: the memory log has no signer of its own.
+    fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
+        self.keys.own_kid(tenant)
+    }
+
+    fn chain_apply_trust(
+        &self,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError> {
+        if tenant.is_default() {
+            return Ok(());
+        }
+        let _changing = self.keys.changing();
+        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
+        self.chain_check_kids(tenant, &kids)?;
+        self.keys.put_trust(tenant, plan);
+        Ok(())
+    }
+
+    fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
+        (*self.keys.trust_of(
+            tenant,
+            &std::sync::Arc::new(crate::CheckpointTrust::default()),
+        ))
+        .clone()
+    }
+
+    fn chain_kids(&self) -> std::collections::BTreeSet<String> {
+        self.keys
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect())
+            .into_values()
+            .flatten()
+            .collect()
+    }
+
+    /// The memory log has no chain of its own that signs or trusts a key: only the tenants'
+    /// chains are checked against each other.
+    fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
+        if !self.keys.own_required() {
+            return Ok(());
+        }
+        let chains = self
+            .keys
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
+        crate::chain_keys::check_kids(tenant, kids, &std::collections::BTreeSet::new(), &chains)
+    }
+
+    fn chains_own_keys_required(&self) -> bool {
+        self.keys.own_required()
+    }
+
+    fn chains_require_own_keys(&self) {
+        self.keys.require_own();
     }
 
     /// The tenant's own list, filtered in the process. It is never pruned, so there is no

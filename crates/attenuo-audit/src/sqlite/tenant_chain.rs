@@ -912,6 +912,14 @@ impl AuditChainsIn for SqliteAudit {
                 .into_iter()
                 .filter(|(_, head, last)| head > last)
                 .map(|(t, _, _)| t)
+                // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
+                // own, and holds up none of the others.
+                .filter(|t| {
+                    !matches!(
+                        self.inner.chain_keys.signer_for(t),
+                        crate::chain_keys::ChainSigner::None
+                    )
+                })
                 .collect()
         };
         if moved.is_empty() {
@@ -970,6 +978,98 @@ impl AuditChainsIn for SqliteAudit {
             chain,
             tenant: tenant.clone(),
         }))
+    }
+
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        tenant_chain(tenant)?;
+        let _changing = self.inner.chain_keys.changing();
+        if let Some(s) = &signer {
+            self.chain_check_kids(tenant, &[s.kid()])?;
+        }
+        // The store's set of known keys excuses a missing row of the default chain only, so a
+        // tenant's key never joins it: a tenant key must not vouch for the default chain.
+        Ok(self.inner.chain_keys.set_signer_plain(tenant, signer))
+    }
+
+    fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
+        if tenant.is_default() {
+            return None;
+        }
+        match self.inner.chain_keys.signer_for(tenant) {
+            crate::chain_keys::ChainSigner::Own(s) => Some(s.kid()),
+            crate::chain_keys::ChainSigner::None => None,
+            crate::chain_keys::ChainSigner::Store => crate::AuditLog::checkpoint_signer_kid(self),
+        }
+    }
+
+    fn chain_apply_trust(
+        &self,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError> {
+        if tenant.is_default() {
+            return Ok(());
+        }
+        let _changing = self.inner.chain_keys.changing();
+        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
+        self.chain_check_kids(tenant, &kids)?;
+        self.inner.chain_keys.put_trust(tenant, plan);
+        Ok(())
+    }
+
+    fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
+        if tenant.is_default() {
+            return crate::CheckpointTrust::default();
+        }
+        (*self.inner.chain_keys.trust_of(
+            tenant,
+            &std::sync::Arc::new(crate::AuditLog::checkpoint_trust(self)),
+        ))
+        .clone()
+    }
+
+    fn chain_kids(&self) -> std::collections::BTreeSet<String> {
+        self.inner
+            .chain_keys
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect())
+            .into_values()
+            .flatten()
+            .collect()
+    }
+
+    fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
+        if !self.inner.chain_keys.own_required() {
+            return Ok(());
+        }
+        // The store's own keys matter only to a tenant's chain; for the store's own chain they
+        // are not read (a prepared swap of its signer holds the signer's lock while its trust
+        // is planned).
+        let mut store = std::collections::BTreeSet::new();
+        if !tenant.is_default() {
+            store.extend(
+                crate::AuditLog::checkpoint_trust(self)
+                    .kids()
+                    .map(str::to_owned),
+            );
+            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
+        }
+        let chains = self
+            .inner
+            .chain_keys
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
+        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
+    }
+
+    fn chains_own_keys_required(&self) -> bool {
+        self.inner.chain_keys.own_required()
+    }
+
+    fn chains_require_own_keys(&self) {
+        self.inner.chain_keys.require_own();
     }
 
     /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and

@@ -285,6 +285,12 @@ pub struct Metrics {
     approvals_expired: AtomicU64,
     /// Gated calls refused `approval_declined` (ADR-0029).
     approvals_reask_refused: AtomicU64,
+    /// Tenant keys refused because another tenant claimed the same `kid` in the same read
+    /// (plan PR 7): the tenant that held it before keeps it, a newcomer is refused.
+    tenant_keys_shared: AtomicU64,
+    /// Tenant keys not read within their deadline at a takeover or a tenants reload (plan
+    /// PR 7): that tenant has no keys until its keys reload.
+    tenant_key_reads_late: AtomicU64,
     /// Reads of the declined approvals that failed, so the call was asked as before (ADR-0029).
     approvals_decline_lookup_errors: AtomicU64,
     /// Output labelling (ADR-0009): results recorded, by label (trusted, untrusted), and
@@ -439,6 +445,8 @@ impl Default for Metrics {
             approvals_consumed: Default::default(),
             approvals_expired: AtomicU64::default(),
             approvals_reask_refused: AtomicU64::default(),
+            tenant_keys_shared: AtomicU64::default(),
+            tenant_key_reads_late: AtomicU64::default(),
             approvals_decline_lookup_errors: AtomicU64::default(),
             results_recorded: Default::default(),
             taint_matches: Default::default(),
@@ -980,6 +988,17 @@ impl Metrics {
     /// declined less than `[approvals] decline_blocks_retry_seconds` ago (ADR-0029).
     pub fn approval_reask_refused(&self) {
         self.approvals_reask_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one tenant's key refused because another tenant claimed the same `kid` in the
+    /// same read of the keyring (plan PR 7).
+    pub fn tenant_key_shared(&self) {
+        self.tenant_keys_shared.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one tenant's key not read within its deadline (plan PR 7).
+    pub fn tenant_key_read_late(&self) {
+        self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one failed read of a call's declined approvals: the decline block could not be
@@ -1747,6 +1766,17 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.key_ceiling_conflicts.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_key_ceiling_conflicts_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_unjudged_total",
+            "Full rollback checks that found a checkpoint in the sink for a registered tenant \
+             whose chain the database does not hold and whose keys this node does not have, and \
+             passed it unjudged because no rollback reference is required (Postgres). Always 0 \
+             on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
         for (name, help, read) in [
             (
                 "cluster_replication_refused",
@@ -1990,6 +2020,21 @@ impl Metrics {
             "Gated calls refused approval_declined: the same holder asked again for a call \
              declined less than [approvals] decline_blocks_retry_seconds ago.",
             &self.approvals_reask_refused,
+        );
+        simple_counter(
+            out,
+            "tenant_keys_shared_total",
+            "Tenant keys refused because another tenant's key files held the same kid when the \
+             keyring was read (start, tenants reload, takeover): the tenant that held it before \
+             keeps it, a tenant that did not is refused and fails closed.",
+            &self.tenant_keys_shared,
+        );
+        simple_counter(
+            out,
+            "tenant_key_reads_late_total",
+            "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
+             Vault): the tenant has no keys and fails closed until its keys reload.",
+            &self.tenant_key_reads_late,
         );
         simple_counter(
             out,

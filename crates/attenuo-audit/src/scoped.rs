@@ -134,6 +134,24 @@ impl<S: ?Sized> TenantScoped<S> {
     }
 }
 
+impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
+    /// Refuse `kids`, keys about to be given to this handle's chain, when one is a key of
+    /// another chain of the store (ADR-0039 section 6; plan PR 7): the store's own check
+    /// ([`AuditChainsIn::chain_check_kids`]), made here too for the steps that only plan (a
+    /// trust planned is checked before it is applied).
+    ///
+    /// Only once own keys are required ([`AuditChainsIn::chains_own_keys_required`], as the
+    /// server requires them of every store): before, a chain never given keys is the store
+    /// signer's and trusts the store's keys by design (the store tests of plan PR 5).
+    fn refuse_foreign_kids<'k>(
+        &self,
+        kids: impl IntoIterator<Item = &'k str>,
+    ) -> Result<(), AuditError> {
+        let kids: Vec<String> = kids.into_iter().map(str::to_owned).collect();
+        self.inner.chain_check_kids(&self.tenant, &kids)
+    }
+}
+
 impl<S: std::fmt::Debug + ?Sized> std::fmt::Debug for TenantScoped<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantScoped")
@@ -625,58 +643,117 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         }
     }
 
+    /// For a tenant's chain: that chain's own key (plan PR 7, [`crate::chain_keys`]), never
+    /// the store's signer, which signs the default chain. The `kid` of the key that signed the
+    /// chain before (the store's, for a chain never given keys while own keys are not
+    /// required), empty when nothing did.
     fn set_checkpoint_signer(
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<String, AuditError> {
-        // The store's signer is the platform's and signs every chain: a tenant's handle must
-        // not change it. A tenant's own key, and the changes of it, are plan PR 7.
-        self.default_only("a change of the checkpoint signer")?;
-        self.inner.set_checkpoint_signer(signer)
+        self.refuse_foreign_kids([signer.kid().as_str()])?;
+        match self.other_chain() {
+            None => self.inner.set_checkpoint_signer(signer),
+            Some(t) => {
+                crate::chains::tenant_chain(t)?;
+                let before = self.inner.chain_signer_kid(t);
+                self.inner.chain_set_signer(t, Some(signer))?;
+                Ok(before.unwrap_or_default())
+            }
+        }
     }
 
+    /// For a tenant's chain: the key that signs it ([`AuditChainsIn::chain_signer_kid`]).
     fn checkpoint_signer_kid(&self) -> Option<String> {
-        self.inner.checkpoint_signer_kid()
+        match self.other_chain() {
+            None => self.inner.checkpoint_signer_kid(),
+            Some(t) => self.inner.chain_signer_kid(t),
+        }
     }
 
     fn prepare_checkpoint_signer(
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<SignerSwap<'_>, AuditError> {
-        self.default_only("a change of the checkpoint signer")?;
-        self.inner.prepare_checkpoint_signer(signer)
+        self.refuse_foreign_kids([signer.kid().as_str()])?;
+        match self.other_chain() {
+            None => self.inner.prepare_checkpoint_signer(signer),
+            Some(t) => {
+                // Checked now, so the commit cannot fail for the tenant.
+                crate::chains::tenant_chain(t)?;
+                Ok(SignerSwap::new(move || {
+                    let before = self.inner.chain_signer_kid(t);
+                    self.inner.chain_set_signer(t, Some(signer))?;
+                    Ok(before.unwrap_or_default())
+                }))
+            }
+        }
     }
 
+    /// For a tenant's chain: every key of `keys`, with no ceiling, and nothing read
+    /// ([`crate::chain_keys`]): a key `keys` leaves out counts for none of the chain's
+    /// checkpoints.
     fn plan_checkpoint_trust(
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
-        self.default_only("a checkpoint trust plan")?;
-        self.inner.plan_checkpoint_trust(keys)
+        self.refuse_foreign_kids(keys.kids())?;
+        match self.other_chain() {
+            None => self.inner.plan_checkpoint_trust(keys),
+            Some(_) => Ok(crate::CheckpointTrust::of_keys(keys)),
+        }
     }
 
+    /// As [`plan_checkpoint_trust`](Self::plan_checkpoint_trust) for a tenant's chain.
     fn listed_checkpoint_trust(
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
-        self.default_only("a checkpoint trust plan")?;
-        self.inner.listed_checkpoint_trust(keys)
+        self.refuse_foreign_kids(keys.kids())?;
+        match self.other_chain() {
+            None => self.inner.listed_checkpoint_trust(keys),
+            Some(_) => Ok(crate::CheckpointTrust::of_keys(keys)),
+        }
     }
 
+    /// For a tenant's chain: that chain's trust alone ([`AuditChainsIn::chain_apply_trust`]).
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
-        // Infallible: a tenant's handle cannot make a plan (above), and puts none in force.
-        if self.other_chain().is_none() {
-            self.inner.apply_checkpoint_trust(plan);
+        match self.other_chain() {
+            None => self.inner.apply_checkpoint_trust(plan),
+            Some(t) => {
+                // A plan made by this handle was checked when it was made; one refused now
+                // (a key another chain took meanwhile) changes nothing.
+                if let Err(e) = self.inner.chain_apply_trust(t, plan) {
+                    tracing::error!(tenant = %t, error = %e, "a tenant chain's trust was not applied");
+                }
+            }
         }
     }
 
     fn checkpoint_trust(&self) -> crate::CheckpointTrust {
-        self.inner.checkpoint_trust()
+        match self.other_chain() {
+            None => self.inner.checkpoint_trust(),
+            Some(t) => self.inner.chain_trust(t),
+        }
     }
 
     fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) -> Result<(), AuditError> {
-        self.default_only("a change of the trusted checkpoint keys")?;
-        self.inner.trust_checkpoint_keys(keys)
+        self.refuse_foreign_kids(keys.kids())?;
+        match self.other_chain() {
+            None => self.inner.trust_checkpoint_keys(keys),
+            Some(t) => {
+                // Added to what the chain trusts, as for the default chain.
+                let now = self.inner.chain_trust(t);
+                let plan = now
+                    .keys
+                    .into_iter()
+                    .filter(|(kid, _)| !now.ceilings.contains_key(kid))
+                    .fold(crate::CheckpointTrust::of_keys(keys), |p, (kid, key)| {
+                        p.with_key(kid, key)
+                    });
+                self.inner.chain_apply_trust(t, plan)
+            }
+        }
     }
 
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {

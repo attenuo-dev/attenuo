@@ -74,6 +74,8 @@ enum PassError {
     /// The leader fence refused the pass (this node does not lead): a write
     /// ([`AuditError::LeaderFenced`]) or a read ([`AuditError::NotLeader`]), at the epoch it held.
     Fenced { write: bool, epoch: Option<u64> },
+    /// The chain has no key (plan PR 7, [`crate::chain_keys`]): nothing signs it.
+    NoKey,
 }
 
 impl std::fmt::Display for PassError {
@@ -83,6 +85,7 @@ impl std::fmt::Display for PassError {
             Self::Store(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
+            Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
             Self::Fenced { .. } => write!(f, "{}", self.to_audit()),
         }
     }
@@ -103,6 +106,7 @@ impl PassError {
                 write: false,
                 epoch,
             },
+            AuditError::NoCheckpointSigner => Self::NoKey,
             other => Self::Store(other.to_string()),
         }
     }
@@ -111,6 +115,7 @@ impl PassError {
         match self {
             Self::Signer(s) => AuditError::Signer(s.clone()),
             Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
+            Self::NoKey => AuditError::NoCheckpointSigner,
             Self::Fenced { write: true, epoch } => AuditError::LeaderFenced { epoch: *epoch },
             Self::Fenced {
                 write: false,
@@ -142,6 +147,8 @@ struct Flags {
     last_refused: Option<u64>,
     /// The chains of the tenants other than the default (ADR-0039 section 6, point 7).
     chains: ChainBook<PassError>,
+    /// Tests: the wait before a failed pass is tried again, in place of [`RETRY_EVERY`].
+    retry_every: Option<Duration>,
 }
 
 /// What a handle handed over to the signer: read in one piece before a snapshot starts.
@@ -205,9 +212,10 @@ impl SignerState {
         let f = self.flags();
         // A pass the leader fence refused is no fault of the signer: the node does not lead.
         let failed = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
+        // Nor is a chain with no key (plan PR 7): it fails closed on its own.
         let chain_failed = f
             .chains
-            .any_failed_but(|e| matches!(e, PassError::Fenced { .. }));
+            .any_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey));
         (
             failed || chain_failed || f.latched.is_some() || f.start_failed,
             f.latched,
@@ -254,6 +262,12 @@ impl SignerState {
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_chains_per_pass(&self, cap: usize) {
         self.flags().chains.set_cap(cap);
+    }
+
+    /// Tests: wait `every` before a failed pass is tried again.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_retry_every(&self, every: Duration) {
+        self.flags().retry_every = Some(every);
     }
 
     /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each
@@ -480,7 +494,7 @@ impl SignerState {
 
     fn next_pass(&self, failing: bool) -> bool {
         let mut f = self.flags();
-        let until = Instant::now() + RETRY_EVERY;
+        let until = Instant::now() + f.retry_every.unwrap_or(RETRY_EVERY);
         while !f.wake && !f.stop {
             if failing {
                 let left = until.saturating_duration_since(Instant::now());
@@ -813,7 +827,7 @@ impl Inner {
         let mut f = state.flags();
         let was_failing = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }))
             || f.chains
-                .any_failed_but(|e| matches!(e, PassError::Fenced { .. }));
+                .any_failed_but(|e| matches!(e, PassError::Fenced { .. } | PassError::NoKey));
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
             Err((head, e)) => (head, Err(e)),
@@ -856,11 +870,15 @@ impl Inner {
         let mut f = state.flags();
         f.finished += 1;
         f.last = Some(result.clone());
-        let again = (chains.more && !chains.failed) || f.chains.has_waiters();
+        let again = f.chains.after_pass(pass, chains.more, |e| {
+            matches!(e, PassError::NoKey | PassError::Fenced { .. })
+        }) || f.chains.has_waiters();
         if again {
             // A chain was left out of this pass (the cap), or a caller waits on one it did not
-            // serve: the next pass at once. A pass that failed leaves the chains it left out
-            // to the retry, so that a signer that is down is not asked again at once.
+            // serve: the next pass at once. The chains whose pass failed rest
+            // (`ChainBook::after_pass`): they do not count as left out, so a key that is down
+            // does not keep the passes running, and they are served again when the round
+            // comes back to them.
             f.wake = true;
         }
         drop(f);
@@ -1181,26 +1199,36 @@ impl Inner {
                 more: false,
             };
         }
+        // A chain with no key (plan PR 7) is not served: its waiters are told so, and it does
+        // not count as a failure of the signer, which the other chains share.
+        let keyless = |t: &TenantId| {
+            matches!(
+                self.chain_keys.signer_for(t),
+                crate::chain_keys::ChainSigner::None
+            )
+        };
+        let (ask, dropped) = ask.without(keyless);
+        let ask = &ask;
+        let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = dropped
+            .into_iter()
+            .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
+            .collect();
         let heads = match super::tenant_chain::list_chain_heads(&self.store) {
             Ok(h) => h,
             Err(e) => {
+                // The retry reads the chains again: nothing goes on at once.
                 return ChainsDone {
                     failed: refuse_wanted(PassError::of(e)),
-                    more: true,
-                }
+                    more: false,
+                };
             }
         };
         let may_owe: Vec<TenantId> = heads
             .iter()
-            .filter(|(t, head)| ask.may_owe(t, *head))
+            .filter(|(t, head)| ask.may_owe(t, *head) && !keyless(t))
             .map(|(t, _)| t.clone())
             .collect();
-        let mut owed = may_owe.clone();
-        owed.extend(ask.wanted.iter().cloned());
-        owed.sort();
-        owed.dedup();
-        let chosen = ask.chosen(may_owe);
-        let more = owed.len() > chosen.len();
+        let (chosen, more) = ask.chosen(may_owe);
         let every = c.every;
         let mut results = Vec::with_capacity(chosen.len());
         let mut to_sign = Vec::with_capacity(chosen.len());
@@ -1208,8 +1236,9 @@ impl Inner {
             let chain = ChainRef::of(&t);
             let handed = state.flags().chains.handed(&t);
             let latched = state.flags().latched;
+            let trust = self.trust_of(&t);
             let read = self.store.tenant_fenced_snapshot(&t, |tx| {
-                let Some(mut ctx) = PgTenantTx::new(tx, &chain, &self.trust, false) else {
+                let Some(mut ctx) = PgTenantTx::new(tx, &chain, &trust, false) else {
                     return Err(AuditError::ChainNotServed("not a tenant chain".into()));
                 };
                 if let Some(seq) = latched {
@@ -1217,7 +1246,7 @@ impl Inner {
                 }
                 let floor = handed.trusted.min(ctx.newest_checkpoint_seq()?);
                 for (seq, hash) in handed.above(floor) {
-                    if !chain_row_holds(&self.trust, &mut ctx, seq, &hash)? {
+                    if !chain_row_holds(&trust, &mut ctx, seq, &hash)? {
                         return Err(AuditError::SignerLatched {
                             seq: state.latch(seq),
                         });
@@ -1264,10 +1293,28 @@ impl Inner {
                 Err(e) => results.push((t, None, Err(PassError::of(e)))),
             }
         }
-        let signer = c.signer();
-        let mut signer_down: Option<AuditError> = None;
+        // Each chain with its own key (plan PR 7) or the store's. A signer that fails ends the
+        // signing with that signer: every chain after it signed by the same key gets that
+        // error; the chains of other keys go on.
+        let store_signer = c.signer();
+        let mut signer_down: std::collections::BTreeMap<String, AuditError> =
+            std::collections::BTreeMap::new();
         for (t, head, targets) in to_sign {
-            if let Some(e) = &signer_down {
+            let signer = match self.chain_keys.signer_for(&t) {
+                crate::chain_keys::ChainSigner::Store => store_signer.clone(),
+                crate::chain_keys::ChainSigner::Own(s) => s,
+                crate::chain_keys::ChainSigner::None => {
+                    // Its key went between the read and here.
+                    unserved.push((
+                        t,
+                        Some(head),
+                        Err(PassError::of(AuditError::NoCheckpointSigner)),
+                    ));
+                    continue;
+                }
+            };
+            let kid = signer.kid();
+            if let Some(e) = signer_down.get(&kid) {
                 results.push((
                     t,
                     Some(head),
@@ -1277,11 +1324,12 @@ impl Inner {
             }
             let chain = ChainRef::of(&t);
             let mut signed = Vec::with_capacity(targets.len());
+            let mut failed: Option<AuditError> = None;
             for target in &targets {
                 match chain_engine::sign_target_in(&signer, &chain, target, deadline) {
                     Ok(cp) => signed.push(cp),
                     Err(e) => {
-                        signer_down = Some(e);
+                        failed = Some(e);
                         break;
                     }
                 }
@@ -1291,20 +1339,23 @@ impl Inner {
             } else {
                 self.store_chain(c, &t, &chain, &signed)
             };
-            let r = match (&signer_down, stored) {
+            let r = match (&failed, stored) {
                 (_, Err(e)) => Err(PassError::of(e)),
                 (Some(e), Ok(())) => Err(PassError::of(chain_engine::copy_error(e))),
                 (None, Ok(())) => Ok(()),
             };
+            if let Some(e) = failed {
+                signer_down.insert(kid, e);
+            }
             // Its head is noted as seen either way, so a boundary passed while the signer
             // could not sign is not signed late (the head is); a chain whose pass failed is
             // read again by the next pass all the same (`PassAsk::may_owe`).
             results.push((t, Some(head), r));
         }
-        ChainsDone {
-            failed: answer(results),
-            more,
-        }
+        let failed = answer(results);
+        // Keyless chains are answered, but are no failure of the signer.
+        answer(unserved);
+        ChainsDone { failed, more }
     }
 
     /// Step 4 of [`chain_steps`](Self::chain_steps) for one chain.
@@ -1324,10 +1375,17 @@ impl Inner {
             .signer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kid = current.kid();
+        // Read before the hold: a second read lock of the same thread can wait behind a swap.
+        let trust = self.trust_of(tenant);
+        // The chains' keys too, from their kid check to the commit (plan PR 7).
+        let held = self.chain_keys.hold();
+        let kid = self
+            .chain_keys
+            .kid_in(&held, tenant, &current.kid())
+            .ok_or(AuditError::NoCheckpointSigner)?;
         let stored = self.store.tenant_write(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
-            let Some(mut ctx) = PgTenantTx::new(tx, chain, &self.trust, true) else {
+            let Some(mut ctx) = PgTenantTx::new(tx, chain, &trust, true) else {
                 return Err(AuditError::ChainNotServed("not a tenant chain".into()));
             };
             let mut created = Vec::new();
@@ -1339,6 +1397,7 @@ impl Inner {
             }
             Ok(created)
         });
+        drop(held);
         drop(current);
         let created = stored?;
         if let Some(newest) = signed.iter().map(|cp| cp.seq).max() {
