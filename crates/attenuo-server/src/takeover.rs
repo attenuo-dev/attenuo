@@ -197,6 +197,8 @@ struct InForce {
     console_tls: Option<Arc<crate::tls::Material>>,
     /// The tenants other than the default (the tenants reload, with `[tenancy]` on).
     tenants: Arc<crate::tenancy::Tenants>,
+    /// Their keys, which the tenants reload reads for the tenants it adds or changes.
+    keyring: Arc<crate::tenancy::keys::Keyring>,
 }
 
 impl InForce {
@@ -214,6 +216,7 @@ impl InForce {
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
             tenants: state.tenants().others(),
+            keyring: state.tenants().keyring(),
         }
     }
 
@@ -240,6 +243,7 @@ impl InForce {
                 }
             };
         let tenant = state.tenants().default_tenant();
+        let mut replaced = None;
         let put_back = state.leadership.put_back_memory(|c| {
             tenant.pipeline.policy().swap(self.policy, c);
             tenant.loaded_policies.replace(c, self.loaded);
@@ -261,7 +265,12 @@ impl InForce {
                 tls.put_back(material, c);
             }
             state.tenants().put_back_others(c, self.tenants);
+            replaced = Some(state.tenants().replace_keyring(c, Arc::clone(&self.keyring)));
         });
+        // Each tenant's chain signs and trusts with the keys put back.
+        if let Some(replaced) = replaced {
+            crate::state::install_chain_keys(state, &self.keyring, &replaced);
+        }
         if put_back.is_some() {
             tracing::warn!(
                 "takeover reload refused: every file set in memory is as it was before it"

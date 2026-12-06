@@ -177,10 +177,22 @@ pub(crate) async fn reload_tenants(
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
+    let keying = changes.clone();
+    let keys_of = Arc::clone(&tenancy);
     let audit_id = state
         .blocking(move |s| {
             let _reloading = reloading;
             s.leadership.may_change()?;
+            // The tenants' keys (plan PR 7): read before the record, for the tenants added or
+            // changed; put in force with the snapshot.
+            let before = s.tenants().keyring();
+            let keyring = Arc::new(keys_of.keyring_for(
+                &crate::tenancy::key_reload::platform_kids(s),
+                &s.metrics,
+                &before,
+                &next,
+                &keying,
+            ));
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
@@ -195,8 +207,11 @@ pub(crate) async fn reload_tenants(
                     taken: None,
                 },
             )?;
-            s.leadership
-                .change_memory(|c| s.tenants().replace_others(c, next))?;
+            s.leadership.change_memory(|c| {
+                s.tenants().replace_others(c, next);
+                s.tenants().replace_keyring(c, Arc::clone(&keyring));
+            })?;
+            crate::state::install_chain_keys(s, &keyring, &before);
             if let Some(w) = in_force {
                 w.done();
             }

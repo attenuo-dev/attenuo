@@ -221,6 +221,7 @@ impl AppState {
                 config: Box::new(postgres),
                 leader: store.leader_config(),
                 checks: Some(Box::new(wiring)),
+                chain_keys: Vec::new(),
             },
         )
     }
@@ -288,6 +289,37 @@ impl AppState {
                 config: Box::new(postgres.clone()),
                 leader,
                 checks: None,
+                chain_keys: Vec::new(),
+            },
+        )
+    }
+
+    /// Tests: [`AppState::from_config_on_postgres`] with the keys of tenants' chains given to
+    /// the audit log before the full rollback check at start, as the keys of the registered
+    /// tenants will be once tenancy can be turned on (plan PR 13). Each chain named is signed
+    /// by its key and trusts it; every other tenant's chain has no key (plan PR 7).
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config_on_postgres`].
+    #[cfg(feature = "postgres")]
+    #[doc(hidden)]
+    pub fn from_config_on_postgres_with_chain_keys(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+        chain_keys: Vec<(attenuo_core::TenantId, attenuo_token::DetachedSigner)>,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config, postgres)?;
+        Self::from_config_with(
+            config,
+            clock,
+            Storage::Postgres {
+                config: Box::new(postgres.clone()),
+                leader,
+                checks: None,
+                chain_keys,
             },
         )
     }
@@ -735,10 +767,21 @@ impl AppState {
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
         }
+        let keyring = Arc::new(tenancy.keyring_for(
+            &crate::tenancy::key_reload::platform_kids(&state),
+            &state.metrics,
+            &crate::tenancy::keys::Keyring::new(),
+            &tenants,
+            &changes,
+        ));
         state
             .tenants
             .replace_others(&crate::in_force::Changing::for_tests(), tenants);
+        state
+            .tenants
+            .replace_keyring(&crate::in_force::Changing::for_tests(), Arc::clone(&keyring));
         state.tenancy = Some(Arc::new(tenancy));
+        install_chain_keys(&state, &keyring, &crate::tenancy::keys::Keyring::new());
         Ok(state)
     }
 
@@ -817,6 +860,19 @@ impl AppState {
     /// [`TenantStores::recorded`].
     pub fn unscoped_recorded(&self) -> &Arc<dyn attenuo_audit::RecordedChangesIn> {
         &self.recorded
+    }
+
+    /// The handles of `tenant` on the stores, each bound to it ([`TenantStores`]): for the
+    /// platform code that acts for a tenant that has no [`crate::tenant::TenantState`] yet (a
+    /// tenant's keys reload, plan PR 7). A request handler takes its tenant's handles from its
+    /// [`crate::tenant::TenantCtx`]; a test checks that no handler module names this.
+    pub(crate) fn stores_of(&self, tenant: TenantId) -> TenantStores {
+        TenantStores::new(
+            tenant,
+            Arc::clone(&self.leases),
+            Arc::clone(&self.audit),
+            Arc::clone(&self.recorded),
+        )
     }
 
     /// `[admin_ui.oidc]`: console sign-in, when the section is set.
@@ -1056,7 +1112,57 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     Ok(())
 }
 
-fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
+/// Put each tenant's keys in force on its audit chain (plan PR 7): a tenant of `next` with
+/// keys has its chain signed by its own signing key and trusting exactly its own keys (its
+/// JWKS: the signing key and its retired ones, with no ceiling); a tenant with no keys, and a
+/// tenant of `previous` that `next` no longer holds, has its chain signed by nothing and
+/// trusting nothing (fail closed). The default tenant's chain is the store's, never touched
+/// here. Here, in this module, because it names the unscoped audit store.
+pub(crate) fn install_chain_keys(
+    state: &AppState,
+    next: &crate::tenancy::keys::Keyring,
+    previous: &crate::tenancy::keys::Keyring,
+) {
+    let gone = previous.keys().filter(|n| !next.contains_key(*n));
+    for (name, keys) in next.iter() {
+        install_chain_key(state, name, Some(keys));
+    }
+    for name in gone {
+        install_chain_key(state, name, None);
+    }
+}
+
+/// [`install_chain_keys`] for the one tenant `name`: `keys` its entry, `None` for a tenant
+/// gone (its chain then has no key).
+pub(crate) fn install_chain_key(
+    state: &AppState,
+    name: &str,
+    keys: Option<&crate::tenancy::keys::TenantKeys>,
+) {
+    let Ok(tenant) = TenantId::parse(name) else {
+        return;
+    };
+    if tenant.is_default() {
+        return;
+    }
+    let (signer, trust) = match keys.map(|k| k.keys()) {
+        Some(Ok(k)) => (
+            Some(k.issuer.detached_signer()),
+            attenuo_audit::CheckpointTrust::of_keys(&k.checkpoint_keys),
+        ),
+        _ => (None, attenuo_audit::CheckpointTrust::default()),
+    };
+    let audit = state.unscoped_audit();
+    // The signer first: a chain first given keys trusts its signer from the start, so it
+    // never has an entry with no signer (which would read as a chain with no key).
+    if let Err(e) = audit.chain_set_signer(&tenant, signer) {
+        tracing::error!(tenant = %name, error = %e, "the tenant's chain key was not set");
+        return;
+    }
+    audit.chain_apply_trust(&tenant, trust);
+}
+
+pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -1482,6 +1588,8 @@ pub(crate) enum Storage {
         config: Box<attenuo_audit::PostgresConfig>,
         leader: attenuo_audit::LeaderConfig,
         checks: Option<Box<StartChecks>>,
+        /// The keys of tenants' chains, given before the start check (the tests' seam).
+        chain_keys: Vec<(attenuo_core::TenantId, attenuo_token::DetachedSigner)>,
     },
 }
 
@@ -1652,12 +1760,14 @@ fn open_storage(
             config,
             leader,
             checks,
+            chain_keys,
         } => {
             return open_postgres(
                 cfg,
                 &config,
                 leader,
                 checks.map(|c| *c),
+                chain_keys,
                 signer,
                 count,
                 ship_anchor,
@@ -1680,6 +1790,8 @@ fn open_storage(
                 // The one store this server writes the log through (ADR-0038).
                 .with_single_writer()?,
         );
+        // A tenant's chain is signed by its own key only (plan PR 7): never by this signer.
+        attenuo_audit::AuditChainsIn::chains_require_own_keys(&*audit);
         audit.start_checkpoint_signer();
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
@@ -1723,6 +1835,9 @@ fn open_storage(
             .with_single_writer()
             .with_context(|| format!("reading the audit log head of {path}"))?,
     );
+    // A tenant's chain is signed by its own key only (plan PR 7): never by this signer, and
+    // this signer's keys count for none of it.
+    attenuo_audit::AuditChainsIn::chains_require_own_keys(&*audit);
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
     audit.start_checkpoint_signer();
@@ -1768,6 +1883,7 @@ fn open_postgres(
     pg: &attenuo_audit::PostgresConfig,
     leader: attenuo_audit::LeaderConfig,
     checks: Option<StartChecks>,
+    chain_keys: Vec<(attenuo_core::TenantId, attenuo_token::DetachedSigner)>,
     signer: attenuo_token::DetachedSigner,
     count: impl Fn(&attenuo_audit::Checkpoint) + Send + Sync + 'static,
     ship_anchor: impl Fn(&attenuo_audit::Anchor) + Send + Sync + 'static,
@@ -1819,6 +1935,13 @@ fn open_postgres(
     // guard reads it (plan PR 8).
     if let Some(sink) = &cfg.sink {
         audit = audit.with_delivery_sink(crate::sink::reference::sink_id(sink));
+    }
+    // A tenant's chain is signed by its own key only (plan PR 7): never by this signer, and
+    // this signer's keys count for none of it, the full rollback check's included.
+    attenuo_audit::AuditChainsIn::chains_require_own_keys(&audit);
+    for (tenant, key) in chain_keys {
+        attenuo_audit::AuditChainsIn::chain_set_signer(&audit, &tenant, Some(key))
+            .with_context(|| format!("the key of tenant `{tenant}`'s chain"))?;
     }
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     audit.start();

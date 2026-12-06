@@ -1062,12 +1062,16 @@ Which claim values give which role. A sign-in gets the highest role of the entri
 
 With tenancy on, `directory` holds one subdirectory per tenant, named after it, each with a [`tenant.toml`](#the-tenant-file-tenanttoml) and the files it names. The tenant `default` is this file and is never in the directory. `POST /admin/tenants/reload` reads the directory again ([Tenants](http-api.md#tenants)).
 
+With tenancy on, `[server] public_url` is required: each tenant's issuer URL is `<public_url>/t/<tenant>`. It is both the `iss` and the `aud` of the tenant's tokens and approval tokens, and the `aud` an ID-JAG for the tenant must carry. A token, approval token or ID-JAG made for one tenant (or for the platform) is refused by every other.
+
+Each tenant has its own signing key, from where this file says (`keys_directory` or `[tenancy.vault]`), never from the tenant's own file. A tenant's key signs its tokens, its approval tokens and the checkpoints and prune anchors of its audit chain, and its JWKS lists only its own keys. A tenant whose key cannot be read, or whose key has the `kid` of the platform's key or of another tenant's, has no keys: it issues and verifies nothing and its audit chain is signed by nothing, and the other tenants and `default` are not affected. A tenant's key is read when the tenant is first loaded and when its files change; its own keys reload (the function behind `POST /t/<tenant>/admin/keys/reload`, which a later step mounts) reads it again, with the refusals of `POST /admin/keys/reload` and `tenant_key_shared`. The DPoP nonce key and the subject digest key stay the platform's.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Turn tenancy on. `true` refuses to start in this release. |
 | `directory` | unset | The tenants directory. Required with tenancy on; must be an existing directory. |
 | `guard_policies` | unset | One Cedar file of `forbid` policies that will apply to every tenant. Checked to be a file outside `directory`; not loaded yet. |
-| `keys_directory` | unset | The directory of the tenants' signing keys, one subdirectory per tenant, outside `directory` (a tenant never names where its key is). Exactly one of this and `[tenancy.vault]` with tenancy on. Checked only; not read yet. |
+| `keys_directory` | unset | The directory of the tenants' signing keys, outside `directory` (a tenant never names where its key is). Exactly one of this and `[tenancy.vault]` with tenancy on. A tenant's signing key is `<keys_directory>/<tenant>/signing.pem`, an Ed25519 PKCS#8 private key; when it is missing at the tenant's first load, the server makes it (mode 0600, in a directory of mode 0700), as it does for `[issuer] private_key_pem_path`. A keys reload never makes one. The retired keys that still verify are the files `<keys_directory>/<tenant>/previous/*.pem` (private or public keys), read in name order; any other file there is refused, and a name that starts with `.` is left alone. |
 | `egress_allow` | `[]` | The hosts and ranges a tenant's URLs may reach: a host name (`idp.example.com`), its subdomains (`*.example.com`), an IP address, or a CIDR range (`10.20.0.0/16`). Required and not empty with tenancy on. Every URL in a `tenant.toml` is checked against it when the tenant loads, by host name or literal address; `localhost` needs a range that holds `127.0.0.1`. A tenant's HTTP client will also check every address a listed name resolves to, at connect: it keeps an address inside a listed range, or a public one, and refuses the rest. Not public: unspecified, loopback, RFC 1918, link-local (with `169.254.169.254`), CGNAT `100.64.0.0/10`, `192.0.0.0/24`, the documentation and benchmarking ranges, multicast, `240.0.0.0/4` and broadcast; in IPv6 also `fc00::/7`, `fe80::/10`, site-local `fec0::/10`, Teredo and the IPv4-compatible range, and an IPv4-mapped, NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) address is judged by the IPv4 address it carries. So a listed public IdP needs no ranges of its own, and a listed name that resolves to an internal address is refused unless that range is listed. A literal IP in a URL always needs a listed range, public or not; `localhost` too. The client follows no redirect. The default tenant is not subject to it. |
 | `max_in_flight` | unset | Requests of one tenant in flight at once. Unset: half of `[limits] max_in_flight`. At least 1 and at most `[limits] max_in_flight`. Checked only. |
 | `rate_limit_max_keys` | unset | Callers each rate-limit table of one tenant tracks. Unset: `[limits] rate_limit_max_keys`, which is also its maximum. Checked only. |
@@ -1079,11 +1083,20 @@ With tenancy on, `directory` holds one subdirectory per tenant, named after it, 
 
 ### `[tenancy.vault]`
 
-Each tenant's signing key is the Vault Transit key named `<key_prefix><tenant>`, on the Vault of `[issuer.vault]`. Checked only in this release.
+Each tenant's signing key is the Vault Transit key named `<key_prefix><tenant>`, reached with the connection settings of `[issuer.vault]` (address, mount, token, CA, timeout). The platform pins each tenant's key in `[tenancy.vault.tenants.<tenant>]`, as `[issuer.vault]` pins its own. A tenant with no pin, or a platform with no `[issuer.vault]`, has no keys and fails closed.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `key_prefix` | required | 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`. |
+
+#### `[tenancy.vault.tenants.<tenant>]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `key_version` | required | The version that signs: a number from 1, or `"latest"`, as `[issuer.vault] key_version`. |
+| `expected_kids` | required | The `kid` of every version of the tenant's key that may be trusted, not empty; the signing version's must be listed, as `[issuer.vault] expected_kids`. |
+
+`<tenant>` must be a valid tenant name.
 
 No key of `[tenancy]` or `[tenancy.vault]` can be set from an environment override, also when the file has the section ([Environment overrides](#environment-overrides)).
 

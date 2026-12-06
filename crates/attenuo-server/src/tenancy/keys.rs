@@ -1,0 +1,542 @@
+//! Each tenant's issuer and keys (ADR-0039 section 3, "Tokens (K2)"; plan PR 7).
+//!
+//! **The issuer.** A tenant other than the default has its own issuer URL,
+//! `<[server] public_url>/t/<tenant>` ([`issuer_url`]), which is both the `iss` and the `aud`
+//! of its tokens and approval tokens, and the `aud` an ID-JAG for it must carry. Its
+//! lifetimes come from its `tenant.toml` (`[issuer]`), and the rest of `[issuer]` from the
+//! platform. A token of tenant A therefore fails at tenant B twice over: its `iss` is not B's,
+//! and its key is not one B trusts.
+//!
+//! **The key.** The platform says where it is, never the tenant's own file (ADR-0039 section
+//! 2):
+//!
+//! - `[tenancy] keys_directory`: `<keys_directory>/<tenant>/signing.pem`, an Ed25519 PKCS#8
+//!   private key, made (mode 0600, in a directory of mode 0700) at the tenant's first load in
+//!   this process when it is missing, as `[issuer] private_key_pem_path` is at start; and the
+//!   retired keys that still verify, one PEM file each (private or public), in
+//!   `<keys_directory>/<tenant>/previous/`, read in name order. A file there that does not end
+//!   in `.pem` is refused, so a key left under another name is not silently dropped; a name
+//!   that starts with `.` is left alone.
+//! - `[tenancy.vault]`: the Vault Transit key `<key_prefix><tenant>`, reached with the
+//!   connection settings of `[issuer.vault]`, signing with the version and trusting only the
+//!   `kid`s `[tenancy.vault.tenants.<tenant>]` pins.
+//!
+//! **Fail closed, one tenant at a time.** A tenant whose key cannot be read or made, or whose
+//! Vault key has no pin, has no keys: it issues and verifies nothing, its chain is signed by
+//! nothing, and the reason is kept. The other tenants and the default tenant are not
+//! affected. A tenant whose keys share a `kid` with the platform's keys or with another
+//! tenant's is refused the same way: no tenant ever verifies with a key that is not its own.
+//!
+//! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
+//! and the checkpoint keys, swapped whole by its keys reload ([`reload_tenant_keys`]); and the
+//! signer and the trusted keys of its audit chain in the store
+//! (`crate::state::install_chain_keys`), so its
+//! checkpoints and anchors are signed with its own key and count only under its own keys.
+//! The DPoP nonce key and the subject digest key stay the platform's (ADR-0039).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use attenuo_core::TenantId;
+use attenuo_token::{Issuer, IssuerConfig};
+
+use crate::config::{Config, TenantVaultKey, VaultSignerSection};
+use crate::issuer_keys::{IssuerKeys, KeyFileError, SharedKeys};
+use crate::metrics::Metrics;
+use crate::tenancy::spec::TenantSpec;
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod keys_tests;
+
+/// The signing key's file in a tenant's keys directory.
+pub const SIGNING_FILE: &str = "signing.pem";
+
+/// The directory of a tenant's retired keys, in its keys directory.
+pub const PREVIOUS_DIR: &str = "previous";
+
+/// What a message shows in place of the keys directory's own path.
+const KEYS_SHOWN: &str = "<keys>";
+
+/// The issuer URL of `tenant`: `public_url` (without a trailing `/`) with `/t/<tenant>` after
+/// it. The `iss` and `aud` of the tenant's tokens.
+pub fn issuer_url(public_url: &str, tenant: &TenantId) -> String {
+    format!("{}/t/{}", public_url.trim_end_matches('/'), tenant)
+}
+
+/// Where the tenants' keys are, as the platform's `[tenancy]` says.
+#[derive(Clone)]
+pub enum KeySource {
+    /// `[tenancy] keys_directory`, canonical.
+    Directory(PathBuf),
+    /// `[tenancy.vault]`.
+    Vault {
+        /// `key_prefix`.
+        prefix: String,
+        /// `[tenancy.vault.tenants]`.
+        pins: BTreeMap<String, TenantVaultKey>,
+        /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
+        /// `None` when the platform has none, and then no tenant has a key.
+        connection: Option<VaultSignerSection>,
+    },
+}
+
+impl std::fmt::Debug for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory(d) => f.debug_tuple("Directory").field(d).finish(),
+            Self::Vault { prefix, pins, .. } => f
+                .debug_struct("Vault")
+                .field("prefix", prefix)
+                .field("tenants", &pins.keys().collect::<Vec<_>>())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Why a tenant has no keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyLoadError {
+    /// A key file cannot be read, holds no key of the kind wanted, or repeats another
+    /// (`key_file_unreadable`, `key_file_invalid`, `key_duplicate`). The text names the file
+    /// under `<keys>`, never what is in it.
+    File(KeyFileError, String),
+    /// The Vault key cannot be used, or the tenant has no pin (`keys_signer_failed`).
+    Signer(String),
+    /// A `kid` of the tenant's keys is one of the platform's or of another tenant's
+    /// (`tenant_key_shared`).
+    Shared(String),
+}
+
+impl KeyLoadError {
+    /// The error code a keys reload answers it with.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::File(KeyFileError::Unreadable { .. }, _) => "key_file_unreadable",
+            Self::File(KeyFileError::Invalid { .. }, _) => "key_file_invalid",
+            Self::File(KeyFileError::Duplicate { .. }, _) => "key_duplicate",
+            Self::Signer(_) => "keys_signer_failed",
+            Self::Shared(_) => "tenant_key_shared",
+        }
+    }
+}
+
+impl std::fmt::Display for KeyLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(_, shown) | Self::Signer(shown) | Self::Shared(shown) => f.write_str(shown),
+        }
+    }
+}
+
+impl std::error::Error for KeyLoadError {}
+
+impl KeySource {
+    /// The key source of `config`'s `[tenancy]`, with tenancy on and its checks passed
+    /// ([`crate::config::TenancySection::check_enabled`]).
+    ///
+    /// # Errors
+    ///
+    /// When the section names neither source, or `keys_directory` cannot be made canonical.
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let section = config
+            .tenancy
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no [tenancy]"))?;
+        match (&section.keys_directory, &section.vault) {
+            (Some(dir), None) => Ok(Self::Directory(std::fs::canonicalize(dir).map_err(
+                |e| anyhow::anyhow!("[tenancy] keys_directory cannot be used: {e}"),
+            )?)),
+            (None, Some(v)) => Ok(Self::Vault {
+                prefix: v.key_prefix.clone(),
+                pins: v.tenants.clone(),
+                connection: config.issuer.vault.clone(),
+            }),
+            _ => anyhow::bail!(
+                "[tenancy] needs exactly one of keys_directory and [tenancy.vault]: the platform \
+                 says where each tenant's signing key is, never the tenant's own file"
+            ),
+        }
+    }
+
+    /// The keys directory of `tenant` (a file source only).
+    fn dir_of(&self, tenant: &TenantId) -> Option<PathBuf> {
+        match self {
+            Self::Directory(d) => Some(d.join(tenant.as_str())),
+            Self::Vault { .. } => None,
+        }
+    }
+
+    /// `text` with the keys directory's own path replaced by `<keys>`, so a message never shows
+    /// where the platform keeps the keys.
+    pub fn scrub(&self, text: &str) -> String {
+        match self {
+            Self::Directory(d) => {
+                let shown = d.display().to_string();
+                if shown.is_empty() {
+                    text.to_owned()
+                } else {
+                    text.replace(&shown, KEYS_SHOWN)
+                }
+            }
+            Self::Vault { .. } => text.to_owned(),
+        }
+    }
+
+    /// The Vault key of `tenant`: its connection, name and pin.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError::Signer`] when the platform has no `[issuer.vault]` to connect with, or
+    /// no pin for the tenant.
+    pub fn vault_section(&self, tenant: &TenantId) -> Result<VaultSignerSection, KeyLoadError> {
+        let Self::Vault {
+            prefix,
+            pins,
+            connection,
+        } = self
+        else {
+            return Err(KeyLoadError::Signer("the tenants' keys are files".into()));
+        };
+        let connection = connection.as_ref().ok_or_else(|| {
+            KeyLoadError::Signer(
+                "[tenancy.vault] reaches Vault with the connection settings of [issuer.vault], \
+                 and the platform has no [issuer.vault]"
+                    .into(),
+            )
+        })?;
+        let pin = pins.get(tenant.as_str()).ok_or_else(|| {
+            KeyLoadError::Signer(format!(
+                "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of each \
+                 tenant's Vault key, and a tenant with no pin has no key"
+            ))
+        })?;
+        let mut section = connection.clone();
+        section.key = format!("{prefix}{tenant}");
+        section.key_version = pin.key_version;
+        section.expected_kids = pin.expected_kids.clone();
+        Ok(section)
+    }
+
+    /// The issuer of `tenant` from its key source, with `config` (its `iss`, `aud` and
+    /// lifetimes). With `generate`, a key file source makes the tenant's directory and its
+    /// signing key when the key is missing; a reload never does. Blocking: it reads files or
+    /// asks Vault.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`], with every path under the keys directory shown as `<keys>/...`.
+    pub fn load(
+        &self,
+        tenant: &TenantId,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+        generate: bool,
+    ) -> Result<Issuer, KeyLoadError> {
+        match self.dir_of(tenant) {
+            Some(dir) => self.load_files(&dir, config, generate),
+            None => {
+                let section = self.vault_section(tenant)?;
+                crate::state::external_issuer(config, &section, metrics)
+                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            }
+        }
+    }
+
+    fn load_files(
+        &self,
+        dir: &Path,
+        config: IssuerConfig,
+        generate: bool,
+    ) -> Result<Issuer, KeyLoadError> {
+        let file_error = |e: KeyFileError| {
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        let signing = dir.join(SIGNING_FILE);
+        if generate && !signing.exists() {
+            make_private_dir(dir).map_err(|e| {
+                file_error(KeyFileError::Unreadable {
+                    path: dir.to_path_buf(),
+                    why: e.to_string(),
+                })
+            })?;
+            let issuer = Issuer::generate(config.clone());
+            crate::state::write_private_key(&signing, &issuer.private_key_pem()).map_err(|e| {
+                file_error(KeyFileError::Unreadable {
+                    path: signing.clone(),
+                    why: format!("{e:#}"),
+                })
+            })?;
+            tracing::info!(
+                key = %self.scrub(&signing.display().to_string()),
+                kid = %issuer.key_id(),
+                "generated a new tenant signing key"
+            );
+        }
+        let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
+        crate::issuer_keys::read_key_files_blocking(config, &signing, &previous).map_err(file_error)
+    }
+}
+
+/// `dir` and its missing parents, the last with mode 0700.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// The retired key files in `dir`, by name: every `*.pem` entry; nothing when `dir` does not
+/// exist. A name that starts with `.` is left alone; any other entry is refused.
+fn previous_files(dir: &Path) -> Result<Vec<PathBuf>, KeyFileError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(KeyFileError::Unreadable {
+                path: dir.to_path_buf(),
+                why: e.to_string(),
+            })
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| KeyFileError::Unreadable {
+            path: dir.to_path_buf(),
+            why: e.to_string(),
+        })?;
+        let name = entry.file_name();
+        let shown = name.to_string_lossy();
+        if shown.starts_with('.') {
+            continue;
+        }
+        if !shown.ends_with(".pem") {
+            return Err(KeyFileError::Invalid {
+                path: entry.path(),
+                why: "is in the retired keys directory but its name does not end in `.pem`",
+                cause: None,
+            });
+        }
+        out.push(entry.path());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The issuer settings of the tenant `spec`: its issuer URL as `iss` and `aud`, its
+/// lifetimes, and the platform's depth.
+///
+/// # Errors
+///
+/// When the platform has no `[server] public_url` (refused when tenancy is on), or a lifetime
+/// is refused (it was checked at load).
+pub fn issuer_config(platform: &Config, spec: &TenantSpec) -> anyhow::Result<IssuerConfig> {
+    let public = platform
+        .server
+        .public_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("[tenancy] needs [server] public_url"))?;
+    let url = issuer_url(public, &spec.id);
+    let mut c = platform.clone();
+    if let Some(v) = spec.file.issuer.default_ttl_seconds {
+        c.issuer.default_ttl_seconds = v;
+    }
+    c.issuer.issuer = url.clone();
+    c.issuer.audience = url;
+    crate::state::issuer_config(&c)
+}
+
+/// The `[[idps]]` of the tenant `spec`, built as the platform's are, with the tenant's issuer
+/// URL as the `aud` an ID-JAG for it must carry: an ID-JAG made for another tenant's issuer,
+/// or for the platform's, is refused at this tenant's intake (`audience_mismatch`).
+///
+/// # Errors
+///
+/// As [`issuer_config`], and when an entry is refused (it was checked at load).
+pub fn idp_registry(platform: &Config, spec: &TenantSpec) -> anyhow::Result<crate::idp::IdpRegistry> {
+    let config = issuer_config(platform, spec)?;
+    crate::idp::IdpRegistry::from_config(&spec.file.idps, &config.issuer)
+}
+
+/// One tenant's keys in the registry ([`crate::tenant::TenantRegistry::tenant_keys`]).
+pub struct TenantKeys {
+    issuer_url: String,
+    keys: Result<SharedKeys, KeyLoadError>,
+    /// Held by the tenant's keys reload from reading the key to the swap, so two reloads of
+    /// one tenant cannot cross. Taken owned, as the other reloads' locks.
+    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for TenantKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantKeys")
+            .field("issuer_url", &self.issuer_url)
+            .field("keys", &self.keys.as_ref().map(SharedKeys::snapshot))
+            .finish()
+    }
+}
+
+impl TenantKeys {
+    /// The tenant's issuer URL.
+    pub fn issuer_url(&self) -> &str {
+        &self.issuer_url
+    }
+
+    /// The keys in force now, or why the tenant has none. A request takes them once and uses
+    /// them throughout.
+    ///
+    /// # Errors
+    ///
+    /// Why the tenant has no keys.
+    pub fn keys(&self) -> Result<Arc<IssuerKeys>, &KeyLoadError> {
+        self.keys.as_ref().map(SharedKeys::snapshot)
+    }
+
+    /// The shared keys a reload swaps, when the tenant has keys.
+    pub(crate) fn shared(&self) -> Option<&SharedKeys> {
+        self.keys.as_ref().ok()
+    }
+
+    /// This entry with `keys` in force: the entry a keys reload puts in the keyring for a
+    /// tenant that had none (it has no [`SharedKeys`] to swap). The reload lock is the same.
+    pub(crate) fn with_keys(&self, keys: IssuerKeys) -> Self {
+        Self {
+            issuer_url: self.issuer_url.clone(),
+            keys: Ok(SharedKeys::new(keys)),
+            reload: Arc::clone(&self.reload),
+        }
+    }
+}
+
+/// The tenants' keys, by name.
+pub type Keyring = BTreeMap<String, Arc<TenantKeys>>;
+
+/// Every `kid` of `keys`.
+pub(crate) fn kids_of(keys: &IssuerKeys) -> BTreeSet<String> {
+    keys.kids().into_iter().collect()
+}
+
+/// Why `kids` (of `tenant`) may not be used: a `kid` the platform's keys hold, or one another
+/// tenant's keys hold. `None` when every `kid` is the tenant's own.
+pub fn shared_kid<'a>(
+    tenant: &str,
+    kids: &BTreeSet<String>,
+    platform: &BTreeSet<String>,
+    others: impl IntoIterator<Item = (&'a str, BTreeSet<String>)>,
+) -> Option<KeyLoadError> {
+    if let Some(k) = kids.intersection(platform).next() {
+        return Some(KeyLoadError::Shared(format!(
+            "tenant `{tenant}`: the key `{k}` is one of the platform's keys; a tenant signs and \
+             verifies with keys of its own only"
+        )));
+    }
+    for (other, theirs) in others {
+        if other == tenant {
+            continue;
+        }
+        if let Some(k) = kids.intersection(&theirs).next() {
+            return Some(KeyLoadError::Shared(format!(
+                "tenant `{tenant}`: the key `{k}` is also a key of tenant `{other}`; a tenant \
+                 signs and verifies with keys of its own only"
+            )));
+        }
+    }
+    None
+}
+
+/// The keyring for the tenants `tenants` puts in force, from `old`: a tenant whose files did
+/// not change (and that had keys or a refusal) keeps its entry; a tenant loaded for the first
+/// time in this process gets its keys from `source`, made when missing; a changed tenant reads
+/// them again (never made), keeping what it had when that fails; a tenant gone from the
+/// snapshot is dropped. Kept entries are checked first, then the new ones by name: a new key
+/// that shares a `kid` with the platform or with a tenant checked before is refused.
+/// Blocking.
+pub(crate) fn next_keyring(
+    source: &KeySource,
+    platform: &Config,
+    platform_kids: &BTreeSet<String>,
+    metrics: &Arc<Metrics>,
+    old: &Keyring,
+    tenants: &crate::tenancy::Tenants,
+    changed: &BTreeSet<String>,
+) -> Keyring {
+    let mut next = Keyring::new();
+    let mut fresh: Vec<(String, Arc<TenantKeys>)> = Vec::new();
+    for (name, entry) in &tenants.entries {
+        let Some(spec) = entry.spec.as_ref() else {
+            continue;
+        };
+        let before = old.get(name);
+        if let Some(b) = before.filter(|_| !changed.contains(name)) {
+            next.insert(name.clone(), Arc::clone(b));
+            continue;
+        }
+        let made = match issuer_config(platform, spec) {
+            Err(e) => TenantKeys {
+                issuer_url: String::new(),
+                keys: Err(KeyLoadError::Signer(format!("{e:#}"))),
+                reload: Arc::new(tokio::sync::Mutex::new(())),
+            },
+            Ok(ic) => {
+                let url = ic.issuer.clone();
+                let loaded = source
+                    .load(&spec.id, ic, metrics, before.is_none())
+                    .and_then(|issuer| {
+                        IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                    });
+                match (loaded, before) {
+                    (Err(e), Some(b)) if b.keys.is_ok() => {
+                        tracing::warn!(
+                            tenant = %name,
+                            error = %e,
+                            "the tenant's keys could not be read again; it keeps the keys it had"
+                        );
+                        next.insert(name.clone(), Arc::clone(b));
+                        continue;
+                    }
+                    (loaded, before) => TenantKeys {
+                        issuer_url: url,
+                        keys: loaded.map(SharedKeys::new),
+                        reload: before.map_or_else(
+                            || Arc::new(tokio::sync::Mutex::new(())),
+                            |b| Arc::clone(&b.reload),
+                        ),
+                    },
+                }
+            }
+        };
+        fresh.push((name.clone(), Arc::new(made)));
+    }
+    for (name, mut made) in fresh {
+        let shared = match &made.keys {
+            Ok(k) => shared_kid(
+                &name,
+                &kids_of(&k.snapshot()),
+                platform_kids,
+                next.iter().filter_map(|(n, e)| {
+                    e.keys().ok().map(|k| (n.as_str(), kids_of(&k)))
+                }),
+            ),
+            Err(_) => None,
+        };
+        if let Some(e) = shared {
+            let m = Arc::get_mut(&mut made).expect("not shared yet");
+            m.keys = Err(e);
+        }
+        if let Err(e) = &made.keys {
+            tracing::warn!(tenant = %name, error = %e, "the tenant has no keys: it fails closed");
+        }
+        next.insert(name, made);
+    }
+    next
+}
+

@@ -12,8 +12,10 @@
 //!   Read by the tenant registry.
 //! - `egress_allow`: the hosts and CIDR ranges a tenant's URLs may use, checked at load and
 //!   again at connect (`crate::tenancy::egress`). Required when tenancy is on.
-//! - `guard_policies` (PR 9), `keys_directory` and `[tenancy.vault] key_prefix` (PR 7): parsed
-//!   and checked only.
+//! - `keys_directory` and `[tenancy.vault]` (PR 7): where each tenant's signing key is
+//!   (`crate::tenancy::keys`). The tenant's issuer URL is `[server] public_url` with
+//!   `/t/<tenant>` after it, so `public_url` is required when tenancy is on.
+//! - `guard_policies` (PR 9): parsed and checked only.
 //! - The caps of ADR-0039 section 8: parsed and checked only; PR 11 enforces them.
 
 use std::path::{Path, PathBuf};
@@ -47,12 +49,16 @@ pub struct TenancySection {
     #[serde(default)]
     pub guard_policies: Option<PathBuf>,
     /// The directory that holds one subdirectory of signing keys per tenant, outside
-    /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"). Checked
-    /// only; PR 7 reads it. Exactly one of this and `[tenancy.vault]` when tenancy is on.
+    /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"):
+    /// `<keys_directory>/<tenant>/signing.pem`, made at the tenant's first load when missing,
+    /// and the retired keys in `<keys_directory>/<tenant>/previous/*.pem`
+    /// (`crate::tenancy::keys`). Exactly one of this and `[tenancy.vault]` when tenancy is on.
     #[serde(default)]
     pub keys_directory: Option<PathBuf>,
     /// `[tenancy.vault]`: each tenant's signing key is the Vault Transit key
-    /// `<key_prefix><tenant>`. Checked only; PR 7 uses it.
+    /// `<key_prefix><tenant>`, reached with the connection settings of `[issuer.vault]`, and
+    /// trusted only for the `kid`s `[tenancy.vault.tenants.<tenant>]` pins
+    /// (`crate::tenancy::keys`).
     #[serde(default)]
     pub vault: Option<TenancyVaultSection>,
     /// The hosts and CIDR ranges a tenant's URLs may use: a host name (`idp.example.com`), a
@@ -123,6 +129,22 @@ pub struct TenancyVaultSection {
     /// The start of every tenant's Vault Transit key name: tenant `acme` signs with
     /// `<key_prefix>acme`. 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`.
     pub key_prefix: String,
+    /// `[tenancy.vault.tenants.<tenant>]`: the version that signs and the `kid`s trusted, per
+    /// tenant, as `[issuer.vault]` pins them for the default tenant (ADR-0035: Vault is not
+    /// trusted to say which keys are a tenant's). A tenant with no entry has no key: it fails
+    /// closed, and the other tenants are not affected.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tenants: std::collections::BTreeMap<String, TenantVaultKey>,
+}
+
+/// `[tenancy.vault.tenants.<tenant>]`: what the platform pins of one tenant's Vault key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantVaultKey {
+    /// The version that signs: a number, or `"latest"`, as `[issuer.vault] key_version`.
+    pub key_version: super::VaultKeyVersion,
+    /// The `kid` of every version that may be trusted; the signing version's must be listed.
+    pub expected_kids: Vec<String>,
 }
 
 /// The caps of one tenant (ADR-0039 section 8), as `[tenancy]` sets them for every tenant and
@@ -258,6 +280,12 @@ impl TenancySection {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("[tenancy] directory is required when tenancy is on"))?;
         let dir = canonical_dir("directory", dir)?;
+        if platform.server.public_url.is_none() {
+            anyhow::bail!(
+                "[tenancy] needs [server] public_url: each tenant's issuer URL is the public URL \
+                 with /t/<tenant> after it"
+            );
+        }
         if self.egress_allow.is_empty() {
             anyhow::bail!(
                 "[tenancy] egress_allow is required when tenancy is on: list the hosts and CIDR \
@@ -283,7 +311,23 @@ impl TenancySection {
                     );
                 }
             }
-            (None, Some(v)) => check_key_prefix(&v.key_prefix)?,
+            (None, Some(v)) => {
+                check_key_prefix(&v.key_prefix)?;
+                for (name, pin) in &v.tenants {
+                    attenuo_core::TenantId::parse(name).map_err(|e| {
+                        anyhow::anyhow!("[tenancy.vault.tenants] `{name}` is not a tenant name: {e}")
+                    })?;
+                    if pin.expected_kids.is_empty() {
+                        anyhow::bail!(
+                            "[tenancy.vault.tenants.{name}] expected_kids must list the kid of \
+                             every version that may be trusted"
+                        );
+                    }
+                    if pin.key_version == super::VaultKeyVersion::Number(0) {
+                        anyhow::bail!("[tenancy.vault.tenants.{name}] key_version starts at 1");
+                    }
+                }
+            }
         }
         if let Some(guard) = &self.guard_policies {
             let meta = std::fs::metadata(guard).map_err(|e| {
@@ -350,9 +394,16 @@ mod tests {
             egress_allow: vec!["10.0.0.0/8".into()],
             vault: Some(TenancyVaultSection {
                 key_prefix: "tenant-".into(),
+                ..TenancyVaultSection::default()
             }),
             ..TenancySection::default()
         }
+    }
+
+    fn platform() -> Config {
+        let mut c = Config::default();
+        c.server.public_url = Some("https://attenuo.example".into());
+        c
     }
 
     /// `[tenancy] enabled = true` stops a real start; `enabled = false` does not.
@@ -375,12 +426,15 @@ mod tests {
     #[test]
     fn the_enabled_checks() {
         let tmp = tempfile::tempdir().unwrap();
-        let platform = Config::default();
+        let platform = platform();
         let mut s = section(tmp.path());
         assert_eq!(
             s.check_enabled(&platform).unwrap(),
             std::fs::canonicalize(tmp.path()).unwrap()
         );
+        // The tenants' issuer URLs need the public URL.
+        let e = s.check_enabled(&Config::default()).unwrap_err().to_string();
+        assert!(e.contains("needs [server] public_url"), "{e}");
         // egress_allow is required.
         s.egress_allow.clear();
         let e = s.check_enabled(&platform).unwrap_err().to_string();
@@ -406,18 +460,38 @@ mod tests {
         s.check_enabled(&platform).unwrap();
         s.vault = Some(TenancyVaultSection {
             key_prefix: "x".into(),
+            ..TenancyVaultSection::default()
         });
         let e = s.check_enabled(&platform).unwrap_err().to_string();
         assert!(e.contains("not both"), "{e}");
         s.keys_directory = None;
         s.vault = Some(TenancyVaultSection {
             key_prefix: "bad/prefix".into(),
+            ..TenancyVaultSection::default()
         });
         let e = s.check_enabled(&platform).unwrap_err().to_string();
         assert!(e.contains("key_prefix"), "{e}");
+        // A pin per tenant: a tenant name, with kids.
+        let pin = |kids: Vec<String>| TenantVaultKey {
+            key_version: crate::config::VaultKeyVersion::Latest,
+            expected_kids: kids,
+        };
+        for (name, kids, want) in [
+            ("Acme", vec!["k".to_string()], "not a tenant name"),
+            ("acme", Vec::new(), "expected_kids"),
+        ] {
+            s.vault = Some(TenancyVaultSection {
+                key_prefix: "ok_prefix-".into(),
+                tenants: [(name.to_string(), pin(kids))].into(),
+            });
+            let e = s.check_enabled(&platform).unwrap_err().to_string();
+            assert!(e.contains(want), "{name}: {e}");
+        }
         s.vault = Some(TenancyVaultSection {
             key_prefix: "ok_prefix-".into(),
+            tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),
         });
+        s.check_enabled(&platform).unwrap();
         // The guard must be a file outside the tenants' directory.
         let guard = tmp.path().join("guard.cedar");
         std::fs::write(&guard, "").unwrap();

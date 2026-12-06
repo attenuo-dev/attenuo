@@ -306,6 +306,10 @@ pub(crate) type Tenants = crate::tenancy::Tenants;
 pub struct TenantRegistry {
     default: Arc<TenantState>,
     others: InForce<Tenants>,
+    /// The keys of the tenants other than the default (plan PR 7,
+    /// [`crate::tenancy::keys`]): kept across reloads of the tenants, so a tenant's key is
+    /// read once and swapped only by its own keys reload or a change of its files.
+    keyring: InForce<crate::tenancy::keys::Keyring>,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -327,7 +331,29 @@ impl TenantRegistry {
         Self {
             default: Arc::new(default),
             others: InForce::new(Arc::new(Tenants::default())),
+            keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
         }
+    }
+
+    /// The keys of the tenant `name` (a tenant other than the default): its issuer URL and its
+    /// keys, or why it has none. `None` for a tenant the registry holds no keys for (unknown,
+    /// never loaded, or the default, whose keys are [`TenantState::keys`]).
+    pub fn tenant_keys(&self, name: &str) -> Option<Arc<crate::tenancy::keys::TenantKeys>> {
+        self.keyring.snapshot().get(name).cloned()
+    }
+
+    /// Every tenant's keys, by name.
+    pub fn keyring(&self) -> Arc<crate::tenancy::keys::Keyring> {
+        self.keyring.snapshot()
+    }
+
+    /// Put `keyring` in force; returns what it replaces.
+    pub(crate) fn replace_keyring(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        keyring: Arc<crate::tenancy::keys::Keyring>,
+    ) -> Arc<crate::tenancy::keys::Keyring> {
+        self.keyring.replace(changing, keyring)
     }
 
     /// The default tenant, which every registry holds. For platform jobs (the takeover, the
@@ -470,6 +496,7 @@ mod tests {
         "state.rs",
         "tenant.rs",
         "tenancy/admin.rs",
+        "tenancy/key_reload.rs",
     ];
 
     /// What a handler module must not name: the registry, its default entry, or the
@@ -491,6 +518,7 @@ mod tests {
         "unscoped_recorded",
         "TenantScoped::new",
         "TenantStores::new",
+        "stores_of",
     ];
 
     /// The only modules whose code (tests apart) may name the unscoped stores: the platform
@@ -504,6 +532,9 @@ mod tests {
         "takeover.rs",
         "state.rs",
         "tenant.rs",
+        // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to
+        // its own handles (`stores_of`), for a tenant that has no `TenantState` yet.
+        "tenancy/key_reload.rs",
     ];
 
     fn src() -> PathBuf {

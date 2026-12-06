@@ -186,6 +186,40 @@ impl Db {
         std::fs::rename(&tmp, self.path("attenuo.toml")).unwrap();
     }
 
+    /// The key of `tenant`'s chain (plan PR 7), made the first time it is asked for. Every
+    /// node started after that gives it to its audit log before its start check.
+    fn tenant_key(&self, tenant: &str) -> attenuo_token::DetachedSigner {
+        let file = format!("tenant-{tenant}.pem");
+        if !self.path(&file).exists() {
+            let key = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+                issuer: format!("https://attenuo.example/t/{tenant}"),
+                audience: format!("https://attenuo.example/t/{tenant}"),
+                max_depth: 4,
+                default_ttl: time::Duration::minutes(5),
+            });
+            std::fs::write(self.path(&file), key.private_key_pem()).unwrap();
+        }
+        signer_of(self, &file)
+    }
+
+    /// The keys of the tenants' chains made with [`tenant_key`](Self::tenant_key) so far.
+    fn tenant_keys(&self) -> Vec<(attenuo_core::TenantId, attenuo_token::DetachedSigner)> {
+        let mut keys = Vec::new();
+        for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if let Some(t) = name
+                .strip_prefix("tenant-")
+                .and_then(|n| n.strip_suffix(".pem"))
+            {
+                keys.push((
+                    attenuo_core::TenantId::parse(t).unwrap(),
+                    signer_of(self, &name),
+                ));
+            }
+        }
+        keys
+    }
+
     /// Start a node named `name` from the shared files, as they are now.
     async fn node(&self, name: &str) -> Node {
         self.node_with(name, TTL, MARGIN).await
@@ -200,12 +234,14 @@ impl Db {
         leader.margin = MARGIN;
         let pg = self.config.clone();
         let build = cfg.clone();
+        let chain_keys = self.tenant_keys();
         let state = tokio::task::spawn_blocking(move || {
-            AppState::from_config_on_postgres(
+            AppState::from_config_on_postgres_with_chain_keys(
                 &build,
                 attenuo_core::clock::system_clock(),
                 &pg,
                 leader,
+                chain_keys,
             )
             .map(Arc::new)
         })
@@ -229,12 +265,14 @@ impl Db {
         leader.margin = margin;
         let pg = self.config.clone();
         let build = cfg.clone();
+        let chain_keys = self.tenant_keys();
         let state = tokio::task::spawn_blocking(move || {
-            AppState::from_config_on_postgres(
+            AppState::from_config_on_postgres_with_chain_keys(
                 &build,
                 attenuo_core::clock::system_clock(),
                 &pg,
                 leader,
+                chain_keys,
             )
             .map(Arc::new)
         })
@@ -5281,6 +5319,9 @@ async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
         return;
     };
     let (hook, _receiver) = with_reference(&mut db).await;
+    // Each tenant's chain is signed by its own key, which every node is given (plan PR 7).
+    let acme_key = db.tenant_key("acme");
+    db.tenant_key("beta");
     let a = db.node("a").await;
     let b = db.node("b").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
@@ -5308,7 +5349,7 @@ async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
     // The sink holds a checkpoint of acme's chain that its database does not: acme's chain
     // lost entries. The default chain and beta's chain are whole.
     let ahead = attenuo_audit::Checkpoint::sign_in(
-        &signer_of(&db, "k1.pem"),
+        &acme_key,
         &attenuo_audit::ChainRef::of(&TenantId::parse("acme").unwrap()),
         13,
         &"ab".repeat(32),
@@ -5362,6 +5403,7 @@ async fn a_reference_url_that_ignores_the_tenant_is_no_reference_for_a_tenant_ch
         return;
     };
     let (hook, _receiver) = with_reference(&mut db).await;
+    db.tenant_key("acme");
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
@@ -6529,9 +6571,15 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
     .await
     .unwrap();
     let acme = TenantId::parse("acme").unwrap();
-    let signed_for = |t: &str, seq: u64| {
+    // As the server opens it: acme's chain is signed by its own key and trusts it alone, and
+    // a chain with no key trusts nothing (plan PR 7).
+    attenuo_audit::AuditChainsIn::chains_require_own_keys(&*audit);
+    attenuo_audit::AuditChainsIn::chain_set_signer(&*audit, &acme, Some(db.tenant_key("acme")))
+        .unwrap();
+    db.tenant_key("beta");
+    let signed_with = |key: &str, t: &str, seq: u64| {
         let c = Checkpoint::sign_in(
-            &signer_of(&db, "k1.pem"),
+            &signer_of(&db, key),
             &ChainRef::of(&TenantId::parse(t).unwrap()),
             seq,
             &"ab".repeat(32),
@@ -6540,6 +6588,7 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         .unwrap();
         ShippedCheckpoint::new(&c, None)
     };
+    let signed_for = |t: &str, seq: u64| signed_with(&format!("tenant-{t}.pem"), t, seq);
     let keys = keys_of(&db, "k1.pem");
     let check = |sink: Vec<(&str, ShippedCheckpoint)>, registered: Vec<TenantId>, required| {
         let map = sink
@@ -6604,7 +6653,23 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         "{out:?}"
     );
     assert_eq!(
-        check(vec![("acme", signed_for("beta", 3))], vec![acme], false).await,
+        check(vec![("acme", signed_for("beta", 3))], vec![acme.clone()], false).await,
+        Ok(None)
+    );
+    // A checkpoint of acme's chain signed by the platform's key, which the node trusts for
+    // the default chain, is no reference for acme either (plan PR 7).
+    let out = check(
+        vec![("acme", signed_with("k1.pem", "acme", 3))],
+        vec![acme.clone()],
+        true,
+    )
+    .await;
+    assert!(
+        matches!(out, Err(RollbackVerdict::Unavailable(_))),
+        "{out:?}"
+    );
+    assert_eq!(
+        check(vec![("acme", signed_with("k1.pem", "acme", 3))], vec![acme], false).await,
         Ok(None)
     );
 }

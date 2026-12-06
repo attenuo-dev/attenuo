@@ -100,12 +100,14 @@ impl Db {
     async fn node(&self, name: &str) -> Node {
         let cfg = Config::load(&self.dir.path().join("attenuo.toml")).unwrap();
         let mut with = cfg.clone();
+        with.server.public_url = Some("https://attenuo.example".into());
         with.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(self.tenants()),
             egress_allow: vec!["10.0.0.0/8".into()],
             vault: Some(TenancyVaultSection {
                 key_prefix: "tenant-".into(),
+                ..TenancyVaultSection::default()
             }),
             max_live_leases: Some(1000),
             ..TenancySection::default()

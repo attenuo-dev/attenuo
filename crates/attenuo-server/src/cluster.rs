@@ -3019,6 +3019,7 @@ mod tests {
             ("vault_signer.rs", 2, "the Vault client thread: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
+            ("issuer_keys.rs", 1, "on_blocking_pool: reads key files, no store"),
             ("listen.rs", 1, "the accept loop: each request goes through the gate"),
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
@@ -3169,6 +3170,9 @@ mod tests {
             "Changing::for_tests(",
             ".replace_others(",
             ".put_back_others(",
+            ".replace_keyring(",
+            "chain_set_signer(",
+            "chain_apply_trust(",
         ];
         // (file, mutator, how many, why it may run)
         const CALLS: &[(&str, &str, usize, &str)] = &[
@@ -3185,6 +3189,32 @@ mod tests {
             ("takeover.rs", ".loaded_policies.replace(", 1, PUT_BACK),
             ("takeover.rs", ".put_back_others(", 1, PUT_BACK),
             ("tenancy/admin.rs", ".replace_others(", 1, GUARDED),
+            ("tenancy/admin.rs", ".replace_keyring(", 1, GUARDED),
+            ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
+            ("tenancy/key_reload.rs", ".replace_keyring(", 1, GUARDED),
+            ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
+            (
+                "state.rs",
+                ".replace_keyring(",
+                1,
+                "the test-only constructor with tenancy (cfg(test)), before the state serves",
+            ),
+            (
+                "state.rs",
+                "chain_set_signer(",
+                2,
+                "install_chain_key: run only after the keys it installs were put in force \
+                 through change_memory (a tenants or tenant keys reload, which return first when \
+                 it refuses), put_back_memory (a failed takeover), or the test-only constructor; \
+                 open_postgres: the tests' chain keys, given before the store starts and before \
+                 the node can lead",
+            ),
+            (
+                "state.rs",
+                "chain_apply_trust(",
+                1,
+                "install_chain_key, as chain_set_signer above",
+            ),
             (
                 "state.rs",
                 ".replace_others(",
@@ -3194,7 +3224,7 @@ mod tests {
             (
                 "state.rs",
                 "Changing::for_tests(",
-                1,
+                2,
                 "the test-only constructor with tenancy (cfg(test)), before the state serves",
             ),
             (
@@ -3248,8 +3278,9 @@ mod tests {
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
             ("state.rs", 1, "the operators' reload lock"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
+            ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 1, "the tenants reload lock"),
-            ("tenant.rs", 6, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, and the registry's other tenants (changed through change_memory by the tenants reload, and put back by a failed takeover)"),
+            ("tenant.rs", 7, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover)"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),

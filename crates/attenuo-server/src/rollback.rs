@@ -314,6 +314,17 @@ impl FullCheck {
         Ok(seq)
     }
 
+    /// The keys a checkpoint of `chain` in the sink must verify under: the node's keys for the
+    /// default chain; for a tenant's chain, the keys the store holds for that chain alone
+    /// (plan PR 7), so a checkpoint signed by another tenant's key or by the platform key is
+    /// no reference for it.
+    fn keys_for(&self, chain: &ChainRef) -> CheckpointKeys {
+        match chain.tenant() {
+            None => self.keys.clone(),
+            Some(t) => attenuo_audit::AuditChainsIn::chain_trust(&*self.audit, t).uncapped_keys(),
+        }
+    }
+
     /// The check of a registered tenant whose chain the database does not hold: a checkpoint
     /// of that chain in the sink that verifies means the chain was born and the database lost
     /// it (a rollback); a sink that holds nothing for it passes.
@@ -329,7 +340,7 @@ impl FullCheck {
         };
         match read {
             Ok(None) => Ok(()),
-            Ok(Some(s)) => match self.keys.verify_in(chain, &s.checkpoint) {
+            Ok(Some(s)) => match self.keys_for(chain).verify_in(chain, &s.checkpoint) {
                 Ok(()) => Err(RollbackVerdict::Rollback(format!(
                     "the database holds no such chain, but the sink holds its checkpoint at \
                      seq {}: the database lost a chain that was attested outside it",
@@ -376,7 +387,7 @@ impl FullCheck {
                     .map(|s| {
                         // Whoever can write to the sink cannot make a reference: it must
                         // verify under a key this node trusts, as a checkpoint of this chain.
-                        self.keys.verify_in(chain, &s.checkpoint).map_err(|why| {
+                        self.keys_for(chain).verify_in(chain, &s.checkpoint).map_err(|why| {
                             format!(
                                 "the newest checkpoint in the sink (seq {}) does not verify \
                                  under a key this node trusts: {why}",

@@ -33,7 +33,7 @@ pub use store::{
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
 pub use tenancy::{
-    TenancySection, TenancyVaultSection, TenantCaps, DEFAULT_MAX_POLICY_BYTES, MAX_KEY_PREFIX,
+    TenancySection, TenancyVaultSection, TenantCaps, TenantVaultKey, DEFAULT_MAX_POLICY_BYTES, MAX_KEY_PREFIX,
     MAX_POLICY_BYTES,
 };
 

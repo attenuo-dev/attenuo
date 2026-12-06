@@ -388,9 +388,9 @@ pub fn previous_key_id(path: &Path, pem: &str) -> Result<String, KeyFileError> {
 pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 
 /// Read one key file as text: a regular file (a link to one is fine) of at most
-/// [`MAX_KEY_FILE_BYTES`].
-async fn read_key_file(path: &Path) -> Result<String, KeyFileError> {
-    use tokio::io::AsyncReadExt;
+/// [`MAX_KEY_FILE_BYTES`]. Blocking.
+pub(crate) fn read_key_file_blocking(path: &Path) -> Result<String, KeyFileError> {
+    use std::io::Read as _;
     let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
         path: path.to_owned(),
         // The kind only: an `InvalidData` error of a file that is not UTF-8 says no more.
@@ -401,8 +401,8 @@ async fn read_key_file(path: &Path) -> Result<String, KeyFileError> {
         why,
         cause: None,
     };
-    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
-    let meta = file.metadata().await.map_err(unreadable)?;
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(invalid("is not a regular file"));
     }
@@ -414,7 +414,6 @@ async fn read_key_file(path: &Path) -> Result<String, KeyFileError> {
     let mut bytes = Vec::new();
     file.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .await
         .map_err(unreadable)?;
     if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err(invalid(too_big));
@@ -423,6 +422,22 @@ async fn read_key_file(path: &Path) -> Result<String, KeyFileError> {
         path: path.to_owned(),
         why: "it is not UTF-8 text".into(),
     })
+}
+
+/// [`read_key_files_blocking`] off the async workers.
+async fn on_blocking_pool<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, KeyFileError> + Send + 'static,
+    path: &Path,
+) -> Result<T, KeyFileError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| {
+            Err(KeyFileError::Unreadable {
+                path,
+                why: format!("the read was stopped: {e}"),
+            })
+        })
 }
 
 /// Read the signing key at `signing` and the retired keys at `previous` for a key reload,
@@ -439,10 +454,24 @@ pub async fn read_key_files(
     signing: &Path,
     previous: &[PathBuf],
 ) -> Result<Issuer, KeyFileError> {
-    let pem = read_key_file(signing).await?;
+    let (s, p) = (signing.to_path_buf(), previous.to_vec());
+    on_blocking_pool(move || read_key_files_blocking(config, &s, &p), signing).await
+}
+
+/// [`read_key_files`], blocking.
+///
+/// # Errors
+///
+/// As [`read_key_files`].
+pub fn read_key_files_blocking(
+    config: IssuerConfig,
+    signing: &Path,
+    previous: &[PathBuf],
+) -> Result<Issuer, KeyFileError> {
+    let pem = read_key_file_blocking(signing)?;
     let issuer = signing_key(config, signing, &pem)?;
     let seen = vec![(issuer.key_id(), signing.to_path_buf())];
-    trust_key_files(issuer, seen, previous).await
+    trust_key_files(issuer, seen, previous)
 }
 
 /// Add the retired keys at `previous` to `issuer`, whose key an external signer holds (a keys
@@ -456,16 +485,18 @@ pub async fn read_previous_key_files(
     issuer: Issuer,
     previous: &[PathBuf],
 ) -> Result<Issuer, KeyFileError> {
-    trust_key_files(issuer, Vec::new(), previous).await
+    let p = previous.to_vec();
+    let at = previous.first().cloned().unwrap_or_default();
+    on_blocking_pool(move || trust_key_files(issuer, Vec::new(), &p), &at).await
 }
 
-async fn trust_key_files(
+fn trust_key_files(
     mut issuer: Issuer,
     mut seen: Vec<(String, PathBuf)>,
     previous: &[PathBuf],
 ) -> Result<Issuer, KeyFileError> {
     for path in previous {
-        let pem = read_key_file(path).await?;
+        let pem = read_key_file_blocking(path)?;
         let kid = previous_key_id(path, &pem)?;
         if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kid) {
             return Err(KeyFileError::Duplicate {

@@ -26,6 +26,8 @@
 
 pub(crate) mod admin;
 pub mod egress;
+pub mod key_reload;
+pub mod keys;
 pub mod paths;
 pub mod spec;
 
@@ -44,6 +46,7 @@ use spec::TenantSpec;
 pub struct Tenancy {
     directory: PathBuf,
     egress: egress::Egress,
+    keys: keys::KeySource,
     caps: TenantCaps,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
@@ -78,6 +81,7 @@ impl Tenancy {
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
+            keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
@@ -92,6 +96,45 @@ impl Tenancy {
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
+    }
+
+    /// Where the tenants' keys are.
+    pub fn key_source(&self) -> &keys::KeySource {
+        &self.keys
+    }
+
+    /// The platform config the tenants are loaded against.
+    pub fn platform(&self) -> &Config {
+        &self.platform
+    }
+
+    /// The keyring for `next`, a snapshot of the tenants about to be put in force from
+    /// `old_keys` ([`keys::next_keyring`]): the tenants `changes` names as added, changed or
+    /// disabled read their keys again. Blocking.
+    pub(crate) fn keyring_for(
+        &self,
+        platform_kids: &std::collections::BTreeSet<String>,
+        metrics: &Arc<crate::metrics::Metrics>,
+        old_keys: &keys::Keyring,
+        next: &Tenants,
+        changes: &Changes,
+    ) -> keys::Keyring {
+        let changed: std::collections::BTreeSet<String> = changes
+            .added
+            .iter()
+            .chain(&changes.changed)
+            .chain(&changes.disabled)
+            .cloned()
+            .collect();
+        keys::next_keyring(
+            &self.keys,
+            &self.platform,
+            platform_kids,
+            metrics,
+            old_keys,
+            next,
+            &changed,
+        )
     }
 
     /// Read every entry of the directory and load each tenant. Blocking: it reads files and

@@ -33,7 +33,8 @@ impl Fixture {
         let dir = std::fs::canonicalize(tmp.path()).unwrap().join("tenants");
         std::fs::create_dir(&dir).unwrap();
         let mut config = Config::from_toml(&format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ntoken = \"{}\"\n",
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
+             [admin]\ntoken = \"{}\"\n",
             admin_token()
         ))
         .unwrap();
@@ -48,6 +49,7 @@ impl Fixture {
             ],
             vault: Some(TenancyVaultSection {
                 key_prefix: "tenant-".into(),
+                ..TenancyVaultSection::default()
             }),
             max_live_leases: Some(1000),
             ..TenancySection::default()
