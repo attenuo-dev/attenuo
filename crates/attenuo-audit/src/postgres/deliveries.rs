@@ -266,7 +266,7 @@ pub(super) fn newest_verified_in(
 ) -> Result<Option<Delivery>, AuditError> {
     let rows = rows(tx, chain, sink, kind, None)?;
     let full = i64::try_from(rows.len()).is_ok_and(|n| n >= DELIVERY_SCAN_MAX);
-    match rows.into_iter().find(|d| trust.delivery(d)) {
+    match rows.into_iter().find(|d| trust.delivery(chain, d)) {
         Some(d) => Ok(Some(d)),
         None if full => Err(AuditError::Storage(format!(
             "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink do not verify under a \
@@ -338,7 +338,7 @@ pub(super) fn mark_shipped_in(
         Some(a.anchor.through_seq),
     )?
     .into_iter()
-    .find(|d| d.digest == a.anchor.through_hash && trust.delivery(d));
+    .find(|d| d.digest == a.anchor.through_hash && trust.delivery(chain, d));
     if let Some(d) = found {
         a.shipped_at = Some(d.delivered_at.unwrap_or_default());
     }
@@ -409,6 +409,27 @@ impl PostgresAudit {
         self.inner
             .store
             .snapshot(|tx| rows(tx, &ChainRef::default_chain(), &sink, kind, None))
+    }
+
+    /// [`deliveries`](Self::deliveries) of the chain `chain`: the rows that name it (none for
+    /// the default chain), whether or not they verify. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] with no sink id; a store fault.
+    pub fn deliveries_in(
+        &self,
+        chain: &ChainRef,
+        kind: DeliveryKind,
+    ) -> Result<Vec<Delivery>, AuditError> {
+        let sink = self
+            .inner
+            .delivery_sink
+            .clone()
+            .ok_or_else(|| AuditError::Storage("no delivery sink id was given".into()))?;
+        self.inner
+            .store
+            .snapshot(|tx| rows(tx, chain, &sink, kind, None))
     }
 
     /// The highest checkpoint seq a verified delivery row of this handle's sink names, if

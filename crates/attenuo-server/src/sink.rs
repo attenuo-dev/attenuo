@@ -10,10 +10,12 @@
 //!
 //! How: the log's `on_created` hook runs after the commit that wrote the checkpoint was synced
 //! (SR-50) and calls [`SinkHandle::push`], which only queues. The queue is bounded
-//! (`queue_capacity`); when it is full the oldest queued checkpoint is dropped, because every
-//! later checkpoint covers the entries an earlier one does, and
-//! `attenuo_audit_sink_dropped_total` counts it. A prune's anchor is never dropped (see
-//! below). One background thread, with its own
+//! (`queue_capacity`); when it is full the oldest queued checkpoint that a later checkpoint of
+//! the same chain covers is dropped (a later checkpoint covers the entries an earlier one of
+//! its chain does, never another chain's), and `attenuo_audit_sink_dropped_total` counts it.
+//! A chain's newest queued checkpoint is never dropped, so with many chains the queue can
+//! hold more than its capacity: one checkpoint a chain at most beyond it. A prune's anchor is
+//! never dropped (see below). One background thread, with its own
 //! single-threaded Tokio runtime, delivers the queue in order. A failed delivery is retried
 //! with exponential backoff and full jitter between half and all of the delay (`initial_backoff_ms`
 //! doubling up to `max_backoff_seconds`) until it succeeds; it is never skipped, so a sink
@@ -132,6 +134,13 @@ pub trait QueueItem: Send + Sync + 'static {
     fn keep(&self) -> bool {
         false
     }
+
+    /// The group whose later item covers this one: a full queue drops an item only in favour
+    /// of a later item (queued, or the one pushed) of the same group, so each group's newest
+    /// stays. Default: one group for every item, so the oldest goes.
+    fn group(&self) -> String {
+        String::new()
+    }
 }
 
 /// What became of a queued item, told to the queue's [`Settle`] hook.
@@ -202,6 +211,12 @@ impl QueueItem for Shipped {
     /// dropped (ADR-0015).
     fn keep(&self) -> bool {
         matches!(self, Self::Anchor(_))
+    }
+
+    /// A later checkpoint covers the entries of an earlier one of the same chain only: one
+    /// chain's checkpoints never push out another chain's newest.
+    fn group(&self) -> String {
+        self.tenant().unwrap_or_default().to_owned()
     }
 }
 
@@ -342,7 +357,8 @@ impl Jitter {
 /// Queue limits and timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkLimits {
-    /// Most items queued; pushing onto a full queue drops the oldest.
+    /// Most items queued; pushing onto a full queue drops the oldest that a later item of its
+    /// group covers ([`QueueItem::group`]).
     pub capacity: usize,
     /// Lag (or failing time) past which [`SinkStatus::degraded`] is set.
     pub max_lag: Duration,
@@ -482,8 +498,9 @@ impl<T> Clone for QueueHandle<T> {
 
 impl<T: QueueItem> QueueHandle<T> {
     /// Queue `item` for delivery. Never blocks on the network or on disk. When the queue is
-    /// full the oldest queued item that is not [kept](QueueItem::keep) is dropped and
-    /// counted.
+    /// full the oldest queued item that is not [kept](QueueItem::keep) and that a later item
+    /// of its [group](QueueItem::group) covers is dropped and counted; with none, the queue
+    /// grows past its capacity.
     pub fn push(&self, item: T) {
         let term = self
             .shared
@@ -501,7 +518,21 @@ impl<T: QueueItem> QueueHandle<T> {
         };
         let mut dropped = None;
         if st.queue.len() >= self.shared.limits.capacity {
-            let oldest = st.queue.iter().position(|q| !q.item.keep());
+            // The oldest item not kept that a later item of its group covers: walk from the
+            // newest, the pushed item first, noting the groups seen.
+            let mut seen = std::collections::HashSet::from([item.group()]);
+            let mut oldest = None;
+            for (i, q) in st.queue.iter().enumerate().rev() {
+                if q.item.keep() {
+                    continue;
+                }
+                let group = q.item.group();
+                if seen.contains(&group) {
+                    oldest = Some(i);
+                } else {
+                    seen.insert(group);
+                }
+            }
             if let Some(old) = oldest.and_then(|i| st.queue.remove(i)) {
                 self.shared.role.dropped(&self.shared.metrics);
                 tracing::error!(
@@ -2258,6 +2289,54 @@ mod tests {
             !h.push_anchor(&tenant_anchor),
             "delivered: not queued again"
         );
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Plan PR 5, part 5c: a full queue drops a checkpoint only in favour of a later one of
+    /// its own chain. A busy tenant pushes out its own older checkpoints, never the default
+    /// chain's only queued one; with only each chain's newest queued, the queue grows.
+    #[test]
+    fn a_full_queue_drops_a_checkpoint_only_for_a_later_one_of_its_chain() {
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let metrics = Metrics::new();
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(2, Duration::from_secs(3600)),
+            None,
+            metrics.clone(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let of = |t: &str, seq: u64| Checkpoint {
+            tenant: Some(t.into()),
+            ..cp(seq)
+        };
+        h.push(&cp(1));
+        // Seq 1 is in flight (failing); acme's 101 and the default chain's 2 fill the queue.
+        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
+        h.push(&of("acme", 101));
+        h.push(&cp(2));
+        // acme floods: each push drops acme's older one, never the default chain's 2.
+        for s in 102..=105 {
+            h.push(&of("acme", s));
+        }
+        assert_eq!(h.status().queued, 2);
+        assert!(metrics
+            .render()
+            .contains("attenuo_audit_sink_dropped_total 4\n"));
+        // beta's first checkpoint covers nothing queued: kept, past the capacity.
+        h.push(&of("beta", 7));
+        assert_eq!(h.status().queued, 3);
+        assert!(metrics
+            .render()
+            .contains("attenuo_audit_sink_dropped_total 4\n"));
+        fake.fail.store(false, Ordering::SeqCst);
+        wait_until(|| h.delivered() == 4);
+        assert_eq!(*fake.got.lock().unwrap(), vec![1, 2, 105, 7]);
+        assert_eq!(h.delivered_through_in(None), Some(2));
+        assert_eq!(h.delivered_through_in(Some("acme")), Some(105));
+        assert_eq!(h.delivered_through_in(Some("beta")), Some(7));
         sink.shutdown(Duration::from_secs(1));
     }
 

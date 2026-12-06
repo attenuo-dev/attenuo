@@ -233,6 +233,18 @@ impl Trust {
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
+    /// Whether `cp`, the checkpoint row of the tenant chain `chain` at the seq of the rollback
+    /// check's reference, verifies under the rule the check applies to the reference itself
+    /// ([`crate::CheckpointKeys::verify_in`]): a version 2 checkpoint of that chain signed by a
+    /// key this handle trusts, whatever its ceiling. A ceiling is a seq of the default chain,
+    /// so [`Trust::tenant_checkpoint`] refuses such a key outright; judging the row so while
+    /// the reference signed by the same key passes would call a healthy chain rolled back.
+    fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
+        chain.tenant().is_some()
+            && crate::checkpoint::version_problem(chain, cp.tenant.as_deref()).is_none()
+            && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
+    }
+
     /// Whether `a` carries a valid signature by a trusted key, its prune record at or below
     /// that key's ceiling.
     fn anchor(&self, a: &Anchor) -> bool {
@@ -240,14 +252,28 @@ impl Trust {
             && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
 
-    /// Whether the delivery row `d` carries a valid signature by a trusted key, its seq at
-    /// or below that key's ceiling (plan PR 8).
-    pub(super) fn delivery(&self, d: &super::deliveries::Delivery) -> bool {
-        !self.above_ceiling(&d.kid, d.seq)
+    /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
+    /// a trusted key over the payload of that chain (plan PR 8; schema 15). For the default
+    /// chain its seq is at or below the key's ceiling; for a tenant's chain a key with any
+    /// ceiling counts for nothing, as for that chain's checkpoints and anchors (a ceiling is a
+    /// seq of the default chain).
+    pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
+        let ceiling_ok = match chain.tenant() {
+            None => !self.above_ceiling(&d.kid, d.seq),
+            Some(_) => !self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ceilings
+                .contains_key(&d.kid),
+        };
+        ceiling_ok
             && self.verifies(
                 &d.kid,
                 super::deliveries::DELIVERY_CONTEXT,
-                &d.payload(),
+                &super::deliveries::Delivery::signing_payload_in(
+                    chain, d.kind, d.seq, &d.digest, &d.sink,
+                ),
                 &d.signature,
             )
     }
@@ -1687,7 +1713,9 @@ pub(super) fn tenant_mark_anchor_shipped(
 
 /// What the rollback check reads of the checkpoint row of the tenant chain `chain` at `seq`:
 /// `None` when there is none, its `(head_hash, signature)` when it verifies as one of that
-/// chain, and two empty strings when it does not (a row that differs from the sink's).
+/// chain under the rule of the reference ([`Trust::tenant_checkpoint_as_reference`]: a key's
+/// ceiling does not count here), and two empty strings when it does not (a row that differs
+/// from the sink's).
 ///
 /// # Errors
 ///
@@ -1714,7 +1742,7 @@ pub(super) fn tenant_checkpoint_row_at(
         return Ok(None);
     };
     let cp = tenant_checkpoint_of(chain, &row)?;
-    Ok(Some(if trust.tenant_checkpoint(chain, &cp) {
+    Ok(Some(if trust.tenant_checkpoint_as_reference(chain, &cp) {
         (cp.head_hash, cp.signature)
     } else {
         (String::new(), String::new())

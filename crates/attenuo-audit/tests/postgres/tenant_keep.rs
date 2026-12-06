@@ -356,3 +356,119 @@ fn a_tenants_export_past_row_security_yields_its_own_rows_only() {
         assert_eq!(c.tenant.as_deref(), Some("acme"), "{c:?}");
     }
 }
+
+/// `n` pending rows of each tenant `tenant(i)` for `i` in `from..=to`, planted as the
+/// superuser, whose records no drain can take (they do not decode as a record): they stay.
+fn undrainable(schema: &Schema, tenant: &str, from: u32, to: u32) {
+    sql(
+        schema,
+        &format!(
+            "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+             SELECT t, 'bad-' || t || '-' || i, \
+             CASE WHEN t = 'default' THEN json_build_object('id', 'bad-' || t || '-' || i) \
+             ELSE json_build_object('id', 'bad-' || t || '-' || i, 'tenant', t) END::text, \
+             false, '2026-01-01T00:00:00Z' \
+             FROM (SELECT {tenant} AS t, i FROM generate_series({from}, {to}) i) s"
+        ),
+    )
+    .unwrap();
+}
+
+/// Past row-level security (the superuser of the tests), a tenant's count of pending records
+/// and the bound of unsigned entries its refund checks count that tenant's rows only: beta's
+/// and the default tenant's rows that stay pending, more than the bound, change neither.
+#[test]
+fn a_tenants_pending_count_and_bound_past_row_security_are_its_own() {
+    let Some(schema) = ready("a_tenants_pending_count_and_bound_past_row_security_are_its_own")
+    else {
+        return;
+    };
+    // A checkpoint every 2 entries: the bound is 4 entries past the newest checkpoint.
+    let log = crate::audit::signed(&schema, &issuer(), 2);
+    let leases = schema.open(|c| c.session_role = Some("attenuo_runtime".into()));
+    let acme = t("acme");
+    leases
+        .register(
+            &acme,
+            &LeaseId::new("r1"),
+            None,
+            t0() + time::Duration::days(3650),
+        )
+        .unwrap();
+    let charge = attenuo_core::Charge {
+        hop: 0,
+        cap: 0,
+        lease: LeaseId::new("r1"),
+        kind: attenuo_core::LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max: 50,
+        usage: false,
+    };
+    attenuo_audit::RunLimitsIn::charge(&leases, &acme, "dec1", &[charge], t0()).unwrap();
+    undrainable(&schema, "'beta'", 1, 4);
+    undrainable(&schema, "'default'", 1, 4);
+    assert_eq!(
+        attenuo_audit::PendingRecordsIn::pending_records(&log, &acme).unwrap(),
+        0
+    );
+    let got = attenuo_audit::PendingRecordsIn::refund_recorded(&log, &acme, "dec1", t0(), &|_| {
+        record(100)
+    })
+    .expect("acme's refund is within acme's bound");
+    assert_eq!(got.value, 1);
+    assert_eq!(pending_rows(&schema, "beta"), 4);
+}
+
+/// The drain timer serves the default tenant at every look, and the other tenants in turn
+/// from past the last one it served: with more tenants whose rows stay pending than one look
+/// lists, ahead of acme in name order, the default tenant's and acme's records still reach
+/// their chains.
+#[test]
+fn the_drain_timer_serves_the_default_tenant_and_every_tenant_in_turn() {
+    let Some(schema) = ready("the_drain_timer_serves_the_default_tenant_and_every_tenant_in_turn")
+    else {
+        return;
+    };
+    let log = Arc::new(writer(&schema, StdDuration::from_millis(50), None));
+    let leases = schema.open(|c| c.session_role = Some("attenuo_runtime".into()));
+    let (acme, default) = (t("acme"), TenantId::default_tenant());
+    let exp = t0() + time::Duration::days(3650);
+    leases
+        .register(&acme, &LeaseId::new("r1"), None, exp)
+        .unwrap();
+    leases
+        .register(&default, &LeaseId::new("d1"), None, exp)
+        .unwrap();
+    // 1001 tenants, `a0000` to `a1000`, each with a row that stays: all ahead of `acme`.
+    undrainable(&schema, "'a' || lpad(i::text, 4, '0')", 0, 1000);
+    log.start();
+    let pending = TenantScoped::new(acme.clone(), log.clone());
+    let mine = pending
+        .revoke_recorded(&LeaseId::new("r1"), "test", t0(), &|_| record(100))
+        .unwrap();
+    let own =
+        PendingRecords::revoke_recorded(&*log, &LeaseId::new("d1"), "test", t0(), &|_| record(101))
+            .unwrap();
+    let count = |tenant: &TenantId| {
+        attenuo_audit::PendingRecordsIn::pending_records(&*log, tenant).unwrap()
+    };
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(120);
+    while (count(&acme) > 0 || count(&default) > 0) && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(count(&default), 0, "the default tenant's was not drained");
+    assert_eq!(count(&acme), 0, "acme's was not drained");
+    assert_eq!(
+        chain_of(&log, &acme),
+        vec![(1, mine.record_id, Some("acme".into()))]
+    );
+    let defaults: Vec<String> = log
+        .range(1, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.id.to_string())
+        .collect();
+    assert_eq!(defaults, vec![own.record_id]);
+}

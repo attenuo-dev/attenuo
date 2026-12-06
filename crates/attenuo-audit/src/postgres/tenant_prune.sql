@@ -19,9 +19,13 @@
 -- `audit_pending` stays empty of other tenants' rows until a tenant's pending record is
 -- written, and the migration writes none. Under row-level security (the rule for later
 -- migrations of version 13), a migration that read or wrote rows of a tenant table would need
--- a scope: this one only adds a column with a constant default (catalogue only), replaces
--- functions and triggers and builds an index (which reads the table under no policy), so it
--- sets the platform scope for its own transaction and reads no row under it.
+-- a scope: this one only adds two columns with a constant default (`audit_pending.tenant` and
+-- `checkpoint_deliveries.chain`, catalogue only), replaces functions and triggers and builds
+-- an index (which reads the table under no policy), so it sets the platform scope for its own
+-- transaction and reads no row under it. Row-level security on `audit_pending` (forced, with
+-- the two policies of the other tenant tables) is turned on by the statements that follow
+-- this script in the same migration (`pending_tenant_tables!(row_security)` in
+-- `migrations.rs`).
 
 SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
 

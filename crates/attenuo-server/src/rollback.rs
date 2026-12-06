@@ -33,6 +33,7 @@ use attenuo_audit::{
     ChainRef, CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
     RollbackVerdict,
 };
+use attenuo_core::TenantId;
 use serde_json::{json, Value};
 
 use crate::cluster::ClusterCounters;
@@ -195,6 +196,7 @@ pub struct FullCheck {
     keys: CheckpointKeys,
     required: bool,
     facts: SharedFacts,
+    registered: Vec<TenantId>,
 }
 
 impl std::fmt::Debug for FullCheck {
@@ -210,12 +212,20 @@ impl FullCheck {
     /// The check of `audit` against `reference` (what the sink can read back, if anything),
     /// whose checkpoint must verify under one of `keys`. `required`: no reference that can be
     /// read is a failure.
+    ///
+    /// `registered` names the tenants known from outside the database (the tenant registry
+    /// read from files, plan PR 6). The check judges every tenant chain the database lists and
+    /// every registered tenant: a database restored, or a standby that lags, from before a
+    /// chain was born lists no row of that chain, and the sink is then the only witness of it.
+    /// With tenancy off the registry holds no other tenant, so the list is empty; PR 13 must
+    /// pass the registered tenants here.
     pub fn new(
         audit: Arc<PostgresAudit>,
         reference: Option<Box<dyn ReadReference>>,
         keys: CheckpointKeys,
         required: bool,
         facts: SharedFacts,
+        registered: Vec<TenantId>,
     ) -> Self {
         Self {
             audit,
@@ -223,6 +233,7 @@ impl FullCheck {
             keys,
             required,
             facts,
+            registered,
         }
     }
 
@@ -271,15 +282,28 @@ impl FullCheck {
     }
 
     /// The default chain's check, then each tenant chain's (plan PR 5, part 5c): a chain
-    /// rolled back while the others stay is found. Answers the default chain's reference seq.
+    /// rolled back while the others stay is found. The tenants are those the database lists
+    /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]). Answers the
+    /// default chain's reference seq.
     fn judge(&self) -> Result<Option<u64>, RollbackVerdict> {
         let seq = self.judge_chain(&ChainRef::default_chain())?;
-        let tenants = self.audit.tenant_chains().map_err(|e| {
+        let listed = self.audit.tenant_chains().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
         })?;
-        for t in tenants {
+        let mut all: std::collections::BTreeMap<TenantId, bool> =
+            self.registered.iter().map(|t| (t.clone(), false)).collect();
+        all.extend(listed.into_iter().map(|t| (t, true)));
+        for (t, in_database) in all {
+            if t.is_default() {
+                continue;
+            }
             let chain = ChainRef::of(&t);
-            self.judge_chain(&chain).map_err(|v| {
+            let out = if in_database {
+                self.judge_chain(&chain).map(|_| ())
+            } else {
+                self.judge_unborn(&chain)
+            };
+            out.map_err(|v| {
                 let named = |why: String| format!("the chain of tenant `{t}`: {why}");
                 match v {
                     RollbackVerdict::Rollback(why) => RollbackVerdict::Rollback(named(why)),
@@ -290,10 +314,46 @@ impl FullCheck {
         Ok(seq)
     }
 
+    /// The check of a registered tenant whose chain the database does not hold: a checkpoint
+    /// of that chain in the sink that verifies means the chain was born and the database lost
+    /// it (a rollback); a sink that holds nothing for it passes.
+    fn judge_unborn(&self, chain: &ChainRef) -> Result<(), RollbackVerdict> {
+        let tenant = chain.tenant().map(TenantId::as_str);
+        let read = match &self.reference {
+            None if !self.required => return Ok(()),
+            None => Err(
+                "no [audit.sink] can be read back (S3, or a webhook with reference_url)"
+                    .to_string(),
+            ),
+            Some(r) => r.newest_in(tenant, 0),
+        };
+        match read {
+            Ok(None) => Ok(()),
+            Ok(Some(s)) => match self.keys.verify_in(chain, &s.checkpoint) {
+                Ok(()) => Err(RollbackVerdict::Rollback(format!(
+                    "the database holds no such chain, but the sink holds its checkpoint at \
+                     seq {}: the database lost a chain that was attested outside it",
+                    s.checkpoint.seq
+                ))),
+                Err(why) if self.required => Err(RollbackVerdict::Unavailable(format!(
+                    "the newest checkpoint in the sink (seq {}) does not verify under a key \
+                     this node trusts: {why}",
+                    s.checkpoint.seq
+                ))),
+                Err(_) => Ok(()),
+            },
+            Err(why) if self.required => Err(RollbackVerdict::Unavailable(format!(
+                "the sink's newest checkpoint could not be read ({why}), and a rollback \
+                 reference is required"
+            ))),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// The check of one chain: the newest checkpoint of that chain in the sink, read from the
     /// chain's own place there, against that chain's rows, checkpoints, anchor and deliveries.
     fn judge_chain(&self, chain: &ChainRef) -> Result<Option<u64>, RollbackVerdict> {
-        let tenant = chain.tenant().map(attenuo_core::TenantId::as_str);
+        let tenant = chain.tenant().map(TenantId::as_str);
         let hint = self.audit.delivered_through_in(chain).map_err(|e| {
             RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
         })?;

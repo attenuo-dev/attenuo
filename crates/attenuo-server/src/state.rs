@@ -1837,6 +1837,9 @@ fn open_postgres(
         checkpoint_keys.clone(),
         pg.rollback_reference == attenuo_audit::RollbackReference::Required,
         facts,
+        // The tenants registered from files: none while tenancy cannot be turned on (the
+        // registry is loaded after this, and only with tenancy on). PR 13 passes them here.
+        Vec::new(),
     );
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => tracing::info!(
