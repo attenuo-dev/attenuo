@@ -5256,16 +5256,42 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
 /// cannot be turned on yet), and a checkpoint of each head: the heads' seqs.
 async fn three_entries_in(a: &Node, tenants: &'static [&'static str]) -> Vec<u64> {
     use attenuo_audit::ChainOptions;
-    use attenuo_core::{
-        AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain,
-        OriginatingUser, TenantId, ToolCall,
-    };
+    use attenuo_core::TenantId;
     let log = a.state().unscoped_audit().clone();
     // In the scope of the server's own threads, which act while the node serves.
     tokio::task::spawn_blocking(move || {
         attenuo_audit::FenceScope::Serving.run(|| {
-            let now = time::OffsetDateTime::now_utc();
-            let chain = DelegationChain::root(
+            let opts = ChainOptions {
+                slack: false,
+                synced: false,
+            };
+            let mut heads = Vec::new();
+            for t in tenants {
+                let t = TenantId::parse(t).unwrap();
+                for _ in 0..3 {
+                    log.chain_append(&t, a_tenant_record(), opts).unwrap();
+                }
+                heads.push(
+                    log.chain_checkpoint_signed(&t, time::OffsetDateTime::now_utc())
+                        .unwrap()
+                        .seq,
+                );
+            }
+            heads
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// A decision record to append to a tenant's chain.
+fn a_tenant_record() -> attenuo_core::DecisionRecord {
+    use attenuo_core::{
+        AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain,
+        OriginatingUser, ToolCall,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let chain = DelegationChain::root(
                 OriginatingUser {
                     subject: "alice".into(),
                     issuer: "idp".into(),
@@ -5279,31 +5305,61 @@ async fn three_entries_in(a: &Node, tenants: &'static [&'static str]) -> Vec<u64
                 attenuo_core::LeaseId::new("l1"),
             )
             .unwrap();
-            let record = || {
-                let call = ToolCall::new("github", "read_file", serde_json::json!({}));
-                DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
-            };
+    let call = ToolCall::new("github", "read_file", serde_json::json!({}));
+    DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+}
+
+/// Plan PR 7: a node on Postgres signs a tenant's chain with that tenant's key only. A
+/// tenant's chain with no key is signed by nothing, never by the node's own key, and a chain
+/// with a key is signed by it and not by the node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_never_signs_a_tenant_chain_with_its_own_key() {
+    use attenuo_audit::ChainOptions;
+    use attenuo_core::TenantId;
+    let Some(db) = Db::new("a_node_never_signs_a_tenant_chain_with_its_own_key").await else {
+        return;
+    };
+    let acme_kid = db.tenant_key("acme").kid();
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let node_kid = signer_of(&db, "k1.pem").kid();
+    let log = a.state().unscoped_audit().clone();
+    let (acme, gamma) = tokio::task::spawn_blocking(move || {
+        attenuo_audit::FenceScope::Serving.run(|| {
             let opts = ChainOptions {
                 slack: false,
                 synced: false,
             };
-            let mut heads = Vec::new();
-            for t in tenants {
-                let t = TenantId::parse(t).unwrap();
-                for _ in 0..3 {
-                    log.chain_append(&t, record(), opts).unwrap();
-                }
-                heads.push(
-                    log.chain_checkpoint_signed(&t, time::OffsetDateTime::now_utc())
-                        .unwrap()
-                        .seq,
-                );
-            }
-            heads
+            let now = time::OffsetDateTime::now_utc();
+            let acme = TenantId::parse("acme").unwrap();
+            let gamma = TenantId::parse("gamma").unwrap();
+            log.chain_append(&acme, a_tenant_record(), opts).unwrap();
+            log.chain_append(&gamma, a_tenant_record(), opts).unwrap();
+            (
+                (
+                    log.chain_signer_kid(&acme),
+                    log.chain_checkpoint_signed(&acme, now),
+                ),
+                (
+                    log.chain_signer_kid(&gamma),
+                    log.chain_checkpoint_signed(&gamma, now),
+                ),
+            )
         })
     })
     .await
-    .unwrap()
+    .unwrap();
+    assert_eq!(acme.0.as_deref(), Some(acme_kid.as_str()));
+    let signed = acme.1.expect("acme's chain is signed by its key");
+    assert_eq!(signed.kid, acme_kid);
+    assert_ne!(signed.kid, node_kid);
+    assert_eq!(gamma.0, None, "a chain with no key has no signer");
+    assert!(
+        matches!(gamma.1, Err(attenuo_audit::AuditError::NoCheckpointSigner)),
+        "{:?}",
+        gamma.1
+    );
 }
 
 /// Plan PR 5, test 6 (part 5c): one tenant's chain rolled back while the default chain and

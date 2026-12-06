@@ -154,6 +154,9 @@ pub fn own_keys_required_leave_a_keyless_chain_unsigned(f: &dyn Factory) {
     );
     let name = f.name();
 
+    // The store trusts its own key (where it keeps a trust of its own: Postgres; SQLite and
+    // memory keep none): none of that reaches a chain with no key.
+    log.trust_checkpoint_keys(&keys(&platform)).unwrap();
     log.chains_require_own_keys();
     log.chain_set_signer(&a, Some(own.detached_signer()))
         .unwrap();
@@ -203,6 +206,19 @@ pub fn own_keys_required_leave_a_keyless_chain_unsigned(f: &dyn Factory) {
         other.key_id(),
         "{name}"
     );
+    // In one pass of the timer too: A's failure is answered for A, and D's head is still
+    // checkpointed by its own key.
+    log.chain_append(&a, record(7), PLAIN).unwrap();
+    let head = log.chain_append(&d, record(8), PLAIN).unwrap().seq;
+    assert!(
+        log.chains_checkpoint_if_new(now()).is_err(),
+        "{name}: A's key is down"
+    );
+    let cp = log
+        .chain_checkpoint_covering(&d, head)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{name}: D's head was not checkpointed"));
+    assert_eq!((cp.seq, cp.kid), (head, other.key_id()), "{name}");
     own_switch.set_down(false);
 }
 

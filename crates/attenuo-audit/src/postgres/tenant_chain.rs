@@ -1242,3 +1242,41 @@ impl crate::chain_keys::ChainKeys<super::trust::Trust> {
         self.trust_entry(tenant).apply(plan.without_ceilings(), own);
     }
 }
+
+#[cfg(test)]
+mod chain_key_tests {
+    use super::*;
+
+    fn raw_key() -> (String, Vec<u8>) {
+        let s = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        (s.kid(), s.public_key())
+    }
+
+    /// On Postgres too, a plan put in force for a tenant's chain loses every key under a
+    /// ceiling (plan PR 7).
+    #[test]
+    fn a_chain_trust_put_in_force_has_no_key_under_a_ceiling() {
+        let keys = crate::chain_keys::ChainKeys::<super::super::trust::Trust>::default();
+        let t = TenantId::parse("acme").unwrap();
+        let ((capped, a), (free, b)) = (raw_key(), raw_key());
+        let both = crate::CheckpointTrust::default()
+            .with_key(capped.clone(), a)
+            .with_key(free.clone(), b);
+        // Trusted first with no ceiling, so a ceiling now would keep it (the store's rule).
+        keys.put_trust_pg(&t, both.clone());
+        let mut plan = both;
+        plan.ceilings.insert(capped, 7);
+        keys.put_trust_pg(&t, plan);
+        let trust = keys
+            .trust_of(&t, &std::sync::Arc::new(super::super::trust::Trust::default()))
+            .state();
+        assert_eq!(trust.kids().collect::<Vec<_>>(), vec![free.as_str()]);
+        assert_eq!(trust.ceilings().count(), 0);
+    }
+}

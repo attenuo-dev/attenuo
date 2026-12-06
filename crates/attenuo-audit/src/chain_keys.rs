@@ -283,3 +283,36 @@ impl ChainKeys<CheckpointTrust> {
         k.trust = Arc::new(plan);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_key() -> (String, Vec<u8>) {
+        let s = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        (s.kid(), s.public_key())
+    }
+
+    /// A plan put in force for a tenant's chain loses every key under a ceiling: a ceiling is
+    /// a seq of the default chain and says nothing of the tenant's seqs.
+    #[test]
+    fn a_chain_trust_put_in_force_has_no_key_under_a_ceiling() {
+        let keys = ChainKeys::<CheckpointTrust>::default();
+        let t = TenantId::parse("acme").unwrap();
+        let ((capped, a), (free, b)) = (raw_key(), raw_key());
+        let mut plan = CheckpointTrust::default()
+            .with_key(capped.clone(), a)
+            .with_key(free.clone(), b);
+        plan.ceilings.insert(capped, 7);
+        keys.put_trust(&t, plan);
+        let trust = keys.trust_of(&t, &Arc::new(CheckpointTrust::default()));
+        assert_eq!(trust.kids().collect::<Vec<_>>(), vec![free.as_str()]);
+        assert_eq!(trust.ceilings().count(), 0);
+    }
+}
