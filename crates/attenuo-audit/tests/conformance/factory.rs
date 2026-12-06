@@ -871,6 +871,10 @@ mod pg {
     /// The role the handles' stores run as on a cluster made for the tests.
     pub const RLS_ROLE: &str = "attenuo_conformance";
 
+    /// First statement of the batches that create the test roles: an advisory lock held to the
+    /// end of the batch's transaction. Roles are cluster-wide, so the key is a fixed number.
+    const ROLE_SETUP_LOCK: &str = "SELECT pg_advisory_xact_lock(4174410012);";
+
     /// One database of the suite: its schema, the options its log is opened with, and a
     /// handle that drops the schema when the last [`Db`] on it goes.
     pub(super) struct Schema {
@@ -916,15 +920,20 @@ mod pg {
                          RAISE EXCEPTION 'no roles'; END IF; END $$",
                     )
                     .or_else(|_| {
-                        probe
-                            .admin
-                            .execute_batch(attenuo_audit::postgres::ROLES_SQL)
+                        // Several tests of this binary connect at once, and on a new cluster
+                        // each finds no roles: the lock makes the script run one at a time
+                        // (it is held to the end of the batch's implicit transaction), and
+                        // the script creates only what is missing.
+                        probe.admin.execute_batch(&format!(
+                            "{ROLE_SETUP_LOCK} {}",
+                            attenuo_audit::postgres::ROLES_SQL
+                        ))
                     })
                     .map_err(|e| format!("the roles of roles.sql: {e}"))?;
                 probe
                     .admin
                     .execute_batch(&format!(
-                        "DO $$ BEGIN \
+                        "{ROLE_SETUP_LOCK} DO $$ BEGIN \
                          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RLS_ROLE}') THEN \
                          CREATE ROLE {RLS_ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB \
                          NOCREATEROLE; END IF; \
