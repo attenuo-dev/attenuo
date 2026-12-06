@@ -2036,7 +2036,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2108,8 +2108,19 @@ fn a_version_11_file_gains_the_console_tables() {
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 2, "only the two tables are new");
-    for table in ["console_logins", "console_sessions"] {
+    assert_eq!(
+        after.len(),
+        rows.len() + 6,
+        "only the two console tables and the four tenant chain tables are new"
+    );
+    for table in [
+        "console_logins",
+        "console_sessions",
+        "chain_meta",
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+    ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
     assert_eq!(tenant_answers(&store), answers);
@@ -2138,10 +2149,12 @@ fn a_version_11_file_gains_the_console_tables() {
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
 }
 
-/// A version 12 file is migrated to 13, which on SQLite changes nothing but `user_version`
-/// (version 13 is row-level security on Postgres): every table, index and row is as it was.
+/// A version 12 file (the current schema taken back before migration 14) is migrated to 13,
+/// which on SQLite changes nothing but `user_version` (version 13 is row-level security on
+/// Postgres), then to 14, which adds the four empty tenant chain tables and their triggers and
+/// nothing else: every other table, index and row is as it was.
 #[test]
-fn a_version_12_file_changes_only_its_version() {
+fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v12.sqlite");
     let issuer = issuer();
@@ -2153,20 +2166,78 @@ fn a_version_12_file_changes_only_its_version() {
     };
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_chains_sql())
+            .unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
     }
     let rows = dump(&path);
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 13);
-    assert_eq!(store.schema().version, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(store.schema().version, 14);
     assert_eq!(store.schema().migrated_from, Some(12));
-    assert_eq!(objects(&path), objects_before);
-    assert_eq!(dump(&path), rows);
+    let objects_after = objects(&path);
+    assert_eq!(objects_after, current_objects());
+    let added: Vec<&String> = objects_after
+        .iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    assert!(
+        added
+            .iter()
+            .all(|o| o.contains("chain_meta") || o.contains("tenant_")),
+        "{added:?}"
+    );
+    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + 4);
+    for table in [
+        "chain_meta",
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+    ] {
+        assert!(after[table].1.is_empty(), "{table} starts empty");
+    }
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 13);
+    assert_eq!(user_version(&path), 14);
+    let log = SqliteAudit::open(&path).unwrap();
+    assert!(log.verify_chain().unwrap().ok);
+}
+
+/// A version 13 file is migrated to 14 the same way, and the new tables take a tenant's chain
+/// at once while the default chain goes on from its head.
+#[test]
+fn a_version_13_file_gains_the_tenant_chain_tables_and_keeps_every_row() {
+    use attenuo_audit::AuditChainsIn;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v13.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_chains_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 13).unwrap();
+    }
+    let rows = dump(&path);
+    let head_before = head(&path);
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, Some(13));
+    assert_eq!(objects(&path), current_objects());
+    assert_rows_kept(&rows, &dump(&path));
+    assert_eq!(head(&path), head_before);
+    let tenant = attenuo_core::TenantId::parse("tenant-b").unwrap();
+    let e = log
+        .chain_append(&tenant, record(0), attenuo_audit::ChainOptions::default())
+        .unwrap();
+    assert_eq!(e.seq, 1);
+    assert!(log.chain_verify(&tenant).unwrap().ok);
+    assert_eq!(log.append(record(9)).unwrap().seq, 9);
+    assert!(log.verify_chain().unwrap().ok);
 }
 
 /// Frames the WAL holds now, read on another connection.

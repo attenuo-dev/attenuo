@@ -20,6 +20,7 @@ use attenuo_core::{DecisionRecord, LeaseId};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::chains::AuditChainsIn;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
@@ -729,14 +730,14 @@ pub trait AuditExportCursors: Send + Sync {
     fn export_head(&self) -> Result<u64, AuditError>;
 }
 
-/// The whole audit store: [`AuditLog`], [`AuditRetention`] and [`AuditExportCursors`]
-/// together. Implemented for every type that implements all three, so there is nothing to
-/// implement here.
+/// The whole audit store: [`AuditLog`], [`AuditRetention`] and [`AuditExportCursors`] on the
+/// default chain, and [`AuditChainsIn`] for every other tenant's chain. Implemented for every
+/// type that implements all four, so there is nothing to implement here.
 ///
 /// # Errors
 ///
 /// Store faults are listed on [`AuditSink`].
-pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors {
+pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn {
     /// Tests: the store as [`Any`](std::any::Any), so that the test hooks below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
     /// tests cannot get the concrete store back from the trait object.
@@ -747,13 +748,21 @@ pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors {
 
 impl<T> AuditStore for T
 where
-    T: AuditLog + AuditRetention + AuditExportCursors + 'static,
+    T: AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn + 'static,
 {
     #[cfg(any(test, feature = "testing"))]
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 }
+
+/// What one tenant's handle on the audit store offers ([`TenantScoped`](crate::TenantScoped)):
+/// [`AuditLog`], [`AuditRetention`] and [`AuditExportCursors`], on that tenant's chain. A
+/// handle has no [`AuditChainsIn`]: it cannot name another tenant's chain. Implemented for
+/// every type that implements the three.
+pub trait TenantAuditStore: AuditLog + AuditRetention + AuditExportCursors {}
+
+impl<T: AuditLog + AuditRetention + AuditExportCursors + ?Sized> TenantAuditStore for T {}
 
 /// Tests: the SQLite store's test hooks, reached through the trait object the server holds.
 #[cfg(any(test, feature = "testing"))]

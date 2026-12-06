@@ -8,8 +8,15 @@
 //!   [`LeaseTree`] and [`NoticeOutbox`] (so a scoped lease store is a [`TenantLeaseStore`] and a
 //!   [`TenantServerStore`]);
 //! - on the audit log: [`AuditSink`], [`AuditLog`], [`AuditRetention`] and
-//!   [`AuditExportCursors`] (so a scoped log is an [`AuditStore`]): each tenant gets a chain of
-//!   its own (plan PR 5), and every one of these reads or writes one chain;
+//!   [`AuditExportCursors`] (so a scoped log is a [`TenantAuditStore`]): each reads or writes
+//!   the handle's own chain (ADR-0039 section 6). The default tenant's handle forwards to the
+//!   store's log as it is, so the default chain and every answer about it are unchanged.
+//!   Another tenant's handle sends its appends, reads, verifies and checkpoints to that
+//!   tenant's chain ([`AuditChainsIn`]) and refuses with [`AuditError::ChainNotServed`] what a
+//!   tenant's chain does not serve yet: prunes and anchors, exports and their cursors, the
+//!   timer's checkpoints, the filtered and indexed reads, and the key changes of the store's
+//!   signer (each is listed at its method). It never answers one of those from the default
+//!   chain;
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
 //!
@@ -26,10 +33,11 @@
 //! holder of a scoped handle cannot call them through it, and cannot get the store back: the
 //! handle has no accessor for it.
 //!
-//! The audit-log traits, [`NoticeOutbox`] and the pending records' own chain still reach the
-//! store as it is: the audit tables get a chain per tenant in plan PR 5 and the outbox its
-//! tenant in PR 12. Every method is forwarded, the provided ones too, so that a store that
-//! overrides one keeps its own answer (`tests::every_trait_method_is_forwarded`).
+//! [`NoticeOutbox`] still reaches the store as it is: the outbox gets its tenant in plan
+//! PR 12. The pending records of a tenant other than the default are refused: a pending row
+//! has no chain yet, so its record would go to the default chain (plan PR 5, part 5b). Every
+//! method is forwarded, the provided ones too, so that a store that overrides one keeps its
+//! own answer (`tests::every_trait_method_is_forwarded`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,8 +51,11 @@ use time::OffsetDateTime;
 use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 #[cfg(doc)]
 use crate::audit_store::AuditStore;
+#[cfg(doc)]
+use crate::audit_store::TenantAuditStore;
 use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention, SignerSwap, StorageFlush};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
+use crate::chains::{not_served, AuditChainsIn};
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
@@ -53,6 +64,7 @@ use crate::lease::{
     SessionBinding,
 };
 use crate::log::{AuditEntry, AuditSink, VerifyReport};
+use crate::pending::ChainOptions;
 use crate::pending::{
     ChangeUnit, PendingRecords, PendingRecordsIn, Recorded, RecordedChanges, RecordedChangesIn,
 };
@@ -101,6 +113,23 @@ impl<S: ?Sized> TenantScoped<S> {
     #[doc(hidden)]
     pub fn unscoped(&self) -> &S {
         &self.inner
+    }
+}
+
+impl<S: ?Sized> TenantScoped<S> {
+    /// The handle's tenant when it is not the default one: its chain is then a tenant chain
+    /// ([`AuditChainsIn`]), not the store's log.
+    fn other_chain(&self) -> Option<&TenantId> {
+        (!self.tenant.is_default()).then_some(&self.tenant)
+    }
+
+    /// `Ok` for the default tenant; for another, the refusal of `what`, which its chain does
+    /// not serve yet.
+    fn default_only(&self, what: &str) -> Result<(), AuditError> {
+        match self.other_chain() {
+            None => Ok(()),
+            Some(t) => Err(not_served(t, what)),
+        }
     }
 }
 
@@ -521,29 +550,58 @@ impl<S: NoticeOutbox + ?Sized> NoticeOutbox for TenantScoped<S> {
     }
 }
 
-impl<S: AuditSink + ?Sized> AuditSink for TenantScoped<S> {
+impl<S: AuditSink + AuditChainsIn + ?Sized> AuditSink for TenantScoped<S> {
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.inner.append(record)
+        match self.other_chain() {
+            None => self.inner.append(record),
+            Some(t) => self.inner.chain_append(t, record, ChainOptions::default()),
+        }
     }
 
     fn head(&self) -> Result<Option<AuditEntry>, AuditError> {
-        self.inner.head()
+        match self.other_chain() {
+            None => self.inner.head(),
+            Some(t) => self.inner.chain_head(t),
+        }
     }
 
     fn range(&self, from_seq: u64, limit: usize) -> Result<Vec<AuditEntry>, AuditError> {
-        self.inner.range(from_seq, limit)
+        match self.other_chain() {
+            None => self.inner.range(from_seq, limit),
+            Some(t) => self.inner.chain_range(t, from_seq, limit),
+        }
     }
 
     fn verify_chain(&self) -> Result<VerifyReport, AuditError> {
-        self.inner.verify_chain()
+        match self.other_chain() {
+            None => self.inner.verify_chain(),
+            Some(t) => self.inner.chain_verify(t),
+        }
     }
 
+    /// For a tenant chain: its head, or `(0, genesis)` with the tenant's genesis hash.
     fn checkpoint(&self) -> Result<(u64, String), AuditError> {
-        self.inner.checkpoint()
+        match self.other_chain() {
+            None => self.inner.checkpoint(),
+            Some(t) => Ok(match self.inner.chain_head(t)? {
+                Some(h) => (h.seq, h.entry_hash),
+                None => (0, crate::chain::genesis_v2(t.as_str())),
+            }),
+        }
     }
 
     fn append_synced(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.inner.append_synced(record)
+        match self.other_chain() {
+            None => self.inner.append_synced(record),
+            Some(t) => self.inner.chain_append(
+                t,
+                record,
+                ChainOptions {
+                    slack: false,
+                    synced: true,
+                },
+            ),
+        }
     }
 
     fn sync_file(&self) -> Option<&std::path::Path> {
@@ -551,15 +609,27 @@ impl<S: AuditSink + ?Sized> AuditSink for TenantScoped<S> {
     }
 }
 
-impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
+impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.inner.append_with_slack(record)
+        match self.other_chain() {
+            None => self.inner.append_with_slack(record),
+            Some(t) => self.inner.chain_append(
+                t,
+                record,
+                ChainOptions {
+                    slack: true,
+                    synced: false,
+                },
+            ),
+        }
     }
 
     fn set_checkpoint_signer(
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<String, AuditError> {
+        // The store's signer is the platform's; a tenant's own key is plan PR 7.
+        self.default_only("a change of the checkpoint signer")?;
         self.inner.set_checkpoint_signer(signer)
     }
 
@@ -571,6 +641,7 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<SignerSwap<'_>, AuditError> {
+        self.default_only("a change of the checkpoint signer")?;
         self.inner.prepare_checkpoint_signer(signer)
     }
 
@@ -578,6 +649,7 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.default_only("a checkpoint trust plan")?;
         self.inner.plan_checkpoint_trust(keys)
     }
 
@@ -585,11 +657,15 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         keys: &crate::CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.default_only("a checkpoint trust plan")?;
         self.inner.listed_checkpoint_trust(keys)
     }
 
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
-        self.inner.apply_checkpoint_trust(plan)
+        // Infallible: a tenant's handle cannot make a plan (above), and puts none in force.
+        if self.other_chain().is_none() {
+            self.inner.apply_checkpoint_trust(plan);
+        }
     }
 
     fn checkpoint_trust(&self) -> crate::CheckpointTrust {
@@ -597,39 +673,55 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) -> Result<(), AuditError> {
+        self.default_only("a change of the trusted checkpoint keys")?;
         self.inner.trust_checkpoint_keys(keys)
     }
 
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        self.default_only("the signing keys of the log")?;
         self.inner.signing_kids()
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
-        self.inner.checkpoint_signed(now)
+        match self.other_chain() {
+            None => self.inner.checkpoint_signed(now),
+            Some(t) => self.inner.chain_checkpoint_signed(t, now),
+        }
     }
 
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
+        self.default_only("the checkpoint timer")?;
         self.inner.checkpoint_if_new(now)
     }
 
     fn settle_checkpoints(&self) -> Result<(), AuditError> {
+        // The signer serves the default chain only (plan PR 5, part 5b).
+        self.default_only("the checkpoint signer")?;
         self.inner.settle_checkpoints()
     }
 
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
-        self.inner.checkpoints_between(from, to)
+        match self.other_chain() {
+            None => self.inner.checkpoints_between(from, to),
+            Some(t) => self.inner.chain_checkpoints_between(t, from, to),
+        }
     }
 
     fn checkpoints_before(&self, before: u64, limit: usize) -> Result<Vec<Checkpoint>, AuditError> {
+        self.default_only("the checkpoint listing")?;
         self.inner.checkpoints_before(before, limit)
     }
 
     fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+        self.default_only("the checkpoint covering a seq")?;
         self.inner.checkpoint_covering(seq)
     }
 
     fn verify_chain_signed(&self, keys: &CheckpointKeys) -> Result<SignedVerifyReport, AuditError> {
-        self.inner.verify_chain_signed(keys)
+        match self.other_chain() {
+            None => self.inner.verify_chain_signed(keys),
+            Some(t) => self.inner.chain_verify_signed(t, keys),
+        }
     }
 
     fn range_filtered(
@@ -639,6 +731,7 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         filter: &RecordFilter,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
+        self.default_only("a filtered read of the log")?;
         self.inner.range_filtered(from_seq, to_seq, filter, limit)
     }
 
@@ -650,14 +743,23 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         order: Order,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
+        self.default_only("a filtered read of the log")?;
         self.inner.entries_matching(lo, hi, filter, order, limit)
     }
 
     fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
-        self.inner.entry_at(seq)
+        match self.other_chain() {
+            None => self.inner.entry_at(seq),
+            Some(t) => Ok(self
+                .inner
+                .chain_range(t, seq, 1)?
+                .into_iter()
+                .find(|e| e.seq == seq)),
+        }
     }
 
     fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError> {
+        self.default_only("a read of the log by record id")?;
         self.inner.entry_by_record_id(id)
     }
 
@@ -668,6 +770,7 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         tool: &str,
         decision: &attenuo_core::Decision,
     ) -> Result<Option<AuditEntry>, AuditError> {
+        self.default_only("a filtered read of the log")?;
         self.inner.first_entry_after(after, kind, tool, decision)
     }
 
@@ -676,6 +779,7 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
         chain_id: &str,
         leases: &[&LeaseId],
     ) -> Result<Vec<AuditEntry>, AuditError> {
+        self.default_only("a read of a run's issuance records")?;
         self.inner.issuance_records(chain_id, leases)
     }
 
@@ -686,30 +790,37 @@ impl<S: AuditLog + ?Sized> AuditLog for TenantScoped<S> {
 
 impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
     fn pruned_through(&self) -> Result<Option<u64>, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.pruned_through()
     }
 
     fn first_retained_seq(&self) -> Result<u64, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.first_retained_seq()
     }
 
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.newest_anchor()
     }
 
     fn anchors_before(&self, before: u64, limit: usize) -> Result<Vec<StoredAnchor>, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.anchors_before(before, limit)
     }
 
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.unshipped_anchors()
     }
 
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.mark_anchor_shipped(through_seq, at)
     }
 
     fn prune_plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.prune_plan(bound, limits)
     }
 
@@ -721,6 +832,7 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner
             .prune_through_expecting(through, archive_sha256, expect, limits, record)
     }
@@ -730,6 +842,7 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         through: u64,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.verify_retained_through(through, keys)
     }
 
@@ -740,10 +853,12 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         exported_at: String,
         out: &mut dyn std::io::Write,
     ) -> Result<u64, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.write_export(from, through, exported_at, out)
     }
 
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
+        self.default_only("audit retention (prunes and anchors)")?;
         self.inner.prune_step(batch_rows)
     }
 }
@@ -754,26 +869,32 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
         sinks: &[ExportSinkSpec],
         now: OffsetDateTime,
     ) -> Result<Vec<ExportCursor>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_register(sinks, now)
     }
 
     fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_cursor(name)
     }
 
     fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_cursors()
     }
 
     fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_mark_inflight(name, through)
     }
 
     fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_blind_key(name)
     }
 
     fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_prune_hold()
     }
 
@@ -783,6 +904,7 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
         p: &ExportProgress,
         now: OffsetDateTime,
     ) -> Result<ExportCursor, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_commit(name, p, now)
     }
 
@@ -791,10 +913,12 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
         name: &str,
         now: OffsetDateTime,
     ) -> Result<Option<(u64, u64)>, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_skip_pruned(name, now)
     }
 
     fn export_head(&self) -> Result<u64, AuditError> {
+        self.default_only("audit export")?;
         self.inner.export_head()
     }
 }
@@ -819,6 +943,8 @@ impl<S: RecordedChangesIn + ?Sized> RecordedChanges for TenantScoped<S> {
 /// call fails as a store that is not as it must be, rather than writing anywhere else.
 impl<S: RecordedChangesIn + ?Sized> TenantScoped<S> {
     fn pending(&self) -> Result<&dyn PendingRecordsIn, AuditError> {
+        // A pending row has no chain: its record would be drained into the default chain.
+        self.default_only("a pending record")?;
         self.inner
             .as_pending()
             .ok_or_else(|| AuditError::Storage("the store keeps no pending records".to_owned()))

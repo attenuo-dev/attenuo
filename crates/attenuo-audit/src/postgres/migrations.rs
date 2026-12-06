@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 13;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 14;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -493,6 +493,17 @@ macro_rules! row_security {
 /// (`Scope`). Catalogue changes only: no table is read or rewritten.
 const V13: &str = tenant_tables!(row_security);
 
+/// Version 14: one audit chain per tenant (ADR-0039 section 6; plan PR 5, part 5a). The tables
+/// of the tenants' chains and their triggers (`tenant_chains.sql`, one template of version 5's
+/// audit triggers for the tenant tables), `cluster_epoch_guard` made again to read every
+/// tenant's head too, and row-level security on the new tables, as version 13 made it on the
+/// lease-store tables. New tables only: no row of the default chain is read or written.
+const V14: &str = concat!(
+    include_str!("tenant_chains.sql"),
+    "\n",
+    chain_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -609,6 +620,19 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: V13,
     },
+    Migration {
+        version: 14,
+        description: "one audit chain per tenant (ADR-0039 section 6): `chain_meta`, \
+                      `tenant_audit_heads`, `tenant_audit`, `tenant_checkpoints` and \
+                      `tenant_audit_anchors`, keyed by the tenant, with the audit triggers made \
+                      for them from one template (each head checked against its own tenant's \
+                      rows, each row against its tenant's genesis and name), row-level security \
+                      on each as in version 13, and the takeover guard also refusing a \
+                      transaction that moved a tenant's head; all empty, the default chain \
+                      unchanged",
+        compatible_from: 14,
+        sql: V14,
+    },
 ];
 
 const _: () = assert!(
@@ -698,8 +722,8 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
         )),
         Some((found, compatible_from)) => {
             if runs_on(POSTGRES_SCHEMA_VERSION, found, compatible_from) {
-                audit_ready(&mut tx)?;
-                row_security_ready(&mut tx)
+                audit_ready(&mut tx, found)?;
+                row_security_ready(&mut tx, found)
             } else if found > POSTGRES_SCHEMA_VERSION {
                 Err(AuditError::SchemaTooNew {
                     found,
@@ -854,9 +878,9 @@ pub(crate) fn migrate_to(
                 .iter()
                 .find(|m| m.version == at + 1 && m.version <= target)
             else {
-                audit_ready(&mut tx)?;
+                audit_ready(&mut tx, at)?;
                 if at >= 13 {
-                    row_security_ready(&mut tx)?;
+                    row_security_ready(&mut tx, at)?;
                 }
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
@@ -954,11 +978,55 @@ const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
     ("checkpoint_deliveries_no_truncate", "checkpoint_deliveries", "audit_refuse"),
 ];
 
+/// The triggers of the tenants' audit chains (schema 14, `tenant_chains.sql`), as
+/// [`AUDIT_TRIGGERS`]: each a namesake of a version 5 trigger of the default chain, made from
+/// the same template for the tenant tables.
+#[rustfmt::skip]
+const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("chain_meta_no_change", "chain_meta", "tenant_chain_refuse"),
+    ("chain_meta_no_truncate", "chain_meta", "tenant_chain_refuse"),
+    ("tenant_audit_heads_start", "tenant_audit_heads", "tenant_audit_head_start"),
+    ("tenant_audit_heads_no_delete", "tenant_audit_heads", "tenant_chain_refuse"),
+    ("tenant_audit_heads_no_truncate", "tenant_audit_heads", "tenant_chain_refuse"),
+    ("tenant_audit_heads_forward", "tenant_audit_heads", "tenant_audit_head_grows"),
+    ("tenant_audit_heads_name_the_top", "tenant_audit_heads", "tenant_audit_head_check"),
+    ("tenant_audit_no_update", "tenant_audit", "tenant_chain_refuse"),
+    ("tenant_audit_no_truncate", "tenant_audit", "tenant_chain_refuse"),
+    ("tenant_audit_no_delete", "tenant_audit", "tenant_audit_not_pruned"),
+    ("tenant_audit_chain", "tenant_audit", "tenant_audit_chain_check"),
+    ("tenant_audit_head_covers", "tenant_audit", "tenant_audit_head_check"),
+    ("tenant_checkpoints_no_update", "tenant_checkpoints", "tenant_chain_refuse"),
+    ("tenant_checkpoints_no_truncate", "tenant_checkpoints", "tenant_chain_refuse"),
+    ("tenant_checkpoints_no_delete", "tenant_checkpoints", "tenant_audit_not_pruned"),
+    ("tenant_checkpoints_insert", "tenant_checkpoints", "tenant_checkpoint_insert_guard"),
+    ("tenant_audit_anchors_no_change", "tenant_audit_anchors", "tenant_audit_not_pruned"),
+    ("tenant_audit_anchors_no_truncate", "tenant_audit_anchors", "tenant_chain_refuse"),
+];
+
+/// The triggers a schema at `version` has: those of the tenants' chains from version 14 on.
+fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut all = AUDIT_TRIGGERS.to_vec();
+    if version >= 14 {
+        all.extend_from_slice(TENANT_CHAIN_TRIGGERS);
+    }
+    all
+}
+
+/// The tables with row-level security in a schema at `version`: the lease-store tables from
+/// version 13, the tables of the tenants' chains from version 14.
+pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
+    match version {
+        ..=12 => Vec::new(),
+        13 => super::LEASE_TENANT_TABLES.to_vec(),
+        _ => super::TENANT_TABLES.to_vec(),
+    }
+}
+
 /// Refuse a schema at the current version that is not one this build made: one a build of
 /// PR 5 migrated (every version, no audit tables), one a build of PR 6 migrated (no leader
 /// fence tables), or one whose audit or fence triggers are missing or disabled (a schema
 /// restored without them, or a trigger an owner turned off).
-pub(super) fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditError> {
     let (head, fence): (bool, bool) = {
         let row = tx.query_one(
             "SELECT to_regclass('audit_head') IS NOT NULL, \
@@ -1032,14 +1100,17 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
             (get(r, 0)?, get(r, 1)?, get(r, 2)?, get(r, 3)?, get(r, 4)?);
         found.push(row);
     }
-    triggers_verdict(&found)
+    triggers_verdict(&found, &expected_triggers(version))
 }
 
 /// The verdict on the triggers found on the schema's tables: `(name, table, function,
 /// function in the schema, enabled)` each.
-fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<(), AuditError> {
+fn triggers_verdict(
+    found: &[(String, String, String, bool, bool)],
+    triggers: &[(&str, &str, &str)],
+) -> Result<(), AuditError> {
     let expected = |name: &str, table: &str, function: &str, own: bool| {
-        own && AUDIT_TRIGGERS
+        own && triggers
             .iter()
             .any(|(n, t, f)| *n == name && *t == table && *f == function)
     };
@@ -1048,7 +1119,7 @@ fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<()
     // by the server, so a trigger on it changes nothing the server relies on.
     let grants = super::privileges::granted(true, true);
     let store_table = |table: &str| {
-        AUDIT_TRIGGERS.iter().any(|(_, t, _)| *t == table)
+        triggers.iter().any(|(_, t, _)| *t == table)
             || grants.iter().any(|g| {
                 g.split_once(' ')
                     .is_some_and(|(_, on)| on.split('(').next() == Some(table))
@@ -1068,7 +1139,7 @@ fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<()
             unexpected.join(", ")
         )));
     }
-    let missing: Vec<&str> = AUDIT_TRIGGERS
+    let missing: Vec<&str> = triggers
         .iter()
         .filter(|(n, t, f)| {
             !found
@@ -1093,8 +1164,8 @@ fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<()
 /// policies of [`ROW_POLICIES`](super::ROW_POLICIES) (permissive, for every role, the same
 /// command and expressions) and no other. A policy dropped, changed or added, or security
 /// turned off or not forced on one table, stops the store from opening.
-pub(super) fn row_security_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
-    let problems = row_security_problems(tx)?;
+pub(super) fn row_security_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditError> {
+    let problems = row_security_problems(tx, version)?;
     if problems.is_empty() {
         return Ok(());
     }
@@ -1107,8 +1178,11 @@ pub(super) fn row_security_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
 }
 
 /// What [`row_security_ready`] finds wrong, one line each; empty when nothing is.
-pub(super) fn row_security_problems(tx: &mut Tx<'_>) -> Result<Vec<String>, AuditError> {
-    let names: Vec<&str> = super::TENANT_TABLES.to_vec();
+pub(super) fn row_security_problems(
+    tx: &mut Tx<'_>,
+    version: u32,
+) -> Result<Vec<String>, AuditError> {
+    let names: Vec<&str> = tenant_tables_at(version);
     let rows = tx.query(
         "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity \
          FROM pg_catalog.pg_class c \
@@ -1141,7 +1215,7 @@ pub(super) fn row_security_problems(tx: &mut Tx<'_>) -> Result<Vec<String>, Audi
             check: get(r, 6)?,
         });
     }
-    Ok(row_security_verdict(&tables, &policies))
+    Ok(row_security_verdict(&names, &tables, &policies))
 }
 
 /// One policy on a tenant table, as the catalogue holds it.
@@ -1158,14 +1232,15 @@ pub(super) struct PolicyRow {
     pub(super) check: Option<String>,
 }
 
-/// The problems of `tables` (`(name, enabled, forced)` each) and `policies`, against
-/// [`TENANT_TABLES`](super::TENANT_TABLES) and [`ROW_POLICIES`](super::ROW_POLICIES).
+/// The problems of `tables` (`(name, enabled, forced)` each) and `policies`, against `want`
+/// (the tables of [`tenant_tables_at`]) and [`ROW_POLICIES`](super::ROW_POLICIES).
 pub(super) fn row_security_verdict(
+    want: &[&str],
     tables: &[(String, bool, bool)],
     policies: &[PolicyRow],
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for t in super::TENANT_TABLES {
+    for t in want {
         match tables.iter().find(|(name, _, _)| name == t) {
             None => problems.push(format!("table {t} is missing")),
             Some((_, enabled, forced)) => {
@@ -1268,6 +1343,25 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT, INSERT ON checkpoint_deliveries TO attenuo_runtime;
              REVOKE UPDATE, DELETE, TRUNCATE ON checkpoint_deliveries FROM attenuo_runtime;"
         ))?;
+        // The tenants' chains (version 14), as the default chain's tables: rows inserted,
+        // never updated or deleted (the triggers refuse it too); only a head moves.
+        let chains: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.tenant_audit_heads') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if chains {
+            tx.batch(
+                "GRANT SELECT, INSERT ON chain_meta, tenant_audit, tenant_checkpoints, \
+                     tenant_audit_anchors TO attenuo_runtime;
+                 REVOKE UPDATE, DELETE, TRUNCATE ON chain_meta, tenant_audit, \
+                     tenant_checkpoints, tenant_audit_anchors FROM attenuo_runtime;
+                 GRANT SELECT, INSERT, UPDATE ON tenant_audit_heads TO attenuo_runtime;
+                 REVOKE DELETE, TRUNCATE ON tenant_audit_heads FROM attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -1328,11 +1422,11 @@ mod tests {
     fn version_13_covers_every_tenant_table() {
         let mut tables: Vec<&str> = crate::sqlite::TENANT_TABLES.to_vec();
         tables.extend(["lease_sessions", "lease_prune_state", "lease_prune_runs"]);
-        let mut want: Vec<&str> = super::super::TENANT_TABLES.to_vec();
+        let mut want: Vec<&str> = super::super::LEASE_TENANT_TABLES.to_vec();
         tables.sort_unstable();
         want.sort_unstable();
         assert_eq!(tables, want);
-        for t in super::super::TENANT_TABLES {
+        for t in super::super::LEASE_TENANT_TABLES {
             for line in [
                 format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
                 format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),
@@ -1352,6 +1446,163 @@ mod tests {
         ] {
             assert!(!V13.contains(&format!(" {t} ")), "{t}");
         }
+    }
+
+    /// One template (ADR-0039 section 6): every trigger of the default chain's tables has its
+    /// twin on the tenant chain tables, made from the twin of its function, and every trigger
+    /// of the tenant chain tables is the twin of one. A new trigger on a default audit table
+    /// fails here until its tenant twin is made (or the pair is listed with the reason).
+    #[test]
+    fn every_default_chain_trigger_has_its_tenant_twin() {
+        // The default chain's tables and their tenant twins.
+        const TABLES: &[(&str, &str)] = &[
+            ("audit", "tenant_audit"),
+            ("checkpoints", "tenant_checkpoints"),
+            ("audit_head", "tenant_audit_heads"),
+            ("audit_anchors", "tenant_audit_anchors"),
+            ("audit_meta", "chain_meta"),
+        ];
+        // Each default function and its tenant twin. In this version no tenant chain is
+        // pruned, so every guard of a delete or an anchor has the one twin that refuses it.
+        const FUNCTIONS: &[(&str, &str)] = &[
+            ("audit_refuse", "tenant_chain_refuse"),
+            ("audit_chain_check", "tenant_audit_chain_check"),
+            ("audit_head_check", "tenant_audit_head_check"),
+            ("audit_head_grows", "tenant_audit_head_grows"),
+            ("checkpoint_insert_guard", "tenant_checkpoint_insert_guard"),
+            ("audit_delete_guard", "tenant_audit_not_pruned"),
+            ("checkpoint_delete_guard", "tenant_audit_not_pruned"),
+            ("audit_anchor_insert_guard", "tenant_audit_not_pruned"),
+            ("audit_anchor_update_guard", "tenant_audit_not_pruned"),
+            ("audit_meta_guard", "tenant_chain_refuse"),
+        ];
+        // Each default trigger and its twins. `audit_head` is one row made by the migration,
+        // so no insert reaches it; a tenant's head is made by its chain's first append, and
+        // `tenant_audit_heads_start` holds that insert to the tenant's genesis.
+        const TWINS: &[(&str, &[&str])] = &[
+            ("audit_no_update", &["tenant_audit_no_update"]),
+            ("audit_no_truncate", &["tenant_audit_no_truncate"]),
+            ("audit_delete", &["tenant_audit_no_delete"]),
+            ("audit_chain", &["tenant_audit_chain"]),
+            ("audit_head_covers", &["tenant_audit_head_covers"]),
+            ("checkpoints_no_update", &["tenant_checkpoints_no_update"]),
+            (
+                "checkpoints_no_truncate",
+                &["tenant_checkpoints_no_truncate"],
+            ),
+            ("checkpoints_delete", &["tenant_checkpoints_no_delete"]),
+            ("checkpoints_insert", &["tenant_checkpoints_insert"]),
+            (
+                "audit_head_no_insert_delete",
+                &["tenant_audit_heads_no_delete", "tenant_audit_heads_start"],
+            ),
+            (
+                "audit_head_no_truncate",
+                &["tenant_audit_heads_no_truncate"],
+            ),
+            ("audit_head_forward", &["tenant_audit_heads_forward"]),
+            (
+                "audit_head_names_the_top",
+                &["tenant_audit_heads_name_the_top"],
+            ),
+            ("audit_anchors_insert", &["tenant_audit_anchors_no_change"]),
+            (
+                "audit_anchors_no_delete",
+                &["tenant_audit_anchors_no_change"],
+            ),
+            ("audit_anchors_update", &["tenant_audit_anchors_no_change"]),
+            (
+                "audit_anchors_no_truncate",
+                &["tenant_audit_anchors_no_truncate"],
+            ),
+            ("audit_meta_changes", &["chain_meta_no_change"]),
+            ("audit_meta_no_truncate", &["chain_meta_no_truncate"]),
+        ];
+        let find = |list: &[(&'static str, &'static str, &'static str)], name: &str| {
+            *list
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .unwrap_or_else(|| panic!("no trigger {name}"))
+        };
+        let twin_of = |table: &str| TABLES.iter().find(|(d, _)| *d == table).map(|(_, t)| *t);
+        let defaults: Vec<_> = AUDIT_TRIGGERS
+            .iter()
+            .filter(|(_, table, _)| twin_of(table).is_some())
+            .collect();
+        for (name, table, function) in &defaults {
+            let (_, twins) = TWINS
+                .iter()
+                .find(|(d, _)| d == name)
+                .unwrap_or_else(|| panic!("the default trigger {name} has no tenant twin"));
+            for twin in *twins {
+                let (_, t_table, t_function) = find(TENANT_CHAIN_TRIGGERS, twin);
+                assert_eq!(Some(t_table), twin_of(table), "{name} -> {twin}");
+                if *twin == "tenant_audit_anchors_no_change" {
+                    // One trigger refuses every insert, update and delete of an anchor.
+                    assert_eq!(t_function, "tenant_audit_not_pruned", "{name} -> {twin}");
+                } else if *twin != "tenant_audit_heads_start" {
+                    let want = FUNCTIONS
+                        .iter()
+                        .find(|(d, _)| d == function)
+                        .map(|(_, t)| *t)
+                        .unwrap_or_else(|| panic!("{function} has no tenant twin"));
+                    assert_eq!(t_function, want, "{name} -> {twin}");
+                }
+            }
+        }
+        assert_eq!(defaults.len(), TWINS.len());
+        for (name, _, _) in TENANT_CHAIN_TRIGGERS {
+            assert!(
+                TWINS.iter().any(|(_, twins)| twins.contains(name)),
+                "{name} is the twin of no default trigger"
+            );
+        }
+        // Each twin function is in the migration, made once.
+        for (_, twin) in FUNCTIONS {
+            let made = format!("CREATE FUNCTION {twin}(");
+            assert_eq!(V14.matches(&made).count(), 1, "{twin}");
+        }
+    }
+
+    /// Version 14 makes the tenant chain tables, and enables, forces and makes both policies
+    /// on each of them and on no other; the two lists make every tenant table.
+    #[test]
+    fn version_14_covers_every_chain_table() {
+        let mut want: Vec<&str> = super::super::CHAIN_TENANT_TABLES.to_vec();
+        want.sort_unstable();
+        assert_eq!(
+            want,
+            [
+                "chain_meta",
+                "tenant_audit",
+                "tenant_audit_anchors",
+                "tenant_audit_heads",
+                "tenant_checkpoints"
+            ]
+        );
+        for t in super::super::CHAIN_TENANT_TABLES {
+            assert_eq!(
+                V14.matches(&format!("CREATE TABLE {t} (")).count(),
+                1,
+                "{t}"
+            );
+            for line in [
+                format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
+                format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),
+                format!("CREATE POLICY tenant_rows ON {t} AS PERMISSIVE FOR ALL TO PUBLIC "),
+                format!("CREATE POLICY platform_read ON {t} AS PERMISSIVE FOR SELECT TO PUBLIC "),
+            ] {
+                assert_eq!(V14.matches(&line).count(), 1, "{line}");
+            }
+        }
+        assert_eq!(V14.matches("ENABLE ROW LEVEL SECURITY").count(), want.len());
+        assert_eq!(V14.matches("CREATE POLICY").count(), 2 * want.len());
+        let mut all: Vec<&str> = super::super::LEASE_TENANT_TABLES.to_vec();
+        all.extend(super::super::CHAIN_TENANT_TABLES);
+        all.sort_unstable();
+        let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
+        tenant_tables.sort_unstable();
+        assert_eq!(all, tenant_tables);
     }
 
     fn clean_catalogue() -> (Vec<(String, bool, bool)>, Vec<PolicyRow>) {
@@ -1381,7 +1632,7 @@ mod tests {
     #[test]
     fn row_security_verdict_refuses_each_weakening() {
         let (tables, policies) = clean_catalogue();
-        assert!(row_security_verdict(&tables, &policies).is_empty());
+        assert!(row_security_verdict(super::super::TENANT_TABLES, &tables, &policies).is_empty());
         type Change = fn(&mut Vec<(String, bool, bool)>, &mut Vec<PolicyRow>);
         let cases: Vec<(Change, &str)> = vec![
             (
@@ -1447,7 +1698,7 @@ mod tests {
         for (change, needle) in cases {
             let (mut t, mut p) = clean_catalogue();
             change(&mut t, &mut p);
-            let found = row_security_verdict(&t, &p);
+            let found = row_security_verdict(super::super::TENANT_TABLES, &t, &p);
             assert!(
                 found.iter().any(|f| f.contains(needle)),
                 "{needle}: {found:?}"
@@ -1459,13 +1710,13 @@ mod tests {
             let (mut t, p) = clean_catalogue();
             t[i].2 = false;
             assert_eq!(
-                row_security_verdict(&t, &p),
+                row_security_verdict(super::super::TENANT_TABLES, &t, &p),
                 [format!("row-level security is not forced on {table}")]
             );
             let (t, mut p) = clean_catalogue();
             p.retain(|r| !(r.table == *table && r.name == "platform_read"));
             assert_eq!(
-                row_security_verdict(&t, &p),
+                row_security_verdict(super::super::TENANT_TABLES, &t, &p),
                 [format!("policy platform_read on {table} is missing")]
             );
         }

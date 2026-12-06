@@ -41,12 +41,13 @@ use super::schema::{
     create_record_id_index, ANCHOR_SCHEMA, AUDIT_SCHEMA, CHECKPOINT_SCHEMA, LEASE_SCHEMA,
     META_SCHEMA,
 };
+use super::tenant_chain::TENANT_CHAIN_SCHEMA;
 use crate::error::AuditError;
 use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -157,6 +158,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       tenant tables (ADR-0039 section 7), which SQLite does not have; the step \
                       keeps the two lists at the same versions",
         apply: v13_nothing,
+    },
+    Migration {
+        version: 14,
+        description: "one audit chain per tenant (ADR-0039 section 6): `chain_meta` (one row per \
+                      tenant chain: genesis version 2 from seq 1, and its genesis hash), \
+                      `tenant_audit`, `tenant_checkpoints` and `tenant_audit_anchors` (the \
+                      columns of `audit`, `checkpoints` and `audit_anchors`, keyed by the tenant \
+                      first), and the guards that keep them append-only and each row linked to \
+                      its tenant's chain; all empty, the default chain unchanged",
+        apply: v14_tenant_chains,
     },
 ];
 
@@ -523,13 +534,42 @@ fn v13_nothing(_conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 14: the tables of the tenants' chains and their guards
+/// ([`TENANT_CHAIN_SCHEMA`]). New tables only: no row of the default chain is read or written.
+fn v14_tenant_chains(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(TENANT_CHAIN_SCHEMA)?;
+    Ok(())
+}
+
+/// The SQL of [`undo_tenant_chains_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenant_chains {
+    () => {
+        "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
+         DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; "
+    };
+}
+
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
-/// 11, before migration 12 (the console tables dropped), so that a test can make a file of an
+/// 11, before migration 12 (the tenant chain tables of migration 14 and the console tables
+/// dropped), so that a test can make a file of an
 /// older version from a new one.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_console_tables_sql() -> &'static str {
-    "DROP TABLE console_logins; DROP TABLE console_sessions; "
+    concat!(
+        undo_tenant_chains!(),
+        "DROP TABLE console_logins; DROP TABLE console_sessions; "
+    )
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
+/// 13, before migration 14 (the tenant chain tables dropped, with their triggers), so that a
+/// test can make a file of an older version from a new one.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_chains_sql() -> &'static str {
+    undo_tenant_chains!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
@@ -570,9 +610,10 @@ pub fn undo_tenant_column_sql() -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;",
-    )?;
+    conn.execute_batch(concat!(
+        undo_tenant_chains!(),
+        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;"
+    ))?;
     let has = |table: &str| -> rusqlite::Result<bool> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",

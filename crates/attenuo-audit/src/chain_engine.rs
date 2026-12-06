@@ -29,6 +29,7 @@ use attenuo_core::DecisionRecord;
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::chain::ChainRef;
 use crate::checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -738,6 +739,7 @@ fn copy_error(e: &AuditError) -> AuditError {
     match e {
         AuditError::Signer(s) => AuditError::Signer(s.clone()),
         AuditError::Storage(s) => AuditError::Storage(s.clone()),
+        AuditError::ChainNotServed(s) => AuditError::ChainNotServed(s.clone()),
         AuditError::SignerLatched { seq } => AuditError::SignerLatched { seq: *seq },
         AuditError::SingleWriterLatched { expected, found } => AuditError::SingleWriterLatched {
             expected: *expected,
@@ -964,6 +966,114 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
     }
 }
 
+/// What a checkpoint of the head of a tenant's chain needs ([`head_target_in`]).
+#[derive(Debug)]
+pub(crate) enum HeadCheckpoint {
+    /// The head has a checkpoint already, of its hash: the stored one.
+    Stored(Checkpoint),
+    /// The head has none: what to sign.
+    Owed(Target),
+}
+
+/// The checkpoint a tenant's chain owes at its head, asked for at `now`, read in one
+/// transaction: [`owed_in`]'s [`Owed::Head`] for a chain with no prune and no automatic
+/// checkpoints (multi-tenancy plan PR 5, part 5a; the signer per chain is part 5b). The entry
+/// at the head is checked as [`checked_entry`] checks it, with the chain's own genesis at seq 1
+/// and its record naming the chain's tenant ([`checked_entry_in`]).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] when a stored checkpoint at the head disagrees with the log or the
+/// entry does not hold together (its `detail` one of the texts of [`fault`]); a store fault.
+pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    chain: &ChainRef,
+    now: OffsetDateTime,
+) -> Result<HeadCheckpoint, AuditError> {
+    let (head, head_hash) = tx.head_link()?;
+    match tx.checkpoint_at(head)? {
+        Some(cp) if cp.head_hash == head_hash => return Ok(HeadCheckpoint::Stored(cp)),
+        Some(_) => {
+            return Err(AuditError::Corrupt {
+                seq: head,
+                detail: fault::CONFLICT.into(),
+            })
+        }
+        None => {}
+    }
+    // An empty chain is checkpointed at seq 0, its genesis hash: no entry.
+    let head_hash = if head == 0 {
+        head_hash
+    } else {
+        checked_entry_in(tx, chain, head)?.entry_hash
+    };
+    Ok(HeadCheckpoint::Owed(Target {
+        seq: head,
+        head_hash,
+        at: now,
+        why: Owed::Head,
+    }))
+}
+
+/// [`checked_entry`] for the chain `chain`, whose entries are never pruned in this release: the
+/// entry at `seq` hashes to its `entry_hash`, its record names the chain's tenant
+/// ([`ChainRef::check_record`]), and its `prev_hash` is the entry before's hash, or the chain's
+/// genesis ([`ChainRef::genesis_hash`]) at seq 1.
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a missing entry or any check that fails; a store fault.
+pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<AuditEntry, AuditError> {
+    let corrupt = |detail: &str| AuditError::Corrupt {
+        seq,
+        detail: detail.into(),
+    };
+    let entry = tx.entry(seq)?.ok_or_else(|| corrupt(fault::MISSING))?;
+    if !entry.hash_matches() {
+        return Err(corrupt(fault::HASH));
+    }
+    if chain.check_record(&entry.record).is_err() {
+        return Err(corrupt(fault::TENANT));
+    }
+    let before = if seq <= 1 {
+        Some(chain.genesis_hash())
+    } else {
+        tx.entry(seq - 1)?.map(|e| e.entry_hash)
+    };
+    match before {
+        Some(h) if h == entry.prev_hash => Ok(entry),
+        Some(_) => Err(corrupt(fault::LINK)),
+        None => Err(corrupt(fault::PREDECESSOR_MISSING)),
+    }
+}
+
+/// [`sign_target`] for the chain `chain`: a version 2 checkpoint for a tenant's chain
+/// ([`Checkpoint::sign_in`]).
+///
+/// # Errors
+///
+/// As [`sign_target`].
+pub(crate) fn sign_target_in(
+    signer: &attenuo_token::DetachedSigner,
+    chain: &ChainRef,
+    target: &Target,
+    deadline: Option<Instant>,
+) -> Result<Checkpoint, AuditError> {
+    let budget = Instant::now() + SIGNING_BUDGET;
+    let by = deadline.map_or(budget, |d| d.min(budget));
+    Checkpoint::sign_in(
+        &signer.within(by),
+        chain,
+        target.seq,
+        &target.head_hash,
+        target.at,
+    )
+}
+
 /// The fixed texts of the faults [`owed_in`] finds (the `detail` of its
 /// [`AuditError::Corrupt`]): what is wrong, never what the row holds, so that they can be
 /// logged and returned as they are.
@@ -983,6 +1093,8 @@ pub(crate) mod fault {
         "a checkpoint is stored at its seq under a key this handle does not trust";
     pub(crate) const CHANGED: &str =
         "the entry changed between the read the checkpoint was signed from and its insert";
+    pub(crate) const TENANT: &str =
+        "the entry a checkpoint is owed at names another tenant than its chain";
     /// Any other fault: the row does not decode (its own detail can quote the record).
     pub(crate) const UNDECODABLE: &str = "the row does not decode";
 
@@ -998,6 +1110,7 @@ pub(crate) mod fault {
             STORED_CONFLICT,
             STORED_UNTRUSTED,
             CHANGED,
+            TENANT,
         ]
         .into_iter()
         .find(|c| *c == detail)

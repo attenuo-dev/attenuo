@@ -53,6 +53,12 @@ pub struct Case {
 /// cannot go stale.
 pub fn run(f: &dyn Factory, case: &Case) {
     let missing: Vec<Cap> = case.needs.iter().copied().filter(|c| !f.has(*c)).collect();
+    if missing.is_empty() && f.tenant_run() {
+        if let Some(reason) = skips::tenant_reason(f.name(), case.name) {
+            refused_for_the_tenant(f, case, reason);
+            return;
+        }
+    }
     match (missing.is_empty(), skips::reason(f.name(), case.name)) {
         (true, None) => (case.run)(f),
         (true, Some(reason)) => panic!(
@@ -76,6 +82,39 @@ pub fn run(f: &dyn Factory, case: &Case) {
             f.name()
         ),
     }
+}
+
+/// Run `case`, listed in [`skips::TENANT_REFUSED`] for the second tenant on `f`: it must fail,
+/// and on a refusal of the tenant's chain ([`attenuo_audit::AuditError::ChainNotServed`]),
+/// never pass and never fail for another reason, so that the list cannot go stale and a
+/// refusal cannot hide another fault.
+fn refused_for_the_tenant(f: &dyn Factory, case: &Case, reason: &str) {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (case.run)(f)));
+    let Err(panic) = out else {
+        panic!(
+            "{} passes on {} for the second tenant, but skips.rs lists it as refused there \
+             ({reason}): take it off the list",
+            case.name,
+            f.name()
+        );
+    };
+    let msg = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    assert!(
+        msg.contains("ChainNotServed"),
+        "{} fails on {} for the second tenant for another reason than a refused tenant \
+         chain: {msg}",
+        case.name,
+        f.name()
+    );
+    eprintln!(
+        "conformance: {} refused on {} for the second tenant: {reason}",
+        case.name,
+        f.name()
+    );
 }
 
 /// The one list of cases. Calls `$cb!` with the backend arguments, then every case as
@@ -185,6 +224,9 @@ macro_rules! with_cases {
             checkpoint_signer_swap_and_trust_plan_in_steps => cases::signed_log::the_signer_swap_and_the_trust_plan_go_in_steps, [SignedLog, SecondHandle];
             // Item 11. A batch at a boundary the signer cannot sign.
             boundary_batch_only_slack_records_get_through => cases::signed_log::a_batch_at_an_unsignable_boundary, [SignedLog];
+            // One audit chain per tenant (multi-tenancy plan PR 5, part 5a).
+            chains_each_tenant_has_its_own_chain => cases::chains::each_tenant_has_its_own_chain, [];
+            chains_tenant_checkpoints_name_their_chain => cases::chains::tenant_checkpoints_name_their_chain, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).

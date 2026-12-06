@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune, LeaseStore,
-    LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune,
+    LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
     PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
-    SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantLeaseStore, TenantScoped,
-    TwoStep, WindowPrune,
+    SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
+    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -181,6 +181,12 @@ impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
     }
 }
 
+/// The unscoped audit log a backend implements: the default tenant's chain, and every other
+/// tenant's chain by name ([`AuditChainsIn`]).
+pub trait RawLog: AuditSink + AuditChainsIn {}
+
+impl<T: AuditSink + AuditChainsIn + ?Sized> RawLog for T {}
+
 /// The lease store as the cases use it: one tenant's handle on the store, with the retention
 /// passes for that tenant and the replay markers.
 pub trait Leases: TenantLeaseStore + Unscoped + Debug {}
@@ -207,9 +213,16 @@ pub struct Db {
     pub leases: Arc<dyn Leases>,
     /// `Some` exactly when the factory has [`Cap::Outbox`].
     pub outbox: Option<Arc<dyn NoticeOutbox>>,
+    /// The tenant's chain ([`TenantScoped`] over [`Db::raw_log`], as the server makes a
+    /// tenant's log): for a tenant other than the default, that tenant's own chain.
     pub log: Arc<dyn AuditSink>,
-    /// `Some` exactly when the factory has [`Cap::SignedLog`].
-    pub audit: Option<Arc<dyn AuditStore>>,
+    /// `Some` exactly when the factory has [`Cap::SignedLog`]: the tenant's handle on the whole
+    /// audit store, made as [`Db::log`] is.
+    pub audit: Option<Arc<dyn TenantAuditStore>>,
+    /// The unscoped log, every tenant's chain: for the cases that set up two chains.
+    pub raw_log: Arc<dyn RawLog>,
+    /// The unscoped side of [`Db::audit`], for the test hooks and [`Factory::edit`].
+    pub raw_audit: Option<Arc<dyn AuditStore>>,
     /// `Some` exactly when the factory has [`Cap::NodeMarker`].
     pub marker: Option<Arc<dyn NodeMarker>>,
     /// `Some` exactly when the factory has [`Cap::PendingRecords`].
@@ -236,7 +249,7 @@ pub struct Db {
 struct Parts {
     raw: Arc<dyn RawLeases>,
     outbox: Option<Arc<dyn NoticeOutbox>>,
-    log: Arc<dyn AuditSink>,
+    log: Arc<dyn RawLog>,
     audit: Option<Arc<dyn AuditStore>>,
     marker: Option<Arc<dyn NodeMarker>>,
     recorded: Arc<dyn RecordedChangesIn>,
@@ -250,33 +263,75 @@ struct Parts {
 impl Parts {
     /// The parts, bound to the default tenant.
     fn bind(self) -> Db {
-        let tenant = TenantId::default_tenant();
-        let scoped_recorded = Arc::new(TenantScoped::new(tenant.clone(), self.recorded.clone()));
-        Db {
-            leases: Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone())),
-            tree: self.has_tree.then(|| {
-                let tree: Arc<dyn LeaseTree> =
-                    Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone()));
-                tree
-            }),
-            pending: self.has_pending.then(|| {
-                let p: Arc<dyn PendingRecords> = scoped_recorded.clone();
-                p
-            }),
-            recorded: scoped_recorded,
-            tenant,
-            raw: self.raw,
-            outbox: self.outbox,
-            log: self.log,
-            audit: self.audit,
-            marker: self.marker,
-            raw_recorded: self.recorded,
-            has_pending: self.has_pending,
-            has_tree: self.has_tree,
-            file: self.file,
-            #[cfg(feature = "postgres")]
-            pg: self.pg,
-        }
+        bound(
+            TenantId::default_tenant(),
+            Bound {
+                raw: self.raw,
+                outbox: self.outbox,
+                raw_log: self.log,
+                raw_audit: self.audit,
+                marker: self.marker,
+                raw_recorded: self.recorded,
+                has_pending: self.has_pending,
+                has_tree: self.has_tree,
+                file: self.file,
+                #[cfg(feature = "postgres")]
+                pg: self.pg,
+            },
+        )
+    }
+}
+
+/// The unscoped parts of a [`Db`], which [`bound`] scopes to a tenant.
+struct Bound {
+    raw: Arc<dyn RawLeases>,
+    outbox: Option<Arc<dyn NoticeOutbox>>,
+    raw_log: Arc<dyn RawLog>,
+    raw_audit: Option<Arc<dyn AuditStore>>,
+    marker: Option<Arc<dyn NodeMarker>>,
+    raw_recorded: Arc<dyn RecordedChangesIn>,
+    has_pending: bool,
+    has_tree: bool,
+    file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
+    #[cfg(feature = "postgres")]
+    pg: Option<Arc<pg::Schema>>,
+}
+
+/// The handles of `tenant` on the parts `b`, each made with [`TenantScoped::new`], as the
+/// server makes a tenant's stores.
+fn bound(tenant: TenantId, b: Bound) -> Db {
+    let scoped_recorded = Arc::new(TenantScoped::new(tenant.clone(), b.raw_recorded.clone()));
+    let log: Arc<dyn AuditSink> = Arc::new(TenantScoped::new(tenant.clone(), b.raw_log.clone()));
+    let audit = b.raw_audit.clone().map(|a| {
+        let scoped: Arc<dyn TenantAuditStore> = Arc::new(TenantScoped::new(tenant.clone(), a));
+        scoped
+    });
+    Db {
+        leases: Arc::new(TenantScoped::new(tenant.clone(), b.raw.clone())),
+        tree: b.has_tree.then(|| {
+            let tree: Arc<dyn LeaseTree> =
+                Arc::new(TenantScoped::new(tenant.clone(), b.raw.clone()));
+            tree
+        }),
+        pending: b.has_pending.then(|| {
+            let p: Arc<dyn PendingRecords> = scoped_recorded.clone();
+            p
+        }),
+        recorded: scoped_recorded,
+        tenant,
+        raw: b.raw,
+        outbox: b.outbox,
+        log,
+        audit,
+        raw_log: b.raw_log,
+        raw_audit: b.raw_audit,
+        marker: b.marker,
+        raw_recorded: b.raw_recorded,
+        has_pending: b.has_pending,
+        has_tree: b.has_tree,
+        file: b.file,
+        #[cfg(feature = "postgres")]
+        pg: b.pg,
     }
 }
 
@@ -293,33 +348,33 @@ impl Db {
     }
 
     fn for_tenant(&self, tenant: TenantId) -> Db {
-        let scoped_recorded =
-            Arc::new(TenantScoped::new(tenant.clone(), self.raw_recorded.clone()));
-        Db {
-            leases: Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone())),
-            tree: self.has_tree.then(|| {
-                let tree: Arc<dyn LeaseTree> =
-                    Arc::new(TenantScoped::new(tenant.clone(), self.raw.clone()));
-                tree
-            }),
-            pending: self.has_pending.then(|| {
-                let p: Arc<dyn PendingRecords> = scoped_recorded.clone();
-                p
-            }),
-            recorded: scoped_recorded,
+        bound(
             tenant,
-            raw: self.raw.clone(),
-            outbox: self.outbox.clone(),
-            log: self.log.clone(),
-            audit: self.audit.clone(),
-            marker: self.marker.clone(),
-            raw_recorded: self.raw_recorded.clone(),
-            has_pending: self.has_pending,
-            has_tree: self.has_tree,
-            file: self.file.clone(),
-            #[cfg(feature = "postgres")]
-            pg: self.pg.clone(),
-        }
+            Bound {
+                raw: self.raw.clone(),
+                outbox: self.outbox.clone(),
+                raw_log: self.raw_log.clone(),
+                raw_audit: self.raw_audit.clone(),
+                marker: self.marker.clone(),
+                raw_recorded: self.raw_recorded.clone(),
+                has_pending: self.has_pending,
+                has_tree: self.has_tree,
+                file: self.file.clone(),
+                #[cfg(feature = "postgres")]
+                pg: self.pg.clone(),
+            },
+        )
+    }
+
+    /// The genesis hash of the handle's chain: the default chain's zeros, or the tenant's
+    /// version 2 genesis.
+    pub fn genesis(&self) -> String {
+        attenuo_audit::ChainRef::of(&self.tenant).genesis_hash()
+    }
+
+    /// Whether this handle is the default tenant's, whose chain is the log's own tables.
+    pub fn is_default(&self) -> bool {
+        self.tenant == TenantId::default_tenant()
     }
 
     /// The outbox; the case must need [`Cap::Outbox`].
@@ -329,9 +384,16 @@ impl Db {
             .expect("a case that uses the outbox needs Cap::Outbox")
     }
 
-    /// The whole audit store; the case must need [`Cap::SignedLog`].
-    pub fn audit(&self) -> &(dyn AuditStore + 'static) {
+    /// The tenant's handle on the whole audit store; the case must need [`Cap::SignedLog`].
+    pub fn audit(&self) -> &(dyn TenantAuditStore + 'static) {
         self.audit
+            .as_deref()
+            .expect("a case that uses the signed log needs Cap::SignedLog")
+    }
+
+    /// The unscoped audit store, every tenant's chain; the case must need [`Cap::SignedLog`].
+    pub fn raw_audit(&self) -> &(dyn AuditStore + 'static) {
+        self.raw_audit
             .as_deref()
             .expect("a case that uses the signed log needs Cap::SignedLog")
     }
@@ -399,6 +461,11 @@ pub trait Factory: Sync {
     fn has(&self, cap: Cap) -> bool {
         self.caps().contains(&cap)
     }
+
+    /// Whether the databases handed to the cases are for [`OTHER_TENANT`] ([`OtherTenant`]).
+    fn tenant_run(&self) -> bool {
+        false
+    }
 }
 
 impl<F: Factory + ?Sized> Factory for &F {
@@ -420,6 +487,10 @@ impl<F: Factory + ?Sized> Factory for &F {
 
     fn edit(&self, db: &Db, edit: Edit) {
         (**self).edit(db, edit);
+    }
+
+    fn tenant_run(&self) -> bool {
+        (**self).tenant_run()
     }
 }
 
@@ -450,6 +521,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn edit(&self, db: &Db, edit: Edit) {
         self.0.edit(db, edit);
+    }
+
+    fn tenant_run(&self) -> bool {
+        true
     }
 }
 
@@ -526,7 +601,7 @@ impl Factory for Memory {
             log: log.clone(),
             audit: None,
             marker: None,
-            recorded: Arc::new(TwoStep::locked(leases, log)),
+            recorded: Arc::new(TwoStep::locked(leases, log.clone()).with_chains(log)),
             has_pending: false,
             has_tree: true,
             file: None,
@@ -562,13 +637,14 @@ fn sqlite_db(
     let log = Arc::new(log);
     let leases = Arc::new(leases);
     let as_log: Arc<dyn AuditLog> = log.clone();
+    let recorded = Arc::new(TwoStep::new(leases.clone(), as_log).with_chains(log.clone()));
     Parts {
         raw: leases.clone(),
         outbox: Some(leases.clone()),
         log: log.clone(),
         audit: Some(log),
-        marker: Some(leases.clone()),
-        recorded: Arc::new(TwoStep::new(leases, as_log)),
+        marker: Some(leases),
+        recorded,
         has_pending: false,
         has_tree: true,
         file,
@@ -578,25 +654,48 @@ fn sqlite_db(
     .bind()
 }
 
-/// Change stored audit rows of a SQLite log behind its back.
+/// Change stored audit rows of a SQLite log behind its back: the default chain's tables, or,
+/// for a handle of another tenant, that tenant's rows of `tenant_audit` and
+/// `tenant_checkpoints`, whose guards against a change are dropped first, as someone who can
+/// write the file could.
 fn sqlite_edit(db: &Db, edit: Edit) {
-    let audit = db.audit();
+    let audit = db.raw_audit();
     let sql = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
         audit
             .with_connection(|c| {
-                c.execute(sql, params)?;
+                let changed = c.execute(sql, params)?;
+                assert_eq!(changed, 1, "the edit changed {changed} rows: {sql}");
                 Ok(())
             })
             .expect("edit the SQLite database");
     };
     let seq = |s: u64| i64::try_from(s).expect("a seq SQLite holds");
+    let tenant = db.tenant.as_str().to_string();
+    let (entries, checkpoints, mine) = if db.is_default() {
+        ("audit", "checkpoints", "?9 = ?9")
+    } else {
+        audit
+            .with_connection(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER IF EXISTS tenant_audit_no_update; \
+                     DROP TRIGGER IF EXISTS tenant_audit_no_delete; \
+                     DROP TRIGGER IF EXISTS tenant_checkpoints_no_update;",
+                )?;
+                Ok(())
+            })
+            .expect("drop the tenant chain guards");
+        ("tenant_audit", "tenant_checkpoints", "tenant = ?9")
+    };
     match edit {
         Edit::RecordTool { seq: s, from, to } => {
             let json: String = audit
                 .with_connection(|c| {
                     Ok(c.query_row(
-                        "SELECT record_json FROM audit WHERE seq = ?1",
-                        [seq(s)],
+                        &format!(
+                            "SELECT record_json FROM {entries} WHERE seq = ?1 AND {}",
+                            mine.replace("?9", "?2")
+                        ),
+                        rusqlite::params![seq(s), tenant],
                         |r| r.get(0),
                     )?)
                 })
@@ -605,22 +704,41 @@ fn sqlite_edit(db: &Db, edit: Edit) {
             assert!(json.contains(&from), "{json}");
             let edited = json.replace(&from, &format!("\"tool\":\"{to}\""));
             sql(
-                "UPDATE audit SET record_json = ?1, tool = ?2 WHERE seq = ?3",
-                &[&edited, &to, &seq(s)],
+                &format!(
+                    "UPDATE {entries} SET record_json = ?1, tool = ?2 WHERE seq = ?3 AND {}",
+                    mine.replace("?9", "?4")
+                ),
+                &[&edited, &to, &seq(s), &tenant],
             );
         }
-        Edit::DeleteEntry(s) => sql("DELETE FROM audit WHERE seq = ?1", &[&seq(s)]),
+        Edit::DeleteEntry(s) => sql(
+            &format!(
+                "DELETE FROM {entries} WHERE seq = ?1 AND {}",
+                mine.replace("?9", "?2")
+            ),
+            &[&seq(s), &tenant],
+        ),
         Edit::SwapEntries(a, b) => {
-            sql("UPDATE audit SET seq = -1 WHERE seq = ?1", &[&seq(a)]);
+            let t = mine.replace("?9", "?3");
             sql(
-                "UPDATE audit SET seq = ?1 WHERE seq = ?2",
-                &[&seq(a), &seq(b)],
+                &format!("UPDATE {entries} SET seq = ?1 WHERE seq = ?2 AND {t}"),
+                &[&i64::MAX, &seq(a), &tenant],
             );
-            sql("UPDATE audit SET seq = ?1 WHERE seq = -1", &[&seq(b)]);
+            sql(
+                &format!("UPDATE {entries} SET seq = ?1 WHERE seq = ?2 AND {t}"),
+                &[&seq(a), &seq(b), &tenant],
+            );
+            sql(
+                &format!("UPDATE {entries} SET seq = ?1 WHERE seq = ?2 AND {t}"),
+                &[&seq(b), &i64::MAX, &tenant],
+            );
         }
         Edit::CheckpointHeadHash { seq: s, hash } => sql(
-            "UPDATE checkpoints SET head_hash = ?1 WHERE seq = ?2",
-            &[&hash, &seq(s)],
+            &format!(
+                "UPDATE {checkpoints} SET head_hash = ?1 WHERE seq = ?2 AND {}",
+                mine.replace("?9", "?3")
+            ),
+            &[&hash, &seq(s), &tenant],
         ),
     }
 }
@@ -753,6 +871,10 @@ mod pg {
     /// The role the handles' stores run as on a cluster made for the tests.
     pub const RLS_ROLE: &str = "attenuo_conformance";
 
+    /// First statement of the batches that create the test roles: an advisory lock held to the
+    /// end of the batch's transaction. Roles are cluster-wide, so the key is a fixed number.
+    const ROLE_SETUP_LOCK: &str = "SELECT pg_advisory_xact_lock(4174410012);";
+
     /// One database of the suite: its schema, the options its log is opened with, and a
     /// handle that drops the schema when the last [`Db`] on it goes.
     pub(super) struct Schema {
@@ -798,15 +920,20 @@ mod pg {
                          RAISE EXCEPTION 'no roles'; END IF; END $$",
                     )
                     .or_else(|_| {
-                        probe
-                            .admin
-                            .execute_batch(attenuo_audit::postgres::ROLES_SQL)
+                        // Several tests of this binary connect at once, and on a new cluster
+                        // each finds no roles: the lock makes the script run one at a time
+                        // (it is held to the end of the batch's implicit transaction), and
+                        // the script creates only what is missing.
+                        probe.admin.execute_batch(&format!(
+                            "{ROLE_SETUP_LOCK} {}",
+                            attenuo_audit::postgres::ROLES_SQL
+                        ))
                     })
                     .map_err(|e| format!("the roles of roles.sql: {e}"))?;
                 probe
                     .admin
                     .execute_batch(&format!(
-                        "DO $$ BEGIN \
+                        "{ROLE_SETUP_LOCK} DO $$ BEGIN \
                          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RLS_ROLE}') THEN \
                          CREATE ROLE {RLS_ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB \
                          NOCREATEROLE; END IF; \
@@ -917,28 +1044,42 @@ mod pg {
         /// replica`, which takes a superuser), the table constraints are not.
         fn edit(&self, db: &Db, edit: Edit) {
             let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            // The default chain's tables, or that tenant's rows of the tenant chain tables.
+            let (entries, checkpoints, mine) = if db.is_default() {
+                ("audit", "checkpoints", "TRUE".to_string())
+            } else {
+                (
+                    "tenant_audit",
+                    "tenant_checkpoints",
+                    format!("tenant = {}", lit(db.tenant.as_str())),
+                )
+            };
             let statements: Vec<String> = match edit {
                 Edit::RecordTool { seq, from, to } => {
                     let from = lit(&format!("\"tool\":\"{from}\""));
                     vec![format!(
-                        "UPDATE audit SET record_json = replace(record_json, {from}, {}), \
-                         tool = {} WHERE seq = {seq} AND strpos(record_json, {from}) > 0",
+                        "UPDATE {entries} SET record_json = replace(record_json, {from}, {}), \
+                         tool = {} WHERE seq = {seq} AND {mine} AND strpos(record_json, {from}) > 0",
                         lit(&format!("\"tool\":\"{to}\"")),
                         lit(&to),
                     )]
                 }
-                Edit::DeleteEntry(seq) => vec![format!("DELETE FROM audit WHERE seq = {seq}")],
+                Edit::DeleteEntry(seq) => {
+                    vec![format!(
+                        "DELETE FROM {entries} WHERE seq = {seq} AND {mine}"
+                    )]
+                }
                 // Through a free seq: the key is checked row by row, and `seq > 0` holds.
                 Edit::SwapEntries(a, b) => {
                     let tmp = i64::MAX;
                     vec![
-                        format!("UPDATE audit SET seq = {tmp} WHERE seq = {a}"),
-                        format!("UPDATE audit SET seq = {a} WHERE seq = {b}"),
-                        format!("UPDATE audit SET seq = {b} WHERE seq = {tmp}"),
+                        format!("UPDATE {entries} SET seq = {tmp} WHERE seq = {a} AND {mine}"),
+                        format!("UPDATE {entries} SET seq = {a} WHERE seq = {b} AND {mine}"),
+                        format!("UPDATE {entries} SET seq = {b} WHERE seq = {tmp} AND {mine}"),
                     ]
                 }
                 Edit::CheckpointHeadHash { seq, hash } => vec![format!(
-                    "UPDATE checkpoints SET head_hash = {} WHERE seq = {seq}",
+                    "UPDATE {checkpoints} SET head_hash = {} WHERE seq = {seq} AND {mine}",
                     lit(&hash)
                 )],
             };

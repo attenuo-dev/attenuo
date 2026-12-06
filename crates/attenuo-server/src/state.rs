@@ -1437,8 +1437,10 @@ fn two_step(
     leases: &Arc<dyn ServerStore>,
 ) -> Arc<dyn attenuo_audit::RecordedChangesIn> {
     let log: Arc<dyn attenuo_audit::AuditLog> = audit.clone();
+    let chains: Arc<dyn attenuo_audit::AuditChainsIn> = audit.clone();
     let leases: Arc<dyn attenuo_audit::LeaseStore> = leases.clone();
-    Arc::new(attenuo_audit::TwoStep::new(leases, log))
+    // A unit of a tenant other than the default chains its records into that tenant's chain.
+    Arc::new(attenuo_audit::TwoStep::new(leases, log).with_chains(chains))
 }
 
 /// The store [`AppState`] opens.

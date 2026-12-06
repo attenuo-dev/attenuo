@@ -1807,6 +1807,7 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
                     at: "2026-10-23T12:00:00Z".into(),
                     kid: "k".into(),
                     signature: String::new(),
+                    tenant: None,
                 })
                 .unwrap());
         }

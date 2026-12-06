@@ -16,11 +16,12 @@ use attenuo_audit::postgres::{
     IMPORT_MARKER_KEY, POSTGRES_SCHEMA_VERSION, READER_VERSION,
 };
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, AuditExportCursors, AuditLog, AuditRetention,
-    AuditSink, ClusterStore, Durability, ExportSinkSpec, ExportStart, Fence, HopLimit,
-    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox,
-    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
-    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, TenantScoped, WriterFence,
+    Approval, ApprovalState, ApprovalStore, AuditChainsIn, AuditExportCursors, AuditLog,
+    AuditRetention, AuditSink, ChainOptions, ClusterStore, Durability, ExportSinkSpec, ExportStart,
+    Fence, HopLimit, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker,
+    NoticeOutbox, PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits,
+    ReplayStore, RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, TenantScoped,
+    WriterFence,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -906,6 +907,106 @@ fn an_unsigned_entry_timed_far_ahead_is_refused() {
     )
     .expect("an entry a little ahead is copied");
     assert_eq!(report.verify.unsigned_tail, 1);
+}
+
+/// A file that holds a tenant's audit chain (schema 14, ADR-0039 section 6) is refused with
+/// `tenant_chains`, whichever of the chain tables holds the row: this version imports the
+/// default chain only, and never imports a file without the chains it holds.
+#[test]
+fn a_source_with_a_tenant_chain_is_refused() {
+    let Some((config, issuer, dir)) = setup("a_source_with_a_tenant_chain_is_refused") else {
+        return;
+    };
+    let clean = populated(dir.path(), &issuer, 30, 0);
+    let chained = dir.path().join("chained.db");
+    std::fs::copy(&clean, &chained).unwrap();
+    {
+        let log = SqliteAudit::open_with(&chained, Durability::Normal)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 10);
+        let tenant = TenantId::parse("chain-a").unwrap();
+        let opts = ChainOptions {
+            slack: false,
+            synced: false,
+        };
+        log.chain_append(&tenant, record(0), opts).unwrap();
+        log.chain_append(&tenant, record(1), opts).unwrap();
+        log.chain_checkpoint_signed(&tenant, now()).unwrap();
+    }
+    let target = Target::new(&config);
+    let try_copy = |name: &str, keep: Option<&str>| -> String {
+        let copy = dir.path().join(name);
+        std::fs::copy(&chained, &copy).unwrap();
+        if let Some(keep) = keep {
+            // Only `keep` holds rows: the guards that refuse a delete are dropped first.
+            let c = rusqlite::Connection::open(&copy).unwrap();
+            let triggers: Vec<String> = c
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN \
+                     ('chain_meta', 'tenant_audit', 'tenant_checkpoints', 'tenant_audit_anchors')",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for t in triggers {
+                c.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap();
+            }
+            if keep == "tenant_audit_anchors" {
+                c.execute_batch(
+                    "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, \
+                     prune_seq, prune_entry_hash, at, kid, signature, state) VALUES \
+                     ('chain-a', 1, 'h', 3, 'p', '2026-01-01T00:00:00Z', 'k', 's', 'done')",
+                )
+                .unwrap();
+            }
+            for table in [
+                "chain_meta",
+                "tenant_audit",
+                "tenant_checkpoints",
+                "tenant_audit_anchors",
+            ] {
+                if table != keep {
+                    c.execute_batch(&format!("DELETE FROM {table}")).unwrap();
+                }
+            }
+            let left: i64 = c
+                .query_row(&format!("SELECT count(*) FROM {keep}"), [], |r| r.get(0))
+                .unwrap();
+            assert!(left > 0, "{keep}");
+        }
+        let why = refused(
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            "tenant_chains",
+        );
+        assert_eq!(target.marker(), "none");
+        why
+    };
+    let why = try_copy("chain.db", None);
+    assert!(why.contains("chain_meta"), "{why}");
+    for table in [
+        "chain_meta",
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+    ] {
+        let why = try_copy(&format!("{table}.db"), Some(table));
+        assert!(why.contains(table), "{why}");
+    }
+    // The file without its tenant chain imports.
+    import_sqlite(
+        &clean,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("the default chain alone imports");
 }
 
 /// The source's own refusals: a file a server holds, one with a table or an `audit_meta` key

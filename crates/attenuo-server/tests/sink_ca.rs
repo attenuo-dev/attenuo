@@ -199,6 +199,7 @@ fn cp(seq: u64) -> Checkpoint {
         at: "2026-11-14T00:00:00Z".into(),
         kid: "k1".into(),
         signature: "sig".into(),
+        tenant: None,
     }
 }
 

@@ -271,6 +271,16 @@ The sink holds the checkpoints and the anchor: they prove that a prefix of a giv
 
 `audit_auto_prune_runs_total{outcome, reason}` counts the runs (`pruned`, `skipped` with the guard that stopped it, or `failed`), and `GET /admin/audit/prune/plan` shows the last one under `auto`.
 
+## One chain per tenant (built, not on yet)
+
+Multi-tenancy cannot be turned on yet (`[tenancy] enabled = true` is refused), so every server today writes one chain: the default tenant's, described above. Schema 14 adds the storage and the rules for a chain per tenant ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 6, part 5a of [PR 5](../design/multi-tenancy-plan.md#pr-5-one-audit-chain-per-tenant-security-review)):
+
+- **The default chain does not change.** Same tables, same genesis, same version 1 checkpoints, same bytes. A default record has no `tenant` field, so its hash is what it was.
+- **Each other tenant has its own chain**, in its own rows of new tables, with its own `seq` from 1. Its first entry links to a genesis made from the tenant's name, its records carry a `tenant` field, and its checkpoints are version 2, which sign the tenant's name with the head. So an entry copied from one tenant's chain to another, a whole chain relabelled, or a checkpoint moved to another chain all fail verify, and the database refuses the first two outright.
+- **Who signs.** Until each tenant has its own key (plan PR 7), a tenant's checkpoints are signed with the platform's key. A tenant who verifies with the platform's JWKS gets the same checks; what the tenant's own key will add is that only the tenant's key can sign its chain.
+
+What is not built yet for a tenant's chain is refused, never sent to the default chain instead: automatic checkpoints (at boundaries and on the timer), the signer round-robin, prune and anchors, export, filtered reads, and shipping its checkpoints to the sink. The plan lists each refusal.
+
 ## What the chain does not prove
 
 Entries after the last checkpoint are protected by the hash chain only, and the verify report says how many there are (`unsigned_tail`). A signed checkpoint proves what the log looked like when it was signed, not that nothing was deleted afterwards unless you hold a copy of it from somewhere else.

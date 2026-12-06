@@ -198,6 +198,63 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
   10. Export of A never yields a row of B.
 - **Mutations.** Use the default genesis for a tenant chain (test 3 fails). Drop the tenant from the checkpoint payload (test 5 fails). Move one head for a mixed batch (test 2 or the head trigger fails). Read the sink reference of the wrong chain (test 6 fails).
 - **Must not break.** ADR-0038's latch, ADR-0037's outcome-unknown rule, the fault suite, `attenuo audit verify` on a default log.
+- **Split.** PR 5 is built in three parts, each its own pull request and security review:
+  - **5a. The chains.** Schema 14 (the tenant tables, `chain_meta`, the Postgres triggers and the SQLite guards), genesis v2, the `tenant` record field, checkpoint and anchor payload v2, the chain engine over a chain reference, and append, read, verify and checkpoint of one tenant's chain. Tests 1 to 5.
+  - **5b. Writing and signing.** The writer's batches round-robin across chains, with several heads moved in one transaction; the signer per chain, round-robin; the per-chain bound and the wait at it; the signer's key changes, trust plans and key ceilings per chain. Tests 7 and 8.
+  - **5c. Keeping and shipping.** Sink prefixes per chain, rollback references per chain, prune and anchors per chain, export per chain. Tests 6, 9 and 10.
+
+  Changes from the first plan, and why:
+  - The filtered and indexed reads of a tenant's chain (by record id, by run, by filter) go to 5c, with export: they read the same rows and need the same per-chain indexes and cursors.
+  - On Postgres, pending records and change units of a tenant other than the default go to 5b. Their records are written by the writer's batch, which 5b makes per chain. SQLite and memory already send a change unit's records to the tenant's chain in 5a (`TwoStep::with_chains`).
+  - Import of tenant chains (`attenuo store import`) goes to PR 13, with the rest of turning tenancy on. In 5a a source file that holds a row of a tenant chain is refused with `tenant_chains`.
+- **As built (5a).** Schema 14 on both stores ([migration 14](server.md#schema-versions-and-migrations)). Tenancy still cannot be turned on: `[tenancy] enabled = true` is still refused, so no request reaches a tenant's chain. The chains are built and tested through the store API only.
+  - **Tables.** The default chain keeps its tables as they are (`audit`, `checkpoints`, `audit_anchors`, `audit_head`) and its triggers of version 5. Every other tenant's chain is its rows of `tenant_audit`, `tenant_checkpoints` and `tenant_audit_anchors`, keyed by `(tenant, seq)`, with one row of `chain_meta` (genesis version 2, v2 from seq 1) and, on Postgres, one row of `tenant_audit_heads`. These are two fixed table sets: no statement builds a table name from input. `chain_meta` refuses the name `default`. On Postgres all five tables have row-level security forced, with the two policies of PR 4.
+  - **Hashes.** `chain::ChainRef` names a chain: the default one, or a tenant's. A tenant's chain starts from `genesis_v2`, the SHA-256 of `["attenuo-genesis-v2","<tenant>"]`. Each of its records carries `"tenant": "<tenant>"`, which is inside the entry hash. A default record has no `tenant` field, so the default chain hashes byte for byte as before; the golden files did not change. A tenant's checkpoints are version 2: the signed payload is `["attenuo-checkpoint-v2", tenant, seq, head_hash, at, kid]`, with that string as the signing context. Anchor payload v2 is defined the same way (`attenuo-audit-anchor-v2` and the tenant first), but no tenant anchor is made in 5a. `CheckpointKeys::verify_in` refuses a v1 checkpoint for a tenant's chain, a v2 for the default chain, and a v2 of another tenant.
+  - **API.** `AuditChainsIn` takes the tenant first: `chain_append`, `chain_head`, `chain_range`, `chain_verify`, `chain_verify_signed`, `chain_checkpoint_signed` and `chain_checkpoints_between`. Each refuses the default tenant: its chain is the log. `TenantScoped` sends a tenant's appends, reads, verifies and checkpoints there; the default tenant's handle forwards to the log as before. A record that names another tenant is refused before anything is written. The memory store keeps one list per tenant and signs no tenant checkpoint.
+  - **Appends.** A tenant's append goes through the same chain engine as the default chain (`chain_engine::append_batch`): the same hashes, the same bound of unsigned entries, the same outcome-unknown rule of ADR-0037. On SQLite it runs on the caller's thread under the writer's connection lock, in its own `BEGIN IMMEDIATE` transaction. On Postgres it runs in its own transaction under the tenant's scope, behind the leader fence.
+  - **Postgres triggers.** Each trigger of version 5 has a tenant twin made from one template (`tenant_chains.sql`): the same check, reading only the rows of the row's own tenant. On top of version 5, a row's record must name its tenant, and a head starts at seq 0 at its tenant's genesis. The functions are not `SECURITY DEFINER`, so they also run under row-level security. `cluster_epoch_guard` is made again: a takeover is refused in a transaction that moved any tenant's head, as it already was for the default head. It reads the heads under the platform scope for that one read and sets the scope back right after. `every_default_chain_trigger_has_its_tenant_twin` fails when a default trigger has no twin.
+  - **SQLite guards.** What SQLite can hold of the triggers: a row is the next seq of its tenant, links to the row before it (or to the genesis in `chain_meta` at seq 1) and names its tenant; a checkpoint names a row of its tenant, or the genesis at seq 0; no update, no delete, no anchor. SQLite cannot hash, so verify checks the entry hash. The tenant tables are `WITHOUT ROWID`.
+  - **Trust reads.** On Postgres, every read of `tenant_checkpoints` and `tenant_audit_anchors` is in `trust.rs`, as for the default tables, and the trust scan now covers the two new tables.
+  - **Errors.** `AuditError::ChainNotServed` is the refusal of a tenant chain call that 5a does not serve. The server answers it with 500 `server_error` and no detail, like `HeldByOtherTenant`; no request can reach it while tenancy is off.
+  - **Tests.**
+    - Tests 1 to 5, on SQLite (`sqlite/tenant_chain_tests.rs`) and on Postgres under row-level security (`tests/postgres/tenant_chain.rs`): a default record has no `tenant` field and the golden logs are unchanged; an entry copied from A to B at the same seq is refused by the trigger or guard, and, written past the guards, verify reports it; a chain relabelled from A to B fails at seq 1; a v1 checkpoint in a tenant table and a v2 in the default table count for nothing or are refused; a checkpoint of A does not verify for B or for the default chain, also when its tenant field is rewritten.
+    - Guards: every SQLite guard and Postgres trigger has a test that a change it is for is refused (`the_guards_refuse_each_change_they_are_for`, `the_tenant_tables_are_append_only`, `the_head_triggers_keep_each_tenants_head_on_its_own_rows`), and `a_transaction_that_moved_a_tenant_head_cannot_take_over` covers the epoch guard.
+    - Conformance: `cases/chains.rs` runs on every store, and the whole audit suite runs a second time for another tenant (`OtherTenant`) on every store. A case that a tenant's chain does not serve yet is run too, and must fail with `ChainNotServed` (`skips::TENANT_REFUSED`, with the part that owes it). `coverage.rs` lists `AuditChainsIn`.
+    - Migrations: version 13 to 14 on both stores adds only the five tables and rewrites none (`migration_14_adds_the_tenant_chains_and_rewrites_nothing` compares `pg_relation_filenode`).
+  - **Mutations run.** Each was made by hand, the tests named failed, and it was undone:
+    - The default genesis for a tenant's chain: `a_default_record_has_no_tenant_field_and_a_tenant_record_does` and `a_chain_never_written_is_checkpointed_at_its_genesis` fail. The relabel test (test 3) does not fail under this one alone, because the record's `tenant` field already breaks the hash at seq 1.
+    - The tenant dropped from the checkpoint payload: `one_tenants_checkpoint_does_not_verify_for_another` and `each_version_signs_its_own_payload` fail.
+    - The wrong head moved (Postgres): all seven tests of `tests/postgres/tenant_chain.rs` fail, refused by the head trigger.
+    - The chain trigger skipped for tenant chains (Postgres): with the trigger gone the start-up trigger check refuses the schema; with the trigger kept but doing nothing, `an_entry_copied_to_another_chain_is_refused_and_verify_finds_it` and `the_tenant_tables_are_append_only` fail.
+    - `ChainNotServed` turned into a storage error by the chain engine: `a_tenant_chain_is_refused_at_its_bound_until_its_head_is_checkpointed` fails.
+    - The epoch guard's tenant check removed, or its scope not set back: `a_transaction_that_moved_a_tenant_head_cannot_take_over` fails.
+    - The refusal of a v2 checkpoint in the default store removed (SQLite): `a_checkpoint_of_the_wrong_version_is_refused_and_reported` fails.
+    - The SQLite guard on a record's tenant removed: `an_entry_copied_to_another_chain_is_refused_and_verify_finds_it` and `the_guards_refuse_each_change_they_are_for` fail.
+    - The import's `tenant_chains` refusal removed: `a_source_with_a_tenant_chain_is_refused` fails.
+  - **What is proven until PR 7.** A tenant's checkpoints are signed with the platform key, the one that signs the default chain. Payload v2 binds the tenant, so a checkpoint made for A does not verify for B, for the default chain, or as v1. What is not proven yet: that a checkpoint came from A's own key. Anyone who holds the platform key can sign a checkpoint for any tenant, so a tenant cannot yet check its chain against a key only it trusts. Test 5's "signed with A's key" holds in 5a only in the sense of the payload: PR 7 gives each tenant its key.
+  - **Refused in 5a (owed).** Each of these fails closed with `ChainNotServed`, or is refused by the database, rather than using the default chain. Each is owed by the part named.
+    - `TenantScoped` for a tenant other than the default:
+      - the checkpoint timer, the signer's checkpoint, settling the log (5b);
+      - a change of the checkpoint signer, a trust plan, a change of trusted keys, the signing kids (5b);
+      - the checkpoint listing and the checkpoint covering a seq (5b);
+      - the filtered and indexed reads: by filter, by record id, a run's issuance records (5c);
+      - audit retention: prunes, anchors and their reads (5c);
+      - audit export and its cursors (5c);
+      - pending records (5b).
+    - Postgres: pending records and change units of a tenant other than the default (5b).
+    - The wait at the bound: a tenant's append at the bound is refused, not held, until a checkpoint of its head is asked for, because a tenant's chain has no automatic checkpoints yet (5b).
+    - SQLite: a tenant's append while the single-writer latch is on (5b).
+    - Database guards: no anchor insert, no delete and no update on the tenant tables, on both stores (5c for anchors and prune).
+    - A chain that holds an anchor is reported broken by verify (5c).
+    - `attenuo store import`: a source file with a row of a tenant chain is refused with `tenant_chains` (PR 13).
+    - Memory store: no checkpoint of a tenant's chain is signed (5b).
+    - No checkpoint sink hook for a tenant's checkpoints, so none is shipped (5c).
+    - Key ceilings: a key with a ceiling is not trusted for a tenant's checkpoints (5b).
+    - A v2 checkpoint offered to the default chain's store is refused (kept: it is a rule, not a gap).
+  - **Known limits.**
+    - `compact` on SQLite keeps the tenant rows and their digest, but its verify walks only the default chain (5c).
+    - With N tenants there can be N times the bound of unsigned entries in all, one bound per chain. The threat model says so.
+    - The tests ran on Postgres 16; CI runs Postgres 17.
 
 ### PR 6. Tenant registry from files
 

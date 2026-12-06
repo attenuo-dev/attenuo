@@ -42,6 +42,13 @@ impl AsRef<dyn AuditSink> for Sink {
     }
 }
 
+impl Sink {
+    /// The genesis the log's chain starts from: the default chain's, or the tenant's.
+    pub fn genesis(&self) -> String {
+        self.0.genesis()
+    }
+}
+
 /// The lease store of a fresh database of `f`, named as the backend.
 pub fn stores(f: &dyn Factory) -> Vec<(&'static str, Store)> {
     vec![(f.name(), Store(f.open()))]

@@ -440,6 +440,7 @@ mod tests {
             at: "2026-10-23T00:00:00Z".into(),
             kid: "k1".into(),
             signature: "sig".into(),
+            tenant: None,
         }
     }
 

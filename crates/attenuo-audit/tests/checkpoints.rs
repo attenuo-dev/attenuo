@@ -535,6 +535,7 @@ fn signing_payload_is_canonical_json_sr20() {
         at: "2026-10-23T12:00:00Z".into(),
         kid: "kid-\u{2028}".into(),
         signature: String::new(),
+        tenant: None,
     };
     let fields = (cp.seq, &cp.head_hash, &cp.at, &cp.kid);
     assert_eq!(

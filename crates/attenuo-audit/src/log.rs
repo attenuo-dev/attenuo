@@ -4,6 +4,7 @@ use attenuo_core::digest::sha256_bytes;
 use attenuo_core::{jcs, DecisionRecord};
 use serde::{Deserialize, Serialize};
 
+use crate::chain::ChainRef;
 use crate::error::AuditError;
 
 /// `prev_hash` of the first entry: 64 hex zeros.
@@ -28,11 +29,19 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
-    /// Build the entry that follows `prev` (or the genesis entry when `prev` is `None`).
+    /// Build the entry that follows `prev` (or the genesis entry when `prev` is `None`) in the
+    /// default chain.
     pub fn next(prev: Option<&AuditEntry>, record: DecisionRecord) -> Self {
+        Self::next_in(&ChainRef::default_chain(), prev, record)
+    }
+
+    /// Build the entry that follows `prev` in `chain`, or the chain's first entry, linked to
+    /// its genesis hash, when `prev` is `None`. The record is taken as it is: a record of a
+    /// tenant's chain must name the tenant already ([`ChainRef::stamp`]).
+    pub fn next_in(chain: &ChainRef, prev: Option<&AuditEntry>, record: DecisionRecord) -> Self {
         let (seq, prev_hash) = match prev {
             Some(p) => (p.seq + 1, p.entry_hash.clone()),
-            None => (1, GENESIS_HASH.to_string()),
+            None => (1, chain.genesis_hash()),
         };
         let entry_hash = compute_entry_hash(seq, &prev_hash, &record);
         Self {
@@ -227,15 +236,31 @@ pub fn verify_entries<I>(entries: I) -> Result<VerifyReport, AuditError>
 where
     I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
 {
-    walk_entries(entries, Some((1, GENESIS_HASH.to_string())), |_| {})
+    verify_entries_in(&ChainRef::default_chain(), entries)
+}
+
+/// [`verify_entries`] for the entries of `chain`: the first must link to the chain's genesis
+/// hash, and every record must name the chain's tenant ([`ChainRef::check_record`]); a record
+/// that does not is a break at its seq.
+///
+/// # Errors
+///
+/// As [`verify_entries`].
+pub fn verify_entries_in<I>(chain: &ChainRef, entries: I) -> Result<VerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    walk_entries(chain, entries, Some((1, chain.genesis_hash())), |_| {})
 }
 
 /// The chain walk behind [`verify_entries`]. With `first` the run must start at that seq with
 /// that `prev_hash` (seq 1 and the genesis hash for a whole log, `B + 1` and the hash at `B`
 /// for a log pruned through `B`); without it (an export of a window of the log) the first
 /// entry sets the expected seq and `prev_hash`, and only its own hash and everything after it
-/// is checked. `on_ok` sees each entry that passes, in order.
+/// is checked. Every record must name `chain`'s tenant ([`ChainRef::check_record`]). `on_ok`
+/// sees each entry that passes, in order.
 pub(crate) fn walk_entries<I>(
+    chain: &ChainRef,
     entries: I,
     first: Option<(u64, String)>,
     mut on_ok: impl FnMut(&AuditEntry),
@@ -272,6 +297,7 @@ where
         let good = next_seq.is_some()
             && entry.seq == expected_seq
             && entry.prev_hash == expected_prev
+            && chain.check_record(&entry.record).is_ok()
             && entry.hash_matches();
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {

@@ -10,7 +10,8 @@
 //! does not lead (`cluster.rs`); the cluster tables of plan PR 7b-2a and the clock check
 //! (`cluster_tables.rs`); and change units, each store change committed with its records or
 //! not at all (`recorded.rs`); and that migration 11 rewrites no table (`migrate_tenant.rs`);
-//! and row-level security on the tenant tables (`row_security.rs`).
+//! and row-level security on the tenant tables (`row_security.rs`); and the audit chains of
+//! the tenants other than the default, their triggers and their checkpoints (`tenant_chain.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -42,6 +43,7 @@ mod proxy_faults;
 mod recorded;
 mod replication;
 mod row_security;
+mod tenant_chain;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -539,26 +541,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (14, 13, 'a later step this build can run on')",
+         VALUES (15, 14, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (15, 15, 'a later step this build cannot run on')",
+         VALUES (16, 16, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 15, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 16, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 13")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 14")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 12"), "{err}");
+    assert!(err.to_string().contains("version 13"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the

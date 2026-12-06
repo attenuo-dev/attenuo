@@ -41,6 +41,7 @@ use time::OffsetDateTime;
 use crate::approval::{Approval, ApprovalTake, Approver, Holder};
 use crate::audit_store::AuditLog;
 use crate::budget::{ChargeOutcome, HopLimit};
+use crate::chains::AuditChainsIn;
 use crate::error::AuditError;
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::{AuditEntry, AuditSink};
@@ -526,6 +527,10 @@ pub struct TenantTwoStep {
 /// The log side of [`TwoStep`] and [`TenantTwoStep`].
 struct TwoStepLog {
     log: Arc<dyn AuditSink>,
+    /// The chains of the tenants other than the default ([`TwoStep::with_chains`]): a unit of
+    /// such a tenant appends its records there. Without them, such a unit's records are
+    /// refused, never appended to the default chain.
+    chains: Option<Arc<dyn AuditChainsIn>>,
     /// The log, for [`ChainOptions::slack`]; `None` for a log with no bound (the memory log).
     slack_log: Option<Arc<dyn AuditLog>>,
     /// [`TwoStep::locked`]: held from the unit's start to its end.
@@ -533,13 +538,20 @@ struct TwoStepLog {
 }
 
 impl TwoStepLog {
-    fn unit(&self, leases: Arc<dyn TenantLeaseStore>) -> Box<dyn ChangeUnit + '_> {
+    /// A unit writing through `leases`; `chain` is its tenant when that is not the default
+    /// one, whose records go to its own chain.
+    fn unit(
+        &self,
+        leases: Arc<dyn TenantLeaseStore>,
+        chain: Option<TenantId>,
+    ) -> Box<dyn ChangeUnit + '_> {
         let held = self
             .one_at_a_time
             .as_ref()
             .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         Box::new(TwoStepUnit {
             leases,
+            chain,
             log: self,
             applied: std::cell::Cell::new(false),
             _held: held,
@@ -572,6 +584,7 @@ impl TwoStep {
             log: TwoStepLog {
                 log: sink,
                 slack_log: Some(log),
+                chains: None,
                 one_at_a_time: None,
             },
         }
@@ -585,6 +598,7 @@ impl TwoStep {
             log: TwoStepLog {
                 log,
                 slack_log: None,
+                chains: None,
                 one_at_a_time: None,
             },
         }
@@ -599,6 +613,7 @@ impl TwoStep {
             log: TwoStepLog {
                 log,
                 slack_log: None,
+                chains: None,
                 one_at_a_time: Some(Mutex::new(())),
             },
         }
@@ -616,18 +631,30 @@ impl TwoStep {
             log: TwoStepLog {
                 log,
                 slack_log: None,
+                chains: None,
                 one_at_a_time: None,
             },
         }
     }
 }
 
+impl TwoStep {
+    /// The same units, whose records, for a tenant other than the default, go to that
+    /// tenant's chain in `chains` (the store of `log`; ADR-0039 section 6). Without this they
+    /// are refused with [`AuditError::ChainNotServed`].
+    #[must_use]
+    pub fn with_chains(mut self, chains: Arc<dyn AuditChainsIn>) -> Self {
+        self.log.chains = Some(chains);
+        self
+    }
+}
+
 impl RecordedChangesIn for TwoStep {
     fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
-        self.log.unit(Arc::new(TenantScoped::new(
-            tenant.clone(),
-            self.leases.clone(),
-        )))
+        self.log.unit(
+            Arc::new(TenantScoped::new(tenant.clone(), self.leases.clone())),
+            (!tenant.is_default()).then(|| tenant.clone()),
+        )
     }
 
     fn atomic(&self) -> bool {
@@ -636,8 +663,9 @@ impl RecordedChangesIn for TwoStep {
 }
 
 impl RecordedChanges for TenantTwoStep {
+    /// Its sink is the tenant's own already (a pipeline built over its own stores).
     fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
-        self.log.unit(self.leases.clone())
+        self.log.unit(self.leases.clone(), None)
     }
 
     fn atomic(&self) -> bool {
@@ -649,6 +677,8 @@ impl RecordedChanges for TenantTwoStep {
 /// unit's tenant.
 struct TwoStepUnit<'a> {
     leases: Arc<dyn TenantLeaseStore>,
+    /// The unit's tenant when it is not the default one: its records go to its own chain.
+    chain: Option<TenantId>,
     log: &'a TwoStepLog,
     /// A write of the unit succeeded.
     applied: std::cell::Cell<bool>,
@@ -795,6 +825,17 @@ impl ChangeUnit for TwoStepUnit<'_> {
         opts: ChainOptions,
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let mut entries = Vec::with_capacity(records.len());
+        if let Some(tenant) = &self.chain {
+            let chains = self
+                .log
+                .chains
+                .as_ref()
+                .ok_or_else(|| crate::chains::not_served(tenant, "a change unit's record"))?;
+            for record in records {
+                entries.push(chains.chain_append(tenant, record, opts)?);
+            }
+            return Ok(entries);
+        }
         for record in records {
             let entry = match (&self.log.slack_log, opts) {
                 (Some(log), ChainOptions { slack: true, .. }) => log.append_with_slack(record),

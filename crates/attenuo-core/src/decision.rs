@@ -240,6 +240,12 @@ pub struct DecisionRecord {
     /// records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_writer: Option<SingleWriterInfo>,
+    /// The tenant whose audit chain holds the record (ADR-0039 section 6): set by the store
+    /// on every record of a tenant's own chain, to the tenant's name. Absent on every record
+    /// of the default chain, which keeps their bytes and hashes unchanged. A verifier refuses
+    /// a record whose `tenant` is not the chain's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 /// What a single-writer acknowledgement record says (see [`DecisionRecord::single_writer`]):
@@ -663,6 +669,7 @@ impl DecisionRecord {
             id_jag_ceiling: None,
             upstream_credential,
             single_writer: None,
+            tenant: None,
         }
     }
 

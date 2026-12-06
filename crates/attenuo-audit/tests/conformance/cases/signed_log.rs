@@ -15,7 +15,7 @@ use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AuditError, AuditSink,
-    AuditStore, EntryFilter, Order, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    EntryFilter, Order, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, TenantAuditStore,
     VerifyReport,
 };
 use attenuo_token::Issuer;
@@ -44,18 +44,18 @@ pub(crate) fn fill(log: &dyn AuditSink, from: usize, to: usize) {
 
 /// [`fill`] on a log that signs checkpoints, waiting for the checkpoints each append owes:
 /// they are signed after the commit, so an append returns before its checkpoint exists.
-pub(crate) fn fill_signed(log: &dyn AuditStore, from: usize, to: usize) {
+pub(crate) fn fill_signed(log: &dyn TenantAuditStore, from: usize, to: usize) {
     for i in from..to {
         log.append(record(i)).unwrap();
         log.settle_checkpoints().unwrap();
     }
 }
 
-pub(crate) fn head(log: &dyn AuditStore) -> u64 {
+pub(crate) fn head(log: &dyn TenantAuditStore) -> u64 {
     log.head().unwrap().map_or(0, |e| e.seq)
 }
 
-pub(crate) fn checkpoint_seqs(log: &dyn AuditStore) -> Vec<u64> {
+pub(crate) fn checkpoint_seqs(log: &dyn TenantAuditStore) -> Vec<u64> {
     log.checkpoints_between(0, u64::MAX)
         .unwrap()
         .iter()
@@ -89,7 +89,7 @@ pub(crate) fn guard(r: Result<PruneOutcome, AuditError>) -> PruneGuard {
 
 /// A prune of `log` through `through`, describing its archive as `from..=through`.
 pub(crate) fn prune(
-    log: &dyn AuditStore,
+    log: &dyn TenantAuditStore,
     through: u64,
     digest: &str,
     expect: &PruneExpect,
@@ -98,7 +98,7 @@ pub(crate) fn prune(
     log.prune_through_expecting(through, Some(digest.into()), expect, limits, &prune_record)
 }
 
-pub(crate) fn expect_of(log: &dyn AuditStore, from: u64, through: u64) -> PruneExpect {
+pub(crate) fn expect_of(log: &dyn TenantAuditStore, from: u64, through: u64) -> PruneExpect {
     PruneExpect {
         from: Some(from),
         through_hash: Some(log.entry_at(through).unwrap().unwrap().entry_hash),

@@ -13,6 +13,14 @@
 //! recomputed, changes the hash at `seq` and no longer matches. Entries after the last
 //! checkpoint are covered by the hash chain only until the next one is written
 //! ([`SignedVerifyReport::unsigned_tail`] says how many).
+//!
+//! **Versions** (ADR-0039 section 6). A checkpoint or anchor of the default chain is version
+//! 1, as above, and has no `tenant` member. One of a tenant's own chain is version 2: it
+//! carries `tenant`, and its signature covers the tenant's name too, under its own context
+//! ([`CHECKPOINT_CONTEXT_V2`], [`ANCHOR_CONTEXT_V2`]), so a signature over one chain verifies
+//! for no other chain and for neither version. A verifier refuses a version 1 checkpoint or
+//! anchor for a tenant's chain, a version 2 one for the default chain, and a version 2 one of
+//! another tenant, before it looks at the signature.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,14 +32,20 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::chain::ChainRef;
 use crate::error::AuditError;
-use crate::log::{walk_entries, AuditEntry, VerifyReport, GENESIS_HASH};
+use crate::log::{walk_entries, AuditEntry, VerifyReport};
 
-/// Domain-separation string for checkpoint signatures.
+/// Domain-separation string for checkpoint signatures of the default chain (version 1).
 pub const CHECKPOINT_CONTEXT: &str = "attenuo-checkpoint-v1";
 
-/// A signed `(seq, head_hash)` pair. An empty log checkpoints as `(0, GENESIS_HASH)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Domain-separation string for checkpoint signatures of a tenant's chain (version 2), and the
+/// first element of the array they sign ([`Checkpoint::signing_payload`]).
+pub const CHECKPOINT_CONTEXT_V2: &str = "attenuo-checkpoint-v2";
+
+/// A signed `(seq, head_hash)` pair. An empty log checkpoints as `(0, genesis hash)`
+/// ([`GENESIS_HASH`](crate::GENESIS_HASH) for the default chain).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
     /// Sequence number of the last entry the checkpoint covers.
     pub seq: u64,
@@ -43,11 +57,26 @@ pub struct Checkpoint {
     pub kid: String,
     /// base64url Ed25519 signature.
     pub signature: String,
+    /// The tenant of the chain, for a checkpoint of a tenant's own chain (version 2); absent
+    /// for the default chain (version 1), which keeps its JSON as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 impl Checkpoint {
-    /// The exact bytes the signature covers (before context framing): the RFC 8785 canonical
-    /// JSON of `[seq, head_hash, at, kid]`.
+    /// The context the signature is framed with: [`CHECKPOINT_CONTEXT`] for version 1,
+    /// [`CHECKPOINT_CONTEXT_V2`] for version 2 (a checkpoint with a `tenant`).
+    pub fn context(&self) -> &'static str {
+        if self.tenant.is_some() {
+            CHECKPOINT_CONTEXT_V2
+        } else {
+            CHECKPOINT_CONTEXT
+        }
+    }
+
+    /// The exact bytes the signature covers (before context framing). Version 1: the RFC 8785
+    /// canonical JSON of `[seq, head_hash, at, kid]`. Version 2: that of
+    /// `["attenuo-checkpoint-v2", tenant, seq, head_hash, at, kid]`.
     ///
     /// For an integer and three strings that is the same text `serde_json` wrote before SR-20
     /// (both escape exactly `"`, `\` and the control characters, the same way), so the
@@ -55,11 +84,21 @@ impl Checkpoint {
     /// entry hash a checkpoint's `head_hash` names
     /// ([`ENTRY_HASH_VERSION`](crate::ENTRY_HASH_VERSION)).
     pub fn signing_payload(&self) -> Vec<u8> {
-        attenuo_core::jcs::to_vec(&(self.seq, &self.head_hash, &self.at, &self.kid))
-            .expect("checkpoint fields have a canonical JSON form")
+        match &self.tenant {
+            None => attenuo_core::jcs::to_vec(&(self.seq, &self.head_hash, &self.at, &self.kid)),
+            Some(t) => attenuo_core::jcs::to_vec(&(
+                CHECKPOINT_CONTEXT_V2,
+                t,
+                self.seq,
+                &self.head_hash,
+                &self.at,
+                &self.kid,
+            )),
+        }
+        .expect("checkpoint fields have a canonical JSON form")
     }
 
-    /// Sign `(seq, head_hash)` at `now` with `signer`.
+    /// Sign `(seq, head_hash)` of the default chain at `now` with `signer` (version 1).
     ///
     /// # Errors
     ///
@@ -72,17 +111,89 @@ impl Checkpoint {
         head_hash: &str,
         now: OffsetDateTime,
     ) -> Result<Self, AuditError> {
+        Self::sign_in(signer, &ChainRef::default_chain(), seq, head_hash, now)
+    }
+
+    /// Sign `(seq, head_hash)` of `chain` at `now` with `signer`: version 1 for the default
+    /// chain, version 2, naming the tenant, for a tenant's chain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkpoint::sign`].
+    pub fn sign_in(
+        signer: &attenuo_token::DetachedSigner,
+        chain: &ChainRef,
+        seq: u64,
+        head_hash: &str,
+        now: OffsetDateTime,
+    ) -> Result<Self, AuditError> {
         let mut cp = Self {
             seq,
             head_hash: head_hash.to_string(),
             at: whole_seconds_utc(now)?,
             kid: signer.kid(),
             signature: String::new(),
+            tenant: chain.tenant().map(|t| t.as_str().to_string()),
         };
         cp.signature = signer
-            .sign(CHECKPOINT_CONTEXT, &cp.signing_payload())
+            .sign(cp.context(), &cp.signing_payload())
             .map_err(signer_error)?;
         Ok(cp)
+    }
+}
+
+/// The fields of a version 1 checkpoint as they always were; `tenant` only when it is set, so
+/// that what a version 1 checkpoint prints does not change.
+impl std::fmt::Debug for Checkpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Checkpoint");
+        d.field("seq", &self.seq)
+            .field("head_hash", &self.head_hash)
+            .field("at", &self.at)
+            .field("kid", &self.kid)
+            .field("signature", &self.signature);
+        if let Some(t) = &self.tenant {
+            d.field("tenant", t);
+        }
+        d.finish()
+    }
+}
+
+/// As for [`Checkpoint`]: `tenant` only when it is set.
+impl std::fmt::Debug for Anchor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Anchor");
+        d.field("through_seq", &self.through_seq)
+            .field("through_hash", &self.through_hash)
+            .field("prune_seq", &self.prune_seq)
+            .field("prune_entry_hash", &self.prune_entry_hash)
+            .field("previous_through_seq", &self.previous_through_seq)
+            .field("archive_sha256", &self.archive_sha256)
+            .field("at", &self.at)
+            .field("kid", &self.kid)
+            .field("signature", &self.signature);
+        if let Some(t) = &self.tenant {
+            d.field("tenant", t);
+        }
+        d.finish()
+    }
+}
+
+/// Why a checkpoint or anchor of the tenant `tenant` (`None`: version 1) cannot stand for
+/// `chain`, or `None` when its version and tenant are the chain's (ADR-0039 section 6).
+pub fn version_problem(chain: &ChainRef, tenant: Option<&str>) -> Option<String> {
+    match (chain.tenant(), tenant) {
+        (None, None) => None,
+        (Some(c), Some(t)) if c.as_str() == t => None,
+        (None, Some(t)) => Some(format!(
+            "a version 2 signature of tenant `{t}` is not one of the default chain"
+        )),
+        (Some(c), None) => Some(format!(
+            "a version 1 signature is not one of the chain of tenant `{c}`"
+        )),
+        (Some(c), Some(t)) => Some(format!(
+            "a signature of tenant `{t}` is not one of the chain of tenant `{c}`"
+        )),
     }
 }
 
@@ -94,8 +205,13 @@ fn signer_error(e: attenuo_token::TokenError) -> AuditError {
     }
 }
 
-/// Domain-separation string for audit anchor signatures ([`Anchor`]).
+/// Domain-separation string for audit anchor signatures ([`Anchor`]) of the default chain
+/// (version 1).
 pub const ANCHOR_CONTEXT: &str = "attenuo-audit-anchor-v1";
+
+/// Domain-separation string for anchor signatures of a tenant's chain (version 2), and the
+/// first element of the array they sign ([`Anchor::signing_payload`]).
+pub const ANCHOR_CONTEXT_V2: &str = "attenuo-audit-anchor-v2";
 
 /// The `tool` of the audit record a prune appends (kind `admin`, server `attenuo`).
 pub const PRUNE_TOOL: &str = "admin.audit.prune";
@@ -109,7 +225,7 @@ pub const PRUNE_TOOL: &str = "admin.audit.prune";
 /// it can be neither replayed as a checkpoint nor made from one. A checkpoint at `through_seq`
 /// is already in the file for anyone to copy; only the anchor's signature tells a prune made
 /// through the server from a prefix deleted by someone who can write the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     /// The last seq pruned (B). A signed checkpoint at this seq names `through_hash`.
     pub through_seq: u64,
@@ -130,14 +246,29 @@ pub struct Anchor {
     pub kid: String,
     /// base64url Ed25519 signature.
     pub signature: String,
+    /// The tenant of the chain, for an anchor of a tenant's own chain (version 2); absent for
+    /// the default chain (version 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 impl Anchor {
-    /// The exact bytes the signature covers (before context framing): the RFC 8785 canonical
-    /// JSON of `[through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq,
-    /// archive_sha256, at, kid]`, a missing value as `null`.
+    /// The context the signature is framed with: [`ANCHOR_CONTEXT`] for version 1,
+    /// [`ANCHOR_CONTEXT_V2`] for version 2 (an anchor with a `tenant`).
+    pub fn context(&self) -> &'static str {
+        if self.tenant.is_some() {
+            ANCHOR_CONTEXT_V2
+        } else {
+            ANCHOR_CONTEXT
+        }
+    }
+
+    /// The exact bytes the signature covers (before context framing). Version 1: the RFC 8785
+    /// canonical JSON of `[through_seq, through_hash, prune_seq, prune_entry_hash,
+    /// previous_through_seq, archive_sha256, at, kid]`, a missing value as `null`. Version 2:
+    /// that array with `"attenuo-audit-anchor-v2"` and the tenant in front.
     pub fn signing_payload(&self) -> Vec<u8> {
-        attenuo_core::jcs::to_vec(&(
+        let fields = (
             self.through_seq,
             &self.through_hash,
             self.prune_seq,
@@ -146,7 +277,22 @@ impl Anchor {
             &self.archive_sha256,
             &self.at,
             &self.kid,
-        ))
+        );
+        match &self.tenant {
+            None => attenuo_core::jcs::to_vec(&fields),
+            Some(t) => attenuo_core::jcs::to_vec(&(
+                ANCHOR_CONTEXT_V2,
+                t,
+                fields.0,
+                fields.1,
+                fields.2,
+                fields.3,
+                fields.4,
+                fields.5,
+                fields.6,
+                fields.7,
+            )),
+        }
         .expect("anchor fields have a canonical JSON form")
     }
 
@@ -204,9 +350,10 @@ impl Anchor {
             at: whole_seconds_utc(now)?,
             kid: signer.kid(),
             signature: String::new(),
+            tenant: None,
         };
         a.signature = signer
-            .sign(ANCHOR_CONTEXT, &a.signing_payload())
+            .sign(a.context(), &a.signing_payload())
             .map_err(signer_error)?;
         Ok(a)
     }
@@ -401,12 +548,33 @@ impl CheckpointKeys {
     /// The reason as text, for [`BadCheckpoint::reason`]: `cp.kid` names no key in the set, or the
     /// signature does not verify against that key.
     pub fn verify(&self, cp: &Checkpoint) -> Result<(), String> {
-        self.verify_signed(
-            &cp.kid,
-            CHECKPOINT_CONTEXT,
-            &cp.signing_payload(),
-            &cp.signature,
-        )
+        self.verify_signed(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
+    }
+
+    /// `Ok` when `cp` is a checkpoint of `chain` (its version and tenant, [`version_problem`])
+    /// with a valid signature by a known key.
+    ///
+    /// # Errors
+    ///
+    /// The reason as text, for [`BadCheckpoint::reason`].
+    pub fn verify_in(&self, chain: &ChainRef, cp: &Checkpoint) -> Result<(), String> {
+        if let Some(problem) = version_problem(chain, cp.tenant.as_deref()) {
+            return Err(problem);
+        }
+        self.verify(cp)
+    }
+
+    /// `Ok` when `anchor` is an anchor of `chain` (its version and tenant) with a valid
+    /// signature by a known key.
+    ///
+    /// # Errors
+    ///
+    /// The reason as text, for [`BadAnchor::reason`].
+    pub fn verify_anchor_in(&self, chain: &ChainRef, anchor: &Anchor) -> Result<(), String> {
+        if let Some(problem) = version_problem(chain, anchor.tenant.as_deref()) {
+            return Err(problem);
+        }
+        self.verify_anchor(anchor)
     }
 
     /// `Ok` when `anchor` carries a valid signature by a known key, under [`ANCHOR_CONTEXT`].
@@ -418,7 +586,7 @@ impl CheckpointKeys {
     pub fn verify_anchor(&self, anchor: &Anchor) -> Result<(), String> {
         self.verify_signed(
             &anchor.kid,
-            ANCHOR_CONTEXT,
+            anchor.context(),
             &anchor.signing_payload(),
             &anchor.signature,
         )
@@ -517,17 +685,45 @@ pub enum Start {
 }
 
 impl Start {
-    /// The seq and `prev_hash` the first entry must have; `None` for [`Start::Window`].
-    fn expected_first(&self) -> Option<(u64, String)> {
+    /// The seq and `prev_hash` the first entry of `chain` must have; `None` for
+    /// [`Start::Window`].
+    fn expected_first(&self, chain: &ChainRef) -> Option<(u64, String)> {
         match self {
-            Start::Genesis => Some((1, GENESIS_HASH.to_string())),
+            Start::Genesis => Some((1, chain.genesis_hash())),
             Start::Window => None,
             Start::Anchored { seq, hash } => Some((seq.saturating_add(1), hash.clone())),
         }
     }
 }
 
-/// Walk `entries` and check each checkpoint in `checkpoints` against them.
+/// Walk `entries` of the default chain and check each checkpoint in `checkpoints` against
+/// them: [`verify_with_checkpoints_in`] for [`ChainRef::default_chain`].
+///
+/// # Errors
+///
+/// As [`verify_with_checkpoints_in`].
+pub fn verify_with_checkpoints<I>(
+    entries: I,
+    checkpoints: &[Checkpoint],
+    keys: &CheckpointKeys,
+    start: Start,
+) -> Result<SignedVerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    verify_with_checkpoints_in(
+        &ChainRef::default_chain(),
+        entries,
+        checkpoints,
+        keys,
+        start,
+    )
+}
+
+/// Walk `entries` of `chain` and check each checkpoint in `checkpoints` against them. Each
+/// entry's record must name the chain's tenant ([`ChainRef::check_record`]); a whole chain
+/// ([`Start::Genesis`]) starts from the chain's genesis hash; each checkpoint must be of the
+/// chain's version and tenant ([`CheckpointKeys::verify_in`]).
 ///
 /// Only checkpoints inside the walked range are meaningful; callers exporting a window pass
 /// just those. A checkpoint beyond the last entry is reported as `bad` (truncation) when the
@@ -538,7 +734,8 @@ impl Start {
 /// Whatever error an item of `entries` carries other than [`AuditError::Corrupt`] (a store fault
 /// while reading the log), which is propagated. A corrupt entry, a broken chain and a bad
 /// checkpoint are not errors: they are reported in the [`SignedVerifyReport`].
-pub fn verify_with_checkpoints<I>(
+pub fn verify_with_checkpoints_in<I>(
+    chain: &ChainRef,
     entries: I,
     checkpoints: &[Checkpoint],
     keys: &CheckpointKeys,
@@ -551,7 +748,7 @@ where
     let mut hashes: HashMap<u64, String> = HashMap::new();
     let mut last_seq = None;
     let mut ok_count = 0u64;
-    let chain = walk_entries(entries, start.expected_first(), |e| {
+    let walked = walk_entries(chain, entries, start.expected_first(chain), |e| {
         last_seq = Some(e.seq);
         ok_count += 1;
         if wanted.contains_key(&e.seq) {
@@ -570,12 +767,12 @@ where
                 reason,
             })
         };
-        if let Err(reason) = keys.verify(cp) {
+        if let Err(reason) = keys.verify_in(chain, cp) {
             fail(reason);
             continue;
         }
         let actual = match &start {
-            Start::Genesis if cp.seq == 0 => Some(GENESIS_HASH.to_string()),
+            Start::Genesis if cp.seq == 0 => Some(chain.genesis_hash()),
             Start::Anchored { seq, hash } if cp.seq == *seq => Some(hash.clone()),
             _ if cp.seq == 0 => None,
             _ => hashes.get(&cp.seq).cloned(),
@@ -587,7 +784,7 @@ where
             Some(_) => fail("head hash differs from the log at that seq".into()),
             // Past the break the entry cannot be trusted, and the chain failure is already
             // reported; only a clean chain that is shorter than the checkpoint is truncation.
-            None if chain.ok && last_seq.is_none_or(|l| cp.seq > l) => {
+            None if walked.ok && last_seq.is_none_or(|l| cp.seq > l) => {
                 fail("log ends before this checkpoint (truncated)".into())
             }
             None => {}
@@ -599,9 +796,9 @@ where
         (None, _) => 0,
     };
     Ok(SignedVerifyReport {
-        entries: chain.entries,
-        ok: chain.ok && bad.is_empty(),
-        first_bad_seq: chain.first_bad_seq,
+        entries: walked.entries,
+        ok: walked.ok && bad.is_empty(),
+        first_bad_seq: walked.first_bad_seq,
         checkpoints: checkpoints.len() as u64,
         last_signed_seq: last_signed,
         unsigned_tail,
@@ -613,4 +810,194 @@ where
         anchors: 0,
         bad_anchors: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The version 2 formats (ADR-0039 section 6; multi-tenancy plan PR 5, tests 4 and 5).
+
+    use super::*;
+    use attenuo_core::TenantId;
+    use base64::engine::general_purpose::STANDARD;
+
+    fn issuer() -> attenuo_token::Issuer {
+        attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+    }
+
+    fn keys_of(i: &attenuo_token::Issuer) -> CheckpointKeys {
+        let pem = i.public_key_pem();
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = STANDARD.decode(b64).unwrap();
+        CheckpointKeys::from_jwks(&serde_json::json!({ "keys": [{
+            "kty": "OKP", "crv": "Ed25519", "kid": i.key_id(),
+            "x": URL_SAFE_NO_PAD.encode(&der[12..]),
+        }]}))
+        .unwrap()
+    }
+
+    fn chain(t: &str) -> ChainRef {
+        ChainRef::of(&TenantId::parse(t).unwrap())
+    }
+
+    const HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn now() -> OffsetDateTime {
+        time::macros::datetime!(2026-12-05 10:00 UTC)
+    }
+
+    /// The bytes each version signs, pinned: version 1 as it always was, version 2 with its
+    /// tag and the tenant in front.
+    #[test]
+    fn each_version_signs_its_own_payload() {
+        let i = issuer();
+        let v1 = Checkpoint::sign(&i.detached_signer(), 7, HASH, now()).unwrap();
+        let v2 = Checkpoint::sign_in(&i.detached_signer(), &chain("acme"), 7, HASH, now()).unwrap();
+        let kid = i.key_id();
+        assert_eq!(v1.tenant, None);
+        assert_eq!(v1.context(), "attenuo-checkpoint-v1");
+        assert_eq!(
+            String::from_utf8(v1.signing_payload()).unwrap(),
+            format!(r#"[7,"{HASH}","2026-12-05T10:00:00Z","{kid}"]"#)
+        );
+        assert_eq!(v2.tenant.as_deref(), Some("acme"));
+        assert_eq!(v2.context(), "attenuo-checkpoint-v2");
+        assert_eq!(
+            String::from_utf8(v2.signing_payload()).unwrap(),
+            format!(
+                r#"["attenuo-checkpoint-v2","acme",7,"{HASH}","2026-12-05T10:00:00Z","{kid}"]"#
+            )
+        );
+        // A version 1 checkpoint keeps its JSON: no `tenant` member.
+        let json = serde_json::to_value(&v1).unwrap();
+        assert!(json.get("tenant").is_none(), "{json}");
+        assert_eq!(serde_json::to_value(&v2).unwrap()["tenant"], "acme");
+        let keys = keys_of(&i);
+        assert_eq!(keys.verify(&v1), Ok(()));
+        assert_eq!(keys.verify(&v2), Ok(()));
+    }
+
+    /// Plan test 4: a version 1 checkpoint for a tenant's chain, and a version 2 one for the
+    /// default chain, are refused, however good their signatures are.
+    #[test]
+    fn a_checkpoint_in_the_wrong_version_is_refused() {
+        let i = issuer();
+        let keys = keys_of(&i);
+        let v1 = Checkpoint::sign(&i.detached_signer(), 7, HASH, now()).unwrap();
+        let v2 = Checkpoint::sign_in(&i.detached_signer(), &chain("acme"), 7, HASH, now()).unwrap();
+        assert_eq!(keys.verify_in(&ChainRef::default_chain(), &v1), Ok(()));
+        assert_eq!(keys.verify_in(&chain("acme"), &v2), Ok(()));
+        let e = keys.verify_in(&chain("acme"), &v1).unwrap_err();
+        assert!(e.contains("version 1"), "{e}");
+        let e = keys.verify_in(&ChainRef::default_chain(), &v2).unwrap_err();
+        assert!(e.contains("version 2"), "{e}");
+        // Relabelled by hand: the signature of the other version does not verify.
+        let mut up = v1.clone();
+        up.tenant = Some("acme".into());
+        assert!(keys.verify_in(&chain("acme"), &up).is_err());
+        let mut down = v2.clone();
+        down.tenant = None;
+        assert!(keys.verify_in(&ChainRef::default_chain(), &down).is_err());
+    }
+
+    /// Plan test 5: a checkpoint of tenant A does not verify for tenant B, even at the same
+    /// seq and head hash: the tenant is in what is signed.
+    #[test]
+    fn one_tenants_checkpoint_does_not_verify_for_another() {
+        let i = issuer();
+        let keys = keys_of(&i);
+        let a =
+            Checkpoint::sign_in(&i.detached_signer(), &chain("tenant-a"), 7, HASH, now()).unwrap();
+        let b =
+            Checkpoint::sign_in(&i.detached_signer(), &chain("tenant-b"), 7, HASH, now()).unwrap();
+        assert_ne!(a.signature, b.signature);
+        let e = keys.verify_in(&chain("tenant-b"), &a).unwrap_err();
+        assert!(e.contains("tenant-a"), "{e}");
+        // Its tenant rewritten to B: the signature, made over A's name, does not verify.
+        let mut relabelled = a.clone();
+        relabelled.tenant = Some("tenant-b".into());
+        assert_eq!(
+            keys.verify_in(&chain("tenant-b"), &relabelled),
+            Err("signature does not verify".into())
+        );
+        // And A's signature in B's checkpoint does not either.
+        let mut swapped = b.clone();
+        swapped.signature = a.signature.clone();
+        assert!(keys.verify_in(&chain("tenant-b"), &swapped).is_err());
+    }
+
+    /// The same rules for anchors: each version signs its own payload under its own context,
+    /// and an anchor of one chain does not stand for another.
+    #[test]
+    fn anchors_carry_their_version_too() {
+        let i = issuer();
+        let keys = keys_of(&i);
+        let v1 = Anchor::sign(&i.detached_signer(), 4, HASH, 9, HASH, None, None, now()).unwrap();
+        let mut v2 = v1.clone();
+        v2.tenant = Some("acme".into());
+        v2.signature = i
+            .detached_signer()
+            .sign(v2.context(), &v2.signing_payload())
+            .unwrap();
+        assert_eq!(v2.context(), "attenuo-audit-anchor-v2");
+        assert!(String::from_utf8(v2.signing_payload())
+            .unwrap()
+            .starts_with(r#"["attenuo-audit-anchor-v2","acme",4,"#));
+        assert_eq!(
+            keys.verify_anchor_in(&ChainRef::default_chain(), &v1),
+            Ok(())
+        );
+        assert_eq!(keys.verify_anchor_in(&chain("acme"), &v2), Ok(()));
+        assert!(keys.verify_anchor_in(&chain("acme"), &v1).is_err());
+        assert!(keys
+            .verify_anchor_in(&ChainRef::default_chain(), &v2)
+            .is_err());
+        assert!(keys.verify_anchor_in(&chain("beta"), &v2).is_err());
+        let mut relabelled = v2.clone();
+        relabelled.tenant = Some("beta".into());
+        assert!(keys.verify_anchor_in(&chain("beta"), &relabelled).is_err());
+    }
+
+    /// A verify of a tenant's chain refuses a version 1 checkpoint and checks the genesis
+    /// checkpoint of an empty chain against the chain's own genesis.
+    #[test]
+    fn a_signed_verify_holds_each_checkpoint_to_the_chain() {
+        let i = issuer();
+        let keys = keys_of(&i);
+        let acme = chain("acme");
+        let genesis = acme.genesis_hash();
+        let empty = std::iter::empty::<Result<AuditEntry, AuditError>>;
+        let v2 = Checkpoint::sign_in(&i.detached_signer(), &acme, 0, &genesis, now()).unwrap();
+        let r = verify_with_checkpoints_in(
+            &acme,
+            empty(),
+            std::slice::from_ref(&v2),
+            &keys,
+            Start::Genesis,
+        )
+        .unwrap();
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.last_signed_seq, Some(0));
+        let v1 = Checkpoint::sign(&i.detached_signer(), 0, &genesis, now()).unwrap();
+        let r = verify_with_checkpoints_in(&acme, empty(), &[v1], &keys, Start::Genesis).unwrap();
+        assert!(!r.ok);
+        assert!(r.bad_checkpoints[0].reason.contains("version 1"), "{r:?}");
+        // The default chain refuses the version 2 one.
+        let r = verify_with_checkpoints(empty(), &[v2], &keys, Start::Genesis).unwrap();
+        assert!(!r.ok);
+        // Another tenant's genesis is not this chain's.
+        let other = Checkpoint::sign_in(&i.detached_signer(), &acme, 0, &genesis_of("beta"), now())
+            .unwrap();
+        let r =
+            verify_with_checkpoints_in(&acme, empty(), &[other], &keys, Start::Genesis).unwrap();
+        assert!(!r.ok);
+    }
+
+    fn genesis_of(t: &str) -> String {
+        crate::chain::genesis_v2(t)
+    }
 }

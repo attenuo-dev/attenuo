@@ -1142,7 +1142,14 @@ impl ChainTx for PgChainTx<'_, '_> {
         super::trust::signed_checkpoint_at(self.tx, self.trust, seq)
     }
 
+    /// A version 2 checkpoint (of a tenant's chain) is refused before anything is written.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
+        if let Some(problem) = crate::checkpoint::version_problem(
+            &crate::chain::ChainRef::default_chain(),
+            cp.tenant.as_deref(),
+        ) {
+            return Err(AuditError::ChainNotServed(problem));
+        }
         self.flush()?;
         let seq = big(cp.seq, "seq")?;
         let n = self.tx.execute(
@@ -1608,6 +1615,7 @@ impl AuditSink for PostgresAudit {
         match anchor {
             None => crate::log::verify_entries(self.entries_through(None, upper, check)),
             Some(a) => crate::log::walk_entries(
+                &crate::chain::ChainRef::default_chain(),
                 self.entries_through(Some(a.anchor.through_seq), upper, check),
                 Some((
                     a.anchor.through_seq.saturating_add(1),

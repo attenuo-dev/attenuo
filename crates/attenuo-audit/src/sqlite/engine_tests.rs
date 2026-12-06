@@ -343,6 +343,7 @@ fn run_sqlite(every: u64, file: bool, ops: &[Op]) -> (Vec<String>, Rows) {
                             at: r.get(6)?,
                             kid: r.get(7)?,
                             signature: r.get(8)?,
+                            tenant: None,
                         },
                         state: if r.get::<_, String>(9)? == "done" {
                             AnchorState::Done

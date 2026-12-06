@@ -28,7 +28,9 @@
 pub mod approval;
 pub mod audit_store;
 pub mod budget;
+pub mod chain;
 mod chain_engine;
+pub mod chains;
 pub mod checkpoint;
 pub mod console;
 pub mod error;
@@ -56,11 +58,15 @@ pub use approval::{
 };
 pub use audit_store::{
     AuditExportCursors, AuditLog, AuditRetention, AuditStore, SignerSwap, StorageFlush,
+    TenantAuditStore,
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
+pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
+pub use chains::{tenant_chain, AuditChainsIn};
 pub use checkpoint::{
-    verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
-    CheckpointTrust, SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
+    verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
+    BadCheckpoint, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport, Start,
+    ANCHOR_CONTEXT, ANCHOR_CONTEXT_V2, CHECKPOINT_CONTEXT, CHECKPOINT_CONTEXT_V2, PRUNE_TOOL,
 };
 pub use console::{
     ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
@@ -81,8 +87,8 @@ pub use lease::{
     RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
-    canonical_record_json, compute_entry_hash, entry_hash_from_json, verify_entries, AuditEntry,
-    AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
+    canonical_record_json, compute_entry_hash, entry_hash_from_json, verify_entries,
+    verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
 };
 pub use memory::MemoryAudit;
 pub use pending::{

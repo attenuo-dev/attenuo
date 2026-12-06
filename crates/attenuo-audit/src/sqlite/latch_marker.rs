@@ -173,6 +173,7 @@ pub(super) fn acknowledgement_record(info: &SingleWriterInfo) -> DecisionRecord 
         id_jag_ceiling: None,
         upstream_credential: None,
         single_writer: Some(info.clone()),
+        tenant: None,
     }
 }
 

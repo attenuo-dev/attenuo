@@ -3,7 +3,8 @@
 //! A table that is rewritten gets a new file, so `pg_relation_filenode` of each table is read
 //! on a populated schema at version 10, again after migrations 11 to the current one, and must
 //! not change. The rows there before become the default tenant's. Migration 13 (row-level
-//! security) changes the catalogue only: it is checked the same way from version 12.
+//! security) changes the catalogue only: it is checked the same way from version 12, and
+//! migration 14 (the tenants' audit chains: new tables only) from version 13.
 //!
 //! CI runs this on Postgres 17 (the `test-postgres` job's `17-alpine` image); the version the
 //! test ran on is printed. Postgres 11 and later keep a constant default in the catalog.
@@ -153,7 +154,7 @@ fn migration_13_turns_row_level_security_on_and_keeps_every_row() {
             .collect()
     };
     let before = filenodes();
-    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    let done = PostgresLeaseStore::migrate_to_for_tests(&config, 13).unwrap();
     assert_eq!(done.version, 13);
     assert_eq!(done.migrated_from, Some(12));
     assert_eq!(filenodes(), before, "migration 13 rewrote a table");
@@ -175,6 +176,92 @@ fn migration_13_turns_row_level_security_on_and_keeps_every_row() {
             500
         );
     }
+    // A schema at version 13 is dropped through the other schema's handle: this build opens
+    // no handle on it.
+    drop_schema(&admin, &config);
+    drop_schema(&admin, &admin_config);
+}
+
+/// Migration 14 on a populated schema at version 13: the tables of the tenants' audit chains
+/// are made, empty, with row-level security forced and both policies; no table that was there
+/// is rewritten, the default chain's included; every row is kept; the default chain and a
+/// tenant's chain both start at once, each from its own genesis.
+#[test]
+fn migration_14_adds_the_tenant_chains_and_rewrites_nothing() {
+    use attenuo_audit::{AuditChainsIn, AuditSink, ChainOptions, PostgresAudit};
+    let Some(base) = base("migration_14_adds_the_tenant_chains_and_rewrites_nothing") else {
+        return;
+    };
+    let mut admin_config = base.clone();
+    admin_config.schema = fresh("pgadmin");
+    PostgresLeaseStore::migrate(&admin_config).unwrap();
+    let admin = PostgresLeaseStore::open(&admin_config, &Fence::new()).unwrap();
+    let mut config = base;
+    config.schema = fresh("pgchains");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 13).unwrap();
+    assert_eq!(at.version, 13);
+    let s = &config.schema;
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.leases (tenant, id, parent, expires_at) \
+                 SELECT CASE WHEN g % 2 = 0 THEN 'default' ELSE 'team-a' END, 'l' || g, NULL, \
+                 '2030-01-01T00:00:00Z' FROM generate_series(1, 100) g;"
+        ))
+        .unwrap();
+    let mut tables: Vec<&str> = TABLES.to_vec();
+    tables.extend(["audit", "audit_head", "checkpoints", "audit_anchors"]);
+    let filenodes = || -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let rows_before = int(&format!("SELECT count(*) FROM {s}.leases"));
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(done.version, 14);
+    assert_eq!(done.migrated_from, Some(13));
+    assert_eq!(filenodes(), before, "migration 14 rewrote a table");
+    assert_eq!(
+        int(&format!("SELECT count(*) FROM {s}.leases")),
+        rows_before
+    );
+    for t in [
+        "chain_meta",
+        "tenant_audit_heads",
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+    ] {
+        assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
+        assert_eq!(
+            int(&format!(
+                "SELECT count(*) FROM pg_class c WHERE c.oid = '{s}.{t}'::regclass \
+                 AND c.relrowsecurity AND c.relforcerowsecurity"
+            )),
+            1,
+            "{t}"
+        );
+        assert_eq!(
+            int(&format!(
+                "SELECT count(*) FROM pg_policy p WHERE p.polrelid = '{s}.{t}'::regclass"
+            )),
+            2,
+            "{t}"
+        );
+    }
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let log = PostgresAudit::open(&config, &fence).unwrap();
+    assert_eq!(log.append(crate::common::record(9)).unwrap().seq, 1);
+    assert!(log.verify_chain().unwrap().ok);
+    let tenant = attenuo_core::TenantId::parse("team-a").unwrap();
+    let e = log
+        .chain_append(&tenant, crate::common::record(10), ChainOptions::default())
+        .unwrap();
+    assert_eq!(e.seq, 1);
+    assert!(log.chain_verify(&tenant).unwrap().ok);
+    drop(log);
     let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
     drop_schema(&dropper, &config);
     drop_schema(&admin, &admin_config);
