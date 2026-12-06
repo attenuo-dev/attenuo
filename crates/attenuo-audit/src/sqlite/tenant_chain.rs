@@ -973,7 +973,7 @@ impl AuditChainsIn for SqliteAudit {
     }
 
     /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and
-    /// [`TENANT_RETAINED`] in place of the default chain's floor. The seq range is the primary
+    /// `tenant_retained!` in place of the default chain's floor. The seq range is the primary
     /// key `(tenant, seq)`; the columns narrow it with `=` and escaped `LIKE`s only, and every
     /// row is matched again in Rust.
     fn chain_entries_matching(
