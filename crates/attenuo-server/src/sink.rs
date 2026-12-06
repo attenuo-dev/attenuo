@@ -2498,14 +2498,20 @@ mod tests {
         .unwrap();
         let h = sink.handle();
         assert!(!h.status().degraded, "idle is healthy");
+        // The item's queue time and the first failure both fall between `before` and `after`,
+        // so the status is checked at instants derived from those bounds, not at "now": how
+        // long the threads took to get here (a loaded machine) does not change the outcome.
+        let before = Instant::now();
         h.push(&cp(1));
-        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
-        let now = Instant::now();
+        // `attempts` counts up inside `deliver`, before the delivery thread records the
+        // failure under the lock, so wait for the recorded failure itself.
+        wait_until(|| h.status().failing_for.is_some());
+        let after = Instant::now();
         assert!(
-            !h.status_at(now).degraded,
-            "a fresh failure is not yet degraded"
+            !h.status_at(before + Duration::from_millis(50)).degraded,
+            "a failure no older than max_lag is not yet degraded"
         );
-        let later = h.status_at(now + Duration::from_millis(200));
+        let later = h.status_at(after + Duration::from_millis(200));
         assert!(later.degraded);
         assert!(later.lag >= Duration::from_millis(200));
         assert!(later.failing_for.unwrap() > Duration::from_millis(50));
