@@ -1,0 +1,334 @@
+//! What a checkpoint signer keeps for the chains of the tenants other than the default
+//! (ADR-0039 section 6, point 7; multi-tenancy plan PR 5, part 5b): the checkpoints asked for,
+//! the callers waiting at a chain's bound, the head each chain had when the signer last looked,
+//! the rows each chain's commits handed over, where the last pass stopped in its round, and
+//! what the last pass that served each chain answered. Both stores' signers keep one, under the
+//! lock of their own flags, so the rules are the same on SQLite and on Postgres.
+//!
+//! The default chain keeps its own fields in each signer, as before: nothing here touches it.
+
+use std::collections::BTreeMap;
+
+use attenuo_core::TenantId;
+use time::OffsetDateTime;
+
+use crate::chain_engine::round_robin;
+
+/// A link of a chain: `(seq, entry_hash)`.
+pub(crate) type Link = (u64, String);
+
+/// The most tenant chains one signer pass serves. A pass that leaves owed chains unserved asks
+/// for the next pass at once, so every owed chain is served within one round of passes; the
+/// cap keeps one pass short, so that a caller waiting on the default chain, or on any one
+/// chain, never waits behind every tenant's signature at once.
+pub(crate) const CHAINS_PER_PASS: usize = 32;
+
+/// What one chain's commits handed over to the signer, as the default chain's fields of each
+/// signer: a pass signs one of these seqs only while the row still holds that hash.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Handed {
+    /// The newest boundary (a multiple of `every`) a commit of this process wrote.
+    pub(crate) boundary: Option<Link>,
+    /// The head a commit of this process wrote last.
+    pub(crate) head: Option<Link>,
+    /// The newest checkpoint of this chain this process stored: rows at or below it (and at
+    /// or below the newest checkpoint of the chain in the store) are not checked again.
+    pub(crate) trusted: u64,
+}
+
+impl Handed {
+    /// The rows to check above `floor`, boundary first.
+    pub(crate) fn above(&self, floor: u64) -> Vec<Link> {
+        [self.boundary.clone(), self.head.clone()]
+            .into_iter()
+            .flatten()
+            .filter(|(s, _)| *s > floor)
+            .collect()
+    }
+
+    /// An append's check of the head it chained onto, `below` (its first entry's seq minus one
+    /// and its `prev_hash`): `Some(seq)` of a handed-over row that it shows changed. A head
+    /// handed over above `below` is gone from under the head (no prune of a tenant chain does
+    /// that); one below it was appended past by another handle, which the signer checks.
+    pub(crate) fn changed_below(&self, below: (u64, &str)) -> Option<u64> {
+        let (seq, hash) = self.head.as_ref()?;
+        let holds = match seq.cmp(&below.0) {
+            std::cmp::Ordering::Equal => hash == below.1,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Less => true,
+        };
+        (!holds).then_some(*seq)
+    }
+}
+
+/// The per-chain part of a signer's flags (see the module docs). `E` is the store's own error
+/// of a pass, kept to answer the callers that waited on it.
+#[derive(Debug)]
+pub(crate) struct ChainBook<E> {
+    /// A checkpoint of the chain's head was asked for, at this time, by a caller that waits
+    /// for pass `want` or a later one.
+    requests: BTreeMap<TenantId, (OffsetDateTime, u64)>,
+    /// A caller waits for the chain's owed checkpoints (an append at its bound, a settle) in
+    /// pass `want` or a later one.
+    wanted: BTreeMap<TenantId, u64>,
+    /// The head of each chain as the signer last saw it.
+    observed: BTreeMap<TenantId, u64>,
+    /// The last chain the previous pass served: the next pass starts past it.
+    cursor: Option<TenantId>,
+    /// What each chain's commits handed over.
+    handed: BTreeMap<TenantId, Handed>,
+    /// The pass that last served each chain, and what it answered for that chain.
+    served: BTreeMap<TenantId, (u64, Result<(), E>)>,
+    /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
+    cap: usize,
+}
+
+impl<E> Default for ChainBook<E> {
+    fn default() -> Self {
+        Self {
+            requests: BTreeMap::new(),
+            wanted: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            cursor: None,
+            handed: BTreeMap::new(),
+            served: BTreeMap::new(),
+            cap: CHAINS_PER_PASS,
+        }
+    }
+}
+
+/// What a pass takes from the book when it starts: the chains a caller waits on, with the head
+/// requests among them, and the heads observed.
+#[derive(Debug, Default)]
+pub(crate) struct PassAsk {
+    /// Chains a caller waits on in this pass (an append at the bound, a settle, a request).
+    pub(crate) wanted: Vec<TenantId>,
+    /// Head requests this pass may take.
+    pub(crate) requests: BTreeMap<TenantId, OffsetDateTime>,
+    /// The head of each chain as last seen.
+    pub(crate) observed: BTreeMap<TenantId, u64>,
+    /// Where the round goes on from.
+    pub(crate) cursor: Option<TenantId>,
+    /// The chains whose last pass answered `Ok`.
+    pub(crate) ok: std::collections::BTreeSet<TenantId>,
+    /// The cap of this pass.
+    pub(crate) cap: usize,
+}
+
+impl PassAsk {
+    /// Whether the chain of `tenant`, whose head is `head` now, may owe something: its head
+    /// moved since the signer last read it, or its last pass did not answer `Ok`. A store whose
+    /// list of chains reads no checkpoint (Postgres: only `trust.rs` reads them) visits these.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn may_owe(&self, tenant: &TenantId, head: u64) -> bool {
+        head > 0 && (self.observed.get(tenant) != Some(&head) || !self.ok.contains(tenant))
+    }
+
+    /// The chains this pass serves, in order, from the chains that owe a boundary
+    /// (`boundary_owed`) and those a caller waits on ([`round_robin`]).
+    pub(crate) fn chosen(
+        &self,
+        boundary_owed: impl IntoIterator<Item = TenantId>,
+    ) -> Vec<TenantId> {
+        let mut owed: Vec<TenantId> = boundary_owed.into_iter().collect();
+        owed.extend(self.wanted.iter().cloned());
+        owed.sort();
+        owed.dedup();
+        round_robin(&owed, self.cursor.as_ref(), self.cap)
+    }
+}
+
+impl<E: Clone> ChainBook<E> {
+    /// Tests: serve at most `cap` chains a pass.
+    #[cfg(any(test, all(feature = "testing", feature = "postgres")))]
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(1);
+    }
+
+    /// A caller waits for `tenant`'s chain in pass `want` or later, with a checkpoint of its
+    /// head at `head_request` when set.
+    pub(crate) fn ask(
+        &mut self,
+        tenant: &TenantId,
+        want: u64,
+        head_request: Option<OffsetDateTime>,
+    ) {
+        let w = self.wanted.entry(tenant.clone()).or_insert(want);
+        *w = (*w).min(want);
+        if let Some(now) = head_request {
+            self.requests.entry(tenant.clone()).or_insert((now, want));
+        }
+    }
+
+    /// What pass `pass` takes when it starts.
+    pub(crate) fn begin(&self, pass: u64) -> PassAsk {
+        PassAsk {
+            wanted: self
+                .wanted
+                .iter()
+                .filter(|(_, w)| **w <= pass)
+                .map(|(t, _)| t.clone())
+                .collect(),
+            requests: self
+                .requests
+                .iter()
+                .filter(|(_, (_, w))| *w <= pass)
+                .map(|(t, (at, _))| (t.clone(), *at))
+                .collect(),
+            observed: self.observed.clone(),
+            cursor: self.cursor.clone(),
+            ok: self
+                .served
+                .iter()
+                .filter(|(_, (_, r))| r.is_ok())
+                .map(|(t, _)| t.clone())
+                .collect(),
+            cap: self.cap,
+        }
+    }
+
+    /// Pass `pass` served `tenant` with `result`; it read the chain's head at `head` when it
+    /// did. Its request and its waiters for that pass are met.
+    pub(crate) fn served(
+        &mut self,
+        pass: u64,
+        tenant: &TenantId,
+        head: Option<u64>,
+        result: Result<(), E>,
+    ) {
+        if self.requests.get(tenant).is_some_and(|(_, w)| *w <= pass) {
+            self.requests.remove(tenant);
+        }
+        if self.wanted.get(tenant).is_some_and(|w| *w <= pass) {
+            self.wanted.remove(tenant);
+        }
+        if let Some(h) = head {
+            self.observed.insert(tenant.clone(), h);
+        }
+        self.cursor = Some(tenant.clone());
+        self.served.insert(tenant.clone(), (pass, result));
+    }
+
+    /// What the pass that served `tenant` answered, if it is pass `want` or later.
+    pub(crate) fn answer(&self, tenant: &TenantId, want: u64) -> Option<Result<(), E>> {
+        self.served
+            .get(tenant)
+            .filter(|(p, _)| *p >= want)
+            .map(|(_, r)| r.clone())
+    }
+
+    /// Whether any chain's last pass failed.
+    pub(crate) fn any_failed(&self) -> bool {
+        self.served.values().any(|(_, r)| r.is_err())
+    }
+
+    /// Whether any chain's last pass failed with an error `skip` does not pass over.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn any_failed_but(&self, skip: impl Fn(&E) -> bool) -> bool {
+        self.served
+            .values()
+            .any(|(_, r)| r.as_ref().is_err_and(|e| !skip(e)))
+    }
+
+    /// Whether a caller still waits on a chain (an asked pass left it out).
+    pub(crate) fn has_waiters(&self) -> bool {
+        !self.wanted.is_empty()
+    }
+
+    /// A commit of this process wrote `head` on `tenant`'s chain, and `boundary` when the
+    /// batch had one. The newer seq is kept.
+    pub(crate) fn hand_off(&mut self, tenant: &TenantId, head: Link, boundary: Option<Link>) {
+        let h = self.handed.entry(tenant.clone()).or_default();
+        if let Some(b) = boundary {
+            if h.boundary.as_ref().is_none_or(|(s, _)| b.0 >= *s) {
+                h.boundary = Some(b);
+            }
+        }
+        if h.head.as_ref().is_none_or(|(s, _)| head.0 >= *s) {
+            h.head = Some(head);
+        }
+    }
+
+    /// This process stored a checkpoint of `tenant`'s chain at `seq`.
+    pub(crate) fn trust(&mut self, tenant: &TenantId, seq: u64) {
+        let h = self.handed.entry(tenant.clone()).or_default();
+        h.trusted = h.trusted.max(seq);
+    }
+
+    /// What `tenant`'s chain handed over.
+    pub(crate) fn handed(&self, tenant: &TenantId) -> Handed {
+        self.handed.get(tenant).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(n: &str) -> TenantId {
+        TenantId::parse(n).unwrap()
+    }
+
+    #[test]
+    fn a_pass_takes_only_what_was_asked_of_it_or_before() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        b.ask(&t("acme"), 3, Some(now));
+        b.ask(&t("beta"), 5, None);
+        let ask = b.begin(4);
+        assert_eq!(ask.wanted, [t("acme")]);
+        assert!(ask.requests.contains_key(&t("acme")));
+        b.served(4, &t("acme"), Some(7), Ok(()));
+        assert_eq!(b.answer(&t("acme"), 3), Some(Ok(())));
+        assert_eq!(
+            b.answer(&t("acme"), 5),
+            None,
+            "pass 4 does not answer a wait for 5"
+        );
+        assert_eq!(b.begin(5).wanted, [t("beta")]);
+        assert_eq!(b.begin(5).observed.get(&t("acme")), Some(&7));
+    }
+
+    #[test]
+    fn the_round_goes_on_past_the_last_chain_served() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(1);
+        let owed = [t("a"), t("b"), t("c")];
+        let mut order = Vec::new();
+        for pass in 1..=4 {
+            let chosen = b.begin(pass).chosen(owed.iter().cloned());
+            assert_eq!(chosen.len(), 1);
+            b.served(pass, &chosen[0], None, Ok(()));
+            order.push(chosen[0].clone());
+        }
+        assert_eq!(order, [t("a"), t("b"), t("c"), t("a")]);
+    }
+
+    /// The round starts past the key given, wraps, and takes at most `cap`.
+    #[test]
+    fn round_robin_starts_past_the_last_key() {
+        let keys = [1, 3, 5, 7];
+        assert_eq!(round_robin(&keys, None, 2), [1, 3]);
+        assert_eq!(round_robin(&keys, Some(&3), 2), [5, 7]);
+        assert_eq!(round_robin(&keys, Some(&7), 3), [1, 3, 5]);
+        // A key gone from the list: the round goes on at the next one after it.
+        assert_eq!(round_robin(&keys, Some(&4), 9), [5, 7, 1, 3]);
+        assert!(round_robin::<u8>(&[], Some(&1), 3).is_empty());
+    }
+
+    #[test]
+    fn a_handed_over_head_is_checked_against_the_link_an_append_chains_onto() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.hand_off(&t("a"), (4, "h4".into()), None);
+        let h = b.handed(&t("a"));
+        assert_eq!(h.changed_below((4, "h4")), None);
+        assert_eq!(h.changed_below((4, "other")), Some(4));
+        assert_eq!(h.changed_below((3, "h3")), Some(4), "the head went back");
+        assert_eq!(
+            h.changed_below((9, "h9")),
+            None,
+            "appended past: the signer checks"
+        );
+        assert!(b.handed(&t("b")).changed_below((0, "g")).is_none());
+    }
+}

@@ -1,0 +1,373 @@
+//! Writing and signing one audit chain per tenant on SQLite (ADR-0039 section 6, points 6 and
+//! 7; multi-tenancy plan PR 5, part 5b): the writer's batches take the chains in turn and move
+//! several heads in one transaction, the signer serves every chain in turn, each chain has its
+//! own bound and waits at it, and the single-writer latch watches every chain's head.
+//!
+//! Plan test 7 is `a_flood_in_one_chain_does_not_delay_anothers_checkpoint_past_one_round`,
+//! plan test 8 is `a_down_signer_stops_each_chain_at_its_own_bound`.
+
+use std::sync::{Arc, Mutex};
+
+use attenuo_core::TenantId;
+use time::macros::datetime;
+
+use super::log::{SqliteAudit, TakeGate};
+use super::tests::{checkpoint_keys, issuer, record, switched_log, SwitchMode};
+use crate::audit_store::AuditLog;
+use crate::chain_engine::ordinary_tail_limit;
+use crate::chains::AuditChainsIn;
+use crate::error::AuditError;
+use crate::log::AuditSink;
+use crate::pending::ChainOptions;
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+fn now() -> time::OffsetDateTime {
+    datetime!(2026-12-01 12:00 UTC)
+}
+
+fn seqs(log: &SqliteAudit, tenant: &TenantId) -> Vec<u64> {
+    log.chain_checkpoints_between(tenant, 0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect()
+}
+
+/// Append to `tenant`'s chain until an append is refused; the entries written and the
+/// refusal.
+fn fill(log: &SqliteAudit, tenant: &TenantId, most: u64) -> (u64, AuditError) {
+    for n in 0..most {
+        if let Err(e) = log.chain_append(tenant, record(i64::try_from(n).unwrap()), PLAIN) {
+            return (n, e);
+        }
+    }
+    panic!("{most} appends to {tenant} and none refused");
+}
+
+/// Plan test 8: with the signer down, each chain is stopped at its own bound and no further,
+/// and an append at the bound waits for the signer instead of writing past it. A's tail does
+/// not count against B, nor against the default chain. Once the signer is back, the next
+/// append to A waits at the bound for a checkpoint of A, and is written. B starts with a
+/// checkpoint of its own, so that its bound is counted from it, and A's tail would show.
+#[test]
+fn a_down_signer_stops_each_chain_at_its_own_bound() {
+    let every = 3;
+    let (switch, external, log) = switched_log(every);
+    let (a, b) = (t("acme"), t("beta"));
+    for i in 0..every {
+        log.chain_append(&b, record(i64::try_from(i).unwrap()), PLAIN)
+            .unwrap();
+    }
+    log.chain_settle_checkpoints(&b).unwrap();
+    assert_eq!(seqs(&log, &b), [every]);
+    switch.set(SwitchMode::Down);
+    // The most entries an ordinary append leaves past the newest checkpoint.
+    let bound = ordinary_tail_limit(every) - 1;
+
+    let (written, refused) = fill(&log, &a, 50);
+    assert_eq!(written, bound, "A stops at its own bound");
+    assert!(matches!(refused, AuditError::Signer(_)), "{refused:?}");
+    // Asked again: refused again, and A's chain does not grow.
+    assert!(log.chain_append(&a, record(99), PLAIN).is_err());
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, bound);
+
+    // B and the default chain each have a bound of their own, A's tail is not theirs.
+    let (written, refused) = fill(&log, &b, 50);
+    assert_eq!(
+        written, bound,
+        "B keeps appending until B's bound, past B's checkpoint"
+    );
+    assert!(matches!(refused, AuditError::Signer(_)), "{refused:?}");
+    for i in 0..bound {
+        log.append(record(i64::try_from(i).unwrap())).unwrap();
+    }
+    assert!(log.append(record(99)).is_err());
+    assert!(seqs(&log, &a).is_empty());
+    assert_eq!(seqs(&log, &b), [every]);
+
+    // Back: A's next append waits at the bound for A's checkpoint, then is written.
+    switch.set(SwitchMode::Good);
+    let next = log.chain_append(&a, record(100), PLAIN).unwrap();
+    assert_eq!(next.seq, bound + 1);
+    assert!(
+        log.chain_checkpoint_covering(&a, 1).unwrap().is_some(),
+        "A was checkpointed before the append past its bound"
+    );
+    log.chain_settle_checkpoints(&a).unwrap();
+    let report = log
+        .chain_verify_signed(&a, &checkpoint_keys(&[&external]))
+        .unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(report.unsigned_tail < bound, "{report:?}");
+    // B is served on its own when it asks.
+    assert_eq!(
+        log.chain_append(&b, record(101), PLAIN).unwrap().seq,
+        every + bound + 1
+    );
+}
+
+/// Plan test 7: chain A appends without pause, and chains B and C owe a boundary too. Every
+/// pass runs on a commit of A that owes a checkpoint (the signer runs inline, so the passes
+/// are counted exactly), so A owes at every pass. With one chain served per pass, B is
+/// checkpointed within one round of passes (one pass per chain that owes), not after A's
+/// flood: a pass that always began at the first chain would serve A every time.
+#[test]
+fn a_flood_in_one_chain_does_not_delay_anothers_checkpoint_past_one_round() {
+    let every = 2;
+    let (switch, _external, log) = switched_log(every);
+    let log = log.with_inline_signer().with_chains_per_pass(1);
+    let (a, b, c) = (t("a-flood"), t("b-quiet"), t("c-quiet"));
+    // While the signer is down, every chain comes to owe a boundary.
+    switch.set(SwitchMode::Down);
+    for tenant in [&a, &b, &c] {
+        for i in 0..2 {
+            let _ = log.chain_append(tenant, record(i), PLAIN);
+        }
+    }
+    assert!(seqs(&log, &b).is_empty());
+    switch.set(SwitchMode::Good);
+    // Each round of the flood: two commits of A, each owing a checkpoint of A and running
+    // one pass inline, as the signer's thread would run one after each.
+    let owed = 3;
+    let mut served_b_after = None;
+    for round in 1..=owed * 2 {
+        log.chain_append(&a, record(10), PLAIN).unwrap();
+        log.chain_append(&a, record(11), PLAIN).unwrap();
+        if !seqs(&log, &b).is_empty() {
+            served_b_after = Some(round);
+            break;
+        }
+    }
+    let round = served_b_after.expect("B was never checkpointed while A flooded");
+    assert!(round <= owed, "B waited {round} rounds of the flood");
+    assert_eq!(seqs(&log, &b), [2]);
+}
+
+/// Hold the writer on a first record of the default chain, queue records of A, B, the
+/// default chain and A again behind it, one at a time, then let the writer go: the four
+/// entries, in the order queued.
+fn one_held_batch(
+    log: &Arc<SqliteAudit>,
+    gate: &TakeGate,
+    a: &TenantId,
+    b: &TenantId,
+) -> Vec<crate::log::AuditEntry> {
+    let first = {
+        let log = Arc::clone(log);
+        std::thread::spawn(move || log.append(record(0)).unwrap())
+    };
+    gate.wait_taken();
+    let mut threads = Vec::new();
+    for (i, tenant) in [Some(a.clone()), Some(b.clone()), None, Some(a.clone())]
+        .into_iter()
+        .enumerate()
+    {
+        let appender = Arc::clone(log);
+        let n = i64::try_from(i).unwrap() + 1;
+        threads.push(std::thread::spawn(move || match &tenant {
+            Some(t) => appender.chain_append(t, record(n), PLAIN).unwrap(),
+            None => appender.append(record(n)).unwrap(),
+        }));
+        // One at a time, so that A's two records queue in order.
+        let queued = i + 2;
+        while log.pending_appends() < 1 + queued {
+            std::thread::yield_now();
+        }
+    }
+    gate.release();
+    first.join().unwrap();
+    threads.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+/// The writer's batch takes the chains in turn: records of the default chain, A and B queued
+/// together are written in one transaction that moves the three heads, each record on its own
+/// chain, in the order each chain's records came.
+#[test]
+fn one_batch_moves_several_heads_in_one_transaction() {
+    let gate = Arc::new(TakeGate::default());
+    let probe = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_probe(Arc::clone(&probe))
+            .with_take_gate(Arc::clone(&gate)),
+    );
+    log.never_inline();
+    let (a, b) = (t("acme"), t("beta"));
+    let entries = one_held_batch(&log, &gate, &a, &b);
+    assert_eq!(
+        entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 1, 2, 2],
+        "A, B, default, A"
+    );
+    assert_eq!(entries[0].prev_hash, crate::chain::genesis_v2("acme"));
+    assert_eq!(entries[3].prev_hash, entries[0].entry_hash);
+    assert_eq!(entries[1].record.tenant.as_deref(), Some("beta"));
+    assert_eq!(entries[2].record.tenant, None);
+    let commits: Vec<String> = probe
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("commit"))
+        .cloned()
+        .collect();
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    for head in ["acme:2", "beta:1", "2"] {
+        assert!(
+            commits[1].split([' ', ',']).any(|h| h == head),
+            "the second commit moves {head}: {commits:?}"
+        );
+    }
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 2);
+    assert_eq!(log.chain_head(&b).unwrap().unwrap().seq, 1);
+    assert_eq!(log.head().unwrap().unwrap().seq, 2);
+    for tenant in [&a, &b] {
+        assert!(log.chain_verify(tenant).unwrap().ok);
+    }
+    assert!(log.verify_chain().unwrap().ok);
+}
+
+/// Every head one batch moves is recorded as this store's own, not only the first: with the
+/// single-writer latch on, the next append to each chain the batch moved is written, and the
+/// latch stays open.
+#[test]
+fn every_head_one_batch_moves_is_recorded_as_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(TakeGate::default());
+    let log = Arc::new(
+        SqliteAudit::open(dir.path().join("attenuo.sqlite"))
+            .unwrap()
+            .with_single_writer()
+            .unwrap()
+            .with_take_gate(Arc::clone(&gate)),
+    );
+    log.never_inline();
+    let (a, b) = (t("acme"), t("beta"));
+    let entries = one_held_batch(&log, &gate, &a, &b);
+    assert_eq!(
+        entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 1, 2, 2]
+    );
+    // The gate stays open once released: each append below is a batch of its own.
+    assert_eq!(log.chain_append(&b, record(20), PLAIN).unwrap().seq, 2);
+    assert_eq!(log.chain_append(&a, record(21), PLAIN).unwrap().seq, 3);
+    assert_eq!(log.append(record(22)).unwrap().seq, 3);
+}
+
+/// The single-writer latch (ADR-0038) watches each tenant's chain too: a store that keeps it
+/// appends to a tenant's chain, and once another process appends to that chain, its next
+/// append there is refused, nothing written, and the marker names the chain. The latch then
+/// holds for every chain, the default one included.
+#[test]
+fn the_single_writer_latch_closes_on_a_tenant_chain_moved_by_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let ours = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    let a = t("acme");
+    ours.append(record(0)).unwrap();
+    ours.chain_append(&a, record(1), PLAIN).unwrap();
+    ours.chain_append(&a, record(2), PLAIN).unwrap();
+
+    let theirs = SqliteAudit::open(&path).unwrap();
+    assert_eq!(theirs.chain_append(&a, record(3), PLAIN).unwrap().seq, 3);
+
+    let r = ours.chain_append(&a, record(4), PLAIN);
+    assert!(
+        matches!(
+            r,
+            Err(AuditError::SingleWriterLatched {
+                expected: 2,
+                found: 3
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        theirs.chain_head(&a).unwrap().unwrap().seq,
+        3,
+        "nothing written"
+    );
+    assert!(matches!(
+        ours.append(record(5)),
+        Err(AuditError::SingleWriterLatched { .. })
+    ));
+    assert!(matches!(
+        ours.chain_append(&t("beta"), record(6), PLAIN),
+        Err(AuditError::SingleWriterLatched { .. })
+    ));
+    drop(ours);
+    drop(theirs);
+    let marker = super::latch_marker::read(&rusqlite::Connection::open(&path).unwrap())
+        .unwrap()
+        .expect("the latch wrote its marker");
+    assert_eq!(marker.chain.as_deref(), Some("acme"));
+    assert_eq!((marker.expected_seq, marker.found_seq), (2, 3));
+    // A restart keeps it closed.
+    let again = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    assert!(matches!(
+        again.chain_append(&a, record(7), PLAIN),
+        Err(AuditError::SingleWriterLatched { .. })
+    ));
+    drop(again);
+    // This version shows a latch on a tenant's chain but does not acknowledge it.
+    let shown = super::single_writer_latch(&path, super::SingleWriterAck::Show).unwrap();
+    assert_eq!(shown.marker.unwrap().chain.as_deref(), Some("acme"));
+    let r = super::single_writer_latch(&path, super::SingleWriterAck::Head(3));
+    assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
+}
+
+/// A store reopened with the latch on remembers each tenant's head as the file holds it, so a
+/// tenant's chain written before the start is no foreign append.
+#[test]
+fn the_single_writer_latch_takes_each_tenant_head_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let a = t("acme");
+    {
+        let before = SqliteAudit::open(&path).unwrap();
+        before.chain_append(&a, record(0), PLAIN).unwrap();
+    }
+    let ours = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    assert_eq!(ours.chain_append(&a, record(1), PLAIN).unwrap().seq, 2);
+    // A chain the start did not see begins at its genesis: its first append is ours.
+    assert_eq!(
+        ours.chain_append(&t("beta"), record(2), PLAIN).unwrap().seq,
+        1
+    );
+}
+
+/// The store's own signing kids cover the tenants' checkpoints, so a key reload that drops
+/// the key of a tenant's checkpoint is refused; a tenant's handle names its own chain's only.
+#[test]
+fn the_store_wide_signing_kids_include_the_tenant_checkpoints() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1000);
+    let a = t("acme");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    assert!(log.signing_kids().unwrap().is_empty());
+    log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(
+        log.signing_kids().unwrap().into_iter().collect::<Vec<_>>(),
+        [issuer.key_id()]
+    );
+    assert!(log.checkpoints_between(0, u64::MAX).unwrap().is_empty());
+}

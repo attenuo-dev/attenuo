@@ -12,11 +12,12 @@
 //!   the handle's own chain (ADR-0039 section 6). The default tenant's handle forwards to the
 //!   store's log as it is, so the default chain and every answer about it are unchanged.
 //!   Another tenant's handle sends its appends, reads, verifies and checkpoints to that
-//!   tenant's chain ([`AuditChainsIn`]) and refuses with [`AuditError::ChainNotServed`] what a
-//!   tenant's chain does not serve yet: prunes and anchors, exports and their cursors, the
-//!   timer's checkpoints, the filtered and indexed reads, and the key changes of the store's
-//!   signer (each is listed at its method). It never answers one of those from the default
-//!   chain;
+//!   tenant's chain ([`AuditChainsIn`]), the timer's checkpoints, settling and the checkpoint
+//!   reads included, and refuses with [`AuditError::ChainNotServed`] what a tenant's chain
+//!   does not serve yet: prunes and anchors, exports and their cursors and the filtered and
+//!   indexed reads (plan PR 5, part 5c), and the key changes of the store's signer, which is
+//!   the platform's and signs every chain (plan PR 7). Each is listed at its method. It never
+//!   answers one of those from the default chain;
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
 //!
@@ -35,7 +36,8 @@
 //!
 //! [`NoticeOutbox`] still reaches the store as it is: the outbox gets its tenant in plan
 //! PR 12. The pending records of a tenant other than the default are refused: a pending row
-//! has no chain yet, so its record would go to the default chain (plan PR 5, part 5b). Every
+//! names no chain, so its record would go to the default chain (owed: it needs a schema
+//! change, see the plan's PR 5). Every
 //! method is forwarded, the provided ones too, so that a store that overrides one keeps its
 //! own answer (`tests::every_trait_method_is_forwarded`).
 
@@ -628,7 +630,8 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<String, AuditError> {
-        // The store's signer is the platform's; a tenant's own key is plan PR 7.
+        // The store's signer is the platform's and signs every chain: a tenant's handle must
+        // not change it. A tenant's own key, and the changes of it, are plan PR 7.
         self.default_only("a change of the checkpoint signer")?;
         self.inner.set_checkpoint_signer(signer)
     }
@@ -678,8 +681,10 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {
-        self.default_only("the signing keys of the log")?;
-        self.inner.signing_kids()
+        match self.other_chain() {
+            None => self.inner.signing_kids(),
+            Some(t) => self.inner.chain_signing_kids(t),
+        }
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
@@ -690,14 +695,17 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
-        self.default_only("the checkpoint timer")?;
-        self.inner.checkpoint_if_new(now)
+        match self.other_chain() {
+            None => self.inner.checkpoint_if_new(now),
+            Some(t) => self.inner.chain_checkpoint_if_new(t, now),
+        }
     }
 
     fn settle_checkpoints(&self) -> Result<(), AuditError> {
-        // The signer serves the default chain only (plan PR 5, part 5b).
-        self.default_only("the checkpoint signer")?;
-        self.inner.settle_checkpoints()
+        match self.other_chain() {
+            None => self.inner.settle_checkpoints(),
+            Some(t) => self.inner.chain_settle_checkpoints(t),
+        }
     }
 
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
@@ -708,13 +716,17 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 
     fn checkpoints_before(&self, before: u64, limit: usize) -> Result<Vec<Checkpoint>, AuditError> {
-        self.default_only("the checkpoint listing")?;
-        self.inner.checkpoints_before(before, limit)
+        match self.other_chain() {
+            None => self.inner.checkpoints_before(before, limit),
+            Some(t) => self.inner.chain_checkpoints_before(t, before, limit),
+        }
     }
 
     fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
-        self.default_only("the checkpoint covering a seq")?;
-        self.inner.checkpoint_covering(seq)
+        match self.other_chain() {
+            None => self.inner.checkpoint_covering(seq),
+            Some(t) => self.inner.chain_checkpoint_covering(t, seq),
+        }
     }
 
     fn verify_chain_signed(&self, keys: &CheckpointKeys) -> Result<SignedVerifyReport, AuditError> {

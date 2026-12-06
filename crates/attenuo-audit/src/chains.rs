@@ -12,6 +12,8 @@
 //! What a tenant's chain is bound to (its genesis, the `tenant` field of its records, the
 //! version 2 checkpoints) is in [`crate::chain`].
 
+use std::collections::BTreeSet;
+
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
@@ -116,6 +118,83 @@ pub trait AuditChainsIn: Send + Sync {
         from: u64,
         to: u64,
     ) -> Result<Vec<Checkpoint>, AuditError>;
+
+    /// The timer's checkpoint of the chain of `tenant`: [`chain_checkpoint_signed`] at `now`
+    /// when the head is past the chain's newest checkpoint, `None` otherwise (an empty chain
+    /// included), as [`AuditLog::checkpoint_if_new`](crate::AuditLog::checkpoint_if_new) for
+    /// the default chain.
+    ///
+    /// # Errors
+    ///
+    /// As [`chain_checkpoint_signed`](Self::chain_checkpoint_signed).
+    ///
+    /// [`chain_checkpoint_signed`]: Self::chain_checkpoint_signed
+    fn chain_checkpoint_if_new(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<Option<Checkpoint>, AuditError>;
+
+    /// Ask the store's signer for every checkpoint the chain of `tenant` owes now and wait for
+    /// the pass that serves it, at most [`SIGNING_BUDGET`](crate::SIGNING_BUDGET), as
+    /// [`AuditLog::settle_checkpoints`](crate::AuditLog::settle_checkpoints) for the default
+    /// chain. `Ok` for a store that signs no checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// The signer's error for this chain, a timeout, or a store fault;
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_settle_checkpoints(&self, tenant: &TenantId) -> Result<(), AuditError>;
+
+    /// Up to `limit` checkpoints of the chain of `tenant` with `seq < before`, newest first,
+    /// as [`AuditLog::checkpoints_before`](crate::AuditLog::checkpoints_before).
+    ///
+    /// # Errors
+    ///
+    /// A store fault; [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_checkpoints_before(
+        &self,
+        tenant: &TenantId,
+        before: u64,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, AuditError>;
+
+    /// The first checkpoint of the chain of `tenant` at or after `seq`, as
+    /// [`AuditLog::checkpoint_covering`](crate::AuditLog::checkpoint_covering).
+    ///
+    /// # Errors
+    ///
+    /// A store fault; [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_checkpoint_covering(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+    ) -> Result<Option<Checkpoint>, AuditError>;
+
+    /// The `kid`s that signed a checkpoint of the chain of `tenant`, as
+    /// [`AuditLog::signing_kids`](crate::AuditLog::signing_kids) for the default chain (a
+    /// tenant's chain has no anchors yet). On Postgres only the checkpoints that verify under
+    /// a key the handle trusts.
+    ///
+    /// # Errors
+    ///
+    /// A store fault; [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_signing_kids(&self, tenant: &TenantId) -> Result<BTreeSet<String>, AuditError>;
+
+    /// The timer's checkpoints of every tenant's chain at once: a checkpoint of the head, at
+    /// `now`, of each chain whose head is past its newest checkpoint, asked of the store's
+    /// signer together and waited for at most [`SIGNING_BUDGET`](crate::SIGNING_BUDGET).
+    /// The signer serves them in turn, a few chains a pass, so a chain waits at most one
+    /// round of passes. The number of chains whose head was checkpointed (0 when none moved).
+    /// The default chain is not among them: its timer is
+    /// [`AuditLog::checkpoint_if_new`](crate::AuditLog::checkpoint_if_new).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::NoCheckpointSigner`] when a chain moved and the store has no signer; the
+    /// error of the first chain (in tenant order) whose pass failed, a timeout, or a store
+    /// fault. The chains served before the error keep their checkpoints.
+    fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
 }
 
 /// The chain of `tenant`, a tenant other than the default.

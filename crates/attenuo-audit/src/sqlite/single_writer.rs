@@ -41,10 +41,13 @@
 //! forgotten. An entry hash covers the seq, the previous hash and the record, so a row of
 //! another writer cannot match an unsettled batch's last link by chance.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use attenuo_core::TenantId;
 
 use super::latch_marker::{self, MarkerState, MarkerThread, SingleWriterMarker};
 use crate::error::AuditError;
@@ -84,6 +87,13 @@ struct Unsettled {
 struct State {
     /// The head this store wrote last; `None` while the latch is off.
     head: Option<Link>,
+    /// The head of each tenant's chain this store wrote last, or found when it opened
+    /// (ADR-0039 section 6; plan PR 5, part 5b). A chain not listed had no row then: its head
+    /// is its genesis at seq 0.
+    tenants: BTreeMap<TenantId, Link>,
+    /// The unsettled batches of the tenants' chains, as [`State::unsettled`] for the default
+    /// chain.
+    tenant_unsettled: Vec<(TenantId, Unsettled)>,
     /// The database file, where the marker goes when the latch closes; `None` in memory.
     file: Option<PathBuf>,
     /// Batches whose commit had an unknown outcome since the last commit that succeeded.
@@ -130,14 +140,28 @@ impl SingleWriter {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Turn the latch on, remembering `head` as this store's own; a latch closes writes its
-    /// marker into `file`.
+    /// Tests: [`enable_with`](Self::enable_with) with no tenant chain.
+    #[cfg(test)]
     pub(super) fn enable(&self, head: Link, file: Option<PathBuf>) {
+        self.enable_with(head, BTreeMap::new(), file);
+    }
+
+    /// Turn the latch on, remembering `head` as this store's own and the head of each tenant's
+    /// chain in `tenants` (as the file holds them when the server opens it); a latch closes
+    /// writes its marker into `file`.
+    pub(super) fn enable_with(
+        &self,
+        head: Link,
+        tenants: BTreeMap<TenantId, Link>,
+        file: Option<PathBuf>,
+    ) {
         let mut s = self.state();
         if s.latched.is_none() {
             s.head = Some(head);
+            s.tenants = tenants;
             s.file = file;
             s.unsettled.clear();
+            s.tenant_unsettled.clear();
         }
     }
 
@@ -257,6 +281,58 @@ impl SingleWriter {
             s.unsettled.clear();
             return Ok(());
         }
+        self.close(s, None, head, found)
+    }
+
+    /// [`check`](Self::check) for the chain of `tenant` (not the default): the head found in
+    /// a write transaction is the one this store wrote last on that chain, or the chain's
+    /// genesis at seq 0 when this store never saw a row of it.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SingleWriterLatched`] when the latch is closed, now or before.
+    pub(super) fn check_chain(
+        &self,
+        tenant: &TenantId,
+        found: (u64, &str),
+    ) -> Result<(), AuditError> {
+        let mut s = self.state();
+        if let Some(l) = s.latched {
+            return Err(l.error());
+        }
+        if s.head.is_none() {
+            return Ok(());
+        }
+        let head = s
+            .tenants
+            .get(tenant)
+            .cloned()
+            .unwrap_or_else(|| (0, crate::chain::genesis_v2(tenant.as_str())));
+        if head.0 == found.0 && head.1 == found.1 {
+            return Ok(());
+        }
+        let ours = s
+            .tenant_unsettled
+            .iter()
+            .any(|(t, u)| t == tenant && u.from == head && u.to.0 == found.0 && u.to.1 == found.1);
+        if ours {
+            s.tenants
+                .insert(tenant.clone(), (found.0, found.1.to_string()));
+            s.tenant_unsettled.retain(|(t, _)| t != tenant);
+            return Ok(());
+        }
+        self.close(s, Some(tenant.clone()), head, found)
+    }
+
+    /// Close the latch: `head` was expected on `chain` (`None`: the default chain), `found`
+    /// is what the store holds.
+    fn close(
+        &self,
+        mut s: MutexGuard<'_, State>,
+        chain: Option<TenantId>,
+        head: Link,
+        found: (u64, &str),
+    ) -> Result<(), AuditError> {
         let latch = SingleWriterLatch {
             expected: head.0,
             found: found.0,
@@ -271,6 +347,7 @@ impl SingleWriter {
                 found_seq: found.0,
                 found_hash: found.1.to_string(),
                 at: super::fmt_time(time::OffsetDateTime::now_utc()).unwrap_or_default(),
+                chain: chain.as_ref().map(|t| t.as_str().to_string()),
             };
             match latch_marker::persist(file.clone(), marker.clone(), &self.marker_state) {
                 Some(t) => *self.marker.lock().unwrap_or_else(PoisonError::into_inner) = Some(t),
@@ -285,6 +362,7 @@ impl SingleWriter {
         tracing::error!(
             expected = latch.expected,
             found = latch.found,
+            chain = chain.as_ref().map_or("default", |t| t.as_str()),
             "attenuo-audit: the audit log's head is not the one this server wrote last: \
              another process wrote to the audit database. This server appends nothing more, \
              so every decision that needs an audit record is denied, also after a restart. \
@@ -311,6 +389,24 @@ impl SingleWriter {
         let mut s = self.state();
         if s.head.is_some() && s.latched.is_none() {
             s.unsettled.push(Unsettled { from, to });
+        }
+    }
+
+    /// [`committed`](Self::committed) for the chain of `tenant`.
+    pub(super) fn committed_chain(&self, tenant: &TenantId, to: Link) {
+        let mut s = self.state();
+        if s.head.is_some() && s.latched.is_none() {
+            s.tenants.insert(tenant.clone(), to);
+            s.tenant_unsettled.retain(|(t, _)| t != tenant);
+        }
+    }
+
+    /// [`unsettled`](Self::unsettled) for the chain of `tenant`.
+    pub(super) fn unsettled_chain(&self, tenant: &TenantId, from: Link, to: Link) {
+        let mut s = self.state();
+        if s.head.is_some() && s.latched.is_none() {
+            s.tenant_unsettled
+                .push((tenant.clone(), Unsettled { from, to }));
         }
     }
 

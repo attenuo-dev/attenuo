@@ -227,6 +227,7 @@ macro_rules! with_cases {
             // One audit chain per tenant (multi-tenancy plan PR 5, part 5a).
             chains_each_tenant_has_its_own_chain => cases::chains::each_tenant_has_its_own_chain, [];
             chains_tenant_checkpoints_name_their_chain => cases::chains::tenant_checkpoints_name_their_chain, [SignedLog];
+            chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).

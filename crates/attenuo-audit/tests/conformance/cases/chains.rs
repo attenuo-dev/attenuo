@@ -209,3 +209,126 @@ pub fn tenant_checkpoints_name_their_chain(f: &dyn Factory) {
     assert!(report.ok, "{name}: {report:?}");
     assert_eq!(report.unsigned_tail, 1, "{name}");
 }
+
+/// The signer per chain (multi-tenancy plan PR 5, part 5b): a tenant's chain gets its boundary
+/// checkpoints when a caller settles it, the timer's checkpoint of its head when it moved (one
+/// chain, or every chain at once), and its checkpoint reads, each on its own chain only. The default tenant is refused here, and
+/// the default chain and another tenant's chain get none of these checkpoints.
+pub fn tenant_chains_are_signed_on_their_own(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 4);
+    let log = db.raw_audit();
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let name = f.name();
+    let kid = issuer.key_id();
+
+    for i in 0..5 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    let boundary = log.chain_checkpoint_covering(&a, 1).unwrap().unwrap();
+    assert_eq!(boundary.seq, 4, "{name}: the boundary of A");
+    assert_eq!(boundary.tenant.as_deref(), Some("chain-a"), "{name}");
+    assert_eq!(
+        boundary.head_hash,
+        log.chain_range(&a, 4, 1).unwrap()[0].entry_hash,
+        "{name}"
+    );
+
+    // The timer: A's head moved past its newest checkpoint, B never moved, C has one entry.
+    let c = tenant("chain-c");
+    let c1 = log.chain_append(&c, record(9), PLAIN).unwrap();
+    assert_eq!(
+        log.chains_checkpoint_if_new(now()).unwrap(),
+        2,
+        "{name}: A and C"
+    );
+    let head = log.chain_checkpoint_covering(&a, 5).unwrap().unwrap();
+    assert_eq!(head.seq, 5, "{name}");
+    let c_head = log.chain_checkpoint_covering(&c, 1).unwrap().unwrap();
+    assert_eq!(
+        (c_head.seq, c_head.head_hash.clone()),
+        (1, c1.entry_hash),
+        "{name}"
+    );
+    assert_eq!(log.chains_checkpoint_if_new(now()).unwrap(), 0, "{name}");
+    assert_eq!(
+        log.chain_checkpoint_if_new(&a, now()).unwrap(),
+        None,
+        "{name}"
+    );
+    assert_eq!(
+        log.chain_checkpoint_if_new(&b, now()).unwrap(),
+        None,
+        "{name}"
+    );
+    log.chain_append(&a, record(6), PLAIN).unwrap();
+    let six = log.chain_checkpoint_if_new(&a, now()).unwrap().unwrap();
+    assert_eq!(six.seq, 6, "{name}");
+    log.chain_settle_checkpoints(&b).unwrap();
+
+    assert_eq!(
+        log.chain_checkpoints_before(&a, u64::MAX, 10).unwrap(),
+        vec![six.clone(), head.clone(), boundary.clone()],
+        "{name}: newest first"
+    );
+    assert_eq!(
+        log.chain_checkpoints_before(&a, 5, 10).unwrap(),
+        vec![boundary.clone()],
+        "{name}"
+    );
+    assert_eq!(
+        log.chain_checkpoint_covering(&a, 5).unwrap(),
+        Some(head.clone()),
+        "{name}"
+    );
+    assert_eq!(
+        log.chain_checkpoint_covering(&a, 7).unwrap(),
+        None,
+        "{name}"
+    );
+    assert!(log
+        .chain_checkpoints_before(&b, u64::MAX, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        log.chain_checkpoint_covering(&b, 0).unwrap(),
+        None,
+        "{name}"
+    );
+    assert!(
+        log.checkpoints_before(u64::MAX, 10).unwrap().is_empty(),
+        "{name}"
+    );
+
+    assert_eq!(
+        log.chain_signing_kids(&a)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![kid.clone()],
+        "{name}"
+    );
+    assert!(log.chain_signing_kids(&b).unwrap().is_empty(), "{name}");
+    // The store's own answer covers every chain its signer signed: a key reload must not
+    // drop a key a tenant's checkpoint needs.
+    assert!(log.signing_kids().unwrap().contains(&kid), "{name}");
+
+    let report = log.chain_verify_signed(&a, &keys(&issuer)).unwrap();
+    assert!(report.ok, "{name}: {report:?}");
+    assert_eq!((report.checkpoints, report.unsigned_tail), (3, 0), "{name}");
+
+    let default = TenantId::default_tenant();
+    for err in [
+        log.chain_checkpoint_if_new(&default, now()).unwrap_err(),
+        log.chain_settle_checkpoints(&default).unwrap_err(),
+        log.chain_checkpoints_before(&default, u64::MAX, 1)
+            .unwrap_err(),
+        log.chain_checkpoint_covering(&default, 0).unwrap_err(),
+        log.chain_signing_kids(&default).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, AuditError::ChainNotServed(_)),
+            "{name}: {err:?}"
+        );
+    }
+}

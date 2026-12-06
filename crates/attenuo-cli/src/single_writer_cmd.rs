@@ -88,6 +88,7 @@ fn report_json(r: &SingleWriterReport) -> Value {
             "found_seq": m.found_seq,
             "found_hash": esc(&m.found_hash),
             "at": esc(&m.at),
+            "chain": m.chain.as_deref().map(esc),
         })),
         "unreadable_marker": r.unreadable_marker.as_deref().map(esc),
         "head_seq": r.head.as_ref().map(|h| h.0),
@@ -124,6 +125,9 @@ fn report_lines(r: &SingleWriterReport) -> Vec<String> {
     } else if let Some(m) = &r.marker {
         lines.push(format!("{path}: LATCHED (single writer)"));
         lines.push(format!("latched at:      {}", esc(&m.at)));
+        if let Some(chain) = &m.chain {
+            lines.push(format!("chain:           tenant `{}`", esc(chain)));
+        }
         lines.push(format!(
             "server's head:   seq {} ({})",
             m.expected_seq,

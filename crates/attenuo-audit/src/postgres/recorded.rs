@@ -31,7 +31,11 @@
 //!
 //! **Tenants.** A unit is begun for one tenant, and every write of it runs the lease store's
 //! code for that tenant (ADR-0039 section 7): it reads and changes that tenant's rows only.
-//! The records go to the one chain of the store (a chain per tenant is plan PR 5).
+//! Its records go to that tenant's chain (ADR-0039 section 6; plan PR 5, part 5b): the
+//! default tenant's to the store's log, as before; another tenant's to its own chain, in the
+//! same transaction, which row-level security lets reach that tenant's rows only. Such a unit
+//! drains no pending records (they are the default chain's), and at its chain's bound it waits
+//! for a signer pass that served that chain.
 
 use std::cell::RefCell;
 use std::sync::RwLockReadGuard;
@@ -43,6 +47,7 @@ use time::OffsetDateTime;
 
 use super::log::{PgChainTx, PostgresAudit};
 use super::pool::{Deadline, Pooled};
+use super::tenant_chain::PgTenantTx;
 use super::{retryable, Connector, End, PostgresLeaseStore, Tx, Writer, MAX_RETRIES};
 use crate::approval::{Approval, ApprovalTake, Approver, Holder};
 use crate::budget::{ChargeOutcome, HopLimit};
@@ -205,10 +210,12 @@ impl<'a> ClusterChange<'a> {
     }
 }
 
-/// The records a unit chained.
+/// The records a unit chained, and the tenant whose chain they went to (`None`: the default
+/// chain).
 struct Chained {
     drained: Vec<AuditEntry>,
     appended: chain_engine::Appended,
+    tenant: Option<TenantId>,
 }
 
 /// A unit of [`PostgresAudit`] (see the module docs).
@@ -413,6 +420,7 @@ impl<'a> PgUnit<'a> {
         let inner: &'a super::log::Inner = &self.audit.inner;
         let every = inner.every();
         let deadline = Instant::now() + signer_wait(self.store().io_timeout());
+        let other = self.tenant.clone().filter(|t| !t.is_default());
         loop {
             st.gate = Some(
                 inner
@@ -426,6 +434,26 @@ impl<'a> PgUnit<'a> {
             )?;
             let batch = std::mem::take(&mut records);
             let out = self.on_tx(st, |tx| {
+                if let Some(t) = &other {
+                    // The tenant's own chain, in the unit's transaction of that tenant.
+                    let chain = crate::chain::ChainRef::of(t);
+                    let Some(mut ctx) = PgTenantTx::new(tx, &chain, &inner.trust, true) else {
+                        return Err(AuditError::ChainNotServed("not a tenant chain".into()));
+                    };
+                    let head = ctx.head_link()?;
+                    inner.signer.check_head_chain(t, (head.0, &head.1))?;
+                    let batch = batch
+                        .into_iter()
+                        .map(|r| crate::chains::stamped(&chain, r))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
+                        .map_err(|(e, _)| e)?;
+                    if !appended.rest.is_empty() {
+                        return Ok(Err(appended));
+                    }
+                    ctx.flush()?;
+                    return Ok(Ok((super::pending::Drained::default(), appended)));
+                }
                 let mut ctx = PgChainTx::new(tx, true, &inner.trust);
                 let head = ctx.head_link()?;
                 inner.signer.check_head(&head)?;
@@ -445,6 +473,7 @@ impl<'a> PgUnit<'a> {
                     st.chained = Some(Chained {
                         drained: drained.entries,
                         appended,
+                        tenant: other.clone(),
                     });
                     return Ok(entries);
                 }
@@ -459,7 +488,14 @@ impl<'a> PgUnit<'a> {
                         .collect();
                     self.batch(st, &format!("ROLLBACK TO SAVEPOINT {CHAIN}"))?;
                     st.gate = None;
-                    self.audit.request_pass(deadline, None)?;
+                    match &other {
+                        Some(t) => self.audit.request_chains_pass(
+                            std::slice::from_ref(t),
+                            deadline,
+                            None,
+                        )?,
+                        None => self.audit.request_pass(deadline, None)?,
+                    }
                 }
                 Err(e) => {
                     st.broken = Some(format!("its records could not be chained: {e}"));
@@ -685,14 +721,6 @@ impl ChangeUnit for PgUnit<'_> {
         if records.is_empty() {
             return Ok(Vec::new());
         }
-        // A unit of a tenant other than the default would chain its records into the
-        // default chain: refused until a unit moves its tenant's head (plan PR 5, part 5b).
-        if let Some(t) = self.tenant.as_ref().filter(|t| !t.is_default()) {
-            return Err(crate::chains::not_served(
-                t,
-                "a change unit's records (they would go to the default chain)",
-            ));
-        }
         self.ensure_begun(st)?;
         self.chain_records(st, records, opts)
     }
@@ -751,7 +779,7 @@ impl ChangeUnit for PgUnit<'_> {
             Ok(Ok(())) => {
                 drop(conn);
                 if let Some(c) = &chained {
-                    inner.after_commit(&c.drained, &c.appended);
+                    self.after_commit(c);
                 }
                 return Ok(());
             }
@@ -786,16 +814,20 @@ impl ChangeUnit for PgUnit<'_> {
             .collect();
         #[cfg(any(test, feature = "testing"))]
         super::log::take_hook(&inner.hooks.before_lookup);
+        let lookup = |last: &[AuditEntry]| match &c.tenant {
+            Some(t) => self.audit.lookup_tenant(t, last),
+            None => inner.lookup(last),
+        };
         #[cfg(any(test, feature = "testing"))]
         let found = match fault {
             Some((_, false)) => Err(AuditError::Storage("the lookup failed (test hook)".into())),
-            _ => inner.lookup(&last),
+            _ => lookup(&last),
         };
         #[cfg(not(any(test, feature = "testing")))]
-        let found = inner.lookup(&last);
+        let found = lookup(&last);
         let outcome = chain_engine::settle_commit(&last, server_rolled_back, found);
         if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
-            inner.after_commit(&c.drained, &c.appended);
+            self.after_commit(&c);
         }
         let applied = !matches!(outcome, chain_engine::Outcome::Absent);
         Err(ChangeFailed {
@@ -812,6 +844,16 @@ impl ChangeUnit for PgUnit<'_> {
         ChangeFailed {
             error,
             applied: false,
+        }
+    }
+}
+
+impl PgUnit<'_> {
+    /// After the commit: the records' head handed to the signer of their chain.
+    fn after_commit(&self, c: &Chained) {
+        match &c.tenant {
+            Some(t) => self.audit.after_commit_tenant(t, &c.appended),
+            None => self.audit.inner.after_commit(&c.drained, &c.appended),
         }
     }
 }

@@ -65,7 +65,7 @@ pub(super) fn issuer() -> attenuo_token::Issuer {
 
 /// Wait for the signer's pass over what the log owes now (ADR-0037 section 6: checkpoints are
 /// signed after the commit, by the signer's thread).
-fn settle(log: &SqliteAudit) {
+pub(super) fn settle(log: &SqliteAudit) {
     log.settle_checkpoints().unwrap();
 }
 
@@ -1577,7 +1577,7 @@ fn a_swapped_checkpoint_signer_signs_from_then_on() {
 
 /// An external signer (ADR-0035) for the tests below: an in-memory Ed25519 key that can be
 /// switched to fail, or to answer with another key's signature.
-struct SwitchSigner {
+pub(super) struct SwitchSigner {
     key: ring::signature::Ed25519KeyPair,
     other: ring::signature::Ed25519KeyPair,
     mode: Mutex<SwitchMode>,
@@ -1586,7 +1586,7 @@ struct SwitchSigner {
 }
 
 #[derive(Clone, Copy)]
-enum SwitchMode {
+pub(super) enum SwitchMode {
     Good,
     Down,
     OtherKey,
@@ -1596,7 +1596,7 @@ enum SwitchMode {
 }
 
 impl SwitchSigner {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         let pair = || {
             let rng = ring::rand::SystemRandom::new();
             let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -1610,7 +1610,7 @@ impl SwitchSigner {
         })
     }
 
-    fn set(&self, mode: SwitchMode) {
+    pub(super) fn set(&self, mode: SwitchMode) {
         *self.mode.lock().unwrap() = mode;
     }
 }
@@ -1703,7 +1703,7 @@ fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
 }
 
 /// The issuer of a [`SwitchSigner`], and a log checkpointed every `every` by it.
-fn switched_log(every: u64) -> (Arc<SwitchSigner>, attenuo_token::Issuer, SqliteAudit) {
+pub(super) fn switched_log(every: u64) -> (Arc<SwitchSigner>, attenuo_token::Issuer, SqliteAudit) {
     let (switch, external) = switched_issuer();
     let log = SqliteAudit::open_in_memory()
         .unwrap()
@@ -1711,7 +1711,7 @@ fn switched_log(every: u64) -> (Arc<SwitchSigner>, attenuo_token::Issuer, Sqlite
     (switch, external, log)
 }
 
-fn switched_issuer() -> (Arc<SwitchSigner>, attenuo_token::Issuer) {
+pub(super) fn switched_issuer() -> (Arc<SwitchSigner>, attenuo_token::Issuer) {
     let switch = SwitchSigner::new();
     let external = attenuo_token::Issuer::with_external_signer(
         attenuo_token::IssuerConfig {
