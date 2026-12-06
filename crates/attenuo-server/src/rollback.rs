@@ -10,7 +10,9 @@
 //! - **The full check** ([`FullCheck`]) compares the database with the reference kept outside
 //!   it: the newest checkpoint the sink acknowledged, read back from the sink
 //!   ([`crate::sink::reference`]), the deliveries the database records, and the export
-//!   cursors. It runs at start (a failure refuses the start), at each takeover (a failure
+//!   cursors. It does so for the default chain, then for each tenant's chain, each read
+//!   from that chain's own place in the sink and compared with that chain's rows (plan PR 5,
+//!   part 5c), so one chain rolled back while the others stay is found. It runs at start (a failure refuses the start), at each takeover (a failure
 //!   refuses it) and before the lease uses a connection it opened again or one that found a
 //!   new timeline (a failure stops the node renewing).
 //!
@@ -28,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use attenuo_audit::postgres::{judge_reference, judge_within, Reference};
 use attenuo_audit::{
-    CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
+    ChainRef, CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
     RollbackVerdict,
 };
 use serde_json::{json, Value};
@@ -268,28 +270,53 @@ impl FullCheck {
         out
     }
 
+    /// The default chain's check, then each tenant chain's (plan PR 5, part 5c): a chain
+    /// rolled back while the others stay is found. Answers the default chain's reference seq.
     fn judge(&self) -> Result<Option<u64>, RollbackVerdict> {
-        let hint = self.audit.delivered_through().map_err(|e| {
+        let seq = self.judge_chain(&ChainRef::default_chain())?;
+        let tenants = self.audit.tenant_chains().map_err(|e| {
+            RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
+        })?;
+        for t in tenants {
+            let chain = ChainRef::of(&t);
+            self.judge_chain(&chain).map_err(|v| {
+                let named = |why: String| format!("the chain of tenant `{t}`: {why}");
+                match v {
+                    RollbackVerdict::Rollback(why) => RollbackVerdict::Rollback(named(why)),
+                    RollbackVerdict::Unavailable(why) => RollbackVerdict::Unavailable(named(why)),
+                }
+            })?;
+        }
+        Ok(seq)
+    }
+
+    /// The check of one chain: the newest checkpoint of that chain in the sink, read from the
+    /// chain's own place there, against that chain's rows, checkpoints, anchor and deliveries.
+    fn judge_chain(&self, chain: &ChainRef) -> Result<Option<u64>, RollbackVerdict> {
+        let tenant = chain.tenant().map(attenuo_core::TenantId::as_str);
+        let hint = self.audit.delivered_through_in(chain).map_err(|e| {
             RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
         })?;
+        let view_of = |seq: Option<u64>| {
+            self.audit.rollback_view_in(chain, seq).map_err(|e| {
+                RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
+            })
+        };
         let read: Result<Option<Reference>, String> = match &self.reference {
             // None attested: only what the database holds is checked.
             None if !self.required => {
-                let view = self.audit.rollback_view(None).map_err(|e| {
-                    RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
-                })?;
-                judge_within(&view)?;
+                judge_within(&view_of(None)?)?;
                 return Ok(None);
             }
             None => {
                 Err("no [audit.sink] can be read back (S3, or a webhook with reference_url)".into())
             }
-            Some(r) => r.newest(hint.unwrap_or(0)).and_then(|shipped| {
+            Some(r) => r.newest_in(tenant, hint.unwrap_or(0)).and_then(|shipped| {
                 shipped
                     .map(|s| {
                         // Whoever can write to the sink cannot make a reference: it must
-                        // verify under a key this node trusts.
-                        self.keys.verify(&s.checkpoint).map_err(|why| {
+                        // verify under a key this node trusts, as a checkpoint of this chain.
+                        self.keys.verify_in(chain, &s.checkpoint).map_err(|why| {
                             format!(
                                 "the newest checkpoint in the sink (seq {}) does not verify \
                                  under a key this node trusts: {why}",
@@ -306,9 +333,7 @@ impl FullCheck {
             }),
         };
         let seq = read.as_ref().ok().and_then(|r| r.as_ref().map(|r| r.seq));
-        let view = self.audit.rollback_view(seq).map_err(|e| {
-            RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
-        })?;
+        let view = view_of(seq)?;
         judge_reference(
             &view,
             read.as_ref().map(Option::as_ref).map_err(String::as_str),

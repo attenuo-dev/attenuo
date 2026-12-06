@@ -764,13 +764,22 @@ fn the_owner_repairs_with_the_trigger_disabled_in_one_transaction() {
         "42501",
         "session_replication_role",
     );
+    // Row-level security holds the owner too (schema 15): with no tenant set, it sees no
+    // pending row, and deletes nothing.
+    owner("DELETE FROM audit_pending WHERE record_id = 'abc'").unwrap();
+    assert_eq!(a.pending_records().unwrap(), 1);
+    // The repair names the row's tenant.
     refused_with(
-        owner("DELETE FROM audit_pending WHERE record_id = 'abc'"),
+        owner(
+            "SET LOCAL attenuo.tenant = 'default'; \
+             DELETE FROM audit_pending WHERE record_id = 'abc'",
+        ),
         "P0001",
         "not in the audit log yet",
     );
     owner(
-        "ALTER TABLE audit_pending DISABLE TRIGGER audit_pending_delete; \
+        "SET LOCAL attenuo.tenant = 'default'; \
+         ALTER TABLE audit_pending DISABLE TRIGGER audit_pending_delete; \
          DELETE FROM audit_pending WHERE record_id = 'abc'; \
          ALTER TABLE audit_pending ENABLE TRIGGER audit_pending_delete",
     )

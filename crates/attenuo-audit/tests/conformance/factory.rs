@@ -679,6 +679,7 @@ fn sqlite_edit(db: &Db, edit: Edit) {
                 c.execute_batch(
                     "DROP TRIGGER IF EXISTS tenant_audit_no_update; \
                      DROP TRIGGER IF EXISTS tenant_audit_no_delete; \
+                     DROP TRIGGER IF EXISTS tenant_audit_delete; \
                      DROP TRIGGER IF EXISTS tenant_checkpoints_no_update;",
                 )?;
                 Ok(())

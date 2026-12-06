@@ -149,7 +149,7 @@ pub trait PendingRecords: Send + Sync {
 
 /// [`PendingRecords`] as a store implements it: each write takes the tenant first and acts
 /// within it, as the lease-store method it wraps does ([`crate::store`]). The pending records
-/// themselves are of the store's one chain (plan PR 5 gives each tenant its own).
+/// themselves are the tenant's: each goes to its tenant's own chain (plan PR 5, part 5c).
 ///
 pub trait PendingRecordsIn: Send + Sync {
     /// [`PendingRecords::revoke_recorded`] within `tenant`.
@@ -207,20 +207,22 @@ pub trait PendingRecordsIn: Send + Sync {
         record: &dyn Fn(&Approval) -> DecisionRecord,
     ) -> Result<Recorded<Approval>, AuditError>;
 
-    /// [`PendingRecords::pending_records`]: the store's chain, the same for every tenant.
+    /// [`PendingRecords::pending_records`] of `tenant`: its pending records, which go to its
+    /// own chain.
     ///
     /// # Errors
     ///
     /// As [`PendingRecords::pending_records`].
-    fn pending_records(&self) -> Result<u64, AuditError>;
+    fn pending_records(&self, tenant: &TenantId) -> Result<u64, AuditError>;
 
-    /// [`PendingRecords::wait_recorded`]: the store's chain, the same for every tenant.
+    /// [`PendingRecords::wait_recorded`] of `tenant`: the record is looked for in its chain.
     ///
     /// # Errors
     ///
     /// As [`PendingRecords::wait_recorded`].
     fn wait_recorded(
         &self,
+        tenant: &TenantId,
         record_id: &str,
         timeout: Duration,
     ) -> Result<Option<AuditEntry>, AuditError>;
@@ -946,7 +948,7 @@ mod default_tenant {
         }
 
         fn pending_records(&self) -> Result<u64, AuditError> {
-            <S as PendingRecordsIn>::pending_records(self)
+            <S as PendingRecordsIn>::pending_records(self, &TenantId::default_tenant())
         }
 
         fn wait_recorded(
@@ -954,7 +956,12 @@ mod default_tenant {
             record_id: &str,
             timeout: Duration,
         ) -> Result<Option<AuditEntry>, AuditError> {
-            <S as PendingRecordsIn>::wait_recorded(self, record_id, timeout)
+            <S as PendingRecordsIn>::wait_recorded(
+                self,
+                &TenantId::default_tenant(),
+                record_id,
+                timeout,
+            )
         }
     }
 }

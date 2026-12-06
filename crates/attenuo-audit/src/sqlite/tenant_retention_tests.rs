@@ -1,0 +1,294 @@
+//! A tenant's prune on SQLite (ADR-0039 section 6, point 13; plan PR 5, part 5c): each guard
+//! of migration 15 refusing what it is there for, per tenant; a version 1 anchor refused for a
+//! tenant's chain and reported by verify; and the prune of one tenant leaving another's rows.
+
+use attenuo_core::TenantId;
+
+use super::log::SqliteAudit;
+use super::signer_tests::{limits, prune_record};
+use super::tests::{checkpoint_keys, issuer, record};
+use crate::chain::ChainRef;
+use crate::chain_engine::PruneTx;
+use crate::chains::AuditChainsIn;
+use crate::checkpoint::Anchor;
+use crate::error::AuditError;
+use crate::pending::ChainOptions;
+use crate::prune::AnchorState;
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+fn exec(log: &SqliteAudit, sql: &str) -> Result<(), String> {
+    log.with_connection(|c| Ok(c.execute_batch(sql)?))
+        .map_err(|e| e.to_string())
+}
+
+fn refused(log: &SqliteAudit, sql: &str, text: &str) {
+    let err = exec(log, sql).expect_err(sql);
+    assert!(err.contains(text), "{sql}: {err}");
+}
+
+fn one(log: &SqliteAudit, sql: &str) -> String {
+    log.with_connection(|c| Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?))
+        .unwrap()
+}
+
+/// A log signing every two entries, with `n` entries on each of `tenants`' chains, settled.
+fn chains(tenants: &[&TenantId], n: i64) -> (attenuo_token::Issuer, SqliteAudit) {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    log.start_checkpoint_signer();
+    for i in 0..n {
+        for t in tenants {
+            log.chain_append(t, record(i), PLAIN).unwrap();
+        }
+    }
+    for t in tenants {
+        log.chain_settle_checkpoints(t).unwrap();
+    }
+    (issuer, log)
+}
+
+/// An anchor row of `tenant` as SQL values, from `fields`.
+fn anchor_row(tenant: &str, fields: &str) -> String {
+    format!("INSERT INTO tenant_audit_anchors VALUES ('{tenant}', {fields})")
+}
+
+/// Each guard of migration 15 refuses what it is there for, and only for its own tenant: an
+/// anchor stored any way but as a prune stores it; a delete above its tenant's anchor (another
+/// tenant's anchor does not cover it); a checkpoint at the boundary; an anchor changed in any
+/// field but `state` and `shipped_at`, moved back from done, or deleted.
+#[test]
+fn the_prune_guards_refuse_each_change_they_are_for() {
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let (_issuer, log) = chains(&[&a, &b], 4);
+    let h = |tenant: &str, seq: u64| {
+        one(
+            &log,
+            &format!(
+                "SELECT entry_hash FROM tenant_audit WHERE tenant = '{tenant}' AND seq = {seq}"
+            ),
+        )
+    };
+    let (a2, a3, a4) = (h("chain-a", 2), h("chain-a", 3), h("chain-a", 4));
+    // Not deleting, or shipped already.
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a2}', 4, '{a4}', NULL, NULL, 'at', 'k', 's', 'done', NULL"),
+        ),
+        "stored as deleting",
+    );
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a2}', 4, '{a4}', NULL, NULL, 'at', 'k', 's', 'deleting', 'x'"),
+        ),
+        "stored as deleting",
+    );
+    // A prune record that is not the tenant's head, or not its row.
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a2}', 3, '{a3}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "prune record is its tenant's head",
+    );
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a2}', 4, '{a3}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "prune record is its tenant's head",
+    );
+    // B's head is not A's prune record, though both are at seq 4.
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!(
+                "2, '{a2}', 4, '{}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL",
+                h("chain-b", 4)
+            ),
+        ),
+        "prune record is its tenant's head",
+    );
+    // A boundary at or past the prune record, or naming a previous anchor there is none of.
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("4, '{a4}', 4, '{a4}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "boundary is past the newest anchor",
+    );
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a2}', 4, '{a4}', 1, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "boundary is past the newest anchor",
+    );
+    // A boundary with no checkpoint (3), or with another hash.
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("3, '{a3}', 4, '{a4}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "a row with a checkpoint",
+    );
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("2, '{a3}', 4, '{a4}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "a row with a checkpoint",
+    );
+    // A real prune of A through 2.
+    let ra = log.chain_retention(&a).unwrap();
+    ra.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !ra.prune_step(100).unwrap().done {}
+    assert_eq!(
+        one(
+            &log,
+            "SELECT group_concat(seq) FROM (SELECT seq FROM tenant_audit WHERE tenant = 'chain-a' ORDER BY seq)"
+        ),
+        "3,4,5"
+    );
+    // Above A's anchor, and any row of B (A's anchor covers none of B's rows).
+    refused(
+        &log,
+        "DELETE FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 3",
+        "not covered by its tenant's prune anchor",
+    );
+    refused(
+        &log,
+        "DELETE FROM tenant_audit WHERE tenant = 'chain-b' AND seq = 1",
+        "not covered by its tenant's prune anchor",
+    );
+    // The checkpoint at the boundary stays; B's checkpoints are not below any anchor of B.
+    refused(
+        &log,
+        "DELETE FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 2",
+        "not below its tenant's prune anchor",
+    );
+    refused(
+        &log,
+        "DELETE FROM tenant_checkpoints WHERE tenant = 'chain-b' AND seq = 2",
+        "not below its tenant's prune anchor",
+    );
+    // The anchor: no other field changes, done stays done, never deleted.
+    for change in [
+        "signature = 'x'",
+        "kid = 'x'",
+        "through_hash = 'x'",
+        "tenant = 'chain-b'",
+        "state = 'deleting'",
+    ] {
+        refused(
+            &log,
+            &format!("UPDATE tenant_audit_anchors SET {change} WHERE tenant = 'chain-a'"),
+            "changes only its state and shipped_at",
+        );
+    }
+    exec(
+        &log,
+        "UPDATE tenant_audit_anchors SET shipped_at = 'then' WHERE tenant = 'chain-a'",
+    )
+    .unwrap();
+    refused(
+        &log,
+        "UPDATE tenant_audit_anchors SET shipped_at = 'later' WHERE tenant = 'chain-a'",
+        "changes only its state and shipped_at",
+    );
+    refused(&log, "DELETE FROM tenant_audit_anchors", "is refused");
+    // A second anchor of A must name the first one.
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_settle_checkpoints(&a).unwrap();
+    let a6 = h("chain-a", 6);
+    refused(
+        &log,
+        &anchor_row(
+            "chain-a",
+            &format!("4, '{a4}', 6, '{a6}', NULL, NULL, 'at', 'k', 's', 'deleting', NULL"),
+        ),
+        "names the newest anchor as the previous one",
+    );
+}
+
+/// An anchor that is not a version 2 anchor of the tenant is refused before it is stored, and
+/// one whose signature is over the version 1 payload (the default chain's) is reported by the
+/// signed verify of the tenant's chain.
+#[test]
+fn a_version_1_anchor_is_refused_and_reported() {
+    let a = t("chain-a");
+    let (issuer, log) = chains(&[&a], 4);
+    let keys = checkpoint_keys(&[&issuer]);
+    let chain = ChainRef::of(&a);
+    // Refused before it is stored, with a store fault from no trigger: the prune's own check.
+    let head = log.chain_head(&a).unwrap().unwrap();
+    let v1 = Anchor::sign(
+        &issuer.detached_signer(),
+        2,
+        &head.entry_hash,
+        4,
+        &head.entry_hash,
+        None,
+        None,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let r = log.with_connection(|c| {
+        let tx = c.unchecked_transaction()?;
+        let mut ttx = super::tenant_chain::TenantTx::new(&tx, &chain).unwrap();
+        Ok(ttx.insert_anchor(&v1, AnchorState::Deleting))
+    });
+    assert!(matches!(r, Ok(Err(AuditError::ChainNotServed(_)))), "{r:?}");
+
+    // A real prune, then its anchor signed again over the version 1 payload.
+    let ra = log.chain_retention(&a).unwrap();
+    let out = ra
+        .prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !ra.prune_step(100).unwrap().done {}
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+    let x = &out.anchor.anchor;
+    let v1 = Anchor::sign(
+        &issuer.detached_signer(),
+        x.through_seq,
+        &x.through_hash,
+        x.prune_seq,
+        &x.prune_entry_hash,
+        x.previous_through_seq,
+        x.archive_sha256.clone(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    exec(
+        &log,
+        &format!(
+            "DROP TRIGGER tenant_audit_anchors_update; \
+             UPDATE tenant_audit_anchors SET signature = '{}', at = '{}' WHERE tenant = 'chain-a'",
+            v1.signature, v1.at
+        ),
+    )
+    .unwrap();
+    let report = log.chain_verify_signed(&a, &keys).unwrap();
+    assert!(!report.ok, "a version 1 anchor verified: {report:?}");
+}

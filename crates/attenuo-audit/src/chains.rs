@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
+use crate::audit_store::AuditRetention;
 use crate::chain::ChainRef;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
@@ -195,6 +196,24 @@ pub trait AuditChainsIn: Send + Sync {
     /// error of the first chain (in tenant order) whose pass failed, a timeout, or a store
     /// fault. The chains served before the error keep their checkpoints.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
+
+    /// Audit retention of the chain of `tenant` (plan PR 5, part 5c): a view of that chain
+    /// that answers every method of [`AuditRetention`] for it alone, as the store answers them
+    /// for the default chain. A prune of the chain writes its prune record into the chain,
+    /// signs its "before" checkpoint and its anchor as version 2 checkpoints and anchors of
+    /// the tenant, deletes only the tenant's rows under the tenant's own anchor, and reads the
+    /// tenant's own live runs; the other chains are not read or changed. The view's
+    /// `write_export` writes the chain's records, its checkpoints and its anchor, as the
+    /// default chain's export does, in the same format.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for the default tenant, and on a store that keeps no
+    /// signed log (the memory store).
+    fn chain_retention<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn AuditRetention + 'a>, AuditError>;
 }
 
 /// The chain of `tenant`, a tenant other than the default.

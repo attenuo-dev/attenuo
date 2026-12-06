@@ -187,6 +187,12 @@ impl SignerState {
         f.trusted = f.trusted.max(seq);
     }
 
+    /// The trusted floor of `tenant`'s chain moves to `seq` (a prune's "before" checkpoint
+    /// over rows it checked), as [`Self::trust`] for the default chain.
+    pub(super) fn trust_chain(&self, tenant: &TenantId, seq: u64) {
+        self.flags().chains.trust(tenant, seq);
+    }
+
     /// Tests: the passes finished.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn passes(&self) -> u64 {
@@ -695,21 +701,41 @@ fn drain_loop(inner: &Inner) {
     }
 }
 
-/// One look of the drain timer: an append of no records when pending records wait.
+/// Most tenants one look of the drain timer lists, in name order; the rest wait for the next.
+const DRAIN_TENANTS: i64 = 1000;
+
+/// One look of the drain timer: for each tenant whose pending records wait (listed in the
+/// platform scope, which reads every tenant's rows and writes none), an append of no records
+/// on that tenant's own chain, in a transaction of that tenant. The first error is returned,
+/// after every tenant was tried.
 fn drain_pass(inner: &Inner) -> Result<(), AuditError> {
-    {
-        let pending = inner.store.read(|tx| {
-            super::get::<bool>(
-                &tx.query_one("SELECT EXISTS (SELECT 1 FROM audit_pending)", &[])?,
-                0,
-            )
-        });
-        match pending {
-            Ok(false) => Ok(()),
-            Ok(true) => inner.drain_now(),
-            Err(e) => Err(e),
+    let tenants: Vec<String> = inner.store.platform_snapshot(|tx| {
+        tx.query(
+            "SELECT DISTINCT tenant FROM audit_pending ORDER BY tenant LIMIT $1",
+            &[&DRAIN_TENANTS],
+        )?
+        .iter()
+        .map(|r| super::get::<String>(r, 0))
+        .collect()
+    })?;
+    let mut first = Ok(());
+    for name in tenants {
+        // `TenantId::parse` refuses the default tenant's name (it is reserved), so it is
+        // matched first.
+        let done = match attenuo_core::TenantId::parse(&name) {
+            _ if name == attenuo_core::tenant::DEFAULT_TENANT => inner.drain_now(),
+            Ok(t) if t.is_default() => inner.drain_now(),
+            Ok(t) => inner.drain_tenant_now(&crate::chain::ChainRef::of(&t), &t),
+            Err(_) => Err(AuditError::Corrupt {
+                seq: 0,
+                detail: "a pending record names no tenant this version accepts".into(),
+            }),
+        };
+        if first.is_ok() {
+            first = done;
         }
     }
+    first
 }
 
 impl Inner {
@@ -988,6 +1014,35 @@ impl Inner {
         Ok(())
     }
 
+    /// [`check_handed_off`](Self::check_handed_off) for the chain of `ctx`'s tenant: each row
+    /// this handle's commits handed over on that chain still holds, or is gone under the
+    /// chain's trusted prune anchor.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
+    /// fault.
+    pub(super) fn check_handed_off_chain(
+        &self,
+        ctx: &mut PgTenantTx<'_, '_>,
+    ) -> Result<(), AuditError> {
+        let handed = self.signer.flags().chains.handed(ctx.tenant);
+        if let Some(seq) = self.signer.latched() {
+            return Err(AuditError::SignerLatched { seq });
+        }
+        let floor = handed
+            .trusted
+            .min(chain_engine::ChainTx::newest_checkpoint_seq(ctx)?);
+        for (seq, hash) in handed.above(floor) {
+            if !chain_row_holds(&self.trust, ctx, seq, &hash)? {
+                return Err(AuditError::SignerLatched {
+                    seq: self.signer.latch(seq),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn row_holds(
         &self,
         ctx: &mut PgChainTx<'_, '_>,
@@ -1006,6 +1061,24 @@ impl Inner {
         Ok(super::trust::trusted_anchor(ctx.tx, &self.trust)?
             .is_some_and(|a| a.anchor.through_seq >= seq))
     }
+}
+
+/// Whether the row of `ctx`'s chain at `seq` holds `hash`, or is gone under the chain's
+/// trusted prune anchor (the prune of another handle deleted it), as `row_holds` for the
+/// default chain.
+fn chain_row_holds(
+    trust: &super::trust::Trust,
+    ctx: &mut PgTenantTx<'_, '_>,
+    seq: u64,
+    hash: &str,
+) -> Result<bool, AuditError> {
+    if let Some(e) = chain_engine::CheckpointTx::entry(ctx, seq)? {
+        return Ok(e.entry_hash == hash);
+    }
+    Ok(
+        super::trust::tenant_trusted_anchor(ctx.tx, trust, ctx.chain)?
+            .is_some_and(|a| a.anchor.through_seq >= seq),
+    )
 }
 
 /// What the tenants' part of a pass did: whether a chain's pass failed, and whether it left
@@ -1104,9 +1177,7 @@ impl Inner {
                 }
                 let floor = handed.trusted.min(ctx.newest_checkpoint_seq()?);
                 for (seq, hash) in handed.above(floor) {
-                    let holds = chain_engine::CheckpointTx::entry(&mut ctx, seq)?
-                        .is_some_and(|e| e.entry_hash == hash);
-                    if !holds {
+                    if !chain_row_holds(&self.trust, &mut ctx, seq, &hash)? {
                         return Err(AuditError::SignerLatched {
                             seq: state.latch(seq),
                         });
@@ -1219,15 +1290,26 @@ impl Inner {
             let Some(mut ctx) = PgTenantTx::new(tx, chain, &self.trust, true) else {
                 return Err(AuditError::ChainNotServed("not a tenant chain".into()));
             };
+            let mut created = Vec::new();
             for cp in signed {
-                chain_engine::store_signed(&mut ctx, cp, &kid)?;
+                let (stored, inserted) = chain_engine::store_signed(&mut ctx, cp, &kid)?;
+                if inserted {
+                    created.push(stored);
+                }
             }
-            Ok(())
+            Ok(created)
         });
         drop(current);
-        stored?;
+        let created = stored?;
         if let Some(newest) = signed.iter().map(|cp| cp.seq).max() {
             self.signer.flags().chains.trust(tenant, newest);
+        }
+        // The hook, after the commit: a tenant's checkpoints are shipped too, each naming its
+        // tenant (plan PR 5, part 5c), so the sink files them under the chain's own prefix.
+        if let Some(hook) = &c.on_created {
+            for cp in &created {
+                run_hook("checkpoint", cp.seq, || hook(cp));
+            }
         }
         Ok(())
     }

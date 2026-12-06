@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 14;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 15;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -504,6 +504,19 @@ const V14: &str = concat!(
     chain_tenant_tables!(row_security)
 );
 
+/// Version 15: keeping and shipping a tenant's chain (ADR-0039 section 6; plan PR 5, part 5c).
+/// `audit_pending` gets its `tenant` and row-level security, its guards follow a record to its
+/// own tenant's chain; the delete and anchor guards of the tenants' chains become the twins of
+/// version 5's (`tenant_prune.sql`), so a tenant's chain is pruned as the default chain is;
+/// `tenant_audit_chain_id_idx`; and `checkpoint_deliveries` gets the `chain` of a delivery.
+/// Catalogue changes and one index: no row is rewritten, and the default chain's rows, triggers
+/// and deliveries are as they were.
+const V15: &str = concat!(
+    include_str!("tenant_prune.sql"),
+    "\n",
+    pending_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -632,6 +645,19 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       unchanged",
         compatible_from: 14,
         sql: V14,
+    },
+    Migration {
+        version: 15,
+        description: "keeping and shipping a tenant's audit chain (ADR-0039 section 6): \
+                      `audit_pending` gets a `tenant` column (every row the default tenant's) \
+                      and row-level security, and its guards hold a pending record to its own \
+                      tenant's chain; the delete and anchor guards of the tenants' chains made \
+                      from the template of the default chain's, so the prune role prunes a \
+                      tenant's chain behind its own anchor; `tenant_audit_chain_id_idx`; \
+                      `checkpoint_deliveries` gets the `chain` of a delivery (NULL for the \
+                      default chain); the default chain unchanged",
+        compatible_from: 15,
+        sql: V15,
     },
 ];
 
@@ -982,7 +1008,7 @@ const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
 /// [`AUDIT_TRIGGERS`]: each a namesake of a version 5 trigger of the default chain, made from
 /// the same template for the tenant tables.
 #[rustfmt::skip]
-const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
+const TENANT_CHAIN_TRIGGERS_14: &[(&str, &str, &str)] = &[
     ("chain_meta_no_change", "chain_meta", "tenant_chain_refuse"),
     ("chain_meta_no_truncate", "chain_meta", "tenant_chain_refuse"),
     ("tenant_audit_heads_start", "tenant_audit_heads", "tenant_audit_head_start"),
@@ -1003,21 +1029,53 @@ const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
     ("tenant_audit_anchors_no_truncate", "tenant_audit_anchors", "tenant_chain_refuse"),
 ];
 
-/// The triggers a schema at `version` has: those of the tenants' chains from version 14 on.
+/// The triggers of the tenants' audit chains from schema 15 on (`tenant_prune.sql`): those of
+/// version 14, with the delete and anchor guards made from the template of the default
+/// chain's.
+#[rustfmt::skip]
+const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("chain_meta_no_change", "chain_meta", "tenant_chain_refuse"),
+    ("chain_meta_no_truncate", "chain_meta", "tenant_chain_refuse"),
+    ("tenant_audit_heads_start", "tenant_audit_heads", "tenant_audit_head_start"),
+    ("tenant_audit_heads_no_delete", "tenant_audit_heads", "tenant_chain_refuse"),
+    ("tenant_audit_heads_no_truncate", "tenant_audit_heads", "tenant_chain_refuse"),
+    ("tenant_audit_heads_forward", "tenant_audit_heads", "tenant_audit_head_grows"),
+    ("tenant_audit_heads_name_the_top", "tenant_audit_heads", "tenant_audit_head_check"),
+    ("tenant_audit_no_update", "tenant_audit", "tenant_chain_refuse"),
+    ("tenant_audit_no_truncate", "tenant_audit", "tenant_chain_refuse"),
+    ("tenant_audit_delete", "tenant_audit", "tenant_audit_delete_guard"),
+    ("tenant_audit_chain", "tenant_audit", "tenant_audit_chain_check"),
+    ("tenant_audit_head_covers", "tenant_audit", "tenant_audit_head_check"),
+    ("tenant_checkpoints_no_update", "tenant_checkpoints", "tenant_chain_refuse"),
+    ("tenant_checkpoints_no_truncate", "tenant_checkpoints", "tenant_chain_refuse"),
+    ("tenant_checkpoints_delete", "tenant_checkpoints", "tenant_checkpoint_delete_guard"),
+    ("tenant_checkpoints_insert", "tenant_checkpoints", "tenant_checkpoint_insert_guard"),
+    ("tenant_audit_anchors_insert", "tenant_audit_anchors", "tenant_audit_anchor_insert_guard"),
+    ("tenant_audit_anchors_no_delete", "tenant_audit_anchors", "tenant_chain_refuse"),
+    ("tenant_audit_anchors_no_truncate", "tenant_audit_anchors", "tenant_chain_refuse"),
+    ("tenant_audit_anchors_update", "tenant_audit_anchors", "tenant_audit_anchor_update_guard"),
+];
+
+/// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
+/// with their prune guards from version 15 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
-    if version >= 14 {
-        all.extend_from_slice(TENANT_CHAIN_TRIGGERS);
+    match version {
+        ..=13 => {}
+        14 => all.extend_from_slice(TENANT_CHAIN_TRIGGERS_14),
+        _ => all.extend_from_slice(TENANT_CHAIN_TRIGGERS),
     }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
-/// version 13, the tables of the tenants' chains from version 14.
+/// version 13, the tables of the tenants' chains from version 14, the pending records from
+/// version 15.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
         13 => super::LEASE_TENANT_TABLES.to_vec(),
+        14 => super::TENANT_TABLES_14.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -1300,7 +1358,8 @@ fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
 /// `checkpoints` and `audit_anchors` and never updates or deletes them (the triggers refuse
 /// it too), moves `audit_head`, and inserts and deletes pending records. Only `attenuo_prune`
 /// marks an anchor done or shipped and deletes audit rows and checkpoints, and only those a
-/// prune anchor covers (the delete triggers).
+/// prune anchor covers (the delete triggers), in the default chain and, from version 15, in
+/// the tenants' chains.
 fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
     if role_exists(tx, "attenuo_runtime")? {
         // The tables of the version the schema is at: a schema stopped short of the last
@@ -1375,6 +1434,23 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              REVOKE UPDATE ON cluster_epoch FROM attenuo_prune;
              GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_prune;"
         ))?;
+        // The tenants' chains, pruned as the default chain is (version 15): the delete
+        // triggers of version 15 hold the role to the rows its tenant's anchor covers.
+        let prunable: bool = get(
+            &tx.query_one(
+                "SELECT to_regprocedure(quote_ident($1) || '.tenant_audit_delete_guard()') \
+                 IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if prunable {
+            tx.batch(
+                "GRANT SELECT ON tenant_audit_heads, tenant_audit_anchors TO attenuo_prune;
+                 GRANT SELECT, DELETE ON tenant_audit, tenant_checkpoints TO attenuo_prune;
+                 GRANT UPDATE (state, shipped_at) ON tenant_audit_anchors TO attenuo_prune;",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1462,19 +1538,35 @@ mod tests {
             ("audit_anchors", "tenant_audit_anchors"),
             ("audit_meta", "chain_meta"),
         ];
-        // Each default function and its tenant twin. In this version no tenant chain is
-        // pruned, so every guard of a delete or an anchor has the one twin that refuses it.
-        const FUNCTIONS: &[(&str, &str)] = &[
-            ("audit_refuse", "tenant_chain_refuse"),
-            ("audit_chain_check", "tenant_audit_chain_check"),
-            ("audit_head_check", "tenant_audit_head_check"),
-            ("audit_head_grows", "tenant_audit_head_grows"),
-            ("checkpoint_insert_guard", "tenant_checkpoint_insert_guard"),
-            ("audit_delete_guard", "tenant_audit_not_pruned"),
-            ("checkpoint_delete_guard", "tenant_audit_not_pruned"),
-            ("audit_anchor_insert_guard", "tenant_audit_not_pruned"),
-            ("audit_anchor_update_guard", "tenant_audit_not_pruned"),
-            ("audit_meta_guard", "tenant_chain_refuse"),
+        // Each default function and its tenant twin, and the migration that makes the twin:
+        // from version 15 every guard of a delete or an anchor has its own twin.
+        const FUNCTIONS: &[(&str, &str, &str)] = &[
+            ("audit_refuse", "tenant_chain_refuse", V14),
+            ("audit_chain_check", "tenant_audit_chain_check", V14),
+            ("audit_head_check", "tenant_audit_head_check", V14),
+            ("audit_head_grows", "tenant_audit_head_grows", V14),
+            (
+                "checkpoint_insert_guard",
+                "tenant_checkpoint_insert_guard",
+                V14,
+            ),
+            ("audit_delete_guard", "tenant_audit_delete_guard", V15),
+            (
+                "checkpoint_delete_guard",
+                "tenant_checkpoint_delete_guard",
+                V15,
+            ),
+            (
+                "audit_anchor_insert_guard",
+                "tenant_audit_anchor_insert_guard",
+                V15,
+            ),
+            (
+                "audit_anchor_update_guard",
+                "tenant_audit_anchor_update_guard",
+                V15,
+            ),
+            ("audit_meta_guard", "tenant_chain_refuse", V14),
         ];
         // Each default trigger and its twins. `audit_head` is one row made by the migration,
         // so no insert reaches it; a tenant's head is made by its chain's first append, and
@@ -1482,7 +1574,7 @@ mod tests {
         const TWINS: &[(&str, &[&str])] = &[
             ("audit_no_update", &["tenant_audit_no_update"]),
             ("audit_no_truncate", &["tenant_audit_no_truncate"]),
-            ("audit_delete", &["tenant_audit_no_delete"]),
+            ("audit_delete", &["tenant_audit_delete"]),
             ("audit_chain", &["tenant_audit_chain"]),
             ("audit_head_covers", &["tenant_audit_head_covers"]),
             ("checkpoints_no_update", &["tenant_checkpoints_no_update"]),
@@ -1490,7 +1582,7 @@ mod tests {
                 "checkpoints_no_truncate",
                 &["tenant_checkpoints_no_truncate"],
             ),
-            ("checkpoints_delete", &["tenant_checkpoints_no_delete"]),
+            ("checkpoints_delete", &["tenant_checkpoints_delete"]),
             ("checkpoints_insert", &["tenant_checkpoints_insert"]),
             (
                 "audit_head_no_insert_delete",
@@ -1505,12 +1597,12 @@ mod tests {
                 "audit_head_names_the_top",
                 &["tenant_audit_heads_name_the_top"],
             ),
-            ("audit_anchors_insert", &["tenant_audit_anchors_no_change"]),
+            ("audit_anchors_insert", &["tenant_audit_anchors_insert"]),
             (
                 "audit_anchors_no_delete",
-                &["tenant_audit_anchors_no_change"],
+                &["tenant_audit_anchors_no_delete"],
             ),
-            ("audit_anchors_update", &["tenant_audit_anchors_no_change"]),
+            ("audit_anchors_update", &["tenant_audit_anchors_update"]),
             (
                 "audit_anchors_no_truncate",
                 &["tenant_audit_anchors_no_truncate"],
@@ -1537,14 +1629,11 @@ mod tests {
             for twin in *twins {
                 let (_, t_table, t_function) = find(TENANT_CHAIN_TRIGGERS, twin);
                 assert_eq!(Some(t_table), twin_of(table), "{name} -> {twin}");
-                if *twin == "tenant_audit_anchors_no_change" {
-                    // One trigger refuses every insert, update and delete of an anchor.
-                    assert_eq!(t_function, "tenant_audit_not_pruned", "{name} -> {twin}");
-                } else if *twin != "tenant_audit_heads_start" {
+                if *twin != "tenant_audit_heads_start" {
                     let want = FUNCTIONS
                         .iter()
-                        .find(|(d, _)| d == function)
-                        .map(|(_, t)| *t)
+                        .find(|(d, _, _)| d == function)
+                        .map(|(_, t, _)| *t)
                         .unwrap_or_else(|| panic!("{function} has no tenant twin"));
                     assert_eq!(t_function, want, "{name} -> {twin}");
                 }
@@ -1558,10 +1647,15 @@ mod tests {
             );
         }
         // Each twin function is in the migration, made once.
-        for (_, twin) in FUNCTIONS {
+        for (_, twin, step) in FUNCTIONS {
             let made = format!("CREATE FUNCTION {twin}(");
-            assert_eq!(V14.matches(&made).count(), 1, "{twin}");
+            assert_eq!(step.matches(&made).count(), 1, "{twin}");
         }
+        // The function version 14 made to refuse every prune is gone.
+        assert!(V15.contains("DROP FUNCTION tenant_audit_not_pruned();"));
+        assert!(TENANT_CHAIN_TRIGGERS
+            .iter()
+            .all(|(_, _, f)| *f != "tenant_audit_not_pruned"));
     }
 
     /// Version 14 makes the tenant chain tables, and enables, forces and makes both policies
@@ -1599,10 +1693,50 @@ mod tests {
         assert_eq!(V14.matches("CREATE POLICY").count(), 2 * want.len());
         let mut all: Vec<&str> = super::super::LEASE_TENANT_TABLES.to_vec();
         all.extend(super::super::CHAIN_TENANT_TABLES);
+        all.extend(super::super::PENDING_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
         assert_eq!(all, tenant_tables);
+    }
+
+    /// Version 15 gives `audit_pending` its tenant and row-level security, and nothing else
+    /// row-level security; it sets the platform scope before any statement, rewrites no
+    /// default trigger but the pending and delivery guards it replaces in place, and builds
+    /// the tenant run index.
+    #[test]
+    fn version_15_covers_the_pending_records_and_nothing_more() {
+        assert_eq!(super::super::PENDING_TENANT_TABLES, ["audit_pending"]);
+        for line in [
+            "ALTER TABLE audit_pending ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';",
+            "ALTER TABLE audit_pending ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE audit_pending FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY tenant_rows ON audit_pending AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "CREATE POLICY platform_read ON audit_pending AS PERMISSIVE FOR SELECT TO PUBLIC ",
+            "CREATE INDEX tenant_audit_chain_id_idx ON tenant_audit (tenant, chain_id, seq);",
+            "ALTER TABLE checkpoint_deliveries ADD COLUMN chain TEXT NULL",
+        ] {
+            assert_eq!(V15.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(V15.matches("ENABLE ROW LEVEL SECURITY").count(), 1);
+        assert_eq!(V15.matches("CREATE POLICY").count(), 2);
+        // The scope is the first statement (the rule for later migrations of version 13).
+        let first = V15
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with("--"))
+            .unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+        // No table is made or rewritten: no `CREATE TABLE`, no column type changed.
+        assert!(!V15.contains("CREATE TABLE"));
+        assert!(!V15.contains("ALTER COLUMN"));
+        assert_eq!(tenant_tables_at(14), super::super::TENANT_TABLES_14);
+        assert_eq!(tenant_tables_at(15), super::super::TENANT_TABLES);
+        // Three refusals of version 14 become five guards (an anchor's insert, update and
+        // delete are now three triggers, as for the default chain).
+        assert_eq!(expected_triggers(14).len() + 2, expected_triggers(15).len());
     }
 
     fn clean_catalogue() -> (Vec<(String, bool, bool)>, Vec<PolicyRow>) {

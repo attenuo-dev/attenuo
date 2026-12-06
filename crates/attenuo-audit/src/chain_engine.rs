@@ -31,7 +31,7 @@ use time::OffsetDateTime;
 
 use crate::chain::ChainRef;
 use crate::checkpoint::{
-    verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
+    verify_with_checkpoints_in, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
 };
 use crate::error::AuditError;
@@ -1015,10 +1015,10 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
     }))
 }
 
-/// [`checked_entry`] for the chain `chain`, whose entries are never pruned in this release: the
-/// entry at `seq` hashes to its `entry_hash`, its record names the chain's tenant
-/// ([`ChainRef::check_record`]), and its `prev_hash` is the entry before's hash, or the chain's
-/// genesis ([`ChainRef::genesis_hash`]) at seq 1.
+/// [`checked_entry`] for the chain `chain`: the entry at `seq` hashes to its `entry_hash`, its
+/// record names the chain's tenant ([`ChainRef::check_record`]), and its `prev_hash` is the
+/// entry before's hash; when that entry is pruned, the head hash of the checkpoint at
+/// `seq - 1`, which a prune keeps; at seq 1, the chain's genesis ([`ChainRef::genesis_hash`]).
 ///
 /// # Errors
 ///
@@ -1042,7 +1042,10 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
     let before = if seq <= 1 {
         Some(chain.genesis_hash())
     } else {
-        tx.entry(seq - 1)?.map(|e| e.entry_hash)
+        match tx.entry(seq - 1)? {
+            Some(e) => Some(e.entry_hash),
+            None => tx.checkpoint_at(seq - 1)?.map(|cp| cp.head_hash),
+        }
     };
     match before {
         Some(h) if h == entry.prev_hash => Ok(entry),
@@ -1052,8 +1055,10 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
 }
 
 /// What the chain of a tenant owes now, read in one transaction, in seq order: its head's seq
-/// and the targets ([`owed_in`] for a chain with no prune, multi-tenancy plan PR 5, part 5b).
+/// and the targets ([`owed_in`] for a tenant's chain, multi-tenancy plan PR 5, parts 5b and 5c).
 ///
+/// 0. [`Owed::PruneRecord`]: the chain's newest anchor's `prune_seq` is past its newest
+///    checkpoint. The entry there must hash to the anchor's `prune_entry_hash`.
 /// 1. [`Owed::Boundary`], with automatic checkpoints (`every` not 0): the largest multiple `m`
 ///    of `every` at or below the head is past the newest checkpoint of this chain. The target
 ///    is `m` when the signer had not seen this chain's head reach `m` yet (`observed`, the head
@@ -1077,8 +1082,25 @@ pub(crate) fn owed_chain_in<T: CheckpointTx + ?Sized>(
     head_request: Option<OffsetDateTime>,
 ) -> Result<(u64, Vec<Target>), AuditError> {
     let (head, _) = tx.head_link()?;
-    let last = tx.newest_checkpoint_seq()?;
+    let mut last = tx.newest_checkpoint_seq()?;
     let mut targets = Vec::new();
+    if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
+        let p = a.anchor.prune_seq;
+        let entry = checked_entry_in(tx, chain, p)?;
+        if entry.entry_hash != a.anchor.prune_entry_hash {
+            return Err(AuditError::Corrupt {
+                seq: p,
+                detail: fault::ANCHOR.into(),
+            });
+        }
+        targets.push(Target {
+            seq: p,
+            head_hash: entry.entry_hash,
+            at: parse_time(&a.anchor.at)?,
+            why: Owed::PruneRecord,
+        });
+        last = p;
+    }
     if every > 0 {
         let m = head - head % every;
         if m > last {
@@ -1610,15 +1632,34 @@ pub(crate) fn prune_sign(
     signer: &attenuo_token::DetachedSigner,
     now: OffsetDateTime,
 ) -> Result<PruneSigned, AuditError> {
+    prune_sign_in(p, signer, &ChainRef::default_chain(), now)
+}
+
+/// [`prune_sign`] for `chain`: for a tenant's chain the "before" checkpoint and the anchor are
+/// version 2, naming the tenant (ADR-0039 section 6).
+///
+/// # Errors
+///
+/// As [`prune_sign`].
+pub(crate) fn prune_sign_in(
+    p: &PrunePrepared,
+    signer: &attenuo_token::DetachedSigner,
+    chain: &ChainRef,
+    now: OffsetDateTime,
+) -> Result<PruneSigned, AuditError> {
     let (before, before_new) = match &p.before {
         Some(cp) => (cp.clone(), false),
         None => {
             let within = signer.within(Instant::now() + SIGNING_BUDGET);
-            (Checkpoint::sign(&within, p.head, &p.head_hash, now)?, true)
+            (
+                Checkpoint::sign_in(&within, chain, p.head, &p.head_hash, now)?,
+                true,
+            )
         }
     };
-    let anchor = Anchor::sign(
+    let anchor = Anchor::sign_in(
         &signer.within(Instant::now() + SIGNING_BUDGET),
+        chain,
         p.through,
         &p.through_hash,
         p.entry.seq,
@@ -1760,6 +1801,33 @@ pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
 ///
 /// A store fault the walk meets.
 pub(crate) fn verify_pruned<I>(
+    entries: impl FnMut(Option<u64>) -> I,
+    checkpoints: &[Checkpoint],
+    anchors: &[StoredAnchor],
+    keys: &CheckpointKeys,
+) -> Result<SignedVerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    verify_pruned_in(
+        &ChainRef::default_chain(),
+        entries,
+        checkpoints,
+        anchors,
+        keys,
+    )
+}
+
+/// [`verify_pruned`] for `chain`: every anchor and checkpoint must also be of the chain's
+/// version and tenant ([`CheckpointKeys::verify_anchor_in`], [`CheckpointKeys::verify_in`]),
+/// so a version 1 anchor never stands for a tenant's chain, and every walked record must name
+/// the chain's tenant.
+///
+/// # Errors
+///
+/// As [`verify_pruned`].
+pub(crate) fn verify_pruned_in<I>(
+    chain: &ChainRef,
     mut entries: impl FnMut(Option<u64>) -> I,
     checkpoints: &[Checkpoint],
     anchors: &[StoredAnchor],
@@ -1778,7 +1846,7 @@ where
     let mut previous: Option<u64> = None;
     for s in anchors {
         let a = &s.anchor;
-        if let Err(reason) = keys.verify_anchor(a) {
+        if let Err(reason) = keys.verify_anchor_in(chain, a) {
             fail(&mut bad, a, reason);
         } else if a.previous_through_seq != previous {
             fail(
@@ -1803,7 +1871,9 @@ where
                 );
                 false
             }
-            Some(cp) if keys.verify(cp).is_err() || cp.head_hash != newest.through_hash => {
+            Some(cp)
+                if keys.verify_in(chain, cp).is_err() || cp.head_hash != newest.through_hash =>
+            {
                 fail(
                     &mut bad,
                     newest,
@@ -1825,7 +1895,8 @@ where
         });
         let retained: Vec<Checkpoint> =
             checkpoints.iter().filter(|c| c.seq >= b).cloned().collect();
-        let report = verify_with_checkpoints(
+        let report = verify_with_checkpoints_in(
+            chain,
             walked,
             &retained,
             keys,
@@ -1841,7 +1912,7 @@ where
         }
         report
     } else {
-        verify_with_checkpoints(entries(None), checkpoints, keys, Start::Genesis)?
+        verify_with_checkpoints_in(chain, entries(None), checkpoints, keys, Start::Genesis)?
     };
     report.anchors = anchors.len() as u64;
     if !bad.is_empty() {

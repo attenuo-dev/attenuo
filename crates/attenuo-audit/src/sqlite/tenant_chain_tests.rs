@@ -296,7 +296,12 @@ fn the_guards_refuse_each_change_they_are_for() {
         "UPDATE tenant_audit SET tool = 'x' WHERE tenant = 'chain-a'",
         "append-only",
     );
-    refused(&log, "DELETE FROM tenant_audit", "not pruned");
+    // Migration 15: a delete above the tenant's newest anchor (it has none).
+    refused(
+        &log,
+        "DELETE FROM tenant_audit",
+        "not covered by its tenant's prune anchor",
+    );
     // A record that is not JSON, or names no tenant.
     refused(
         &log,
@@ -338,15 +343,19 @@ fn the_guards_refuse_each_change_they_are_for() {
         "UPDATE tenant_checkpoints SET kid = 'x'",
         "append-only",
     );
-    refused(&log, "DELETE FROM tenant_checkpoints", "not pruned");
-    // tenant_audit_anchors: nothing written, changed or removed.
+    refused(
+        &log,
+        "DELETE FROM tenant_checkpoints",
+        "not below its tenant's prune anchor",
+    );
+    // tenant_audit_anchors: stored only as a prune stores it (tenant_retention_tests.rs).
     refused(
         &log,
         &format!(
             "INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, '{a1}', 2, '{a2}', NULL, \
              NULL, 'at', 'k', 's', 'done', NULL)"
         ),
-        "no anchor is written",
+        "stored as deleting",
     );
 }
 
@@ -369,8 +378,8 @@ fn a_chain_never_written_is_checkpointed_at_its_genesis() {
 }
 
 /// A tenant's chain at its bound waits there for the signer, which checkpoints it, and the
-/// append is written; the default chain is not held back by it. An anchor (none is written
-/// in this release) put in behind the store's back is found by verify.
+/// append is written; the default chain is not held back by it. An anchor put in behind the
+/// store's back, with a boundary hash no row has, is found by verify at the row after it.
 #[test]
 fn a_tenant_chain_waits_at_its_bound_for_its_own_checkpoint() {
     let issuer = issuer();
@@ -397,15 +406,19 @@ fn a_tenant_chain_waits_at_its_bound_for_its_own_checkpoint() {
     exec(
         &log,
         &format!(
-            "DROP TRIGGER tenant_audit_anchors_no_insert; \
+            "DROP TRIGGER tenant_audit_anchors_insert; \
              INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, '{}', 2, 'h', NULL, NULL, \
              'at', 'k', 's', 'done', NULL)",
             "0".repeat(64)
         ),
     )
     .unwrap();
-    let r = log.chain_verify(&a);
-    assert!(matches!(r, Err(AuditError::Corrupt { .. })), "{r:?}");
+    let r = log.chain_verify(&a).unwrap();
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(
+        (r.first_bad_seq, r.unauthenticated_start),
+        (Some(2), Some(1))
+    );
 }
 
 /// Each method refuses the default tenant: its chain is the log itself.

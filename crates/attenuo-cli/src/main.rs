@@ -656,13 +656,24 @@ async fn run(cli: Cli) -> Result<Outcome> {
             jwks,
             allow_unsigned_tail,
             checkpoints,
+            tenant,
         }) if !file.is_empty() => {
+            let chain = match tenant.as_deref() {
+                None => attenuo_audit::ChainRef::default_chain(),
+                Some(name) if name == attenuo_core::tenant::DEFAULT_TENANT => {
+                    attenuo_audit::ChainRef::default_chain()
+                }
+                Some(name) => attenuo_core::TenantId::parse(name)
+                    .map(|t| attenuo_audit::ChainRef::of(&t))
+                    .map_err(|e| anyhow::anyhow!("--tenant {name}: {e}"))?,
+            };
             audit_verify_files(
                 client,
                 &file,
                 jwks.as_deref(),
                 checkpoints.as_deref(),
                 allow_unsigned_tail,
+                &chain,
                 json,
             )
             .await
@@ -1882,6 +1893,7 @@ async fn audit_verify_files(
     jwks: Option<&std::path::Path>,
     shipped: Option<&std::path::Path>,
     allow_unsigned_tail: bool,
+    chain: &attenuo_audit::ChainRef,
     json: bool,
 ) -> Result<Outcome> {
     let exports = files
@@ -1908,7 +1920,7 @@ async fn audit_verify_files(
         let options = attenuo_audit::VerifyOptions {
             allow_unsigned_tail: allow_unsigned_tail && i + 1 == exports.len(),
         };
-        let report = attenuo_audit::verify_export_with(export, &keys, options)?;
+        let report = attenuo_audit::verify_export_in(chain, export, &keys, options)?;
         let mut v = serde_json::to_value(&report)?;
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {

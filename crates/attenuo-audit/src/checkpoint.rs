@@ -323,7 +323,7 @@ impl Anchor {
         ))
     }
 
-    /// Sign an anchor at `now` with `signer`.
+    /// Sign an anchor of the default chain at `now` with `signer` (version 1).
     ///
     /// # Errors
     ///
@@ -332,6 +332,37 @@ impl Anchor {
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer: &attenuo_token::DetachedSigner,
+        through_seq: u64,
+        through_hash: &str,
+        prune_seq: u64,
+        prune_entry_hash: &str,
+        previous_through_seq: Option<u64>,
+        archive_sha256: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<Self, AuditError> {
+        Self::sign_in(
+            signer,
+            &ChainRef::default_chain(),
+            through_seq,
+            through_hash,
+            prune_seq,
+            prune_entry_hash,
+            previous_through_seq,
+            archive_sha256,
+            now,
+        )
+    }
+
+    /// Sign an anchor of `chain` at `now` with `signer`: version 1 for the default chain,
+    /// version 2, naming the tenant, for a tenant's chain (ADR-0039 section 6).
+    ///
+    /// # Errors
+    ///
+    /// As [`Anchor::sign`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_in(
+        signer: &attenuo_token::DetachedSigner,
+        chain: &ChainRef,
         through_seq: u64,
         through_hash: &str,
         prune_seq: u64,
@@ -350,7 +381,7 @@ impl Anchor {
             at: whole_seconds_utc(now)?,
             kid: signer.kid(),
             signature: String::new(),
-            tenant: None,
+            tenant: chain.tenant().map(|t| t.as_str().to_string()),
         };
         a.signature = signer
             .sign(a.context(), &a.signing_payload())

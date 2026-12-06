@@ -92,6 +92,7 @@ impl BackupReport {
     #[must_use]
     pub fn consistent(&self) -> bool {
         self.state.chain.ok
+            && self.state.tenant_chains.iter().all(|c| c.chain.ok)
             && self.checkpoint_problems.is_empty()
             && self.span_count_problems.is_empty()
     }

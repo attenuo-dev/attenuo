@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 14 |
+| Unreleased (`main` after 0.2.1) | not released | 15 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -95,6 +95,7 @@ For operators, in the order of an upgrade:
 - **Database, schema 12** (`console_logins` and `console_sessions`, for console sign-in): back up the file first, as for 6 to 11. The two tables start empty and no other table changes. On the experimental Postgres store, run `attenuo store migrate` with the new build before it starts. `attenuo store import` does not copy console sessions: operators sign in to the console again after an import.
 - **Database, schema 13** (row-level security on the experimental Postgres store): back up first, as for 6 to 12. On SQLite only the version number changes. On Postgres, run `attenuo store migrate` with the new CLI before the new servers start; nodes of an older build refuse the schema afterwards, so upgrade every node together (no rolling upgrade across this step). Nothing changes in `roles.sql` or the grants. Remove any `attenuo.tenant` or `attenuo.scope` setting from the runtime login, its database and its `url`, or the server refuses to start.
 - **Database, schema 14** (one audit chain per tenant): back up first, as for 6 to 13. The step adds empty tables only; the default audit log and its checkpoints are not touched and verify as before. On the experimental Postgres store, run `attenuo store migrate` with the new CLI before the new servers start, and upgrade every node together: nodes of an older build refuse schema 14. `attenuo store import` refuses a source file whose tenant chain tables hold rows (`tenant_chains`); a file written by a server never holds any, since tenancy cannot be turned on yet.
+- **Database, schema 15** (keeping and shipping a tenant's audit chain): back up first, as for 6 to 14. The step rewrites no row; the default audit log and its checkpoints are not touched and verify as before. On the experimental Postgres store, run `attenuo store migrate` with the new CLI before the new servers start, and upgrade every node together: nodes of an older build refuse schema 15. If you keep a runbook for the owner's repair of a pending row that cannot be read, add `SET LOCAL attenuo.tenant = 'default'` (the row's tenant) at the start of its transaction: `audit_pending` now has row-level security.
 - **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
 - **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
 - **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.
@@ -146,6 +147,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditError::HeldByOtherTenant`: a new variant (an id another tenant holds); add the arm to a `match` without a wildcard.
 - `AuditStore` also needs `AuditChainsIn` (the chains of tenants other than the default); `DecisionRecord`, `Checkpoint` and `Anchor` have the field `tenant` (`None` on the default chain); `AuditError::ChainNotServed` is a new variant; add the arm to a `match` without a wildcard.
 - `AuditChainsIn` has six new required methods: `chain_checkpoint_if_new`, `chain_settle_checkpoints`, `chain_checkpoints_before`, `chain_checkpoint_covering`, `chain_signing_kids` and `chains_checkpoint_if_new` (a store that signs no checkpoints answers that nothing is owed, as `MemoryAudit` does). `AuditLog::signing_kids` on a store's own log includes the keys of the tenants' checkpoints.
+- `AuditChainsIn::chain_retention` (required); `PendingRecordsIn::pending_records` and `wait_recorded` take the tenant; `CompactState::tenant_chains`; the server sink's `ReadReference::newest_in` (required); a default-chain export that carries a tenant's checkpoint or anchor no longer verifies.
 - `ServerStore` also needs `ConsoleSessionStore` (console sign-ins and sessions); the `testing` feature of `attenuo-server` and `admin_ui::router_with_oidc_for_tests` are gone.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 

@@ -12,12 +12,12 @@
 //!   the handle's own chain (ADR-0039 section 6). The default tenant's handle forwards to the
 //!   store's log as it is, so the default chain and every answer about it are unchanged.
 //!   Another tenant's handle sends its appends, reads, verifies and checkpoints to that
-//!   tenant's chain ([`AuditChainsIn`]), the timer's checkpoints, settling and the checkpoint
-//!   reads included, and refuses with [`AuditError::ChainNotServed`] what a tenant's chain
-//!   does not serve yet: prunes and anchors, exports and their cursors and the filtered and
-//!   indexed reads (plan PR 5, part 5c), and the key changes of the store's signer, which is
-//!   the platform's and signs every chain (plan PR 7). Each is listed at its method. It never
-//!   answers one of those from the default chain;
+//!   tenant's chain ([`AuditChainsIn`]), the timer's checkpoints, settling, the checkpoint
+//!   reads, prunes, anchors and exports included ([`AuditChainsIn::chain_retention`]), and
+//!   refuses with [`AuditError::ChainNotServed`] what a tenant's chain does not serve yet: the
+//!   export cursors and the filtered and indexed reads (owed after plan PR 5, part 5c), and the
+//!   key changes of the store's signer, which is the platform's and signs every chain (plan
+//!   PR 7). Each is listed at its method. It never answers one of those from the default chain;
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
 //!
@@ -35,11 +35,9 @@
 //! handle has no accessor for it.
 //!
 //! [`NoticeOutbox`] still reaches the store as it is: the outbox gets its tenant in plan
-//! PR 12. The pending records of a tenant other than the default are refused: a pending row
-//! names no chain, so its record would go to the default chain (owed: it needs a schema
-//! change, see the plan's PR 5). Every
-//! method is forwarded, the provided ones too, so that a store that overrides one keeps its
-//! own answer (`tests::every_trait_method_is_forwarded`).
+//! PR 12. A pending record names its tenant (schema 15 on Postgres) and is drained into that
+//! tenant's chain. Every method is forwarded, the provided ones too, so that a store that
+//! overrides one keeps its own answer (`tests::every_trait_method_is_forwarded`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -800,40 +798,44 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     }
 }
 
-impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
+/// A call of `AuditRetention` on the handle's chain: the store itself for the default tenant,
+/// the view of the tenant's own chain for another ([`AuditChainsIn::chain_retention`]).
+macro_rules! retention {
+    ($s:ident, $m:ident($($a:expr),*)) => {
+        match $s.other_chain() {
+            None => $s.inner.$m($($a),*),
+            Some(t) => $s.inner.chain_retention(t)?.$m($($a),*),
+        }
+    };
+}
+
+impl<S: AuditRetention + AuditChainsIn + ?Sized> AuditRetention for TenantScoped<S> {
     fn pruned_through(&self) -> Result<Option<u64>, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.pruned_through()
+        retention!(self, pruned_through())
     }
 
     fn first_retained_seq(&self) -> Result<u64, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.first_retained_seq()
+        retention!(self, first_retained_seq())
     }
 
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.newest_anchor()
+        retention!(self, newest_anchor())
     }
 
     fn anchors_before(&self, before: u64, limit: usize) -> Result<Vec<StoredAnchor>, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.anchors_before(before, limit)
+        retention!(self, anchors_before(before, limit))
     }
 
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.unshipped_anchors()
+        retention!(self, unshipped_anchors())
     }
 
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.mark_anchor_shipped(through_seq, at)
+        retention!(self, mark_anchor_shipped(through_seq, at))
     }
 
     fn prune_plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.prune_plan(bound, limits)
+        retention!(self, prune_plan(bound, limits))
     }
 
     fn prune_through_expecting(
@@ -844,9 +846,10 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner
-            .prune_through_expecting(through, archive_sha256, expect, limits, record)
+        retention!(
+            self,
+            prune_through_expecting(through, archive_sha256, expect, limits, record)
+        )
     }
 
     fn verify_retained_through(
@@ -854,8 +857,7 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         through: u64,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.verify_retained_through(through, keys)
+        retention!(self, verify_retained_through(through, keys))
     }
 
     fn write_export(
@@ -865,13 +867,11 @@ impl<S: AuditRetention + ?Sized> AuditRetention for TenantScoped<S> {
         exported_at: String,
         out: &mut dyn std::io::Write,
     ) -> Result<u64, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.write_export(from, through, exported_at, out)
+        retention!(self, write_export(from, through, exported_at, out))
     }
 
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
-        self.default_only("audit retention (prunes and anchors)")?;
-        self.inner.prune_step(batch_rows)
+        retention!(self, prune_step(batch_rows))
     }
 }
 
@@ -955,8 +955,8 @@ impl<S: RecordedChangesIn + ?Sized> RecordedChanges for TenantScoped<S> {
 /// call fails as a store that is not as it must be, rather than writing anywhere else.
 impl<S: RecordedChangesIn + ?Sized> TenantScoped<S> {
     fn pending(&self) -> Result<&dyn PendingRecordsIn, AuditError> {
-        // A pending row has no chain: its record would be drained into the default chain.
-        self.default_only("a pending record")?;
+        // A pending row names its tenant (schema 15 on Postgres), and is drained into that
+        // tenant's chain only.
         self.inner
             .as_pending()
             .ok_or_else(|| AuditError::Storage("the store keeps no pending records".to_owned()))
@@ -1008,7 +1008,7 @@ impl<S: RecordedChangesIn + ?Sized> PendingRecords for TenantScoped<S> {
     }
 
     fn pending_records(&self) -> Result<u64, AuditError> {
-        self.pending()?.pending_records()
+        self.pending()?.pending_records(&self.tenant)
     }
 
     fn wait_recorded(
@@ -1016,7 +1016,8 @@ impl<S: RecordedChangesIn + ?Sized> PendingRecords for TenantScoped<S> {
         record_id: &str,
         timeout: Duration,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        self.pending()?.wait_recorded(record_id, timeout)
+        self.pending()?
+            .wait_recorded(&self.tenant, record_id, timeout)
     }
 }
 

@@ -41,13 +41,13 @@ use super::schema::{
     create_record_id_index, ANCHOR_SCHEMA, AUDIT_SCHEMA, CHECKPOINT_SCHEMA, LEASE_SCHEMA,
     META_SCHEMA,
 };
-use super::tenant_chain::TENANT_CHAIN_SCHEMA;
+use super::tenant_chain::{TENANT_CHAIN_SCHEMA, TENANT_PRUNE_SCHEMA};
 use crate::error::AuditError;
 use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -168,6 +168,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       first), and the guards that keep them append-only and each row linked to \
                       its tenant's chain; all empty, the default chain unchanged",
         apply: v14_tenant_chains,
+    },
+    Migration {
+        version: 15,
+        description: "a tenant's chain is pruned behind its own anchor (ADR-0039 section 6): \
+                      the guards that refused every delete and every anchor on the tenant \
+                      tables become the checks of the default chain's (a row deleted only at \
+                      or below its tenant's newest anchor, a checkpoint only below it, an anchor \
+                      stored deleting at its tenant's head and changed only in its state and \
+                      shipped_at), and an index of `tenant_audit` by tenant, run and seq; no \
+                      row is read or written",
+        apply: v15_tenant_prune,
     },
 ];
 
@@ -539,6 +550,39 @@ fn v13_nothing(_conn: &Connection) -> Result<(), AuditError> {
 fn v14_tenant_chains(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(TENANT_CHAIN_SCHEMA)?;
     Ok(())
+}
+
+/// Migration 15: the guards that let a tenant's chain be pruned behind its own anchor, and the
+/// index its live-run guard reads ([`TENANT_PRUNE_SCHEMA`]). Triggers and an index only: no row
+/// is read or written.
+fn v15_tenant_prune(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(TENANT_PRUNE_SCHEMA)?;
+    Ok(())
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 14, before
+/// migration 15 (the guards of migration 14 put back, the index dropped), so that a test can
+/// make a file of version 14 from a new one.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_prune_sql() -> &'static str {
+    "DROP INDEX tenant_audit_chain_id_idx;
+     DROP TRIGGER tenant_audit_delete;
+     DROP TRIGGER tenant_checkpoints_delete;
+     DROP TRIGGER tenant_audit_anchors_insert;
+     DROP TRIGGER tenant_audit_anchors_update;
+     CREATE TRIGGER tenant_audit_no_delete BEFORE DELETE ON tenant_audit BEGIN
+         SELECT RAISE(ABORT, 'attenuo: DELETE on tenant_audit is refused: a tenant chain is not pruned by this version');
+     END;
+     CREATE TRIGGER tenant_checkpoints_no_delete BEFORE DELETE ON tenant_checkpoints BEGIN
+         SELECT RAISE(ABORT, 'attenuo: DELETE on tenant_checkpoints is refused: a tenant chain is not pruned by this version');
+     END;
+     CREATE TRIGGER tenant_audit_anchors_no_insert BEFORE INSERT ON tenant_audit_anchors BEGIN
+         SELECT RAISE(ABORT, 'attenuo: a tenant chain is not pruned by this version: no anchor is written');
+     END;
+     CREATE TRIGGER tenant_audit_anchors_no_update BEFORE UPDATE ON tenant_audit_anchors BEGIN
+         SELECT RAISE(ABORT, 'attenuo: UPDATE on tenant_audit_anchors is refused');
+     END;"
 }
 
 /// The SQL of [`undo_tenant_chains_sql`].

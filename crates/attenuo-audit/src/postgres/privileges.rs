@@ -500,6 +500,19 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
             &["UPDATE"],
             &["audit_anchors(state)", "audit_anchors(shipped_at)"],
         );
+        // The tenants' chains, pruned as the default chain is (schema 15).
+        add(&["SELECT"], &["tenant_audit_heads", "tenant_audit_anchors"]);
+        add(
+            &["SELECT", "DELETE"],
+            &["tenant_audit", "tenant_checkpoints"],
+        );
+        add(
+            &["UPDATE"],
+            &[
+                "tenant_audit_anchors(state)",
+                "tenant_audit_anchors(shipped_at)",
+            ],
+        );
     }
     out
 }

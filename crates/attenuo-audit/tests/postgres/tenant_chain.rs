@@ -300,8 +300,9 @@ fn the_head_triggers_keep_each_tenants_head_on_its_own_rows() {
     );
 }
 
-/// The append-only rules of the tenant tables, for the superuser too: no update, no delete,
-/// no truncate, no anchor; a checkpoint names a row of its tenant that is there.
+/// The append-only rules of the tenant tables, for the superuser too: no update, no truncate,
+/// a delete only under the tenant's anchor (schema 15), an anchor only as a prune stores it; a
+/// checkpoint names a row of its tenant that is there.
 #[test]
 fn the_tenant_tables_are_append_only() {
     let Some(schema) = ready("the_tenant_tables_are_append_only") else {
@@ -316,7 +317,7 @@ fn the_tenant_tables_are_append_only() {
         ("DELETE FROM chain_meta", "append-only"),
         ("TRUNCATE chain_meta CASCADE", "append-only"),
         ("UPDATE tenant_audit SET tool = 'x'", "append-only"),
-        ("DELETE FROM tenant_audit", "not pruned"),
+        ("DELETE FROM tenant_audit", "not covered by a prune anchor"),
         ("TRUNCATE tenant_audit", "append-only"),
         ("DELETE FROM tenant_audit_heads", "append-only"),
         ("TRUNCATE tenant_audit_heads CASCADE", "append-only"),
@@ -325,7 +326,7 @@ fn the_tenant_tables_are_append_only() {
         (
             "INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, repeat('a', 64), 2, \
              repeat('b', 64), NULL, NULL, 'at', 'k', 's', 'done', NULL)",
-            "not pruned",
+            "stored as deleting",
         ),
         (
             "INSERT INTO tenant_checkpoints VALUES ('chain-a', 2, \

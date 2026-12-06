@@ -211,10 +211,22 @@ pub struct CompactState {
     /// The hash chain walked from where the newest anchor says the log starts (or from
     /// genesis), without keys: the anchor's signature is not checked here.
     pub chain: VerifyReport,
+    /// The chain of each tenant but the default, walked the same way from its genesis or its
+    /// own newest anchor, by tenant name.
+    pub tenant_chains: Vec<TenantChainWalk>,
     /// Every table but `sqlite_master`, by name.
     pub tables: Vec<TableDigest>,
     /// SHA-256 (hex) of the schema text (type, name, table and SQL of every object).
     pub schema_sha256: String,
+}
+
+/// The walk of one tenant's chain, in [`CompactState::tenant_chains`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TenantChainWalk {
+    /// The tenant.
+    pub tenant: String,
+    /// As [`CompactState::chain`], for this tenant's chain.
+    pub chain: VerifyReport,
 }
 
 /// The free space check before `VACUUM`.
@@ -442,6 +454,19 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
                  against the server and look into it first",
                 before
                     .chain
+                    .first_bad_seq
+                    .map_or_else(|| "unknown".into(), |s| s.to_string())
+            ),
+        ));
+    }
+    if let Some(bad) = before.tenant_chains.iter().find(|c| !c.chain.ok) {
+        return Err(refuse(
+            "chain_broken",
+            format!(
+                "the hash chain of tenant `{}` does not verify (first bad seq {}); compacting \
+                 would erase freed pages that may matter to an investigation. Look into it first",
+                bad.tenant,
+                bad.chain
                     .first_bad_seq
                     .map_or_else(|| "unknown".into(), |s| s.to_string())
             ),
@@ -728,6 +753,7 @@ pub(super) fn state(conn: &Connection) -> Result<CompactState, CompactError> {
         head_hash: head.map(|h| h.1),
         pruned_through: newest_anchor.as_ref().map(|a| a.anchor.through_seq),
         chain: walk_chain(conn, newest_anchor.as_ref())?,
+        tenant_chains: walk_tenant_chains(conn)?,
         newest_anchor,
         tables: tables_out,
         schema_sha256: schema_digest(conn)?,
@@ -756,6 +782,83 @@ fn walk_chain(
         Some(a) => {
             let mut r = crate::log::walk_entries(
                 &crate::chain::ChainRef::default_chain(),
+                entries,
+                Some((
+                    a.anchor.through_seq.saturating_add(1),
+                    a.anchor.through_hash.clone(),
+                )),
+                |_| {},
+            )?;
+            r.unauthenticated_start = Some(a.anchor.through_seq);
+            r
+        }
+    };
+    Ok(report)
+}
+
+/// Every tenant's chain, walked as [`walk_chain`] walks the default chain: from its genesis
+/// (version 2), or from right after its newest anchor's boundary with that anchor's hash.
+fn walk_tenant_chains(conn: &Connection) -> Result<Vec<TenantChainWalk>, CompactError> {
+    let has_chains: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chain_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_chains {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT tenant FROM chain_meta UNION SELECT DISTINCT tenant FROM tenant_audit \
+             ORDER BY 1",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let chain = match attenuo_core::TenantId::parse(&name) {
+            Ok(tenant) if !tenant.is_default() => walk_tenant_chain(conn, &tenant)?,
+            // A name that is no tenant's, or the default's, has no chain of its own here: the
+            // guards refuse it, so it is a break at seq 1.
+            _ => VerifyReport {
+                entries: 0,
+                ok: false,
+                first_bad_seq: Some(1),
+                unauthenticated_start: None,
+            },
+        };
+        out.push(TenantChainWalk {
+            tenant: name,
+            chain,
+        });
+    }
+    Ok(out)
+}
+
+fn walk_tenant_chain(
+    conn: &Connection,
+    tenant: &attenuo_core::TenantId,
+) -> Result<VerifyReport, CompactError> {
+    let chain = crate::chain::ChainRef::of(tenant);
+    let newest = super::tenant_retention::tenant_newest_anchor(conn, tenant)?;
+    let from = newest.as_ref().map_or(i64::MIN, |a| {
+        i64::try_from(a.anchor.through_seq)
+            .unwrap_or(i64::MAX)
+            .saturating_add(1)
+    });
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?1 AND seq >= ?2 ORDER BY seq"
+    ))?;
+    let entries = stmt
+        .query_map(rusqlite::params![tenant.as_str(), from], |row| {
+            Ok(entry_from_row(row))
+        })?
+        .map(|r| r.map_err(AuditError::from).and_then(|e| e));
+    let report = match newest {
+        None => crate::log::verify_entries_in(&chain, entries)?,
+        Some(a) => {
+            let mut r = crate::log::walk_entries(
+                &chain,
                 entries,
                 Some((
                     a.anchor.through_seq.saturating_add(1),
@@ -922,6 +1025,11 @@ fn differences(before: &CompactState, after: &CompactState) -> Vec<String> {
         "chain walk",
         format!("{:?}", before.chain),
         format!("{:?}", after.chain),
+    );
+    cmp(
+        "tenant chain walks",
+        format!("{:?}", before.tenant_chains),
+        format!("{:?}", after.tenant_chains),
     );
     cmp(
         "schema",

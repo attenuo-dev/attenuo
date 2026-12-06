@@ -24,10 +24,12 @@
 //! destination ([`PostgresAudit::with_delivery_sink`]), so a delivery to an old sink does not
 //! count for a new one.
 
+use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
 
 use super::log::{seq_of, PostgresAudit};
 use super::{big, get, Tx};
+use crate::chain::ChainRef;
 use crate::error::AuditError;
 
 /// Domain separation of the signature of a delivery row.
@@ -77,6 +79,8 @@ pub struct Delivery {
     pub node_id: Option<String>,
     /// When it was recorded, by the database's clock (none before it is stored).
     pub delivered_at: Option<String>,
+    /// The tenant whose chain it is of; `None` for the default chain (schema 15).
+    pub chain: Option<String>,
 }
 
 impl Delivery {
@@ -87,6 +91,44 @@ impl Delivery {
             kind.as_str()
         )
         .into_bytes()
+    }
+
+    /// The bytes the signature of a row of the chain `chain` covers: those of
+    /// [`Delivery::signing_payload`] for the default chain (unchanged), and with the line
+    /// `chain <tenant>` after them for a tenant's, so a row of one chain never verifies as a
+    /// row of another (schema 15).
+    pub fn signing_payload_in(
+        chain: &ChainRef,
+        kind: DeliveryKind,
+        seq: u64,
+        digest: &str,
+        sink: &str,
+    ) -> Vec<u8> {
+        let mut out = Self::signing_payload(kind, seq, digest, sink);
+        if let Some(t) = chain.tenant() {
+            out.extend_from_slice(format!("\nchain {t}").as_bytes());
+        }
+        out
+    }
+
+    /// The bytes this row's signature covers.
+    pub fn payload(&self) -> Vec<u8> {
+        Self::signing_payload_in(
+            &self.chain_ref(),
+            self.kind,
+            self.seq,
+            &self.digest,
+            &self.sink,
+        )
+    }
+
+    /// The chain this row is of. A `chain` that is no tenant name stands for no chain a
+    /// reader asks for (it is read only where its column matches).
+    fn chain_ref(&self) -> ChainRef {
+        match self.chain.as_deref().map(TenantId::parse) {
+            Some(Ok(t)) => ChainRef::of(&t),
+            _ => ChainRef::default_chain(),
+        }
     }
 
     /// A row of `kind`, `seq`, `digest` to `sink`, signed by `signer`, before it is stored.
@@ -101,10 +143,26 @@ impl Delivery {
         sink: &str,
         signer: &DetachedSigner,
     ) -> Result<Self, AuditError> {
+        Self::signed_in(&ChainRef::default_chain(), kind, seq, digest, sink, signer)
+    }
+
+    /// [`Delivery::signed`] for a row of the chain `chain`.
+    ///
+    /// # Errors
+    ///
+    /// A signer that gave no signature.
+    pub fn signed_in(
+        chain: &ChainRef,
+        kind: DeliveryKind,
+        seq: u64,
+        digest: &str,
+        sink: &str,
+        signer: &DetachedSigner,
+    ) -> Result<Self, AuditError> {
         let signature = signer
             .sign(
                 DELIVERY_CONTEXT,
-                &Self::signing_payload(kind, seq, digest, sink),
+                &Self::signing_payload_in(chain, kind, seq, digest, sink),
             )
             .map_err(|e| AuditError::Storage(format!("signing a delivery row: {e}")))?;
         Ok(Self {
@@ -117,6 +175,7 @@ impl Delivery {
             epoch: None,
             node_id: None,
             delivered_at: None,
+            chain: chain.tenant().map(|t| t.as_str().to_owned()),
         })
     }
 }
@@ -137,28 +196,42 @@ fn delivery_of(row: &tokio_postgres::Row) -> Result<Delivery, AuditError> {
         epoch: Some(u64::try_from(get::<i64>(row, 6)?).unwrap_or(0)),
         node_id: Some(get(row, 7)?),
         delivered_at: get(row, 8)?,
+        chain: get(row, 9)?,
     })
 }
 
-/// The rows of `sink` and `kind`, newest seq first, at most [`DELIVERY_SCAN_MAX`]; with `seq`,
-/// only those of that seq.
+/// The rows of `sink` and `kind` of the chain `chain`, newest seq first, at most
+/// [`DELIVERY_SCAN_MAX`]; with `seq`, only those of that seq. A row of the default chain names
+/// no chain (schema 15), a row of a tenant's names it.
 pub(super) fn rows(
     tx: &mut Tx<'_>,
+    chain: &ChainRef,
     sink: &str,
     kind: DeliveryKind,
     seq: Option<u64>,
 ) -> Result<Vec<Delivery>, AuditError> {
     let at: i64 = seq.map_or(-1, super::log::bound);
-    let sql = concat!(
-        "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
-        "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') ",
-        "FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND ($3::bigint < 0 OR seq = $3::bigint) ",
-        "ORDER BY seq DESC, id DESC LIMIT $4"
-    );
-    tx.query(sql, &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX])?
-        .iter()
-        .map(delivery_of)
-        .collect()
+    let rows = match chain.tenant() {
+        None => tx.query(
+            concat!(
+                "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
+                "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
+                "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain IS NULL ",
+                "AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
+            ),
+            &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX],
+        )?,
+        Some(t) => tx.query(
+            concat!(
+                "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
+                "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ",
+                "chain FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND chain = $5 ",
+                "AND ($3::bigint < 0 OR seq = $3::bigint) ORDER BY seq DESC, id DESC LIMIT $4"
+            ),
+            &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX, &t.as_str()],
+        )?,
+    };
+    rows.iter().map(delivery_of).collect()
 }
 
 /// The newest delivery row of `sink` and `kind` whose signature `trust` verifies (and, for a
@@ -176,7 +249,22 @@ pub(super) fn newest_verified(
     sink: &str,
     kind: DeliveryKind,
 ) -> Result<Option<Delivery>, AuditError> {
-    let rows = rows(tx, sink, kind, None)?;
+    newest_verified_in(tx, trust, &ChainRef::default_chain(), sink, kind)
+}
+
+/// [`newest_verified`] among the rows of the chain `chain`.
+///
+/// # Errors
+///
+/// As [`newest_verified`].
+pub(super) fn newest_verified_in(
+    tx: &mut Tx<'_>,
+    trust: &super::trust::Trust,
+    chain: &ChainRef,
+    sink: &str,
+    kind: DeliveryKind,
+) -> Result<Option<Delivery>, AuditError> {
+    let rows = rows(tx, chain, sink, kind, None)?;
     let full = i64::try_from(rows.len()).is_ok_and(|n| n >= DELIVERY_SCAN_MAX);
     match rows.into_iter().find(|d| trust.delivery(d)) {
         Some(d) => Ok(Some(d)),
@@ -200,10 +288,22 @@ pub(super) fn durable_limits(
     sink: Option<&str>,
     limits: &crate::PruneLimits,
 ) -> Result<crate::PruneLimits, AuditError> {
+    durable_limits_in(tx, trust, &ChainRef::default_chain(), sink, limits)
+}
+
+/// [`durable_limits`] from the delivery rows of the chain `chain`: a tenant's prune waits for
+/// that tenant's checkpoints to reach the sink, not the default chain's.
+pub(super) fn durable_limits_in(
+    tx: &mut Tx<'_>,
+    trust: &super::trust::Trust,
+    chain: &ChainRef,
+    sink: Option<&str>,
+    limits: &crate::PruneLimits,
+) -> Result<crate::PruneLimits, AuditError> {
     let mut out = *limits;
     if let (Some(sink), Some(progress)) = (sink, out.sink.as_mut()) {
         progress.delivered_through =
-            newest_verified(tx, trust, sink, DeliveryKind::Checkpoint)?.map(|d| d.seq);
+            newest_verified_in(tx, trust, chain, sink, DeliveryKind::Checkpoint)?.map(|d| d.seq);
     }
     Ok(out)
 }
@@ -216,12 +316,29 @@ pub(super) fn mark_shipped(
     sink: &str,
     a: &mut crate::StoredAnchor,
 ) -> Result<(), AuditError> {
+    mark_shipped_in(tx, trust, &ChainRef::default_chain(), sink, a)
+}
+
+/// [`mark_shipped`] from the delivery rows of the chain `chain`.
+pub(super) fn mark_shipped_in(
+    tx: &mut Tx<'_>,
+    trust: &super::trust::Trust,
+    chain: &ChainRef,
+    sink: &str,
+    a: &mut crate::StoredAnchor,
+) -> Result<(), AuditError> {
     if a.shipped_at.is_some() {
         return Ok(());
     }
-    let found = rows(tx, sink, DeliveryKind::Anchor, Some(a.anchor.through_seq))?
-        .into_iter()
-        .find(|d| d.digest == a.anchor.through_hash && trust.delivery(d));
+    let found = rows(
+        tx,
+        chain,
+        sink,
+        DeliveryKind::Anchor,
+        Some(a.anchor.through_seq),
+    )?
+    .into_iter()
+    .find(|d| d.digest == a.anchor.through_hash && trust.delivery(d));
     if let Some(d) = found {
         a.shipped_at = Some(d.delivered_at.unwrap_or_default());
     }
@@ -289,7 +406,9 @@ impl PostgresAudit {
             .delivery_sink
             .clone()
             .ok_or_else(|| AuditError::Storage("no delivery sink id was given".into()))?;
-        self.inner.store.snapshot(|tx| rows(tx, &sink, kind, None))
+        self.inner
+            .store
+            .snapshot(|tx| rows(tx, &ChainRef::default_chain(), &sink, kind, None))
     }
 
     /// The highest checkpoint seq a verified delivery row of this handle's sink names, if
@@ -305,6 +424,111 @@ impl PostgresAudit {
         let trust = &self.inner.trust;
         self.inner.store.snapshot(|tx| {
             Ok(newest_verified(tx, trust, &sink, DeliveryKind::Checkpoint)?.map(|d| d.seq))
+        })
+    }
+
+    /// [`record_delivery`](Self::record_delivery) of a checkpoint or anchor of the chain
+    /// `chain`: for a tenant's chain the row names the chain, is signed over it, and is
+    /// written in a transaction of that tenant (the trigger finds the tenant's checkpoint or
+    /// anchor under row-level security).
+    ///
+    /// # Errors
+    ///
+    /// As [`record_delivery`](Self::record_delivery).
+    pub fn record_delivery_in(
+        &self,
+        chain: &ChainRef,
+        kind: DeliveryKind,
+        seq: u64,
+        digest: &str,
+    ) -> Result<bool, AuditError> {
+        let Some(tenant) = chain.tenant() else {
+            return self.record_delivery(kind, seq, digest);
+        };
+        let sink = self
+            .inner
+            .delivery_sink
+            .clone()
+            .ok_or_else(|| AuditError::Storage("no delivery sink id was given".into()))?;
+        let signer = self
+            .inner
+            .checkpointing
+            .as_ref()
+            .map(|c| c.signer())
+            .ok_or(AuditError::NoCheckpointSigner)?;
+        let row = Delivery::signed_in(chain, kind, seq, digest, &sink, &signer)?;
+        self.inner.store.tenant_write(tenant, |tx| insert(tx, &row))
+    }
+
+    /// [`delivered_through`](Self::delivered_through) of the chain `chain`: the highest
+    /// checkpoint seq of that chain a verified delivery row of this handle's sink names.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn delivered_through_in(&self, chain: &ChainRef) -> Result<Option<u64>, AuditError> {
+        let Some(sink) = self.inner.delivery_sink.clone() else {
+            return Ok(None);
+        };
+        let trust = &self.inner.trust;
+        self.inner.store.snapshot(|tx| {
+            Ok(
+                newest_verified_in(tx, trust, chain, &sink, DeliveryKind::Checkpoint)?
+                    .map(|d| d.seq),
+            )
+        })
+    }
+
+    /// [`rollback_view`](Self::rollback_view) of the chain `chain`: for a tenant's chain, its
+    /// head, its row and checkpoint at `reference_seq`, its newest anchor that verifies and
+    /// the newest verified delivery of its checkpoints, read in one snapshot of that tenant.
+    /// No export cursor follows a tenant's chain (plan PR 12).
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn rollback_view_in(
+        &self,
+        chain: &ChainRef,
+        reference_seq: Option<u64>,
+    ) -> Result<super::RollbackView, AuditError> {
+        let Some(tenant) = chain.tenant() else {
+            return self.rollback_view(reference_seq);
+        };
+        let trust = &self.inner.trust;
+        let sink = self.inner.delivery_sink.clone();
+        let t = tenant.as_str();
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            let head = tx.query_opt(
+                "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
+                &[&t],
+            )?;
+            let mut view = match head {
+                Some(h) => super::RollbackView {
+                    head_seq: seq_of(get(&h, 0)?)?,
+                    head_hash: get(&h, 1)?,
+                    ..Default::default()
+                },
+                None => super::RollbackView {
+                    head_seq: 0,
+                    head_hash: chain.genesis_hash(),
+                    ..Default::default()
+                },
+            };
+            if let Some(seq) = reference_seq {
+                view.entry_at_reference =
+                    super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
+                view.checkpoint_at_reference =
+                    super::trust::tenant_checkpoint_row_at(tx, trust, chain, seq)?;
+            }
+            view.anchor = super::trust::tenant_signed_anchor(tx, trust, chain)?
+                .map(|a| (a.anchor.through_seq, a.anchor.through_hash));
+            if let Some(sink) = &sink {
+                view.delivered_seq =
+                    newest_verified_in(tx, trust, chain, sink, DeliveryKind::Checkpoint)?
+                        .map(|d| d.seq);
+            }
+            Ok(view)
         })
     }
 
@@ -369,9 +593,9 @@ fn insert(tx: &mut Tx<'_>, row: &Delivery) -> Result<bool, AuditError> {
     let seq = big(row.seq, "seq")?;
     let inserted = tx.query_opt(
         "INSERT INTO checkpoint_deliveries \
-         (kind, seq, digest, sink, epoch, node_id, kid, signature, delivered_at) \
-         SELECT $1, $2, $3, $4, $5, e.node_id, $6, $7, now() FROM cluster_epoch e WHERE e.id = 1 \
-         ON CONFLICT (kind, seq, sink, signature) DO NOTHING RETURNING id",
+         (kind, seq, digest, sink, epoch, node_id, kid, signature, delivered_at, chain) \
+         SELECT $1, $2, $3, $4, $5, e.node_id, $6, $7, now(), $8 FROM cluster_epoch e \
+         WHERE e.id = 1 ON CONFLICT (kind, seq, sink, signature) DO NOTHING RETURNING id",
         &[
             &row.kind.as_str(),
             &seq,
@@ -380,6 +604,7 @@ fn insert(tx: &mut Tx<'_>, row: &Delivery) -> Result<bool, AuditError> {
             &epoch,
             &row.kid,
             &row.signature,
+            &row.chain,
         ],
     )?;
     Ok(inserted.is_some())

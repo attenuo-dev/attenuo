@@ -510,6 +510,12 @@ impl SignerState {
         f.trusted = f.trusted.max(seq);
     }
 
+    /// [`trust`](Self::trust) for the chain of `tenant`: this process pruned it through `seq`
+    /// after checking the rows its "before" checkpoint covers.
+    pub(super) fn trust_chain(&self, tenant: &TenantId, seq: u64) {
+        self.flags().chains.trust(tenant, seq);
+    }
+
     /// A checkpoint or anchor hook panicked (logged by the caller): counted, nothing more.
     pub(super) fn hook_panicked(&self) {
         self.flags().hook_panics += 1;
@@ -1057,11 +1063,19 @@ impl Inner {
                 Ok(per_chain) => {
                     for ((t, head, signed), r) in to_store.into_iter().zip(per_chain) {
                         let failed_before = results.iter().any(|(x, _, r)| *x == t && r.is_err());
-                        if let (Ok(()), Some(newest)) = (&r, signed.iter().map(|cp| cp.seq).max()) {
+                        if let (Ok(_), Some(newest)) = (&r, signed.iter().map(|cp| cp.seq).max()) {
                             state.flags().chains.trust(&t, newest);
                         }
+                        // 4. The hook, after the synced commit, with no lock held: a tenant's
+                        // checkpoints are shipped too, each naming its tenant (plan PR 5, part
+                        // 5c), so the sink files them under the chain's own prefix.
+                        if let (Ok(created), Some(hook)) = (&r, &c.on_created) {
+                            for cp in created {
+                                run_hook(state, "checkpoint", cp.seq, || hook(cp));
+                            }
+                        }
                         if !failed_before {
-                            results.push((t, Some(head), r.map_err(PassError::of)));
+                            results.push((t, Some(head), r.map(|_| ()).map_err(PassError::of)));
                         }
                     }
                 }
@@ -1080,13 +1094,14 @@ impl Inner {
     }
 
     /// Step 3 of [`chain_steps`](Self::chain_steps): every chain's signatures in one
-    /// transaction under the gate, synced, each chain in a savepoint; one result per chain.
+    /// transaction under the gate, synced, each chain in a savepoint; one result per chain,
+    /// the checkpoints it inserted.
     fn store_chains(
         &self,
         c: &super::log::Checkpointing,
         conn: &mut Connection,
         signed: &[(TenantId, u64, Vec<Checkpoint>)],
-    ) -> Vec<Result<(), AuditError>> {
+    ) -> Vec<Result<Vec<Checkpoint>, AuditError>> {
         let all = |e: &AuditError| {
             signed
                 .iter()
@@ -1118,21 +1133,26 @@ impl Inner {
                     self.check_single_writer_chain_head(&sp, t)?;
                     let mut ttx = TenantTx::new(&sp, &chain)
                         .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+                    let mut created = Vec::new();
                     for cp in cps {
-                        chain_engine::store_signed(&mut ttx, cp, &kid)?;
+                        let (stored, inserted) = chain_engine::store_signed(&mut ttx, cp, &kid)?;
+                        if inserted {
+                            created.push(stored);
+                        }
                     }
-                    Ok::<(), AuditError>(())
+                    Ok::<Vec<Checkpoint>, AuditError>(created)
                 })();
                 match r {
-                    Ok(()) => sp.commit()?,
+                    Ok(created) => {
+                        sp.commit()?;
+                        out.push(Ok(created));
+                    }
                     Err(e) => {
                         // Dropped: rolled back to the savepoint.
                         drop(sp);
                         out.push(Err(e));
-                        continue;
                     }
                 }
-                out.push(Ok(()));
             }
             #[cfg(test)]
             {
@@ -1601,7 +1621,7 @@ impl Inner {
     ///
     /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
     /// fault.
-    fn check_handed_off_chain(
+    pub(super) fn check_handed_off_chain(
         &self,
         conn: &Connection,
         tenant: &TenantId,

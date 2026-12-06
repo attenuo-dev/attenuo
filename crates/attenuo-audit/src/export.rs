@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::checkpoint::{
-    verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
+    verify_with_checkpoints_in, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
 };
 use crate::error::AuditError;
@@ -331,7 +331,7 @@ pub fn verify_export(export: &Export, keys: &CheckpointKeys) -> Result<ExportRep
 
 /// Verify an export against the JWKS keys, offline.
 ///
-/// Beyond [`verify_with_checkpoints`], the export is not ok when:
+/// Beyond [`verify_with_checkpoints`](crate::verify_with_checkpoints), the export is not ok when:
 ///
 /// - it has no header (an error, not a report);
 /// - its entries do not start at the header's `from` or stop short of its `to` (`truncated`);
@@ -352,6 +352,29 @@ pub fn verify_export_with(
     keys: &CheckpointKeys,
     options: VerifyOptions,
 ) -> Result<ExportReport, AuditError> {
+    verify_export_in(
+        &crate::chain::ChainRef::default_chain(),
+        export,
+        keys,
+        options,
+    )
+}
+
+/// [`verify_export_with`] for an export of `chain`: a whole chain starts from that chain's
+/// genesis hash, every record must name its tenant, and every checkpoint and the header's
+/// anchor must be of the chain's version and tenant ([`CheckpointKeys::verify_in`],
+/// [`CheckpointKeys::verify_anchor_in`]). An export of a tenant's chain verifies only here,
+/// with that tenant named; as the default chain's it fails at its first entry.
+///
+/// # Errors
+///
+/// As [`verify_export_with`].
+pub fn verify_export_in(
+    chain: &crate::chain::ChainRef,
+    export: &Export,
+    keys: &CheckpointKeys,
+    options: VerifyOptions,
+) -> Result<ExportReport, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
     refuse_filtered(header)?;
     let mut facts = EntryFacts::default();
@@ -359,6 +382,7 @@ pub fn verify_export_with(
         facts.observe(header, e);
     }
     verify_parts(
+        chain,
         header,
         facts,
         export.entries.iter().cloned().map(Ok),
@@ -416,6 +440,7 @@ impl EntryFacts {
 /// The checks of [`verify_export_with`], on a header, the facts of a first pass over the
 /// entries, the entries again (in file order) and the checkpoints.
 fn verify_parts<I>(
+    chain: &crate::chain::ChainRef,
     header: &ExportHeader,
     facts: EntryFacts,
     entries: I,
@@ -431,7 +456,7 @@ where
     let from_genesis = facts
         .first
         .as_ref()
-        .is_some_and(|(s, prev)| *s == 1 && prev == crate::GENESIS_HASH);
+        .is_some_and(|(s, prev)| *s == 1 && *prev == chain.genesis_hash());
     // An anchor in the header: checked here, and the walk starts where it says.
     let mut bad_anchors = Vec::new();
     let anchor = header.anchor.as_ref();
@@ -440,7 +465,7 @@ where
             through_seq: a.through_seq,
             reason,
         };
-        if let Err(reason) = keys.verify_anchor(a) {
+        if let Err(reason) = keys.verify_anchor_in(chain, a) {
             bad_anchors.push(fail(reason));
         } else if a.through_seq.checked_add(1) != Some(header.from) {
             bad_anchors.push(fail(format!(
@@ -474,10 +499,10 @@ where
         .filter(|c| c.seq >= lo && c.seq <= hi)
         .cloned()
         .collect();
-    let mut report = verify_with_checkpoints(entries, &inside, keys, start)?;
+    let mut report = verify_with_checkpoints_in(chain, entries, &inside, keys, start)?;
     // Outside the window: still check the signature so a forged one is not silently dropped.
     for cp in checkpoints.iter().filter(|c| c.seq < lo || c.seq > hi) {
-        if let Err(reason) = keys.verify(cp) {
+        if let Err(reason) = keys.verify_in(chain, cp) {
             report
                 .bad_checkpoints
                 .push(crate::checkpoint::BadCheckpoint {
@@ -631,7 +656,15 @@ pub fn verify_export_file(
             return Some(serde_json::from_value(v).map_err(|e| bad(format!("line {n}: {e}"))));
         }
     });
-    let report = verify_parts(&header, facts, walk, &checkpoints, keys, options)?;
+    let report = verify_parts(
+        &crate::chain::ChainRef::default_chain(),
+        &header,
+        facts,
+        walk,
+        &checkpoints,
+        keys,
+        options,
+    )?;
     // The walk may stop early (a broken chain): read the rest for the digest.
     let mut second = second.into_inner();
     loop {

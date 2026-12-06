@@ -50,7 +50,23 @@ pub trait ReadReference: Send + Sync {
     /// # Errors
     ///
     /// Why the sink could not be read, as text.
-    fn newest(&self, hint: u64) -> Result<Option<ShippedCheckpoint>, String>;
+    fn newest(&self, hint: u64) -> Result<Option<ShippedCheckpoint>, String> {
+        self.newest_in(None, hint)
+    }
+
+    /// [`newest`](Self::newest) of the chain of `tenant` (`None`: the default chain), read
+    /// from that chain's own place in the sink (plan PR 5, part 5c): S3 lists under
+    /// `<prefix><tenant>/`, a webhook asks `reference_url` with `tenant=<tenant>` added to its
+    /// query. Blocks.
+    ///
+    /// # Errors
+    ///
+    /// Why the sink could not be read, as text.
+    fn newest_in(
+        &self,
+        tenant: Option<&str>,
+        hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String>;
 
     /// What is read, for logs: `s3` or `webhook`.
     fn kind(&self) -> &'static str;
@@ -172,11 +188,28 @@ pub struct WebhookReference {
     roots: Vec<reqwest::Certificate>,
 }
 
+impl WebhookReference {
+    /// `reference_url` for the chain of `tenant`: as configured for the default chain, with
+    /// `tenant=<tenant>` added to its query for a tenant's (a tenant name needs no escaping).
+    pub fn url_for(&self, tenant: Option<&str>) -> String {
+        match tenant {
+            None => self.url.clone(),
+            Some(t) if self.url.contains('?') => format!("{}&tenant={t}", self.url),
+            Some(t) => format!("{}?tenant={t}", self.url),
+        }
+    }
+}
+
 impl ReadReference for WebhookReference {
-    fn newest(&self, _hint: u64) -> Result<Option<ShippedCheckpoint>, String> {
+    fn newest_in(
+        &self,
+        tenant: Option<&str>,
+        _hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
+        let url = self.url_for(tenant);
         block(async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
-            let mut req = client.get(&self.url);
+            let mut req = client.get(&url);
             if let Some(t) = &self.bearer {
                 req = req.bearer_auth(t);
             }
@@ -260,11 +293,12 @@ impl S3Reference {
     async fn newest_key(
         &self,
         client: &reqwest::Client,
+        prefix: &str,
         hint: u64,
     ) -> Result<Option<String>, String> {
         let bucket_path = format!("/{}", uri_encode(&self.bucket, true));
         // Just below the key of `hint`, so that its own object is listed.
-        let start_after = format!("{}{:020}", self.prefix, hint.saturating_sub(1));
+        let start_after = format!("{prefix}{:020}", hint.saturating_sub(1));
         let mut token: Option<String> = None;
         let mut newest: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
@@ -275,7 +309,7 @@ impl S3Reference {
             }
             q.push("list-type=2".to_string());
             q.push("max-keys=1000".to_string());
-            q.push(format!("prefix={}", uri_encode(&self.prefix, true)));
+            q.push(format!("prefix={}", uri_encode(prefix, true)));
             if token.is_none() {
                 q.push(format!("start-after={}", uri_encode(&start_after, true)));
             }
@@ -290,7 +324,7 @@ impl S3Reference {
             let page = parse_listing(&text);
             let mut past_checkpoints = false;
             for key in page.keys {
-                match key.strip_prefix(&self.prefix) {
+                match key.strip_prefix(prefix) {
                     Some(rest) if is_checkpoint_key(rest) => newest = Some(key),
                     // Keys sort by name, and every checkpoint key starts with a digit: a key
                     // that starts with a later byte (the anchors, `anchor-...`) comes after
@@ -315,10 +349,18 @@ impl S3Reference {
 }
 
 impl ReadReference for S3Reference {
-    fn newest(&self, hint: u64) -> Result<Option<ShippedCheckpoint>, String> {
+    fn newest_in(
+        &self,
+        tenant: Option<&str>,
+        hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
+        // A tenant's objects are under a prefix of their own; the default chain's listing
+        // passes over them (they sort after every checkpoint key, as the anchors do).
+        let prefix = super::chain_prefix(&self.prefix, tenant);
+        let prefix = prefix.as_str();
         block(async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
-            let Some(key) = self.newest_key(&client, hint).await? else {
+            let Some(key) = self.newest_key(&client, prefix, hint).await? else {
                 return Ok(None);
             };
             let path = format!(
@@ -333,7 +375,7 @@ impl ReadReference for S3Reference {
             }
             let shipped = parse(&body(resp).await?)?;
             // The key names the seq and the start of the digest: they must agree.
-            let rest = key.strip_prefix(&self.prefix).unwrap_or_default();
+            let rest = key.strip_prefix(prefix).unwrap_or_default();
             let expected = format!(
                 "{:020}-{}.json",
                 shipped.checkpoint.seq,
@@ -602,6 +644,111 @@ mod tests {
         }
         let err = read(0).await.expect_err("a mismatched object");
         assert!(err.contains("does not match its key"), "{err}");
+    }
+
+    /// Plan PR 5, part 5c: each chain's reference is read from its own prefix. The default
+    /// chain's reader passes over every tenant's objects (they sort after its checkpoint keys),
+    /// and a tenant's reader finds only that tenant's newest checkpoint, never the default
+    /// chain's or another tenant's, even when theirs has a higher seq.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_s3_reader_reads_each_chain_under_its_own_prefix() {
+        let bucket = std::sync::Arc::new(Bucket::default());
+        let endpoint = fake_s3(bucket.clone()).await;
+        let signer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        let prefix = "attenuo/checkpoints/";
+        let mut cfg = SinkSection::new(SinkKind::S3);
+        cfg.endpoint = Some(endpoint);
+        cfg.bucket = Some("b".into());
+        cfg.access_key_id = Some(["test", "id"].concat());
+        cfg.secret_access_key = Some(["test", "secret"].concat());
+        let reader = std::sync::Arc::new(from_config(&cfg).unwrap().expect("s3 is read back"));
+        let tenant_cp = |t: &str, seq: u64| {
+            let chain = attenuo_audit::ChainRef::of(&attenuo_core::TenantId::parse(t).unwrap());
+            let cp = attenuo_audit::Checkpoint::sign_in(
+                &signer,
+                &chain,
+                seq,
+                &format!("{seq:064x}"),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+            ShippedCheckpoint::new(&cp, None)
+        };
+        {
+            let mut o = bucket.objects.lock().unwrap();
+            for s in [shipped(&signer, 4), shipped(&signer, 9)] {
+                o.insert(key_of(prefix, &s), s.to_canonical_json());
+            }
+            for s in [tenant_cp("acme", 3), tenant_cp("acme", 7)] {
+                o.insert(key_of(&format!("{prefix}acme/"), &s), s.to_canonical_json());
+            }
+            let s = tenant_cp("zeta", 50);
+            o.insert(key_of(&format!("{prefix}zeta/"), &s), s.to_canonical_json());
+        }
+        let read = |tenant: Option<&'static str>| {
+            let r = reader.clone();
+            async move {
+                tokio::task::spawn_blocking(move || r.newest_in(tenant, 0))
+                    .await
+                    .unwrap()
+            }
+        };
+        let default = read(None).await.unwrap().expect("the default chain's");
+        assert_eq!(
+            (default.checkpoint.seq, default.checkpoint.tenant),
+            (9, None)
+        );
+        let acme = read(Some("acme")).await.unwrap().expect("acme's");
+        assert_eq!(
+            (acme.checkpoint.seq, acme.checkpoint.tenant.as_deref()),
+            (7, Some("acme"))
+        );
+        assert_eq!(
+            read(Some("other")).await.unwrap(),
+            None,
+            "no chain of its own"
+        );
+        let listed: Vec<String> = bucket
+            .listings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|q| q.get("prefix").cloned())
+            .collect();
+        assert!(listed.contains(&format!("{prefix}acme/")), "{listed:?}");
+    }
+
+    /// Plan PR 5, part 5c: the S3 key, the file and the webhook header of a tenant's items name
+    /// the tenant; the default chain's are as before.
+    #[test]
+    fn a_tenants_items_go_to_a_place_of_their_own() {
+        assert_eq!(super::super::chain_prefix("p/", None), "p/");
+        assert_eq!(super::super::chain_prefix("p/", Some("acme")), "p/acme/");
+        let w = WebhookReference {
+            url: "https://r.example/newest".into(),
+            bearer: None,
+            timeout: Duration::from_secs(1),
+            roots: Vec::new(),
+        };
+        assert_eq!(w.url_for(None), "https://r.example/newest");
+        assert_eq!(
+            w.url_for(Some("acme")),
+            "https://r.example/newest?tenant=acme"
+        );
+        let w = WebhookReference {
+            url: "https://r.example/newest?x=1".into(),
+            ..w
+        };
+        assert_eq!(
+            w.url_for(Some("acme")),
+            "https://r.example/newest?x=1&tenant=acme"
+        );
     }
 
     /// Finding C7: a key of another tool between the checkpoint keys does not end the listing

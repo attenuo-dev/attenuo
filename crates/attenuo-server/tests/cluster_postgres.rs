@@ -3751,6 +3751,8 @@ struct Hook {
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
     /// What `GET` answers in place of the newest checkpoint accepted ([`Hook::plant`]).
     planted: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The same for a tenant's chain, `GET` with `tenant=<t>` ([`Hook::plant_for`]).
+    planted_for: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
 }
 
 impl Hook {
@@ -3769,11 +3771,20 @@ impl Hook {
             axum::http::StatusCode::OK
         }
         // `reference_url`: the newest checkpoint taken, as the sink posted it; 404 for none.
+        // With `tenant=<t>`, the newest of that tenant's chain (plan PR 5, part 5c).
         async fn newest(
             axum::extract::State(h): axum::extract::State<Arc<Hook>>,
+            axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
         ) -> axum::response::Response {
             use axum::response::IntoResponse;
-            if let Some(body) = h.planted.lock().unwrap().clone() {
+            let tenant = q.get("tenant").cloned();
+            let planted = match &tenant {
+                None => h.planted.lock().unwrap().clone(),
+                Some(t) => h.planted_for.lock().unwrap().get(t).cloned(),
+            };
+            if let Some(body) = planted {
                 return body.into_response();
             }
             let got = h.got.lock().unwrap().clone();
@@ -3788,6 +3799,8 @@ impl Hook {
                 })
                 .filter_map(|l| {
                     let v: Value = serde_json::from_str(&l).ok()?;
+                    let of = v["checkpoint"]["tenant"].as_str().map(str::to_owned);
+                    (of == tenant).then_some(())?;
                     Some((v["checkpoint"]["seq"].as_u64()?, l))
                 })
                 .max_by_key(|(seq, _)| *seq);
@@ -3815,6 +3828,14 @@ impl Hook {
     /// database lost.
     fn plant(&self, shipped: &attenuo_audit::ShippedCheckpoint) {
         *self.planted.lock().unwrap() = Some(shipped.to_canonical_json());
+    }
+
+    /// [`plant`](Self::plant) for the chain of `tenant`.
+    fn plant_for(&self, tenant: &str, shipped: &attenuo_audit::ShippedCheckpoint) {
+        self.planted_for
+            .lock()
+            .unwrap()
+            .insert(tenant.to_owned(), shipped.to_canonical_json());
     }
 
     /// Requests that arrived, accepted or not.
@@ -5179,6 +5200,134 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     let err = db.try_node("c").await.err().expect("c must not start");
     assert!(err.contains("audit_rollback_detected"), "{err}");
     assert_eq!(metric(&a, "cluster_rollback_detected"), 0);
+}
+
+/// Plan PR 5, test 6 (part 5c): one tenant's chain rolled back while the default chain and
+/// another tenant's chain stay is found at a takeover and at start. Each chain's checkpoints
+/// are shipped under its own name, and each chain's reference is read from its own place in
+/// the sink (`reference_url` with `tenant=<t>`) and compared with that chain's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
+    use attenuo_audit::ChainOptions;
+    use attenuo_core::{
+        AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain,
+        OriginatingUser, TenantId, ToolCall,
+    };
+    let Some(mut db) =
+        Db::new("one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    // Two tenant chains, written through the store (tenancy cannot be turned on yet), each
+    // checkpointed at every entry and shipped under its own name.
+    let log = a.state().unscoped_audit().clone();
+    // In the scope of the server's own threads, which act while the node serves.
+    let heads = tokio::task::spawn_blocking(move || {
+        attenuo_audit::FenceScope::Serving.run(|| {
+            let now = time::OffsetDateTime::now_utc();
+            let chain = DelegationChain::root(
+                OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: "idp".into(),
+                    authenticated_at: now,
+                    attributes: Default::default(),
+                },
+                AgentId::new("planner"),
+                CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+                now,
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new("l1"),
+            )
+            .unwrap();
+            let record = || {
+                let call = ToolCall::new("github", "read_file", serde_json::json!({}));
+                DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+            };
+            let opts = ChainOptions {
+                slack: false,
+                synced: false,
+            };
+            let mut heads = Vec::new();
+            for t in ["acme", "beta"] {
+                let t = TenantId::parse(t).unwrap();
+                for _ in 0..3 {
+                    log.chain_append(&t, record(), opts).unwrap();
+                }
+                heads.push(
+                    log.chain_checkpoint_signed(&t, time::OffsetDateTime::now_utc())
+                        .unwrap()
+                        .seq,
+                );
+            }
+            heads
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(heads, vec![3, 3]);
+    let shipped_for = |t: &str| -> u64 {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter(|v| v["checkpoint"]["tenant"].as_str() == Some(t))
+            .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        eventually(|| shipped_for("acme") == 3 && shipped_for("beta") == 3).await,
+        "the tenants' checkpoints were not shipped: {:?}",
+        hook.accepted()
+    );
+    // The sink holds a checkpoint of acme's chain that its database does not: acme's chain
+    // lost entries. The default chain and beta's chain are whole.
+    let ahead = attenuo_audit::Checkpoint::sign_in(
+        &signer_of(&db, "k1.pem"),
+        &attenuo_audit::ChainRef::of(&TenantId::parse("acme").unwrap()),
+        13,
+        &"ab".repeat(32),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    hook.plant_for("acme", &attenuo_audit::ShippedCheckpoint::new(&ahead, None));
+    b.state().leadership.pause_ticks(false);
+    a.state().leadership.pause_ticks(true);
+    assert!(eventually(|| a.serving().is_none()).await);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
+        // A request would run the owed takeover; so does this.
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let why = b
+        .state()
+        .leadership
+        .rollback_detected()
+        .expect("the takeover's check found nothing");
+    assert!(why.contains("tenant `acme`"), "{why}");
+    assert!(why.contains("below the checkpoint"), "{why}");
+    assert!(!why.contains("beta"), "{why}");
+    assert_eq!(b.ready().await, None, "b serves");
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["replication"]["last_full_check"]["when"], "takeover",
+        "{v}"
+    );
+    assert_eq!(
+        v["replication"]["last_full_check"]["result"], "rollback",
+        "{v}"
+    );
+    // A node started now does not start.
+    let err = db.try_node("c").await.err().expect("c must not start");
+    assert!(err.contains("audit_rollback_detected"), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
 }
 
 /// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread

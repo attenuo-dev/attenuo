@@ -203,6 +203,16 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "chains_a_tenants_prune_leaves_the_other_chains",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chains_a_tenants_export_never_yields_another_tenants_row",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "node_marker_never_goes_back",
         reason: NO_NODE_MARKER,
     },
@@ -345,14 +355,11 @@ const SIGNER_PLAN: &str = "the case changes the checkpoint signer or the trusted
                            the tenant's handle: the store's signer is the platform's and signs \
                            every chain, so a tenant's handle may not change it; a tenant's own \
                            key and its changes are plan PR 7";
-const PRUNE: &str = "a tenant's chain is not pruned and has no anchors until part 5c";
-const EXPORT: &str = "export and its cursors per chain are part 5c";
-const QUERIES: &str = "the filtered and indexed reads of a tenant's chain are part 5c (it \
-                       serves head, range, entry_at and verify)";
-const PG_PENDING: &str = "on Postgres a pending record of a tenant other than the default is \
-                          refused: a pending row names no chain, and its drain and the guard \
-                          on its delete know only the default chain, so it needs a schema \
-                          change (owed, see the plan)";
+const EXPORT: &str = "the export cursors of a tenant's chain (an export sink per tenant is \
+                      plan PR 12; part 5c serves a tenant's export through its chain retention)";
+const QUERIES: &str = "the filtered and indexed reads of a tenant's chain (by filter, by record \
+                       id, a run's issuance records) are owed to a follow-up of part 5c; it \
+                       serves head, range, entry_at, verify, retention and export";
 
 /// Every case whose second-tenant run is refused, and where.
 pub const TENANT_REFUSED: &[TenantRefused] = &[
@@ -373,23 +380,8 @@ pub const TENANT_REFUSED: &[TenantRefused] = &[
     },
     TenantRefused {
         backends: SQL,
-        case: "audit_prune_and_anchors",
-        reason: PRUNE,
-    },
-    TenantRefused {
-        backends: SQL,
         case: "audit_reads_clamp_to_the_anchor",
-        reason: PRUNE,
-    },
-    TenantRefused {
-        backends: SQL,
-        case: "audit_retained_verify_and_anchor_shipping",
-        reason: PRUNE,
-    },
-    TenantRefused {
-        backends: SQL,
-        case: "audit_export_never_passes_the_head",
-        reason: EXPORT,
+        reason: QUERIES,
     },
     TenantRefused {
         backends: SQL,
@@ -429,7 +421,7 @@ pub const TENANT_REFUSED: &[TenantRefused] = &[
     TenantRefused {
         backends: PG,
         case: "pending_records_drained_and_refused_at_the_bound",
-        reason: PG_PENDING,
+        reason: QUERIES,
     },
 ];
 
@@ -463,7 +455,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 36),
+            ("memory", 38),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -471,7 +463,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 51);
+    assert_eq!(SKIPS.len(), 53);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends
@@ -493,7 +485,7 @@ fn tenant_refusals_per_backend() {
             count("sqlite-memory"),
             count("postgres")
         ],
-        [0, 14, 11, 15]
+        [0, 11, 8, 12]
     );
     let caps = |b: &str| -> &'static [Cap] {
         match b {

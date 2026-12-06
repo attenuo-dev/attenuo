@@ -94,6 +94,15 @@ macro_rules! chain_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of every audit table that got a `tenant` column in
+/// schema 15 (plan PR 5, part 5c), so that the one list makes both [`PENDING_TENANT_TABLES`]
+/// and the row-level security statements of migration 15.
+macro_rules! pending_tenant_tables {
+    ($then:ident) => {
+        $then!("audit_pending")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -125,6 +134,7 @@ mod replication;
 mod retention;
 mod signer;
 mod tenant_chain;
+mod tenant_retention;
 mod tls;
 mod trust;
 
@@ -740,13 +750,22 @@ const fn joined<const N: usize>(a: &[&'static str], b: &[&'static str]) -> [&'st
     out
 }
 
-const ALL_TENANT_TABLES: [&str; LEASE_TENANT_TABLES.len() + CHAIN_TENANT_TABLES.len()] =
+/// The audit tables that got a `tenant` column in schema 15: the pending records.
+pub(crate) const PENDING_TENANT_TABLES: &[&str] = pending_tenant_tables!(table_names);
+
+const LEASE_AND_CHAIN_TABLES: [&str; LEASE_TENANT_TABLES.len() + CHAIN_TENANT_TABLES.len()] =
     joined(LEASE_TENANT_TABLES, CHAIN_TENANT_TABLES);
+
+/// The tenant tables of schema 14: the lease-store tables and the tenants' chains.
+pub(crate) const TENANT_TABLES_14: &[&str] = &LEASE_AND_CHAIN_TABLES;
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_14.len() + PENDING_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_14, PENDING_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
-/// tenants' audit chains from schema 14). The start-up check refuses a schema where one of
-/// them differs.
+/// tenants' audit chains from schema 14, the pending records from schema 15). The start-up
+/// check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
 /// The transaction setting that names the tenant whose rows a transaction may reach.
