@@ -222,7 +222,9 @@ pub trait AuditLog: AuditSink {
 
     /// The `kid`s that signed a checkpoint or an anchor this log still holds (a checkpoint
     /// pruned with its entries is not counted), in order. A key whose `kid` is listed must stay
-    /// in the verifying set (the JWKS) for `audit verify` to pass.
+    /// in the verifying set (the JWKS) for `audit verify` to pass. On a store's own log this
+    /// covers the chains of every tenant too, since the store's signer signs them all; on a
+    /// tenant's handle ([`TenantScoped`](crate::TenantScoped)) only that tenant's chain.
     ///
     /// # Errors
     ///

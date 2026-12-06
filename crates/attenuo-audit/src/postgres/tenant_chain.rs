@@ -18,10 +18,16 @@
 //! triggers of `tenant_chains.sql` check each row against its own tenant's head, genesis and
 //! name. A failed `COMMIT` is settled as the default chain's ([`chain_engine::settle_commit`]).
 //!
+//! **Signing** (part 5b): the handle's signer serves every tenant's chain in turn after the
+//! default chain (`signer.rs`), each chain in transactions of its own tenant. An append at its
+//! chain's bound waits for a pass that served that chain; a checkpoint asked for is signed by
+//! that signer too, as for the default chain. Each commit hands its head (and boundary) to the
+//! signer, and checks the head it chained onto against the one it handed over last
+//! ([`SignerState::check_head_chain`](super::signer::SignerState::check_head_chain)). The
+//! list of chains is the one read under the platform scope here ([`list_chain_heads`]).
+//!
 //! What this release does not do for a tenant's chain is refused with
-//! [`AuditError::ChainNotServed`]: the pending records and change units (`pending.rs`,
-//! `recorded.rs`), the wait at the bound for a signer (a tenant's chain has no automatic
-//! checkpoints yet), the prune and its anchors, the export.
+//! [`AuditError::ChainNotServed`]: the prune and its anchors, the export (part 5c).
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
@@ -31,10 +37,8 @@ use super::pool::Deadline;
 use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
 use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
-use crate::chain_engine::{
-    self, ChainTx, CheckpointTx, CommitFailure, Committed, HeadCheckpoint, Uncertain,
-};
-use crate::chains::{not_served, stamped, tenant_chain, AuditChainsIn};
+use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain};
+use crate::chains::{stamped, tenant_chain, AuditChainsIn};
 use crate::checkpoint::{
     verify_with_checkpoints_in, version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -345,6 +349,7 @@ impl PostgresAudit {
             };
             store
                 .fence(&mut tx, true)
+                .and_then(|_| tx.batch("SET LOCAL synchronous_commit = on"))
                 .map_err(|e| not(e, &mut records))?;
             let Some(mut ctx) = PgTenantTx::new(&mut tx, chain, &inner.trust, true) else {
                 return Err(not(
@@ -352,6 +357,11 @@ impl PostgresAudit {
                     &mut records,
                 ));
             };
+            let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
+            inner
+                .signer
+                .check_head_chain(tenant, (head.0, &head.1))
+                .map_err(|e| not(e, &mut records))?;
             let appended =
                 chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
                     .map_err(CommitFailure::from)?;
@@ -384,7 +394,12 @@ impl PostgresAudit {
             return Ok((appended.entries, appended.rest));
         }
         let (left_open, error) = match inner.send_commit(&mut tx, None) {
-            Ok(()) => return Ok((appended.entries, appended.rest)),
+            Ok(()) => {
+                drop(tx);
+                drop(conn);
+                self.after_commit_tenant(tenant, &appended);
+                return Ok((appended.entries, appended.rest));
+            }
             Err(e) => e,
         };
         drop(tx);
@@ -392,6 +407,10 @@ impl PostgresAudit {
         let last: Vec<AuditEntry> = appended.entries.last().cloned().into_iter().collect();
         let found = self.lookup_tenant(tenant, &last);
         let outcome = chain_engine::settle_commit(&last, left_open, found);
+        if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
+            // Committed after all: handed over to the signer as any commit.
+            self.after_commit_tenant(tenant, &appended);
+        }
         tracing::error!(
             chain = %chain,
             head = appended.head,
@@ -407,10 +426,48 @@ impl PostgresAudit {
         }))
     }
 
+    /// After a commit on `tenant`'s chain: its head and newest boundary handed to the signer,
+    /// which is woken when a checkpoint is owed.
+    pub(super) fn after_commit_tenant(&self, tenant: &TenantId, appended: &chain_engine::Appended) {
+        let Some(head) = appended.entries.last() else {
+            return;
+        };
+        self.inner.signer.hand_off_chain(
+            tenant,
+            (head.seq, head.entry_hash.clone()),
+            appended.boundary.clone(),
+        );
+        if appended.owes {
+            self.inner.signer.wake();
+        }
+    }
+
+    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
+    /// checkpoint of each head at `head_request`) and wait for it until `deadline`.
+    pub(super) fn request_chains_pass(
+        &self,
+        tenants: &[TenantId],
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        if let Some(held) = self.inner.store.leader_fence().scope_refusal() {
+            return Err(AuditError::LeaderFenced {
+                epoch: held.and_then(|e| u64::try_from(e).ok()),
+            });
+        }
+        self.ensure_threads();
+        self.inner.signer.request_and_wait_chains(
+            tenants,
+            deadline,
+            head_request,
+            self.inner.signer_backend(),
+        )
+    }
+
     /// `(seq, entry_hash)` of the row of `tenant`'s chain that holds the record id of the
     /// first of `entries` at its seq, or else the first such row, read in a new transaction
     /// of that tenant.
-    fn lookup_tenant(
+    pub(super) fn lookup_tenant(
         &self,
         tenant: &TenantId,
         entries: &[AuditEntry],
@@ -554,6 +611,51 @@ impl PostgresAudit {
     }
 }
 
+/// Every tenant's chain with its head seq, in tenant order, read under the platform scope (the
+/// policies let it read every tenant's rows and write none): the signer's list of chains
+/// (`signer.rs`), the timer's (`chains_checkpoint_if_new`) and the store's signing kids. It
+/// reads `chain_meta` and `tenant_audit_heads` only; a chain whose name is not a tenant name
+/// this version accepts is left out.
+///
+/// # Errors
+///
+/// A store fault; the fence's refusal.
+pub(super) fn list_chain_heads(
+    store: &PostgresLeaseStore,
+) -> Result<Vec<(TenantId, u64)>, AuditError> {
+    with_chain_heads(store, |_, heads| Ok(heads))
+}
+
+/// [`list_chain_heads`], and `f` run in the same platform snapshot with what it read.
+fn with_chain_heads<R>(
+    store: &PostgresLeaseStore,
+    f: impl FnOnce(&mut Tx<'_>, Vec<(TenantId, u64)>) -> Result<R, AuditError>,
+) -> Result<R, AuditError> {
+    store.platform_fenced_snapshot(|tx| {
+        let heads = chain_heads_in(tx)?;
+        f(tx, heads)
+    })
+}
+
+/// Every tenant chain but the default's and its head, read in `tx`, a platform transaction.
+fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
+    let rows = tx.query(
+        "SELECT m.tenant, COALESCE(h.seq, 0) FROM chain_meta m \
+         LEFT JOIN tenant_audit_heads h ON h.tenant = m.tenant ORDER BY m.tenant",
+        &[],
+    )?;
+    let mut heads = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let name: String = get(row, 0)?;
+        if let Ok(t) = TenantId::parse(&name) {
+            if !t.is_default() {
+                heads.push((t, seq_of(get(row, 1)?)?));
+            }
+        }
+    }
+    Ok(heads)
+}
+
 /// A seq as a `bigint`, saturating.
 fn bound_of(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
@@ -568,17 +670,13 @@ impl AuditChainsIn for PostgresAudit {
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
+        self.ensure_threads();
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],
             &[opts.slack],
             |records, slack| self.commit_tenant(&chain, tenant, records, slack),
-            || {
-                Err(not_served(
-                    tenant,
-                    "a wait at the bound of unsigned entries (ask for a checkpoint of the \
-                     chain's head)",
-                ))
-            },
+            || self.request_chains_pass(std::slice::from_ref(tenant), deadline, None),
         );
         out.pop()
             .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()))
@@ -647,41 +745,59 @@ impl AuditChainsIn for PostgresAudit {
         )
     }
 
-    /// The head and what it owes read in a fenced snapshot of the tenant, signed with no
-    /// transaction open, stored in a write transaction of the tenant behind the fence. Not
-    /// handed to the checkpoint hook: the sink keeps one prefix per chain only from part 5c
-    /// on.
+    /// The head read in a fenced snapshot of the tenant; when it has no checkpoint, one asked
+    /// of the handle's signer, as for the default chain, and the first checkpoint at or past
+    /// the head read back. Not handed to the checkpoint hook: the sink keeps one prefix per
+    /// chain only from part 5c on.
     fn chain_checkpoint_signed(
         &self,
         tenant: &TenantId,
         now: OffsetDateTime,
     ) -> Result<Checkpoint, AuditError> {
         let chain = tenant_chain(tenant)?;
-        let c = self
-            .inner
-            .checkpointing
-            .as_ref()
-            .ok_or(AuditError::NoCheckpointSigner)?;
+        if self.inner.checkpointing.is_none() {
+            return Err(AuditError::NoCheckpointSigner);
+        }
         let trust = &self.inner.trust;
-        let owed = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
-            let Some(mut ctx) = PgTenantTx::new(tx, &chain, trust, false) else {
-                return Err(AuditError::ChainNotServed("not a tenant chain".into()));
+        let t = tenant.as_str();
+        let ((head, hash), existing) = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let head = match tx.query_opt(
+                "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
+                &[&t],
+            )? {
+                Some(r) => (seq_of(get(&r, 0)?)?, get::<String>(&r, 1)?),
+                None => (0, chain.genesis_hash()),
             };
-            chain_engine::head_target_in(&mut ctx, &chain, now)
+            let existing = trust::tenant_checkpoint_at(tx, trust, &chain, head.0)?;
+            Ok((head, existing))
         })?;
-        let target = match owed {
-            HeadCheckpoint::Stored(cp) => return Ok(cp),
-            HeadCheckpoint::Owed(t) => t,
-        };
-        let signer = c.signer();
-        let cp = chain_engine::sign_target_in(&signer, &chain, &target, None)?;
-        let kid = signer.kid();
-        self.inner.store.tenant_write(tenant, |tx| {
-            let Some(mut ctx) = PgTenantTx::new(tx, &chain, trust, true) else {
-                return Err(AuditError::ChainNotServed("not a tenant chain".into()));
-            };
-            chain_engine::store_signed(&mut ctx, &cp, &kid).map(|(stored, _)| stored)
-        })
+        match existing {
+            trust::Stored::Signed(cp) if cp.head_hash == hash => return Ok(cp),
+            // Never sign over a conflict: the log and an earlier checkpoint disagree.
+            trust::Stored::Signed(_) => {
+                return Err(AuditError::Corrupt {
+                    seq: head,
+                    detail: chain_engine::fault::CONFLICT.into(),
+                })
+            }
+            // A row nobody signed holds the seq, and cannot be replaced: as the signer.
+            trust::Stored::Unsigned => {
+                return Err(AuditError::Corrupt {
+                    seq: head,
+                    detail: chain_engine::fault::STORED_CONFLICT.into(),
+                })
+            }
+            trust::Stored::Empty => {}
+        }
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        self.request_chains_pass(std::slice::from_ref(tenant), deadline, Some(now))?;
+        self.chain_checkpoint_covering(tenant, head)?
+            .ok_or_else(|| {
+                super::signer::timeout(
+                    self.inner.signer_backend(),
+                    "no checkpoint of the head was signed within the signing budget",
+                )
+            })
     }
 
     /// Only the checkpoints whose signature verifies under a key this handle trusts.
@@ -696,6 +812,141 @@ impl AuditChainsIn for PostgresAudit {
         let trust = &self.inner.trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
             trust::tenant_signed_between(tx, trust, &chain, lo, hi)
+        })
+    }
+
+    /// The newest checkpoint that verifies: a row nobody signed does not make the head look
+    /// checkpointed.
+    fn chain_checkpoint_if_new(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let (head, last) = self.tenant_head_and_newest(tenant, &chain)?;
+        if head == 0 || head <= last {
+            return Ok(None);
+        }
+        self.chain_checkpoint_signed(tenant, now).map(Some)
+    }
+
+    fn chain_settle_checkpoints(&self, tenant: &TenantId) -> Result<(), AuditError> {
+        tenant_chain(tenant)?;
+        if self.inner.checkpointing.is_none() {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        self.request_chains_pass(std::slice::from_ref(tenant), deadline, None)
+    }
+
+    /// Only the checkpoints that verify, newest first.
+    fn chain_checkpoints_before(
+        &self,
+        tenant: &TenantId,
+        before: u64,
+        n: usize,
+    ) -> Result<Vec<Checkpoint>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let trust = &self.inner.trust;
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            trust::tenant_signed_before(tx, trust, &chain, before, n)
+        })
+    }
+
+    /// The first one at or after `seq` that verifies.
+    fn chain_checkpoint_covering(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let trust = &self.inner.trust;
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            trust::tenant_signed_covering(tx, trust, &chain, seq)
+        })
+    }
+
+    /// The trusted keys of the checkpoints that verify (`trust::tenant_named_kids`).
+    fn chain_signing_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let trust = &self.inner.trust;
+        self.inner
+            .store
+            .tenant_fenced_snapshot(tenant, |tx| trust::tenant_named_kids(tx, trust, &chain))
+    }
+
+    /// The chains whose head is past their newest checkpoint that verifies, read in one
+    /// platform snapshot, then asked of the signer together.
+    fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
+        let trust = &self.inner.trust;
+        let moved = with_chain_heads(&self.inner.store, |tx, heads| {
+            let mut moved = Vec::new();
+            for (t, head) in heads {
+                if head == 0 {
+                    continue;
+                }
+                let chain = ChainRef::of(&t);
+                if trust::tenant_newest_signed_seq(tx, trust, &chain, head)? < head {
+                    moved.push(t);
+                }
+            }
+            Ok(moved)
+        })?;
+        if moved.is_empty() {
+            return Ok(0);
+        }
+        if self.inner.checkpointing.is_none() {
+            return Err(AuditError::NoCheckpointSigner);
+        }
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        self.request_chains_pass(&moved, deadline, Some(now))?;
+        Ok(moved.len())
+    }
+}
+
+impl PostgresAudit {
+    /// `(head seq, newest checkpoint seq that verifies)` of `tenant`'s chain, in one fenced
+    /// snapshot of that tenant.
+    fn tenant_head_and_newest(
+        &self,
+        tenant: &TenantId,
+        chain: &ChainRef,
+    ) -> Result<(u64, u64), AuditError> {
+        let trust = &self.inner.trust;
+        let t = tenant.as_str();
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let head = match tx.query_opt(
+                "SELECT seq FROM tenant_audit_heads WHERE tenant = $1",
+                &[&t],
+            )? {
+                Some(r) => seq_of(get(&r, 0)?)?,
+                None => 0,
+            };
+            Ok((
+                head,
+                trust::tenant_newest_signed_seq(tx, trust, chain, head)?,
+            ))
+        })
+    }
+
+    /// The trusted keys of the checkpoints of every tenant's chain that verify, read in one
+    /// platform snapshot: the tenants' part of the store's
+    /// [`signing_kids`](crate::AuditLog::signing_kids).
+    pub(super) fn tenant_signing_kids(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        let trust = &self.inner.trust;
+        // Not fenced: a standby checks the signing keys at start-up too.
+        self.inner.store.platform_snapshot(|tx| {
+            let heads = chain_heads_in(tx)?;
+            let mut out = std::collections::BTreeSet::new();
+            for (t, _) in heads {
+                out.extend(trust::tenant_named_kids(tx, trust, &ChainRef::of(&t))?);
+            }
+            Ok(out)
         })
     }
 }

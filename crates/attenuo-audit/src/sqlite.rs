@@ -60,6 +60,8 @@ mod tenant_chain;
 #[cfg(test)]
 mod tenant_chain_tests;
 #[cfg(test)]
+mod tenant_signer_tests;
+#[cfg(test)]
 mod tests;
 mod wal;
 

@@ -69,6 +69,19 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/log.rs",
+        "UNION SELECT kid FROM tenant_checkpoints",
+        "the store's signing kids (`AuditLog::signing_kids` on the unscoped log): the keys \
+         that signed a checkpoint of any chain, every tenant's included, since the store's one \
+         signer signs them all and a keys reload must keep each; it reads only the `kid`",
+    ),
+    (
+        "attenuo-audit/src/sqlite/signer.rs",
+        "SELECT EXISTS (SELECT 1 FROM chain_meta)",
+        "the signer's pass: whether the store holds any tenant chain at all, so that a store \
+         with the default chain only skips the tenants' part of the pass; it reads no row",
+    ),
+    (
         "attenuo-audit/src/sqlite/leases.rs",
         "SELECT EXISTS (SELECT 1 FROM run_span_counts)",
         "a check of the whole table for the `testing` hook that reports whether any run has \
@@ -375,12 +388,18 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/mod.rs",
         "Scope::Platform",
-        3,
-        "the scope's two methods below, and a test hook built only with the `testing` feature",
+        4,
+        "the scope's three methods below, and a test hook built only with the `testing` feature",
     ),
     (
         "attenuo-audit/src/postgres/mod.rs",
         "platform_fenced_snapshot",
+        1,
+        "its definition",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "platform_snapshot",
         1,
         "its definition",
     ),
@@ -404,6 +423,22 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "the audit prune's write, which checks the same floor again before it deletes audit \
          rows; it writes no tenant table",
     ),
+    (
+        "attenuo-audit/src/postgres/tenant_chain.rs",
+        "platform_fenced_snapshot",
+        1,
+        "the list of every tenant's chain and its head (`chain_meta`, `tenant_audit_heads`), \
+         read by the one signer that serves every chain and by the timer that checkpoints \
+         every chain whose head moved; checkpoint rows are read there through `trust.rs` only",
+    ),
+    (
+        "attenuo-audit/src/postgres/tenant_chain.rs",
+        "platform_snapshot",
+        1,
+        "the store's signing kids, which cover every chain the store's signer signed: the \
+         same list of chains, read with no fence because a standby checks the signing keys \
+         at start-up too; the kids are read through `trust.rs` only",
+    ),
 ];
 
 /// Platform scope is named only where [`PLATFORM_SCOPE`] lists it, as many times as listed:
@@ -414,6 +449,7 @@ fn platform_scope_is_named_only_where_listed() {
     let words = [
         "Scope::Platform",
         "platform_fenced_snapshot",
+        "platform_snapshot",
         "platform_write_with",
     ];
     let mut found = Vec::new();

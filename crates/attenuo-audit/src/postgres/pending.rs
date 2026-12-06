@@ -236,8 +236,9 @@ impl PostgresAudit {
         bounded: bool,
         now: OffsetDateTime,
     ) -> Result<Recorded<T>, AuditError> {
-        // A pending record drains into the default chain: refused for another tenant until
-        // the drain moves that tenant's head (plan PR 5, part 5b). Nothing is written.
+        // A pending record drains into the default chain: refused for another tenant until a
+        // pending row names its chain and the drain and the delete guard follow it (a schema
+        // change, owed: see the plan's PR 5). Nothing is written.
         if !tenant.is_default() {
             return Err(crate::chains::not_served(
                 tenant,

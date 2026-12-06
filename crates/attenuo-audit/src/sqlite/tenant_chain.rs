@@ -27,16 +27,17 @@
 //! default chain, these stop a bug in this crate, not someone who can write the file: such a
 //! person can drop the triggers. A verify against the signed checkpoints is what catches that.
 
+use std::collections::BTreeMap;
+
 use attenuo_core::{DecisionRecord, TenantId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
-use super::connection::{restore_sync, SYNC_FULL};
-use super::log::{entry_from_row, SqliteAudit, ENTRY_COLUMNS};
+use super::log::{entry_from_row, SqliteAudit, SqliteTx, ENTRY_COLUMNS};
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
-use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, HeadCheckpoint};
-use crate::chains::{not_served, stamped, tenant_chain, AuditChainsIn};
+use crate::chain_engine::{self, ChainTx, CheckpointTx};
+use crate::chains::{stamped, tenant_chain, AuditChainsIn};
 use crate::checkpoint::{
     verify_with_checkpoints_in, version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -366,126 +367,192 @@ impl CheckpointTx for TenantTx<'_> {
     }
 }
 
-impl SqliteAudit {
-    /// One transaction of a tenant's append: [`chain_engine::append_in`] over [`TenantTx`]
-    /// under the write gate, then the `COMMIT`, settled as the default chain's
-    /// ([`chain_engine::settle_commit`]) when it fails.
-    fn commit_tenant(
-        &self,
-        conn: &mut Connection,
-        chain: &ChainRef,
-        records: Vec<DecisionRecord>,
-        slack: bool,
-        sync: bool,
-    ) -> chain_engine::Committed {
-        let inner = &self.inner;
-        if let Err(e) = inner.end_open_transaction(conn) {
-            return Err(CommitFailure::NotCommitted(e, records));
+/// The chain engine's view of one SQLite transaction on either chain set: the default chain's
+/// tables ([`SqliteTx`]) or a tenant's ([`TenantTx`]), picked once from the chain reference.
+pub(super) enum AnyTx<'a> {
+    Default(SqliteTx<'a>),
+    Tenant(TenantTx<'a>),
+}
+
+impl<'a> AnyTx<'a> {
+    pub(super) fn new(conn: &'a Connection, chain: &'a ChainRef) -> Self {
+        match TenantTx::new(conn, chain) {
+            Some(t) => Self::Tenant(t),
+            None => Self::Default(SqliteTx { conn, log: None }),
         }
-        if let Err(e) = inner.single.refuse_if_latched() {
-            return Err(CommitFailure::NotCommitted(e, records));
+    }
+}
+
+impl ChainTx for AnyTx<'_> {
+    fn head_link(&mut self) -> Result<(u64, String), AuditError> {
+        match self {
+            Self::Default(t) => t.head_link(),
+            Self::Tenant(t) => t.head_link(),
         }
-        let level = inner.relaxed_sync.filter(|_| sync);
-        if level.is_some() {
-            if let Err(e) = conn.pragma_update(None, "synchronous", SYNC_FULL) {
-                return Err(CommitFailure::NotCommitted(e.into(), records));
-            }
-        }
-        let out = self.commit_tenant_tx(conn, chain, records, slack);
-        if let Some(level) = level {
-            restore_sync(conn, level);
-        }
-        out
     }
 
-    fn commit_tenant_tx(
-        &self,
-        conn: &mut Connection,
-        chain: &ChainRef,
-        records: Vec<DecisionRecord>,
-        slack: bool,
-    ) -> chain_engine::Committed {
-        let inner = &self.inner;
-        let gate = inner.gate.hold();
-        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            Ok(tx) => tx,
-            Err(e) => return Err(CommitFailure::NotCommitted(e.into(), records)),
-        };
-        let every = inner.checkpointing.as_ref().map(|c| c.every);
-        let Some(mut ttx) = TenantTx::new(&tx, chain) else {
-            return Err(CommitFailure::NotCommitted(
-                AuditError::ChainNotServed("the default chain is not a tenant chain".into()),
-                records,
+    fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
+        match self {
+            Self::Default(t) => t.newest_checkpoint_seq(),
+            Self::Tenant(t) => t.newest_checkpoint_seq(),
+        }
+    }
+
+    fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
+        match self {
+            Self::Default(t) => t.insert_entry(entry, record_json),
+            Self::Tenant(t) => t.insert_entry(entry, record_json),
+        }
+    }
+
+    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+        match self {
+            Self::Default(t) => t.checkpoint_at(seq),
+            Self::Tenant(t) => t.checkpoint_at(seq),
+        }
+    }
+
+    fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
+        match self {
+            Self::Default(t) => t.insert_checkpoint_if_absent(cp),
+            Self::Tenant(t) => t.insert_checkpoint_if_absent(cp),
+        }
+    }
+}
+
+/// The head of every tenant's chain the file holds, `(seq, entry_hash)` by tenant: what the
+/// single-writer latch remembers when it is turned on. A chain whose name is not a tenant name
+/// this version accepts (none is written by it) is left out.
+pub(super) fn tenant_heads(
+    conn: &Connection,
+) -> Result<BTreeMap<TenantId, (u64, String)>, AuditError> {
+    let mut stmt = conn.prepare(
+        "SELECT a.tenant, a.seq, a.entry_hash FROM tenant_audit a \
+         WHERE a.seq = (SELECT MAX(b.seq) FROM tenant_audit b WHERE b.tenant = a.tenant)",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (tenant, seq, hash) = row?;
+        if let Ok(t) = TenantId::parse(&tenant) {
+            out.insert(t, (u64::try_from(seq).unwrap_or(0), hash));
+        }
+    }
+    Ok(out)
+}
+
+/// Every tenant's chain with its head seq and the seq of its newest checkpoint, in tenant
+/// order: what the signer reads to find the chains that owe a checkpoint. A chain whose name
+/// is not a tenant name this version accepts is left out.
+pub(super) fn chain_tails(conn: &Connection) -> Result<Vec<(TenantId, u64, u64)>, AuditError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.tenant, \
+         COALESCE((SELECT a.seq FROM tenant_audit a WHERE a.tenant = m.tenant \
+                   ORDER BY a.seq DESC LIMIT 1), 0), \
+         COALESCE((SELECT MAX(c.seq) FROM tenant_checkpoints c WHERE c.tenant = m.tenant), 0) \
+         FROM chain_meta m ORDER BY m.tenant",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (tenant, head, last) = row?;
+        if let Ok(t) = TenantId::parse(&tenant) {
+            out.push((
+                t,
+                u64::try_from(head).unwrap_or(0),
+                u64::try_from(last).unwrap_or(0),
             ));
-        };
-        let appended = match chain_engine::append_in(&mut ttx, records, every, slack) {
-            Ok(a) => a,
-            Err(failure) => {
-                drop(tx);
-                return Err(failure.into());
-            }
-        };
-        if appended.entries.is_empty() {
-            drop(tx);
-            return Ok((appended.entries, appended.rest));
         }
-        let sent = inner.send_commit(tx);
-        let failed = match sent {
-            Ok(()) => None,
-            Err((error, left_open)) => {
-                let found = appended
-                    .entries
-                    .first()
-                    .map_or(Ok(None), |first| self.lookup_tenant(conn, chain, first));
-                let outcome = chain_engine::settle_commit(&appended.entries, left_open, found);
-                Some((error, outcome))
-            }
-        };
-        drop(gate);
-        match failed {
-            None => Ok((appended.entries, appended.rest)),
-            Some((error, outcome)) => {
-                tracing::error!(
-                    chain = %chain,
-                    head = appended.head,
-                    error = %error,
-                    outcome = ?outcome,
-                    "attenuo-audit: a tenant chain's commit failed with its outcome open"
-                );
-                Err(CommitFailure::Uncertain(chain_engine::Uncertain {
-                    outcome,
-                    error,
-                    written: appended.entries.len(),
-                    rest: appended.rest.len(),
-                }))
+    }
+    Ok(out)
+}
+
+impl CheckpointTx for AnyTx<'_> {
+    fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+        match self {
+            Self::Default(t) => t.entry(seq),
+            Self::Tenant(t) => t.entry(seq),
+        }
+    }
+
+    fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
+        match self {
+            Self::Default(t) => t.newest_anchor(),
+            Self::Tenant(t) => t.newest_anchor(),
+        }
+    }
+}
+
+impl SqliteAudit {
+    /// [`request_pass`](SqliteAudit::request_pass) for `chain`: ask for a signer pass that
+    /// serves it (with a checkpoint of its head at `head_request`) and wait until `deadline`.
+    pub(super) fn request_chain_pass(
+        &self,
+        chain: &ChainRef,
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        match chain.tenant() {
+            None => self.request_pass(deadline, head_request),
+            Some(tenant) => {
+                self.request_chains_pass(std::slice::from_ref(tenant), deadline, head_request)
             }
         }
     }
 
-    /// After a failed `COMMIT`: `(seq, entry_hash)` of the row of the chain that holds the
-    /// record id of `first`, read on the writer's connection once any transaction left open
-    /// is rolled back.
-    fn lookup_tenant(
+    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
+    /// checkpoint of each head at `head_request`), and wait until one has, or until
+    /// `deadline`: the first error of those chains' passes.
+    fn request_chains_pass(
         &self,
-        conn: &Connection,
-        chain: &ChainRef,
-        first: &AuditEntry,
-    ) -> Result<Option<(u64, String)>, AuditError> {
-        self.inner.end_open_transaction(conn)?;
-        let Some(tenant) = chain.tenant() else {
-            return Ok(None);
-        };
-        let row = conn
-            .prepare_cached(
-                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 AND \
-                 (CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END) \
-                 = ?2 ORDER BY seq LIMIT 1",
-            )?
-            .query_row(params![tenant.as_str(), first.record.id.to_string()], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?;
-        Ok(row.map(|(seq, hash)| (u64::try_from(seq).unwrap_or(0), hash)))
+        tenants: &[TenantId],
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        #[cfg(test)]
+        if self.inner.inline_signer {
+            // One pass serves a few chains: as many passes as the chains need, one round.
+            let want = self.inner.signer.ask_chains(tenants, head_request);
+            let mut last = Ok(());
+            for _ in 0..=tenants.len() {
+                let answers: Option<Vec<_>> = tenants
+                    .iter()
+                    .map(|t| self.inner.signer.chain_answer(t, want))
+                    .collect();
+                if let Some(answers) = answers {
+                    return answers
+                        .into_iter()
+                        .collect::<Result<(), _>>()
+                        .map_err(|e| e.to_audit());
+                }
+                last = self
+                    .inner
+                    .sign_pass(super::signer::Conn::Lock(&self.inner.conn), Some(deadline));
+            }
+            last.map_err(|e| e.to_audit())?;
+            return Err(AuditError::Storage(
+                "no inline pass served every chain asked for".into(),
+            ));
+        }
+        self.ensure_signer();
+        self.inner.signer.request_and_wait_chains(
+            tenants,
+            deadline,
+            head_request,
+            self.inner.signer_backend(),
+        )
     }
 
     /// The newest seq and the checkpoints of `tenant`'s chain, in one read transaction.
@@ -568,6 +635,10 @@ impl SqliteAudit {
 }
 
 impl AuditChainsIn for SqliteAudit {
+    /// Through the writer, as an append to the log: on the caller's thread when nothing is
+    /// queued and the connection is free, else in the writer's next batch, which takes the
+    /// chains in turn and moves each chain's head in one transaction. At the chain's bound the
+    /// record waits for a signer pass that serves this chain.
     fn chain_append(
         &self,
         tenant: &TenantId,
@@ -576,31 +647,7 @@ impl AuditChainsIn for SqliteAudit {
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
-        // Latched: nothing more is written to any chain (ADR-0038).
-        self.inner.single.refuse_if_latched()?;
-        if self.inner.single.watching() {
-            return Err(not_served(
-                tenant,
-                "an append while the single-writer latch is on",
-            ));
-        }
-        self.inner.signer.yield_to_signer();
-        let mut conn = self.inner.conn.lock()?;
-        let mut results = chain_engine::append_batch(
-            vec![record],
-            &[opts.slack],
-            |records, slack| self.commit_tenant(&mut conn, &chain, records, slack, opts.synced),
-            || {
-                Err(not_served(
-                    tenant,
-                    "a wait at the bound of unsigned entries (ask for a checkpoint of the \
-                     chain's head)",
-                ))
-            },
-        );
-        results
-            .pop()
-            .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()))
+        self.append_with(&chain, record, opts.synced, opts.slack)
     }
 
     fn chain_head(&self, tenant: &TenantId) -> Result<Option<AuditEntry>, AuditError> {
@@ -656,61 +703,160 @@ impl AuditChainsIn for SqliteAudit {
         )
     }
 
-    /// Read the head and what it owes in one transaction, sign with no lock held, then store
-    /// the signature in a transaction of its own at `synchronous=FULL`, the signer's key held
-    /// from its `kid` check to the commit (as the default chain's signer). The checkpoint is
-    /// not handed to the checkpoint hook: the sink keeps one prefix per chain only from part
-    /// 5c on.
+    /// Asked of the signer, as [`AuditLog::checkpoint_signed`](crate::AuditLog) for the
+    /// default chain: the stored checkpoint when the head has one, else a pass that serves
+    /// this chain signs its head at `now` (or a later head), waited for within the signing
+    /// budget, holding no lock. The checkpoint is not handed to the checkpoint hook: the sink
+    /// keeps one prefix per chain only from plan PR 5, part 5c, on.
     fn chain_checkpoint_signed(
         &self,
         tenant: &TenantId,
         now: OffsetDateTime,
     ) -> Result<Checkpoint, AuditError> {
         let chain = tenant_chain(tenant)?;
-        let c = self
-            .inner
-            .checkpointing
-            .as_ref()
-            .ok_or(AuditError::NoCheckpointSigner)?;
-        let target = {
+        if self.inner.checkpointing.is_none() {
+            return Err(AuditError::NoCheckpointSigner);
+        }
+        let head = {
             let mut conn = self.inner.conn.lock()?;
             self.inner.end_open_transaction(&conn)?;
             let tx = conn.transaction()?;
-            let Some(mut ttx) = TenantTx::new(&tx, &chain) else {
-                return Err(AuditError::ChainNotServed("not a tenant chain".into()));
-            };
-            match chain_engine::head_target_in(&mut ttx, &chain, now)? {
-                HeadCheckpoint::Stored(cp) => return Ok(cp),
-                HeadCheckpoint::Owed(t) => t,
+            let mut ttx = TenantTx::new(&tx, &chain)
+                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+            let (seq, hash) = ttx.head_link()?;
+            match ttx.checkpoint_at(seq)? {
+                Some(cp) if cp.head_hash == hash => return Ok(cp),
+                // Never sign over a conflict: the log and an earlier checkpoint disagree.
+                Some(_) => {
+                    return Err(AuditError::Corrupt {
+                        seq,
+                        detail: chain_engine::fault::CONFLICT.into(),
+                    })
+                }
+                None => seq,
             }
         };
-        let cp = chain_engine::sign_target_in(&c.signer(), &chain, &target, None)?;
-        self.inner.single.refuse_if_latched()?;
-        let mut conn = self.inner.conn.lock()?;
-        self.inner.end_open_transaction(&conn)?;
-        let key = c
-            .signer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let level = self.inner.relaxed_sync;
-        if level.is_some() {
-            conn.pragma_update(None, "synchronous", SYNC_FULL)?;
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        self.request_chain_pass(&chain, deadline, Some(now))?;
+        // Read back on the writer's connection, as the default chain's checkpoint is: the
+        // reader is not used, so a closed store leaves no write-ahead log behind.
+        let found = {
+            let conn = self.inner.conn.lock()?;
+            covering_in(&conn, tenant, i64::try_from(head).unwrap_or(i64::MAX))?
+        };
+        found.ok_or_else(|| {
+            AuditError::Signer(attenuo_token::SignerError::new(
+                self.inner.signer_backend(),
+                attenuo_token::SignerErrorKind::Timeout,
+                "no checkpoint of the head was signed within the signing budget",
+            ))
+        })
+    }
+
+    fn chain_checkpoint_if_new(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        let (head, last) = {
+            let conn = self.read_conn()?;
+            let head: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM tenant_audit WHERE tenant = ?1",
+                [tenant.as_str()],
+                |r| r.get(0),
+            )?;
+            let last: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM tenant_checkpoints WHERE tenant = ?1",
+                [tenant.as_str()],
+                |r| r.get(0),
+            )?;
+            (head, last)
+        };
+        if head == 0 || head <= last {
+            return Ok(None);
         }
-        let stored = (|| {
-            let _gate = self.inner.gate.hold();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let Some(mut ttx) = TenantTx::new(&tx, &chain) else {
-                return Err(AuditError::ChainNotServed("not a tenant chain".into()));
-            };
-            let (stored, _) = chain_engine::store_signed(&mut ttx, &cp, &key.kid())?;
-            tx.commit()?;
-            Ok(stored)
-        })();
-        if let Some(level) = level {
-            restore_sync(&conn, level);
+        self.chain_checkpoint_signed(tenant, now).map(Some)
+    }
+
+    fn chain_settle_checkpoints(&self, tenant: &TenantId) -> Result<(), AuditError> {
+        let chain = tenant_chain(tenant)?;
+        if self.inner.checkpointing.is_none() {
+            return Ok(());
         }
-        drop(key);
-        stored
+        self.request_chain_pass(
+            &chain,
+            std::time::Instant::now() + crate::SIGNING_BUDGET,
+            None,
+        )
+    }
+
+    fn chain_checkpoints_before(
+        &self,
+        tenant: &TenantId,
+        before: u64,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
+             WHERE tenant = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                tenant.as_str(),
+                i64::try_from(before).unwrap_or(i64::MAX),
+                usize_to_i64(limit)
+            ],
+            checkpoint_of(tenant),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn chain_checkpoint_covering(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        let Ok(seq) = i64::try_from(seq) else {
+            return Ok(None);
+        };
+        let conn = self.read_conn()?;
+        covering_in(&conn, tenant, seq)
+    }
+
+    fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
+        let moved: Vec<TenantId> = {
+            let conn = self.read_conn()?;
+            chain_tails(&conn)?
+                .into_iter()
+                .filter(|(_, head, last)| head > last)
+                .map(|(t, _, _)| t)
+                .collect()
+        };
+        if moved.is_empty() {
+            return Ok(0);
+        }
+        if self.inner.checkpointing.is_none() {
+            return Err(AuditError::NoCheckpointSigner);
+        }
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        self.request_chains_pass(&moved, deadline, Some(now))?;
+        Ok(moved.len())
+    }
+
+    fn chain_signing_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        tenant_chain(tenant)?;
+        let conn = self.read_conn()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT DISTINCT kid FROM tenant_checkpoints WHERE tenant = ?1")?;
+        let rows = stmt.query_map([tenant.as_str()], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn chain_checkpoints_between(
@@ -735,4 +881,19 @@ impl AuditChainsIn for SqliteAudit {
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// The oldest checkpoint of `tenant`'s chain at or past `seq`, read on `conn`.
+fn covering_in(
+    conn: &Connection,
+    tenant: &TenantId,
+    seq: i64,
+) -> Result<Option<Checkpoint>, AuditError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
+             WHERE tenant = ?1 AND seq >= ?2 ORDER BY seq LIMIT 1",
+        )?
+        .query_row(params![tenant.as_str(), seq], checkpoint_of(tenant))
+        .optional()?)
 }

@@ -80,6 +80,10 @@ pub struct SingleWriterMarker {
     pub found_hash: String,
     /// When the latch closed (RFC 3339, UTC).
     pub at: String,
+    /// The tenant whose chain's head was found moved (ADR-0039 section 6); absent for the
+    /// default chain, so a default chain's marker reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
 }
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>, AuditError> {
@@ -455,6 +459,74 @@ pub fn single_writer_latch(
         Some(Ok(m)) => (Some(m), None),
         Some(Err(_)) => (None, raw.clone()),
     };
+    // A latch found on a tenant's chain (ADR-0039 section 6): its rows are that chain's, and
+    // this version cannot acknowledge it, since the acknowledgement record has no field that
+    // names the chain (multi-tenancy plan PR 13 owes it; tenancy cannot be turned on before).
+    if let Some((m, chain)) = marker.as_ref().and_then(|m| Some((m, m.chain.clone()?))) {
+        if !matches!(ask, SingleWriterAck::Show) {
+            return Err(AuditError::ChainNotServed(format!(
+                "the latch was found on the chain of tenant `{chain}`, and this version cannot \
+                 acknowledge a latch on a tenant's chain; the file was not changed"
+            )));
+        }
+        let head: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 \
+                 ORDER BY seq DESC LIMIT 1",
+                [chain.as_str()],
+                |r| Ok((u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0), r.get(1)?)),
+            )
+            .optional()?;
+        let from = i64::try_from(m.expected_seq).unwrap_or(i64::MAX);
+        let after: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM tenant_audit WHERE tenant = ?1 AND seq > ?2",
+            params![chain.as_str(), from],
+            |r| r.get(0),
+        )?;
+        let foreign_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, entry_hash, at, kind, tool, decision FROM tenant_audit \
+                 WHERE tenant = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            )?;
+            let limit = i64::try_from(FOREIGN_ROWS_SHOWN).unwrap_or(i64::MAX);
+            let rows = stmt
+                .query_map(params![chain.as_str(), from, limit], |r| {
+                    Ok(ForeignRow {
+                        seq: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        entry_hash: r.get(1)?,
+                        at: r.get(2)?,
+                        kind: r.get(3)?,
+                        tool: r.get(4)?,
+                        decision: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let intact = m.expected_seq == 0
+            || tx
+                .query_row(
+                    "SELECT entry_hash FROM tenant_audit WHERE tenant = ?1 AND seq = ?2",
+                    params![chain.as_str(), from],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .as_deref()
+                == Some(m.expected_hash.as_str());
+        let pending_acknowledgements = read_acknowledgements(&tx)?.len();
+        tx.commit()?;
+        return Ok(SingleWriterReport {
+            path,
+            marker,
+            unreadable_marker,
+            head,
+            rows_after_expected: u64::try_from(after).unwrap_or(0),
+            foreign_rows,
+            expected_row_intact: intact,
+            pending_acknowledgements,
+            outcome: Acknowledged::NotAsked,
+        });
+    }
     let head = super::log::head_link(&tx).ok().filter(|(seq, _)| *seq > 0);
     let mut acks = read_acknowledgements(&tx)?;
     let (rows_after_expected, foreign_rows, expected_row_intact) = match &marker {

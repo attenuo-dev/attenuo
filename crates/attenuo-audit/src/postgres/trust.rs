@@ -1025,6 +1025,162 @@ pub(super) fn tenant_signed_between(
     Ok(out)
 }
 
+/// Up to `n` checkpoints of the tenant chain `chain` with `seq < before` that verify, newest
+/// first, read a page at a time (the rows that do not verify are passed over).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_before(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    before: u64,
+    n: usize,
+) -> Result<Vec<Checkpoint>, AuditError> {
+    let t = tenant_of(chain)?;
+    let mut below = bound(before);
+    let mut out = Vec::new();
+    while out.len() < n {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 AND seq < $2 \
+                 ORDER BY seq DESC LIMIT $3"
+            ),
+            &[&t, &below, &PAGE],
+        )?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+        for row in &rows {
+            let cp = tenant_checkpoint_of(chain, row)?;
+            below = big(cp.seq, "seq")?;
+            if trust.tenant_checkpoint(chain, &cp) && out.len() < n {
+                out.push(cp);
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The first checkpoint of the tenant chain `chain` at or after `seq` that verifies.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_covering(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<Option<Checkpoint>, AuditError> {
+    let t = tenant_of(chain)?;
+    let mut from = bound(seq);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 AND seq >= $2 ORDER BY seq LIMIT $3"
+            ),
+            &[&t, &from, &PAGE],
+        )?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+        for row in &rows {
+            let cp = tenant_checkpoint_of(chain, row)?;
+            from = big(cp.seq, "seq")?.saturating_add(1);
+            if trust.tenant_checkpoint(chain, &cp) {
+                return Ok(Some(cp));
+            }
+        }
+        if !full {
+            return Ok(None);
+        }
+    }
+}
+
+/// The checkpoint row of the tenant chain `chain` at `seq`, verified
+/// ([`Trust::tenant_checkpoint`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_checkpoint_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<Stored, AuditError> {
+    let t = tenant_of(chain)?;
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(Stored::Empty);
+    };
+    let Some(row) = tx.query_opt(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq = $2"
+        ),
+        &[&t, &seq],
+    )?
+    else {
+        return Ok(Stored::Empty);
+    };
+    let cp = tenant_checkpoint_of(chain, &row)?;
+    Ok(if trust.tenant_checkpoint(chain, &cp) {
+        Stored::Signed(cp)
+    } else {
+        Stored::Unsigned
+    })
+}
+
+/// The trusted keys that signed a checkpoint of the tenant chain `chain` that verifies. For
+/// each key its rows are read newest first, as [`named_kids`] reads the default chain's, and
+/// past [`SCAN_MAX`] rows of a key that do not verify the read fails (fail closed).
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] past that cap; a store fault.
+pub(super) fn tenant_named_kids(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<BTreeSet<String>, AuditError> {
+    let t = tenant_of(chain)?;
+    let mut out = BTreeSet::new();
+    for kid in trust.kids() {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 AND kid = $2 \
+                 ORDER BY seq DESC LIMIT $3"
+            ),
+            &[&t, &kid, &SCAN_MAX.saturating_add(1)],
+        )?;
+        let mut read = 0i64;
+        for row in &rows {
+            let cp = tenant_checkpoint_of(chain, row)?;
+            if trust.tenant_checkpoint(chain, &cp) {
+                out.insert(kid.clone());
+                break;
+            }
+            read += 1;
+            if read > SCAN_MAX {
+                return Err(too_many_named(
+                    &kid,
+                    "tenant checkpoint",
+                    usize::try_from(SCAN_MAX).unwrap_or(usize::MAX),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Every checkpoint row of the tenant chain `chain`, unverified, for a signed verify, and the
 /// number of its anchor rows (this version writes none, so any is a fault the caller reports).
 ///

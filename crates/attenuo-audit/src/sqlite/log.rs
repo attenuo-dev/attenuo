@@ -17,6 +17,7 @@ use super::connection::{
 };
 use super::migrations::{check_entry_hash, migrate, SchemaState};
 use super::schema::RECORD_ID_EXPR;
+use super::tenant_chain::AnyTx;
 #[cfg(any(test, feature = "testing"))]
 use super::wal::WalTimings;
 use super::wal::{
@@ -26,6 +27,7 @@ use super::wal::{
 };
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::audit_store::{AuditLog, StorageFlush};
+use crate::chain::ChainRef;
 use crate::chain_engine::{self, ChainTx, CheckpointTx};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
@@ -470,6 +472,9 @@ pub(super) struct Inner {
     pub(super) gate: WriteGate,
     /// The writer's queue capacity, at least 1 ([`SqliteAudit::with_append_limits`]).
     append_queue: usize,
+    /// Jobs queued for the writer and not taken into a batch yet: in its channel, or in its
+    /// lists by chain ([`Waiting`]). Never more than `append_queue`.
+    queued: std::sync::atomic::AtomicUsize,
     /// How long an append waits for the writer ([`SqliteAudit::with_append_limits`]).
     append_timeout: Duration,
     /// Appends shed so far.
@@ -578,6 +583,8 @@ impl std::fmt::Debug for SqliteAudit {
 
 /// One append waiting for the writer.
 struct Job {
+    /// The chain the record goes to.
+    chain: ChainRef,
     record: DecisionRecord,
     /// [`AuditSink::append_synced`]: the batch that carries this record commits at `FULL`.
     sync: bool,
@@ -646,15 +653,24 @@ impl Writer {
     fn append(
         &self,
         inner: &Inner,
+        chain: ChainRef,
         record: DecisionRecord,
         sync: bool,
         slack: bool,
     ) -> Result<AuditEntry, AuditError> {
         let stopped = || AuditError::Storage("the audit writer is not running".into());
         let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
+        // The queue's capacity counts the jobs in the channel and those the writer holds in
+        // its lists by chain, not yet taken into a batch.
+        if inner.queued.fetch_add(1, Ordering::AcqRel) >= inner.append_queue.max(1) {
+            inner.queued.fetch_sub(1, Ordering::AcqRel);
+            inner.shed.queue_full.fetch_add(1, Ordering::Relaxed);
+            return Err(AuditError::Overloaded("the audit writer's queue is full"));
+        }
         let (reply, answer) = mpsc::sync_channel(1);
         let claim = Arc::new(AtomicU8::new(WAITING));
         match jobs.try_send(Job {
+            chain,
             record,
             reply,
             sync,
@@ -663,10 +679,14 @@ impl Writer {
         }) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
+                inner.queued.fetch_sub(1, Ordering::AcqRel);
                 inner.shed.queue_full.fetch_add(1, Ordering::Relaxed);
                 return Err(AuditError::Overloaded("the audit writer's queue is full"));
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => return Err(stopped()),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                inner.queued.fetch_sub(1, Ordering::AcqRel);
+                return Err(stopped());
+            }
         }
         // Tests: start the wait only once the writer holds the batch, so it runs out there.
         #[cfg(test)]
@@ -718,15 +738,73 @@ impl Drop for Writer {
     }
 }
 
+/// The jobs the writer took from its channel and has not put in a batch yet, one list per
+/// chain, each in the order the jobs came.
+#[derive(Default)]
+struct Waiting {
+    by_chain: BTreeMap<ChainRef, std::collections::VecDeque<Job>>,
+    /// The chain the last batch started with: the next starts past it.
+    cursor: Option<ChainRef>,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.by_chain.is_empty()
+    }
+
+    fn push(&mut self, job: Job) {
+        self.by_chain
+            .entry(job.chain.clone())
+            .or_default()
+            .push_back(job);
+    }
+
+    /// The next batch, at most `max` jobs, taken round-robin: one job of each chain in turn,
+    /// starting past the chain the last batch started with, until the batch is full or no job
+    /// waits. So a flood of one chain's records never holds another chain's record back by
+    /// more than one batch (ADR-0039 section 6, point 6), and the order within each chain
+    /// is the order its jobs came.
+    fn take_batch(&mut self, max: usize, queued: &std::sync::atomic::AtomicUsize) -> Vec<Job> {
+        let chains: Vec<ChainRef> = self.by_chain.keys().cloned().collect();
+        let order = chain_engine::round_robin(&chains, self.cursor.as_ref(), chains.len());
+        self.cursor = order.first().cloned();
+        let mut batch = Vec::new();
+        'fill: loop {
+            let mut took = false;
+            for chain in &order {
+                if batch.len() >= max {
+                    break 'fill;
+                }
+                if let Some(job) = self.by_chain.get_mut(chain).and_then(|q| q.pop_front()) {
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                    batch.push(job);
+                    took = true;
+                }
+            }
+            if !took {
+                break;
+            }
+        }
+        self.by_chain.retain(|_, q| !q.is_empty());
+        batch
+    }
+}
+
 fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
-    while let Ok(first) = jobs.recv() {
-        let mut batch: Vec<Job> = vec![first];
-        while batch.len() < MAX_BATCH {
-            match jobs.try_recv() {
-                Ok(job) => batch.push(job),
+    let mut waiting = Waiting::default();
+    loop {
+        if waiting.is_empty() {
+            match jobs.recv() {
+                Ok(job) => waiting.push(job),
                 Err(_) => break,
             }
         }
+        // Everything in the channel, so that each chain's first job is seen: the channel and
+        // these lists hold no more than the queue's capacity together (`Inner::queued`).
+        while let Ok(job) = jobs.try_recv() {
+            waiting.push(job);
+        }
+        let batch = waiting.take_batch(MAX_BATCH, &inner.queued);
         // Claim the jobs only once the connection is held, right before the commit: a job
         // whose caller gave up meanwhile (the connection was busy) is dropped unwritten, and
         // a claimed job is committed or fails without further waits on anything but the
@@ -743,7 +821,7 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
             }
         };
         // Jobs whose callers gave up are dropped here, before anything is written; the rest
-        // keep the order in which they reached the queue.
+        // keep the order in which they reached the queue, within each chain.
         let batch: Vec<Job> = batch.into_iter().filter_map(Job::take).collect();
         if batch.is_empty() {
             continue;
@@ -755,13 +833,40 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
         // One record that must be synced makes the whole batch commit at `FULL`: one sync
         // covers them all.
         let sync = batch.iter().any(|j| j.sync);
-        let slack: Vec<bool> = batch.iter().map(|j| j.slack).collect();
-        let (records, replies): (Vec<_>, Vec<_>) =
-            batch.into_iter().map(|j| (j.record, j.reply)).unzip();
-        let results = inner.append_guarded(conn, records, sync, &slack);
-        for (reply, result) in replies.into_iter().zip(results) {
-            // The caller always waits for its answer; a send can only fail if it panicked.
-            let _ = reply.send(result);
+        let mut groups: Vec<(ChainRef, Vec<usize>)> = Vec::new();
+        for (i, job) in batch.iter().enumerate() {
+            match groups.iter_mut().find(|(c, _)| *c == job.chain) {
+                Some((_, idx)) => idx.push(i),
+                None => groups.push((job.chain.clone(), vec![i])),
+            }
+        }
+        let mut slots: Vec<Option<Job>> = batch.into_iter().map(Some).collect();
+        let parts: Vec<(ChainRef, Vec<Job>)> = groups
+            .into_iter()
+            .map(|(chain, idx)| {
+                let jobs = idx.iter().filter_map(|i| slots[*i].take()).collect();
+                (chain, jobs)
+            })
+            .collect();
+        let parts: Vec<(ChainRef, Vec<DecisionRecord>, Vec<bool>, Vec<_>)> = parts
+            .into_iter()
+            .map(|(chain, jobs)| {
+                let slack = jobs.iter().map(|j| j.slack).collect();
+                let (records, replies): (Vec<_>, Vec<_>) =
+                    jobs.into_iter().map(|j| (j.record, j.reply)).unzip();
+                (chain, records, slack, replies)
+            })
+            .collect();
+        let (inputs, replies): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .map(|(chain, records, slack, replies)| ((chain, records, slack), replies))
+            .unzip();
+        let results = inner.append_chains(conn, inputs, sync);
+        for (replies, results) in replies.into_iter().zip(results) {
+            for (reply, result) in replies.into_iter().zip(results) {
+                // The caller always waits for its answer; a send can only fail if it panicked.
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -821,7 +926,15 @@ impl Inner {
         chain_engine::append_batch(
             records,
             slack,
-            |records, slack| self.commit(&mut conn.borrow_mut(), records, sync, slack),
+            |records, slack| {
+                self.commit(
+                    &mut conn.borrow_mut(),
+                    &ChainRef::default_chain(),
+                    records,
+                    sync,
+                    slack,
+                )
+            },
             || {
                 let by = self.wait_deadline(&deadline);
                 if self.inline_signer {
@@ -846,6 +959,7 @@ impl Inner {
     /// (one [`SIGNING_BUDGET`] for the whole batch) and taken again after: a revocation, a
     /// lease store write on the same file, or the signer itself is never held up by an append
     /// waiting for a signature.
+    #[cfg(test)]
     pub(super) fn append_guarded(
         &self,
         conn: std::sync::MutexGuard<'_, Connection>,
@@ -853,14 +967,29 @@ impl Inner {
         sync: bool,
         slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
-        self.observe_head(&conn);
+        self.append_guarded_in(conn, &ChainRef::default_chain(), records, sync, slack)
+    }
+
+    /// [`append_guarded`](Self::append_guarded) on the chain `chain`: at that chain's bound
+    /// the batch waits for a signer pass that serves that chain.
+    pub(super) fn append_guarded_in(
+        &self,
+        conn: std::sync::MutexGuard<'_, Connection>,
+        chain: &ChainRef,
+        records: Vec<DecisionRecord>,
+        sync: bool,
+        slack: &[bool],
+    ) -> Vec<Result<AuditEntry, AuditError>> {
+        if chain.is_default() {
+            self.observe_head(&conn);
+        }
         let held = std::cell::RefCell::new(Some(conn));
         let deadline = std::cell::Cell::new(None);
         chain_engine::append_batch(
             records,
             slack,
             |records, slack| match held.borrow_mut().as_mut() {
-                Some(conn) => self.commit(conn, records, sync, slack),
+                Some(conn) => self.commit(conn, chain, records, sync, slack),
                 None => Err(chain_engine::CommitFailure::NotCommitted(
                     AuditError::Poisoned,
                     records,
@@ -879,20 +1008,175 @@ impl Inner {
                     let Some(conn) = held.as_mut() else {
                         return Err(AuditError::Poisoned);
                     };
-                    return self
-                        .sign_pass(super::signer::Conn::Held(conn), Some(by))
-                        .map_err(|e| e.to_audit());
+                    return self.inline_wait(conn, chain, Some(by));
                 }
                 // Let the connection go while waiting; take it again after, behind the signer.
                 drop(held.borrow_mut().take());
-                let waited = self
-                    .signer
-                    .request_and_wait(by, None, self.signer_backend());
+                let waited = self.wait_for_signer(chain, by, None);
                 self.signer.yield_to_signer();
                 *held.borrow_mut() = self.conn.lock().ok();
                 waited
             },
         )
+    }
+
+    /// Ask the signer for a pass that serves `chain` (with a checkpoint of its head at
+    /// `head_request`) and wait for it until `deadline`, holding nothing: the default chain's
+    /// pass, or a pass that served that tenant's chain.
+    pub(super) fn wait_for_signer(
+        &self,
+        chain: &ChainRef,
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        match chain.tenant() {
+            None => self
+                .signer
+                .request_and_wait(deadline, head_request, self.signer_backend()),
+            Some(t) => self.signer.request_and_wait_chains(
+                std::slice::from_ref(t),
+                deadline,
+                head_request,
+                self.signer_backend(),
+            ),
+        }
+    }
+
+    /// Tests: one pass on the caller's thread, with the connection it holds, that serves
+    /// `chain`; its answer for that chain.
+    #[cfg(test)]
+    pub(super) fn inline_wait(
+        &self,
+        conn: &mut Connection,
+        chain: &ChainRef,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), AuditError> {
+        let Some(t) = chain.tenant() else {
+            return self
+                .sign_pass(super::signer::Conn::Held(conn), deadline)
+                .map_err(|e| e.to_audit());
+        };
+        let want = self.signer.ask_chains(std::slice::from_ref(t), None);
+        let pass = self.sign_pass(super::signer::Conn::Held(conn), deadline);
+        match self.signer.chain_answer(t, want) {
+            Some(r) => r.map_err(|e| e.to_audit()),
+            None => pass.map_err(|e| e.to_audit()),
+        }
+    }
+
+    /// Commit a writer's batch: one group per chain, `(chain, records, slack)`, in the order
+    /// the chains came, as one transaction when possible ([`commit_groups`](Self::commit_groups));
+    /// one list of results per group.
+    ///
+    /// - The prefix of every chain under its own bound commits in that one transaction.
+    /// - What a chain at its bound has left waits for a signer pass that serves that chain and
+    ///   goes on as an append of its own ([`append_guarded_in`](Self::append_guarded_in)); the
+    ///   other chains' records are committed and answered already.
+    /// - A transaction refused before its commit by a latch refuses every record of it; one
+    ///   refused for another reason (a bad record) is tried again one chain at a time, each
+    ///   as an append of its own, so that one bad record fails only its own append.
+    /// - A commit whose outcome is open covers every record of the transaction, of every
+    ///   chain (ADR-0037 section 10): none is tried again, and the records refused at a
+    ///   bound fail as not committed.
+    pub(super) fn append_chains(
+        &self,
+        conn: std::sync::MutexGuard<'_, Connection>,
+        groups: Vec<(ChainRef, Vec<DecisionRecord>, Vec<bool>)>,
+        sync: bool,
+    ) -> Vec<Vec<Result<AuditEntry, AuditError>>> {
+        if groups.len() == 1 {
+            let mut groups = groups;
+            let Some((chain, records, slack)) = groups.pop() else {
+                return Vec::new();
+            };
+            return vec![self.append_guarded_in(conn, &chain, records, sync, &slack)];
+        }
+        let conn = conn;
+        self.observe_head(&conn);
+        let chains: Vec<ChainRef> = groups.iter().map(|g| g.0.clone()).collect();
+        let slacks: Vec<Vec<bool>> = groups.iter().map(|g| g.2.clone()).collect();
+        let tx_groups: Vec<Group> = groups
+            .into_iter()
+            .map(|(chain, records, slack)| Group {
+                chain,
+                records,
+                slack: !slack.is_empty() && slack.iter().all(|s| *s),
+            })
+            .collect();
+        let mut held = Some(conn);
+        let committed = match held.as_mut() {
+            Some(c) => self.commit_groups(c, tx_groups, sync),
+            None => return Vec::new(),
+        };
+        // The connection for an append of its own after the transaction: the one held, then
+        // taken again behind the signer.
+        let mut next_conn = || -> Option<std::sync::MutexGuard<'_, Connection>> {
+            held.take().or_else(|| {
+                self.signer.yield_to_signer();
+                self.conn.lock().ok()
+            })
+        };
+        let poisoned = |n: usize| {
+            (0..n)
+                .map(|_| Err(AuditError::Poisoned))
+                .collect::<Vec<_>>()
+        };
+        match committed {
+            Ok(done) => {
+                let mut out: Vec<Vec<Result<AuditEntry, AuditError>>> = Vec::new();
+                let mut later = Vec::new();
+                for (i, (entries, rest)) in done.into_iter().enumerate() {
+                    let n = entries.len();
+                    out.push(entries.into_iter().map(Ok).collect());
+                    if !rest.is_empty() {
+                        later.push((i, n, rest));
+                    }
+                }
+                for (i, from, rest) in later {
+                    let slack: Vec<bool> = slacks[i].iter().skip(from).copied().collect();
+                    let k = rest.len();
+                    match next_conn() {
+                        Some(c) => {
+                            out[i].extend(self.append_guarded_in(c, &chains[i], rest, sync, &slack))
+                        }
+                        None => out[i].extend(poisoned(k)),
+                    }
+                }
+                out
+            }
+            Err(GroupsFailure::Uncertain(u)) => u
+                .written
+                .iter()
+                .zip(&u.rest)
+                .map(|(w, r)| {
+                    let mut v: Vec<Result<AuditEntry, AuditError>> = (0..*w)
+                        .map(|_| Err(chain_engine::uncertain_error(u.outcome, &u.error)))
+                        .collect();
+                    v.extend((0..*r).map(|_| Err(chain_engine::not_committed(&u.error))));
+                    v
+                })
+                .collect(),
+            Err(GroupsFailure::NotCommitted(e, back)) if chain_engine::is_latched(&e) => back
+                .iter()
+                .map(|records| {
+                    records
+                        .iter()
+                        .map(|_| Err(chain_engine::copy_error(&e)))
+                        .collect()
+                })
+                .collect(),
+            Err(GroupsFailure::NotCommitted(_, back)) => back
+                .into_iter()
+                .enumerate()
+                .map(|(i, records)| {
+                    let k = records.len();
+                    match next_conn() {
+                        Some(c) => self.append_guarded_in(c, &chains[i], records, sync, &slacks[i]),
+                        None => poisoned(k),
+                    }
+                })
+                .collect(),
+        }
     }
 
     /// The deadline of a batch's waits at the bound: one [`SIGNING_BUDGET`] from its first.
@@ -915,200 +1199,329 @@ impl Inner {
         }
     }
 
-    /// One transaction ([`commit_tx`](Self::commit_tx)), at `synchronous=FULL` when `sync`
-    /// asks for it on a relaxed connection (a record appended with
-    /// [`append_synced`](AuditSink::append_synced)). A batch that crosses a checkpoint
+    /// One transaction ([`commit_groups`](Self::commit_groups)) of `records` on `chain`, at
+    /// `synchronous=FULL` when `sync` asks for it on a relaxed connection (a record appended
+    /// with [`append_synced`](AuditSink::append_synced)). A batch that crosses a checkpoint
     /// boundary commits at the store's own level: its checkpoint is signed afterwards and
     /// committed at `FULL` by the signer, which syncs these entries with it (SR-50).
     fn commit(
         &self,
         conn: &mut Connection,
+        chain: &ChainRef,
         records: Vec<DecisionRecord>,
         sync: bool,
         slack: bool,
     ) -> chain_engine::Committed {
+        let group = Group {
+            chain: chain.clone(),
+            records,
+            slack,
+        };
+        match self.commit_groups(conn, vec![group], sync) {
+            Ok(mut done) => Ok(done.pop().unwrap_or_default()),
+            Err(GroupsFailure::NotCommitted(e, mut back)) => Err(
+                chain_engine::CommitFailure::NotCommitted(e, back.pop().unwrap_or_default()),
+            ),
+            Err(GroupsFailure::Uncertain(u)) => Err(chain_engine::CommitFailure::Uncertain(
+                chain_engine::Uncertain {
+                    outcome: u.outcome,
+                    error: u.error,
+                    written: u.written.iter().sum(),
+                    rest: u.rest.iter().sum(),
+                },
+            )),
+        }
+    }
+
+    /// One transaction of `groups` (each one chain's records, in order), at
+    /// `synchronous=FULL` when `sync` asks for it on a relaxed connection
+    /// ([`commit`](Self::commit)).
+    pub(super) fn commit_groups(
+        &self,
+        conn: &mut Connection,
+        groups: Vec<Group>,
+        sync: bool,
+    ) -> GroupsCommitted {
         // A transaction a failed commit left open, whose rollback did not end it then: its
         // batch was answered already and never committed. End it now, or write nothing.
         if let Err(e) = self.end_open_transaction(conn) {
-            return Err(chain_engine::CommitFailure::NotCommitted(e, records));
+            return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
         }
         let Some(level) = self.relaxed_sync.filter(|_| sync) else {
-            return self.commit_tx(conn, records, slack);
+            return self.commit_tx(conn, groups);
         };
         if let Err(e) = conn.pragma_update(None, "synchronous", SYNC_FULL) {
-            return Err(chain_engine::CommitFailure::NotCommitted(e.into(), records));
+            return Err(GroupsFailure::NotCommitted(e.into(), records_back(groups)));
         }
-        let out = self.commit_tx(conn, records, slack);
+        let out = self.commit_tx(conn, groups);
         restore_sync(conn, level);
         out
     }
 
-    /// [`commit`](Self::commit)'s transaction: [`chain_engine::append_in`] on one
-    /// `IMMEDIATE` transaction under the write gate, then the commit. Signs nothing. The
-    /// records past the bound come back unwritten, with the entries.
+    /// [`commit_groups`](Self::commit_groups)'s transaction: [`chain_engine::append_in`] for
+    /// each group, each on its own chain's tables ([`AnyTx`]), all in one `IMMEDIATE`
+    /// transaction under the write gate, then one commit. Signs nothing. Each chain has its
+    /// own bound: the records past it come back unwritten, with the group's entries. So one
+    /// commit moves the head of every chain the batch holds (ADR-0039 section 6, point 6).
     ///
-    /// After the commit, with the gate released: the WAL checkpointer is told about the
-    /// commit, and when the commit owes a checkpoint the signer is woken (it does not wait).
+    /// After the commit, with the gate released: each chain's rows are handed over to the
+    /// signer, the WAL checkpointer is told about the commit, and when a chain owes a
+    /// checkpoint the signer is woken (it does not wait).
     ///
     /// Which failures leave nothing written and which leave the outcome open (ADR-0037
     /// section 10, the table in `docs/design/server.md`): every error before the `COMMIT`
-    /// (the `BEGIN`, a read, an insert or a constraint, the latch check) rolls the
-    /// transaction back and is [`CommitFailure::NotCommitted`](chain_engine::CommitFailure).
-    /// Any error of the `COMMIT` itself (an I/O error, a full disk, `SQLITE_BUSY`) leaves the
-    /// outcome open: whether SQLite left the transaction open is read at once
-    /// ([`send_commit`](Self::send_commit)), the first record id is looked up on this
-    /// connection ([`lookup_first`](Self::lookup_first)), and the answer is settled by
+    /// (the `BEGIN`, a read, an insert or a constraint, a latch check) rolls the whole
+    /// transaction back and is [`GroupsFailure::NotCommitted`]. Any error of the `COMMIT`
+    /// itself (an I/O error, a full disk, `SQLITE_BUSY`) leaves the outcome of the whole
+    /// transaction open, every chain of it: whether SQLite left the transaction open is read
+    /// at once ([`send_commit`](Self::send_commit)), the first record id of the transaction
+    /// is looked up on this connection, in its chain's table, and the answer is settled by
     /// [`chain_engine::settle_commit`]: absent only when the transaction was left open and
-    /// rolled back. A batch found committed is handed over to the signer like any other
+    /// rolled back. A transaction found committed is handed over to the signer like any other
     /// commit, when the row found is its own.
-    fn commit_tx(
-        &self,
-        conn: &mut Connection,
-        records: Vec<DecisionRecord>,
-        slack: bool,
-    ) -> chain_engine::Committed {
-        use chain_engine::{CommitFailure, Outcome};
+    fn commit_tx(&self, conn: &mut Connection, groups: Vec<Group>) -> GroupsCommitted {
+        use chain_engine::Outcome;
         // How the transaction ended, before the gate is let go.
         enum Ended {
-            Committed(chain_engine::Appended),
-            Failed(CommitFailure),
+            Committed(Vec<(ChainRef, chain_engine::Appended)>),
+            Failed(GroupsFailure),
             // The commit's error, and whether SQLite left the transaction open.
-            Sent(AuditError, bool, chain_engine::Appended),
+            Sent(AuditError, bool, Vec<(ChainRef, chain_engine::Appended)>),
         }
         // Latched: another process wrote to the log. Nothing more is written (ADR-0038).
         if let Err(e) = self.single.refuse_if_latched() {
-            return Err(CommitFailure::NotCommitted(e, records));
+            return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
         }
         // An operator's acknowledgement found at open goes into the log first (ADR-0038).
         if let Err(e) = self.record_acknowledgements(conn) {
-            return Err(CommitFailure::NotCommitted(e, records));
+            return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
         }
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             Ok(tx) => tx,
-            Err(e) => return Err(CommitFailure::NotCommitted(e.into(), records)),
+            Err(e) => return Err(GroupsFailure::NotCommitted(e.into(), records_back(groups))),
         };
         let every = self.checkpointing.as_ref().map(|c| c.every);
-        let ended = match chain_engine::append_in(
-            &mut SqliteTx {
-                conn: &tx,
-                log: None,
-            },
-            records,
-            every,
-            slack,
-        ) {
-            Ok(appended) if appended.entries.is_empty() => {
-                // Nothing written: nothing to commit.
-                drop(tx);
-                Ended::Committed(appended)
-            }
-            Ok(appended) => match self
-                .check_commit(&tx, &appended)
-                .and_then(|()| self.check_single_writer(&appended))
+        let mut done: Vec<(ChainRef, chain_engine::Appended)> = Vec::with_capacity(groups.len());
+        let mut groups = groups.into_iter();
+        let mut failed = None;
+        for g in groups.by_ref() {
+            match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, g.slack)
             {
+                Ok(appended) => done.push((g.chain, appended)),
+                Err((e, back)) => {
+                    failed = Some((e, back));
+                    break;
+                }
+            }
+        }
+        let ended = if let Some((e, back)) = failed {
+            drop(tx);
+            let mut all: Vec<Vec<DecisionRecord>> =
+                done.into_iter().map(|(_, a)| records_of(a)).collect();
+            all.push(back);
+            all.extend(groups.map(|g| g.records));
+            Ended::Failed(GroupsFailure::NotCommitted(e, all))
+        } else if done.iter().all(|(_, a)| a.entries.is_empty()) {
+            // Nothing written: nothing to commit.
+            drop(tx);
+            Ended::Committed(done)
+        } else {
+            match self.check_groups(&tx, &done) {
                 // A row this process committed was changed, or another process appended:
                 // latched, and this batch is not written (it rolls back).
                 Err(e) => {
                     drop(tx);
-                    Ended::Failed(CommitFailure::NotCommitted(e, records_of(appended)))
+                    let all = done.into_iter().map(|(_, a)| records_of(a)).collect();
+                    Ended::Failed(GroupsFailure::NotCommitted(e, all))
                 }
                 Ok(()) => {
                     #[cfg(test)]
-                    self.probe_commit(&tx, format!("commit {}", appended.head));
+                    {
+                        let heads: Vec<String> = done
+                            .iter()
+                            .map(|(c, a)| match c.tenant() {
+                                None => a.head.to_string(),
+                                Some(t) => format!("{t}:{}", a.head),
+                            })
+                            .collect();
+                        self.probe_commit(&tx, format!("commit {}", heads.join(",")));
+                    }
                     match self.send_commit(tx) {
-                        Ok(()) => Ended::Committed(appended),
-                        Err((e, left_open)) => Ended::Sent(e, left_open, appended),
+                        Ok(()) => Ended::Committed(done),
+                        Err((e, left_open)) => Ended::Sent(e, left_open, done),
                     }
                 }
-            },
-            Err(failure) => {
-                drop(tx);
-                Ended::Failed(failure.into())
             }
         };
         // A commit that failed with its outcome open: look its first record up, on this
         // connection, before anything else writes.
         let uncertain = match ended {
-            Ended::Committed(appended) => Ok(appended),
+            Ended::Committed(done) => Ok(done),
             Ended::Failed(f) => {
                 drop(gate);
                 return Err(f);
             }
-            Ended::Sent(error, left_open, appended) => {
-                let found = appended
-                    .entries
-                    .first()
-                    .map_or(Ok(None), |first| self.lookup_first(conn, first));
-                let outcome = chain_engine::settle_commit(&appended.entries, left_open, found);
-                Err((error, left_open, outcome, appended))
+            Ended::Sent(error, left_open, done) => {
+                let first = done
+                    .iter()
+                    .find(|(_, a)| !a.entries.is_empty())
+                    .map(|(c, a)| (c.clone(), a.entries.clone()));
+                let (found, entries) = match &first {
+                    Some((chain, entries)) => (
+                        entries
+                            .first()
+                            .map_or(Ok(None), |e| self.lookup_in(conn, chain, e)),
+                        entries.as_slice(),
+                    ),
+                    None => (Ok(None), [].as_slice()),
+                };
+                let outcome = chain_engine::settle_commit(entries, left_open, found);
+                Err((error, left_open, outcome, done))
             }
         };
         // Before the backstop and the signer: neither may run under the gate.
         drop(gate);
-        let appended = match uncertain {
-            Ok(appended) => appended,
-            Err((error, left_open, outcome, appended)) => {
-                let (first, head) = (appended.entries.first().map_or(0, |e| e.seq), appended.head);
-                let record_id = appended
-                    .entries
-                    .first()
-                    .map(|e| e.record.id.to_string())
-                    .unwrap_or_default();
-                tracing::error!(
-                    first,
-                    head,
-                    record_id,
-                    left_open,
-                    error = %error,
-                    outcome = ?outcome,
-                    "attenuo-audit: an audit commit failed with its outcome open; its batch's \
-                     callers are denied and keep what they charged unless the batch is \
-                     confirmed absent"
-                );
-                if outcome == (Outcome::Committed { ours: true }) {
-                    // Committed after all: hand its rows over as any commit does, so that a
-                    // change to them is still caught and the next commit chains as usual.
-                    self.after_commit(conn, &appended);
-                } else if outcome != Outcome::Absent {
-                    // It may be in the log, now or later: when the next write finds the head
-                    // at its last entry, it is this store's own, not another writer's.
-                    if let Some((from, to)) = batch_links(&appended) {
-                        self.single.unsettled(from, to);
+        let done = match uncertain {
+            Ok(done) => done,
+            Err((error, left_open, outcome, done)) => {
+                for (chain, appended) in &done {
+                    let (first, head) =
+                        (appended.entries.first().map_or(0, |e| e.seq), appended.head);
+                    let record_id = appended
+                        .entries
+                        .first()
+                        .map(|e| e.record.id.to_string())
+                        .unwrap_or_default();
+                    tracing::error!(
+                        chain = %chain,
+                        first,
+                        head,
+                        record_id,
+                        left_open,
+                        error = %error,
+                        outcome = ?outcome,
+                        "attenuo-audit: an audit commit failed with its outcome open; its \
+                         batch's callers are denied and keep what they charged unless the batch \
+                         is confirmed absent"
+                    );
+                }
+                for (chain, appended) in &done {
+                    if outcome == (Outcome::Committed { ours: true }) {
+                        // Committed after all: hand its rows over as any commit does, so that
+                        // a change to them is still caught and the next commit chains as usual.
+                        if !appended.entries.is_empty() {
+                            self.after_commit(conn, chain, appended);
+                        }
+                    } else if outcome != Outcome::Absent {
+                        // It may be in the log, now or later: when the next write finds the
+                        // head at its last entry, it is this store's own, not another writer's.
+                        if let Some((from, to)) = batch_links(appended) {
+                            match chain.tenant() {
+                                None => self.single.unsettled(from, to),
+                                Some(t) => self.single.unsettled_chain(t, from, to),
+                            }
+                        }
                     }
                 }
-                return Err(CommitFailure::Uncertain(chain_engine::Uncertain {
+                return Err(GroupsFailure::Uncertain(GroupsUncertain {
                     outcome,
                     error,
-                    written: appended.entries.len(),
-                    rest: appended.rest.len(),
+                    written: done.iter().map(|(_, a)| a.entries.len()).collect(),
+                    rest: done.iter().map(|(_, a)| a.rest.len()).collect(),
                 }));
             }
         };
-        if !appended.entries.is_empty() {
-            self.after_commit(conn, &appended);
+        let mut out = Vec::with_capacity(done.len());
+        for (chain, appended) in done {
+            if !appended.entries.is_empty() {
+                self.after_commit(conn, &chain, &appended);
+            }
+            out.push((appended.entries, appended.rest));
         }
-        Ok((appended.entries, appended.rest))
+        Ok(out)
     }
 
-    /// What follows every commit that wrote entries, with the gate released: the unsigned
-    /// tail, the hand-off to the signer, the WAL checkpointer's counters and kicks, and the
-    /// signer's wake when a checkpoint is owed.
-    fn after_commit(&self, conn: &mut Connection, appended: &chain_engine::Appended) {
+    /// The checks of a transaction that wrote entries, before its `COMMIT`, for each chain it
+    /// wrote: the signer's (a row this process handed over still holds) and the single-writer
+    /// latch's (the head each chain chained onto is the one this store wrote last). A
+    /// transaction that wrote no entry of the default chain still reads the default chain's
+    /// head for the latch: another process that appended there is found by any write.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] or [`AuditError::SingleWriterLatched`], now or before; a
+    /// store fault.
+    fn check_groups(
+        &self,
+        tx: &Connection,
+        done: &[(ChainRef, chain_engine::Appended)],
+    ) -> Result<(), AuditError> {
+        let mut default_checked = false;
+        for (chain, appended) in done.iter().filter(|(_, a)| !a.entries.is_empty()) {
+            match chain.tenant() {
+                None => {
+                    self.check_commit(tx, appended)?;
+                    self.check_single_writer(appended)?;
+                    default_checked = true;
+                }
+                Some(t) => {
+                    self.check_commit_chain(tx, chain, appended)?;
+                    if let Some(first) = appended.entries.first() {
+                        self.single
+                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
+                    }
+                }
+            }
+        }
+        if !default_checked && self.single.watching() {
+            let (seq, hash) = head_link(tx)?;
+            self.single.check((seq, &hash))?;
+        }
+        Ok(())
+    }
+
+    /// What follows every commit that wrote entries on `chain`, with the gate released: the
+    /// unsigned tail (of the default chain), the hand-off to the signer, the WAL
+    /// checkpointer's counters and kicks, and the signer's wake when a checkpoint is owed.
+    fn after_commit(
+        &self,
+        conn: &mut Connection,
+        chain: &ChainRef,
+        appended: &chain_engine::Appended,
+    ) {
         let seq = appended.head;
         let entries = &appended.entries;
         let n = entries.len() as u64;
-        if let Some((_, to)) = batch_links(appended) {
-            self.single.committed(to);
-        }
-        if self.checkpointing.is_some() {
-            self.note_tail(seq.saturating_sub(appended.last));
-            if let Some(head) = entries.last() {
-                self.signer.hand_off(
-                    (head.seq, head.entry_hash.clone()),
-                    appended.boundary.clone(),
-                );
+        match chain.tenant() {
+            None => {
+                if let Some((_, to)) = batch_links(appended) {
+                    self.single.committed(to);
+                }
+                if self.checkpointing.is_some() {
+                    self.note_tail(seq.saturating_sub(appended.last));
+                    if let Some(head) = entries.last() {
+                        self.signer.hand_off(
+                            (head.seq, head.entry_hash.clone()),
+                            appended.boundary.clone(),
+                        );
+                    }
+                }
+            }
+            Some(t) => {
+                if let Some((_, to)) = batch_links(appended) {
+                    self.single.committed_chain(t, to);
+                }
+                if self.checkpointing.is_some() {
+                    if let Some(head) = entries.last() {
+                        self.signer.hand_off_chain(
+                            t,
+                            (head.seq, head.entry_hash.clone()),
+                            appended.boundary.clone(),
+                        );
+                    }
+                }
             }
         }
         let activity = &self.activity;
@@ -1217,6 +1630,36 @@ impl Inner {
         Ok(row.map(|(seq, hash)| (u64::try_from(seq).unwrap_or(0), hash)))
     }
 
+    /// [`lookup_first`](Self::lookup_first) in the table of `chain`.
+    pub(super) fn lookup_in(
+        &self,
+        conn: &Connection,
+        chain: &ChainRef,
+        first: &AuditEntry,
+    ) -> Result<Option<(u64, String)>, AuditError> {
+        let Some(tenant) = chain.tenant() else {
+            return self.lookup_first(conn, first);
+        };
+        self.end_open_transaction(conn)?;
+        #[cfg(any(test, feature = "testing"))]
+        if self.lookup_fails.swap(false, Ordering::AcqRel) {
+            return Err(AuditError::Storage(
+                "the lookup after the failed commit failed (a test asked)".into(),
+            ));
+        }
+        let row = conn
+            .prepare_cached(
+                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 AND \
+                 (CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END) \
+                 = ?2 ORDER BY seq LIMIT 1",
+            )?
+            .query_row(params![tenant.as_str(), first.record.id.to_string()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        Ok(row.map(|(seq, hash)| (u64::try_from(seq).unwrap_or(0), hash)))
+    }
+
     /// Roll back a transaction left open on the writer's connection (a `COMMIT` that failed
     /// with `SQLITE_BUSY` leaves it open), and fail when it is still open afterwards: nothing
     /// may run inside it, a lookup would read its uncommitted rows and a new batch would
@@ -1310,6 +1753,42 @@ fn records_of(appended: chain_engine::Appended) -> Vec<DecisionRecord> {
     let mut back: Vec<DecisionRecord> = appended.entries.into_iter().map(|e| e.record).collect();
     back.extend(appended.rest);
     back
+}
+
+/// One chain's records in one transaction ([`Inner::commit_groups`]).
+pub(super) struct Group {
+    pub(super) chain: ChainRef,
+    pub(super) records: Vec<DecisionRecord>,
+    /// The group may use the checkpoint slack (every record of it was appended with it).
+    pub(super) slack: bool,
+}
+
+/// What one transaction of several chains committed: for each group, in order, the entries it
+/// wrote and the records refused at its chain's bound.
+pub(super) type GroupsCommitted =
+    Result<Vec<(Vec<AuditEntry>, Vec<DecisionRecord>)>, GroupsFailure>;
+
+/// Why a transaction of several chains wrote nothing it can vouch for (as
+/// [`chain_engine::CommitFailure`], for every group at once).
+pub(super) enum GroupsFailure {
+    /// Nothing of it is in the store: the error, and each group's records back, in order.
+    NotCommitted(AuditError, Vec<Vec<DecisionRecord>>),
+    /// Its commit was sent and failed: its outcome, the same for every chain of it.
+    Uncertain(GroupsUncertain),
+}
+
+/// A transaction of several chains whose commit's outcome was open.
+pub(super) struct GroupsUncertain {
+    pub(super) outcome: chain_engine::Outcome,
+    pub(super) error: AuditError,
+    /// For each group, how many records the transaction held.
+    pub(super) written: Vec<usize>,
+    /// For each group, how many records were refused at its bound, never in the transaction.
+    pub(super) rest: Vec<usize>,
+}
+
+fn records_back(groups: Vec<Group>) -> Vec<Vec<DecisionRecord>> {
+    groups.into_iter().map(|g| g.records).collect()
 }
 
 /// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
@@ -1526,6 +2005,7 @@ impl SqliteAudit {
                 gate: WriteGate::for_file(file.as_deref()),
                 file,
                 append_queue: DEFAULT_APPEND_QUEUE,
+                queued: std::sync::atomic::AtomicUsize::new(0),
                 append_timeout: DEFAULT_APPEND_TIMEOUT,
                 shed: ShedCounters::default(),
                 single: super::single_writer::SingleWriter::default(),
@@ -1785,7 +2265,9 @@ impl AuditLog for SqliteAudit {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT kid FROM checkpoints WHERE {RETAINED_CHECKPOINT} \
-             UNION SELECT kid FROM audit_anchors"
+             UNION SELECT kid FROM audit_anchors \
+             UNION SELECT kid FROM tenant_checkpoints \
+             UNION SELECT kid FROM tenant_audit_anchors"
         ))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2101,7 +2583,7 @@ impl AuditLog for SqliteAudit {
     }
 
     fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, true, true)
+        self.append_with(&ChainRef::default_chain(), record, true, true)
     }
 }
 
@@ -2200,10 +2682,11 @@ impl SqliteAudit {
             let mut conn = self.inner.conn.lock()?;
             match super::latch_marker::read(&conn)? {
                 Some(marker) => self.inner.single.restore(&marker),
-                None => self
-                    .inner
-                    .single
-                    .enable(head_link(&conn)?, self.inner.file.clone()),
+                None => self.inner.single.enable_with(
+                    head_link(&conn)?,
+                    super::tenant_chain::tenant_heads(&conn)?,
+                    self.inner.file.clone(),
+                ),
             }
             // An operator acknowledged a latch: its record goes into the log now, before any
             // signer pass or prune; if that fails, the next append tries again, and nothing is
@@ -2459,7 +2942,7 @@ impl SqliteAudit {
     /// Start the signer's thread once, after noting the head it counts from (see
     /// [`Inner::observe_head`]) under the connection's lock, so that its first pass and the
     /// first append agree on it.
-    fn ensure_signer(&self) {
+    pub(super) fn ensure_signer(&self) {
         if self.inner.checkpointing.is_none() {
             return;
         }
@@ -2504,9 +2987,10 @@ impl SqliteAudit {
         self.inner.activity.pending.load(Ordering::Acquire)
     }
 
-    /// [`AuditSink::append`] and [`AuditSink::append_synced`].
-    fn append_with(
+    /// [`AuditSink::append`] and [`AuditSink::append_synced`], on `chain`.
+    pub(super) fn append_with(
         &self,
+        chain: &ChainRef,
         record: DecisionRecord,
         sync: bool,
         slack: bool,
@@ -2520,7 +3004,7 @@ impl SqliteAudit {
             let conn = self.inner.conn.lock()?;
             let mut out = self
                 .inner
-                .append_guarded(conn, vec![record], sync, &[slack]);
+                .append_guarded_in(conn, chain, vec![record], sync, &[slack]);
             return out
                 .pop()
                 .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
@@ -2534,9 +3018,9 @@ impl SqliteAudit {
             self.inner.signer.yield_to_signer();
             match self.inner.conn.try_lock() {
                 Ok(conn) => {
-                    let mut out = self
-                        .inner
-                        .append_guarded(conn, vec![record], sync, &[slack]);
+                    let mut out =
+                        self.inner
+                            .append_guarded_in(conn, chain, vec![record], sync, &[slack]);
                     return out
                         .pop()
                         .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
@@ -2549,7 +3033,7 @@ impl SqliteAudit {
         let result = self
             .writer
             .get_or_init(|| Writer::start(Arc::clone(&self.inner)))
-            .append(&self.inner, record, sync, slack);
+            .append(&self.inner, chain.clone(), record, sync, slack);
         activity.pending.fetch_sub(1, Ordering::AcqRel);
         result
     }
@@ -2557,14 +3041,14 @@ impl SqliteAudit {
 
 impl AuditSink for SqliteAudit {
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, false, false)
+        self.append_with(&ChainRef::default_chain(), record, false, false)
     }
 
     /// The record's batch commits with `synchronous=FULL` (at `durability = "full"` every
     /// batch does). Under load, the records appended meanwhile share that commit and its
     /// `fsync`, as at `full` (group commit).
     fn append_synced(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, true, false)
+        self.append_with(&ChainRef::default_chain(), record, true, false)
     }
 
     fn sync_file(&self) -> Option<&Path> {
@@ -2788,6 +3272,12 @@ impl SqliteAudit {
         self
     }
 
+    /// Serve at most `cap` tenant chains in each signer pass.
+    pub(super) fn with_chains_per_pass(self, cap: usize) -> Self {
+        self.inner.signer.set_chains_per_pass(cap);
+        self
+    }
+
     /// Make the signer's thread fail to spawn (see [`Inner::fail_signer_spawn`]).
     pub(super) fn with_signer_spawn_failure(mut self) -> Self {
         self.inner_mut().fail_signer_spawn = true;
@@ -2803,5 +3293,94 @@ impl SqliteAudit {
     /// Send every later append to the writer thread, as if one were already waiting there.
     pub(super) fn never_inline(&self) {
         self.inner.activity.pending.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use attenuo_core::TenantId;
+    use std::sync::atomic::AtomicUsize;
+
+    fn job(chain: &ChainRef, n: i64) -> Job {
+        let (reply, _) = mpsc::sync_channel(1);
+        Job {
+            chain: chain.clone(),
+            record: super::super::tests::record(n),
+            sync: false,
+            slack: false,
+            reply,
+            claim: Arc::new(AtomicU8::new(WAITING)),
+        }
+    }
+
+    fn names(batch: &[Job]) -> Vec<String> {
+        batch
+            .iter()
+            .map(|j| match j.chain.tenant() {
+                Some(t) => format!("{t}{}", j.record.at.second()),
+                None => format!("d{}", j.record.at.second()),
+            })
+            .collect()
+    }
+
+    /// A flood of one chain's jobs takes no more than its turn: each batch takes one job of
+    /// every chain in turn, each chain's jobs in the order they came, and the next batch
+    /// starts past the chain the last one started with (ADR-0039 section 6, point 6).
+    #[test]
+    fn a_batch_takes_one_job_of_each_chain_in_turn() {
+        let (a, b) = (
+            ChainRef::of(&TenantId::parse("a-flood").unwrap()),
+            ChainRef::of(&TenantId::parse("b-quiet").unwrap()),
+        );
+        let d = ChainRef::default_chain();
+        let queued = AtomicUsize::new(0);
+        let mut w = Waiting::default();
+        for n in 0..10 {
+            w.push(job(&a, n));
+            queued.fetch_add(1, Ordering::AcqRel);
+        }
+        w.push(job(&b, 0));
+        w.push(job(&d, 0));
+        queued.fetch_add(2, Ordering::AcqRel);
+        let first = w.take_batch(4, &queued);
+        assert_eq!(first.len(), 4);
+        let got = names(&first);
+        assert!(got.contains(&"b-quiet0".to_string()), "{got:?}");
+        assert!(got.contains(&"d0".to_string()), "{got:?}");
+        assert_eq!(queued.load(Ordering::Acquire), 8);
+        // A's jobs in their order, whatever the turn.
+        let rest = w.take_batch(100, &queued);
+        let a_order: Vec<String> = names(&first)
+            .into_iter()
+            .chain(names(&rest))
+            .filter(|n| n.starts_with("a-flood"))
+            .collect();
+        let want: Vec<String> = (0..10).map(|n| format!("a-flood{n}")).collect();
+        assert_eq!(a_order, want);
+        assert!(w.is_empty());
+        assert_eq!(queued.load(Ordering::Acquire), 0);
+    }
+
+    /// The batch after starts past the chain the last batch started with, so no chain is
+    /// always first.
+    #[test]
+    fn the_next_batch_starts_past_the_last_first_chain() {
+        let chains: Vec<ChainRef> = ["a", "b", "c"]
+            .iter()
+            .map(|t| ChainRef::of(&TenantId::parse(t).unwrap()))
+            .collect();
+        let queued = AtomicUsize::new(0);
+        let mut w = Waiting::default();
+        let mut firsts = Vec::new();
+        for round in 0..3 {
+            for c in &chains {
+                w.push(job(c, round));
+                queued.fetch_add(1, Ordering::AcqRel);
+            }
+            let batch = w.take_batch(1, &queued);
+            firsts.push(batch[0].chain.tenant().unwrap().to_string());
+        }
+        assert_eq!(firsts, ["a", "b", "c"]);
     }
 }

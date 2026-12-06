@@ -1,7 +1,8 @@
 //! One audit chain per tenant on SQLite (ADR-0039 section 6; plan PR 5, part 5a): the default
 //! chain as it was, each guard of migration 14 refusing what it is there for, verify finding
 //! a copied entry and a relabelled chain at their first seq, the version of a checkpoint held
-//! to its chain, and what part 5a refuses (the bound, the latch, an anchor).
+//! to its chain, the wait at a chain's bound, and an anchor found by verify. Writing and
+//! signing per chain (part 5b) are tested in `tenant_signer_tests.rs`.
 
 use attenuo_core::TenantId;
 use time::macros::datetime;
@@ -367,34 +368,30 @@ fn a_chain_never_written_is_checkpointed_at_its_genesis() {
     assert!(report.ok, "{report:?}");
 }
 
-/// What part 5a refuses on a tenant's chain: the wait at the bound (no signer of its own
-/// yet), until a checkpoint of its head is asked for; an anchor (none is written) found by
-/// verify.
+/// A tenant's chain at its bound waits there for the signer, which checkpoints it, and the
+/// append is written; the default chain is not held back by it. An anchor (none is written
+/// in this release) put in behind the store's back is found by verify.
 #[test]
-fn a_tenant_chain_is_refused_at_its_bound_until_its_head_is_checkpointed() {
+fn a_tenant_chain_waits_at_its_bound_for_its_own_checkpoint() {
     let issuer = issuer();
     let every = 4;
     let log = SqliteAudit::open_in_memory()
         .unwrap()
         .with_checkpointing(issuer.detached_signer(), every);
     let a = t("chain-a");
-    // The most entries past the newest checkpoint an ordinary append leaves.
+    // Past the most entries an ordinary append leaves past the newest checkpoint.
     let limit = ordinary_tail_limit(every) - 1;
-    for i in 0..limit {
+    for i in 0..=limit {
         log.chain_append(&a, record(i64::try_from(i).unwrap()), PLAIN)
             .unwrap();
     }
-    let r = log.chain_append(&a, record(99), PLAIN);
-    assert!(is_not_served(&r), "{r:?}");
-    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, limit);
-    // The default chain is not held back by it.
-    log.append(record(100)).unwrap();
-    let cp = log.chain_checkpoint_signed(&a, now()).unwrap();
-    assert_eq!(cp.seq, limit);
-    assert_eq!(
-        log.chain_append(&a, record(99), PLAIN).unwrap().seq,
-        limit + 1
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, limit + 1);
+    assert!(
+        log.chain_checkpoint_covering(&a, 1).unwrap().is_some(),
+        "the append past the bound waited for a checkpoint of A"
     );
+    log.append(record(100)).unwrap();
+    assert!(log.checkpoints_between(0, u64::MAX).unwrap().is_empty());
 
     // An anchor row, which the guard keeps out, put there behind the store's back.
     exec(
@@ -409,22 +406,6 @@ fn a_tenant_chain_is_refused_at_its_bound_until_its_head_is_checkpointed() {
     .unwrap();
     let r = log.chain_verify(&a);
     assert!(matches!(r, Err(AuditError::Corrupt { .. })), "{r:?}");
-}
-
-/// The single-writer latch (ADR-0038) watches the default chain's head only: a store that
-/// keeps it refuses a tenant's append rather than write past it (part 5b).
-#[test]
-fn a_store_with_the_single_writer_latch_refuses_a_tenant_append() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("attenuo.sqlite");
-    let log = SqliteAudit::open(&path)
-        .unwrap()
-        .with_single_writer()
-        .unwrap();
-    log.append(record(0)).unwrap();
-    let r = log.chain_append(&t("chain-a"), record(1), PLAIN);
-    assert!(is_not_served(&r), "{r:?}");
-    assert_eq!(log.chain_head(&t("chain-a")).unwrap(), None);
 }
 
 /// Each method refuses the default tenant: its chain is the log itself.

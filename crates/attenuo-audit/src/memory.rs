@@ -1,6 +1,6 @@
 //! In-memory audit sink, for tests and single-process deployments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use attenuo_core::{DecisionRecord, TenantId};
@@ -17,7 +17,8 @@ use crate::pending::ChainOptions;
 
 /// A `Mutex<Vec<AuditEntry>>`. Appends are serialized by the lock, so the chain never forks.
 /// The chains of tenants other than the default ([`AuditChainsIn`]) are kept apart, one
-/// `Vec` per tenant, with no bound and no checkpoints.
+/// `Vec` per tenant, with no bound and no checkpoints: as for its own chain, nothing signs
+/// them.
 #[derive(Debug, Default)]
 pub struct MemoryAudit {
     entries: Mutex<Vec<AuditEntry>>,
@@ -170,5 +171,49 @@ impl AuditChainsIn for MemoryAudit {
     ) -> Result<Vec<Checkpoint>, AuditError> {
         tenant_chain(tenant)?;
         Ok(Vec::new())
+    }
+
+    /// No checkpoint is ever owed: the memory log signs none, on any chain.
+    fn chain_checkpoint_if_new(
+        &self,
+        tenant: &TenantId,
+        _now: OffsetDateTime,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(None)
+    }
+
+    fn chain_settle_checkpoints(&self, tenant: &TenantId) -> Result<(), AuditError> {
+        tenant_chain(tenant)?;
+        Ok(())
+    }
+
+    fn chain_checkpoints_before(
+        &self,
+        tenant: &TenantId,
+        _before: u64,
+        _limit: usize,
+    ) -> Result<Vec<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(Vec::new())
+    }
+
+    fn chain_checkpoint_covering(
+        &self,
+        tenant: &TenantId,
+        _seq: u64,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(None)
+    }
+
+    fn chain_signing_kids(&self, tenant: &TenantId) -> Result<BTreeSet<String>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(BTreeSet::new())
+    }
+
+    /// No checkpoint is ever owed, as for one chain.
+    fn chains_checkpoint_if_new(&self, _now: OffsetDateTime) -> Result<usize, AuditError> {
+        Ok(0)
     }
 }

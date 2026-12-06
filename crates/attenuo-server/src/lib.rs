@@ -833,22 +833,40 @@ async fn checkpoint_ticks(
             .leadership
             .counters()
             .job_ran(cluster::Job::Checkpoint);
-        let result = cluster::scoped(
-            scope,
-            state.blocking(|s| {
-                s.unscoped_audit()
-                    .checkpoint_if_new(time::OffsetDateTime::now_utc())
-            }),
-        )
-        .await;
-        match result {
-            Ok(Some(cp)) => {
-                tracing::info!(seq = cp.seq, kid = %cp.kid, "audit checkpoint signed")
-            }
-            Ok(None) => {}
-            Err(e) => tracing::error!(error = %e, "signing an audit checkpoint failed"),
+        // Each result is logged by the run itself.
+        let _ = cluster::scoped(scope, state.blocking(checkpoint_tick)).await;
+    }
+}
+
+/// What one run of the checkpoint timer did: the default chain's answer, then the tenant
+/// chains'.
+type TickResult = (
+    Result<Option<attenuo_audit::Checkpoint>, attenuo_audit::AuditError>,
+    Result<usize, attenuo_audit::AuditError>,
+);
+
+/// One run of the checkpoint timer: a checkpoint of the default chain's head, then of the
+/// head of every tenant's chain that moved since its newest checkpoint (ADR-0039 section 6,
+/// point 7), each logged. Every tenant's chain is asked for at once; the store's signer
+/// serves them in turn, a few a pass. A failure on one does not stop the other.
+fn checkpoint_tick(s: &AppState) -> TickResult {
+    let now = time::OffsetDateTime::now_utc();
+    let log = s.unscoped_audit();
+    let default = log.checkpoint_if_new(now);
+    match &default {
+        Ok(Some(cp)) => tracing::info!(seq = cp.seq, kid = %cp.kid, "audit checkpoint signed"),
+        Ok(None) => {}
+        Err(e) => tracing::error!(error = %e, "signing an audit checkpoint failed"),
+    }
+    let tenants = log.chains_checkpoint_if_new(now);
+    match &tenants {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(chains = n, "audit checkpoints of tenant chains signed"),
+        Err(e) => {
+            tracing::error!(error = %e, "signing the tenant chains' audit checkpoints failed")
         }
     }
+    (default, tenants)
 }
 
 /// Default of `[leases] maintenance_interval_seconds`: how often the lease maintenance ticker
@@ -1924,6 +1942,66 @@ mod maintenance_tests {
         for t in tasks {
             t.abort();
         }
+    }
+
+    /// The checkpoint timer signs the head of each tenant's chain that moved, not only the
+    /// default chain's (ADR-0039 section 6, point 7), and nothing for a chain that did not
+    /// move.
+    #[test]
+    fn the_checkpoint_timer_signs_the_heads_of_the_tenant_chains_too() {
+        use attenuo_audit::ChainOptions;
+        use attenuo_core::{
+            AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain,
+            OriginatingUser, TenantId, ToolCall,
+        };
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.audit.checkpoint_every = 1000;
+        let state = AppState::from_config(&cfg).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let chain = DelegationChain::root(
+            OriginatingUser {
+                subject: "alice".into(),
+                issuer: "idp".into(),
+                authenticated_at: now,
+                attributes: Default::default(),
+            },
+            AgentId::new("planner"),
+            CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+            now,
+            time::Duration::hours(1),
+            LeaseId::new("l1"),
+        )
+        .unwrap();
+        let record = || {
+            let call = ToolCall::new("github", "read_file", serde_json::json!({}));
+            DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+        };
+        let log = state.unscoped_audit();
+        let (a, b) = (
+            TenantId::parse("acme").unwrap(),
+            TenantId::parse("beta").unwrap(),
+        );
+        let opts = ChainOptions {
+            slack: false,
+            synced: false,
+        };
+        log.append(record()).unwrap();
+        log.chain_append(&a, record(), opts).unwrap();
+        log.chain_append(&a, record(), opts).unwrap();
+        let (default, tenants) = checkpoint_tick(&state);
+        assert_eq!(default.unwrap().unwrap().seq, 1);
+        assert_eq!(tenants.unwrap(), 1);
+        let signed = log.chain_checkpoints_between(&a, 0, u64::MAX).unwrap();
+        assert_eq!(signed.iter().map(|c| c.seq).collect::<Vec<_>>(), [2]);
+        assert!(log
+            .chain_checkpoints_between(&b, 0, u64::MAX)
+            .unwrap()
+            .is_empty());
+        // Nothing moved: nothing signed.
+        let (default, tenants) = checkpoint_tick(&state);
+        assert!(default.unwrap().is_none());
+        assert_eq!(tenants.unwrap(), 0);
     }
 
     /// A server on an in-memory store with a lease retention of 1 s, the given

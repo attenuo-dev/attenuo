@@ -524,3 +524,85 @@ fn the_chain_tables_keep_to_their_tenant() {
     .expect_err("platform scope writes nothing");
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
 }
+
+/// Plan test 8 on Postgres: with the signer down, each tenant's chain is stopped at its own
+/// bound, and B keeps appending until B's bound whatever A's tail. Once the signer is back,
+/// A's next append waits at A's bound for a checkpoint of A, and is written. The store's
+/// signing kids then name the key of A's checkpoint.
+#[test]
+fn a_down_signer_stops_each_chain_at_its_own_bound() {
+    let Some(schema) = ready("a_down_signer_stops_each_chain_at_its_own_bound") else {
+        return;
+    };
+    let (switch, issuer) = crate::audit::switched_issuer();
+    let every = 3;
+    let log = log(&schema).with_checkpointing(issuer.detached_signer(), every);
+    let (a, b) = (t("acme"), t("beta"));
+    switch.set_down(true);
+    let bound = attenuo_audit::ordinary_tail_limit(every) - 1;
+    for tenant in [&a, &b] {
+        for i in 0..bound {
+            log.chain_append(tenant, record(i as usize), PLAIN)
+                .unwrap_or_else(|e| panic!("{tenant} at {i}: {e}"));
+        }
+        let r = log.chain_append(tenant, record(99), PLAIN);
+        assert!(matches!(r, Err(AuditError::Signer(_))), "{tenant}: {r:?}");
+        assert_eq!(log.chain_head(tenant).unwrap().unwrap().seq, bound);
+    }
+    assert!(log
+        .chain_checkpoints_between(&a, 0, u64::MAX)
+        .unwrap()
+        .is_empty());
+    switch.set_down(false);
+    let next = log.chain_append(&a, record(100), PLAIN).unwrap();
+    assert_eq!(next.seq, bound + 1);
+    assert!(log.chain_checkpoint_covering(&a, 1).unwrap().is_some());
+    log.chain_settle_checkpoints(&a).unwrap();
+    let report = log.chain_verify_signed(&a, &keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(log.signing_kids().unwrap().contains(&issuer.key_id()));
+    assert_eq!(
+        log.chain_append(&b, record(101), PLAIN).unwrap().seq,
+        bound + 1
+    );
+}
+
+/// Plan test 7 on Postgres: while chain A is appended to without pause on another thread, and
+/// with one chain served per pass, B's checkpoint asked for is signed (a settle of B returns
+/// within the signing budget, not after A's flood).
+#[test]
+fn a_flood_in_one_chain_does_not_hold_back_anothers_checkpoint() {
+    let Some(schema) = ready("a_flood_in_one_chain_does_not_hold_back_anothers_checkpoint") else {
+        return;
+    };
+    let issuer = issuer();
+    let log = std::sync::Arc::new(signed(&schema, &issuer, 2).with_chains_per_pass(1));
+    let (a, b) = (t("a-flood"), t("b-quiet"));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood = {
+        let (log, stop, a) = (log.clone(), stop.clone(), a.clone());
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                log.chain_append(&a, record(n), PLAIN).unwrap();
+                n += 1;
+            }
+            n
+        })
+    };
+    // A has crossed a few boundaries before B owes one (or the flood stopped: its join
+    // below says why).
+    while log.chain_head(&a).unwrap().map_or(0, |e| e.seq) < 6 && !flood.is_finished() {
+        std::thread::yield_now();
+    }
+    log.chain_append(&b, record(0), PLAIN).unwrap();
+    log.chain_append(&b, record(1), PLAIN).unwrap();
+    let settled = log.chain_settle_checkpoints(&b);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let appended = flood.join().unwrap();
+    settled.unwrap();
+    assert!(appended >= 6);
+    let cps = log.chain_checkpoints_between(&b, 0, u64::MAX).unwrap();
+    assert_eq!(cps.iter().map(|c| c.seq).collect::<Vec<_>>(), [2]);
+    assert!(log.chain_verify_signed(&a, &keys(&issuer)).unwrap().ok);
+}

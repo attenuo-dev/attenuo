@@ -29,6 +29,7 @@ pub mod approval;
 pub mod audit_store;
 pub mod budget;
 pub mod chain;
+mod chain_book;
 mod chain_engine;
 pub mod chains;
 pub mod checkpoint;

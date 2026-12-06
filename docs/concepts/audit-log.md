@@ -279,7 +279,10 @@ Multi-tenancy cannot be turned on yet (`[tenancy] enabled = true` is refused), s
 - **Each other tenant has its own chain**, in its own rows of new tables, with its own `seq` from 1. Its first entry links to a genesis made from the tenant's name, its records carry a `tenant` field, and its checkpoints are version 2, which sign the tenant's name with the head. So an entry copied from one tenant's chain to another, a whole chain relabelled, or a checkpoint moved to another chain all fail verify, and the database refuses the first two outright.
 - **Who signs.** Until each tenant has its own key (plan PR 7), a tenant's checkpoints are signed with the platform's key. A tenant who verifies with the platform's JWKS gets the same checks; what the tenant's own key will add is that only the tenant's key can sign its chain.
 
-What is not built yet for a tenant's chain is refused, never sent to the default chain instead: automatic checkpoints (at boundaries and on the timer), the signer round-robin, prune and anchors, export, filtered reads, and shipping its checkpoints to the sink. The plan lists each refusal.
+- **Writing and signing.** The server's one signer serves every chain. Each pass signs what the default chain owes first, then takes the tenants' chains in turn, a few per pass, so a busy tenant cannot keep another tenant's checkpoints waiting for more than one round. Boundaries are signed after the commit that reaches them, and the checkpoint timer signs the head of every chain that moved. On SQLite the writer takes one record of each tenant in turn into a batch, and one transaction can move several chains' heads.
+- **Each chain has its own bound** of unsigned entries. If the signer is down, each chain stops at its own bound: one busy tenant does not stop the others early. With N tenants, up to N times the bound can be unsigned at once.
+
+What is not built yet for a tenant's chain is refused, never sent to the default chain instead: prune and anchors, export, filtered reads, shipping its checkpoints to the sink, and on Postgres its pending records. The plan lists each refusal.
 
 ## What the chain does not prove
 

@@ -561,7 +561,7 @@ pub(crate) fn uncertain_error(outcome: Outcome, error: &AuditError) -> AuditErro
 
 /// The error of a record that is confirmed absent after a commit failed: its caller may undo
 /// what it charged, as for any other failed append.
-fn not_committed(e: &AuditError) -> AuditError {
+pub(crate) fn not_committed(e: &AuditError) -> AuditError {
     AuditError::Storage(format!(
         "the audit commit failed and its batch is not in the log (its first record id was \
          looked up): {e}"
@@ -689,7 +689,7 @@ pub(crate) fn append_batch(
 /// leader fence of Postgres): the whole batch is refused, not tried again one record at a
 /// time (a retry would find the store latched and write the records over the changed row, or
 /// would be refused all the same).
-fn is_latched(e: &AuditError) -> bool {
+pub(crate) fn is_latched(e: &AuditError) -> bool {
     matches!(
         e,
         AuditError::SignerLatched { .. }
@@ -735,7 +735,7 @@ impl<F: FnMut() -> Result<(), AuditError>> WaitGate<F> {
 /// errors); the errors a wait returns are a signer's, which are, or a store's, kept as text.
 /// [`AuditError::OutcomeUnknown`] is kept as it is: as text it would read as a failure that
 /// may be undone.
-fn copy_error(e: &AuditError) -> AuditError {
+pub(crate) fn copy_error(e: &AuditError) -> AuditError {
     match e {
         AuditError::Signer(s) => AuditError::Signer(s.clone()),
         AuditError::Storage(s) => AuditError::Storage(s.clone()),
@@ -969,8 +969,8 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
 /// What a checkpoint of the head of a tenant's chain needs ([`head_target_in`]).
 #[derive(Debug)]
 pub(crate) enum HeadCheckpoint {
-    /// The head has a checkpoint already, of its hash: the stored one.
-    Stored(Checkpoint),
+    /// The head has a checkpoint already, of its hash.
+    Stored,
     /// The head has none: what to sign.
     Owed(Target),
 }
@@ -992,7 +992,7 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
 ) -> Result<HeadCheckpoint, AuditError> {
     let (head, head_hash) = tx.head_link()?;
     match tx.checkpoint_at(head)? {
-        Some(cp) if cp.head_hash == head_hash => return Ok(HeadCheckpoint::Stored(cp)),
+        Some(cp) if cp.head_hash == head_hash => return Ok(HeadCheckpoint::Stored),
         Some(_) => {
             return Err(AuditError::Corrupt {
                 seq: head,
@@ -1049,6 +1049,77 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
         Some(_) => Err(corrupt(fault::LINK)),
         None => Err(corrupt(fault::PREDECESSOR_MISSING)),
     }
+}
+
+/// What the chain of a tenant owes now, read in one transaction, in seq order: its head's seq
+/// and the targets ([`owed_in`] for a chain with no prune, multi-tenancy plan PR 5, part 5b).
+///
+/// 1. [`Owed::Boundary`], with automatic checkpoints (`every` not 0): the largest multiple `m`
+///    of `every` at or below the head is past the newest checkpoint of this chain. The target
+///    is `m` when the signer had not seen this chain's head reach `m` yet (`observed`, the head
+///    of this chain it read last; at its first look the newest checkpoint, so that a chain
+///    this signer never read gets its boundary signed, not a head past it), and the head
+///    otherwise: a boundary passed while the signer could not sign is not signed late.
+/// 2. [`Owed::Head`], when `head_request` is set: the head has no checkpoint (counting the
+///    target above), signed with the time asked ([`head_target_in`]).
+///
+/// Every entry it would sign is checked first ([`checked_entry_in`]): its hash, its link to the
+/// entry before it or to the chain's own genesis, and that its record names the chain's tenant.
+///
+/// # Errors
+///
+/// As [`owed_in`].
+pub(crate) fn owed_chain_in<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    chain: &ChainRef,
+    every: u64,
+    observed: Option<u64>,
+    head_request: Option<OffsetDateTime>,
+) -> Result<(u64, Vec<Target>), AuditError> {
+    let (head, _) = tx.head_link()?;
+    let last = tx.newest_checkpoint_seq()?;
+    let mut targets = Vec::new();
+    if every > 0 {
+        let m = head - head % every;
+        if m > last {
+            let seq = if m > observed.unwrap_or(last) {
+                m
+            } else {
+                head
+            };
+            let entry = checked_entry_in(tx, chain, seq)?;
+            targets.push(Target {
+                seq,
+                head_hash: entry.entry_hash,
+                at: entry.record.at,
+                why: Owed::Boundary,
+            });
+        }
+    }
+    if let Some(now) = head_request {
+        if !targets.last().is_some_and(|t| t.seq == head) {
+            if let HeadCheckpoint::Owed(t) = head_target_in(tx, chain, now)? {
+                targets.push(t);
+            }
+        }
+    }
+    Ok((head, targets))
+}
+
+/// The chains a signer pass serves, in the order it serves them: the owed chains `owed` (in
+/// ascending order) starting with the first one past `after` (the last chain the previous pass
+/// served), wrapping round, at most `cap` of them. So a chain that owes a checkpoint is served
+/// within one round (as many passes as it takes to go through every owed chain once) whatever
+/// the other chains append, and the order does not always start at the same chain (ADR-0039
+/// section 6, point 7).
+pub(crate) fn round_robin<K: Ord + Clone>(owed: &[K], after: Option<&K>, cap: usize) -> Vec<K> {
+    let start = after.map_or(0, |a| owed.iter().position(|k| k > a).unwrap_or(0));
+    owed.iter()
+        .cycle()
+        .skip(start)
+        .take(owed.len().min(cap))
+        .cloned()
+        .collect()
 }
 
 /// [`sign_target`] for the chain `chain`: a version 2 checkpoint for a tenant's chain

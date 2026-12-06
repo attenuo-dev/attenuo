@@ -1643,6 +1643,15 @@ impl PostgresLeaseStore {
         self.scoped_snapshot(Scope::Tenant(tenant), f)
     }
 
+    /// [`snapshot`](Self::snapshot) that may read every tenant's rows, with no fence: the
+    /// store's signing kids, which a standby reads at start-up too.
+    pub(crate) fn platform_snapshot<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.scoped_snapshot(Scope::Platform, f)
+    }
+
     /// [`snapshot`](Self::snapshot) in `scope`.
     fn scoped_snapshot<R>(
         &self,

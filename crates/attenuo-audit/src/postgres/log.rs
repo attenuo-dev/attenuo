@@ -841,6 +841,14 @@ impl PostgresAudit {
         self.inner.signer.passes()
     }
 
+    /// Tests: serve at most `cap` tenant chains in each signer pass.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_chains_per_pass(self, cap: usize) -> Self {
+        self.inner.signer.set_chains_per_pass(cap);
+        self
+    }
+
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
     #[doc(hidden)]
     pub fn gate_waits(&self) -> u64 {
@@ -1764,18 +1772,23 @@ impl AuditLog for PostgresAudit {
         self.inner.trust.state()
     }
 
-    /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`):
-    /// a row the runtime role inserted names any `kid` it likes, and must not stop a start.
+    /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`,
+    /// and `trust::tenant_named_kids` for every tenant's chain): a row the runtime role
+    /// inserted names any `kid` it likes, and must not stop a start.
     /// The names on the other rows are [`unverified_kids`](PostgresAudit::unverified_kids).
     fn signing_kids(&self) -> Result<BTreeSet<String>, AuditError> {
         let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
+        let mut kids: BTreeSet<String> = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             Ok(super::trust::named_kids(tx, trust, floor)?
                 .0
                 .into_keys()
                 .collect())
-        })
+        })?;
+        // The store's signer signs every tenant's chain too: a key one of their checkpoints
+        // verifies under must stay as well.
+        kids.extend(self.tenant_signing_kids()?);
+        Ok(kids)
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
