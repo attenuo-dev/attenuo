@@ -911,6 +911,14 @@ impl AuditChainsIn for SqliteAudit {
                 .into_iter()
                 .filter(|(_, head, last)| head > last)
                 .map(|(t, _, _)| t)
+                // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
+                // own, and holds up none of the others.
+                .filter(|t| {
+                    !matches!(
+                        self.inner.chain_keys.signer_for(t),
+                        crate::chain_keys::ChainSigner::None
+                    )
+                })
                 .collect()
         };
         if moved.is_empty() {
@@ -969,6 +977,55 @@ impl AuditChainsIn for SqliteAudit {
             chain,
             tenant: tenant.clone(),
         }))
+    }
+
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        tenant_chain(tenant)?;
+        if let (Some(c), Some(s)) = (&self.inner.checkpointing, &signer) {
+            // A key this store signed with: what it did not store itself is checked against
+            // these before it excuses a row of this process that is gone.
+            c.known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(s.kid(), s.public_key());
+        }
+        Ok(self.inner.chain_keys.set_signer_plain(tenant, signer))
+    }
+
+    fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
+        if tenant.is_default() {
+            return None;
+        }
+        match self.inner.chain_keys.signer_for(tenant) {
+            crate::chain_keys::ChainSigner::Own(s) => Some(s.kid()),
+            crate::chain_keys::ChainSigner::None => None,
+            crate::chain_keys::ChainSigner::Store => crate::AuditLog::checkpoint_signer_kid(self),
+        }
+    }
+
+    fn chain_apply_trust(&self, tenant: &TenantId, plan: crate::CheckpointTrust) {
+        if !tenant.is_default() {
+            self.inner.chain_keys.put_trust(tenant, plan);
+        }
+    }
+
+    fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
+        if tenant.is_default() {
+            return crate::CheckpointTrust::default();
+        }
+        (*self
+            .inner
+            .chain_keys
+            .trust_of(tenant, &std::sync::Arc::new(crate::AuditLog::checkpoint_trust(self))))
+        .clone()
+    }
+
+    fn chains_require_own_keys(&self) {
+        self.inner.chain_keys.require_own();
     }
 }
 

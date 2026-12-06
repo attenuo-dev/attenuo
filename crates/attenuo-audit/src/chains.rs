@@ -214,6 +214,48 @@ pub trait AuditChainsIn: Send + Sync {
         &'a self,
         tenant: &TenantId,
     ) -> Result<Box<dyn AuditRetention + 'a>, AuditError>;
+
+    /// Sign the checkpoints and anchors of the chain of `tenant` with `signer` from now on, and
+    /// with no other key (plan PR 7, [`crate::chain_keys`]): `Some` puts the chain under its
+    /// own key; `None` leaves it with no key, so nothing of it is signed and its appends stop
+    /// at its bound (a tenant whose key cannot be read: fail closed). What is stored already
+    /// is kept. The swap waits for a transaction that is storing a checkpoint or anchor of a
+    /// tenant's chain, as [`AuditLog::set_checkpoint_signer`](crate::AuditLog) does. A chain
+    /// first put under its own key here trusts that key alone until
+    /// [`chain_apply_trust`](Self::chain_apply_trust). Returns the `kid` of the chain's own
+    /// key it replaces, if it had one.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for the default tenant: its key is the store's signer.
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError>;
+
+    /// The `kid` of the key that signs the chain of `tenant` now: its own key; `None` for a
+    /// chain with no key, for the default tenant, and on a store that signs nothing; the
+    /// store's signer for a chain it signs ([`crate::chain_keys`], own keys not required).
+    fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String>;
+
+    /// Put `plan` in force for the chain of `tenant` alone: from now on a checkpoint or anchor
+    /// of that chain counts only when it verifies under a key of `plan` or the chain's own
+    /// signer, with no ceiling ([`crate::chain_keys`]). Reads nothing. Nothing for the default
+    /// tenant, whose trust is the store's ([`AuditLog::apply_checkpoint_trust`](crate::AuditLog)).
+    /// On SQLite and in memory, where every stored checkpoint counts for the bound and only a
+    /// verify checks signatures, the trust is kept and answered by
+    /// [`chain_trust`](Self::chain_trust).
+    fn chain_apply_trust(&self, tenant: &TenantId, plan: crate::CheckpointTrust);
+
+    /// What the chain of `tenant` trusts now: its own trust, the store's for a chain never
+    /// given keys (own keys not required), nothing for a chain with no keys.
+    fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust;
+
+    /// From now on, a tenant's chain that was never given keys has none
+    /// ([`crate::chain_keys`]): the store's signer signs no tenant's chain and the store's keys
+    /// count for none. The server requires this of every store it opens. It cannot be undone.
+    fn chains_require_own_keys(&self);
 }
 
 /// The chain of `tenant`, a tenant other than the default.

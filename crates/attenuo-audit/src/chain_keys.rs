@@ -1,0 +1,285 @@
+//! The keys of the tenants' chains (ADR-0039 section 6, point 5; multi-tenancy plan PR 7): which
+//! key signs the checkpoints and anchors of each tenant's chain, and which keys a checkpoint or
+//! anchor of that chain must verify under to count. Both stores keep one, so the rules are the
+//! same on SQLite and on Postgres.
+//!
+//! **Two modes.** Until the store is told to require them
+//! ([`AuditChainsIn::chains_require_own_keys`](crate::AuditChainsIn::chains_require_own_keys)),
+//! a chain that was never given keys is signed by the store's own signer and trusts the store's
+//! keys, as in plan PR 5 (stores used without tenant keys: the store tests). A chain given keys
+//! ([`AuditChainsIn::chain_set_signer`](crate::AuditChainsIn::chain_set_signer)) is signed by
+//! its own key only, and only its own keys count for it. Once own keys are required (the server
+//! requires them whenever it opens a store), a chain that was never given keys has no key: it
+//! is signed by nothing, nothing of it counts as signed, and it fails closed at its bound. The
+//! store's signer never signs a tenant's chain then, and the store's keys never count for one.
+//!
+//! **A chain with no key.** Given `None` (a tenant whose key cannot be read), a chain is signed
+//! by nothing: its appends stop at its bound, the signer answers its waiters with
+//! [`AuditError::NoCheckpointSigner`](crate::AuditError::NoCheckpointSigner), and the other
+//! chains are not affected.
+//!
+//! **The default chain** is always the store's: its signer signs it and its keys count for it,
+//! whatever this holds.
+//!
+//! **No ceilings.** A chain's trust is the set of keys it was given, exactly: a key left out
+//! counts for none of its checkpoints, old or new. A key ceiling (ADR-0037) is a seq of the
+//! default chain, so none applies to a tenant's chain; keeping one per chain would need signed
+//! rows that name the chain. A tenant keeps its retired keys among its verifying keys for as
+//! long as its old checkpoints must verify.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+
+use attenuo_core::TenantId;
+use attenuo_token::DetachedSigner;
+
+use crate::checkpoint::CheckpointTrust;
+
+/// What one tenant's chain was given.
+pub(crate) struct ChainKey<T> {
+    /// The key that signs it; `None`: nothing signs it. Only when [`set`](Self::set).
+    pub(crate) signer: Option<DetachedSigner>,
+    /// Whether a signer (or none) was given: a chain given a trust only is signed as a chain
+    /// never given keys (the store's signer until own keys are required, then nothing).
+    pub(crate) set: bool,
+    /// The keys a checkpoint or anchor of it must verify under.
+    pub(crate) trust: Arc<T>,
+}
+
+/// Who signs a tenant's chain.
+pub(crate) enum ChainSigner {
+    /// The store's own signer (a chain never given keys, own keys not required).
+    Store,
+    /// The chain's own key.
+    Own(DetachedSigner),
+    /// Nothing: the chain has no key.
+    None,
+}
+
+/// The keys of every tenant's chain (see the module docs). `T` is the store's trust: what a
+/// checkpoint is verified against.
+pub(crate) struct ChainKeys<T> {
+    own_only: AtomicBool,
+    chains: RwLock<BTreeMap<TenantId, ChainKey<T>>>,
+    /// The trust of a chain with no keys: nothing.
+    nothing: Arc<T>,
+}
+
+impl<T: Default> Default for ChainKeys<T> {
+    fn default() -> Self {
+        Self {
+            own_only: AtomicBool::new(false),
+            chains: RwLock::new(BTreeMap::new()),
+            nothing: Arc::new(T::default()),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for ChainKeys<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chains = self.chains.read().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("ChainKeys")
+            .field("own_only", &self.own_only.load(Ordering::SeqCst))
+            .field(
+                "chains",
+                &chains
+                    .iter()
+                    .map(|(t, k)| (t.as_str(), k.signer.as_ref().map(DetachedSigner::kid)))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl<T: Default> ChainKeys<T> {
+    /// From now on, a chain never given keys has none.
+    pub(crate) fn require_own(&self) {
+        self.own_only.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether own keys are required.
+    pub(crate) fn own_required(&self) -> bool {
+        self.own_only.load(Ordering::SeqCst)
+    }
+
+    /// Who signs the chain of `tenant` now.
+    pub(crate) fn signer_for(&self, tenant: &TenantId) -> ChainSigner {
+        if tenant.is_default() {
+            return ChainSigner::Store;
+        }
+        let chains = self.chains.read().unwrap_or_else(PoisonError::into_inner);
+        match chains.get(tenant).filter(|k| k.set) {
+            Some(ChainKey {
+                signer: Some(s), ..
+            }) => ChainSigner::Own(s.clone()),
+            Some(_) => ChainSigner::None,
+            None if self.own_required() => ChainSigner::None,
+            None => ChainSigner::Store,
+        }
+    }
+
+    /// Whether the chain of `tenant` was given keys, or has none because own keys are
+    /// required: either way the store's signer and keys are not its.
+    pub(crate) fn is_own(&self, tenant: &TenantId) -> bool {
+        !tenant.is_default()
+            && (self.own_required()
+                || self
+                    .chains
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(tenant))
+    }
+
+    /// What a checkpoint or anchor of the chain of `tenant` must verify under: its own trust,
+    /// nothing for a chain with no keys while own keys are required, `store` otherwise.
+    pub(crate) fn trust_of(&self, tenant: &TenantId, store: &Arc<T>) -> Arc<T> {
+        if tenant.is_default() {
+            return Arc::clone(store);
+        }
+        let chains = self.chains.read().unwrap_or_else(PoisonError::into_inner);
+        match chains.get(tenant) {
+            Some(k) => Arc::clone(&k.trust),
+            None if self.own_required() => Arc::clone(&self.nothing),
+            None => Arc::clone(store),
+        }
+    }
+
+    /// Hold the keys as they are: a swap ([`set_signer`](Self::set_signer)) waits until the
+    /// guard is dropped. A transaction that stores a checkpoint or anchor of a tenant's chain
+    /// holds it from its `kid` check to its commit, as the store's own signer is held.
+    pub(crate) fn hold(&self) -> RwLockReadGuard<'_, BTreeMap<TenantId, ChainKey<T>>> {
+        self.chains.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `kid` that signs the chain of `tenant` in `held` (see [`hold`](Self::hold)):
+    /// `Some(kid)` of its own key, `None` for a chain with no key; `store_kid` for a chain the
+    /// store's signer signs.
+    pub(crate) fn kid_in(
+        &self,
+        held: &BTreeMap<TenantId, ChainKey<T>>,
+        tenant: &TenantId,
+        store_kid: &str,
+    ) -> Option<String> {
+        if tenant.is_default() {
+            return Some(store_kid.to_owned());
+        }
+        match held.get(tenant).filter(|k| k.set) {
+            Some(k) => k.signer.as_ref().map(DetachedSigner::kid),
+            None if self.own_required() => None,
+            None => Some(store_kid.to_owned()),
+        }
+    }
+
+    /// Sign the chain of `tenant` with `signer` from now on (`None`: with nothing). Waits for
+    /// the transactions that hold the keys ([`hold`](Self::hold)). Returns the `kid` of the
+    /// chain's own key it replaces, if it had one. A chain first given keys here trusts
+    /// `trust` (made by the caller from the signer) until a trust is applied.
+    pub(crate) fn set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<DetachedSigner>,
+        trust: impl FnOnce() -> T,
+    ) -> Option<String> {
+        let mut chains = self.chains.write().unwrap_or_else(PoisonError::into_inner);
+        match chains.get_mut(tenant) {
+            Some(k) => {
+                k.set = true;
+                std::mem::replace(&mut k.signer, signer).map(|s| s.kid())
+            }
+            None => {
+                chains.insert(
+                    tenant.clone(),
+                    ChainKey {
+                        signer,
+                        set: true,
+                        trust: Arc::new(trust()),
+                    },
+                );
+                None
+            }
+        }
+    }
+
+    /// The chain of `tenant`'s trust, made if it has none yet (a chain then has its own trust,
+    /// and is signed as a chain never given keys until a signer is set).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn trust_entry(&self, tenant: &TenantId) -> Arc<T> {
+        let mut chains = self.chains.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            &chains
+                .entry(tenant.clone())
+                .or_insert_with(|| ChainKey {
+                    signer: None,
+                    set: false,
+                    trust: Arc::new(T::default()),
+                })
+                .trust,
+        )
+    }
+
+    /// The trust the chain of `tenant` was given, if it was given keys.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn given_trust(&self, tenant: &TenantId) -> Option<Arc<T>> {
+        self.chains
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant)
+            .map(|k| Arc::clone(&k.trust))
+    }
+
+    /// The `kid` of the chain's own key, `None` when it has none (or was never given keys).
+    pub(crate) fn own_kid(&self, tenant: &TenantId) -> Option<String> {
+        self.chains
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant)
+            .and_then(|k| k.signer.as_ref().map(DetachedSigner::kid))
+    }
+
+    /// The chain's own signer's `kid` and raw public key, when it has one.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn own_signer_key(&self, tenant: &TenantId) -> Option<(String, Vec<u8>)> {
+        self.chains
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant)
+            .and_then(|k| k.signer.as_ref().map(|s| (s.kid(), s.public_key())))
+    }
+}
+
+impl ChainKeys<CheckpointTrust> {
+    /// [`ChainKeys::set_signer`] for a store whose trust is a plain [`CheckpointTrust`] (SQLite,
+    /// memory): the chain's trust gains the new signer's key.
+    pub(crate) fn set_signer_plain(
+        &self,
+        tenant: &TenantId,
+        signer: Option<DetachedSigner>,
+    ) -> Option<String> {
+        let own = signer.as_ref().map(|s| (s.kid(), s.public_key()));
+        let old = self.set_signer(tenant, signer, CheckpointTrust::default);
+        if let Some((kid, key)) = own {
+            let mut chains = self.chains.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(k) = chains.get_mut(tenant) {
+                k.trust = Arc::new((*k.trust).clone().with_key(kid, key));
+            }
+        }
+        old
+    }
+
+    /// Put `plan` in force for the chain of `tenant`, its own signer's key added.
+    pub(crate) fn put_trust(&self, tenant: &TenantId, plan: CheckpointTrust) {
+        let plan = plan.without_ceilings();
+        let mut chains = self.chains.write().unwrap_or_else(PoisonError::into_inner);
+        let k = chains.entry(tenant.clone()).or_insert_with(|| ChainKey {
+            signer: None,
+            set: false,
+            trust: Arc::new(CheckpointTrust::default()),
+        });
+        let plan = match &k.signer {
+            Some(s) => plan.with_key(s.kid(), s.public_key()),
+            None => plan,
+        };
+        k.trust = Arc::new(plan);
+    }
+}

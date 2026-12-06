@@ -23,6 +23,9 @@ use crate::pending::ChainOptions;
 pub struct MemoryAudit {
     entries: Mutex<Vec<AuditEntry>>,
     tenants: Mutex<BTreeMap<TenantId, Vec<AuditEntry>>>,
+    /// The keys each tenant's chain was given (plan PR 7): kept and answered, though the
+    /// memory log signs nothing.
+    keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
 }
 
 impl MemoryAudit {
@@ -224,5 +227,37 @@ impl AuditChainsIn for MemoryAudit {
     ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
         tenant_chain(tenant)?;
         Err(crate::chains::not_served(tenant, "audit retention"))
+    }
+
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(self.keys.set_signer_plain(tenant, signer))
+    }
+
+    /// The chain's own key: the memory log has no signer of its own.
+    fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
+        self.keys.own_kid(tenant)
+    }
+
+    fn chain_apply_trust(&self, tenant: &TenantId, plan: crate::CheckpointTrust) {
+        if tenant.is_default() {
+            return;
+        }
+        self.keys.put_trust(tenant, plan);
+    }
+
+    fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
+        (*self
+            .keys
+            .trust_of(tenant, &std::sync::Arc::new(crate::CheckpointTrust::default())))
+        .clone()
+    }
+
+    fn chains_require_own_keys(&self) {
+        self.keys.require_own();
     }
 }

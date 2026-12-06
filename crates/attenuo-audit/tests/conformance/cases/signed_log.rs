@@ -525,6 +525,9 @@ pub fn a_second_handle_signs_on_with_the_keys_it_is_given(f: &dyn Factory) {
     fill_signed(a, 0, 2);
     let (_, rotated) = switched_issuer();
     a.set_checkpoint_signer(rotated.detached_signer()).unwrap();
+    // The old key stays trusted, as a rotation that keeps it among the retired keys: a
+    // tenant's chain trusts only the keys it is given (plan PR 7), the new signer alone here.
+    a.trust_checkpoint_keys(&keys(&first)).unwrap();
     fill_signed(a, 2, 6);
     assert_eq!(checkpoint_seqs(a), [2, 4, 6], "{name}");
     // The second handle keeps its own signer and learns every listed key.
@@ -564,6 +567,8 @@ pub fn the_signer_swap_and_the_trust_plan_go_in_steps(f: &dyn Factory) {
         .unwrap();
     assert_eq!(swap.commit().unwrap(), first.key_id(), "{name}");
     assert_eq!(a.checkpoint_signer_kid(), Some(rotated.key_id()), "{name}");
+    // The old key stays trusted (see `a_second_handle_signs_on_with_the_keys_it_is_given`).
+    a.trust_checkpoint_keys(&keys(&first)).unwrap();
     fill_signed(a, 4, 6);
     assert_eq!(checkpoint_seqs(a), [2, 4, 6], "{name}");
     // The second handle: a plan for both keys, put in force, then put back.

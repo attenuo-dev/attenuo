@@ -305,14 +305,24 @@ impl TenantRetention<'_> {
             chain_engine::PruneStart::Prepared(p) => p,
         };
         // 2. The two signatures, version 2 for this chain, with no transaction open.
-        let signed = chain_engine::prune_sign_in(&prepared, &c.signer(), chain, limits.now)?;
+        // With the chain's own key (plan PR 7), or the store's for a chain never given keys.
+        let signer = match inner.chain_keys.signer_for(tenant) {
+            crate::chain_keys::ChainSigner::Store => c.signer(),
+            crate::chain_keys::ChainSigner::Own(s) => s,
+            crate::chain_keys::ChainSigner::None => return Err(AuditError::NoCheckpointSigner),
+        };
+        let signed = chain_engine::prune_sign_in(&prepared, &signer, chain, limits.now)?;
         // 3. Everything checked again, then written, in one synced transaction.
         let gate = inner.gate.hold();
         let current = c
             .signer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kid = current.kid();
+        let held = inner.chain_keys.hold();
+        let kid = inner
+            .chain_keys
+            .kid_in(&held, tenant, &current.kid())
+            .ok_or(AuditError::NoCheckpointSigner)?;
         let commit_failed = std::cell::Cell::new(false);
         let done = with_full_sync(&mut conn, inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -330,6 +340,7 @@ impl TenantRetention<'_> {
             }
             Ok::<_, AuditError>(pruned)
         })?;
+        drop(held);
         drop(current);
         drop(gate);
         let p = (prepared.entry.seq, prepared.entry.entry_hash.clone());

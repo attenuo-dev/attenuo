@@ -460,6 +460,54 @@ pub struct CheckpointTrust {
 }
 
 impl CheckpointTrust {
+    /// Every key of `keys`, for every seq, with no ceiling: the trust of a tenant's chain
+    /// (multi-tenancy plan PR 7, `chain_keys`). Put in force with the chain's own signer added.
+    pub fn of_keys(keys: &CheckpointKeys) -> Self {
+        Self {
+            keys: keys.keys.clone(),
+            ceilings: BTreeMap::new(),
+            exact: false,
+            stored: BTreeSet::new(),
+        }
+    }
+
+    /// The trust of a tenant's chain made from `self`: the keys with no ceiling, for every seq.
+    /// A key under a ceiling is left out: a ceiling is a seq of the default chain, so it says
+    /// nothing of a tenant's seqs (fail closed, plan PR 7).
+    pub(crate) fn without_ceilings(self) -> Self {
+        let ceilings = self.ceilings;
+        Self {
+            keys: self
+                .keys
+                .into_iter()
+                .filter(|(kid, _)| !ceilings.contains_key(kid))
+                .collect(),
+            ceilings: BTreeMap::new(),
+            exact: false,
+            stored: BTreeSet::new(),
+        }
+    }
+
+    /// The trust of a tenant's chain with `kid` and its raw public key added (its own signer).
+    pub(crate) fn with_key(mut self, kid: String, key: Vec<u8>) -> Self {
+        self.ceilings.remove(&kid);
+        self.keys.insert(kid, key);
+        self
+    }
+
+    /// The keys trusted for every seq (those with no ceiling), as keys a checkpoint can be
+    /// verified under: what a tenant's chain trusts (multi-tenancy plan PR 7).
+    pub fn uncapped_keys(&self) -> CheckpointKeys {
+        CheckpointKeys {
+            keys: self
+                .keys
+                .iter()
+                .filter(|(kid, _)| !self.ceilings.contains_key(*kid))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
     /// The `kid`s trusted.
     pub fn kids(&self) -> impl Iterator<Item = &str> {
         self.keys.keys().map(String::as_str)
@@ -850,6 +898,23 @@ mod tests {
     use super::*;
     use attenuo_core::TenantId;
     use base64::engine::general_purpose::STANDARD;
+
+    /// A tenant's chain trusts the keys with no ceiling only (plan PR 7): a key the platform
+    /// keeps under a ceiling, a seq of the default chain, counts for no tenant checkpoint.
+    #[test]
+    fn a_tenant_trust_leaves_out_the_keys_under_a_ceiling() {
+        let mut t = CheckpointTrust::default();
+        t.keys.insert("kept".into(), vec![1; 32]);
+        t.keys.insert("capped".into(), vec![2; 32]);
+        t.ceilings.insert("capped".into(), 7);
+        t.stored.insert("capped".into());
+        t.exact = true;
+        let tenant = t.clone().without_ceilings();
+        assert_eq!(tenant.kids().collect::<Vec<_>>(), vec!["kept"]);
+        assert!(tenant.ceilings.is_empty() && tenant.stored.is_empty() && !tenant.exact);
+        assert!(!t.uncapped_keys().contains("capped"));
+        assert!(t.uncapped_keys().contains("kept"));
+    }
 
     fn issuer() -> attenuo_token::Issuer {
         attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {

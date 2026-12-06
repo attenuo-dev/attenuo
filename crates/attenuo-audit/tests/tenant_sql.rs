@@ -70,13 +70,6 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
-        "attenuo-audit/src/sqlite/log.rs",
-        "UNION SELECT kid FROM tenant_checkpoints",
-        "the store's signing kids (`AuditLog::signing_kids` on the unscoped log): the keys \
-         that signed a checkpoint of any chain, every tenant's included, since the store's one \
-         signer signs them all and a keys reload must keep each; it reads only the `kid`",
-    ),
-    (
         "attenuo-audit/src/sqlite/signer.rs",
         "SELECT EXISTS (SELECT 1 FROM chain_meta)",
         "the signer's pass: whether the store holds any tenant chain at all, so that a store \

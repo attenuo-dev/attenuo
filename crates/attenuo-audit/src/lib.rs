@@ -30,6 +30,7 @@ pub mod audit_store;
 pub mod budget;
 pub mod chain;
 mod chain_book;
+pub mod chain_keys;
 mod chain_engine;
 pub mod chains;
 pub mod checkpoint;

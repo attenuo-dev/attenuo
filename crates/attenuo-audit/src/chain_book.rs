@@ -116,6 +116,23 @@ pub(crate) struct PassAsk {
 }
 
 impl PassAsk {
+    /// This ask without the chains `out` picks (chains with no key, plan PR 7), and those
+    /// chains among the waited ones: a pass serves none of them, so their waiters are answered
+    /// apart.
+    pub(crate) fn without(&self, out: impl Fn(&TenantId) -> bool) -> (Self, Vec<TenantId>) {
+        let (dropped, wanted): (Vec<TenantId>, Vec<TenantId>) =
+            self.wanted.iter().cloned().partition(|t| out(t));
+        let ask = Self {
+            wanted,
+            requests: self.requests.clone(),
+            observed: self.observed.clone(),
+            cursor: self.cursor.clone(),
+            ok: self.ok.clone(),
+            cap: self.cap,
+        };
+        (ask, dropped)
+    }
+
     /// Whether the chain of `tenant`, whose head is `head` now, may owe something: its head
     /// moved since the signer last read it, or its last pass did not answer `Ok`. A store whose
     /// list of chains reads no checkpoint (Postgres: only `trust.rs` reads them) visits these.

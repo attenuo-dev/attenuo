@@ -213,6 +213,26 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "chain_keys_a_chain_given_its_own_key_is_signed_by_it_alone",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chain_keys_a_store_signed_checkpoint_stops_counting_under_own_keys",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chain_keys_own_keys_required_leave_a_keyless_chain_unsigned",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chain_keys_a_tenant_handle_changes_only_its_own_chain",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "node_marker_never_goes_back",
         reason: NO_NODE_MARKER,
     },
@@ -351,10 +371,6 @@ const SQL: &[&str] = &["sqlite", "sqlite-memory", "postgres"];
 const SQL_TWO_HANDLES: &[&str] = &["sqlite", "postgres"];
 const PG: &[&str] = &["postgres"];
 
-const SIGNER_PLAN: &str = "the case changes the checkpoint signer or the trusted keys through \
-                           the tenant's handle: the store's signer is the platform's and signs \
-                           every chain, so a tenant's handle may not change it; a tenant's own \
-                           key and its changes are plan PR 7";
 const EXPORT: &str = "the export cursors of a tenant's chain (an export sink per tenant is \
                       plan PR 12; part 5c serves a tenant's export through its chain retention)";
 const QUERIES: &str = "the filtered and indexed reads of a tenant's chain (by filter, by record \
@@ -363,21 +379,6 @@ const QUERIES: &str = "the filtered and indexed reads of a tenant's chain (by fi
 
 /// Every case whose second-tenant run is refused, and where.
 pub const TENANT_REFUSED: &[TenantRefused] = &[
-    TenantRefused {
-        backends: SQL,
-        case: "audit_checkpoints_keys_and_rotation",
-        reason: SIGNER_PLAN,
-    },
-    TenantRefused {
-        backends: SQL_TWO_HANDLES,
-        case: "checkpoint_second_handle_trusts_given_keys",
-        reason: SIGNER_PLAN,
-    },
-    TenantRefused {
-        backends: SQL_TWO_HANDLES,
-        case: "checkpoint_signer_swap_and_trust_plan_in_steps",
-        reason: SIGNER_PLAN,
-    },
     TenantRefused {
         backends: SQL,
         case: "audit_reads_clamp_to_the_anchor",
@@ -455,7 +456,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 38),
+            ("memory", 42),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -463,7 +464,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 53);
+    assert_eq!(SKIPS.len(), 57);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends
@@ -485,7 +486,7 @@ fn tenant_refusals_per_backend() {
             count("sqlite-memory"),
             count("postgres")
         ],
-        [0, 11, 8, 12]
+        [0, 8, 7, 9]
     );
     let caps = |b: &str| -> &'static [Cap] {
         match b {

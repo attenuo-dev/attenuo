@@ -438,7 +438,8 @@ impl<'a> PgUnit<'a> {
                 if let Some(t) = &other {
                     // The tenant's own chain, in the unit's transaction of that tenant.
                     let chain = crate::chain::ChainRef::of(t);
-                    let Some(mut ctx) = PgTenantTx::new(tx, &chain, &inner.trust, true) else {
+                    let chain_trust = inner.trust_of(t);
+                    let Some(mut ctx) = PgTenantTx::new(tx, &chain, &chain_trust, true) else {
                         return Err(AuditError::ChainNotServed("not a tenant chain".into()));
                     };
                     let head = ctx.head_link()?;

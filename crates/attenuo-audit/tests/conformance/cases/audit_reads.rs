@@ -206,6 +206,9 @@ pub fn checkpoints_keys_and_rotation(f: &dyn Factory) {
     );
     let new = log.checkpoint_signer_kid().unwrap();
     assert_ne!(new, old, "{name}");
+    // The old key stays trusted, as a rotation that keeps it among the retired keys: a
+    // tenant's chain trusts only the keys it is given (plan PR 7), the new signer alone here.
+    log.trust_checkpoint_keys(&keys(&first)).unwrap();
     fill_signed(log, 12, 15);
     let cps = log.checkpoints_before(u64::MAX, 10).unwrap();
     let kids: Vec<(u64, &str)> = cps.iter().map(|c| (c.seq, c.kid.as_str())).collect();

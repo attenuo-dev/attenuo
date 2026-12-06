@@ -346,13 +346,15 @@ impl PostgresAudit {
         self.ensure_threads();
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();
+        // The chain's own trust counts its checkpoints for the bound (plan PR 7).
+        let chain_trust = self.inner.trust_of(tenant);
         let out = self.inner.store.tenant_write(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let (value, record, slack) = f(tx)?;
             let record = stamp(record)?;
             let record_id = insert_pending(self, tx, tenant, &record, slack, now)?;
             if bounded {
-                check_bound(tx, tenant, every, backend, &self.inner.trust)?;
+                check_bound(tx, tenant, every, backend, &chain_trust)?;
                 #[cfg(any(test, feature = "testing"))]
                 super::log::take_hook(&self.inner.hooks.after_bound_check);
             }

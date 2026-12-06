@@ -116,6 +116,8 @@ pub(super) enum PassError {
     /// The head is not the one this process wrote last: the single-writer latch is closed
     /// (`single_writer.rs`).
     SingleWriter(super::SingleWriterLatch),
+    /// The chain has no key (plan PR 7, [`crate::chain_keys`]): nothing signs it.
+    NoKey,
 }
 
 impl std::fmt::Display for PassError {
@@ -125,6 +127,7 @@ impl std::fmt::Display for PassError {
             Self::Store(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
+            Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
             Self::SingleWriter(l) => write!(f, "{}", l.error()),
         }
     }
@@ -142,6 +145,7 @@ impl PassError {
             AuditError::SingleWriterLatched { expected, found } => {
                 Self::SingleWriter(super::SingleWriterLatch { expected, found })
             }
+            AuditError::NoCheckpointSigner => Self::NoKey,
             other => Self::Store(other.to_string()),
         }
     }
@@ -151,6 +155,7 @@ impl PassError {
         match self {
             Self::Signer(s) => AuditError::Signer(s.clone()),
             Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
+            Self::NoKey => AuditError::NoCheckpointSigner,
             Self::SingleWriter(l) => l.error(),
             other => AuditError::Storage(format!("checkpoint not stored: {other}")),
         }
@@ -933,6 +938,25 @@ impl Inner {
             };
         }
         let every = c.every;
+        // A chain with no key (plan PR 7) is not served: its waiters are told so, and it does
+        // not count as a failure of the signer, which the other chains share.
+        let keyless = |t: &TenantId| {
+            matches!(
+                self.chain_keys.signer_for(t),
+                crate::chain_keys::ChainSigner::None
+            )
+        };
+        let mut results: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
+        let (ask, dropped) = ask.without(&keyless);
+        let ask = &ask;
+        // Answered now: no pass serves them.
+        answer(
+            dropped
+                .into_iter()
+                .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
+                .collect(),
+        );
+        let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         // 1. Which chains, and what each owes.
         let read = conn.with(state, |conn| {
             let tx = conn.transaction()?;
@@ -940,6 +964,7 @@ impl Inner {
             let boundary: Vec<TenantId> = tails
                 .iter()
                 .filter(|(_, head, last)| every > 0 && head - head % every > *last)
+                .filter(|(t, _, _)| !keyless(t))
                 .map(|(t, _, _)| t.clone())
                 .collect();
             let mut owed: Vec<TenantId> = boundary.clone();
@@ -1010,16 +1035,31 @@ impl Inner {
             );
             return ChainsDone { failed, more };
         }
-        // 2. Signed with no lock held.
-        let signer = c.signer();
-        let mut signer_down: Option<AuditError> = None;
+        // 2. Signed with no lock held, each chain with its own key (plan PR 7) or the store's.
+        // A signer that fails ends the signing with that signer: every chain after it signed
+        // by the same key gets that error; the chains of other keys go on.
+        let store_signer = c.signer();
+        let mut signer_down: std::collections::BTreeMap<String, AuditError> =
+            std::collections::BTreeMap::new();
         let mut to_store: Vec<(TenantId, u64, Vec<Checkpoint>)> = Vec::new();
-        let mut results: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         for (t, found) in per {
             match found {
                 Err((head, e)) => results.push((t, head, Err(e))),
                 Ok((head, targets)) => {
-                    if let Some(e) = &signer_down {
+                    let signer = match self.chain_keys.signer_for(&t) {
+                        crate::chain_keys::ChainSigner::Store => store_signer.clone(),
+                        crate::chain_keys::ChainSigner::Own(s) => s,
+                        crate::chain_keys::ChainSigner::None => {
+                            // Its key went between the read and here.
+                            unserved.push((
+                                t,
+                                Some(head),
+                                Err(PassError::of(AuditError::NoCheckpointSigner)),
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Some(e) = signer_down.get(&signer.kid()) {
                         results.push((
                             t,
                             Some(head),
@@ -1039,18 +1079,19 @@ impl Inner {
                             }
                         }
                     }
+                    let down = failed.is_some();
                     if let Some(e) = failed {
                         results.push((
                             t.clone(),
                             Some(head),
                             Err(PassError::of(chain_engine::copy_error(&e))),
                         ));
-                        signer_down = Some(e);
+                        signer_down.insert(signer.kid(), e);
                         // What was signed before the failure is still stored below.
                     }
                     if !signed.is_empty() {
                         to_store.push((t, head, signed));
-                    } else if signer_down.is_none() {
+                    } else if !down {
                         results.push((t, Some(head), Ok(())));
                     }
                 }
@@ -1090,6 +1131,8 @@ impl Inner {
             }
         }
         let failed = answer(results);
+        // Keyless chains are answered, but are no failure of the signer.
+        answer(unserved);
         ChainsDone { failed, more }
     }
 
@@ -1118,7 +1161,9 @@ impl Inner {
             .signer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kid = current.kid();
+        let store_kid = current.kid();
+        // The chains' keys too, from their kid check to the commit (plan PR 7).
+        let chain_keys = self.chain_keys.hold();
         let out = with_full_sync(conn, self.relaxed_sync, |conn| {
             let mut tx =
                 conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1131,6 +1176,10 @@ impl Inner {
                 let sp = tx.savepoint()?;
                 let r = (|| {
                     self.check_single_writer_chain_head(&sp, t)?;
+                    let kid = self
+                        .chain_keys
+                        .kid_in(&chain_keys, t, &store_kid)
+                        .ok_or(AuditError::NoCheckpointSigner)?;
                     let mut ttx = TenantTx::new(&sp, &chain)
                         .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
                     let mut created = Vec::new();
@@ -1165,6 +1214,7 @@ impl Inner {
             tx.commit()?;
             Ok::<_, AuditError>(out)
         });
+        drop(chain_keys);
         drop(current);
         drop(gate);
         match out {

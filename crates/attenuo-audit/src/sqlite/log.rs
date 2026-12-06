@@ -446,6 +446,10 @@ pub(super) struct Inner {
     /// Shared with the WAL checkpointer, which holds it briefly to pause appends.
     pub(super) conn: Arc<Mutex<Connection>>,
     pub(super) checkpointing: Option<Checkpointing>,
+    /// The keys of the tenants' chains (plan PR 7, [`crate::chain_keys`]): which key signs
+    /// each, and what it trusts. A transaction that stores a checkpoint or anchor of a
+    /// tenant's chain holds them from its `kid` check to its commit.
+    pub(super) chain_keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
     /// What the checkpoint signer's passes and their callers share (`signer.rs`).
     pub(super) signer: super::signer::SignerState,
     /// `head - newest checkpoint` as of the last commit or checkpoint of this store
@@ -1992,6 +1996,7 @@ impl SqliteAudit {
             inner: Arc::new(Inner {
                 conn: Arc::new(Mutex::new(conn)),
                 checkpointing: None,
+                chain_keys: crate::chain_keys::ChainKeys::default(),
                 signer: super::signer::SignerState::default(),
                 unsigned_tail: AtomicU64::new(0),
                 #[cfg(test)]
@@ -2265,12 +2270,26 @@ impl AuditLog for SqliteAudit {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT kid FROM checkpoints WHERE {RETAINED_CHECKPOINT} \
-             UNION SELECT kid FROM audit_anchors \
-             UNION SELECT kid FROM tenant_checkpoints \
-             UNION SELECT kid FROM tenant_audit_anchors"
+             UNION SELECT kid FROM audit_anchors"
         ))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut kids: std::collections::BTreeSet<String> = rows.collect::<Result<_, _>>()?;
+        // The tenants' chains that the store's signer signs (plan PR 7): a chain under its own
+        // keys answers for its own.
+        let mut stmt = conn.prepare_cached(
+            "SELECT tenant, kid FROM tenant_checkpoints \
+             UNION SELECT tenant, kid FROM tenant_audit_anchors",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (tenant, kid) = row?;
+            let own = attenuo_core::TenantId::parse(&tenant)
+                .map_or(true, |t| self.inner.chain_keys.is_own(&t));
+            if !own {
+                kids.insert(kid);
+            }
+        }
+        Ok(kids)
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {

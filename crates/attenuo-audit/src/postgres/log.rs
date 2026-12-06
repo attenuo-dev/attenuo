@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use attenuo_core::{DecisionRecord, LeaseId};
+use attenuo_core::{DecisionRecord, LeaseId, TenantId};
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
@@ -266,7 +266,10 @@ pub(super) struct Inner {
     pub(super) checkpointing: Option<Checkpointing>,
     /// The keys this handle trusts: every key it signed with, and those given with
     /// [`PostgresAudit::with_trusted_keys`] (`trust.rs`).
-    pub(super) trust: super::trust::Trust,
+    pub(super) trust: Arc<super::trust::Trust>,
+    /// The keys of the tenants' chains (plan PR 7, [`crate::chain_keys`]): which key signs
+    /// each, and what a checkpoint or anchor of it must verify under ([`Inner::trust_of`]).
+    pub(super) chain_keys: crate::chain_keys::ChainKeys<super::trust::Trust>,
     pub(super) signer: super::signer::SignerState,
     pub(super) drain: super::signer::DrainState,
     pub(super) drain_interval: Duration,
@@ -394,7 +397,8 @@ impl PostgresAudit {
                 store,
                 prune: None,
                 checkpointing: None,
-                trust: super::trust::Trust::default(),
+                trust: Arc::new(super::trust::Trust::default()),
+                chain_keys: crate::chain_keys::ChainKeys::default(),
                 signer: super::signer::SignerState::default(),
                 drain: super::signer::DrainState::default(),
                 drain_interval: DEFAULT_DRAIN_INTERVAL,
@@ -1245,6 +1249,13 @@ fn lost(what: &str) -> AuditError {
 }
 
 impl Inner {
+    /// What a checkpoint or anchor of the chain of `tenant` must verify under: the chain's
+    /// own keys, nothing for a chain with no keys while own keys are required, the handle's
+    /// keys otherwise ([`crate::chain_keys`]).
+    pub(super) fn trust_of(&self, tenant: &TenantId) -> Arc<super::trust::Trust> {
+        self.chain_keys.trust_of(tenant, &self.trust)
+    }
+
     /// The floor of a read: the `through_seq` of the newest anchor this handle trusts
     /// (`trust.rs`), read on `tx`, as the last parameter of a [`retained`] read.
     pub(super) fn floor(&self, tx: &mut Tx<'_>) -> Result<i64, AuditError> {
