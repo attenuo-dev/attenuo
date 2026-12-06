@@ -875,9 +875,10 @@ impl Inner {
         }) || f.chains.has_waiters();
         if again {
             // A chain was left out of this pass (the cap), or a caller waits on one it did not
-            // serve: the next pass at once. The chains whose pass failed rest until the round
-            // ends (`ChainBook::after_pass`), so a key that is down is not asked again at
-            // once and the chains after them in the round are not held back by it.
+            // serve: the next pass at once. The chains whose pass failed rest
+            // (`ChainBook::after_pass`): they do not count as left out, so a key that is down
+            // does not keep the passes running, and they are served again when the round
+            // comes back to them.
             f.wake = true;
         }
         drop(f);

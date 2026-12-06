@@ -509,3 +509,239 @@ async fn a_takeover_reads_every_tenants_keys_again() {
         Some(k1.key_id())
     );
 }
+
+/// The default tenant's keys reload on `node`, as a request of the term it serves, with the
+/// checks that guard against a lowered trust waived.
+async fn platform_reload_in_term(node: &Node) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            crate::routes::keys::reload_keys(
+                axum::extract::State(Arc::clone(&state)),
+                crate::tenant::TenantCtx::of(Arc::clone(state.tenants().default_tenant())),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+                crate::routes::extract::Body(axum::body::Bytes::from_static(
+                    br#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
+                )),
+            )
+            .await
+            .map(|j| j.0)
+        },
+    )
+    .await
+}
+
+/// At a takeover the platform's keys win: a key a tenant gave up on the old leader, which the
+/// platform then took, is still the tenant's in the standby's memory; the takeover's platform
+/// keys step does not refuse it (which would fail every takeover until a restart), it fails
+/// the tenant closed, and the tenant's re-read then gives it the key its files name now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_gives_the_platform_a_key_a_tenant_still_holds_on_the_standby() {
+    let Some(db) =
+        Db::new("a_takeover_gives_the_platform_a_key_a_tenant_still_holds_on_the_standby").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let k0 = signing_kid(&a, "acme");
+    let signing = db.keys().join("acme").join(super::keys::SIGNING_FILE);
+    let old_pem = std::fs::read(&signing).unwrap();
+
+    // On the leader, acme moves to a new key and drops the old one; then the platform takes
+    // the old one as its own.
+    let k1 = new_key();
+    std::fs::write(&signing, k1.private_key_pem()).unwrap();
+    let drop_both = crate::tenancy::key_reload::TenantKeysReloadBody {
+        allow_drop_current: true,
+        allow_drop_audit_key: true,
+    };
+    reload_in_term(&a, "acme", drop_both).await.unwrap();
+    std::fs::write(db.dir.path().join("k1.pem"), &old_pem).unwrap();
+    platform_reload_in_term(&a).await.unwrap();
+    assert_eq!(
+        a.state().tenants().default_tenant().keys().issuer.key_id(),
+        k0
+    );
+    assert_eq!(signing_kid(&b, "acme"), k0, "the standby read nothing yet");
+
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(
+        b.eventually_serving().await.is_some(),
+        "the takeover was refused for a tenant's stale key"
+    );
+    assert_eq!(
+        b.state().tenants().default_tenant().keys().issuer.key_id(),
+        k0
+    );
+    assert_eq!(signing_kid(&b, "acme"), k1.key_id());
+    let ta = attenuo_core::TenantId::parse("acme").unwrap();
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&ta),
+        Some(k1.key_id())
+    );
+}
+
+/// A tenant's keys reload made as a request of a term the node no longer serves answers
+/// `503 not_leader` and writes nothing, before its record: not `admin_action_not_audited`
+/// from a record the store refused in that term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_keys_reload_of_a_term_no_longer_served_answers_not_leader() {
+    let Some(db) =
+        Db::new("a_tenant_keys_reload_of_a_term_no_longer_served_answers_not_leader").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let k0 = signing_kid(&a, "acme");
+    let ta = attenuo_core::TenantId::parse("acme").unwrap();
+    let head = |node: &Node| {
+        let state = Arc::clone(node.state());
+        let (term, epoch) = state.leadership.serving().unwrap();
+        let ta = ta.clone();
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(move |s| s.unscoped_audit().chain_head(&ta).unwrap().map(|e| e.seq))
+                    .await
+            },
+        )
+    };
+    let before = head(&a).await;
+    // A reload that drops a key: on a leader on Postgres it needs its record.
+    std::fs::write(
+        db.keys().join("acme").join(super::keys::SIGNING_FILE),
+        new_key().private_key_pem(),
+    )
+    .unwrap();
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().unwrap();
+    let e = crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term {
+            term: term + 1,
+            epoch,
+        }),
+        async move {
+            crate::tenancy::key_reload::reload_tenant_keys(
+                &state,
+                "acme",
+                crate::operators::AdminIdentity::legacy(),
+                crate::tenancy::key_reload::TenantKeysReloadBody {
+                    allow_drop_current: true,
+                    allow_drop_audit_key: true,
+                },
+            )
+            .await
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.stable_code(), "not_leader", "{e:?}");
+    assert_eq!(signing_kid(&a, "acme"), k0);
+    assert_eq!(head(&a).await, before, "a record was written");
+}
+
+/// A tenant keys reload whose node stops serving its term after the reload's first checks, and
+/// before its record, answers `not_leader` and writes nothing: no record (none was appended as
+/// unaudited either) and no change of keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing() {
+    let Some(db) =
+        Db::new("a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    let k0 = signing_kid(&a, "acme");
+    let ta = attenuo_core::TenantId::parse("acme").unwrap();
+    let head = |node: &Node| {
+        let state = Arc::clone(node.state());
+        let (term, epoch) = state.leadership.serving().unwrap();
+        let ta = ta.clone();
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(move |s| s.unscoped_audit().chain_head(&ta).unwrap().map(|e| e.seq))
+                    .await
+            },
+        )
+    };
+    let before = head(&a).await;
+    std::fs::write(
+        db.keys().join("acme").join(super::keys::SIGNING_FILE),
+        new_key().private_key_pem(),
+    )
+    .unwrap();
+    // Hold the reload after its first checks, inside its blocking task.
+    let (reached_tx, reached) = tokio::sync::oneshot::channel::<()>();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let reached_tx = std::sync::Mutex::new(Some(reached_tx));
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        if let Some(tx) = reached_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        }
+    });
+    *a.state()
+        .tenancy()
+        .unwrap()
+        .before_keyring_lock
+        .lock()
+        .unwrap() = Some(hook);
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().unwrap();
+    let reload = tokio::spawn(crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            crate::tenancy::key_reload::reload_tenant_keys(
+                &state,
+                "acme",
+                crate::operators::AdminIdentity::legacy(),
+                crate::tenancy::key_reload::TenantKeysReloadBody {
+                    allow_drop_current: true,
+                    allow_drop_audit_key: true,
+                },
+            )
+            .await
+        },
+    ));
+    reached.await.unwrap();
+    // The term ends: the lease runs out, the other node takes it, and this node steps down.
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let _ = a.tick().await;
+    assert_ne!(
+        a.state().leadership.serving(),
+        Some((term, epoch)),
+        "the term still served"
+    );
+    go.send(()).unwrap();
+    let e = reload.await.unwrap().unwrap_err();
+    assert_eq!(e.stable_code(), "not_leader", "{e:?}");
+    assert_eq!(signing_kid(&a, "acme"), k0);
+    let text = a.state().metrics.render();
+    assert!(
+        text.contains("admin_actions_unaudited_total{tool=\"admin.keys.reload\"} 0"),
+        "the record was tried as unaudited: {text}"
+    );
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(head(&b).await, before, "a record was written");
+}

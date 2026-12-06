@@ -227,6 +227,14 @@ impl InForce {
     /// if it signed a row meanwhile.
     fn restore(self, state: &AppState) {
         let kid = self.keys.issuer.key_id();
+        // The keys of the platform and the tenants go back under the keyring lock, as every
+        // change of them is made, taken before the store's signer lock (the lock order of
+        // `TenantRegistry::lock_keyring`).
+        let _keyring = state.tenants().lock_keyring();
+        // The tenants' chain keys first, as they were: the store refuses the platform's old
+        // key while a tenant's chain the failed takeover re-read holds it.
+        let taken = state.tenants().keyring();
+        crate::state::install_chain_keys(state, &self.keyring, &taken);
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
         // the leadership's lock, and committed under it. The undo runs on the blocking pool.
         let signer =
@@ -246,9 +254,6 @@ impl InForce {
             };
         let tenant = state.tenants().default_tenant();
         let mut replaced = None;
-        // The keys of the platform and the tenants go back under the keyring lock, as every
-        // change of them is made.
-        let _keyring = state.tenants().lock_keyring();
         let put_back = state.leadership.put_back_memory(|c| {
             tenant.pipeline.policy().swap(self.policy, c);
             tenant.loaded_policies.replace(c, self.loaded);
@@ -276,9 +281,11 @@ impl InForce {
                     .replace_keyring(c, Arc::clone(&self.keyring)),
             );
         });
-        // Each tenant's chain signs and trusts with the keys put back.
-        if let Some(replaced) = replaced {
-            crate::state::install_chain_keys(state, &self.keyring, &replaced);
+        // Each tenant's chain signs and trusts with the keys put back; when nothing was put
+        // back, with the keys still in force.
+        match replaced {
+            Some(replaced) => crate::state::install_chain_keys(state, &self.keyring, &replaced),
+            None => crate::state::install_chain_keys(state, &taken, &self.keyring),
         }
         if put_back.is_some() {
             tracing::warn!(

@@ -231,6 +231,10 @@ pub struct ClusterCounters {
     /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
     /// lower ceiling stored before).
     pub key_ceiling_conflicts: AtomicU64,
+    /// Checkpoints in the sink for a registered tenant whose chain the database does not hold
+    /// and whose keys the node does not have, passed unjudged because no rollback reference
+    /// is required (plan PR 7).
+    pub rollback_unjudged: AtomicU64,
     /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
     pub replication_refused: AtomicU64,
     /// `1` while the last tick of the lease found a replication warning (no standby in sync,
@@ -3191,7 +3195,7 @@ mod tests {
             ("tenancy/admin.rs", ".replace_others(", 1, GUARDED),
             ("tenancy/admin.rs", ".replace_keyring(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
-            ("tenancy/key_reload.rs", ".replace_keyring(", 2, GUARDED),
+            ("tenancy/key_reload.rs", ".replace_keyring(", 3, GUARDED),
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             (
                 "state.rs",
@@ -3205,7 +3209,10 @@ mod tests {
                 2,
                 "install_chain_key: run only after the keys it installs were put in force \
                  through change_memory (a tenants or tenant keys reload, which return first when \
-                 it refuses), put_back_memory (a failed takeover), or the test-only constructor; \
+                 it refuses, or a takeover's re-read and its platform keys step), \
+                 put_back_memory (a failed takeover, which also puts the tenants' chain keys \
+                 back just before, after the stores' admission was withdrawn), or the test-only \
+                 constructor; \
                  open_postgres: the tests' chain keys, given before the store starts and before \
                  the node can lead",
             ),
@@ -3258,7 +3265,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 44, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, and the requests that wait at the gate), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 45, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, and the requests that wait at the gate), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
@@ -3272,14 +3279,14 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
-            ("metrics.rs", 114, "metrics, read by no decision"),
+            ("metrics.rs", 118, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
             ("state.rs", 1, "the operators' reload lock"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 2, "the tenants reload lock, and a test hook (cfg(test))"),
+            ("tenancy/mod.rs", 6, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
             ("tenant.rs", 8, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), and the keyring lock (held around those changes, changes nothing)"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),

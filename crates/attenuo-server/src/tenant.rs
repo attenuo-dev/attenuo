@@ -314,7 +314,28 @@ pub struct TenantRegistry {
     /// reload, a tenant's keys reload, the default tenant's keys reload, a takeover's re-read
     /// and its put-back) from its last check to its swap: a key is checked against the keys of
     /// every other owner as they are when it goes in force, never against ones that change
-    /// meanwhile. The order is: the reload's own lock, then this one, then the leadership's.
+    /// meanwhile. Nothing that can wait on a tenant's chain (an append, which waits at the
+    /// chain's bound for the signing budget) runs under it, so one tenant cannot hold the
+    /// others' changes off: a tenant's keys reload writes its records outside it.
+    ///
+    /// The lock order, each taken only while the ones before it may be held and never the other
+    /// way round:
+    ///
+    /// 1. the reload's own lock (a tenant's keys reload lock, `TenantKeys::reload`, or the
+    ///    tenants reload's, or the default tenant's keys reload's; a takeover's re-read holds
+    ///    every tenant's);
+    /// 2. this keyring lock;
+    /// 3. the audit store's signer write lock (the default tenant's keys reload prepares its
+    ///    signer swap under the keyring lock and holds it to the swap);
+    /// 4. the lock of the digests in force (`Leadership::in_force_lock`, held by a reload's
+    ///    record on a leader on Postgres to its swap);
+    /// 5. the leadership's lock of changes in memory (`Leadership::change_memory` and
+    ///    `put_back_memory`).
+    ///
+    /// Inside the store, its lock of chain key changes (`attenuo_audit` `ChainKeys::changing`,
+    /// held from a key's check that no other chain holds it to its swap) comes before its
+    /// signer write lock and takes no lock of the server's, so a swap committed under 5 may
+    /// take it.
     keyring_lock: std::sync::Mutex<()>,
 }
 
@@ -347,6 +368,15 @@ impl TenantRegistry {
         self.keyring_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tests: whether the keyring lock is held now.
+    #[cfg(test)]
+    pub(crate) fn keyring_locked(&self) -> bool {
+        matches!(
+            self.keyring_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// The keys of the tenant `name` (a tenant other than the default): its issuer URL and its

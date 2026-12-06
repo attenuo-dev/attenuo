@@ -877,10 +877,10 @@ impl Inner {
         };
         if again {
             // A chain was left out of this pass (the cap), or a caller waits on one this pass
-            // did not serve: the next pass at once. The chains whose pass failed rest until
-            // the round ends (`ChainBook::after_pass`), so that a key that is down is not
-            // asked again at once and the chains after them are not held back by it; a caller
-            // waiting is still answered, within one round.
+            // did not serve: the next pass at once. The chains whose pass failed rest
+            // (`ChainBook::after_pass`): they do not count as left out, so a key that is down
+            // does not keep the passes running, and they are served again when the round
+            // comes back to them; a caller waiting is answered within one round.
             state.wake();
         }
         match result {

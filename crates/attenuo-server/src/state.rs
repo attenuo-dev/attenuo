@@ -767,11 +767,14 @@ impl AppState {
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
         }
+        let none = crate::tenancy::keys::Keyring::new();
+        let read = tenancy.read_first_loads(&state.metrics, &none, &tenants);
         let keyring = Arc::new(tenancy.keyring_for(
             &crate::tenancy::key_reload::platform_kids(&state),
             &state.metrics,
-            &crate::tenancy::keys::Keyring::new(),
+            &none,
             &tenants,
+            read,
         ));
         state
             .tenants
@@ -1118,32 +1121,51 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
 /// tenant of `previous` that `next` no longer holds, has its chain signed by nothing and
 /// trusting nothing (fail closed). The default tenant's chain is the store's, never touched
 /// here. Here, in this module, because it names the unscoped audit store.
+///
+/// The store refuses a key another chain still holds
+/// ([`attenuo_audit::AuditChainsIn::chain_check_kids`]), so the tenants gone go first, and a
+/// tenant refused because the key it gets is still another's (a key that moves between
+/// tenants in one change, after the checks of the keyring) goes again once the others are in.
+/// A tenant still refused then is left with no key, logged: it fails closed.
 pub(crate) fn install_chain_keys(
     state: &AppState,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) {
-    let gone = previous.keys().filter(|n| !next.contains_key(*n));
-    for (name, keys) in next.iter() {
-        install_chain_key(state, name, Some(keys));
+    for name in previous.keys().filter(|n| !next.contains_key(*n)) {
+        install_chain_key(state, name, None);
     }
-    for name in gone {
+    let mut pending: Vec<&String> = next.keys().collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|name| !install_chain_key(state, name, next.get(*name).map(|k| &**k)));
+        if pending.is_empty() || pending.len() == before {
+            break;
+        }
+    }
+    for name in pending {
+        tracing::error!(
+            tenant = %name,
+            "the tenant's chain keys are another chain's: its chain has no key and fails closed"
+        );
         install_chain_key(state, name, None);
     }
 }
 
 /// [`install_chain_keys`] for the one tenant `name`: `keys` its entry, `None` for a tenant
-/// gone (its chain then has no key).
+/// gone (its chain then has no key). `false` when the store refused a key because another
+/// chain holds it (nothing of this tenant's chain changed but, when it was the trust, its
+/// signer); `true` otherwise, other failures logged.
 pub(crate) fn install_chain_key(
     state: &AppState,
     name: &str,
     keys: Option<&crate::tenancy::keys::TenantKeys>,
-) {
+) -> bool {
     let Ok(tenant) = TenantId::parse(name) else {
-        return;
+        return true;
     };
     if tenant.is_default() {
-        return;
+        return true;
     }
     let (signer, trust) = match keys.map(|k| k.keys()) {
         Some(Ok(k)) => (
@@ -1155,11 +1177,18 @@ pub(crate) fn install_chain_key(
     let audit = state.unscoped_audit();
     // The signer first: a chain first given keys trusts its signer from the start, so it
     // never has an entry with no signer (which would read as a chain with no key).
-    if let Err(e) = audit.chain_set_signer(&tenant, signer) {
-        tracing::error!(tenant = %name, error = %e, "the tenant's chain key was not set");
-        return;
+    let set = audit
+        .chain_set_signer(&tenant, signer)
+        .map(drop)
+        .and_then(|()| audit.chain_apply_trust(&tenant, trust));
+    match set {
+        Ok(()) => true,
+        Err(attenuo_audit::AuditError::KeyOfAnotherChain(_)) => false,
+        Err(e) => {
+            tracing::error!(tenant = %name, error = %e, "the tenant's chain key was not set");
+            true
+        }
     }
-    audit.chain_apply_trust(&tenant, trust);
 }
 
 pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {

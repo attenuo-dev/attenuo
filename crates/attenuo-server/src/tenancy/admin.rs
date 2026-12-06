@@ -174,6 +174,11 @@ pub(crate) async fn reload_tenants(
             .filter_map(|(n, e)| e.spec.as_ref().map(|s| (n.clone(), Value::String(s.digest.clone()))))
             .collect::<serde_json::Map<_, _>>(),
     });
+    // The first keys of the tenants added or enabled again (plan PR 7), read now with no lock
+    // held, each within its deadline (`key_reload::read_keys`): a slow Vault holds no other
+    // change of keys off, and a tenant whose key is late fails closed.
+    let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
+    let read = crate::tenancy::key_reload::read_keys(&state, &tenancy, first, true).await;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
@@ -184,8 +189,11 @@ pub(crate) async fn reload_tenants(
             s.leadership.may_change()?;
             // The tenants' keys (plan PR 7), under the keyring lock from the check of the new
             // keys to the swap: a tenant with keys keeps them (only its own keys reload changes
-            // them), a tenant enabled with no keys gets its first ones, a tenant disabled or
-            // removed has none. Read before the record; put in force with the snapshot.
+            // them), a tenant enabled with no keys gets the first ones read above, a tenant
+            // disabled or removed has none. The keyring lock comes before the lock of the
+            // digests in force that the record takes (the lock order of
+            // `TenantRegistry::lock_keyring`); the record is the default chain's, as the
+            // platform's keys reload's, and no tenant's chain is waited on here.
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();
             let keyring = Arc::new(keys_of.keyring_for(
@@ -193,6 +201,7 @@ pub(crate) async fn reload_tenants(
                 &s.metrics,
                 &before,
                 &next,
+                read,
             ));
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,

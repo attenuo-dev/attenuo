@@ -2251,6 +2251,14 @@ impl AuditLog for SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        // No key of a tenant's chain signs the store's own (once own keys are required), from
+        // the check to the swap.
+        let _changing = self.inner.chain_keys.changing();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &[signer.kid()],
+        )?;
         c.known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2264,6 +2272,45 @@ impl AuditLog for SqliteAudit {
 
     fn checkpoint_signer_kid(&self) -> Option<String> {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
+    }
+
+    /// As the default, with a key of a tenant's chain refused at once
+    /// ([`crate::AuditChainsIn::chain_check_kids`]); the swap checks it again.
+    fn prepare_checkpoint_signer(
+        &self,
+        signer: attenuo_token::DetachedSigner,
+    ) -> Result<crate::SignerSwap<'_>, AuditError> {
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &[signer.kid()],
+        )?;
+        Ok(crate::SignerSwap::new(move || {
+            self.set_checkpoint_signer(signer)
+        }))
+    }
+
+    /// Plans nothing (the SQLite log keeps every checkpoint row as signed), but refuses a key
+    /// of a tenant's chain as the default does not ([`crate::AuditChainsIn::chain_check_kids`]).
+    fn plan_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &kids,
+        )?;
+        Ok(crate::CheckpointTrust::default())
+    }
+
+    /// As [`plan_checkpoint_trust`](Self::plan_checkpoint_trust).
+    fn listed_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        self.plan_checkpoint_trust(keys)
     }
 
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {

@@ -317,7 +317,9 @@ fn an_unreadable_key_fails_that_tenant_closed_only() {
         .unwrap();
 }
 
-/// A tenant whose key is the platform's, or another tenant's, is refused.
+/// A tenant whose key is the platform's, or another tenant's, is refused. At the first load
+/// neither of two tenants with the same key held it before, so both are refused it, whatever
+/// their names.
 #[test]
 fn a_key_shared_with_the_platform_or_another_tenant_is_refused() {
     let f = Fixture::new(&["alpha", "beta", "gamma"]);
@@ -342,11 +344,14 @@ fn a_key_shared_with_the_platform_or_another_tenant_is_refused() {
             std::fs::write(f.key_dir(t).join(SIGNING_FILE), a.private_key_pem()).unwrap();
         }
     });
-    keys_of(&state, "alpha");
-    for t in ["beta", "gamma"] {
+    for t in ["alpha", "beta", "gamma"] {
         let entry = state.tenants().tenant_keys(t).unwrap();
         assert_eq!(entry.keys().unwrap_err().code(), "tenant_key_shared", "{t}");
     }
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_keys_shared_total 2\n"));
 }
 
 /// Plan test: an ID-JAG made for A's issuer is refused at B's intake, and taken at A's.
@@ -1098,6 +1103,291 @@ fn a_retired_key_file_not_named_pem_is_refused() {
     assert_eq!(err.code(), "key_file_invalid", "{err}");
     assert!(err.to_string().contains("does not end in `.pem`"), "{err}");
     keys_of(&state, "beta");
+}
+
+/// A tenant's keys reload puts a changed lifetime of its spec in force even when its keys are
+/// the same: the answer and the record say `config_changed`, and the issuer in force uses the
+/// lifetime of the spec in force, not the one the keys were read with.
+#[tokio::test]
+async fn a_keys_reload_puts_a_changed_lifetime_in_force_with_the_same_keys() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let kid = keys_of(&state, "alpha").issuer.key_id();
+    let before = keys_of(&state, "alpha").issuer.config().default_ttl;
+    let ttl = before.whole_seconds() + 77;
+    std::fs::write(
+        f.tenants
+            .join("alpha")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        format!("[issuer]\ndefault_ttl_seconds = {ttl}\n"),
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    // The tenants reload keeps the keys, and with them the lifetime they were read with.
+    assert_eq!(keys_of(&state, "alpha").issuer.config().default_ttl, before);
+    let answer = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["changed"], json!(false), "{answer}");
+    assert_eq!(answer["config_changed"], json!(true), "{answer}");
+    let now_in_force = keys_of(&state, "alpha");
+    assert_eq!(now_in_force.issuer.key_id(), kid);
+    assert_eq!(
+        now_in_force.issuer.config().default_ttl,
+        time::Duration::seconds(ttl)
+    );
+    let ta = TenantId::parse("alpha").unwrap();
+    let head = state.unscoped_audit().chain_head(&ta).unwrap().unwrap();
+    assert_eq!(
+        (head.record.tool.as_str(), head.record.decision),
+        ("admin.keys.reload", Decision::Allow)
+    );
+    // Nothing changed since: an allow that changes nothing.
+    let again = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(again["config_changed"], json!(false), "{again}");
+}
+
+/// A public key of tenant beta planted among tenant acme's retired keys: at a takeover's
+/// re-read the tenant that held the key before (beta) keeps it, and the newcomer (acme) is
+/// refused it and fails closed, though acme comes first by name; logged and counted.
+#[tokio::test]
+async fn a_planted_key_fails_the_newcomer_closed_not_the_tenant_that_held_it() {
+    let f = Fixture::new(&["acme", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta");
+    let prev = f.key_dir("acme").join(PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("planted.pem"), beta.issuer.public_key_pem()).unwrap();
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys_of(&state, "beta").issuer.key_id(),
+        beta.issuer.key_id()
+    );
+    let acme = state.tenants().tenant_keys("acme").unwrap();
+    let err = acme.keys().unwrap_err();
+    assert_eq!(err.code(), "tenant_key_shared", "{err}");
+    assert!(err.to_string().contains("held it before"), "{err}");
+    let audit = state.unscoped_audit();
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("acme").unwrap()),
+        None
+    );
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("beta").unwrap()),
+        Some(beta.issuer.key_id())
+    );
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_keys_shared_total 1\n"));
+}
+
+/// A key that moves from one tenant to another in one change of the keyring (zeta gave it up
+/// on disk, alpha took it) goes in on alpha's chain, though alpha comes first by name and the
+/// store refuses a key another chain still holds: alpha's chain is set again once zeta's is.
+#[tokio::test]
+async fn a_key_that_moves_between_tenants_goes_in_on_the_new_owners_chain() {
+    let f = Fixture::new(&["alpha", "zeta"]);
+    let state = f.state();
+    let zeta_old = keys_of(&state, "zeta");
+    std::fs::write(
+        f.key_dir("alpha").join(SIGNING_FILE),
+        zeta_old.issuer.private_key_pem(),
+    )
+    .unwrap();
+    let fresh = Issuer::generate(tenant_config(&state, "zeta"));
+    std::fs::write(
+        f.key_dir("zeta").join(SIGNING_FILE),
+        fresh.private_key_pem(),
+    )
+    .unwrap();
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let audit = state.unscoped_audit();
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("alpha").unwrap()),
+        Some(zeta_old.issuer.key_id())
+    );
+    assert_eq!(
+        audit.chain_signer_kid(&TenantId::parse("zeta").unwrap()),
+        Some(fresh.key_id())
+    );
+}
+
+/// A hook that holds the key read of `tenant` until the test ends (the returned sender is
+/// dropped) and records whether the keyring lock was held when the read began.
+fn hold_key_read(
+    state: &Arc<AppState>,
+    tenant: &'static str,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Arc<std::sync::Mutex<Vec<bool>>>,
+) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let locked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&locked);
+    let weak = Arc::downgrade(state);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if let Some(s) = weak.upgrade() {
+            seen.lock().unwrap().push(s.tenants().keyring_locked());
+        }
+        if name == tenant {
+            let _ = wait.lock().unwrap().recv();
+        }
+    });
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.before_key_read.lock().unwrap() = Some(hook);
+    *tenancy.key_read_deadline.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+    (release, locked)
+}
+
+/// A key read that does not end within its deadline (a slow Vault) fails that tenant closed,
+/// logged and counted, and the takeover's re-read goes on for the others; the keys are read
+/// with the keyring lock free. A tenants reload's first load is bounded the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_key_read_fails_that_tenant_closed_and_the_rest_goes_on() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta").issuer.key_id();
+    let (release, locked) = hold_key_read(&state, "alpha");
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(err.to_string().contains("not read within 200 ms"), "{err}");
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta);
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&TenantId::parse("alpha").unwrap()),
+        None
+    );
+    assert_eq!(
+        *locked.lock().unwrap(),
+        [false, false],
+        "read under the keyring lock"
+    );
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_key_reads_late_total 1\n"));
+    drop(release);
+
+    // A tenant added: its first keys are read before the keyring lock, within the deadline.
+    f.tenant("gamma");
+    let (release, locked) = hold_key_read(&state, "gamma");
+    reload_tenants(&state).await;
+    let entry = state.tenants().tenant_keys("gamma").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(err.to_string().contains("not read within 200 ms"), "{err}");
+    assert_eq!(*locked.lock().unwrap(), [false]);
+    drop(release);
+}
+
+/// Chain keys the store still refuses once every other tenant's went in (another chain holds
+/// one) leave that tenant's chain with no key, failing closed, not with the keys it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let (ta, tb) = (
+        TenantId::parse("alpha").unwrap(),
+        TenantId::parse("beta").unwrap(),
+    );
+    let alpha = keys_of(&state, "alpha").issuer.key_id();
+    assert!(state.unscoped_audit().chain_signer_kid(&tb).is_some());
+    // beta's next keys are alpha's, which alpha's chain holds and keeps.
+    let pem = std::fs::read_to_string(f.key_dir("alpha").join(SIGNING_FILE)).unwrap();
+    let issuer = Issuer::from_pem(keys_of(&state, "beta").issuer.config().clone(), &pem).unwrap();
+    let before = state.tenants().keyring();
+    let mut next = (*before).clone();
+    let entry = state.tenants().tenant_keys("beta").unwrap();
+    next.insert(
+        "beta".to_owned(),
+        Arc::new(entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap())),
+    );
+    crate::state::install_chain_keys(&state, &next, &before);
+    let audit = state.unscoped_audit();
+    assert_eq!(audit.chain_signer_kid(&tb), None, "beta's chain kept a key");
+    assert_eq!(audit.chain_trust(&tb).kids().count(), 0);
+    assert_eq!(audit.chain_signer_kid(&ta), Some(alpha));
+}
+
+/// All of one reading of tenants' keys is bounded too ([`crate::tenancy::key_reload::KEY_READS_TOTAL`]):
+/// a read still running at the bound, even inside its own deadline, fails its tenant closed,
+/// logged and counted, and the takeover's re-read ends with the others in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reads_of_every_tenants_key_end_at_their_bound() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta").issuer.key_id();
+    let (release, _locked) = hold_key_read(&state, "alpha");
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.key_read_deadline.lock().unwrap() = Some(std::time::Duration::from_secs(3600));
+    *tenancy.key_reads_total.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not read within 200 ms, the bound of reading every tenant's key"),
+        "{err}"
+    );
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta);
+    assert!(state
+        .metrics
+        .render()
+        .contains("attenuo_tenant_key_reads_late_total 1\n"));
+    drop(release);
+}
+
+/// A tenant's keys reload writes its records (the `allow`, and the `deny` that follows it when
+/// a check under the keyring lock refuses it) with the keyring lock free: an append can wait at
+/// the tenant chain's bound, and must not hold the other changes of keys off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_keys_reload_writes_its_records_outside_the_keyring_lock() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let shared = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    rotate_to(&f, "alpha", &shared);
+    rotate_to(&f, "beta", &shared);
+    let locked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&locked);
+    let weak = Arc::downgrade(&state);
+    let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        if let Some(s) = weak.upgrade() {
+            seen.lock().unwrap().push(s.tenants().keyring_locked());
+        }
+    });
+    *state
+        .tenancy()
+        .unwrap()
+        .before_tenant_record
+        .lock()
+        .unwrap() = Some(hook);
+    let pause = pause_before_keyring_lock(&state, "alpha");
+    let alpha = spawn_reload(&state, "alpha");
+    pause.reached.await.unwrap();
+    reload_tenant_keys(&state, "beta", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    pause.go.send(()).unwrap();
+    let refused = alpha.await.unwrap().unwrap_err();
+    assert_eq!(refused.stable_code(), "tenant_key_shared");
+    // beta's allow, alpha's allow, alpha's deny.
+    assert_eq!(*locked.lock().unwrap(), [false, false, false]);
+    let ta = TenantId::parse("alpha").unwrap();
+    let head = state.unscoped_audit().chain_head(&ta).unwrap().unwrap();
+    assert_eq!(head.record.reason, "tenant_key_shared");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1683,6 +1683,14 @@ impl AuditLog for PostgresAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        // No key of a tenant's chain signs the store's own (once own keys are required), from
+        // the check to the swap.
+        let _changing = self.inner.chain_keys.changing();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &[signer.kid()],
+        )?;
         self.inner.trust.add(signer.kid(), signer.public_key());
         let mut current = c
             .signer
@@ -1704,6 +1712,16 @@ impl AuditLog for PostgresAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        // No key of a tenant's chain: checked here, before the wait; the caller holds its own
+        // lock from here to the commit (the server's keyring lock).
+        {
+            let _changing = self.inner.chain_keys.changing();
+            crate::AuditChainsIn::chain_check_kids(
+                self,
+                &attenuo_core::TenantId::default_tenant(),
+                &[signer.kid()],
+            )?;
+        }
         // Waits for a transaction storing a checkpoint or an anchor, and holds the next ones
         // off until the swap is committed or dropped.
         let mut current = c
@@ -1721,6 +1739,12 @@ impl AuditLog for PostgresAudit {
         &self,
         keys: &CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        let kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &kids,
+        )?;
         let trust = &self.inner.trust;
         let now = trust.state();
         // The keys that signed a row the log holds, with the highest seq each signed: a key
@@ -1761,6 +1785,12 @@ impl AuditLog for PostgresAudit {
         &self,
         keys: &CheckpointKeys,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        let kids: Vec<String> = keys.kids().map(str::to_owned).collect();
+        crate::AuditChainsIn::chain_check_kids(
+            self,
+            &attenuo_core::TenantId::default_tenant(),
+            &kids,
+        )?;
         let stored = self
             .inner
             .store

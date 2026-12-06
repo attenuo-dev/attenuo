@@ -394,7 +394,17 @@ pub async fn reload_keys(
             // tenant's.
             let (_keyring, clash) =
                 crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
-            if let Some((tenant, kid)) = clash {
+            let takeover = matches!(
+                crate::cluster::Scope::current(),
+                Some(crate::cluster::Scope::Takeover { .. })
+            );
+            if clash.is_some() && takeover {
+                // A takeover: the keys on this node's disk win. A tenant that still holds one
+                // of them here (a key it gave up on the old leader, which the platform took
+                // since) fails closed now, and its keys are read again later in the takeover,
+                // the platform's checked first.
+                crate::tenancy::key_reload::platform_keys_win(state, &new_kid_set)?;
+            } else if let Some((tenant, kid)) = clash {
                 return Ok(Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "tenant_key_shared",

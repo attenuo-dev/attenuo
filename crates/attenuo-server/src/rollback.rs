@@ -329,8 +329,14 @@ impl FullCheck {
     /// of that chain in the sink that verifies means the chain was born and the database lost
     /// it (a rollback); a sink that holds nothing for it passes. A checkpoint in the sink with
     /// no key to judge it by (a tenant whose keys could not be read: its chain trusts nothing)
-    /// is not passed, whatever `required` says: it is the only evidence there is, and the node
-    /// cannot tell a lost chain from a forged checkpoint.
+    /// cannot tell a lost chain from one planted by whoever can write to the sink. With a
+    /// reference required it is not passed (`Unavailable`). With none required it is passed,
+    /// logged and counted (`cluster_rollback_unjudged_total`): refusing it would let a writer to
+    /// the sink stop the whole node's start and takeover by planting an object at a keyless
+    /// tenant's place, which a missing reference is already allowed to do nothing about. That
+    /// tenant's chain has no key meanwhile, so it fails closed at its bound; once its keys are
+    /// back the next full check (start, takeover, reconnect) judges the checkpoint. Holding the
+    /// tenant until then is not built (a known limit, in the threat model).
     fn judge_unborn(&self, chain: &ChainRef) -> Result<(), RollbackVerdict> {
         let tenant = chain.tenant().map(TenantId::as_str);
         let read = match &self.reference {
@@ -344,11 +350,29 @@ impl FullCheck {
         let keys = self.keys_for(chain);
         match read {
             Ok(None) => Ok(()),
-            Ok(Some(s)) if keys.is_empty() => Err(RollbackVerdict::Unavailable(format!(
-                "the database holds no such chain, and the sink holds its checkpoint at seq {}, \
-                 but the node holds no key of the chain to judge it by",
-                s.checkpoint.seq
-            ))),
+            Ok(Some(s)) if keys.is_empty() && self.required => {
+                Err(RollbackVerdict::Unavailable(format!(
+                    "the database holds no such chain, and the sink holds its checkpoint at seq \
+                     {}, but the node holds no key of the chain to judge it by",
+                    s.checkpoint.seq
+                )))
+            }
+            Ok(Some(s)) if keys.is_empty() => {
+                tracing::error!(
+                    tenant = tenant.unwrap_or_default(),
+                    seq = s.checkpoint.seq,
+                    "the full rollback check passed a checkpoint in the sink it could not judge: \
+                     the database holds no chain of this tenant and this node holds none of its \
+                     keys, so a lost chain cannot be told from a planted object; no rollback \
+                     reference is required. The tenant fails closed until its keys are back, \
+                     and the next full check judges it then"
+                );
+                self.facts
+                    .1
+                    .rollback_unjudged
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Ok(Some(s)) => match keys.verify_in(chain, &s.checkpoint) {
                 Ok(()) => Err(RollbackVerdict::Rollback(format!(
                     "the database holds no such chain, but the sink holds its checkpoint at \

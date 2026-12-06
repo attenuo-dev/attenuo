@@ -229,6 +229,8 @@ pub trait AuditChainsIn: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::ChainNotServed`] for the default tenant: its key is the store's signer.
+    /// [`AuditError::KeyOfAnotherChain`] once own keys are required, for a key another chain
+    /// signs with or trusts ([`chain_check_kids`](Self::chain_check_kids)): nothing changes.
     fn chain_set_signer(
         &self,
         tenant: &TenantId,
@@ -247,7 +249,17 @@ pub trait AuditChainsIn: Send + Sync {
     /// On SQLite and in memory, where every stored checkpoint counts for the bound and only a
     /// verify checks signatures, the trust is kept and answered by
     /// [`chain_trust`](Self::chain_trust).
-    fn chain_apply_trust(&self, tenant: &TenantId, plan: crate::CheckpointTrust);
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::KeyOfAnotherChain`] once own keys are required, for a key of `plan` that
+    /// another chain signs with or trusts ([`chain_check_kids`](Self::chain_check_kids)):
+    /// nothing changes.
+    fn chain_apply_trust(
+        &self,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError>;
 
     /// What the chain of `tenant` trusts now: its own trust, the store's for a chain never
     /// given keys (own keys not required), nothing for a chain with no keys.
@@ -257,6 +269,24 @@ pub trait AuditChainsIn: Send + Sync {
     /// is among what it trusts), across every tenant: the keys a key of the store's own chain
     /// must not be ([`crate::TenantScoped`] refuses one). Empty when no chain was given keys.
     fn chain_kids(&self) -> BTreeSet<String>;
+
+    /// Whether `kids` may be given to the chain of `tenant` (the default tenant: the store's
+    /// own chain): once own keys are required, no key serves two chains, so a `kid` another
+    /// chain signs with or trusts is refused. For a tenant's chain that is the store's own
+    /// signer and the keys the store's chain trusts, and every key of another tenant's chain;
+    /// for the store's own chain, every key of a tenant's chain. Every entry point that gives a
+    /// chain a key checks it: [`chain_set_signer`](Self::chain_set_signer),
+    /// [`chain_apply_trust`](Self::chain_apply_trust), and the store's own
+    /// `set_checkpoint_signer`, `prepare_checkpoint_signer`, `plan_checkpoint_trust`,
+    /// `listed_checkpoint_trust` and `trust_checkpoint_keys`
+    /// ([`AuditLog`](crate::AuditLog)). Each change holds the others off from its check to its
+    /// swap, but for the two steps of a prepared signer swap and of a planned trust, whose
+    /// caller holds its own lock across them (the server's keyring lock).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::KeyOfAnotherChain`] naming the key and the chain that holds it.
+    fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError>;
 
     /// Whether [`chains_require_own_keys`](Self::chains_require_own_keys) was called: then no
     /// key serves two chains ([`crate::TenantScoped`] refuses one), where before a chain never

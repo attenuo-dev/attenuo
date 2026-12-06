@@ -851,6 +851,10 @@ impl AuditChainsIn for PostgresAudit {
         signer: Option<attenuo_token::DetachedSigner>,
     ) -> Result<Option<String>, AuditError> {
         tenant_chain(tenant)?;
+        let _changing = self.inner.chain_keys.changing();
+        if let Some(s) = &signer {
+            self.chain_check_kids(tenant, &[s.kid()])?;
+        }
         Ok(self.inner.chain_keys.set_signer_pg(tenant, signer))
     }
 
@@ -865,10 +869,19 @@ impl AuditChainsIn for PostgresAudit {
         }
     }
 
-    fn chain_apply_trust(&self, tenant: &TenantId, plan: crate::CheckpointTrust) {
-        if !tenant.is_default() {
-            self.inner.chain_keys.put_trust_pg(tenant, plan);
+    fn chain_apply_trust(
+        &self,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError> {
+        if tenant.is_default() {
+            return Ok(());
         }
+        let _changing = self.inner.chain_keys.changing();
+        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
+        self.chain_check_kids(tenant, &kids)?;
+        self.inner.chain_keys.put_trust_pg(tenant, plan);
+        Ok(())
     }
 
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
@@ -881,15 +894,33 @@ impl AuditChainsIn for PostgresAudit {
     fn chain_kids(&self) -> std::collections::BTreeSet<String> {
         self.inner
             .chain_keys
-            .given()
-            .iter()
-            .flat_map(|t| {
-                let trust = self.chain_trust(t);
-                let mut kids: Vec<String> = trust.kids().map(str::to_owned).collect();
-                kids.extend(self.inner.chain_keys.own_kid(t));
-                kids
-            })
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect())
+            .into_values()
+            .flatten()
             .collect()
+    }
+
+    fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
+        if !self.inner.chain_keys.own_required() {
+            return Ok(());
+        }
+        // The store's own keys matter only to a tenant's chain; for the store's own chain they
+        // are not read (a prepared swap of its signer holds the signer's lock while its trust
+        // is planned).
+        let mut store = std::collections::BTreeSet::new();
+        if !tenant.is_default() {
+            store.extend(
+                crate::AuditLog::checkpoint_trust(self)
+                    .kids()
+                    .map(str::to_owned),
+            );
+            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
+        }
+        let chains = self
+            .inner
+            .chain_keys
+            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
+        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
     }
 
     fn chains_own_keys_required(&self) -> bool {

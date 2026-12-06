@@ -136,9 +136,9 @@ impl<S: ?Sized> TenantScoped<S> {
 
 impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
     /// Refuse `kids`, keys about to be given to this handle's chain, when one is a key of
-    /// another chain of the store (ADR-0039 section 6; plan PR 7): for a tenant's chain, the
-    /// key that signs the store's own chain or a key that chain trusts; for the default chain,
-    /// a key a tenant's chain signs with or trusts ([`AuditChainsIn::chain_kids`]).
+    /// another chain of the store (ADR-0039 section 6; plan PR 7): the store's own check
+    /// ([`AuditChainsIn::chain_check_kids`]), made here too for the steps that only plan (a
+    /// trust planned is checked before it is applied).
     ///
     /// Only once own keys are required ([`AuditChainsIn::chains_own_keys_required`], as the
     /// server requires them of every store): before, a chain never given keys is the store
@@ -147,31 +147,8 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
         &self,
         kids: impl IntoIterator<Item = &'k str>,
     ) -> Result<(), AuditError> {
-        if !self.inner.chains_own_keys_required() {
-            return Ok(());
-        }
-        let (theirs, whose): (std::collections::BTreeSet<String>, &str) = match self.other_chain() {
-            Some(_) => {
-                let mut store: std::collections::BTreeSet<String> = self
-                    .inner
-                    .checkpoint_trust()
-                    .kids()
-                    .map(str::to_owned)
-                    .collect();
-                store.extend(self.inner.checkpoint_signer_kid());
-                (store, "the store's own chain")
-            }
-            None => (self.inner.chain_kids(), "a tenant's chain"),
-        };
-        for kid in kids {
-            if theirs.contains(kid) {
-                return Err(AuditError::KeyOfAnotherChain(format!(
-                    "the key `{kid}` given to the chain of tenant `{}` is a key of {whose}",
-                    self.tenant
-                )));
-            }
-        }
-        Ok(())
+        let kids: Vec<String> = kids.into_iter().map(str::to_owned).collect();
+        self.inner.chain_check_kids(&self.tenant, &kids)
     }
 }
 
@@ -743,7 +720,13 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
         match self.other_chain() {
             None => self.inner.apply_checkpoint_trust(plan),
-            Some(t) => self.inner.chain_apply_trust(t, plan),
+            Some(t) => {
+                // A plan made by this handle was checked when it was made; one refused now
+                // (a key another chain took meanwhile) changes nothing.
+                if let Err(e) = self.inner.chain_apply_trust(t, plan) {
+                    tracing::error!(tenant = %t, error = %e, "a tenant chain's trust was not applied");
+                }
+            }
         }
     }
 
@@ -768,8 +751,7 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
                     .fold(crate::CheckpointTrust::of_keys(keys), |p, (kid, key)| {
                         p.with_key(kid, key)
                     });
-                self.inner.chain_apply_trust(t, plan);
-                Ok(())
+                self.inner.chain_apply_trust(t, plan)
             }
         }
     }

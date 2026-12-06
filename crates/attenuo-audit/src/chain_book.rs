@@ -82,8 +82,9 @@ pub(crate) struct ChainBook<E> {
     /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
     cap: usize,
     /// The chains whose pass failed while the round goes on at once for the chains a pass
-    /// left out (the cap): they wait for the retry, so a key that is down is not asked again
-    /// at once, and the chains left out are not held back by it.
+    /// left out (the cap): they do not count as left out, so a key that is down does not keep
+    /// the passes running back to back, and they are served again when the round comes back
+    /// to them.
     resting: std::collections::BTreeSet<TenantId>,
 }
 
@@ -118,8 +119,8 @@ pub(crate) struct PassAsk {
     pub(crate) ok: std::collections::BTreeSet<TenantId>,
     /// The cap of this pass.
     pub(crate) cap: usize,
-    /// The chains this pass leaves out: their last pass failed while the round goes on at
-    /// once ([`ChainBook::after_pass`]).
+    /// The chains whose last pass failed while the round went on at once
+    /// ([`ChainBook::after_pass`]): they do not count as left out.
     pub(crate) resting: std::collections::BTreeSet<TenantId>,
 }
 
@@ -151,19 +152,24 @@ impl PassAsk {
     }
 
     /// The chains this pass serves, in order, from the chains that owe a boundary
-    /// (`boundary_owed`) and those a caller waits on ([`round_robin`]), the resting ones left
-    /// out; and whether it leaves out a chain that owes and is not resting (the cap).
+    /// (`boundary_owed`) and those a caller waits on ([`round_robin`]); and whether it leaves
+    /// out a chain that owes and is not resting (the cap). A resting chain is not skipped: the
+    /// round goes on past the chain that failed, so it comes round again only once every other
+    /// owed chain has had its turn, and then it is served like any other. It only does not
+    /// count as left out, so a round whose only chains left are resting ones waits for the
+    /// retry instead of running the next pass at once.
     pub(crate) fn chosen(
         &self,
         boundary_owed: impl IntoIterator<Item = TenantId>,
     ) -> (Vec<TenantId>, bool) {
         let mut owed: Vec<TenantId> = boundary_owed.into_iter().collect();
         owed.extend(self.wanted.iter().cloned());
-        owed.retain(|t| !self.resting.contains(t));
         owed.sort();
         owed.dedup();
         let chosen = round_robin(&owed, self.cursor.as_ref(), self.cap);
-        let more = owed.len() > chosen.len();
+        let more = owed
+            .iter()
+            .any(|t| !chosen.contains(t) && !self.resting.contains(t));
         (chosen, more)
     }
 }
@@ -218,11 +224,13 @@ impl<E: Clone> ChainBook<E> {
         }
     }
 
-    /// Pass `pass` ended, `more` when it left out a chain that owes (the cap): whether the
-    /// next pass runs at once. It does when `more`, and then the chains whose pass failed in
-    /// this pass (with an error `skip` does not pass over) rest until the round ends, so the
-    /// chains left out are served at once and the failed ones wait for the retry. A round
-    /// that ends lets every chain be served again.
+    /// Pass `pass` ended, `more` when it left out a chain that owes and is not resting (the
+    /// cap): whether the next pass runs at once. It does when `more`, and then the chains whose
+    /// pass failed in this pass (with an error `skip` does not pass over) rest: they no longer
+    /// count as left out, so once only resting chains are left the passes wait for the retry.
+    /// A resting chain is still served when the round comes back to it (see
+    /// [`PassAsk::chosen`]), and its rest ends when a pass serves it, so a chain that failed
+    /// once is served again within one round however many chains owe.
     pub(crate) fn after_pass(&mut self, pass: u64, more: bool, skip: impl Fn(&E) -> bool) -> bool {
         if !more {
             self.resting.clear();
@@ -257,6 +265,7 @@ impl<E: Clone> ChainBook<E> {
             self.observed.insert(tenant.clone(), h);
         }
         self.cursor = Some(tenant.clone());
+        self.resting.remove(tenant);
         self.served.insert(tenant.clone(), (pass, result));
     }
 
@@ -378,6 +387,46 @@ mod tests {
         b.served(3, &t("a"), None, Err("no key".into()));
         assert!(b.after_pass(3, true, |e| e == "no key"));
         assert!(b.begin(4).resting.is_empty());
+    }
+
+    /// A chain that failed once while more chains owe than one pass serves, on every pass, is
+    /// served again within one round: its rest does not last as long as the load does, and a
+    /// caller waiting on it is answered.
+    #[test]
+    fn a_chain_that_failed_once_is_served_again_within_a_round_under_load() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        b.set_cap(2);
+        let owed: Vec<TenantId> = ["a", "b", "c", "d", "e"].into_iter().map(t).collect();
+        let mut failed_once = false;
+        let mut served_ok_at = None;
+        for pass in 1..=12u64 {
+            // Every chain owes on every pass, and a caller waits on `a` from pass 2.
+            if pass == 2 {
+                b.ask(&t("a"), pass, None);
+            }
+            let (chosen, more) = b.begin(pass).chosen(owed.iter().cloned());
+            assert!(more, "pass {pass}: more chains owe than one pass serves");
+            for c in &chosen {
+                let result = if *c == t("a") && !failed_once {
+                    failed_once = true;
+                    Err("down".to_string())
+                } else {
+                    Ok(())
+                };
+                if *c == t("a") && result.is_ok() && served_ok_at.is_none() {
+                    served_ok_at = Some(pass);
+                }
+                b.served(pass, c, None, result);
+            }
+            assert!(b.after_pass(pass, more, |_| false));
+        }
+        assert!(failed_once);
+        // Five chains at two a pass: a round is three passes, so `a` (failed in pass 1) is
+        // served again by pass 4.
+        let at = served_ok_at.expect("a is served again under load");
+        assert!(at <= 4, "a was served again only in pass {at}");
+        assert!(!b.has_waiters(), "the caller waiting on a was answered");
+        assert!(b.begin(13).resting.is_empty(), "a's rest ended");
     }
 
     /// The round starts past the key given, wraps, and takes at most `cap`.

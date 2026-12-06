@@ -27,9 +27,9 @@
 //! rows that name the chain. A tenant keeps its retired keys among its verifying keys for as
 //! long as its old checkpoints must verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -61,6 +61,10 @@ pub(crate) enum ChainSigner {
 /// checkpoint is verified against.
 pub(crate) struct ChainKeys<T> {
     own_only: AtomicBool,
+    /// Held by every change of a chain's keys, the store's own chain's included, from its
+    /// check that no other chain holds the key ([`check_kids`]) to its swap: two changes that
+    /// give one key to two chains cannot both pass the check.
+    changing: Mutex<()>,
     chains: RwLock<BTreeMap<TenantId, ChainKey<T>>>,
     /// The trust of a chain with no keys: nothing.
     nothing: Arc<T>,
@@ -70,6 +74,7 @@ impl<T: Default> Default for ChainKeys<T> {
     fn default() -> Self {
         Self {
             own_only: AtomicBool::new(false),
+            changing: Mutex::new(()),
             chains: RwLock::new(BTreeMap::new()),
             nothing: Arc::new(T::default()),
         }
@@ -101,6 +106,28 @@ impl<T: Default> ChainKeys<T> {
     /// Whether own keys are required.
     pub(crate) fn own_required(&self) -> bool {
         self.own_only.load(Ordering::SeqCst)
+    }
+
+    /// Hold off every other change of a chain's keys (see the field `changing`). Taken before
+    /// any other lock of the store, and never while one is held.
+    pub(crate) fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every `kid` each chain given keys signs with or trusts, by tenant: its own signer and
+    /// `trust_kids` of it (what the store reads as its trust).
+    pub(crate) fn kids_by_chain(
+        &self,
+        trust_kids: impl Fn(&TenantId) -> Vec<String>,
+    ) -> BTreeMap<TenantId, BTreeSet<String>> {
+        self.given()
+            .into_iter()
+            .map(|t| {
+                let mut kids: BTreeSet<String> = trust_kids(&t).into_iter().collect();
+                kids.extend(self.own_kid(&t));
+                (t, kids)
+            })
+            .collect()
     }
 
     /// Who signs the chain of `tenant` now.
@@ -256,6 +283,41 @@ impl<T: Default> ChainKeys<T> {
             .get(tenant)
             .and_then(|k| k.signer.as_ref().map(|s| (s.kid(), s.public_key())))
     }
+}
+
+/// Refuse `kids` for the chain of `tenant` when another chain signs with or trusts one of
+/// them ([`AuditError::KeyOfAnotherChain`]): for a tenant's chain, the store's own chain
+/// (`store`, its signer and the keys it trusts) and every other tenant's chain (`chains`, from
+/// [`ChainKeys::kids_by_chain`]); for the default chain, every tenant's chain. The caller
+/// checks that own keys are required.
+pub(crate) fn check_kids(
+    tenant: &TenantId,
+    kids: &[String],
+    store: &BTreeSet<String>,
+    chains: &BTreeMap<TenantId, BTreeSet<String>>,
+) -> Result<(), crate::AuditError> {
+    for kid in kids {
+        if !tenant.is_default() && store.contains(kid) {
+            return Err(crate::AuditError::KeyOfAnotherChain(format!(
+                "the key `{kid}` given to the chain of tenant `{tenant}` is a key of the store's \
+                 own chain"
+            )));
+        }
+        if let Some((other, _)) = chains
+            .iter()
+            .find(|(t, theirs)| *t != tenant && theirs.contains(kid))
+        {
+            let whose = if tenant.is_default() {
+                "the store's own chain".to_owned()
+            } else {
+                format!("the chain of tenant `{tenant}`")
+            };
+            return Err(crate::AuditError::KeyOfAnotherChain(format!(
+                "the key `{kid}` given to {whose} is a key of the chain of tenant `{other}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl ChainKeys<CheckpointTrust> {

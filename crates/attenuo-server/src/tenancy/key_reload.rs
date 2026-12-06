@@ -9,6 +9,14 @@
 //! (its key could not be read) gets them from a reload that reads them. A key that shares a
 //! `kid` with the platform's keys or another tenant's is refused (`tenant_key_shared`).
 //!
+//! **The order.** A reload first asks whether the node may still change anything (a node that
+//! no longer leads answers `not_leader` and writes nothing), then reads the key with no lock
+//! held, checks it, and writes its `allow` record, all outside the keyring lock. Only then
+//! does it take the lock, check again what other owners could have changed, and swap. A
+//! check that fails under the lock writes a `deny` that names the `allow` record, after the
+//! lock is released. A reload whose keys are unchanged still puts a changed `[issuer]`
+//! setting of the tenant in force (`config_changed`).
+//!
 //! The record (`admin.keys.reload`, an `allow` or a refused `deny`) goes in the tenant's own
 //! audit chain. A reload that passed its checks is applied even when its record cannot be
 //! written, since it is how a tenant whose signer fails is put right: the action is then
@@ -24,8 +32,9 @@
 //! read the same key cannot both put it in force, and a tenant removed or disabled meanwhile
 //! gets nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use attenuo_audit::AuditLog;
 use attenuo_core::{Decision, TenantId};
@@ -38,7 +47,7 @@ use crate::error::ApiError;
 use crate::issuer_keys::IssuerKeys;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
-use crate::tenancy::keys::{kids_of, shared_kid, KeyLoadError};
+use crate::tenancy::keys::{kids_of, shared_kid, KeyLoadError, KeyRead};
 
 /// The audit record's tool, as the default tenant's keys reload.
 const TOOL: &str = "admin.keys.reload";
@@ -278,6 +287,12 @@ pub async fn reload_tenant_keys(
         return Err(refused(state, &id, who, args, refusal, now).await);
     }
     let changed = new_kids != old_kids;
+    // The `iss`, `aud` and lifetimes changed in the tenant's spec in force: put in force too,
+    // with the same keys, so a changed `default_ttl_seconds` takes effect at this reload on
+    // every node that makes it.
+    let config_changed = current
+        .as_ref()
+        .is_some_and(|k| k.issuer.config() != new.issuer.config());
     let added: Vec<String> = new_kids
         .iter()
         .filter(|k| !old_kids.contains(k))
@@ -304,73 +319,71 @@ pub async fn reload_tenant_keys(
                 .join(", ")
         ));
     }
-    let issuer = entry.issuer_url().to_owned();
+    let issuer = new.issuer.config().issuer.clone();
     let args = json!({
         "tenant": tenant,
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
         "changed": changed,
+        "config_changed": config_changed,
         "verifying_kids": new_kids,
         "added": added,
         "removed": removed,
     });
     let name = tenant.to_owned();
     let answer_signing = new_signing.clone();
-    let swapped = changed || current.is_none();
+    let swapped = changed || config_changed || current.is_none();
     let drops = !removed.is_empty();
     let new_kid_set = kids_of(&new);
-    let refusal_args = kid_args();
+    let refusal_args = args.clone();
     #[cfg(test)]
     let hook = tenancy
         .before_keyring_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let (audit_signing_kid, audit_id) = state
+    // The record, then the checks that matter to other owners and the swap under the keyring
+    // lock. The record goes first so that nothing that can wait on the tenant's chain (an
+    // append waits at the chain's bound for the signing budget) runs under the keyring lock,
+    // which every change of a tenant's or the platform's keys takes: one tenant reloading in
+    // a loop cannot hold the others off. And so a key a reload drops is in force only once its
+    // record is (the Postgres rule below). A check under the lock that refuses the reload
+    // after its record was written writes a `deny` that names that record, after the lock
+    // is released.
+    let done = state
         .blocking(move |s| {
             let _reloading = reloading;
             #[cfg(test)]
             if let Some(h) = hook {
                 h(&name);
             }
-            // From here to the swap, under the keyring lock: every other change of a tenant's
-            // keys or the platform's waits, so the checks below hold when the keys go in force.
-            let _keyring = s.tenants().lock_keyring();
+            // A node that lost its term changes nothing and writes nothing: `not_leader`.
+            s.leadership.may_change()?;
             // Still registered and enabled, with the entry this reload began with: a tenants
             // reload that removed or disabled the tenant meanwhile took its entry away, and a
-            // reload never gives keys to a tenant that is not in force.
-            let registered = s
-                .tenants()
-                .tenant_keys(&name)
-                .is_some_and(|e| Arc::ptr_eq(&e, &entry))
-                && s.tenants()
-                    .others()
-                    .entries
-                    .get(&name)
-                    .is_some_and(crate::tenancy::TenantEntry::enabled);
-            if !registered {
-                return Err(gone());
-            }
-            // Checked again against the keys in force now: another tenant's keys reload, or the
-            // platform's, may have put the same key in force since the first check.
-            if let Some(e) = shared_kid(
-                &name,
-                &new_kid_set,
-                &platform_kids(s),
-                other_tenants_kids(s, &name)
-                    .iter()
-                    .map(|(n, k)| (n.as_str(), k.clone())),
-            ) {
-                let refusal = shared_refusal(&e);
+            // reload never gives keys to a tenant that is not in force. Checked here for every
+            // reload, and again under the keyring lock for one that changes the keys.
+            let registered = |s: &AppState| {
+                s.tenants()
+                    .tenant_keys(&name)
+                    .is_some_and(|e| Arc::ptr_eq(&e, &entry))
+                    && s.tenants()
+                        .others()
+                        .entries
+                        .get(&name)
+                        .is_some_and(crate::tenancy::TenantEntry::enabled)
+            };
+            if !registered(s) {
+                let refusal = gone();
                 write_refusal(s, &id, who, refusal_args, &refusal, now);
-                return Err(refusal);
+                return Ok(Err(refusal));
             }
-            let stores = s.stores_of(id);
-            // The record first, in the tenant's chain. A reload that passed its checks stands
-            // even when it cannot be recorded (logged and counted), as the default tenant's,
-            // with one exception that is the default's too: on a leader on Postgres serving a
-            // term, a reload that drops a key from the chain's trust is applied only with its
-            // record, and refused when the record cannot be written.
+            let stores = s.stores_of(id.clone());
+            // A reload that passed its checks stands even when it cannot be recorded (logged
+            // and counted), as the default tenant's, with one exception that is the default's
+            // too: on a leader on Postgres serving a term, a reload that drops a key from the
+            // chain's trust is applied only with its record, and refused when the record
+            // cannot be written.
             let bound = drops && crate::cluster_status::drops_need_record(s);
             let record = crate::routes::admin_record(
                 &who,
@@ -383,6 +396,8 @@ pub async fn reload_tenant_keys(
             );
             let record_id = record.id;
             let logged = serde_json::to_string(&record).unwrap_or_default();
+            #[cfg(test)]
+            record_hook(s, &name);
             let appended = if swapped {
                 stores.audit.append_with_slack(record)
             } else {
@@ -398,37 +413,82 @@ pub async fn reload_tenant_keys(
                     None
                 }
             };
-            if swapped {
-                // The verifying set first, then the chain's signer and trust: a checkpoint
-                // signed with the new key is never checked against a set without it.
-                s.leadership.change_memory(|c| match entry.shared() {
-                    Some(shared) => {
-                        shared.swap(new, c);
-                    }
-                    None => {
-                        let mut next = (*s.tenants().keyring()).clone();
-                        next.insert(name.clone(), Arc::new(entry.with_keys(new)));
-                        s.tenants().replace_keyring(c, Arc::new(next));
-                    }
-                })?;
-                let now_in_force = s.tenants().tenant_keys(&name);
-                crate::state::install_chain_key(s, &name, now_in_force.as_deref());
-                tracing::info!(
-                    tenant = %name,
-                    signing_kid = %new_signing,
-                    changed,
-                    "tenant keys reloaded"
-                );
+            if !swapped {
+                return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)));
             }
-            Ok::<_, ApiError>((stores.audit.checkpoint_signer_kid(), audit_id))
+            let refusal = {
+                // From the checks to the swap, under the keyring lock: every other change of a
+                // tenant's keys or the platform's waits, so the checks hold when the keys go in
+                // force. Nothing in here waits on a chain.
+                let _keyring = s.tenants().lock_keyring();
+                let refusal = if registered(s) {
+                    // Checked again against the keys in force now: another tenant's keys
+                    // reload, or the platform's, may have put the same key in force since the
+                    // first check.
+                    shared_kid(
+                        &name,
+                        &new_kid_set,
+                        &platform_kids(s),
+                        other_tenants_kids(s, &name)
+                            .iter()
+                            .map(|(n, k)| (n.as_str(), k.clone())),
+                    )
+                    .map(|e| shared_refusal(&e))
+                } else {
+                    Some(gone())
+                };
+                if refusal.is_none() {
+                    // The verifying set first, then the chain's signer and trust: a checkpoint
+                    // signed with the new key is never checked against a set without it.
+                    s.leadership.change_memory(|c| match entry.shared() {
+                        Some(shared) => {
+                            shared.swap(new, c);
+                        }
+                        None => {
+                            let mut next = (*s.tenants().keyring()).clone();
+                            next.insert(name.clone(), Arc::new(entry.with_keys(new)));
+                            s.tenants().replace_keyring(c, Arc::new(next));
+                        }
+                    })?;
+                    let now_in_force = s.tenants().tenant_keys(&name);
+                    if !crate::state::install_chain_key(s, &name, now_in_force.as_deref()) {
+                        // Not expected: the checks above hold under the keyring lock.
+                        tracing::error!(
+                            tenant = %name,
+                            "the tenant's chain keys are another chain's: its chain has no key \
+                             and fails closed"
+                        );
+                        crate::state::install_chain_key(s, &name, None);
+                    }
+                }
+                refusal
+            };
+            if let Some(refusal) = refusal {
+                // After the keyring lock is released: the `deny` waits on the chain as any
+                // append, and names the `allow` it follows.
+                let mut deny_args = refusal_args;
+                deny_args["allow_audit_id"] = json!(audit_id);
+                write_refusal(s, &id, who, deny_args, &refusal, now);
+                return Ok(Err(refusal));
+            }
+            tracing::info!(
+                tenant = %name,
+                signing_kid = %new_signing,
+                changed,
+                config_changed,
+                "tenant keys reloaded"
+            );
+            Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)))
         })
         .await?;
+    let (audit_signing_kid, audit_id) = done?;
     Ok(json!({
         "tenant": tenant,
         "issuer": issuer,
         "signing_kid": answer_signing,
         "previous_signing_kid": old_signing,
         "changed": changed,
+        "config_changed": config_changed,
         "verifying_kids": new_kids,
         "added": added,
         "removed": removed,
@@ -491,6 +551,8 @@ fn write_refusal_reason(
     args["tenant"] = json!(tenant.as_str());
     let record =
         crate::routes::admin_record(&who, TOOL, Decision::Deny, reason, Vec::new(), args, now);
+    #[cfg(test)]
+    record_hook(state, tenant.as_str());
     let written =
         attenuo_audit::AuditSink::append(state.stores_of(tenant.clone()).audit.as_ref(), record);
     if let Err(e) = written {
@@ -498,21 +560,178 @@ fn write_refusal_reason(
     }
 }
 
+/// The longest one tenant's key read may take at a takeover or a tenants reload: a tenant
+/// whose key (a key file, or Vault's answer and the signer's self-test) is not read by then
+/// has no keys and fails closed until its own keys reload, and the others go on.
+pub const KEY_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How many tenants' keys are read at once.
+pub const KEY_READS_AT_ONCE: usize = 16;
+
+/// The longest the reads of every tenant's key may take together: a tenant whose read has not
+/// ended by then has no keys, as one past [`KEY_READ_DEADLINE`]. Well inside the takeover's
+/// 60 s limit, so a slow Vault cannot make the takeover itself time out.
+pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
+
+/// Read the keys of the tenants of `specs` (made when missing, with `generate`), with no lock
+/// held, at most [`KEY_READS_AT_ONCE`] at a time, each within [`KEY_READ_DEADLINE`] and all
+/// within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an error (it fails closed),
+/// logged and counted (`tenant_key_reads_late_total`). A read that is late goes on on its
+/// thread; what it reads is not used.
+pub(crate) async fn read_keys(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
+    generate: bool,
+) -> BTreeMap<String, KeyRead> {
+    #[cfg(not(test))]
+    let deadline = KEY_READ_DEADLINE;
+    #[cfg(test)]
+    let deadline = tenancy
+        .key_read_deadline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(KEY_READ_DEADLINE);
+    #[cfg(not(test))]
+    let total = KEY_READS_TOTAL;
+    #[cfg(test)]
+    let total = tenancy
+        .key_reads_total
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(KEY_READS_TOTAL);
+    let late = |why: String| Err(KeyLoadError::Signer(why));
+    let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
+    let mut reads = tokio::task::JoinSet::new();
+    for spec in specs {
+        let name = spec.id.as_str().to_owned();
+        let url = crate::tenancy::keys::issuer_config(tenancy.platform(), &spec)
+            .map(|c| c.issuer)
+            .unwrap_or_default();
+        out.insert(
+            name.clone(),
+            (
+                url.clone(),
+                late(format!(
+                    "its key was not read within {} ms, the bound of reading every tenant's \
+                     key; it has no keys until its keys reload",
+                    total.as_millis()
+                )),
+            ),
+        );
+        pending.insert(name.clone());
+        let (state, tenancy, permits) =
+            (Arc::clone(state), Arc::clone(tenancy), Arc::clone(&permits));
+        reads.spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            #[cfg(test)]
+            let hook = tenancy
+                .before_key_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let reading = name.clone();
+            let read = tokio::time::timeout(
+                deadline,
+                state.blocking(move |s| {
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(&reading);
+                    }
+                    #[cfg(not(test))]
+                    let _ = &reading;
+                    crate::tenancy::keys::read_key(
+                        tenancy.key_source(),
+                        tenancy.platform(),
+                        &spec,
+                        &s.metrics,
+                        generate,
+                    )
+                }),
+            )
+            .await;
+            (name, url, read)
+        });
+    }
+    let until = tokio::time::Instant::now() + total;
+    loop {
+        match tokio::time::timeout_at(until, reads.join_next()).await {
+            Ok(Some(Ok((name, url, read)))) => {
+                pending.remove(&name);
+                let read = read.unwrap_or_else(|_| {
+                    tracing::warn!(
+                        tenant = %name,
+                        deadline_ms = deadline.as_millis(),
+                        "a tenant's key was not read within its deadline: it has no keys and \
+                         fails closed until its keys reload"
+                    );
+                    state.metrics.tenant_key_read_late();
+                    (
+                        url,
+                        late(format!(
+                            "its key was not read within {} ms; it has no keys until its keys \
+                             reload",
+                            deadline.as_millis()
+                        )),
+                    )
+                });
+                out.insert(name, read);
+            }
+            // A read that panicked: its tenant keeps the error it was given above.
+            Ok(Some(Err(e))) => {
+                tracing::error!(error = %e, "a tenant's key read panicked");
+            }
+            Ok(None) => break,
+            Err(_) => {
+                reads.abort_all();
+                for name in &pending {
+                    tracing::warn!(
+                        tenant = %name,
+                        "a tenant's key was not read within the bound of reading every \
+                         tenant's key: it has no keys and fails closed until its keys reload"
+                    );
+                    state.metrics.tenant_key_read_late();
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Tests: run [`crate::tenancy::Tenancy::before_tenant_record`].
+#[cfg(test)]
+fn record_hook(state: &AppState, tenant: &str) {
+    let hook = state.tenancy().and_then(|t| {
+        t.before_tenant_record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(h) = hook {
+        h(tenant);
+    }
+}
+
 /// A takeover's re-read of every tenant's keys (ADR-0039 section 3; plan PR 7), the step after
 /// its tenants reload: each tenant in force reads its keys again from where the platform keeps
-/// them, as a node that starts reads them, and fails closed. A key that cannot be read leaves
-/// the tenant with no keys (its chain then has no signer and trusts nothing), not with the keys
-/// it had; a key that shares a `kid` with the platform's keys or a tenant's checked before it
-/// is refused the same way; a missing key is never made. The overrides of a keys reload's
-/// checks are waived, as for the default tenant's keys in a takeover: the chain trusts exactly
-/// the keys read.
+/// them, as a node that starts reads them, and fails closed. A key that cannot be read, or
+/// is not read in time ([`read_keys`]), leaves the tenant with no keys (its chain then has no
+/// signer and trusts nothing), not with the keys it had; a key that shares a `kid` with the
+/// platform's keys (checked first) or another tenant's is refused the same way, the tenant
+/// that held a `kid` before keeping it ([`crate::tenancy::keys::add_checked`]); a missing key
+/// is never made. The overrides of a keys reload's checks are waived, as for the default
+/// tenant's keys in a takeover: the chain trusts exactly the keys read.
 ///
 /// What the last leader had in force for a tenant is not compared: the cluster records no
 /// digest of a tenant's keys (plan PR 7, owed), so a standby whose tenant key files differ
 /// from the leader's serves with its own.
 ///
-/// Each re-read entry is a new one, so a failed takeover that puts the old keyring back puts
-/// the old keys back with it. Under every tenant's reload lock and the keyring lock.
+/// The keys are read under every tenant's reload lock but with no keyring lock held; the
+/// keyring lock is taken only for the checks and the swap. Each re-read entry is a new one, so
+/// a failed takeover that puts the old keyring back puts the old keys back with it.
 ///
 /// # Errors
 ///
@@ -525,45 +744,51 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
     for entry in state.tenants().keyring().values() {
         held.push(Arc::clone(&entry.reload).lock_owned().await);
     }
+    let snapshot = state.tenants().keyring();
+    let others = state.tenants().others();
+    let specs: Vec<Arc<crate::tenancy::spec::TenantSpec>> = snapshot
+        .keys()
+        .filter_map(|name| {
+            others
+                .entries
+                .get(name)
+                .filter(|e| e.enabled())
+                .and_then(|e| e.spec.clone())
+        })
+        .collect();
+    let mut read = read_keys(state, &tenancy, specs, false).await;
     state
         .blocking(move |s| {
             let _held = held;
             s.leadership.may_change()?;
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();
-            let others = s.tenants().others();
+            let mut next = crate::tenancy::keys::Keyring::new();
             let mut fresh = Vec::new();
             for (name, entry) in before.iter() {
-                let Some(spec) = others
-                    .entries
-                    .get(name)
-                    .filter(|e| e.enabled())
-                    .and_then(|e| e.spec.clone())
-                else {
+                if !snapshot.get(name).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+                    // Put in force since the keys were read, by a change that read them then.
+                    next.insert(name.clone(), Arc::clone(entry));
+                    continue;
+                }
+                let Some((url, keys)) = read.remove(name) else {
+                    // Disabled or gone: no entry.
                     continue;
                 };
-                let (url, keys) =
-                    match crate::tenancy::keys::issuer_config(tenancy.platform(), &spec) {
-                        Err(e) => (
-                            entry.issuer_url().to_owned(),
-                            Err(KeyLoadError::Signer(format!("{e:#}"))),
-                        ),
-                        Ok(ic) => {
-                            let url = ic.issuer.clone();
-                            let keys = tenancy
-                                .key_source()
-                                .load(&spec.id, ic, &s.metrics, false)
-                                .and_then(|issuer| {
-                                    IssuerKeys::new(issuer)
-                                        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
-                                });
-                            (url, keys)
-                        }
-                    };
+                let url = if url.is_empty() {
+                    entry.issuer_url().to_owned()
+                } else {
+                    url
+                };
                 fresh.push((name.clone(), Arc::new(entry.replaced(url, keys))));
             }
-            let mut next = crate::tenancy::keys::Keyring::new();
-            crate::tenancy::keys::add_checked(&mut next, fresh, &platform_kids(s));
+            crate::tenancy::keys::add_checked(
+                &mut next,
+                fresh,
+                &platform_kids(s),
+                &before,
+                &s.metrics,
+            );
             let next = Arc::new(next);
             s.leadership.change_memory(|c| {
                 s.tenants().replace_keyring(c, Arc::clone(&next));
@@ -576,4 +801,57 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
             Ok::<_, ApiError>(())
         })
         .await
+}
+
+/// At a takeover, the platform's keys win over a tenant's stale ones: every tenant whose keys,
+/// or whose chain's signer or trust, hold one of `kids` (the keys about to be the platform's)
+/// is left with no keys ([`KeyLoadError::Shared`]) and fails closed, here, before the platform's
+/// keys go in. A key a tenant gave up on the old leader that the platform then took is still
+/// the tenant's on a standby until its re-read ([`reread_for_takeover`], which checks the
+/// platform's keys first); refusing the platform's keys for it would fail every takeover until
+/// a restart. Called by the default tenant's keys reload under the keyring lock, in the
+/// takeover's scope only.
+///
+/// # Errors
+///
+/// As [`crate::cluster::Leadership::change_memory`]: the takeover ended. Nothing changes.
+pub(crate) fn platform_keys_win(state: &AppState, kids: &BTreeSet<String>) -> Result<(), ApiError> {
+    let before = state.tenants().keyring();
+    let audit = state.unscoped_audit();
+    let mut next = (*before).clone();
+    let mut lost = Vec::new();
+    for (name, entry) in before.iter() {
+        let mut theirs: BTreeSet<String> = entry.keys().map(|k| kids_of(&k)).unwrap_or_default();
+        if let Ok(t) = TenantId::parse(name) {
+            theirs.extend(audit.chain_trust(&t).kids().map(str::to_owned));
+            theirs.extend(audit.chain_signer_kid(&t));
+        }
+        let Some(kid) = kids.intersection(&theirs).next() else {
+            continue;
+        };
+        let why = KeyLoadError::Shared(format!(
+            "tenant `{name}`: the key `{kid}` is one of the platform's keys now; a tenant signs \
+             and verifies with keys of its own only"
+        ));
+        tracing::warn!(
+            tenant = %name,
+            kid = %kid,
+            "takeover: a tenant's key is the platform's now: the tenant has no keys and fails \
+             closed until its keys are read again"
+        );
+        next.insert(
+            name.clone(),
+            Arc::new(entry.replaced(entry.issuer_url().to_owned(), Err(why))),
+        );
+        lost.push(name.clone());
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let next = Arc::new(next);
+    state.leadership.change_memory(|c| {
+        state.tenants().replace_keyring(c, Arc::clone(&next));
+    })?;
+    crate::state::install_chain_keys(state, &next, &before);
+    Ok(())
 }
