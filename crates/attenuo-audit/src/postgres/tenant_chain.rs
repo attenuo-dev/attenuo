@@ -27,9 +27,12 @@
 //! list of chains is the one read under the platform scope here ([`list_chain_heads`]).
 //!
 //! The prune, its anchors and the export of a tenant's chain are in `tenant_retention.rs`
-//! ([`AuditChainsIn::chain_retention`]). What this release does not do for a tenant's chain
-//! (the filtered and indexed reads, the export cursors) is refused with
-//! [`AuditError::ChainNotServed`].
+//! ([`AuditChainsIn::chain_retention`]). The filtered and indexed reads of a tenant's chain
+//! (by filter, by record id, the first of a kind after a seq, a run's issuance records) are
+//! here: each reads in one fenced snapshot of its tenant, binds the tenant in its own `WHERE`
+//! (not only through row-level security), starts above the tenant's trusted anchor and stops
+//! at its head, and checks every row it answers is a record of the tenant. The export cursors
+//! of a tenant's chain are refused with [`AuditError::ChainNotServed`] (plan PR 12).
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
@@ -1162,6 +1165,237 @@ impl AuditChainsIn for PostgresAudit {
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
+    }
+
+    /// As the default chain's (`log.rs`), on `tenant_audit` under the tenant's scope, with
+    /// the tenant bound as `$1` and the floor of the tenant's trusted anchor in place of the
+    /// default chain's. The seq range is the primary key `(tenant, seq)`; the columns narrow
+    /// it with `=` and escaped `LIKE`s only, and every row is matched again in Rust.
+    fn chain_entries_matching(
+        &self,
+        tenant: &TenantId,
+        lo: u64,
+        hi: u64,
+        filter: &crate::query::EntryFilter,
+        order: crate::query::Order,
+        n: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        use crate::query::{like_contains, Order};
+        tenant_chain(tenant)?;
+        let mut out = Vec::new();
+        if n == 0 {
+            return Ok(out);
+        }
+        let kinds: Option<Vec<&str>> =
+            (!filter.kinds.is_empty()).then(|| filter.kinds.iter().map(|k| k.as_str()).collect());
+        let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
+        // The columns hold JSON arrays of strings: look for the element as a quoted string.
+        let agent = match &filter.agent {
+            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
+            None => None,
+        };
+        let lease = match &filter.lease {
+            Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
+            None => None,
+        };
+        let since = filter.since.map(super::fmt_time).transpose()?;
+        let until = filter.until.map(super::fmt_time).transpose()?;
+        let batch = limit(n);
+        let t = tenant.as_str();
+        let mut lo = bound_of(lo);
+        let mut hi = bound_of(hi);
+        let sql = match order {
+            Order::Ascending => MATCHING_ASC,
+            Order::Descending => MATCHING_DESC,
+        };
+        while lo <= hi {
+            let rows = self.tenant_rows(
+                tenant,
+                sql,
+                &[
+                    &t,
+                    &lo,
+                    &hi,
+                    &kinds,
+                    &decision,
+                    &filter.reason,
+                    &filter.subject,
+                    &agent,
+                    &lease,
+                    &filter.server,
+                    &filter.tool,
+                    &filter.chain_id,
+                    &since,
+                    &until,
+                    &batch,
+                ],
+            )?;
+            let read_all = rows.len() < n;
+            for entry in rows {
+                let seq = bound_of(entry.seq);
+                match order {
+                    Order::Ascending => lo = seq.saturating_add(1),
+                    Order::Descending => hi = seq.saturating_sub(1),
+                }
+                if filter.matches(&entry.record) {
+                    out.push(entry);
+                    if out.len() == n {
+                        return Ok(out);
+                    }
+                }
+            }
+            if read_all {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
+    fn chain_entry_by_record_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let found = self.tenant_rows(tenant, BY_RECORD_ID, &[&tenant.as_str(), &id])?;
+        Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
+    }
+
+    /// Through the primary key `(tenant, seq)` from `after` on: there is no index on a tenant
+    /// row's kind (the default chain has one), so the walk grows with the rows of the chain
+    /// past `after` until a match.
+    fn chain_first_entry_after(
+        &self,
+        tenant: &TenantId,
+        after: u64,
+        kind: attenuo_core::RecordKind,
+        tool: &str,
+        decision: &attenuo_core::Decision,
+    ) -> Result<Option<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(None);
+        };
+        Ok(self
+            .tenant_rows(
+                tenant,
+                FIRST_AFTER,
+                &[
+                    &tenant.as_str(),
+                    &kind.as_str(),
+                    &tool,
+                    &decision.as_str(),
+                    &after,
+                ],
+            )?
+            .pop())
+    }
+
+    /// Through `tenant_audit_chain_id_idx (tenant, chain_id, seq)`.
+    fn chain_issuance_records(
+        &self,
+        tenant: &TenantId,
+        chain_id: &str,
+        leases: &[&attenuo_core::LeaseId],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        tenant_chain(tenant)?;
+        let rows = self.tenant_rows(tenant, ISSUANCE, &[&tenant.as_str(), &chain_id])?;
+        Ok(crate::chains::issuance_of(rows, leases))
+    }
+}
+
+/// The condition that keeps a row of a tenant's chain (`$1`) in what a read sees: above the
+/// floor `$floor` (the tenant's trusted anchor) and at or below the tenant's head, as
+/// `retained!` is for the default chain.
+macro_rules! tenant_retained {
+    ($floor:literal) => {
+        concat!(
+            "seq > ",
+            $floor,
+            "::bigint AND seq <= (SELECT h.seq FROM tenant_audit_heads h WHERE h.tenant = $1)"
+        )
+    };
+}
+
+/// [`AuditChainsIn::chain_entries_matching`]'s first cut, in `$direction`.
+macro_rules! matching {
+    ($direction:literal) => {
+        concat!(
+            "SELECT ",
+            tenant_entry_columns!(),
+            " FROM tenant_audit WHERE tenant = $1 AND seq >= $2 AND seq <= $3 \
+             AND ($4::text[] IS NULL OR kind = ANY($4)) \
+             AND ($5::text IS NULL OR decision = $5) \
+             AND ($6::text IS NULL OR reason = $6) \
+             AND ($7::text IS NULL OR originating_subject = $7) \
+             AND ($8::text IS NULL OR agents LIKE $8 ESCAPE '\\') \
+             AND ($9::text IS NULL OR leases LIKE $9 ESCAPE '\\') \
+             AND ($10::text IS NULL OR server = $10) \
+             AND ($11::text IS NULL OR tool = $11) \
+             AND ($12::text IS NULL OR chain_id = $12) \
+             AND ($13::text IS NULL OR at::timestamptz >= \
+                  $13::timestamptz - interval '1 second') \
+             AND ($14::text IS NULL OR at::timestamptz <= \
+                  $14::timestamptz + interval '1 second') AND ",
+            tenant_retained!("$16"),
+            " ORDER BY seq ",
+            $direction,
+            " LIMIT $15"
+        )
+    };
+}
+
+const MATCHING_ASC: &str = matching!("ASC");
+const MATCHING_DESC: &str = matching!("DESC");
+const BY_RECORD_ID: &str = concat!(
+    "SELECT ",
+    tenant_entry_columns!(),
+    " FROM tenant_audit WHERE tenant = $1 AND record_id = $2 AND ",
+    tenant_retained!("$3"),
+    " ORDER BY seq"
+);
+const FIRST_AFTER: &str = concat!(
+    "SELECT ",
+    tenant_entry_columns!(),
+    " FROM tenant_audit WHERE tenant = $1 AND kind = $2 AND tool = $3 AND decision = $4 \
+     AND seq > $5 AND ",
+    tenant_retained!("$6"),
+    " ORDER BY seq LIMIT 1"
+);
+const ISSUANCE: &str = concat!(
+    "SELECT ",
+    tenant_entry_columns!(),
+    " FROM tenant_audit WHERE tenant = $1 AND chain_id = $2 \
+     AND kind IN ('root_token', 'exchange') AND ",
+    tenant_retained!("$3"),
+    " ORDER BY seq"
+);
+
+impl PostgresAudit {
+    /// The rows `sql` reads of `tenant`'s chain, its last parameter the floor of the tenant's
+    /// trusted anchor, read with it in one fenced snapshot under the tenant's scope (a prune
+    /// that commits between the two is not seen half done), each checked to be a record of
+    /// the tenant ([`own_entries`](crate::chains::own_entries)).
+    fn tenant_rows(
+        &self,
+        tenant: &TenantId,
+        sql: &'static str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let trust = &self.inner.trust;
+        let rows = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let floor = bound_of(
+                trust::tenant_trusted_anchor(tx, trust, &chain)?
+                    .map_or(0, |a| a.anchor.through_seq),
+            );
+            let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
+            all.push(&floor);
+            tx.query(sql, &all)
+        })?;
+        let entries = rows.iter().map(entry_of).collect::<Result<Vec<_>, _>>()?;
+        crate::chains::own_entries(tenant, entries)
     }
 }
 

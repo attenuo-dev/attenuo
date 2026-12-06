@@ -236,6 +236,8 @@ macro_rules! with_cases {
             chain_keys_a_store_signed_checkpoint_stops_counting_under_own_keys => cases::chain_keys::a_store_signed_checkpoint_stops_counting_under_own_keys, [SignedLog];
             chain_keys_own_keys_required_leave_a_keyless_chain_unsigned => cases::chain_keys::own_keys_required_leave_a_keyless_chain_unsigned, [SignedLog];
             chain_keys_a_tenant_handle_changes_only_its_own_chain => cases::chain_keys::a_tenant_handle_changes_only_its_own_chain, [SignedLog];
+            chains_a_tenants_reads_never_yield_another_chains_row => cases::chains::a_tenants_reads_never_yield_another_chains_row, [];
+            chains_a_tenants_reads_start_at_its_anchor => cases::chains::a_tenants_reads_start_at_its_anchor, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).
