@@ -872,15 +872,52 @@ mod tests {
         "tenancy/routes_tests.rs",
     ];
 
-    /// What a handler module must not name: the registry, its default entry, or the
-    /// constructor of a context that the extractor did not make.
+    /// What a handler module must not name: the registry, its default entry, the
+    /// constructor of a context that the extractor did not make, or a tenant's rate tables by
+    /// any id but its context's (the `Limits` methods a handler calls take `tenant.id()`).
     const REGISTRY_WAYS: &[&str] = &[
         ".tenants()",
         "default_tenant",
         "TenantRegistry",
         "TenantCtx::of",
         "tenant::Tenants",
+        "tables_of(",
     ];
+
+    /// The `use` statements of `code` that give an item of this crate another name (`as`,
+    /// other than `as _`): a renamed item would not read as any of the names above.
+    fn crate_renames(code: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (at, _) in code.match_indices("use ") {
+            let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+            let lead = code[line_start..at].trim();
+            if !(lead.is_empty() || lead == "pub" || lead.starts_with("pub(")) {
+                continue;
+            }
+            let Some(len) = code[at..].find(';') else {
+                continue;
+            };
+            let stmt = &code[at..at + len];
+            let ours = [
+                "crate::",
+                "super::",
+                "self::",
+                "crate::{",
+                "use crate",
+                "use super",
+            ]
+            .iter()
+            .any(|w| stmt.contains(w));
+            let renames = stmt
+                .split(" as ")
+                .skip(1)
+                .any(|rest| !rest.trim_start().starts_with('_'));
+            if ours && renames {
+                out.push(stmt.to_owned());
+            }
+        }
+        out
+    }
 
     /// What a handler module must not name either: the unscoped stores of [`AppState`], or a
     /// scoped handle made by hand (which could bind another tenant). A handler reaches the
@@ -976,6 +1013,34 @@ mod tests {
                      tenant's scoped handles (`TenantState::stores`) only"
                 );
             }
+            let renames = crate_renames(&code);
+            assert!(
+                renames.is_empty(),
+                "{rel} renames an item of this crate ({renames:?}): a request handler names \
+                 what it uses as it is, so the names above stay found"
+            );
+        }
+    }
+
+    /// The rename check sees a renamed item of this crate, alone or in a group, and lets an
+    /// item of another crate and `as _` pass.
+    #[test]
+    fn the_rename_check_sees_renamed_crate_items() {
+        for seen in [
+            "use crate::tenant::TenantRegistry as R;",
+            "    use super::TenantCtx as C;",
+            "pub(crate) use crate::{limits::Limits as L, state::AppState};",
+            "use self::inner::thing as other;",
+        ] {
+            assert_eq!(crate_renames(seen).len(), 1, "{seen}");
+        }
+        for passed in [
+            "use axum::extract::path::ErrorKind as K;",
+            "use crate::tenant::TenantCtx;",
+            "use std::io::Write as _;",
+            "// a comment: use crate::x as y;",
+        ] {
+            assert!(crate_renames(passed).is_empty(), "{passed}");
         }
     }
 
