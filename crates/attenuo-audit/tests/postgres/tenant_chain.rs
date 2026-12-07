@@ -721,3 +721,61 @@ fn a_keyless_chain_does_not_make_the_signer_failing() {
         "a keyless chain is no failure of the signer"
     );
 }
+
+/// Plan PR 11 on Postgres ("A floods the writer: B's appends finish within one round"): A's
+/// head row is locked from outside, and more of A's appends than the pool has connections
+/// wait for it. They wait for the chain's turn in the process, holding no connection, so B's
+/// append takes a free one and is written at once. Without the turn, A's appends would hold
+/// every connection and B would wait for one until its checkout timed out.
+#[test]
+fn a_flood_of_one_chain_leaves_the_pool_to_another() {
+    let Some(schema) = ready("a_flood_of_one_chain_leaves_the_pool_to_another") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 3;
+    config.checkout_timeout = std::time::Duration::from_secs(3);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let (a, b) = (t("a-flood"), t("b-quiet"));
+    log.chain_shares().set(&a, 16);
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (gate, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    let flood = 6;
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-flood' FOR UPDATE".into(),
+            false,
+        );
+        let share = log.chain_shares().get(&a).unwrap();
+        let appends: Vec<_> = (1..=flood)
+            .map(|n| {
+                let (log, a) = (&log, a.clone());
+                scope.spawn(move || log.chain_append(&a, record(n), PLAIN))
+            })
+            .collect();
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || appends
+                .iter()
+                .any(|h| h.is_finished())),
+            "an append of A waits for A's head"
+        );
+        crate::eventually(|| share.held() == flood || appends.iter().any(|h| h.is_finished()));
+        assert_eq!(share.held(), flood, "every append of A holds its share");
+        let quiet = log.chain_append(&b, record(100), PLAIN);
+        assert_eq!(quiet.expect("B's append is written while A's wait").seq, 1);
+        held.finish();
+        for h in appends {
+            h.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 1 + flood as u64);
+    assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
+    assert!(log.chain_verify(&a).unwrap().ok);
+}

@@ -284,6 +284,9 @@ pub(super) struct Inner {
     /// The id of the checkpoint sink whose deliveries are kept in `checkpoint_deliveries`
     /// (`deliveries.rs`), when there is one.
     pub(super) delivery_sink: Option<String>,
+    /// Each tenant's share of the writer (`crate::chain_share`): a tenant's appends hold a
+    /// place of it, and take a connection one at a time, on the chain's turn.
+    pub(super) shares: crate::chain_share::ChainShares,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -407,6 +410,7 @@ impl PostgresAudit {
                 committed: Condvar::new(),
                 walk: super::retention::AgeWalk::default(),
                 delivery_sink: None,
+                shares: crate::chain_share::ChainShares::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),

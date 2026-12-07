@@ -394,3 +394,83 @@ fn a_keyless_chain_does_not_make_the_signer_failing() {
         "a keyless chain is no failure of the signer"
     );
 }
+
+/// Plan PR 11 ("A floods the writer: B's appends finish within one round"): while the writer
+/// holds a batch, A sends more appends than its share. Those past the share are refused at
+/// once and take no place in the queue; B's append still finds a place, and is written by the
+/// first commit after the writer is let go, together with A's queued ones. Without the share,
+/// A's flood fills the whole queue and B is refused.
+#[test]
+fn a_flood_of_one_tenant_leaves_another_a_place_in_the_writer() {
+    let gate = Arc::new(TakeGate::default());
+    let probe = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_append_limits(8, std::time::Duration::from_secs(60))
+            .with_probe(Arc::clone(&probe))
+            .with_take_gate(Arc::clone(&gate)),
+    );
+    log.never_inline();
+    let (a, b) = (t("a-flood"), t("b-quiet"));
+    log.chain_shares().set(&a, 4);
+    let first = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || log.append(record(0)).unwrap())
+    };
+    gate.wait_taken();
+    let mut flood = Vec::new();
+    let mut refused = 0;
+    for n in 1..=14 {
+        let appender = Arc::clone(&log);
+        let tenant = a.clone();
+        let before = log.pending_appends();
+        let h = std::thread::spawn(move || appender.chain_append(&tenant, record(n), PLAIN));
+        // Each append either queues or is refused at once; wait for whichever it is.
+        while log.pending_appends() == before && !h.is_finished() {
+            std::thread::yield_now();
+        }
+        if h.is_finished() {
+            let r = h.join().unwrap();
+            assert!(
+                matches!(r, Err(AuditError::Overloaded(crate::SHARE_FULL))),
+                "{r:?}"
+            );
+            refused += 1;
+        } else {
+            flood.push(h);
+        }
+    }
+    assert_eq!((flood.len(), refused), (4, 10));
+    let quiet = {
+        let log = Arc::clone(&log);
+        let b = b.clone();
+        std::thread::spawn(move || log.chain_append(&b, record(100), PLAIN))
+    };
+    while log.pending_appends() < 2 + 5 && !quiet.is_finished() {
+        std::thread::yield_now();
+    }
+    probe.lock().unwrap().clear();
+    gate.release();
+    first.join().unwrap();
+    let entry = quiet.join().unwrap().expect("B's append finds a place");
+    assert_eq!(entry.seq, 1);
+    for h in flood {
+        h.join().unwrap().unwrap();
+    }
+    let commits: Vec<String> = probe
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("commit"))
+        .cloned()
+        .collect();
+    // The first commit is the batch the writer held; B is in the next one.
+    assert!(
+        commits
+            .get(1)
+            .is_some_and(|c| c.split([' ', ',']).any(|h| h == "b-quiet:1")),
+        "B is in the first commit after the held batch: {commits:?}"
+    );
+    assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
+}

@@ -32,6 +32,7 @@ pub mod chain;
 mod chain_book;
 mod chain_engine;
 pub mod chain_keys;
+pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
@@ -64,6 +65,7 @@ pub use audit_store::{
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
+pub use chain_share::{ChainShare, ChainShares, ShareHold, SHARE_FULL};
 pub use chains::{tenant_chain, AuditChainsIn};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,

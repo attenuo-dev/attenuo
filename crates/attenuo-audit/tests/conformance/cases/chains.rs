@@ -827,3 +827,41 @@ pub fn a_tenants_reads_start_at_its_anchor(f: &dyn Factory) {
         assert_eq!(seqs(&issued), [1, 2], "{name}");
     }
 }
+
+/// Each tenant's share of the writer (`attenuo_audit::chain_share`, plan PR 11): a chain whose
+/// share is held up to its cap refuses the next append at once (`Overloaded`), before it
+/// writes anything; another tenant's chain, the default chain and a revocation of the same
+/// chain are written meanwhile. A share given back admits again, and a dropped share no
+/// longer limits its chain.
+pub fn a_chain_at_its_share_refuses_alone(f: &dyn Factory) {
+    let db = f.open();
+    let log = &*db.raw_log;
+    let (a, b) = (tenant("share-a"), tenant("share-b"));
+    let name = f.name();
+    log.chain_shares().set(&a, 1);
+    log.chain_shares().set(&b, 1);
+    let share = log.chain_shares().get(&a).unwrap();
+    let held = share.try_hold().unwrap();
+    let refused = log.chain_append(&a, record(0), PLAIN);
+    assert!(
+        matches!(refused, Err(AuditError::Overloaded(m)) if m == attenuo_audit::SHARE_FULL),
+        "{name}: {refused:?}"
+    );
+    assert_eq!(log.chain_head(&a).unwrap(), None, "{name}: nothing written");
+    assert_eq!(share.refused(), 1, "{name}");
+    log.chain_append(&b, record(1), PLAIN).unwrap();
+    log.append(record(2)).unwrap();
+    let revocation = ChainOptions {
+        slack: true,
+        synced: true,
+    };
+    log.chain_append(&a, record(3), revocation).unwrap();
+    drop(held);
+    assert_eq!(share.held(), 0, "{name}: every append gave its place back");
+    log.chain_append(&a, record(4), PLAIN).unwrap();
+    let _again = share.try_hold().unwrap();
+    log.chain_shares().retain(&|t| t != &a);
+    assert!(log.chain_shares().get(&a).is_none(), "{name}");
+    log.chain_append(&a, record(5), PLAIN).unwrap();
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 3, "{name}");
+}

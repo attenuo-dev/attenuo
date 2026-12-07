@@ -226,6 +226,7 @@ macro_rules! with_cases {
             boundary_batch_only_slack_records_get_through => cases::signed_log::a_batch_at_an_unsignable_boundary, [SignedLog];
             // One audit chain per tenant (multi-tenancy plan PR 5, part 5a).
             chains_each_tenant_has_its_own_chain => cases::chains::each_tenant_has_its_own_chain, [];
+            chains_a_chain_at_its_share_refuses_alone => cases::chains::a_chain_at_its_share_refuses_alone, [];
             chains_tenant_checkpoints_name_their_chain => cases::chains::tenant_checkpoints_name_their_chain, [SignedLog];
             chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];

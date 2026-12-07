@@ -952,6 +952,11 @@ impl AuditChainsIn for PostgresAudit {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
         self.ensure_threads();
+        // The tenant's share of the writer, then the chain's turn at a connection: the
+        // appends of one chain wait here, holding no connection, so that one tenant's flood
+        // leaves the pool to the others (`crate::chain_share`). A revocation takes neither.
+        let held = self.inner.shares.hold(&chain, opts.slack)?;
+        let _turn = held.as_ref().map(|h| h.share().turn());
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],
@@ -961,6 +966,10 @@ impl AuditChainsIn for PostgresAudit {
         );
         out.pop()
             .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()))
+    }
+
+    fn chain_shares(&self) -> &crate::chain_share::ChainShares {
+        &self.inner.shares
     }
 
     fn chain_head(&self, tenant: &TenantId) -> Result<Option<AuditEntry>, AuditError> {
