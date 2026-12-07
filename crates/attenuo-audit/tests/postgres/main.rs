@@ -727,6 +727,15 @@ fn the_role_script_limits_the_runtime_role() {
     let migrate = login("attenuo_migrate");
     PostgresLeaseStore::migrate(&migrate).unwrap();
     let runtime = login("attenuo_runtime_a");
+    // This schema outlives the run, and so does the leader lease an earlier run took (its
+    // node never stepped down; it holds for the lease's TTL): let it go, as a node that steps
+    // down does, so that a run right after another one can lead (a schema no node led yet has
+    // no node in the row, and nothing to let go).
+    a.execute_batch(
+        "UPDATE attenuo.cluster_lease SET lease_until = '-infinity' \
+         WHERE id = 1 AND node_id IS NOT NULL",
+    )
+    .unwrap();
     // The runtime login takes the lease itself: it needs nothing more than its grants.
     let fence = lead_for_tests(&runtime).unwrap();
     let store = PostgresLeaseStore::open(&runtime, &fence).unwrap();
