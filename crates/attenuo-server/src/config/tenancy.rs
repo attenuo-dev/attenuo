@@ -17,8 +17,10 @@
 //!   `/t/<tenant>` after it, so `public_url` is required when tenancy is on.
 //! - `guard_policies` and `guard_allow_empty` (PR 9): the platform guard, loaded with tenancy
 //!   on (`crate::tenancy::guard`).
-//! - The caps of ADR-0039 section 8: parsed and checked; `max_policy_bytes` is enforced at
-//!   every policy load and reload (PR 9), PR 11 enforces the others.
+//! - The caps of ADR-0039 section 8: `max_policy_bytes` is enforced at every policy load and
+//!   reload (PR 9); `max_in_flight`, `rate_limit_max_keys`, `replay_capacity` and
+//!   `audit_queue_max` by each tenant's shares (PR 11, `crate::tenancy::shares`).
+//!   `max_live_leases` and `max_pending_approvals` are parsed and checked only.
 
 use std::path::{Path, PathBuf};
 
@@ -78,27 +80,28 @@ pub struct TenancySection {
     /// on. The default tenant is not subject to it.
     #[serde(default)]
     pub egress_allow: Vec<String>,
-    /// Requests of one tenant in flight at once on the main listener (ADR-0039 section 8).
-    /// Default half of `[limits] max_in_flight`, at least 1; at most `[limits] max_in_flight`.
-    /// Checked only; PR 11 enforces it.
+    /// Requests of one tenant in flight at once on the main listener (ADR-0039 section 8),
+    /// taken before a place of `[limits] max_in_flight`. Default half of `[limits]
+    /// max_in_flight`; below it.
     #[serde(default)]
     pub max_in_flight: Option<u64>,
-    /// Callers each rate-limit table of one tenant tracks. Default `[limits]
-    /// rate_limit_max_keys`; at most that. Checked only.
+    /// Callers each rate-limit table of one tenant tracks (each tenant has tables of its
+    /// own). Default `[limits] rate_limit_max_keys`; at most that.
     #[serde(default)]
     pub rate_limit_max_keys: Option<u64>,
-    /// Replay markers one tenant may hold. Default the server's replay capacity (100000); at
-    /// most that. Checked only.
+    /// Live replay markers one tenant may hold. Default half the server's replay capacity
+    /// (100000); below it.
     #[serde(default)]
     pub replay_capacity: Option<u64>,
-    /// Audit records of one tenant waiting for the writer. Default `[audit]
-    /// append_queue_max`; at most that. Checked only.
+    /// Audit appends of one tenant waiting for the writer or being written. Default half of
+    /// `[audit] append_queue_max`; below it.
     #[serde(default)]
     pub audit_queue_max: Option<u64>,
-    /// Live leases one tenant may hold. Default: no cap. Checked only.
+    /// Live leases one tenant may hold. Default: no cap. Checked only; not enforced yet.
     #[serde(default)]
     pub max_live_leases: Option<u64>,
-    /// Pending approvals one tenant may hold. Default: no cap. Checked only.
+    /// Pending approvals one tenant may hold. Default: no cap. Checked only; not enforced
+    /// yet.
     #[serde(default)]
     pub max_pending_approvals: Option<u64>,
     /// Largest policy file of one tenant, in bytes. Default 1 MiB, at most 64 MiB. Checked
@@ -196,27 +199,40 @@ impl TenancySection {
             }
             if v > max {
                 anyhow::bail!(
-                    "[tenancy] {key} = {v} is above {of} ({max}): a tenant's cap may not be \
-                     larger than the platform's"
+                    "[tenancy] {key} = {v} is above {max}, the most a tenant may have of {of}: \
+                     a tenant's share stays below the platform's whole, so one tenant can never \
+                     use all of it"
                 );
             }
             Ok(v)
         };
+        // A share of something every tenant draws from: half by default, and never all of
+        // it, so that one tenant at its share leaves room for the others, the default tenant
+        // and the platform's own routes (ADR-0039 section 8).
+        let share = |key: &str, value: Option<u64>, whole: u64, of: &str| {
+            if whole < 2 {
+                anyhow::bail!(
+                    "[tenancy] {key}: {of} is {whole}, too small to share between tenants; \
+                     set it to at least 2"
+                );
+            }
+            bounded(key, value, whole / 2, whole - 1, of)
+        };
         // `[limits] max_in_flight = 0` turns the global cap off; a tenant then gets no bound
         // from it.
-        let in_flight_max = if global_in_flight == 0 {
+        let in_flight_whole = if global_in_flight == 0 {
             super::MAX_LIMITS_COUNT
         } else {
             global_in_flight
         };
         let caps = TenantCaps {
-            max_in_flight: bounded(
+            max_in_flight: share(
                 "max_in_flight",
                 self.max_in_flight,
-                (in_flight_max / 2).max(1),
-                in_flight_max,
+                in_flight_whole,
                 "[limits] max_in_flight",
             )?,
+            // Each tenant has rate tables of its own, so its share is a size, not a part.
             rate_limit_max_keys: bounded(
                 "rate_limit_max_keys",
                 self.rate_limit_max_keys,
@@ -224,17 +240,15 @@ impl TenancySection {
                 global_keys,
                 "[limits] rate_limit_max_keys",
             )?,
-            replay_capacity: bounded(
+            replay_capacity: share(
                 "replay_capacity",
                 self.replay_capacity,
                 global_replay,
-                global_replay,
                 "the server's replay capacity",
             )?,
-            audit_queue_max: bounded(
+            audit_queue_max: share(
                 "audit_queue_max",
                 self.audit_queue_max,
-                global_queue,
                 global_queue,
                 "[audit] append_queue_max",
             )?,
@@ -595,15 +609,41 @@ mod tests {
             caps.rate_limit_max_keys,
             platform.limits.rate_limit_max_keys
         );
-        assert_eq!(caps.audit_queue_max, platform.audit.append_queue_max);
+        assert_eq!(caps.audit_queue_max, platform.audit.append_queue_max / 2);
+        assert_eq!(
+            caps.replay_capacity,
+            crate::replay::DEFAULT_REPLAY_CAPACITY as u64 / 2
+        );
         assert_eq!(caps.max_live_leases, None);
+        // A share may be anything below the whole, never the whole.
+        let most = TenancySection {
+            max_in_flight: Some(platform.limits.max_in_flight - 1),
+            replay_capacity: Some(crate::replay::DEFAULT_REPLAY_CAPACITY as u64 - 1),
+            audit_queue_max: Some(platform.audit.append_queue_max - 1),
+            ..TenancySection::default()
+        };
+        most.caps(&platform).unwrap();
         for (s, key) in [
             (
                 TenancySection {
-                    max_in_flight: Some(platform.limits.max_in_flight + 1),
+                    max_in_flight: Some(platform.limits.max_in_flight),
                     ..TenancySection::default()
                 },
                 "max_in_flight",
+            ),
+            (
+                TenancySection {
+                    replay_capacity: Some(crate::replay::DEFAULT_REPLAY_CAPACITY as u64),
+                    ..TenancySection::default()
+                },
+                "replay_capacity",
+            ),
+            (
+                TenancySection {
+                    audit_queue_max: Some(platform.audit.append_queue_max),
+                    ..TenancySection::default()
+                },
+                "audit_queue_max",
             ),
             (
                 TenancySection {
@@ -648,5 +688,12 @@ mod tests {
         platform.limits.max_in_flight = 0;
         let caps = TenancySection::default().caps(&platform).unwrap();
         assert_eq!(caps.max_in_flight, super::super::MAX_LIMITS_COUNT / 2);
+        // A global cap of one cannot be shared.
+        platform.limits.max_in_flight = 1;
+        let e = TenancySection::default()
+            .caps(&platform)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("too small to share"), "{e}");
     }
 }
