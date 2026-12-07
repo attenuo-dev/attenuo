@@ -213,7 +213,7 @@ pub struct TenantFile {
     pub limits: TenantLimits,
     /// `[[operators]]`: the tenant's own admin operators, in its scope only (ADR-0039
     /// section 4). Checked by [`crate::operators::AdminCredentials::of_tenant`]; `scope` and
-    /// `tenant` are refused before that ([`check_keys`]).
+    /// `tenant` are refused before that, when the file is read.
     #[serde(default)]
     pub operators: Vec<crate::config::AdminOperator>,
 }
