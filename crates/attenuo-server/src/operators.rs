@@ -720,7 +720,7 @@ pub(crate) fn mounted_routes(sources: &[&str], with_ui: bool) -> Vec<(String, St
             if !path.starts_with("/admin/") || (!with_ui && path.starts_with("/admin/ui")) {
                 continue;
             }
-            // The method router: up to the parenthesis that closes `.route(`.
+            // The method router: up to the parenthesis that closes the route call.
             let body = &after_quote[end + 1..];
             let mut depth = 1usize;
             let mut close = body.len();
