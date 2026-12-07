@@ -1343,7 +1343,17 @@ type GrantKey = (CredentialId, String, String);
 /// credential's when an operators reload removes it or changes its role or token.
 #[derive(Debug, Default)]
 pub struct AccessGrants {
-    grants: std::sync::Mutex<std::collections::HashMap<GrantKey, Grant>>,
+    held: std::sync::Mutex<Held>,
+}
+
+/// What [`AccessGrants`] holds under its lock.
+#[derive(Debug, Default)]
+struct Held {
+    grants: std::collections::HashMap<GrantKey, Grant>,
+    /// For each tenant, how many times its grants were ended ([`AccessGrants::forget_tenant`])
+    /// since this node started: an access checked before such an end grants nothing after it
+    /// ([`AccessGrants::grant_unless_ended`]).
+    ended: std::collections::HashMap<String, u64>,
 }
 
 /// One grant: when it ends, and the (term, epoch) it was made in
@@ -1360,10 +1370,42 @@ impl AccessGrants {
             .map(|c| (c, who.subject(), tenant.to_owned()))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<GrantKey, Grant>> {
-        self.grants
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many times `tenant`'s grants were ended so far: the mark an access takes when it
+    /// checks the tenant, for [`grant_unless_ended`](Self::grant_unless_ended).
+    pub fn ended_for(&self, tenant: &str) -> u64 {
+        self.lock().ended.get(tenant).copied().unwrap_or(0)
+    }
+
+    /// [`grant`](Self::grant), unless `tenant`'s grants were ended since `mark`
+    /// ([`ended_for`](Self::ended_for)): then `None`, and nothing is granted. A tenants reload
+    /// that loads the tenant with other files, disables or removes it ends them; a reload of
+    /// the tenant's policies does not.
+    pub fn grant_unless_ended(
+        &self,
+        who: &AdminIdentity,
+        tenant: &TenantId,
+        mark: u64,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+        term: Option<(u64, u64)>,
+    ) -> Option<bool> {
+        let Some(key) = Self::key(who, tenant.as_str()) else {
+            return Some(false);
+        };
+        let mut h = self.lock();
+        if h.ended.get(tenant.as_str()).copied().unwrap_or(0) != mark {
+            return None;
+        }
+        h.grants
+            .retain(|_, held| now < held.until && held.term == term);
+        h.grants.insert(key, Grant { until, term });
+        Some(true)
     }
 
     /// Let `who` act as `tenant`'s admin until `until`, in the (term, epoch) `term` only,
@@ -1381,9 +1423,10 @@ impl AccessGrants {
         let Some(key) = Self::key(who, tenant.as_str()) else {
             return false;
         };
-        let mut g = self.lock();
-        g.retain(|_, held| now < held.until && held.term == term);
-        g.insert(key, Grant { until, term });
+        let mut h = self.lock();
+        h.grants
+            .retain(|_, held| now < held.until && held.term == term);
+        h.grants.insert(key, Grant { until, term });
         true
     }
 
@@ -1400,33 +1443,38 @@ impl AccessGrants {
             return false;
         };
         self.lock()
+            .grants
             .get(&key)
             .is_some_and(|held| now < held.until && held.term.is_some() && held.term == term)
     }
 
     /// End every grant for the tenant named `tenant`.
     pub fn forget_tenant(&self, tenant: &str) {
-        self.lock().retain(|(_, _, t), _| t != tenant);
+        let mut h = self.lock();
+        h.grants.retain(|(_, _, t), _| t != tenant);
+        *h.ended.entry(tenant.to_owned()).or_default() += 1;
     }
 
     /// Keep only the grants whose credential and subject `keep` accepts.
     pub fn retain(&self, keep: impl Fn(&CredentialId, &str) -> bool) {
-        self.lock().retain(|(c, subject, _), _| keep(c, subject));
+        self.lock()
+            .grants
+            .retain(|(c, subject, _), _| keep(c, subject));
     }
 
     /// End every grant.
     pub fn clear(&self) {
-        self.lock().clear();
+        self.lock().grants.clear();
     }
 
     /// How many grants are held, ended ones included until the next grant drops them.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().grants.len()
     }
 
     /// No grant is held.
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().grants.is_empty()
     }
 }
 

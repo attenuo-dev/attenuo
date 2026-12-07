@@ -335,7 +335,11 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     outcome(
         "operators",
-        admin::reload_operators(State(state.clone()), tenant(), Extension(who())).await,
+        // Without the check against the tenants' operators: the tenants in memory may be
+        // older than the files on this node's disk, and the tenants reload below refuses a
+        // tenant whose files share a token with the platform's new set.
+        admin::reload_operators_with(state.clone(), tenant(), who(), admin::TenantClash::Ignore)
+            .await,
     )?;
     outcome(
         "agents",

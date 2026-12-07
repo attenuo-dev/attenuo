@@ -191,6 +191,53 @@ impl Fixture {
         (self.router(&state), state)
     }
 
+    /// A node on a manual leadership, leading at epoch 1, started from a platform config file
+    /// in `dir` (an issuer key file, `[admin] token`, the default tenant's sections and
+    /// `operators` as `[[admin.operators]]` with the platform's scope), with the fixture's
+    /// tenants: a takeover (`crate::takeover`) reloads every set from these files.
+    fn takeover_server(
+        &self,
+        dir: &std::path::Path,
+        operators: &[(&str, String, &str)],
+    ) -> (axum::Router, Arc<AppState>, std::path::PathBuf) {
+        let key = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: PUBLIC.into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        });
+        let key_path = dir.join("issuer.pem");
+        std::fs::write(&key_path, key.private_key_pem()).unwrap();
+        let default_policy = dir.join("default.cedar");
+        std::fs::write(&default_policy, policy("default")).unwrap();
+        let head = format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
+             [issuer]\nissuer = \"{PUBLIC}\"\naudience = \"attenuo-test\"\n\
+             private_key_pem_path = {key:?}\n\
+             [admin]\ntoken = \"{}\"\n{}",
+            legacy(),
+            sections("default", &default_policy.display().to_string(), false),
+            key = key_path.display().to_string(),
+        );
+        std::fs::write(dir.join("head.toml"), &head).unwrap();
+        let path = takeover_config(dir, operators);
+        let base = Config::load(&path).unwrap();
+        let mut with = base.clone();
+        with.tenancy = self.config.tenancy.clone();
+        let mut state = AppState::from_config_with_leadership(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(Some(1)),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&with)
+        .unwrap();
+        state.config_path = Some(path.clone());
+        let state = Arc::new(state);
+        crate::takeover::install(&state);
+        (self.router(&state), state, path)
+    }
+
     fn router(&self, state: &Arc<AppState>) -> axum::Router {
         let mut plain = self.config.clone();
         plain.tenancy = None;
@@ -284,6 +331,33 @@ fn operators_file(dir: &std::path::Path, operators: &[(&str, String, &str)]) -> 
     }
     std::fs::write(&path, text).unwrap();
     path
+}
+
+/// The platform config file of [`Fixture::takeover_server`] in `dir`: its fixed part with
+/// `operators` as `[[admin.operators]]` with the platform's scope.
+fn takeover_config(
+    dir: &std::path::Path,
+    operators: &[(&str, String, &str)],
+) -> std::path::PathBuf {
+    let mut text = std::fs::read_to_string(dir.join("head.toml")).unwrap();
+    for (name, token, role) in operators {
+        text.push_str(&format!(
+            "[[admin.operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"{role}\"\n\
+             scope = \"platform\"\n",
+            sha256_hex(token)
+        ));
+    }
+    let path = dir.join("attenuo.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// Take over at epoch 2 (the node stood by in between) and whether the node serves after.
+async fn take_over(state: &Arc<AppState>) -> bool {
+    state.leadership.set_serving(None);
+    state.leadership.set_serving(Some(2));
+    state.leadership.ensure_ready().await;
+    state.leadership.serving().is_some()
 }
 
 /// The fixture's platform operators, as [`operators_file`] takes them.
@@ -1407,9 +1481,11 @@ async fn an_access_whose_grant_is_refused_is_denied_in_both_chains() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// A tenants reload that changes the tenant after the access was checked and before its grant
-/// leaves no grant: the access answers `404 tenant_unknown`, and its `allow` in each chain is
-/// followed by a `deny`. Once nothing changes in between, the access is granted.
+/// Between an access's check and its grant: a reload of the tenant's policies, by the
+/// tenant's own admin, stops nothing (the access is granted); a tenants reload that loads the
+/// tenant with other files leaves no grant: the access answers `404 tenant_unknown`, and its
+/// `allow` in each chain is followed by a `deny`. Once nothing changes in between, the access
+/// is granted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_access_whose_tenant_changes_before_its_grant_grants_nothing() {
     let f = Fixture::new();
@@ -1417,47 +1493,77 @@ async fn an_access_whose_tenant_changes_before_its_grant_grants_nothing() {
     let beta = tenant(&state, "beta").await;
     let default = tenant(&state, "default").await;
     let tool = crate::tenancy::access::TOOL;
+    let token = platform_op("admin");
+    let decisions = |t: &TenantState| -> Vec<(attenuo_core::Decision, String)> {
+        records_of(t, tool)
+            .iter()
+            .map(|r| (r.decision.clone(), r.reason.clone()))
+            .collect()
+    };
+    let allow = (
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION.to_owned(),
+    );
+    let deny = (
+        attenuo_core::Decision::Deny,
+        "admin_action_not_audited".to_owned(),
+    );
+    let answers = Arc::new(std::sync::Mutex::new(None));
+    // Run `reload` (a path, a token, and the file to change first) from the hook.
+    let install = |path: &'static str, by: String, file: std::path::PathBuf, text: String| {
+        let reloader = app.clone();
+        let seen = Arc::clone(&answers);
+        let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+            assert_eq!(name, "beta");
+            std::fs::write(&file, &text).unwrap();
+            let answer =
+                tokio::runtime::Handle::current().block_on(post(&reloader, path, &by, json!({})));
+            *seen.lock().unwrap() = Some(answer);
+        });
+        *state.tenancy().unwrap().before_access_grant.lock().unwrap() = Some(hook);
+    };
+
+    // The tenant's own admin reloads its policies in between: the access is granted.
+    let policies = f.tenants().join("beta").join("policies.cedar");
+    install(
+        "/t/beta/admin/policies/reload",
+        tenant_op("beta", "admin"),
+        policies,
+        format!(
+            "{}\n@id(\"more\")\nforbid (principal, action, resource) when {{ false }};\n",
+            policy("beta")
+        ),
+    );
+    let (status, body) = access(&app, "beta", &token).await;
+    let (reload_status, reload) = answers.lock().unwrap().take().unwrap();
+    assert_eq!(reload_status, StatusCode::OK, "{reload}");
+    assert_eq!(reload["changed"], true, "{reload}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(decisions(&beta), std::slice::from_ref(&allow));
+    assert_eq!(decisions(&default), std::slice::from_ref(&allow));
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A tenants reload loads beta with another `tenant.toml` in between: no grant.
     let file = f.tenant_file("beta");
     let text = std::fs::read_to_string(&file).unwrap();
-    let reloader = app.clone();
-    let reloaded = Arc::new(std::sync::Mutex::new(None));
-    let seen = Arc::clone(&reloaded);
-    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
-        assert_eq!(name, "beta");
-        std::fs::write(&file, format!("display_name = \"Beta\"\n{text}")).unwrap();
-        let answer = tokio::runtime::Handle::current().block_on(post(
-            &reloader,
-            "/admin/tenants/reload",
-            &legacy(),
-            json!({}),
-        ));
-        *seen.lock().unwrap() = Some(answer);
-    });
-    *state.tenancy().unwrap().before_access_grant.lock().unwrap() = Some(hook);
-    let token = platform_op("admin");
+    install(
+        "/admin/tenants/reload",
+        legacy(),
+        file,
+        format!("display_name = \"Beta\"\n{text}"),
+    );
     let (status, body) = access(&app, "beta", &token).await;
-    let (reload_status, reload) = reloaded.lock().unwrap().take().unwrap();
+    let (reload_status, reload) = answers.lock().unwrap().take().unwrap();
     assert_eq!(reload_status, StatusCode::OK, "{reload}");
     assert_eq!(reload["changes"]["changed"], json!(["beta"]), "{reload}");
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "tenant_unknown", "{body}");
-    for (chain, records) in [
-        ("beta", records_of(&beta, tool)),
-        ("default", records_of(&default, tool)),
-    ] {
-        let decisions: Vec<_> = records
-            .iter()
-            .map(|r| (r.decision.clone(), r.reason.as_str()))
-            .collect();
+    let beta = tenant(&state, "beta").await;
+    for (chain, t) in [("beta", &beta), ("default", &default)] {
         assert_eq!(
-            decisions,
-            [
-                (
-                    attenuo_core::Decision::Allow,
-                    crate::routes::REASON_ADMIN_ACTION
-                ),
-                (attenuo_core::Decision::Deny, "admin_action_not_audited"),
-            ],
+            decisions(t),
+            [allow.clone(), allow.clone(), deny.clone()],
             "{chain}"
         );
     }
@@ -1516,6 +1622,11 @@ fn an_access_reason_refuses_invisible_formatting() {
         '\u{1160}',
         '\u{3164}',
         '\u{FFA0}',
+        // The Khmer inherent vowels, the blank braille pattern, the object replacement.
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{2800}',
+        '\u{FFFC}',
         // Interlinear annotation.
         '\u{FFF9}',
         '\u{FFFA}',
@@ -1551,7 +1662,10 @@ fn an_access_reason_refuses_invisible_formatting() {
         '\u{FE10}',
         '\u{FF9F}',
         '\u{FFA1}',
-        '\u{FFFC}',
+        '\u{FFFD}',
+        '\u{17B3}',
+        '\u{17B6}',
+        '\u{2801}',
         '\u{E0080}',
         '\u{E01F0}',
         '\u{AC00}',
@@ -1581,4 +1695,106 @@ fn a_tenant_has_at_most_32_operators() {
         reason.contains("[[operators]] holds 33 entries; a tenant may have at most 32"),
         "{reason}"
     );
+}
+
+/// A standby holds the tenants it loaded at its start. Meanwhile the token `x` moved from
+/// alpha's `[[operators]]` to a platform operator, both accepted. The takeover's operators
+/// reload does not compare the new platform set with the stale alpha, so the takeover goes
+/// through, and ends with the files on disk: `x` is the platform's, and no longer alpha's.
+#[tokio::test]
+async fn a_takeover_on_a_stale_standby_takes_a_token_moved_to_the_platform() {
+    let f = Fixture::new();
+    let x = secret("x");
+    let alpha_before = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+    f.append("alpha", &operator_entry("xop", &x));
+    let dir = tempfile::tempdir().unwrap();
+    let mut ops = fixture_operators();
+    let (app, state, _) = f.takeover_server(dir.path(), &ops);
+    let (status, body) = get(&app, "/t/alpha/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "xop");
+    // On the disk of the standby: the leader's files.
+    std::fs::write(f.tenant_file("alpha"), alpha_before).unwrap();
+    ops.push(("x-plat", x.clone(), "viewer"));
+    takeover_config(dir.path(), &ops);
+    assert!(take_over(&state).await, "the takeover went through");
+    let (status, body) = get(&app, "/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "x-plat");
+    let (status, body) = get(&app, "/t/alpha/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let alpha = &state.tenants().others().entries["alpha"];
+    assert!(alpha.last_error.is_none(), "{:?}", alpha.last_error);
+    let (status, body) = get(&app, "/t/alpha/admin/whoami", &tenant_op("alpha", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The mirror: the token `x` moved from a platform operator to beta's `[[operators]]` while
+/// the standby stood by. The takeover goes through and ends with the files on disk: `x` is
+/// beta's operator on beta's path, and no platform credential.
+#[tokio::test]
+async fn a_takeover_on_a_stale_standby_takes_a_token_moved_to_a_tenant() {
+    let f = Fixture::new();
+    let x = secret("x");
+    let dir = tempfile::tempdir().unwrap();
+    let mut ops = fixture_operators();
+    ops.push(("x-plat", x.clone(), "viewer"));
+    let (app, state, _) = f.takeover_server(dir.path(), &ops);
+    let (status, body) = get(&app, "/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tenant(&state, "beta").await;
+    ops.pop();
+    takeover_config(dir.path(), &ops);
+    f.append("beta", &operator_entry("xop", &x));
+    assert!(take_over(&state).await, "the takeover went through");
+    let (status, body) = get(&app, "/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "xop");
+}
+
+/// A token that the files on disk really give both a platform operator and beta: the
+/// takeover goes through, beta's files are refused (beta keeps the spec it had, and since its
+/// files on disk are not that spec's it is not served) and the platform credential works.
+/// Once the clash is gone from beta's file, a tenants reload serves beta again.
+#[tokio::test]
+async fn a_takeover_with_a_real_clash_on_disk_refuses_the_tenant() {
+    let f = Fixture::new();
+    let x = secret("x");
+    let dir = tempfile::tempdir().unwrap();
+    let mut ops = fixture_operators();
+    let (app, state, _) = f.takeover_server(dir.path(), &ops);
+    tenant(&state, "beta").await;
+    ops.push(("x-plat", x.clone(), "viewer"));
+    takeover_config(dir.path(), &ops);
+    f.append("beta", &operator_entry("xop", &x));
+    assert!(take_over(&state).await, "the takeover went through");
+    let (status, body) = get(&app, "/admin/whoami", &x).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "x-plat");
+    let beta = &state.tenants().others().entries["beta"];
+    refused_for(
+        beta.last_error.as_deref().unwrap(),
+        "[[operators]] `xop` has the token of a platform credential",
+        std::slice::from_ref(&x),
+    );
+    // Beta keeps the spec it had, but its files on disk are no longer those: it answers as an
+    // unknown tenant until a tenants reload loads files that pass (fail closed).
+    for token in [x.clone(), tenant_op("beta", "admin")] {
+        let (status, body) = get(&app, "/t/beta/admin/whoami", &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    std::fs::write(
+        f.tenant_file("beta"),
+        std::fs::read_to_string(f.tenant_file("beta"))
+            .unwrap()
+            .replace(&operator_entry("xop", &x), ""),
+    )
+    .unwrap();
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/whoami", &tenant_op("beta", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

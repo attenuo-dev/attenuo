@@ -144,9 +144,9 @@ pub(crate) fn check_scope(
 /// ([`AppState::admin_credentials_now`]). On the path of a tenant other than the default, a
 /// token that is not one of those credentials (an unknown token, another tenant's operator,
 /// an expired platform credential) answers the fixed `404 tenant_unknown` of a tenant that
-/// does not exist, so a caller with a token cannot tell whether the tenant exists. A request
-/// with no token there answers 401, as anywhere; the tenant's own expired operator answers 401
-/// with the expiry reason.
+/// does not exist, so a caller with a token cannot tell from the answer whether the tenant
+/// exists (the response time is not made equal). A request with no token there answers 401,
+/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason.
 pub(crate) fn authenticate_bearer(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -2288,6 +2288,30 @@ pub async fn reload_operators(
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
+    reload_operators_with(state, tenant, who, TenantClash::Refuse).await
+}
+
+/// Whether an operators reload refuses a new set that holds the token of a loaded tenant's
+/// operator ([`reload_operators_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantClash {
+    /// `POST /admin/operators/reload`: refused (`422 operators_invalid`).
+    Refuse,
+    /// The takeover's reload: not checked. The tenants it would compare with are the ones
+    /// this node loaded before, which may be older than the files on its disk; the tenants
+    /// reload that follows in the takeover refuses a tenant whose files really share a token
+    /// with the new set, and until it runs a token that matches both authenticates nobody.
+    /// So no takeover fails on this check.
+    Ignore,
+}
+
+/// [`reload_operators`], checking the tenants' operators or not (`clash`).
+pub(crate) async fn reload_operators_with(
+    state: Arc<AppState>,
+    tenant: TenantCtx,
+    who: AdminIdentity,
+    clash: TenantClash,
+) -> Result<Json<Value>, ApiError> {
     let path = state.config_path.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -2317,7 +2341,10 @@ pub async fn reload_operators(
             .and_then(|ops| current.with_operators(&ops))
             .and_then(|new| {
                 // A token is never both a platform credential and a tenant's operator.
-                let taken = crate::tenancy::tenant_operators_in(&state, &new);
+                let taken = match clash {
+                    TenantClash::Refuse => crate::tenancy::tenant_operators_in(&state, &new),
+                    TenantClash::Ignore => Vec::new(),
+                };
                 if taken.is_empty() {
                     Ok(new)
                 } else {

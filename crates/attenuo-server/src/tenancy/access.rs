@@ -26,8 +26,8 @@
 //! records cannot both be written is not granted (`admin_action_not_audited`). When the
 //! tenant's record was written and the platform's was not, a `deny` with the same tool and the
 //! reason `admin_action_not_audited` follows in the tenant's chain; when both were written and
-//! the grant itself is refused (the node lost its term, or a reload changed, disabled or
-//! removed the tenant after it was checked), a `deny` follows in both chains. So
+//! the grant itself is refused (the node lost its term, or a tenants reload changed, disabled
+//! or removed the tenant after it was checked), a `deny` follows in both chains. So
 //! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
 //! be written is logged.
 //!
@@ -47,7 +47,6 @@ use time::format_description::well_known::Rfc3339;
 use crate::error::ApiError;
 use crate::operators::{AdminIdentity, ACCESS_LIFETIME};
 use crate::state::AppState;
-use crate::tenancy::spec::TenantSpec;
 
 /// The audit record's tool, in the tenant's chain and in the platform's.
 pub(crate) const TOOL: &str = "platform.access";
@@ -71,7 +70,8 @@ pub(crate) struct AccessBody {
 /// The characters a reason may not hold besides the controls, as inclusive ranges: every
 /// character of the general categories Cf (format), Zl (line separator) and Zp (paragraph
 /// separator) as of Unicode 15.1, and the characters that show nothing although they are not
-/// format characters (the combining grapheme joiner, the Hangul fillers, the variation
+/// format characters (the combining grapheme joiner, the Hangul fillers, the Khmer inherent
+/// vowels, the blank braille pattern, the object replacement character, the variation
 /// selectors).
 const INVISIBLE: &[(char, char)] = &[
     ('\u{00AD}', '\u{00AD}'),   // Cf: soft hyphen
@@ -83,17 +83,20 @@ const INVISIBLE: &[(char, char)] = &[
     ('\u{0890}', '\u{0891}'),   // Cf: Arabic pound and piastre marks above
     ('\u{08E2}', '\u{08E2}'),   // Cf: Arabic disputed end of ayah
     ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
+    ('\u{17B4}', '\u{17B5}'),   // Khmer inherent vowels
     ('\u{180B}', '\u{180F}'),   // Mongolian variation selectors and vowel separator (Cf)
     ('\u{200B}', '\u{200F}'),   // Cf: zero-width characters, direction marks
     ('\u{2028}', '\u{2029}'),   // Zl, Zp: line and paragraph separators
     ('\u{202A}', '\u{202E}'),   // Cf: embeddings, overrides
     ('\u{2060}', '\u{2064}'),   // Cf: word joiner, invisible operators
     ('\u{2066}', '\u{206F}'),   // Cf: isolates, deprecated format characters
+    ('\u{2800}', '\u{2800}'),   // blank braille pattern
     ('\u{3164}', '\u{3164}'),   // Hangul filler
     ('\u{FE00}', '\u{FE0F}'),   // variation selectors
     ('\u{FEFF}', '\u{FEFF}'),   // Cf: byte order mark
     ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
     ('\u{FFF9}', '\u{FFFB}'),   // Cf: interlinear annotation
+    ('\u{FFFC}', '\u{FFFC}'),   // object replacement character
     ('\u{110BD}', '\u{110BD}'), // Cf: Kaithi number sign
     ('\u{110CD}', '\u{110CD}'), // Cf: Kaithi number sign above
     ('\u{13430}', '\u{1343F}'), // Cf: Egyptian hieroglyph format controls
@@ -130,33 +133,34 @@ pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
     None
 }
 
-/// The tenant a path segment names for an access: any enabled tenant the registry routes, with
-/// the spec it is served with, or the default tenant by its name (no spec).
-fn tenant_of(
-    state: &AppState,
-    segment: &str,
-) -> Result<(TenantId, Option<Arc<TenantSpec>>), ApiError> {
+/// The tenant a path segment names for an access: any enabled tenant the registry routes, or
+/// the default tenant by its name; with the mark of its grants' ends
+/// ([`crate::operators::AccessGrants::ended_for`]), taken before the tenant is looked up.
+fn tenant_of(state: &AppState, segment: &str) -> Result<(TenantId, u64), ApiError> {
     if segment == crate::tenant::DEFAULT_TENANT {
-        return Ok((TenantId::default_tenant(), None));
+        let id = TenantId::default_tenant();
+        return Ok((id, state.admin_access.ended_for(segment)));
     }
     let id = TenantId::parse(segment).map_err(|_| crate::tenancy::routes::tenant_unknown())?;
+    let mark = state.admin_access.ended_for(id.as_str());
     match state.tenants().routable(&id) {
-        Some((spec, _)) => Ok((id, Some(spec))),
+        Some(_) => Ok((id, mark)),
         None => Err(crate::tenancy::routes::tenant_unknown()),
     }
 }
 
 /// The grant, through [`crate::cluster::Leadership::change_memory`]: only in the term that
-/// wrote the records, and only while `tenant` is served with `spec`, the spec the request
-/// was checked against (none for the default tenant). A tenants reload that changed, disabled
-/// or removed the tenant meanwhile, or a reload of the tenant's policies, is
-/// `404 tenant_unknown` and grants nothing. Both swap the tenants under `change_memory` too,
-/// so none falls between this check and the grant.
+/// wrote the records, only while the tenant is served, and only when the tenant's grants were
+/// not ended since the access checked it (`mark`): a tenants reload that loaded the tenant
+/// with other files, disabled or removed it meanwhile is `404 tenant_unknown` and grants
+/// nothing. A reload of the tenant's policies ends no grant, so it stops no access either.
+/// The tenants reload swaps the tenants and ends their grants under `change_memory` too, so
+/// none falls between this check and the grant.
 fn grant(
     s: &AppState,
     who: &AdminIdentity,
     tenant: &TenantId,
-    spec: Option<&Arc<TenantSpec>>,
+    mark: u64,
     until: time::OffsetDateTime,
     now: time::OffsetDateTime,
 ) -> Result<(), ApiError> {
@@ -177,17 +181,13 @@ fn grant(
         }
     }
     let granted = s.leadership.change_memory(|_| {
-        let served = spec.is_none_or(|spec| {
-            s.tenants()
-                .routable(tenant)
-                .is_some_and(|(now_spec, _)| Arc::ptr_eq(&now_spec, spec))
-        });
-        if !served {
+        if !tenant.is_default() && s.tenants().routable(tenant).is_none() {
             return None;
         }
         // The term served now is the request's: `change_memory` checked it.
         let term = s.leadership.serving();
-        Some(s.admin_access.grant(who, tenant, until, now, term))
+        s.admin_access
+            .grant_unless_ended(who, tenant, mark, until, now, term)
     })?;
     match granted {
         Some(true) => Ok(()),
@@ -209,8 +209,8 @@ fn grant(
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
-/// reload changed, disabled or removed before the grant (its records are followed by a `deny`
-/// in both chains); `400 invalid_request`
+/// tenants reload changed, disabled or removed before the grant (its records are followed by a
+/// `deny` in both chains); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written. None of them
 /// grants anything.
@@ -224,7 +224,7 @@ pub(crate) async fn grant_access(
         // Mounted only with tenancy on; fail closed anyway.
         return Err(ApiError::not_found("tenancy is not on"));
     }
-    let (tenant, spec) = tenant_of(&state, &segment)?;
+    let (tenant, mark) = tenant_of(&state, &segment)?;
     let parsed: AccessBody = crate::routes::parse_json(&body)?;
     let reason = parsed.reason;
     if let Some(problem) = reason_problem(&reason) {
@@ -295,7 +295,7 @@ pub(crate) async fn grant_access(
             // The grant changes what this node enforces: only in the term that wrote the
             // records, and only for the tenant as it was checked. Refused, both chains get
             // their `deny`.
-            if let Err(e) = grant(s, &who, &t, spec.as_ref(), until, now) {
+            if let Err(e) = grant(s, &who, &t, mark, until, now) {
                 follow_up(&t);
                 if !t.is_default() {
                     follow_up(&platform);
