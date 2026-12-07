@@ -227,6 +227,7 @@ pub(crate) async fn reload_tenants(
                 s.tenants().replace_keyring(c, Arc::clone(&keyring));
             })?;
             crate::state::install_chain_keys(s, &keyring, &before);
+            crate::tenancy::forget_unserved(s);
             if let Some(w) = in_force {
                 w.done();
             }

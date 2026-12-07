@@ -795,6 +795,7 @@ fn check_sections(
         c.check_server_names()?;
         c.check_ext_authz()?;
         c.check_upstream_credentials()?;
+        check_credential_headers(&c)?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;
@@ -826,6 +827,45 @@ fn check_sections(
         Ok(())
     };
     run().map_err(|e| format!("{e:#}"))
+}
+
+/// Header names a tenant's upstream credential may not use, beyond those no credential may use
+/// (`attenuo_proxy::credential::RESERVED_HEADERS`, `X-Attenuo-*`): the headers a proxy in front
+/// of a server states facts with. A tenant upstream may point at a host of the platform's (one
+/// of this server's own listeners is refused by the egress rule, another service is not), and
+/// a credential header is the one header a tenant chooses the value of, so it must not be one
+/// a listener there reads as the proxy's word: the forwarded client certificate headers this
+/// server reads ([`crate::forwarded::READ_HEADERS`]), `Forwarded`, `X-Real-IP`, every
+/// `X-Forwarded-*` and every `X-Envoy-*`.
+const TENANT_HEADERS_REFUSED: &[&str] = &["forwarded", "x-real-ip"];
+/// Prefixes of the header names of [`TENANT_HEADERS_REFUSED`].
+const TENANT_HEADER_PREFIXES_REFUSED: &[&str] = &["x-forwarded-", "x-envoy-"];
+
+/// Whether a tenant's upstream credential may not use the header `name`
+/// ([`TENANT_HEADERS_REFUSED`]).
+fn refused_tenant_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    crate::forwarded::READ_HEADERS.contains(&lower.as_str())
+        || TENANT_HEADERS_REFUSED.contains(&lower.as_str())
+        || TENANT_HEADER_PREFIXES_REFUSED
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
+/// The tenant-only rule on credential header names ([`TENANT_HEADERS_REFUSED`]).
+fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
+    for u in &c.upstreams {
+        if let Some(name) = u.credential.as_ref().and_then(|cr| cr.header.as_deref()) {
+            if refused_tenant_header(name) {
+                anyhow::bail!(
+                    "[[upstreams]] {:?}: a tenant's credential cannot use the header {name:?}, \
+                     which a proxy in front of a server uses to state facts about a request",
+                    u.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The files of the tenant of `spec` for a build of its state (plan PR 8,

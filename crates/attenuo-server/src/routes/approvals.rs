@@ -583,6 +583,7 @@ pub async fn user_get(
                 url: &state
                     .dpop
                     .expected_url_for(&headers, &tenant.path(&format!("/approvals/{id}"))),
+                tenant: tenant.id(),
             },
             now,
         )?;

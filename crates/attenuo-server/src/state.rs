@@ -771,6 +771,20 @@ impl AppState {
         self.install_tenancy(config, tenancy)
     }
 
+    /// Tests: [`AppState::with_tenancy_for_tests`], with the tenants' egress rule resolving
+    /// names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_tenancy_resolving_for_tests(
+        self,
+        config: &Config,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> anyhow::Result<Self> {
+        let tenancy = crate::tenancy::Tenancy::from_config(config)?
+            .context("the test config has no [tenancy] with enabled = true")?
+            .with_resolver_for_tests(resolver);
+        self.install_tenancy(config, tenancy)
+    }
+
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
     /// gets `[tenancy]`, at a real start ([`AppState::from_config`], once plan PR 13 accepts
     /// `enabled = true`) and in the tests alike. In order:

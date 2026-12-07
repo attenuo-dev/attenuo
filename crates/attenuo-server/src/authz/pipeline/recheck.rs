@@ -27,6 +27,9 @@ use uuid::Uuid;
 
 use super::{Pipeline, PipelineDecision};
 
+/// What stopped a call the lease re-check stopped, in its follow-up record's diagnostics.
+const LEASES_RECHECKED: &str = "the leases were checked again after that decision was recorded";
+
 impl Pipeline {
     /// The re-check of one decision, run by [`Pipeline::decide_with`] once the decision's
     /// records are written: `out` itself unless it is an allow whose record is in the log and
@@ -48,9 +51,15 @@ impl Pipeline {
         let at = now.saturating_add(elapsed);
         match self.check_leases(chain, at) {
             Ok(()) => out,
-            Err((reason, detail)) => {
-                self.stop_allowed(chain, call, out.decision_id, reason, detail, at)
-            }
+            Err((reason, detail)) => self.stop_allowed(
+                chain,
+                call,
+                out.decision_id,
+                reason,
+                LEASES_RECHECKED,
+                detail,
+                at,
+            ),
         }
     }
 
@@ -83,24 +92,57 @@ impl Pipeline {
         Err(allowed
             .iter()
             .map(|(call, allow)| {
-                self.stop_allowed(chain, call, *allow, reason, detail.clone(), now)
+                self.stop_allowed(
+                    chain,
+                    call,
+                    *allow,
+                    reason,
+                    LEASES_RECHECKED,
+                    detail.clone(),
+                    now,
+                )
             })
             .collect())
     }
 
-    /// Stop an allowed call whose chain the re-check found not live: append the follow-up
+    /// Stop every call of `allowed` (given with the decision id of its allow) for `reason`,
+    /// without a lease read: as [`Pipeline::recheck_allowed`] when the chain is not live, for
+    /// a reason found apart from the leases (a tenant's state that is no longer in force,
+    /// `tenant_changed`). `why` says in the follow-up record's diagnostics
+    /// what stopped them. Returns the decisions the calls are answered with, one per call, in
+    /// order.
+    pub fn stop_all_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> Vec<PipelineDecision> {
+        allowed
+            .iter()
+            .map(|(call, allow)| {
+                self.stop_allowed(chain, call, *allow, reason, why, Vec::new(), now)
+            })
+            .collect()
+    }
+
+    /// Stop an allowed call whose chain the re-check found not live (or that `why` says was
+    /// stopped for another reason): append the follow-up
     /// `decision` record (`deny`, `reason`, `decision_id` = `allow`), count it in
     /// `decisions_total`, and return the decision the caller is answered with, shaped as the
     /// first check's lease denial (no policy ids, no budget, usage or argument figures). Its
     /// `decision_id` is the follow-up's, which is not in the log when the append failed
     /// (`audit_seq` is then `None`, and `lease_recheck_unrecorded_total` counts it). Nothing
     /// is refunded or given back.
+    #[allow(clippy::too_many_arguments)]
     fn stop_allowed(
         &self,
         chain: &DelegationChain,
         call: &ToolCall,
         allow: Uuid,
         reason: &'static str,
+        why: &'static str,
         mut diagnostics: Vec<String>,
         now: OffsetDateTime,
     ) -> PipelineDecision {
@@ -109,8 +151,7 @@ impl Pipeline {
         record.decision_id = Some(allow);
         let decision_id = record.id;
         diagnostics.push(format!(
-            "allowed by decision {allow}, then stopped before it was forwarded: the leases \
-             were checked again after that decision was recorded"
+            "allowed by decision {allow}, then stopped before it was forwarded: {why}"
         ));
         let audit_seq = match self.metrics.time_audit_append(|| self.audit.append(record)) {
             Ok(entry) => {
@@ -122,7 +163,7 @@ impl Pipeline {
                     server = ?call.server,
                     tool = ?call.tool,
                     seq = entry.seq,
-                    "allowed call stopped: its leases were not live when checked again after its record was written"
+                    "allowed call stopped after its record was written, before it was forwarded"
                 );
                 Some(entry.seq)
             }

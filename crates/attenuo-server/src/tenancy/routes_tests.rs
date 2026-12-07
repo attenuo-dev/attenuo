@@ -186,6 +186,16 @@ fn mint_bound_root(
     t: &TenantState,
     cnf: Option<attenuo_token::dpop::Confirmation>,
 ) -> (String, LeaseId) {
+    mint_root_of(state, t, cnf, "https://idp.example")
+}
+
+/// [`mint_bound_root`], for `alice` of the IdP `user_issuer`.
+fn mint_root_of(
+    state: &AppState,
+    t: &TenantState,
+    cnf: Option<attenuo_token::dpop::Confirmation>,
+    user_issuer: &str,
+) -> (String, LeaseId) {
     let now = state.now();
     let keys = t.keys();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
@@ -198,7 +208,7 @@ fn mint_bound_root(
         .issue_root_with(
             OriginatingUser {
                 subject: "alice".into(),
-                issuer: "https://idp.example".into(),
+                issuer: user_issuer.into(),
                 authenticated_at: now,
                 attributes: Default::default(),
             },
@@ -346,6 +356,7 @@ fn no_route_paths(name: &str) -> Vec<String> {
         format!("/.well-known/oauth-protected-resource/t/{name}/mcp/github"),
         format!("/.well-known/oauth-authorization-server/t/{name}"),
         format!("/t/{name}/mcp/github"),
+        format!("/t/{name}/ext-authz/v1/mcp/github"),
         format!("/t/{name}/anything/else"),
     ]
 }
@@ -424,6 +435,8 @@ async fn a_tenant_without_routes_is_tenant_unknown_on_every_route_with_the_same_
         ("PUT", "approvals/some-id"),
         ("POST", ".well-known/jwks.json"),
         ("PUT", "anything/else"),
+        ("PUT", "mcp/github"),
+        ("PATCH", "ext-authz/v1/mcp/github"),
         ("PATCH", ""),
     ] {
         let mut reference: Option<(StatusCode, Option<String>, Vec<u8>)> = None;
@@ -1651,7 +1664,8 @@ async fn the_token_rate_limit_is_kept_per_tenant_and_agent() {
 
 /// A path under a tenant's prefix that is not one of its routes is a plain `404` with an empty
 /// body, as any unknown path, even where the handlers' router has a route for the rest of it:
-/// `/t/alpha/.well-known/oauth-authorization-server` is not the tenant's metadata.
+/// `/t/alpha/.well-known/oauth-authorization-server` is not the tenant's metadata, and a path
+/// below a tenant's MCP endpoint is not its MCP endpoint.
 #[tokio::test]
 async fn a_catch_all_path_of_a_tenant_serves_nothing() {
     let f = Fixture::new();
@@ -1662,7 +1676,12 @@ async fn a_catch_all_path_of_a_tenant_serves_nothing() {
         "/t/alpha/.well-known/oauth-protected-resource",
         "/t/alpha/.well-known/oauth-protected-resource/mcp/github",
         "/t/alpha/.well-known/authzen-configuration",
-        "/t/alpha/mcp/github",
+        // The MCP proxy serves `/t/alpha/mcp/{server}` only, as the default tenant's serves
+        // `/mcp/{server}` only.
+        "/t/alpha/mcp",
+        "/t/alpha/mcp/github/more",
+        "/t/alpha/ext-authz/v1/mcp",
+        "/t/alpha/ext-authz/v1/mcp/github/more",
         "/t/alpha",
         "/t/alpha/",
         "/t/alpha/anything/else",
@@ -2125,3 +2144,6 @@ async fn every_file_a_build_reads_is_the_checked_one() {
     // did not come over its TLS listener, as one made in a test does not.)
     drop(app);
 }
+
+#[path = "proxy_tests.rs"]
+mod proxy_tests;

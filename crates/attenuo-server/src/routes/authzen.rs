@@ -675,7 +675,7 @@ fn search_actions(
     // candidate is evaluated. A search over it writes no record; this bounds how fast a run
     // can try arguments, and the record of each answered search shows that it did (SR-117).
     if let Some(run) = attenuo_core::chain_id_of(&a.chain) {
-        state.limits.admit_search(&run)?;
+        state.limits.admit_search(tenant.id(), &run)?;
     }
     if a.req
         .context
@@ -1180,6 +1180,7 @@ fn bearer_auth(
             cert: cert.map(ClientCertificate::sha256),
             method: "POST",
             url: &state.dpop.expected_url_for(headers, &tenant.path(path)),
+            tenant: tenant.id(),
         },
         now,
     )?;

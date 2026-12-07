@@ -18,8 +18,9 @@
 //! the caps in force, its digest and whether it is enabled; and its keys (PR 7). Its routes on
 //! the main listener, under `/t/{tenant}/` (`routes`, PR 8), are served from a
 //! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). It has no
-//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), no notifiers or export
-//! sinks (PR 12), and no MCP proxy or gateway route (the follow-up of PR 8).
+//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), and no notifiers or
+//! export sinks (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
+//! with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
@@ -33,6 +34,7 @@ pub mod key_reload;
 pub mod keys;
 pub mod paths;
 pub(crate) mod policy_reload;
+pub(crate) mod proxy;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -114,7 +116,8 @@ impl Tenancy {
         };
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
-            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
+            .with_own_listeners(egress::OwnListeners::of(config));
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
@@ -145,6 +148,16 @@ impl Tenancy {
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
+    }
+
+    /// Tests: `self`, with the egress rule resolving names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_resolver_for_tests(
+        mut self,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Self {
+        self.egress = egress::Egress::with_resolver(self.egress.allow().clone(), resolver);
+        self
     }
 
     /// Where the tenants' keys are.
@@ -385,6 +398,17 @@ impl Changes {
     pub fn complete(&self) -> bool {
         self.refused.is_empty()
     }
+}
+
+/// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
+/// tenants in force no longer serve (removed or disabled), after that set changed; a replay
+/// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
+/// A tenant still served keeps them, rebuilt or not, so a reload resets no count.
+pub(crate) fn forget_unserved(state: &crate::state::AppState) {
+    let others = state.tenants().others();
+    let served = |name: &str| others.entries.get(name).is_some_and(TenantEntry::enabled);
+    state.limits.retain_tenants(&served);
+    state.dpop.drop_replay_parts_except(&served, state.now());
 }
 
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,

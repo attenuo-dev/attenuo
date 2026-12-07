@@ -225,6 +225,14 @@ mod tests {
         ("discovery.rs", 0, ""),
         ("authz/pipeline.rs", 0, ""),
         ("tenant.rs", 0, ""),
+        // The MCP proxy of a tenant's state (plan PR 8), built with it.
+        ("tenancy/proxy.rs", 0, ""),
+        ("authz/authorizer.rs", 0, ""),
+        ("cert_binding.rs", 0, ""),
+        ("../../attenuo-proxy/src/proxy.rs", 0, ""),
+        ("../../attenuo-proxy/src/proxy/ext_authz.rs", 0, ""),
+        ("../../attenuo-proxy/src/config.rs", 0, ""),
+        ("../../attenuo-proxy/src/credential.rs", 0, ""),
     ];
 
     /// No module a tenant's build reaches reads a file but through the checked readers, except

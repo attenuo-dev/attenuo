@@ -23,6 +23,13 @@
 //! non-public address only through a listed range. `localhost` and names under `.localhost`
 //! always need a listed range.
 //!
+//! **The server's own listeners** ([`OwnListeners`]) are refused at both checks whatever the
+//! list says: a literal address or a loopback name with a listener's port at load, and a
+//! connection whose peer is a listener at connect ([`OwnListenerLayer`], which sees the
+//! address actually connected, so a listed name that resolves to one is caught too). A
+//! listener on the unspecified address is reached by every address of this host. Over TLS
+//! the handshake has run when the connection is dropped; no request is written.
+//!
 //! The default tenant is not subject to any of this: its config is the platform's.
 //!
 //! **Where it is used.** No client of a tenant other than the default is built yet: those
@@ -38,11 +45,71 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 /// Longest host name.
 const MAX_NAME: usize = 253;
 
-/// A parsed `[tenancy] egress_allow`.
+/// A parsed `[tenancy] egress_allow`, with the server's own listeners, which no tenant URL
+/// may reach whatever the list says ([`OwnListeners`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressAllow {
     names: Vec<NamePattern>,
     ranges: Vec<Cidr>,
+    own: OwnListeners,
+}
+
+/// The socket addresses this server listens on (`[server] listen`,
+/// `[server.forwarded_client_cert] listen`, `[admin] listen`, and the metrics and console
+/// listeners when they are on). A tenant's URL may not lead to one: a tenant upstream there
+/// would send the platform a request with a header of the tenant's choosing from the
+/// platform's own host. A listener on port 0 is left out (its port is chosen at bind).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnListeners(Vec<SocketAddr>);
+
+impl OwnListeners {
+    /// The listeners at `addrs`.
+    pub fn new(addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        Self(
+            addrs
+                .into_iter()
+                .filter(|a| a.port() != 0)
+                .map(|a| SocketAddr::new(canonical_ip(a.ip()), a.port()))
+                .collect(),
+        )
+    }
+
+    /// The listeners `config` binds.
+    pub fn of(config: &crate::config::Config) -> Self {
+        let mut addrs = vec![config.server.listen];
+        if let Some(fwd) = &config.server.forwarded_client_cert {
+            addrs.push(fwd.listen);
+        }
+        if let Some(admin) = config.admin.listen {
+            addrs.push(admin);
+        }
+        if config.metrics.enabled {
+            addrs.push(config.metrics.listen);
+        }
+        if config.admin_ui.enabled {
+            addrs.push(config.admin_ui.listen);
+        }
+        Self::new(addrs)
+    }
+
+    /// Whether a connection to `to` reaches one of the listeners: the same address and port;
+    /// a listener on the unspecified address (`0.0.0.0` or `::`) and an address of this host
+    /// (loopback, or one a socket can be bound to here) with its port; or the unspecified
+    /// address itself with the port of any listener (a connection to it goes to this host).
+    pub fn reached_by(&self, to: SocketAddr) -> bool {
+        let ip = canonical_ip(to.ip());
+        self.0.iter().any(|l| {
+            l.port() == to.port()
+                && (l.ip() == ip
+                    || ip.is_unspecified()
+                    || (l.ip().is_unspecified() && is_this_host(ip)))
+        })
+    }
+}
+
+/// Whether `ip` is an address of this host: loopback, or one a socket can be bound to.
+fn is_this_host(ip: IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +285,7 @@ impl EgressAllow {
         let mut out = Self {
             names: Vec::new(),
             ranges: Vec::new(),
+            own: OwnListeners::default(),
         };
         for raw in entries {
             let entry = raw.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -242,6 +310,18 @@ impl EgressAllow {
         Ok(out)
     }
 
+    /// The list, refusing also every URL that reaches one of `own`, the server's listeners.
+    #[must_use]
+    pub fn with_own_listeners(mut self, own: OwnListeners) -> Self {
+        self.own = own;
+        self
+    }
+
+    /// The server's own listeners, which no tenant URL may reach.
+    pub fn own_listeners(&self) -> &OwnListeners {
+        &self.own
+    }
+
     /// Whether the list allows the host name `name` (compared in lower case, without a
     /// trailing dot).
     pub fn allows_name(&self, name: &str) -> bool {
@@ -260,7 +340,9 @@ impl EgressAllow {
     /// The load-time check of one URL a tenant file names: it parses, is `http` or `https`,
     /// and its host is a name the list allows or a literal IP inside a range. `localhost` (and
     /// names under `.localhost`) must have both loopback addresses' ranges, `127.0.0.1` at
-    /// least.
+    /// least. A literal address or a loopback name with the port of one of the server's own
+    /// listeners that it reaches ([`OwnListeners::reached_by`]) is refused whatever the list
+    /// says; a name that resolves to one is refused at connect.
     ///
     /// # Errors
     ///
@@ -281,16 +363,25 @@ impl EgressAllow {
         let Some(host) = url.host_str() else {
             return Err("it has no host".into());
         };
+        let port = url.port_or_known_default().unwrap_or(0);
         if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
             let ip: IpAddr = v6
                 .parse()
                 .map_err(|_| "its host is not a valid IPv6 address".to_owned())?;
+            self.check_own(ip, port)?;
             return self.check_literal(ip);
         }
         if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            self.check_own(IpAddr::V4(ip), port)?;
             return self.check_literal(IpAddr::V4(ip));
         }
         if is_localhost(host) {
+            for ip in [
+                IpAddr::from([127, 0, 0, 1]),
+                IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1]),
+            ] {
+                self.check_own(ip, port)?;
+            }
             return if self.allows_address(IpAddr::from([127, 0, 0, 1])) {
                 Ok(())
             } else {
@@ -306,6 +397,17 @@ impl EgressAllow {
             Err(format!(
                 "its host `{host}` is not in [tenancy] egress_allow"
             ))
+        }
+    }
+
+    /// `Err` when `ip` and `port` reach one of the server's own listeners.
+    fn check_own(&self, ip: IpAddr, port: u16) -> Result<(), String> {
+        if self.own.reached_by(SocketAddr::new(ip, port)) {
+            Err(format!(
+                "its address {ip} port {port} is one of this server's own listeners"
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -424,10 +526,13 @@ impl Egress {
     }
 
     /// `builder` as a tenant client: names resolved through [`EgressResolver`], no redirect
-    /// followed (a redirect would lead to a URL no load-time check saw), and no proxy from the
-    /// environment (the resolver would check the proxy's name instead of the target's). The
-    /// caller adds no `resolve_to_addrs` override after this (it would skip the resolver), and
-    /// calls [`check_target`](Self::check_target) before each request.
+    /// followed (a redirect would lead to a URL no load-time check saw), no proxy from the
+    /// environment (the resolver would check the proxy's name instead of the target's), and
+    /// every new connection checked once it is made: one whose peer is one of the server's
+    /// own listeners ([`OwnListeners`]), or whose peer is not known, is dropped before
+    /// anything is sent on it ([`OwnListenerLayer`]). The caller adds no `resolve_to_addrs`
+    /// override after this (it would skip the resolver), and calls
+    /// [`check_target`](Self::check_target) before each request.
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         builder
             .dns_resolver(Arc::new(EgressResolver::new(
@@ -436,6 +541,9 @@ impl Egress {
             )))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .connector_layer(OwnListenerLayer {
+                own: Arc::new(self.allow.own.clone()),
+            })
     }
 
     /// The connect-time check of a request's URL that no resolver sees: a literal IP host must
@@ -452,6 +560,82 @@ impl Egress {
             return Err(EgressRefused("not an http or https URL".into()));
         }
         self.allow.check_host(url).map_err(EgressRefused)
+    }
+}
+
+/// The connect-time check of [`Egress::apply`]: a layer over a tenant client's connector that
+/// drops a new connection whose peer is one of the server's own listeners, or whose peer
+/// address the connection does not report, before the request is written. It sees the address
+/// actually connected, so a listed name that resolves to a listener, and a literal address,
+/// are both caught.
+#[derive(Debug, Clone)]
+pub struct OwnListenerLayer {
+    own: Arc<OwnListeners>,
+}
+
+impl<S> tower::Layer<S> for OwnListenerLayer {
+    type Service = OwnListenerCheck<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        OwnListenerCheck {
+            inner,
+            own: Arc::clone(&self.own),
+        }
+    }
+}
+
+/// The service of [`OwnListenerLayer`].
+#[derive(Debug, Clone)]
+pub struct OwnListenerCheck<S> {
+    inner: S,
+    own: Arc<OwnListeners>,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl<S, R> tower::Service<R> for OwnListenerCheck<S>
+where
+    S: tower::Service<R, Error = BoxError>,
+    S::Response: hyper_util::client::legacy::connect::Connection + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<S::Response, BoxError>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: R) -> Self::Future {
+        let own = Arc::clone(&self.own);
+        let connecting = self.inner.call(req);
+        Box::pin(async move {
+            let conn = connecting.await?;
+            let mut extras = axum::http::Extensions::new();
+            hyper_util::client::legacy::connect::Connection::connected(&conn)
+                .get_extras(&mut extras);
+            let peer = extras
+                .get::<hyper_util::client::legacy::connect::HttpInfo>()
+                .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
+            match peer {
+                Some(peer) if !own.reached_by(peer) => Ok(conn),
+                Some(peer) => Err(EgressRefused(format!(
+                    "the address {} port {} is one of this server's own listeners",
+                    peer.ip(),
+                    peer.port()
+                ))
+                .into()),
+                None => Err(EgressRefused(
+                    "the connection does not report its peer address".into(),
+                )
+                .into()),
+            }
+        })
     }
 }
 
@@ -815,6 +999,118 @@ mod tests {
         let url = reqwest::Url::parse("http://other.test/").unwrap();
         assert!(e.check_target(&url).is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Which connections reach a listener: its own address and port; for a listener on the
+    /// unspecified address, any address of this host with its port; the unspecified address
+    /// with any listener's port. Not another port, another host's address, or a listener on
+    /// port 0.
+    #[test]
+    fn own_listeners_are_reached_by_their_address_or_a_local_one() {
+        let own = OwnListeners::new([
+            "127.0.0.1:8080".parse().unwrap(),
+            "0.0.0.0:9102".parse().unwrap(),
+            "[::]:9103".parse().unwrap(),
+            "[::1]:9104".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        ]);
+        let reached = |a: &str| own.reached_by(a.parse().unwrap());
+        for a in [
+            "127.0.0.1:8080",
+            "[::ffff:127.0.0.1]:8080",
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "127.0.0.1:9102",
+            "127.0.0.9:9102",
+            "[::1]:9103",
+            "127.0.0.1:9103",
+            "[::1]:9104",
+        ] {
+            assert!(reached(a), "{a}");
+        }
+        for a in [
+            "127.0.0.1:8081",
+            "127.0.0.2:8080",
+            "8.8.8.8:9102",
+            "192.0.2.1:9103",
+            "127.0.0.1:9104",
+            "127.0.0.1:0",
+        ] {
+            assert!(!reached(a), "{a}");
+        }
+        let a = allow(&["127.0.0.0/8", "::1/128"]).with_own_listeners(own);
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080/",
+            "http://localhost:9104/",
+            "http://[::1]:9103/",
+        ] {
+            let e = a.check_url(url).unwrap_err();
+            assert!(e.contains("own listeners"), "{url}: {e}");
+        }
+        a.check_url("http://127.0.0.1:8081/").unwrap();
+        // The port of a URL without one is its scheme's.
+        let a = allow(&["127.0.0.0/8"])
+            .with_own_listeners(OwnListeners::new(["127.0.0.1:80".parse().unwrap()]));
+        assert!(a.check_url("http://127.0.0.1/").is_err());
+        a.check_url("https://127.0.0.1/").unwrap();
+    }
+
+    /// A listed name that resolves to one of the server's own listeners is refused at
+    /// connect, before anything is written on the connection; a literal one is refused by
+    /// `check_target`; the same name at another port is reached.
+    #[tokio::test]
+    async fn a_name_that_resolves_to_an_own_listener_is_refused_at_connect() {
+        // A listener that reports how many bytes its first connection received.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (sent, received) = tokio::sync::oneshot::channel::<usize>();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf).await;
+                let _ = sent.send(buf.len());
+            }
+        });
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let own = OwnListeners::new([SocketAddr::new(loopback, port)]);
+        let e = Egress::with_resolver(
+            allow(&["ok.test", "127.0.0.0/8"]).with_own_listeners(own),
+            Arc::new(Table(
+                HashMap::from([("ok.test".to_owned(), vec![loopback])]),
+                AtomicUsize::new(0),
+            )),
+        );
+        let url = format!("http://ok.test:{port}/");
+        // The name passes the load-time check: it resolves only at connect.
+        e.allow().check_url(&url).unwrap();
+        // Bounded: were the connection kept, the listener would wait for the end of the
+        // request and the client for an answer.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client(&e).get(&url).send(),
+        )
+        .await
+        .expect("the connection was dropped at once")
+        .unwrap_err();
+        let chain = crate::idp::jwks::error_chain(&err);
+        assert!(chain.contains("own listeners"), "{chain}");
+        let literal = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        assert!(e.check_target(&literal).is_err());
+        // The connection was made and dropped with nothing written on it.
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), received)
+            .await
+            .expect("the connection ended")
+            .unwrap();
+        assert_eq!(bytes, 0, "nothing was sent to the listener");
+        let (other, other_hits) = listener(OK).await;
+        let r = client(&e)
+            .get(format!("http://ok.test:{other}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
     }
 
     /// A redirect is never followed, so it cannot lead out of the list: the client gets the

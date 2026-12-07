@@ -124,6 +124,8 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `Verifier::verify` refuses a token bound to resources: use `verify_for` or the named opt-out `verify_ignoring_resources`.
 - Resource fields on `Claims`, `IssueOptions`, `IssuedToken`, `ExchangeRequest`, `ProxyConfig` and `Authenticated`, new `TokenError` and `AuthError` variants, and `TokenSection::resource_indicators`.
 - `UpstreamConfig::credential`, `ProxyConfig::credentials`, `ToolCall::upstream_credential` and `DecisionRecord::upstream_credential`.
+- `ProxyConfig::upstream_client`: set it to `None` where a `ProxyConfig` is built literally.
+- `ServerAuthorizer::new` takes the tenant's id as a third argument, and `Dpop::verify`, `check_presented`, `bind_new` and `bind_exchange` take it before `now`: pass `TenantId::default_tenant()` where there is one tenant.
 - `NameError::DotSegment`.
 - `ReplayStore::is_used` (required).
 - `Confirmation` is an enum; new certificate-binding fields and the `AuthError::CertificateBinding` variant.

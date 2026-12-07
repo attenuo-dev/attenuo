@@ -292,6 +292,7 @@ impl InForce {
             Some(replaced) => crate::state::install_chain_keys(state, &self.keyring, &replaced),
             None => crate::state::install_chain_keys(state, &taken, &self.keyring),
         }
+        crate::tenancy::forget_unserved(state);
         if put_back.is_some() {
             tracing::warn!(
                 "takeover reload refused: every file set in memory is as it was before it"
