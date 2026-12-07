@@ -76,6 +76,9 @@ const FULL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// `error_description` of a shed request.
 pub(crate) const OVERLOADED: &str = "overloaded";
+
+/// The detail of an `overloaded` answer: it names no tenant and no count.
+pub(crate) const OVERLOADED_DETAIL: &str = "the server is handling too many requests; retry later";
 /// `error_description` of a request over a deadline.
 pub(crate) const REQUEST_TIMEOUT: &str = "request_timeout";
 /// `error` and `error_description` of a rate-limited request.
@@ -862,11 +865,7 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
 /// The answer of a request the in-flight cap refuses: the same for a tenant's share and the
 /// global cap, so it tells nothing of who else is running.
 fn overloaded(req: &Request) -> Response {
-    unavailable(
-        is_mcp_route(req),
-        OVERLOADED,
-        "the server is handling too many requests; retry later",
-    )
+    unavailable(is_mcp_route(req), OVERLOADED, OVERLOADED_DETAIL)
 }
 
 /// Whether `req` is an admin route: `/admin/*`, or a tenant's `/t/{tenant}/admin/*` (plan
