@@ -11,8 +11,9 @@ use attenuo_core::{
 };
 use attenuo_policy::testing::TestFile;
 use attenuo_policy::{
-    is_platform_id, ArgType, Guard, ListScreen, PolicyEngine, PolicyEngineBuilder, PolicyError,
-    ToolAttrs, ToolCatalog, HIDE_POLICY, PLATFORM_POLICY_PREFIX,
+    is_platform_id, tenant_policy_id_problem, ArgType, Guard, ListScreen, PolicyEngine,
+    PolicyEngineBuilder, PolicyError, ToolAttrs, ToolCatalog, HIDE_POLICY, PLATFORM_POLICY_PREFIX,
+    POLICY_SOURCE_PLATFORM,
 };
 use serde_json::json;
 use time::macros::datetime;
@@ -309,6 +310,105 @@ fn a_tenant_set_may_not_name_a_guard_policy() {
     assert!(is_platform_id("PLATFORM:x"));
     assert!(!is_platform_id("platformx"));
     assert!(!is_platform_id("my_platform:x"));
+}
+
+/// An id that reads as a guard id but is not one by its bytes is refused too, with tenancy on:
+/// a zero-width space or a byte order mark before it, a Cyrillic `а` in it, a full-width
+/// colon. With tenancy on a tenant's ids are printable ASCII with no space at either end, so
+/// none of them passes; tenancy off, they load as before.
+#[test]
+fn a_tenant_set_may_not_use_a_look_alike_of_a_guard_id() {
+    for id in [
+        "\u{200b}platform:no_delete",
+        "\u{feff}platform:no_delete",
+        "pl\u{0430}tform:no_delete",
+        "platform\u{ff1a}no_delete",
+        "tab\tinside",
+        "trailing ",
+    ] {
+        let text = format!(r#"@id("{id}") permit(principal, action, resource);"#);
+        let refused = PolicyEngineBuilder::new()
+            .with_catalog(catalog())
+            .with_policies_str(&text)
+            .with_platform_ids_reserved(true)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(refused, PolicyError::Parse(_)),
+            "{id:?}: {refused}"
+        );
+        assert!(tenant_policy_id_problem(id).is_some(), "{id:?}");
+        let reserving = engine(PERMIT_ALL, Some(guard(NO_DELETE)));
+        assert!(reserving.with_policies_reloaded(&text).is_err(), "{id:?}");
+        // Tenancy off: unchanged.
+        assert!(!engine(&text, None).platform_ids_reserved());
+    }
+    for id in ["own", "no-push", "a b", "x.y/z:1", "policy0"] {
+        assert_eq!(tenant_policy_id_problem(id), None, "{id:?}");
+    }
+}
+
+/// The guard's provenance is its own field: `policy_source` is `"platform"` on a deny of the
+/// guard (a forbid or an error), in the outcome and in the AuthZEN context, and absent on every
+/// other outcome, a tenant's own deny with an id that starts with `platform` included.
+#[test]
+fn only_a_guard_deny_carries_the_platform_source() {
+    let tenant = r#"@id("tenant_permits_all") permit(principal, action, resource);
+        @id("platformish") forbid(principal, action == Action::"bank/pay", resource);"#;
+    let guarded = engine(tenant, Some(guard(NO_DELETE)));
+    let delete = call("github", "delete_repo", json!({"repo": "acme/api"}));
+    let out = guarded.authorize(&chain(), &delete, now());
+    assert_eq!(out.policy_source.as_deref(), Some(POLICY_SOURCE_PLATFORM));
+    assert!(out.by_platform_guard());
+    let wire = serde_json::to_value(attenuo_policy::authzen::from_outcome(&out)).unwrap();
+    assert_eq!(wire["context"]["policy_source"], "platform", "{wire}");
+    for c in [
+        call("github", "read_file", json!({"path": "README.md"})),
+        call("bank", "pay", json!({"amount": 5})),
+        call("github", "nowhere", json!({})),
+    ] {
+        let out = guarded.authorize(&chain(), &c, now());
+        assert_eq!(out.policy_source, None, "{}: {out:?}", c.tool);
+        let wire = serde_json::to_value(attenuo_policy::authzen::from_outcome(&out)).unwrap();
+        assert!(wire["context"].get("policy_source").is_none(), "{wire}");
+    }
+    // A guard error is the guard's too.
+    let overflow = guard(
+        r#"@id("big") forbid(principal, action, resource)
+           when { context.input has amount && context.input.amount + 9223372036854775807 > 0 };"#,
+    );
+    let out = engine(PERMIT_ALL, Some(overflow)).authorize(
+        &chain(),
+        &call("bank", "pay", json!({"amount": 5})),
+        now(),
+    );
+    assert_eq!(out.reason, "policy_error");
+    assert!(out.by_platform_guard());
+    // Without a guard nothing has it.
+    let plain = engine(tenant, None);
+    for c in [delete, call("bank", "pay", json!({"amount": 5}))] {
+        assert_eq!(plain.authorize(&chain(), &c, now()).policy_source, None);
+    }
+}
+
+/// A tenant policy that raises an error next to a guard forbid that applies: the answer is the
+/// guard's `policy_deny`, with the guard's ids only, and not the tenant's `policy_error`. The
+/// guard decides first, so nothing of the tenant's set is in the outcome.
+#[test]
+fn a_guard_forbid_wins_over_a_tenant_policy_that_errors() {
+    let tenant = r#"@id("tenant_permits_all") permit(principal, action, resource);
+        @id("tenant_overflows") forbid(principal, action, resource)
+           when { context.input has repo && 9223372036854775807 + 1 > 0 };"#;
+    let delete = call("github", "delete_repo", json!({"repo": "acme/api"}));
+    let plain = engine(tenant, None);
+    let out = plain.authorize(&chain(), &delete, now());
+    assert_eq!(out.reason, "policy_error", "{out:?}");
+    let guarded = engine(tenant, Some(guard(NO_DELETE)));
+    let out = guarded.authorize(&chain(), &delete, now());
+    assert_eq!(out.reason, "policy_deny", "{out:?}");
+    assert_eq!(out.policy_ids, ["platform:no_delete"]);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert!(out.by_platform_guard());
 }
 
 /// What the guard reads is computed for the call as if a tenant policy read it: run usage,

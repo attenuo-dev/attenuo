@@ -72,6 +72,9 @@ pub struct PipelineDecision {
     /// Ids of the Cedar policies that determined the decision. Empty for a capability denial, a
     /// default deny, or a call refused before the policy ran (a lease or approval-token problem).
     pub policy_ids: Vec<String>,
+    /// `Some("platform")` when the platform guard denied the call (ADR-0039 section 5,
+    /// `attenuo_policy::Outcome::policy_source`), as the record says; `None` otherwise.
+    pub policy_source: Option<String>,
     /// Human-readable details for the record: policy evaluation errors and lease, label, usage
     /// and approval problems.
     pub diagnostics: Vec<String>,
@@ -685,6 +688,8 @@ impl Pipeline {
             .is_ok()
             .then(|| self.run_guard(engine, chain, call))
             .flatten();
+        // Who decided, when the platform guard did: set only from the policy's outcome.
+        let mut policy_source: Option<String> = None;
         let (mut decision, mut reason, mut policy_ids, mut diagnostics) = match leases {
             Err((reason, detail)) => (Decision::Deny, reason.to_string(), Vec::new(), detail),
             Ok(()) => {
@@ -757,6 +762,7 @@ impl Pipeline {
                         diagnostics.extend(run.error);
                         diagnostics.extend(args.error);
                         diagnostics.extend(budget.usage_error.clone());
+                        policy_source = o.policy_source;
                         (o.decision, o.reason, o.policy_ids, diagnostics)
                     }
                 }
@@ -831,6 +837,7 @@ impl Pipeline {
                         REASON_BUDGET_EXHAUSTED.to_string(),
                         Vec::new(),
                     );
+                    policy_source = None;
                 }
                 Err(e) if budget.charges.iter().all(|c| c.usage) => {
                     // Only run usage: it is a policy input, not a limit, so the decision
@@ -844,6 +851,7 @@ impl Pipeline {
                     diagnostics.push(format!("budget counters could not be charged: {e}"));
                     (decision, reason, policy_ids) =
                         (Decision::Deny, REASON_BUDGET_ERROR.to_string(), Vec::new());
+                    policy_source = None;
                 }
             }
         }
@@ -891,6 +899,7 @@ impl Pipeline {
             DecisionRecord::new(now, decision, reason, chain, call, policy_ids.clone())
                 .with_labels(record_labels.clone());
         record.id = decision_id;
+        record.policy_source.clone_from(&policy_source);
         let approval_by_token = consumed_approval.is_some() && ctx.approval_token.is_some();
         if let Some((id, by)) = &consumed_approval {
             let mut info = ApprovalInfo::new(*id);
@@ -1014,6 +1023,7 @@ impl Pipeline {
                     decision_id,
                     audit_seq: Some(entry.seq),
                     policy_ids: record.policy_ids,
+                    policy_source: record.policy_source,
                     diagnostics,
                     approval,
                     declined,
@@ -1058,6 +1068,7 @@ impl Pipeline {
                     decision_id,
                     audit_seq: None,
                     policy_ids: Vec::new(),
+                    policy_source: None,
                     diagnostics,
                     approval: None,
                     declined: None,

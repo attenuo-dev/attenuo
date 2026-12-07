@@ -150,6 +150,7 @@ impl Pipeline {
             decision_id,
             audit_seq,
             policy_ids: Vec::new(),
+            policy_source: None,
             diagnostics,
             approval: None,
             declined: None,

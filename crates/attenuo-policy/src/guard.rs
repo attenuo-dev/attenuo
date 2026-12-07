@@ -36,6 +36,11 @@ use crate::{PolicyError, Reads, OBLIGATION_ANNOTATION};
 /// The prefix of every policy id of the platform guard, in decisions and audit records.
 pub const PLATFORM_POLICY_PREFIX: &str = "platform:";
 
+/// The [`crate::Outcome::policy_source`] of a decision the platform guard made: set only when
+/// a guard forbid applied or a guard policy raised an error, never from a policy id. A reader
+/// tells a guard deny from a tenant's by this field, not by the ids' prefix.
+pub const POLICY_SOURCE_PLATFORM: &str = "platform";
+
 /// Whether `id` is a policy id only the platform guard may use: it starts with
 /// [`PLATFORM_POLICY_PREFIX`], ignoring leading white space and the case of its letters, so a
 /// tenant cannot write `Platform:x` or ` platform:x` to pass for a guard policy in a record
@@ -44,6 +49,41 @@ pub fn is_platform_id(id: &str) -> bool {
     id.trim_start()
         .to_lowercase()
         .starts_with(PLATFORM_POLICY_PREFIX)
+}
+
+/// Why `id` may not name a policy or template of a tenant's set with tenancy on, `None` when
+/// it may. Two rules, both only for an engine that reserves the guard's ids
+/// ([`crate::PolicyEngineBuilder::with_platform_ids_reserved`]):
+///
+/// - it is not one only the guard may use ([`is_platform_id`]);
+/// - it is printable ASCII (`U+0020` to `U+007E`) with no space at either end. So no control,
+///   format or separator character (a zero-width space, a byte order mark), no letter of
+///   another script that looks like a Latin one, and no full-width colon can make an id that
+///   reads as `platform:...` in a record but is not refused by the prefix check. ASCII is
+///   unchanged by Unicode normalization (NFKC) and its case folding is the ASCII one, so the
+///   prefix check above sees every id as a reader does.
+pub fn tenant_policy_id_problem(id: &str) -> Option<String> {
+    if is_platform_id(id) {
+        return Some(format!(
+            "policy id `{id}` is reserved: an id that starts with `{PLATFORM_POLICY_PREFIX}` \
+             names a policy of the platform guard, and a tenant's policies may not use it"
+        ));
+    }
+    if !id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Some(format!(
+            "policy id `{}` is not printable ASCII: with tenancy on a tenant's policy ids are \
+             printable ASCII (U+0020 to U+007E), so that none can pass for a platform guard \
+             policy in a record",
+            id.escape_default()
+        ));
+    }
+    if id.starts_with(' ') || id.ends_with(' ') {
+        return Some(format!(
+            "policy id `{id}` starts or ends with a space: with tenancy on a tenant's policy \
+             ids may not"
+        ));
+    }
+    None
 }
 
 /// A parsed platform guard: `forbid` policies only, renamed with [`PLATFORM_POLICY_PREFIX`].

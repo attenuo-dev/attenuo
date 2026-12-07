@@ -1678,6 +1678,11 @@ pub(crate) enum PolicyCmd {
         /// and hierarchy.
         #[arg(long, value_name = "PATH")]
         schema_file: Option<std::path::PathBuf>,
+        /// Lint the file as a tenant's policy file with tenancy on: a policy id that starts
+        /// with `platform:` (the platform guard's), or that is not printable ASCII or has a
+        /// space at either end, is an error, as a reload there refuses it.
+        #[arg(long)]
+        tenancy: bool,
         /// Also print the generated schema the policy was validated against.
         #[arg(long)]
         schema: bool,

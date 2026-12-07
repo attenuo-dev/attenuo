@@ -171,6 +171,12 @@ pub struct DecisionRecord {
     /// Identifiers of the policies that determined the decision, if the engine reports them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_ids: Vec<String>,
+    /// Who decided, when it was not the tenant's own policy set: `"platform"` on a decision the
+    /// platform guard denied (ADR-0039 section 5), set only by the guard's evaluation, so a
+    /// reader never has to trust the `platform:` prefix of an id. Absent on every other record,
+    /// which keeps the hashes of older records unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_source: Option<String>,
     /// The token was sender-constrained (`cnf.jkt`) and the request carried a valid DPoP proof
     /// for it (SR-24). For an issuance record: the new token is bound. Absent (false) in
     /// records written before this field existed, which keeps their hashes unchanged.
@@ -657,6 +663,7 @@ impl DecisionRecord {
             arguments_digest: call.arguments_digest(),
             session_id: call.session_id.clone(),
             policy_ids,
+            policy_source: None,
             dpop_bound: call.dpop_bound,
             cert_bound: call.cert_bound,
             decision_id: None,

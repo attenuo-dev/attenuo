@@ -257,7 +257,9 @@ mod arg_names;
 pub mod authzen;
 mod catalog;
 mod guard;
-pub use guard::{is_platform_id, Guard, PLATFORM_POLICY_PREFIX};
+pub use guard::{
+    is_platform_id, tenant_policy_id_problem, Guard, PLATFORM_POLICY_PREFIX, POLICY_SOURCE_PLATFORM,
+};
 mod lint;
 mod request;
 pub use request::ATTENUO_TENANT;
@@ -567,6 +569,12 @@ pub struct Outcome {
     pub policy_ids: Vec<String>,
     /// Human-readable details: evaluation errors, translation problems, capability mismatches.
     pub diagnostics: Vec<String>,
+    /// Who decided, when it is not the engine's own policy set: `Some("platform")`
+    /// ([`POLICY_SOURCE_PLATFORM`]) for a deny of the platform guard (a guard forbid applied or
+    /// a guard policy raised an error), set only by the guard's evaluation. `None` for every
+    /// other outcome, so an outcome without a guard is as before. A reader tells a guard deny
+    /// by this field, never by the `platform:` prefix of an id.
+    pub policy_source: Option<String>,
 }
 
 impl Outcome {
@@ -576,7 +584,13 @@ impl Outcome {
             reason: reason.to_string(),
             policy_ids: Vec::new(),
             diagnostics,
+            policy_source: None,
         }
+    }
+
+    /// Whether the platform guard decided this outcome ([`Outcome::policy_source`]).
+    pub fn by_platform_guard(&self) -> bool {
+        self.policy_source.as_deref() == Some(POLICY_SOURCE_PLATFORM)
     }
 }
 
@@ -1025,28 +1039,44 @@ fn load_policies(
     })
 }
 
-/// Refuse every policy, template or template link of `policies` whose id only the platform
-/// guard may use ([`is_platform_id`]): a tenant must not be able to name or shadow a guard
-/// policy, or pass one of its own for one in a record.
+/// Refuse every policy, template or template link of `policies` whose id a tenant's set may
+/// not use with tenancy on ([`tenant_policy_id_problem`]): one only the platform guard may use,
+/// so that a tenant can neither name nor shadow a guard policy, nor pass one of its own for one
+/// in a record, and one that is not printable ASCII or has a space at either end, so that no
+/// look-alike passes the prefix check.
 fn refuse_platform_ids(policies: &PolicySet) -> Result<(), PolicyError> {
-    let mut bad: Vec<String> = policies
-        .policies()
-        .map(|p| p.id().to_string())
-        .chain(policies.templates().map(|t| t.id().to_string()))
-        .filter(|id| is_platform_id(id))
-        .collect();
-    if bad.is_empty() {
+    let problems = tenant_id_problems(policies);
+    if problems.is_empty() {
         return Ok(());
     }
-    bad.sort();
-    Err(PolicyError::Parse(format!(
-        "policy id {} is reserved: an id that starts with `{PLATFORM_POLICY_PREFIX}` names a \
-         policy of the platform guard, and a tenant's policies may not use it",
-        bad.iter()
-            .map(|id| format!("`{id}`"))
+    Err(PolicyError::Parse(
+        problems
+            .into_iter()
+            .map(|(_, why)| why)
             .collect::<Vec<_>>()
-            .join(", ")
-    )))
+            .join("; "),
+    ))
+}
+
+/// Each id of `policies` (policies, templates, links) a tenant's set may not use with tenancy
+/// on, with why ([`tenant_policy_id_problem`]), sorted by id.
+pub(crate) fn tenant_id_problems(policies: &PolicySet) -> Vec<(String, String)> {
+    let mut bad: Vec<(String, String)> = policies
+        .policies()
+        // The raw id, never `to_string()`: Cedar's `Display` of an id escapes what is not
+        // printable (a zero-width space prints as `\u{200b}`), which would hide the very
+        // characters this check is for.
+        .map(|p| AsRef::<str>::as_ref(p.id()).to_owned())
+        .chain(
+            policies
+                .templates()
+                .map(|t| AsRef::<str>::as_ref(t.id()).to_owned()),
+        )
+        .filter_map(|id| tenant_policy_id_problem(&id).map(|why| (id, why)))
+        .collect();
+    bad.sort();
+    bad.dedup();
+    bad
 }
 
 /// Cedar names policies `policy0`, `policy1`, ... when parsing a set. Rename each one that
@@ -1461,6 +1491,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ERROR.to_string(),
                 policy_ids,
                 diagnostics: errors,
+                policy_source: None,
             };
         }
         match response.decision() {
@@ -1469,6 +1500,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ALLOW.to_string(),
                 policy_ids,
                 diagnostics: Vec::new(),
+                policy_source: None,
             },
             CedarDecision::Deny => self.deny_or_ask(prepared, policy_ids),
         }
@@ -1497,6 +1529,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ERROR.to_string(),
                 policy_ids,
                 diagnostics: errors,
+                policy_source: Some(POLICY_SOURCE_PLATFORM.to_owned()),
             });
         }
         // The guard holds forbids only, so every policy that applied is a forbid that denies.
@@ -1506,6 +1539,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_DENY.to_string(),
                 policy_ids,
                 diagnostics: Vec::new(),
+                policy_source: Some(POLICY_SOURCE_PLATFORM.to_owned()),
             });
         }
         None
@@ -1520,6 +1554,7 @@ impl PolicyEngine {
             reason: REASON_POLICY_DENY.to_string(),
             policy_ids,
             diagnostics: Vec::new(),
+            policy_source: None,
         };
         let Some(relaxed) = &self.obligations.without_approval else {
             return deny(policy_ids);
@@ -1547,6 +1582,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ERROR.to_string(),
                 policy_ids,
                 diagnostics: errors,
+                policy_source: None,
             };
         }
         match response.decision() {
@@ -1555,6 +1591,7 @@ impl PolicyEngine {
                 reason: REASON_APPROVAL_REQUIRED.to_string(),
                 policy_ids,
                 diagnostics: Vec::new(),
+                policy_source: None,
             },
             CedarDecision::Deny => deny(policy_ids),
         }
