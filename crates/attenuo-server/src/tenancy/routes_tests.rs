@@ -1811,7 +1811,8 @@ async fn a_build_runs_under_the_scope_of_the_request_that_started_it() {
     let built = crate::cluster::scoped(Some(scope), super::resolve(&state, &id)).await;
     assert!(built.is_some());
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "{seen:?}");
+    // `alpha`, `checked:alpha` and `engine:alpha`.
+    assert_eq!(seen.len(), 3, "{seen:?}");
     for (at, s) in seen {
         assert_eq!(s, Some(scope), "{at}");
     }

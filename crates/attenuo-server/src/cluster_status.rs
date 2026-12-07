@@ -9,6 +9,13 @@
 //! (`in_memory`) and from its files on disk, read as the reloads read them, without putting
 //! anything in force (`on_disk`).
 //!
+//! **The platform guard** (plan PR 9): with `[tenancy]` on, one more digest, `guard`: the
+//! SHA-256 of the `[tenancy] guard_policies` file in force ([`GUARD`]), or [`NONE`] without
+//! one. It is recorded and compared as the policy file is: the guard reload records it in one
+//! transaction with its record, and a node whose guard file differs from the one the last
+//! leader enforced does not take over without an operator's acceptance. Without `[tenancy]`
+//! there is no such digest, so the digests of a server without it are what they were.
+//!
 //! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
 //! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
 //! memory and on disk), in `GET /admin/cluster` and in each node's row.
@@ -53,6 +60,11 @@ pub const SETS: [&str; 5] = ["keys", "policies", "operators", "agents", "tls"];
 /// it are what they were.
 pub const TENANT_PREFIX: &str = "tenant:";
 
+/// The digest of the platform guard (`[tenancy] guard_policies`, plan PR 9): the SHA-256 of
+/// the guard file in force, [`NONE`] without one. Only with `[tenancy]` on; compared after the
+/// [`SETS`] and before the tenants.
+pub const GUARD: &str = "guard";
+
 /// The digest of a set that has nothing in force (no `policy.policies_path`, no
 /// `[server.tls]`).
 pub const NONE: &str = "none";
@@ -87,9 +99,10 @@ impl Digests {
     }
 
     /// The sets whose digests differ between `self` and `other` (a set missing on one side
-    /// differs): the [`SETS`] in order, then each tenant (`tenant:<name>`) either side names,
-    /// in name order. A tenant one side has and the other has not differs, as a set does: an
-    /// older node, which names no tenant, differs from one with tenants loaded.
+    /// differs): the [`SETS`] in order, then the platform guard ([`GUARD`]) when either side
+    /// names it, then each tenant (`tenant:<name>`) either side names, in name order. A tenant
+    /// one side has and the other has not differs, as a set does: an older node, which names no
+    /// tenant, differs from one with tenants loaded; so does the guard.
     pub fn differing(&self, other: &Self) -> Vec<String> {
         let tenants: std::collections::BTreeSet<&String> = self
             .0
@@ -97,8 +110,11 @@ impl Digests {
             .chain(other.0.keys())
             .filter(|k| k.starts_with(TENANT_PREFIX))
             .collect();
+        let guard =
+            (self.0.contains_key(GUARD) || other.0.contains_key(GUARD)).then(|| GUARD.to_owned());
         SETS.iter()
             .map(|s| (*s).to_owned())
+            .chain(guard)
             .chain(tenants.into_iter().cloned())
             .filter(|s| self.0.get(s) != other.0.get(s))
             .collect()
@@ -116,10 +132,12 @@ impl Digests {
     }
 
     /// Every set `differing` compares when nothing can be compared (a record that does not
-    /// verify or parse): the [`SETS`] and each tenant this side names.
+    /// verify or parse): the [`SETS`], the guard when this side names it, and each tenant this
+    /// side names.
     pub fn all_sets(&self) -> Vec<String> {
         SETS.iter()
             .map(|s| (*s).to_owned())
+            .chain(self.0.contains_key(GUARD).then(|| GUARD.to_owned()))
             .chain(
                 self.0
                     .keys()
@@ -253,8 +271,17 @@ pub fn in_memory(state: &AppState) -> Digests {
     );
     d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
+    if state.tenancy().is_some() {
+        d.set(GUARD, guard_digest(&state.tenants().guard_in_force()));
+    }
     d.set_tenants(&state.tenants().others());
     d
+}
+
+/// The [`GUARD`] digest of `guard`: the SHA-256 of the file it was loaded from, [`NONE`]
+/// without a guard.
+pub(crate) fn guard_digest(guard: &crate::tenant::GuardInForce) -> String {
+    guard.sha256.clone().unwrap_or_else(|| NONE.to_owned())
 }
 
 /// The `tls` set's digest: whether `[server.tls]` is set and its `client_certificates`, as
@@ -387,6 +414,14 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     // seconds. A tenant whose files cannot be read is `unreadable`, with why.
     let mut tenant_errors = BTreeMap::new();
     if let Some(tenancy) = state.tenancy().cloned() {
+        // The platform guard: the bytes of `guard_policies` as a guard reload reads them (the
+        // same path checks and bound), nothing parsed.
+        let reading = Arc::clone(&tenancy);
+        let guard = state
+            .blocking(move |_| crate::tenancy::guard::file_digest(&reading))
+            .await
+            .map_err(|e| format!("guard: {e}"))?;
+        d.set(GUARD, guard);
         let scrub = Arc::clone(&tenancy);
         let found = state
             .blocking(move |_| tenancy.files_digests())

@@ -1929,7 +1929,8 @@ pub async fn audit_export(
 /// parses and validates.
 ///
 /// With tenancy on (plan PR 9) the default tenant is bounded as every tenant is: a file larger
-/// than `[tenancy] max_policy_bytes` is refused before it is parsed (`422 policy_too_large`),
+/// than `[tenancy] max_policy_bytes` is refused before it is read whole, from one open handle
+/// whose read stops one byte past the bound (`422 policy_too_large`),
 /// a `platform:` policy id is refused, and the platform guard stays with the new set
 /// (`PolicyEngine::with_policies_reloaded` keeps it). Without tenancy nothing of this applies.
 ///
@@ -1956,24 +1957,34 @@ pub async fn reload_policies(
     // before the next one starts.
     let reloading = Arc::clone(&tenant.policy_reload).lock_owned().await;
     let now = state.now();
-    // With tenancy on, the bound of every tenant's policy file, before the file is read whole
-    // and again on the text read, before it is parsed (plan PR 9).
+    // With tenancy on, the bound of every tenant's policy file (plan PR 9): one open handle,
+    // its size checked before anything is read, and a read that stops one byte past the
+    // bound, so the file is never read whole when it is too large. Without tenancy, as before.
     let bounds = crate::state::PolicyBounds::of_default(&state);
-    if bounds.max_bytes.is_some() {
-        let len = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?
-            .len();
-        if let Err(e) = bounds.check_size("[policy] policies_path", len) {
-            return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
+    let unreadable =
+        |e: std::io::Error| ApiError::internal(format!("reading {}: {e}", path.display()));
+    let text = match bounds.max_bytes {
+        None => tokio::fs::read_to_string(path).await.map_err(unreadable)?,
+        Some(max) => {
+            let reading = path.clone();
+            let read = state
+                .blocking(move |_| crate::state::read_policy_bounded(&reading, max))
+                .await
+                .map_err(unreadable)?;
+            match read {
+                crate::state::BoundedRead::Text(text) => text,
+                crate::state::BoundedRead::TooLarge(len) => {
+                    let e = bounds
+                        .check_size("[policy] policies_path", len)
+                        .err()
+                        .unwrap_or_else(|| {
+                            anyhow::anyhow!("[policy] policies_path is above max_policy_bytes")
+                        });
+                    return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
+                }
+            }
         }
-    }
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
-    if let Err(e) = bounds.check_size("[policy] policies_path", text.len() as u64) {
-        return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
-    }
+    };
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
     // Compile the new set on the blocking pool from a snapshot of the engine in force, with no
     // lock held: decisions go on with the old engine meanwhile (A-7). Then swap it in whole.

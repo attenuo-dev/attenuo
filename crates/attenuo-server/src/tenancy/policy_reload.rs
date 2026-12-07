@@ -22,12 +22,32 @@
 //! entry, state or decisions change, nor the default tenant's. A reload that is refused changes
 //! nothing and keeps the old spec, and so the old engine.
 //!
+//! **Its size.** The policy file is bounded by the tenant's `max_policy_bytes` before any file
+//! is read whole: found by the path rule, opened once without following a link at its last
+//! component, its size checked first, and a read that stops one byte past the bound (`422
+//! policy_too_large`). A file that grows past it while the tenant loads is
+//! refused for its size too, not as invalid. Every file of a tenant is also capped at 16 MiB by
+//! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
+//!
 //! **Order and locks.** It holds the tenants reload's lock from its first read to its swap, so
 //! a tenants reload, a guard reload or another policy reload never crosses it. A node that no
 //! longer serves the request's term answers `503 not_leader` before anything is written. The
 //! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
 //! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
 //! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
+//!
+//! **Why not one transaction with the digests in force.** The other reloads write their record
+//! and the digests in force in one transaction
+//! ([`crate::cluster_status::record_reload_with`]). That cannot hold this record: it goes in
+//! the tenant's own chain, and the cluster's change unit reaches the cluster's rows and the
+//! default chain only (`attenuo_audit::ClusterChange`, whose unit names no tenant). Writing
+//! both in one transaction would need the audit crate to chain a tenant's records in the
+//! cluster's unit, which this change does not make. So the record is written first, the swap
+//! made, and the digests in force recorded after it; a failure of that last write is logged,
+//! and the digests in force then name the tenant's old files, so a standby with the new files
+//! is refused at a takeover until an operator accepts them (fail closed). A node that loses
+//! its term between the record and the swap keeps the record and swaps nothing (the swap is
+//! refused), as for every reload.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -51,6 +71,27 @@ const UNCHANGED: &str = "the tenant's policies in force are unchanged";
 
 /// `canonical` relative to the tenant's directory, with `/` separators: how the spec's file
 /// list names it, and how a record or an answer may name it (never the host's path).
+/// How large the tenant's policy file `rel` is when it is above `max`, `None` when it is
+/// within it: read by the path rule (inside the tenant's directory once links are resolved, no
+/// link at its last component), through one handle, at most one byte past `max`. Nothing of
+/// the file is kept: the load reads it again through the path rule. A file that cannot be read
+/// this way is `None` here, and the load refuses it.
+fn size_above(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Option<u64> {
+    use std::io::Read as _;
+    let mut dir = crate::tenancy::paths::TenantDir::open(directory, id.clone()).ok()?;
+    let canonical = dir.file("policies_path", Path::new(rel)).ok()?;
+    let file = crate::tenancy::paths::open_no_follow(&canonical).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > max {
+        return Some(meta.len());
+    }
+    let read = std::io::copy(&mut file.take(max.saturating_add(1)), &mut std::io::sink()).ok()?;
+    (read > max).then_some(read)
+}
+
 fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
     let root = tenancy.directory().join(id.as_str());
     canonical
@@ -123,6 +164,26 @@ pub(crate) async fn reload_tenant_policies(
         )
     })?;
     let rel = relative_name(&tenancy, &id, &policy_path);
+    let max = old.caps.max_policy_bytes;
+    let too_large = |len: u64| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "policy_too_large",
+            format!(
+                "tenant `{tenant}`: the policy file `{rel}` is {len} bytes, above \
+                 max_policy_bytes ({max}); {UNCHANGED}"
+            ),
+        )
+    };
+    // The bound first, before any file is read whole (`size_above`).
+    let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
+    let sized = state
+        .blocking(move |_| size_above(t.directory(), &i, &r, max))
+        .await;
+    if let Some(len) = sized {
+        let args = json!({ "path": rel });
+        return Err(refused(state, &id, who, args, too_large(len), now).await);
+    }
 
     // Every file as it is now, by the path rule: all but the policy file must be the ones the
     // spec in force recorded.
@@ -152,21 +213,6 @@ pub(crate) async fn reload_tenant_policies(
         .iter()
         .find(|(n, _)| *n == rel)
         .map(|(_, sha)| sha.clone());
-    // The bound before anything is parsed, so the answer names it.
-    let max = old.caps.max_policy_bytes;
-    let size = std::fs::metadata(&policy_path).map(|m| m.len()).ok();
-    if let Some(len) = size.filter(|len| *len > max) {
-        let refusal = ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "policy_too_large",
-            format!(
-                "tenant `{tenant}`: the policy file `{rel}` is {len} bytes, above \
-                 max_policy_bytes ({max}); {UNCHANGED}"
-            ),
-        );
-        let args = json!({ "path": rel, "sha256": new_sha });
-        return Err(refused(state, &id, who, args, refusal, now).await);
-    }
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
     // again from exactly the bytes that load digested.
@@ -174,6 +220,17 @@ pub(crate) async fn reload_tenant_policies(
     let (t, i) = (Arc::clone(&tenancy), id.clone());
     let loaded = state
         .blocking(move |_| {
+            #[cfg(test)]
+            {
+                let hook = t
+                    .before_policy_load
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(h) = hook {
+                    h(i.as_str());
+                }
+            }
             let spec = t.load_one(&i, now, guard.clone())?;
             let files = crate::tenancy::spec::read_checked(t.directory(), &spec)?;
             let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
@@ -192,14 +249,23 @@ pub(crate) async fn reload_tenant_policies(
     let (spec, engine) = match loaded {
         Ok(ok) => ok,
         Err(why) => {
-            let refusal = ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "policy_invalid",
-                format!(
-                    "{}; {UNCHANGED}",
-                    crate::tenancy::admin::scrub(&tenancy, &why)
+            // A file that grew past the bound since the check above is refused for its size,
+            // not as invalid: the same bounded read says which.
+            let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
+            let sized = state
+                .blocking(move |_| size_above(t.directory(), &i, &r, max))
+                .await;
+            let refusal = match sized {
+                Some(len) => too_large(len),
+                _ => ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "policy_invalid",
+                    format!(
+                        "{}; {UNCHANGED}",
+                        crate::tenancy::admin::scrub(&tenancy, &why)
+                    ),
                 ),
-            );
+            };
             let args = json!({ "path": rel, "sha256": new_sha });
             return Err(refused(state, &id, who, args, refusal, now).await);
         }

@@ -121,6 +121,9 @@ fn build_checked(
     // (`TenantRegistry::built`).
     let bounds = crate::state::PolicyBounds::tenancy(spec.caps.max_policy_bytes, state.tenants());
     let (engine, policies_sha256) = crate::state::build_engine_for(&c, name, &bounds)?;
+    // Tests: once the engine holds the guard it read (a guard reload may land after this).
+    #[cfg(test)]
+    state.tenants().run_build_hook(&format!("engine:{name}"));
     let loaded_policies = crate::in_force::InForce::new(Arc::new(crate::state::LoadedPolicies {
         sha256: policies_sha256,
         loaded_at: now,

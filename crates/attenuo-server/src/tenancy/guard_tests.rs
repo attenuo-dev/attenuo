@@ -306,9 +306,18 @@ fn args_digest(tool: &str, args: Value) -> String {
 }
 
 async fn reload_guard(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    crate::tenancy::guard::reload_guard(State(state.clone()), Extension(AdminIdentity::legacy()))
-        .await
-        .map(|j| j.0)
+    reload_guard_with(state, "").await
+}
+
+/// A guard reload with `body` (empty, or JSON).
+async fn reload_guard_with(state: &Arc<AppState>, body: &str) -> Result<Value, ApiError> {
+    crate::tenancy::guard::reload_guard(
+        State(state.clone()),
+        Extension(AdminIdentity::legacy()),
+        crate::routes::extract::Body(axum::body::Bytes::from(body.to_owned())),
+    )
+    .await
+    .map(|j| j.0)
 }
 
 async fn reload_tenant(state: &Arc<AppState>, tenant: &str) -> Result<Value, ApiError> {
@@ -355,9 +364,15 @@ async fn a_guard_forbid_denies_what_every_tenant_permits() {
     for name in ["default", "alpha", "beta"] {
         let t = tenant(&state, name).await;
         let token = mint_root(&state, &t);
-        assert!(allows(&decide(&app, name, &token, "push").await), "{name}");
+        let allowed = decide(&app, name, &token, "push").await;
+        assert!(allows(&allowed), "{name}");
         let ask = decide(&app, name, &token, "delete_repo").await;
         assert!(ask["context"]["approval_id"].is_string(), "{name}: {ask}");
+        // No guard: no `policy_source` anywhere.
+        for answer in [&allowed, &ask] {
+            assert!(answer["context"].get("policy_source").is_none(), "{answer}");
+        }
+        assert!(records(&t).iter().all(|r| r.policy_source.is_none()));
     }
 
     let f = Fixture::new(Some(GUARD));
@@ -365,16 +380,21 @@ async fn a_guard_forbid_denies_what_every_tenant_permits() {
     for name in ["default", "alpha", "beta"] {
         let t = tenant(&state, name).await;
         let token = mint_root(&state, &t);
-        assert!(
-            allows(&decide(&app, name, &token, "read_file").await),
-            "{name}"
-        );
+        let read = decide(&app, name, &token, "read_file").await;
+        assert!(allows(&read), "{name}");
+        assert!(read["context"].get("policy_source").is_none(), "{read}");
+        assert!(records_of(&t, "read_file")[0].policy_source.is_none());
         for (tool, id) in [
             ("push", "platform:no-push"),
             ("delete_repo", "platform:no-delete"),
         ] {
             let answer = decide(&app, name, &token, tool).await;
             assert!(!allows(&answer), "{name} {tool}: {answer}");
+            // The guard's provenance in its own member, set only by the guard.
+            assert_eq!(
+                answer["context"]["policy_source"], "platform",
+                "{name}: {answer}"
+            );
             assert_eq!(
                 answer["context"]["reason"], "policy_deny",
                 "{name}: {answer}"
@@ -392,6 +412,11 @@ async fn a_guard_forbid_denies_what_every_tenant_permits() {
             assert_eq!(recorded.len(), 1, "{name} {tool}");
             assert_eq!(recorded[0].reason, "policy_deny");
             assert_eq!(recorded[0].policy_ids, vec![id.to_owned()], "{name} {tool}");
+            assert_eq!(
+                recorded[0].policy_source.as_deref(),
+                Some("platform"),
+                "{name} {tool}"
+            );
         }
         // The batch route decides each entry through the same guard.
         let (status, batch) = post(
@@ -572,12 +597,20 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
         "path": f.guard_file(),
         "sha256": sha256_hex(text),
         "policy_ids": ["platform:no-read"],
+        "added": ["platform:no-read"],
+        "removed": ["platform:no-delete", "platform:no-push"],
         "stopped": [],
     });
+    assert_eq!(answer["added"], json!(["platform:no-read"]), "{answer}");
+    assert_eq!(
+        answer["removed"],
+        json!(["platform:no-delete", "platform:no-push"]),
+        "{answer}"
+    );
     assert_eq!(
         last.arguments_digest,
         args_digest(crate::tenancy::guard::RELOAD_TOOL, args),
-        "the record commits to the file's digest and the guard's ids"
+        "the record commits to the file's digest, the guard's ids and what it adds and removes"
     );
     assert_eq!(
         state.tenants().guard_in_force().sha256.as_deref(),
@@ -940,6 +973,9 @@ fn every_engine_is_built_with_the_guard() {
     let mut all = Vec::new();
     files(&src, &mut all);
     let mut found: std::collections::BTreeMap<(String, &str), usize> = Default::default();
+    // The ways to build an engine without the guard or the tenancy bounds: each site is listed
+    // below with why it may.
+    let mut unguarded: std::collections::BTreeMap<(String, &str), usize> = Default::default();
     for path in all {
         let rel = path
             .strip_prefix(&src)
@@ -966,7 +1002,49 @@ fn every_engine_is_built_with_the_guard() {
                 found.insert((rel.clone(), way), n);
             }
         }
+        let lines: String = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for way in [
+            "build_engine(",
+            "PolicyBounds::default()",
+            "guard: None",
+            "PolicyBounds {",
+        ] {
+            let n = lines.matches(way).count();
+            if n > 0 {
+                unguarded.insert((rel.clone(), way), n);
+            }
+        }
     }
+    let want_unguarded: std::collections::BTreeMap<(String, &str), usize> = [
+        // `build_engine` itself and the start's first build of the default engine, both
+        // without tenancy: with tenancy on, `AppState::install_tenancy` builds it again with
+        // the tenancy bounds before the state serves.
+        (("state.rs".to_owned(), "build_engine("), 2),
+        // `build_engine` (tenancy off), and `PolicyBounds::of_default` without tenancy.
+        (("state.rs".to_owned(), "PolicyBounds::default()"), 2),
+        // The struct, its impl, and `install_tenancy` (the guard loaded at start).
+        (("state.rs".to_owned(), "PolicyBounds {"), 3),
+        // A tenant's load: the guard of the load's context (the guard in force).
+        (("tenancy/spec.rs".to_owned(), "PolicyBounds {"), 1),
+        // A tenant's policy reload: the guard in force.
+        (("tenancy/policy_reload.rs".to_owned(), "PolicyBounds {"), 1),
+        // `check_tenant`: an engine built only to check a new guard against it
+        // (`check_guard`), never put in force.
+        (("tenancy/guard.rs".to_owned(), "PolicyBounds {"), 1),
+        (("tenancy/guard.rs".to_owned(), "guard: None"), 1),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        unguarded, want_unguarded,
+        "a new place builds an engine without the guard or the tenancy bounds: a tenant's \
+         engine is built through state::build_engine_for with PolicyBounds::tenancy (or the \
+         guard in force), never state::build_engine; list a new site here with why"
+    );
     let want: std::collections::BTreeMap<(String, &str), usize> = [
         // build_engine_for: the one builder, which adds the guard of its bounds.
         (("state.rs".to_owned(), "PolicyEngineBuilder"), 2),
@@ -1040,13 +1118,354 @@ async fn the_reloads_are_platform_admin_routes() {
 async fn a_takeover_reads_the_guard_again() {
     let f = Fixture::new(Some(GUARD));
     let (app, state) = f.server();
+    // Alpha is built, and decides, with the guard of the start first: the state the takeover's
+    // guard reload must make stale.
+    let alpha = tenant(&state, "alpha").await;
+    let token = mint_root(&state, &alpha);
+    assert!(allows(&decide(&app, "alpha", &token, "read_file").await));
     let text = "@id(\"no-read\")\nforbid (principal, action, resource) when { resource.name == \"read_file\" };\n";
     std::fs::write(f.guard_file(), text).unwrap();
     crate::takeover::reload_files(&state).await.unwrap();
     let after = state.tenants().guard_in_force();
     assert_eq!(after.sha256.as_deref(), Some(sha256_hex(text).as_str()));
-    let alpha = tenant(&state, "alpha").await;
-    let token = mint_root(&state, &alpha);
+    let again = tenant(&state, "alpha").await;
+    assert!(
+        !Arc::ptr_eq(&alpha, &again),
+        "the state built before the takeover is built again with its guard"
+    );
     let answer = decide(&app, "alpha", &token, "read_file").await;
     assert_eq!(answer["context"]["policy_ids"], json!(["platform:no-read"]));
+    // The default tenant's engine too.
+    let default = tenant(&state, "default").await;
+    assert!(crate::tenant::same_guard(
+        &default.pipeline.policy_snapshot(),
+        &after.guard
+    ));
+}
+
+/// A guard file that holds no policy (empty, white space or comments only) is refused unless
+/// asked for: a reload without `{"allow_empty": true}` is `422 guard_invalid`, recorded, and the
+/// guard in force stays; with it the guard is emptied, and the record lists the ids it removed.
+/// At start such a file refuses the start without `[tenancy] guard_allow_empty = true`.
+#[tokio::test]
+async fn an_empty_guard_is_refused_unless_asked_for() {
+    let f = Fixture::new(Some(GUARD));
+    let (app, state) = f.server();
+    let default = tenant(&state, "default").await;
+    let token = mint_root(&state, &default);
+    let before = state.tenants().guard_in_force();
+    for text in ["", "  \n\t\n", "// nothing here\n// nor here\n"] {
+        std::fs::write(f.guard_file(), text).unwrap();
+        let err = reload_guard(&state).await.unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            "guard_invalid",
+            "{text:?}: {}",
+            err.detail
+        );
+        assert!(err.detail.contains("allow_empty"), "{}", err.detail);
+        assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
+        let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL)
+            .pop()
+            .unwrap();
+        assert_eq!(last.decision, attenuo_core::Decision::Deny);
+        assert_eq!(last.reason, "guard_invalid");
+    }
+    assert_eq!(
+        decide(&app, "default", &token, "push").await["context"]["policy_ids"],
+        json!(["platform:no-push"])
+    );
+    // Asked for: the guard is emptied, and push is the tenant's to decide again.
+    let answer = reload_guard_with(&state, r#"{"allow_empty": true}"#)
+        .await
+        .unwrap();
+    assert_eq!(answer["policy_ids"], json!([]), "{answer}");
+    assert_eq!(answer["added"], json!([]), "{answer}");
+    assert_eq!(
+        answer["removed"],
+        json!(["platform:no-delete", "platform:no-push"]),
+        "{answer}"
+    );
+    assert!(state.tenants().guard().is_some_and(|g| g.is_empty()));
+    assert!(allows(&decide(&app, "default", &token, "push").await));
+    // A body that is not the expected JSON is refused, before anything is read.
+    let err = reload_guard_with(&state, r#"{"allow_everything": true}"#)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.detail);
+
+    // At start.
+    std::fs::write(f.guard_file(), "// cut off\n").unwrap();
+    let err = AppState::from_config_with_tenancy_for_tests(&f.config)
+        .err()
+        .expect("an empty guard refuses the start");
+    assert!(format!("{err:#}").contains("holds no policy"), "{err:#}");
+    let mut allowed = f.config.clone();
+    allowed.tenancy.as_mut().unwrap().guard_allow_empty = true;
+    let state = AppState::from_config_with_tenancy_for_tests(&allowed).unwrap();
+    assert!(state.tenants().guard().is_some_and(|g| g.is_empty()));
+}
+
+/// The guard file is read only when the file it opens is outside the tenants directory, at
+/// every read: a symbolic link made after the start, from the configured path into a tenant's
+/// directory, is refused at a reload (`guard_unreadable`, the guard in force stays) and at the
+/// start, and the cluster's digest of the file says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_guard_file_that_leads_into_the_tenants_directory_is_refused() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let before = state.tenants().guard_in_force();
+    let inside = f.root.join("tenants").join("alpha").join("guard.cedar");
+    std::fs::write(&inside, GUARD).unwrap();
+    std::fs::remove_file(f.guard_file()).unwrap();
+    std::os::unix::fs::symlink(&inside, f.guard_file()).unwrap();
+    let err = reload_guard(&state).await.unwrap_err();
+    assert_eq!(err.stable_code(), "guard_unreadable", "{}", err.detail);
+    assert!(err.detail.contains("tenants directory"), "{}", err.detail);
+    assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
+    let tenancy = Arc::clone(state.tenancy().unwrap());
+    assert!(crate::tenancy::guard::file_digest(&tenancy).is_err());
+    // A directory link on the way in is the same.
+    std::fs::remove_file(f.guard_file()).unwrap();
+    let linked = f.root.join("linked");
+    std::os::unix::fs::symlink(f.root.join("tenants").join("alpha"), &linked).unwrap();
+    std::os::unix::fs::symlink(linked.join("guard.cedar"), f.guard_file()).unwrap();
+    let err = reload_guard(&state).await.unwrap_err();
+    assert_eq!(err.stable_code(), "guard_unreadable", "{}", err.detail);
+    // A link to a file outside it is read.
+    std::fs::remove_file(f.guard_file()).unwrap();
+    let outside = f.root.join("elsewhere.cedar");
+    std::fs::write(&outside, GUARD).unwrap();
+    std::os::unix::fs::symlink(&outside, f.guard_file()).unwrap();
+    reload_guard(&state).await.unwrap();
+    assert_eq!(
+        crate::tenancy::guard::file_digest(&tenancy).unwrap(),
+        sha256_hex(GUARD)
+    );
+}
+
+/// A guard reload that lands while a tenant's state is built reaches the request that started
+/// the build: the state built with the guard read before the reload is built once more, and
+/// the request decides with the new guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_reload_during_a_build_reaches_the_request_that_started_it() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let f = Fixture::new(Some(GUARD));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let token = mint_root(&state, &alpha);
+    // A first guard reload makes alpha's state stale: the next request builds it.
+    let first = "@id(\"no-read\")\nforbid (principal, action, resource) when { resource.name == \"read_file\" };\n";
+    std::fs::write(f.guard_file(), first).unwrap();
+    reload_guard(&state).await.unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let held = Arc::new(AtomicBool::new(false));
+    let engines = Arc::new(AtomicUsize::new(0));
+    let (h, e) = (Arc::clone(&held), Arc::clone(&engines));
+    *state.tenants().build_hook.lock().unwrap() = Some(Arc::new(move |at: &str| {
+        if at == "engine:alpha" {
+            e.fetch_add(1, Ordering::SeqCst);
+            // The first build only: it has read the first guard; hold it until the second
+            // guard is in force.
+            if !h.swap(true, Ordering::SeqCst) {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = go_rx.lock().unwrap().recv();
+            }
+        }
+    }));
+    let request = {
+        let (app, token) = (app.clone(), token.clone());
+        tokio::spawn(async move { decide(&app, "alpha", &token, "read_file").await })
+    };
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let second = "@id(\"no-read-2\")\nforbid (principal, action, resource) when { resource.name == \"read_file\" };\n";
+    std::fs::write(f.guard_file(), second).unwrap();
+    reload_guard(&state).await.unwrap();
+    drop(go_tx);
+    let answer = request.await.unwrap();
+    assert_eq!(
+        answer["context"]["policy_ids"],
+        json!(["platform:no-read-2"]),
+        "the request decided with the guard in force: {answer}"
+    );
+    assert_eq!(
+        engines.load(Ordering::SeqCst),
+        2,
+        "built once more, no more"
+    );
+    let now = tenant(&state, "alpha").await;
+    assert!(crate::tenant::same_guard(
+        &now.pipeline.policy_snapshot(),
+        &state.tenants().guard()
+    ));
+}
+
+/// With tenancy on a tenant's policy ids are printable ASCII with no space at either end: an id
+/// that reads as a guard id but is not one by its bytes (a zero-width space, a byte order mark,
+/// a Cyrillic letter, a full-width colon) is refused by a tenant's policy reload and by the
+/// default's, and the policy check reports what the reload would refuse.
+#[tokio::test]
+async fn look_alike_guard_ids_are_refused_and_the_check_says_so() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let default = tenant(&state, "default").await;
+    for id in [
+        "\u{200b}platform:no-push",
+        "\u{feff}platform:no-push",
+        "pl\u{0430}tform:no-push",
+        "platform\u{ff1a}no-push",
+    ] {
+        for name in ["alpha", "default"] {
+            std::fs::write(
+                f.policy_file(name),
+                format!(
+                    "{}@id(\"{id}\")\nforbid (principal, action, resource) when {{ false }};\n",
+                    policy(name)
+                ),
+            )
+            .unwrap();
+        }
+        let err = reload_tenant(&state, "alpha").await.unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            "policy_invalid",
+            "{id:?}: {}",
+            err.detail
+        );
+        assert!(err.detail.contains("printable ASCII"), "{}", err.detail);
+        let check = crate::routes::policies::check_policies(TenantCtx::of(Arc::clone(&default)))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(check["ok"], false, "{id:?}: {check}");
+        assert!(
+            check["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["stage"] == "ids" && i["policy_id"] == id),
+            "{check}"
+        );
+        let err = reload_default(&state).await.unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            "policy_invalid",
+            "{id:?}: {}",
+            err.detail
+        );
+    }
+    // The prefix itself, as before, is in the check too.
+    std::fs::write(
+        f.policy_file("default"),
+        format!(
+            "{}@id(\"Platform:x\")\nforbid (principal, action, resource) when {{ false }};\n",
+            policy("default")
+        ),
+    )
+    .unwrap();
+    let check = crate::routes::policies::check_policies(TenantCtx::of(Arc::clone(&default)))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(check["ok"], false, "{check}");
+    // A clean file is clean.
+    std::fs::write(f.policy_file("default"), policy("default")).unwrap();
+    let check = crate::routes::policies::check_policies(TenantCtx::of(default))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(check["ok"], true, "{check}");
+}
+
+/// A tenant's policy file that grows past `max_policy_bytes` while the tenant loads (after the
+/// size check, before the load) is refused for its size, `policy_too_large`, not as invalid.
+#[tokio::test]
+async fn a_tenant_policy_file_that_grows_during_its_reload_is_too_large() {
+    let f = Fixture::new(Some(GUARD)).with_max_policy_bytes(2048);
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let grown = format!("{}{}", "// padding\n".repeat(300), policy("alpha"));
+    let path = f.policy_file("alpha");
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = Arc::clone(&ran);
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() =
+        Some(Arc::new(move |tenant: &str| {
+            if tenant == "alpha" {
+                std::fs::write(&path, &grown).unwrap();
+                r.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+    // A small change that passes the size check.
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(err.stable_code(), "policy_too_large", "{}", err.detail);
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+    let last = records_of(&alpha, crate::tenancy::policy_reload::TOOL)
+        .pop()
+        .unwrap();
+    assert_eq!(last.reason, "policy_too_large");
+}
+
+/// A start with tenancy on goes through `AppState::install_tenancy`, which loads the guard,
+/// builds the default tenant's engine with the tenancy bounds and puts the guard in force: the
+/// one start path calls it, guarded by the tenancy switch alone, and it is not test-only. So the
+/// day `[tenancy] enabled = true` is accepted at start, no start has tenancy on without the
+/// guard, the reservation of its ids and the size bound. (Plan PR 13 owes a test that a real
+/// start with a guard file has the guard in force.)
+#[test]
+fn a_start_with_tenancy_installs_the_platform_policy() {
+    let src = include_str!("../state.rs");
+    let code = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap()];
+    fn body_of<'a>(code: &'a str, sig: &str) -> &'a str {
+        let at = code.find(sig).unwrap_or_else(|| panic!("no `{sig}`"));
+        let rest = &code[at..];
+        &rest[..rest.find("\n    }\n").unwrap()]
+    }
+    // The start path: every constructor ends in `from_config_with`, which installs tenancy
+    // when, and only when, `Tenancy::from_config` says it is on.
+    let start = body_of(code, "    fn from_config_with(");
+    assert!(
+        start.contains(
+            "match crate::tenancy::Tenancy::from_config(config)? {\n            \
+             Some(tenancy) => state.install_tenancy(config, tenancy),\n            \
+             None => Ok(state),\n        }"
+        ),
+        "from_config_with installs tenancy, guarded by the tenancy switch alone"
+    );
+    // `install_tenancy` is not test-only, and does the three steps.
+    let at = code.find("    pub(crate) fn install_tenancy(").unwrap();
+    let attrs = &code[code[..at].rfind("\n\n").unwrap()..at];
+    assert!(!attrs.contains("cfg(test)"), "{attrs}");
+    let install = body_of(code, "    pub(crate) fn install_tenancy(");
+    for step in [
+        "crate::tenancy::guard::load_at_start(&tenancy, now)?",
+        "max_bytes: Some(tenancy.caps().max_policy_bytes)",
+        "guard: guard.guard.clone()",
+        "reserve_platform_ids: true",
+        "build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)",
+        ".swap(Arc::new(engine), &changing)",
+        ".replace_guard(&changing, Arc::new(guard))",
+        ".scan(now, self.tenants.guard())",
+    ] {
+        assert!(install.contains(step), "install_tenancy: {step}");
+    }
+    // The test constructor goes through the same function.
+    let tests = body_of(code, "    pub(crate) fn with_tenancy_for_tests(");
+    assert!(tests.contains("self.install_tenancy(config, tenancy)"));
+    // And the guard's load at start is not test-only either.
+    let guard = include_str!("guard.rs");
+    let at = guard.find("pub(crate) fn load_at_start(").unwrap();
+    let attrs = &guard[guard[..at].rfind("\n\n").unwrap()..at];
+    assert!(!attrs.contains("cfg"), "{attrs}");
 }

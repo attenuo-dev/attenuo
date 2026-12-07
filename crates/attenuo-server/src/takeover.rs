@@ -351,9 +351,16 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     if state.tenancy().is_some() {
         // The platform guard first, so that the tenants reload checks every tenant with the
         // guard on this node's disk (`reload_unavailable` without `guard_policies`, skipped).
+        // An empty guard file is taken as it is: the digest check after the reload compares
+        // the `guard` digest with the one the last leader enforced.
         outcome(
             "guard",
-            crate::tenancy::guard::reload_guard(State(state.clone()), Extension(who())).await,
+            crate::tenancy::guard::reload_guard(
+                State(state.clone()),
+                Extension(who()),
+                body(br#"{"allow_empty": true}"#),
+            )
+            .await,
         )?;
         outcome(
             "tenants",
@@ -397,6 +404,7 @@ mod tests {
             bodies,
             [
                 r#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
+                r#"{"allow_empty": true}"#,
                 r#"{"allow_empty": true}"#,
             ]
         );

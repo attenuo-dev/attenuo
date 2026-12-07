@@ -285,8 +285,9 @@ impl ClusterCounters {
 }
 
 /// Proof that the work on this thread may change what the node enforces from memory now:
-/// made only by [`Leadership::change_memory`], after its check and under its lock, and by
-/// [`Leadership::put_back_memory`]. Every write of a set in force takes one
+/// made only by [`Leadership::change_memory`], after its check and under its lock, by
+/// [`Leadership::put_back_memory`], and by [`Changing::unshared`] from the only handle to a
+/// state that does not serve yet. Every write of a set in force takes one
 /// ([`crate::in_force`]), so the compiler holds each such write to the check.
 pub(crate) struct Changing<'a> {
     _held: std::marker::PhantomData<&'a ()>,
@@ -302,6 +303,14 @@ impl Changing<'_> {
     /// Tests: a proof made outside `change_memory`, for unit tests that swap a set directly.
     #[cfg(test)]
     pub(crate) fn for_tests() -> Changing<'static> {
+        Changing::new()
+    }
+
+    /// A proof made from `&mut AppState`: the only handle to a state, so one that no request,
+    /// reload or takeover can reach (each needs the shared `Arc<AppState>`, and the takeover
+    /// hook is installed on that). For the install of tenancy before the state serves
+    /// (`AppState::install_tenancy`), the one caller.
+    pub(crate) fn unshared(_only: &mut crate::AppState) -> Changing<'static> {
         Changing::new()
     }
 }
@@ -3211,6 +3220,9 @@ mod tests {
         const GUARDED: &str = "inside Leadership::change_memory";
         const PUT_BACK: &str = "inside Leadership::put_back_memory, the put back of a failed \
                                 takeover, after the stores' admission was withdrawn";
+        const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
+                               does not serve yet (Changing::unshared from &mut AppState), at \
+                               a start with tenancy on and in the test-only constructor";
         // The mutators of the sets in force, as they read with no blanks. The sets in an
         // `InForce` cell take the `Changing` proof that only `change_memory` and
         // `put_back_memory` make, so the compiler checks them first; the audit log's signer
@@ -3226,6 +3238,7 @@ mod tests {
             ".loaded_policies.replace(",
             "put_back_memory(",
             "Changing::for_tests(",
+            "Changing::unshared(",
             ".replace_others(",
             ".put_back_others(",
             ".replace_keyring(",
@@ -3257,24 +3270,10 @@ mod tests {
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
-            (
-                "state.rs",
-                ".swap(",
-                1,
-                "the test-only constructor with tenancy (cfg(test)), before the state serves",
-            ),
-            (
-                "state.rs",
-                ".replace_guard(",
-                1,
-                "the test-only constructor with tenancy (cfg(test)), before the state serves",
-            ),
-            (
-                "state.rs",
-                ".replace_keyring(",
-                1,
-                "the test-only constructor with tenancy (cfg(test)), before the state serves",
-            ),
+            ("state.rs", ".swap(", 1, INSTALL),
+            ("state.rs", ".loaded_policies.replace(", 1, INSTALL),
+            ("state.rs", ".replace_guard(", 1, INSTALL),
+            ("state.rs", ".replace_keyring(", 1, INSTALL),
             (
                 "state.rs",
                 "chain_set_signer(",
@@ -3283,8 +3282,8 @@ mod tests {
                  through change_memory (a tenants or tenant keys reload, which return first when \
                  it refuses, or a takeover's re-read and its platform keys step), \
                  put_back_memory (a failed takeover, which also puts the tenants' chain keys \
-                 back just before, after the stores' admission was withdrawn), or the test-only \
-                 constructor; \
+                 back just before, after the stores' admission was withdrawn), or \
+                 AppState::install_tenancy before the state serves; \
                  open_postgres: the tests' chain keys, given before the store starts and before \
                  the node can lead",
             ),
@@ -3294,18 +3293,8 @@ mod tests {
                 1,
                 "install_chain_key, as chain_set_signer above",
             ),
-            (
-                "state.rs",
-                ".replace_others(",
-                1,
-                "the test-only constructor with tenancy (cfg(test)), before the state serves",
-            ),
-            (
-                "state.rs",
-                "Changing::for_tests(",
-                4,
-                "the test-only constructor with tenancy (cfg(test)), before the state serves",
-            ),
+            ("state.rs", ".replace_others(", 1, INSTALL),
+            ("state.rs", "Changing::unshared(", 1, INSTALL),
             (
                 "takeover.rs",
                 "put_back_memory(",
@@ -3358,7 +3347,7 @@ mod tests {
             ("state.rs", 1, "the operators' reload lock"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 6, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 7, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
             ("tenant.rs", 17, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
