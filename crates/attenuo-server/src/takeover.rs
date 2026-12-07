@@ -85,6 +85,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
             let Some(state) = weak.upgrade() else {
                 return Err("the server is stopping".to_owned());
             };
+            // A new term on this node: every grant of a tenant's access ends first (each is
+            // also live in its own term only), whatever the takeover does next.
+            state.admin_access.clear();
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
             // nothing may be chained onto a database that lost commits), then the DPoP fence
@@ -170,8 +173,11 @@ pub(crate) fn who() -> AdminIdentity {
     AdminIdentity {
         name: TAKEOVER_OPERATOR.to_owned(),
         role: AdminRole::Admin,
+        // Never checked: the takeover calls the reload handlers itself, past `require_admin`.
+        scope: crate::operators::AdminScope::Unscoped,
         expires_at: None,
         sso: None,
+        credential: None,
     }
 }
 
@@ -329,7 +335,11 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     outcome(
         "operators",
-        admin::reload_operators(State(state.clone()), tenant(), Extension(who())).await,
+        // Without the check against the tenants' operators: the tenants in memory may be
+        // older than the files on this node's disk, and the tenants reload below refuses a
+        // tenant whose files share a token with the platform's new set.
+        admin::reload_operators_with(state.clone(), tenant(), who(), admin::TenantClash::Ignore)
+            .await,
     )?;
     outcome(
         "agents",

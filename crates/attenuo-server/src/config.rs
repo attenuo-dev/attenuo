@@ -2448,6 +2448,16 @@ pub struct AdminOperator {
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<time::OffsetDateTime>,
+    /// `"platform"`: the operator acts on the platform's routes (ADR-0039 section 4). Only
+    /// that value is accepted. With tenancy on every entry must set this or
+    /// [`tenant`](Self::tenant), not both; with tenancy off it changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// `"default"`: the operator acts on the default tenant's routes (ADR-0039 section 4).
+    /// Only that value is accepted here: the operators of any other tenant are the
+    /// `[[operators]]` of its own `tenant.toml`. With tenancy off it changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 /// `expires_at` of an `[[admin.operators]]` entry: an RFC 3339 time with an offset, written
@@ -4475,6 +4485,7 @@ impl Config {
                 .token
                 .as_deref()
                 .map(crate::operators::token_sha256),
+            false,
         )
     }
 
@@ -6018,6 +6029,8 @@ mod tests {
                     token_sha256,
                     role: AdminRole::Viewer,
                     expires_at: None,
+                    scope: None,
+                    tenant: None,
                 })
                 .collect();
             cfg.check_admin_operators().map_err(|e| e.to_string())
@@ -6069,6 +6082,8 @@ mod tests {
             token_sha256: crate::operators::token_sha256_hex("t"),
             role: crate::operators::AdminRole::Admin,
             expires_at: None,
+            scope: None,
+            tenant: None,
         });
         cfg.check_admin_token().unwrap();
         cfg.admin.token = Some("change-me".into());

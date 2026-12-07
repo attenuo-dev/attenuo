@@ -45,7 +45,8 @@ fn lock_poisoned() -> ApiError {
 /// `{path, sha256, loaded_at, policy_ids, warnings, policies: [{id, text}]}`. `sha256` and
 /// `loaded_at` describe the file text the engine loaded (at startup or by the last successful
 /// reload), so after an edit that was not reloaded they still describe the old text. `path`
-/// and `sha256` are `null` when no `policy.policies_path` is configured. With a platform guard
+/// and `sha256` are `null` when no `policy.policies_path` is configured; for a tenant other
+/// than the default, `path` is relative to the tenant's directory. With a platform guard
 /// (tenancy on with `[tenancy] guard_policies`, plan PR 9) the answer also has `guard:
 /// {policy_ids, policies: [{id, text}]}`, the guard the engine holds apart from the set: a
 /// tenant must be able to read the rules that deny its calls. Without one the member is
@@ -67,7 +68,7 @@ pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
         .map(|(id, text)| json!({ "id": id, "text": text }))
         .collect();
     let mut body = json!({
-        "path": tenant.policies_path,
+        "path": tenant.policies_shown,
         "sha256": loaded.sha256,
         "loaded_at": loaded.loaded_at.format(&Rfc3339).map_err(ApiError::internal)?,
         "policy_ids": engine.policy_ids(),

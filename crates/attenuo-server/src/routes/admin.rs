@@ -30,7 +30,7 @@ use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTIO
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
-use crate::operators::{required_role, AdminIdentity, AuthFailure};
+use crate::operators::{reaches, required_role, route_scope, AdminIdentity, AuthFailure};
 use crate::state::AppState;
 use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
@@ -57,6 +57,16 @@ pub const DEFAULT_AUDIT_PAGE: usize = 100;
 /// - A bearer that matches an operator whose `expires_at` has passed: the same 401, with the
 ///   code `admin_credential_expired`. The expiry is checked only after the comparison with
 ///   every credential.
+/// - With tenancy on, the credentials tried are the platform's and, under
+///   `/t/{tenant}/admin/`, that tenant's operators (`authenticate_bearer`): on the path of a
+///   tenant other than the default, a bearer that is no credential there answers the fixed
+///   `404 tenant_unknown` in place of the two 401s above, but for the tenant's own expired
+///   operator.
+/// - With tenancy on, a credential whose scope does not cover the route (ADR-0039 section 4,
+///   [`crate::operators::reaches`]): a default tenant's operator on a platform route; a
+///   platform operator on a tenant's route without a live grant of `POST /admin/tenants/{tenant}/access`; a credential with no scope
+///   anywhere. The answer is the fixed `404 tenant_unknown` of a tenant that does not exist,
+///   before the role is looked at, so it says nothing of the tenant or the role.
 /// - A role below [`required_role`] of the matched route (a route with no entry in
 ///   [`crate::operators::ROUTE_ROLES`] needs `admin`): 403 `admin_role_insufficient`, naming
 ///   the role needed.
@@ -72,10 +82,15 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let identity = match authenticate_bearer(&state, req.headers()) {
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let routed = prefixed.then_some(&tenant);
+    let identity = match authenticate_bearer(&state, req.headers(), routed) {
         Ok(identity) => identity,
         Err(resp) => return *resp,
     };
+    if let Err(resp) = check_scope(&state, &identity, &req) {
+        return *resp;
+    }
     if let Err(resp) = check_role(&identity, &req) {
         return *resp;
     }
@@ -83,16 +98,66 @@ pub async fn require_admin(
     next.run(req).await
 }
 
+/// The scope half of [`require_admin`] (ADR-0039 section 4): `404 tenant_unknown` when
+/// `identity`'s scope does not cover the route `req` matched and the tenant of its path (the
+/// tenant the dispatch of a `/t/{tenant}/admin/` route resolved, the default tenant without a
+/// prefix). Nothing with tenancy off. A route with no entry in
+/// [`crate::operators::ROUTE_ROLES`] is a platform route (fail closed).
+pub(crate) fn check_scope(
+    state: &AppState,
+    identity: &AdminIdentity,
+    req: &Request,
+) -> Result<(), Box<Response>> {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let kind = route_scope(req.method(), route);
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let now = state.now();
+    // A grant is live in the (term, epoch) it was made in only.
+    let term = state.leadership.serving();
+    let granted = |who: &AdminIdentity, t: &attenuo_core::TenantId| {
+        state.admin_access.live(who, t, now, term)
+    };
+    if reaches(
+        identity,
+        kind,
+        &tenant,
+        prefixed,
+        state.tenancy().is_some(),
+        granted,
+    ) {
+        return Ok(());
+    }
+    Err(Box::new(
+        crate::tenancy::routes::tenant_unknown().into_response(),
+    ))
+}
+
 /// The bearer half of [`require_admin`]: the identity of the admin credential whose token
 /// `headers` carry, or the answer that refuses the request (403 `admin_disabled`, or 401 with
 /// `WWW-Authenticate`). Reads `Authorization` and nothing else: never a cookie.
+///
+/// `routed` is the tenant a `/t/{tenant}/admin/` path named (`None` unprefixed and on the
+/// console): the credentials tried are the platform's and that tenant's operators only
+/// ([`AppState::admin_credentials_now`]). On the path of a tenant other than the default, a
+/// token that is not one of those credentials (an unknown token, another tenant's operator,
+/// an expired platform credential) answers the fixed `404 tenant_unknown` of a tenant that
+/// does not exist, so a caller with a token cannot tell from the answer whether the tenant
+/// exists (the response time is not made equal). A request with no token there answers 401,
+/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason.
 pub(crate) fn authenticate_bearer(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    routed: Option<&attenuo_core::TenantId>,
 ) -> Result<AdminIdentity, Box<Response>> {
     // One snapshot per request: a reload that swaps the set meanwhile does not affect it.
-    let creds = state.admin_credentials.snapshot();
-    if creds.is_empty() {
+    let creds = state.admin_credentials_now(routed);
+    let bearer = bearer_of(headers);
+    // A token on another tenant's path: whatever fails answers as a tenant that does not exist.
+    let hide = routed.is_some_and(|t| !t.is_default()) && !matches!(bearer, Ok(None));
+    if creds.is_empty() && !hide {
         return Err(Box::new(
             ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -102,12 +167,20 @@ pub(crate) fn authenticate_bearer(
             .into_response(),
         ));
     }
-    let identity = match bearer_of(headers) {
-        Ok(Some(token)) => creds.authenticate(token, state.now()),
+    let now = state.now();
+    let identity = match bearer {
+        Ok(Some(token)) => creds.authenticate(token, now),
         _ => Err(AuthFailure::Unknown),
+    };
+    let own_expired = match (&identity, bearer_of(headers)) {
+        (Err(AuthFailure::Expired { .. }), Ok(Some(token))) => creds.is_tenants_expired(token, now),
+        _ => false,
     };
     drop(creds);
     identity.map_err(|failure| {
+        if hide && !own_expired {
+            return Box::new(crate::tenancy::routes::tenant_unknown().into_response());
+        }
         let reason = match (&failure, bearer_of(headers)) {
             (AuthFailure::Expired { name }, _) => {
                 tracing::info!(operator = %name, "an expired admin credential was presented");
@@ -161,13 +234,19 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// `GET /admin/whoami`: the name, role and expiry of the credential that sent the request,
 /// `{"name": ..., "role": "viewer" | "operator" | "admin", "expires_at": <RFC 3339> | null}`.
 /// The operator of `[admin] token` is `{"name": "admin", "role": "admin", "expires_at":
-/// null}`. Reads nothing else and records nothing.
+/// null}`. With tenancy on (ADR-0039 section 4) it adds `scope: {platform, tenant}`: whether
+/// the credential covers the platform, and the tenant it covers (`null` for none); with tenancy
+/// off the answer is as before. Reads nothing else and records nothing.
 pub async fn whoami(Extension(who): Extension<AdminIdentity>) -> Json<Value> {
     let expires_at = who
         .expires_at
         .and_then(|t| t.format(&Rfc3339).ok())
         .map_or(Value::Null, Value::String);
-    Json(json!({ "name": who.name, "role": who.role, "expires_at": expires_at }))
+    let mut body = json!({ "name": who.name, "role": who.role, "expires_at": expires_at });
+    if let Some((platform, tenant)) = who.scope.shown() {
+        body["scope"] = json!({ "platform": platform, "tenant": tenant });
+    }
+    Json(body)
 }
 
 /// Body of `POST /admin/leases/{lease_id}/revoke`; an empty body is allowed.
@@ -2209,6 +2288,30 @@ pub async fn reload_operators(
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
+    reload_operators_with(state, tenant, who, TenantClash::Refuse).await
+}
+
+/// Whether an operators reload refuses a new set that holds the token of a loaded tenant's
+/// operator ([`reload_operators_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantClash {
+    /// `POST /admin/operators/reload`: refused (`422 operators_invalid`).
+    Refuse,
+    /// The takeover's reload: not checked. The tenants it would compare with are the ones
+    /// this node loaded before, which may be older than the files on its disk; the tenants
+    /// reload that follows in the takeover refuses a tenant whose files really share a token
+    /// with the new set, and until it runs a token that matches both authenticates nobody.
+    /// So no takeover fails on this check.
+    Ignore,
+}
+
+/// [`reload_operators`], checking the tenants' operators or not (`clash`).
+pub(crate) async fn reload_operators_with(
+    state: Arc<AppState>,
+    tenant: TenantCtx,
+    who: AdminIdentity,
+    clash: TenantClash,
+) -> Result<Json<Value>, ApiError> {
     let path = state.config_path.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -2219,6 +2322,9 @@ pub async fn reload_operators(
     // One reload at a time, from reading the file to the swap. The guard is handed to the
     // blocking task that records and swaps (below).
     let reloading = Arc::clone(&state.operators_reload).lock_owned().await;
+    // With tenancy on, the tenants reload's lock too: the tenants' operators checked below
+    // stay those in force until the swap.
+    let tenants_reloading = crate::tenancy::lock_tenants_reload(&state).await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -2233,6 +2339,27 @@ pub async fn reload_operators(
     let checked = console_roles.and_then(|roles| {
         crate::operators::operators_from_toml(&text)
             .and_then(|ops| current.with_operators(&ops))
+            .and_then(|new| {
+                // A token is never both a platform credential and a tenant's operator.
+                let taken = match clash {
+                    TenantClash::Refuse => crate::tenancy::tenant_operators_in(&state, &new),
+                    TenantClash::Ignore => Vec::new(),
+                };
+                if taken.is_empty() {
+                    Ok(new)
+                } else {
+                    let names: Vec<String> = taken
+                        .iter()
+                        .map(|(t, op)| format!("tenant `{t}` operator `{op}`"))
+                        .collect();
+                    Err(anyhow::anyhow!(
+                        "the list gives a platform credential the token of a tenant's \
+                         operator ({}); a platform credential may not share a token with a \
+                         tenant's operator",
+                        names.join(", ")
+                    ))
+                }
+            })
             .map(|new| (new, roles))
     });
     let (new, console_roles) = match checked {
@@ -2320,6 +2447,7 @@ pub async fn reload_operators(
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
+            let _tenants_reloading = tenants_reloading;
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
@@ -2339,9 +2467,16 @@ pub async fn reload_operators(
                 },
             )?;
             // Only while the request's term is the one served (see `change_memory`).
+            let in_force_now = Arc::clone(&new);
             state.leadership.change_memory(|c| {
                 new.warn_expired(now, "by the reload");
                 state.admin_credentials.swap(new, c);
+                // A grant of a tenant's access is held by a platform admin's credential: it
+                // ends when the reload removes the credential, changes its token or name, or
+                // takes away its role `admin` or its platform scope.
+                state
+                    .admin_access
+                    .retain(|c, subject| in_force_now.holds_platform_admin(c, subject));
                 if let Some((oidc, Some(roles), _)) = console_roles {
                     oidc.set_roles(roles);
                 }

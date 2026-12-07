@@ -651,6 +651,15 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
     next.run(req).await
 }
 
+/// Whether `req` is an admin route: `/admin/*`, or a tenant's `/t/{tenant}/admin/*` (plan
+/// PR 10), by the path as sent.
+pub(crate) fn is_admin_route(req: &Request) -> bool {
+    let path = req.uri().path();
+    path.starts_with("/admin/")
+        || crate::tenancy::routes::split(path)
+            .is_some_and(|(_, inner)| path.starts_with("/t/") && inner.starts_with("/admin/"))
+}
+
 /// Middleware: the request body deadline on every route, and the handler deadline on every
 /// route but the proxy ([`is_mcp_route`]) and `/admin/*` (see the module docs).
 pub(crate) async fn deadlines(
@@ -658,7 +667,7 @@ pub(crate) async fn deadlines(
     req: Request,
     next: Next,
 ) -> Response {
-    let bounded = !is_mcp_route(&req) && !req.uri().path().starts_with("/admin/");
+    let bounded = !is_mcp_route(&req) && !is_admin_route(&req);
     let (parts, body) = req.into_parts();
     let body = if body.is_end_stream() {
         body

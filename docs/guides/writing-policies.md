@@ -428,7 +428,7 @@ The guard is kept apart from the tenant's set, never merged into it. A tenant's 
 
 **An empty guard.** A guard file with no policy is refused, at start unless `[tenancy] guard_allow_empty = true` and at a reload unless the body says `{"allow_empty": true}`, and at a takeover unless an empty guard is already in force or `guard_allow_empty` is set: an emptied file is more often a mistake than a decision to drop every platform rule. The guard path is resolved (symlinks followed) at each read, and a path that leads into the tenants directory is refused, so a tenant cannot write the guard through its own files.
 
-**Reloads.** `POST /admin/guard/reload` reads the guard again (its audit record lists the ids added and removed); `POST /admin/tenants/{tenant}/policies/reload` reads one tenant's policy file again and changes no other tenant ([HTTP API](../reference/http-api.md#tenant-policies-and-the-platform-guard)). `GET /admin/policies` shows the guard in force (`guard: {policy_ids, policies}`), so it can be read when a denial needs explaining.
+**Reloads.** `POST /admin/guard/reload` reads the guard again (its audit record lists the ids added and removed); `POST /t/{tenant}/admin/policies/reload` (the tenant's own admin) reads one tenant's policy file again and changes no other tenant ([HTTP API](../reference/http-api.md#tenant-policies-and-the-platform-guard)). `GET /admin/policies` shows the guard in force (`guard: {policy_ids, policies}`), so it can be read when a denial needs explaining.
 
 ## Testing policies
 

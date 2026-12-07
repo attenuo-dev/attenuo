@@ -289,7 +289,6 @@ fn an_unknown_section_or_key_is_refused() {
     assert!(f.refused("acme").contains("max_inflight"));
     // Sections the ADR lists that no release defines yet.
     for (toml, what) in [
-        ("[[operators]]\nname = \"x\"\n", "[[operators]]"),
         (
             "[[console_roles]]\nclaim = \"groups\"\n",
             "[[console_roles]]",
@@ -300,6 +299,49 @@ fn an_unknown_section_or_key_is_refused() {
         let e = f.refused("acme");
         assert!(e.contains(what) && e.contains("not accepted"), "{e}");
     }
+}
+
+/// A tenant's `[[operators]]` act in that tenant only: an entry with `scope` or `tenant` (a
+/// platform operator, or one of another tenant) is refused, and so is a role the ADR does not
+/// have; a well-formed entry loads (ADR-0039 section 4).
+#[test]
+fn a_tenant_file_cannot_define_a_platform_operator() {
+    let f = Fixture::new();
+    let digest = "a".repeat(64);
+    for (extra, needle) in [
+        (
+            "scope = \"platform\"\n",
+            "cannot define a platform operator",
+        ),
+        (
+            "tenant = \"default\"\n",
+            "cannot define a platform operator",
+        ),
+        ("tenant = \"other\"\n", "cannot define a platform operator"),
+        ("scope = \"tenant\"\n", "cannot define a platform operator"),
+    ] {
+        f.write(
+            "acme",
+            &format!(
+                "[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"admin\"\n{extra}"
+            ),
+        );
+        let e = f.refused("acme");
+        assert!(
+            e.contains("[[operators]]") && e.contains(needle),
+            "{extra}: {e}"
+        );
+    }
+    f.write(
+        "acme",
+        &format!("[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"root\"\n"),
+    );
+    f.refused("acme");
+    f.write(
+        "acme",
+        &format!("[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"admin\"\n"),
+    );
+    f.load("acme").unwrap();
 }
 
 /// `[issuer]` holds lifetimes only: no issuer, audience or key location.
@@ -796,13 +838,15 @@ async fn the_routes_need_the_admin_role() {
         token_sha256: crate::operators::token_sha256_hex(&viewer),
         role: crate::operators::AdminRole::Viewer,
         expires_at: None,
+        scope: Some("platform".into()),
+        tenant: None,
     });
     let (app, _) = server(&f);
     for (method, path) in [
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants/reload"),
         ("POST", "/admin/guard/reload"),
-        ("POST", "/admin/tenants/acme/policies/reload"),
+        ("POST", "/admin/tenants/acme/access"),
     ] {
         let (status, body) = send(&app, method, path, &viewer).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
@@ -824,7 +868,7 @@ async fn without_tenancy_the_routes_are_absent() {
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants/reload"),
         ("POST", "/admin/guard/reload"),
-        ("POST", "/admin/tenants/acme/policies/reload"),
+        ("POST", "/admin/tenants/acme/access"),
     ] {
         let (status, _) = send(&app, method, path, &token).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");

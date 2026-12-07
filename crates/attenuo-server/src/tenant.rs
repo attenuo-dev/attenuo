@@ -165,6 +165,10 @@ pub struct TenantState {
     pub pipeline: Arc<Pipeline>,
     /// Policy file to re-read on reload; `None` when no policy file is configured.
     pub policies_path: Option<PathBuf>,
+    /// The policy file as `GET /admin/policies` shows it: the configured path for the default
+    /// tenant, the path relative to the tenant's directory for another, so that a tenant's
+    /// admin never sees where the platform keeps its files.
+    pub policies_shown: Option<String>,
     /// Digest and load time of the policy set in force, for `GET /admin/policies`. The engine
     /// does not keep them, so they live here: set at startup and on every successful reload
     /// (the engine is swapped while this lock is held for writing, and `GET /admin/policies`
@@ -233,6 +237,7 @@ pub(crate) struct TenantParts {
     pub(crate) keys: SharedKeys,
     pub(crate) pipeline: Arc<Pipeline>,
     pub(crate) policies_path: Option<PathBuf>,
+    pub(crate) policies_shown: Option<String>,
     pub(crate) loaded_policies: InForce<LoadedPolicies>,
     pub(crate) client_rules: ClientRules,
     pub(crate) root_grants: Vec<RootGrant>,
@@ -267,6 +272,7 @@ impl TenantState {
             keys_reload: Arc::new(tokio::sync::Mutex::new(())),
             pipeline: p.pipeline,
             policies_path: p.policies_path,
+            policies_shown: p.policies_shown,
             loaded_policies: p.loaded_policies,
             policy_reload: Arc::new(tokio::sync::Mutex::new(())),
             agents_reload: Arc::new(tokio::sync::Mutex::new(())),
@@ -814,6 +820,17 @@ pub struct TenantCtx(Arc<TenantState>);
 #[derive(Clone)]
 pub(crate) struct RoutedTenant(pub(crate) Arc<TenantState>);
 
+impl RoutedTenant {
+    /// The tenant of a request for a scope check: the tenant the dispatcher put in `ext`, with
+    /// `true` (the path had a tenant prefix), or the default tenant with `false`.
+    pub(crate) fn of_request(ext: &axum::http::Extensions) -> (TenantId, bool) {
+        match ext.get::<Self>() {
+            Some(t) => (t.0.id().clone(), true),
+            None => (TenantId::default_tenant(), false),
+        }
+    }
+}
+
 impl TenantCtx {
     /// The context of `tenant`, for platform code that calls a handler itself (the takeover).
     pub(crate) fn of(tenant: Arc<TenantState>) -> Self {
@@ -923,11 +940,20 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
-        // The platform guard's reload and a tenant's policy reload (plan PR 9): platform
-        // routes (`POST /admin/guard/reload`, `POST /admin/tenants/{tenant}/policies/reload`)
-        // that name the tenant they change in the registry.
+        // The platform guard's reload (plan PR 9), a platform route (`POST /admin/guard/reload`),
+        // and a tenant's policy reload, which names the tenant it changes in the registry: the
+        // tenant's own route (`POST /t/{tenant}/admin/policies/reload`, plan PR 10) gives it the
+        // name of its `TenantCtx`.
         "tenancy/guard.rs",
         "tenancy/policy_reload.rs",
+        // A platform admin's access to a tenant (plan PR 10): a platform route
+        // (`POST /admin/tenants/{tenant}/access`) that resolves the tenant it names in the
+        // registry and writes its record in that tenant's chain. The tenants' admin routes
+        // (`/t/{tenant}/admin/...`): the outer templates of the dispatch, like
+        // `tenancy/routes.rs`; the handlers they call are in `routes/`, and a tenant's own
+        // policy and keys reloads take the tenant from their `TenantCtx`.
+        "tenancy/access.rs",
+        "tenancy/admin_routes.rs",
         // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
         // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.

@@ -73,6 +73,9 @@ pub struct AppState {
     /// none answers every admin call 403 `admin_disabled`. `POST /admin/operators/reload`
     /// swaps the operators in whole.
     pub admin_credentials: crate::operators::SharedAdminCredentials,
+    /// The live grants of `POST /admin/tenants/{tenant}/access` (ADR-0039 section 4): a
+    /// platform admin's hour as a tenant's admin. In this node's memory only.
+    pub admin_access: crate::operators::AccessGrants,
     /// Held by `POST /admin/operators/reload` from reading the file to the swap, so two
     /// reloads cannot cross. Taken owned, as `policy_reload`.
     pub operators_reload: Arc<tokio::sync::Mutex<()>>,
@@ -662,6 +665,11 @@ impl AppState {
             keys,
             pipeline,
             policies_path: config.policy.policies_path.clone(),
+            policies_shown: config
+                .policy
+                .policies_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
             loaded_policies,
             client_rules,
             root_grants: config.root_grants.clone(),
@@ -696,6 +704,7 @@ impl AppState {
             user_window_retention,
             lease_maintenance,
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
+            admin_access: crate::operators::AccessGrants::default(),
             operators_reload: Arc::new(tokio::sync::Mutex::new(())),
             config_path: config.source_path.clone(),
             config_sections,
@@ -812,7 +821,14 @@ impl AppState {
         config: &Config,
         tenancy: crate::tenancy::Tenancy,
     ) -> anyhow::Result<Self> {
+        // Every `[[admin.operators]]` entry must have a scope with tenancy on (ADR-0039
+        // section 4): an entry with neither `scope` nor `tenant` refuses the start, so nobody
+        // keeps platform rights by accident. `[admin] token` becomes the platform's admin and
+        // the default tenant's.
+        let admin = crate::operators::AdminCredentials::with_tenancy(&config.admin)
+            .context("[[admin.operators]] with tenancy on")?;
         let changing = crate::in_force::Changing::unshared(&mut self);
+        self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
         // The platform guard first, then the default tenant's engine with it and with every
         // tenant's bounds, then the tenants, each checked with it.
@@ -834,9 +850,12 @@ impl AppState {
             }),
         );
         self.tenants.replace_guard(&changing, Arc::new(guard));
-        let scan = tenancy
+        let mut scan = tenancy
             .scan(now, self.tenants.guard())
             .map_err(|e| anyhow::anyhow!(e))?;
+        // A tenant's operator never has the token of a platform credential: such a tenant is
+        // refused, and is not served (ADR-0039 section 4).
+        crate::tenancy::refuse_platform_tokens(&mut scan, &self.admin_credentials.snapshot());
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
@@ -863,6 +882,31 @@ impl AppState {
     /// is accepted).
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// The admin credentials in force for one request: the platform config's
+    /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
+    /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
+    /// of that tenant when it is enabled (ADR-0039 section 4), each set as one snapshot. A
+    /// tenant's operators are never tried for another tenant, so a handler authenticates
+    /// against this and never reaches the tenant registry itself.
+    pub(crate) fn admin_credentials_now(
+        &self,
+        routed: Option<&attenuo_core::TenantId>,
+    ) -> crate::operators::CredentialsNow {
+        let platform = self.admin_credentials.snapshot();
+        let tenant = match routed {
+            Some(id) if self.tenancy.is_some() && !id.is_default() => self
+                .tenants
+                .others()
+                .entries
+                .get(id.as_str())
+                .and_then(|e| e.spec.as_ref())
+                .filter(|spec| spec.enabled)
+                .map(|spec| Arc::clone(&spec.operators)),
+            _ => None,
+        };
+        crate::operators::CredentialsNow { platform, tenant }
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,

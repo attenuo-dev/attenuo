@@ -17,16 +17,19 @@
 //! **Routes.** A tenant other than the default is a [`spec::TenantSpec`]: its checked config,
 //! the caps in force, its digest and whether it is enabled; and its keys (PR 7). Its routes on
 //! the main listener, under `/t/{tenant}/` (`routes`, PR 8), are served from a
-//! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). It has no
-//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), and no notifiers or
-//! export sinks (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
+//! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). Its admin
+//! routes are under `/t/{tenant}/admin/` (`admin_routes`, PR 10), for its own `[[operators]]`
+//! and for a platform admin with a grant of `POST /admin/tenants/{tenant}/access` (`access`).
+//! It has no notifiers or export sinks yet (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
 //! with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
 //! tenancy through a test-only constructor.
 
+pub(crate) mod access;
 pub(crate) mod admin;
+pub(crate) mod admin_routes;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -87,6 +90,15 @@ pub struct Tenancy {
     /// policy file in between.
     #[cfg(test)]
     pub(crate) before_policy_load: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: make the grant of `POST /admin/tenants/{tenant}/access` fail as a node that lost
+    /// its term between the records and the grant does (`not_leader`).
+    #[cfg(test)]
+    pub(crate) fail_access_grant: std::sync::atomic::AtomicBool,
+    /// Tests: run with the tenant's name on the blocking thread of
+    /// `POST /admin/tenants/{tenant}/access`, after its records and right before its grant, so
+    /// a test can reload the tenants in between.
+    #[cfg(test)]
+    pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
 }
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
@@ -137,6 +149,10 @@ impl Tenancy {
             before_tenant_record: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_policy_load: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_access_grant: Default::default(),
+            #[cfg(test)]
+            before_access_grant: std::sync::Mutex::new(None),
         }))
     }
 
@@ -411,6 +427,74 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.dpop.drop_replay_parts_except(&served, state.now());
 }
 
+/// Refuse, in `scan`, each tenant whose `[[operators]]` hold the token of a credential of
+/// `platform` (`[admin] token` or any `[[admin.operators]]` entry, expired or not), before
+/// [`merge`] (ADR-0039 section 4): a token is never both a platform credential and a tenant's
+/// operator. A tenant refused on a reload keeps what it had (as for any refusal); at the
+/// start it is not served. The same token in two tenants is allowed: a tenant's operator is
+/// only ever tried on its own tenant's path. The reason names the operator, never the token
+/// or its digest.
+pub fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
+    let platform: std::collections::BTreeSet<[u8; 32]> =
+        platform.named_digests().map(|(_, d)| d).collect();
+    for (name, slot) in &mut scan.tenants {
+        let Ok(spec) = slot else { continue };
+        let mut taken: Vec<&str> = spec
+            .operators
+            .named_digests()
+            .filter(|(_, d)| platform.contains(d))
+            .map(|(op, _)| op)
+            .collect();
+        taken.sort_unstable();
+        if let Some(op) = taken.first() {
+            *slot = Err(format!(
+                "tenant `{name}`: [[operators]] `{op}` has the token of a platform credential; a \
+                 tenant's operator may not share a token with a platform credential"
+            ));
+        }
+    }
+}
+
+/// Each loaded tenant's operator (enabled tenant or not) whose token `platform` would hold,
+/// as `(tenant, operator)`, sorted: an operators reload that would make one of them a
+/// platform credential is refused (ADR-0039 section 4). Empty with tenancy off.
+pub(crate) fn tenant_operators_in(
+    state: &crate::state::AppState,
+    platform: &crate::operators::AdminCredentials,
+) -> Vec<(String, String)> {
+    if state.tenancy().is_none() {
+        return Vec::new();
+    }
+    let platform: std::collections::BTreeSet<[u8; 32]> =
+        platform.named_digests().map(|(_, d)| d).collect();
+    let mut taken: Vec<(String, String)> = Vec::new();
+    for (name, entry) in &state.tenants().others().entries {
+        let Some(spec) = entry.spec.as_ref() else {
+            continue;
+        };
+        for (op, d) in spec.operators.named_digests() {
+            if platform.contains(&d) {
+                taken.push((name.clone(), op.to_owned()));
+            }
+        }
+    }
+    taken.sort();
+    taken
+}
+
+/// The lock that keeps an operators reload and a tenants reload apart, so that each checks
+/// the other's credentials as they are at its swap ([`tenant_operators_in`],
+/// [`refuse_platform_tokens`]): the tenants reload's lock, `None` with tenancy off. Taken
+/// after `AppState::operators_reload`, never before it.
+pub(crate) async fn lock_tenants_reload(
+    state: &crate::state::AppState,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match state.tenancy() {
+        Some(t) => Some(Arc::clone(&t.reload).lock_owned().await),
+        None => None,
+    }
+}
+
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,
 /// disabled or unchanged); a tenant whose files are refused keeps its old spec, with the
 /// reason; a tenant gone from the directory is removed.
@@ -488,6 +572,9 @@ pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Change
 
 #[cfg(test)]
 mod registry_tests;
+
+#[cfg(test)]
+mod admin_scope_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]

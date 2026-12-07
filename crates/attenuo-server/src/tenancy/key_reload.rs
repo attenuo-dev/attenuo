@@ -1,5 +1,6 @@
 //! A tenant's keys reload (ADR-0039 section 3; plan PR 7): the function behind
-//! `POST /t/{tenant}/admin/keys/reload`, which plan PR 10 mounts. It reads the tenant's key
+//! `POST /t/{tenant}/admin/keys/reload`, one of the tenant's admin routes (plan PR 10,
+//! `crate::tenancy::admin_routes`). It reads the tenant's key
 //! again from where the platform keeps it ([`crate::tenancy::keys::KeySource`]), checks it as
 //! the default tenant's keys reload checks its keys, and puts it in force for that tenant
 //! alone: its issuer, verifier, JWKS and checkpoint keys, and the signer and the trusted keys
@@ -20,10 +21,12 @@
 //! The record (`admin.keys.reload`, an `allow` or a refused `deny`) goes in the tenant's own
 //! audit chain. A reload that passed its checks is applied even when its record cannot be
 //! written, since it is how a tenant whose signer fails is put right: the action is then
-//! logged and counted as unaudited. The exception is the default tenant's too: on a leader on
-//! Postgres serving a term, a reload that drops a key from the chain's trust is applied only
-//! with its record, and refused (`admin_action_not_audited`) when the record cannot be
-//! written. On SQLite it is applied with the checkpoint slack, as the default's.
+//! logged and counted as unaudited. Two exceptions are applied only with their record, and
+//! refused (`admin_action_not_audited`) when it cannot be written: a reload sent with
+//! `allow_drop_current` or `allow_drop_audit_key`, whose flag waives a check that guards the
+//! tenant's trust, and, as for the default tenant, on a leader on Postgres serving a term, a
+//! reload that drops a key from the chain's trust. Otherwise a reload that drops a key is
+//! applied on SQLite with the checkpoint slack, as the default's.
 //!
 //! **One change of keys at a time.** The checks that matter to other owners (the tenant still
 //! registered and enabled, with the entry the reload began with; no `kid` of the platform's or
@@ -68,6 +71,30 @@ pub struct TenantKeysReloadBody {
     /// tenant's chain holds, or signs them now (`keys_reload_drops_audit_key` without it).
     #[serde(default)]
     pub allow_drop_audit_key: bool,
+}
+
+/// `POST /t/{tenant}/admin/keys/reload` (role `admin`, a tenant route, mounted only with
+/// tenancy on; ADR-0039 sections 3 and 4): [`reload_tenant_keys`] for the tenant of the
+/// request's context, which the dispatch of the tenant routes resolved from the path. The body
+/// is empty or a [`TenantKeysReloadBody`].
+///
+/// # Errors
+///
+/// 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
+pub(crate) async fn reload_own_keys(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    tenant: crate::tenant::TenantCtx,
+    axum::Extension(who): axum::Extension<AdminIdentity>,
+    crate::routes::extract::Body(body): crate::routes::extract::Body,
+) -> Result<axum::Json<Value>, ApiError> {
+    let opts: TenantKeysReloadBody = if body.is_empty() {
+        TenantKeysReloadBody::default()
+    } else {
+        crate::routes::parse_json(&body)?
+    };
+    reload_tenant_keys(&state, tenant.name(), who, opts)
+        .await
+        .map(axum::Json)
 }
 
 /// The `kid`s of the platform's keys, which no tenant may use: the default tenant's verifying
@@ -133,8 +160,9 @@ fn other_tenants_kids(state: &AppState, tenant: &str) -> Vec<(String, BTreeSet<S
 /// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
 /// of the platform or of another tenant; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides. The 422s are audited as a `deny` in
-/// the tenant's chain. `admin_action_not_audited` for a reload that drops a key whose record
-/// cannot be written on a leader on Postgres (see the module docs).
+/// the tenant's chain. `admin_action_not_audited`, and nothing changes, when the record cannot
+/// be written for a reload sent with `allow_drop_current` or `allow_drop_audit_key`, or for one
+/// that drops a key on a leader on Postgres (see the module docs).
 pub async fn reload_tenant_keys(
     state: &Arc<AppState>,
     tenant: &str,
@@ -334,6 +362,10 @@ pub async fn reload_tenant_keys(
     let answer_signing = new_signing.clone();
     let swapped = changed || config_changed || current.is_none();
     let drops = !removed.is_empty();
+    // A reload sent with a flag that waives a refusal (`allow_drop_current`,
+    // `allow_drop_audit_key`) overrides a check that guards the tenant's trust: it is applied
+    // only with its record.
+    let overrides = opts.allow_drop_current || opts.allow_drop_audit_key;
     let new_kid_set = kids_of(&new);
     let refusal_args = args.clone();
     #[cfg(test)]
@@ -380,11 +412,12 @@ pub async fn reload_tenant_keys(
             }
             let stores = s.stores_of(id.clone());
             // A reload that passed its checks stands even when it cannot be recorded (logged
-            // and counted), as the default tenant's, with one exception that is the default's
-            // too: on a leader on Postgres serving a term, a reload that drops a key from the
-            // chain's trust is applied only with its record, and refused when the record
-            // cannot be written.
-            let bound = drops && crate::cluster_status::drops_need_record(s);
+            // and counted), as the default tenant's, with two exceptions, applied only with
+            // their record and refused when it cannot be written: a reload sent with
+            // `allow_drop_current` or `allow_drop_audit_key`, and, on a leader on Postgres
+            // serving a term, a reload that drops a key from the chain's trust (the default's
+            // rule too).
+            let bound = overrides || (drops && crate::cluster_status::drops_need_record(s));
             let record = crate::routes::admin_record(
                 &who,
                 TOOL,

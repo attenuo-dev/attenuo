@@ -1353,7 +1353,7 @@ mod tests {
         }
     }
 
-    fn source(clock: Arc<attenuo_core::ManualClock>) -> BundleSource {
+    fn source(clock: Arc<dyn attenuo_core::Clock>) -> BundleSource {
         BundleSource::new(
             "https://spire.test/".into(),
             "https://spire.test/".into(),
@@ -1391,7 +1391,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bundle_is_fetched_kept_and_dropped_by_the_rules() {
-        let clock = attenuo_core::ManualClock::new();
+        let clock = SetClock::frozen();
         let s = source(clock.clone());
         let (doc, calls) = serve(&s);
         let (a, b) = (ca("a"), ca("b"));
@@ -1400,39 +1400,39 @@ mod tests {
         let yes = |_: &Bundle| true;
         // Down before the first fetch: no one is authenticated; then the backoff holds
         // further fetches back.
-        assert_eq!(s.bundle(now(&clock), yes).await.err(), Some(NEVER_FETCHED));
-        assert_eq!(s.bundle(now(&clock), yes).await.err(), Some(NEVER_FETCHED));
+        assert_eq!(s.bundle(clock.t(), yes).await.err(), Some(NEVER_FETCHED));
+        assert_eq!(s.bundle(clock.t(), yes).await.err(), Some(NEVER_FETCHED));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         clock.advance(Duration::from_secs(5));
         *doc.lock().unwrap() = Ok(json!({"keys": [x509(&a)], "spiffe_sequence": 1}));
-        let got = s.bundle(now(&clock), yes).await;
+        let got = s.bundle(clock.t(), yes).await;
         assert_eq!(sha(&got), Some(sha_a.clone()));
         let first = got.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         // Within the refresh time: no fetch.
         clock.advance(Duration::from_secs(299));
         assert!(Arc::ptr_eq(
-            &s.bundle(now(&clock), yes).await.unwrap(),
+            &s.bundle(clock.t(), yes).await.unwrap(),
             &first
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         // The same roots again: the roots in force are kept, so cached answers stay valid.
         clock.advance(Duration::from_secs(1));
-        let again = s.bundle(now(&clock), yes).await.unwrap();
+        let again = s.bundle(clock.t(), yes).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(Arc::ptr_eq(&again.roots, &first.roots));
         // A rotation: the new roots are in force at the next refresh.
         *doc.lock().unwrap() = Ok(json!({"keys": [x509(&b)], "spiffe_sequence": 2}));
         clock.advance(Duration::from_secs(300));
-        assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_b.clone()));
+        assert_eq!(sha(&s.bundle(clock.t(), yes).await), Some(sha_b.clone()));
         // Endpoint down after a good fetch: the last good bundle is used, without waiting
         // during the backoff, until the maximum age; then no one is authenticated.
         *doc.lock().unwrap() = Err("down".into());
-        let fetched = now(&clock);
+        let fetched = clock.t();
         for _ in 0..12 {
             clock.advance(Duration::from_secs(300));
-            let got = s.bundle(now(&clock), yes).await;
-            if now(&clock) < fetched + MAX_AGE_SECS {
+            let got = s.bundle(clock.t(), yes).await;
+            if clock.t() < fetched + MAX_AGE_SECS {
                 assert_eq!(sha(&got), Some(sha_b.clone()));
             } else {
                 assert_eq!(got.err(), Some(TOO_OLD));
@@ -1442,7 +1442,7 @@ mod tests {
         // non-CA root after a good fetch.
         clock.advance(Duration::from_secs(60));
         *doc.lock().unwrap() = Ok(json!({"keys": [x509(&a)], "spiffe_sequence": 3}));
-        assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_a.clone()));
+        assert_eq!(sha(&s.bundle(clock.t(), yes).await), Some(sha_a.clone()));
         for refused in [
             json!({"keys": [x509(&b)], "spiffe_sequence": 2}),
             json!({"keys": [x509(&b)]}),
@@ -1451,43 +1451,43 @@ mod tests {
         ] {
             *doc.lock().unwrap() = Ok(refused);
             clock.advance(Duration::from_secs(300));
-            assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_a.clone()));
+            assert_eq!(sha(&s.bundle(clock.t(), yes).await), Some(sha_a.clone()));
         }
     }
 
     #[tokio::test]
     async fn an_unknown_issuer_refetches_at_most_once_per_cooldown() {
-        let clock = attenuo_core::ManualClock::new();
+        let clock = SetClock::frozen();
         let s = source(clock.clone());
         let (doc, calls) = serve(&s);
         *doc.lock().unwrap() = Ok(json!({"keys": [x509(&ca("a"))], "spiffe_refresh_hint": 1}));
         let no = |_: &Bundle| false;
-        s.bundle(now(&clock), |_| true).await.unwrap();
+        s.bundle(clock.t(), |_| true).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // The hint is raised to the minimum refresh time.
         clock.advance(Duration::from_secs(29));
-        s.bundle(now(&clock), |_| true).await.unwrap();
+        s.bundle(clock.t(), |_| true).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         clock.advance(Duration::from_secs(1));
-        s.bundle(now(&clock), |_| true).await.unwrap();
+        s.bundle(clock.t(), |_| true).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         // A certificate of an unknown issuer: one refetch per cooldown, however many requests.
         *doc.lock().unwrap() = Ok(json!({"keys": [x509(&ca("a"))]}));
         clock.advance(Duration::from_secs(30));
-        s.bundle(now(&clock), |_| true).await.unwrap();
+        s.bundle(clock.t(), |_| true).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         for _ in 0..100 {
-            s.bundle(now(&clock), no).await.unwrap();
+            s.bundle(clock.t(), no).await.unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 4, "one refetch per cooldown");
         clock.advance(Duration::from_secs(FORCED_REFETCH_COOLDOWN_SECS as u64 - 1));
         for _ in 0..100 {
-            s.bundle(now(&clock), no).await.unwrap();
+            s.bundle(clock.t(), no).await.unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         clock.advance(Duration::from_secs(1));
         for _ in 0..100 {
-            s.bundle(now(&clock), no).await.unwrap();
+            s.bundle(clock.t(), no).await.unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
@@ -1695,9 +1695,28 @@ mod tests {
         assert_eq!(s.inner.lock().failures, 1);
     }
 
-    /// A clock that a test sets, backwards too.
+    /// A clock that a test sets, backwards too. Its wall time moves only when the test moves
+    /// it, so a test that compares seconds read from it with seconds the code under test read
+    /// meanwhile never sees a real second tick between them.
     #[derive(Debug)]
     struct SetClock(Mutex<i64>);
+
+    impl SetClock {
+        /// A clock frozen at [`NOW`].
+        fn frozen() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(NOW)))
+        }
+
+        /// The time now, in Unix seconds.
+        fn t(&self) -> i64 {
+            *self.0.lock().unwrap()
+        }
+
+        /// Move the clock forward by `by`, whole seconds.
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += i64::try_from(by.as_secs()).unwrap();
+        }
+    }
 
     impl attenuo_core::Clock for SetClock {
         fn now_utc(&self) -> time::OffsetDateTime {

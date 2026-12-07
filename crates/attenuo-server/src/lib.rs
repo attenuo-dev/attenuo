@@ -602,6 +602,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if config.admin.on_main_listener() {
         // Never on the forwarding listener (`forwarded::only_served_routes` below).
         api = api.merge(admin_routes(&state));
+        // The tenants' admin routes, under `/t/{tenant}/admin/` (ADR-0039 section 4, plan
+        // PR 10): where the admin routes are, and only with tenancy on.
+        if state.tenancy().is_some() {
+            api = api.merge(tenancy::admin_routes::routes(&state));
+        }
     }
     // The routes of the tenants other than the default, under `/t/{tenant}/` (ADR-0039
     // section 3, plan PR 8): only with tenancy on. Without it the paths are unknown, as before.
@@ -699,7 +704,12 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
 /// discovery; any other path answers as an unknown path does on the main listener). [`run`]
 /// serves it when `[admin] listen` is set.
 pub fn admin_router(state: Arc<AppState>) -> Router {
-    let admin = admin_routes(&state)
+    let mut admin = admin_routes(&state);
+    // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on.
+    if state.tenancy().is_some() {
+        admin = admin.merge(tenancy::admin_routes::routes(&state));
+    }
+    let admin = admin
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
@@ -774,8 +784,8 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
                 post(tenancy::admin::reload_tenants),
             )
             .route(
-                "/admin/tenants/{tenant}/policies/reload",
-                post(tenancy::policy_reload::reload_tenant_policies_route),
+                "/admin/tenants/{tenant}/access",
+                post(tenancy::access::grant_access),
             )
             .route("/admin/guard/reload", post(tenancy::guard::reload_guard));
     }

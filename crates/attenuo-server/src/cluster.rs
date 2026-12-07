@@ -1357,8 +1357,9 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "a reload acts on the leader, with its record (mounted only with tenancy on)",
     ),
     (
-        "/admin/tenants/{tenant}/policies/reload",
-        "a reload acts on the leader, with its record (mounted only with tenancy on)",
+        "/admin/tenants/{tenant}/access",
+        "a grant acts on the leader, which keeps it, with its records (mounted only with \
+         tenancy on)",
     ),
     (
         "/admin/guard/reload",
@@ -1441,6 +1442,88 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "/admin/whoami",
         "names the caller from the operators the node loaded: a standby's may still list an \
          operator the leader removed",
+    ),
+    // The admin routes of the tenants other than the default (plan PR 10, mounted only with
+    // tenancy on): each as the default tenant's admin route it serves.
+    (
+        "/t/{tenant}/admin/whoami",
+        "as /admin/whoami, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/leases/revoke",
+        "as /admin/leases/revoke, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/leases/{lease_id}",
+        "as /admin/leases/{lease_id}, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/leases/{lease_id}/revoke",
+        "as /admin/leases/{lease_id}/revoke, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/leases/{lease_id}/tree",
+        "as /admin/leases/{lease_id}/tree, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/budgets/refund",
+        "as /admin/budgets/refund, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit",
+        "as /admin/audit, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/verify",
+        "as /admin/audit/verify, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/entries/{seq}",
+        "as /admin/audit/entries/{seq}, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/records/{id}",
+        "as /admin/audit/records/{id}, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/checkpoints",
+        "as /admin/audit/checkpoints, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/checkpoint",
+        "as /admin/audit/checkpoint, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/export",
+        "as /admin/audit/export, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/audit/export/sinks",
+        "as /admin/audit/export/sinks, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/policies",
+        "as /admin/policies, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/policies/evaluate",
+        "as /admin/policies/evaluate, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/policies/reload",
+        "as /admin/policies/reload, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/keys/reload",
+        "as /admin/keys/reload, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/approvals",
+        "as /admin/approvals, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/approvals/{id}",
+        "as /admin/approvals/{id}, for the tenant (and a platform admin's access lives on the leader)",
     ),
 ];
 
@@ -3283,7 +3366,7 @@ mod tests {
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
-            ("state.rs", ".swap(", 1, INSTALL),
+            ("state.rs", ".swap(", 2, INSTALL),
             ("state.rs", ".loaded_policies.replace(", 1, INSTALL),
             ("state.rs", ".replace_guard(", 1, INSTALL),
             ("state.rs", ".replace_keyring(", 1, INSTALL),
@@ -3360,12 +3443,18 @@ mod tests {
             ("limits.rs", 4, "rate windows and in-flight counts, and each tenant's rate tables (made at its first request, kept for the process): a count made late refuses more, never less"),
             ("metrics.rs", 120, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
-            ("operators.rs", 1, "the operators in force: changed through change_memory"),
+            (
+                "operators.rs",
+                2,
+                "the operators in force (changed through change_memory), and the grants of \
+                 POST /admin/tenants/{tenant}/access (added through change_memory after both \
+                 records were written; each ends by itself after its hour)",
+            ),
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
             ("state.rs", 1, "the operators' reload lock"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 7, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 9, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
             ("tenant.rs", 18, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
