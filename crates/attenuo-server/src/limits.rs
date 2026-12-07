@@ -1697,9 +1697,11 @@ mod tests {
                 async move { send(&app, "GET", "/t/alpha/token").await }
             }));
         }
-        while alpha.available_permits() > 0 || global.available_permits() > 2 {
+        // Both hold a global permit once they run; each took its tenant's permit before.
+        while global.available_permits() > 2 {
             tokio::task::yield_now().await;
         }
+        assert_eq!(alpha.available_permits(), 0, "alpha's share is in use");
         let refused = send(&app, "GET", "/t/alpha/token").await;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
