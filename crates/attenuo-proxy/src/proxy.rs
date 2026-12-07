@@ -372,8 +372,15 @@ pub fn router_with_clock(
     let max_request_body = config.max_request_body_bytes.max(1);
     let record_window = config.record_window;
     let record_window_max_keys = config.record_window_max_keys;
-    let client = upstream_client(config.upstream_connect_timeout);
-    let direct = credential_client(config.upstream_connect_timeout);
+    // The caller's client, for every upstream, when it gives one (a tenant's, bound by its
+    // egress rule); otherwise the proxy's own.
+    let (client, direct) = match &config.upstream_client {
+        Some(c) => (c.client().clone(), c.client().clone()),
+        None => (
+            upstream_client(config.upstream_connect_timeout),
+            credential_client(config.upstream_connect_timeout),
+        ),
+    };
     let response_timeout = config.upstream_response_timeout;
     let sessions = SessionRegistry::new(config.session_ttl, config.max_sessions)
         .with_max_per_principal(config.max_sessions_per_principal);
@@ -842,6 +849,10 @@ fn unknown_server(server: &str) -> Response {
 /// The `{server}` of `/mcp/{server}`. A name that is not UTF-8 once percent-decoded is refused
 /// as HTTP 400 with JSON-RPC `-32600` and `id: null`, not axum's `text/plain` rejection (K-10);
 /// the message does not repeat the name.
+///
+/// Taken by its name, so the route may be reached under an outer route with parameters of its
+/// own (the server's tenant routes, `/t/{tenant}/mcp/{server}`, whose parameters stay in the
+/// request): the last `server` is this route's.
 struct ServerName(String);
 
 impl<S: Send + Sync> FromRequestParts<S> for ServerName {
@@ -851,10 +862,20 @@ impl<S: Send + Sync> FromRequestParts<S> for ServerName {
         parts: &mut axum::http::request::Parts,
         state: &S,
     ) -> Result<Self, Response> {
-        match Path::<String>::from_request_parts(parts, state).await {
-            Ok(Path(server)) => Ok(ServerName(server)),
+        let named = Path::<Vec<(String, String)>>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| e.body_text())
+            .and_then(|Path(params)| {
+                params
+                    .into_iter()
+                    .rev()
+                    .find_map(|(k, v)| (k == "server").then_some(v))
+                    .ok_or_else(|| "the route has no `server` parameter".to_owned())
+            });
+        match named {
+            Ok(server) => Ok(ServerName(server)),
             Err(e) => {
-                tracing::debug!(error = ?e.body_text(), "request rejected: bad server name");
+                tracing::debug!(error = ?e, "request rejected: bad server name");
                 let body = attenuo_error(
                     Value::Null,
                     CODE_INVALID_REQUEST,

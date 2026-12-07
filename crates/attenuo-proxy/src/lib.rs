@@ -232,7 +232,7 @@ pub use auth::{
     CallContext, ClientCertThumbprint, DeclinedApproval, RequestAuth, META_APPROVAL_KEY,
     REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
-pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamConfig};
+pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamClient, UpstreamConfig};
 pub use credential::{
     CredentialConfig, CredentialError, CredentialKind, UpstreamCredential, UpstreamCredentials,
 };
