@@ -582,7 +582,7 @@ With tenancy on, every `[[admin.operators]]` entry must have a scope: `scope = "
 - `[admin] token` is both: a platform `admin` and the default tenant's `admin`.
 - A tenant's own operators (the `[[operators]]` of its `tenant.toml`) reach that tenant's admin routes, under `/t/<tenant>/admin/` (`GET /t/<tenant>/admin/whoami` included), and nothing else. They are tried on that path only: on an unprefixed route and on the console their token is an unknown credential (`401`).
 
-A credential on a route its scope does not cover is answered `404 tenant_unknown`, the answer of a tenant that does not exist, and so is a token that is no credential on a tenant's admin path. The route table with each route's scope is in the [HTTP reference](http-api.md#admin-scopes).
+A credential on a route its scope does not cover is answered `404 tenant_unknown`, the answer of a tenant that does not exist, and so is a token that is no credential on a tenant's admin path. Those answers are the same in status, headers and body; the response time is not made equal. Two other answers come before any scope: with no token and no admin credential to try (no `[admin] token`, no `[[admin.operators]]`, and on a tenant's path none of its `[[operators]]`), `403 admin_disabled`; and on the console listener with sign-in on and `allow_token_login = false`, any bearer gets `403 console_token_login_disabled`. The route table with each route's scope is in the [HTTP reference](http-api.md#admin-scopes).
 
 ## `[[idps]]`
 
