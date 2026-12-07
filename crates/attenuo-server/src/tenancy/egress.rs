@@ -1147,20 +1147,6 @@ mod tests {
         ] {
             assert!(!reached(a, &listed), "{a}");
         }
-        // One of this host's real addresses, which a socket can be bound to, is not this
-        // host's when the list read at the check does not hold it.
-        let real = interface_addrs()
-            .unwrap()
-            .into_iter()
-            .map(canonical_ip)
-            .find(|ip| ip.is_ipv4() && !ip.is_loopback())
-            .expect("this host has an IPv4 address other than loopback");
-        std::net::UdpSocket::bind(SocketAddr::new(real, 0)).unwrap();
-        assert!(!reached(&format!("{real}:443"), &listed), "{real}");
-        assert!(
-            reached(&format!("{real}:443"), &|| Ok(vec![real])),
-            "{real}"
-        );
         // The interfaces cannot be read: loopback and the unspecified address only.
         let unread =
             || -> std::io::Result<Vec<IpAddr>> { Err(std::io::Error::other("no interfaces")) };
@@ -1173,8 +1159,23 @@ mod tests {
         ] {
             assert!(reached(a, &unread), "{a}");
         }
-        for a in ["203.0.113.7:443", &format!("{real}:443")] {
-            assert!(!reached(a, &unread), "{a}");
+        assert!(!reached("203.0.113.7:443", &unread));
+        // An address a bind accepts is not this host's unless the list holds it. Shown with
+        // one of this host's own addresses when it has one other than loopback (a bind to it
+        // succeeds without any sysctl); every assertion above holds without it.
+        if let Some(real) = interface_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(canonical_ip)
+            .find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        {
+            std::net::UdpSocket::bind(SocketAddr::new(real, 0)).unwrap();
+            assert!(!reached(&format!("{real}:443"), &listed), "{real}");
+            assert!(
+                reached(&format!("{real}:443"), &|| Ok(vec![real])),
+                "{real}"
+            );
+            assert!(!reached(&format!("{real}:443"), &unread), "{real}");
         }
     }
 
