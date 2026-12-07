@@ -730,9 +730,16 @@ fn the_role_script_limits_the_runtime_role() {
     let lease = LeaseId::new(fresh("lease"));
     store.register(&lease, None, t0()).unwrap();
     store.revoke(&lease, "test", t0()).unwrap();
-    // Every console sign-in call works with the runtime grants alone.
+    // Every console sign-in call works with the runtime grants alone. This schema outlives
+    // the run, so the states and the session are new each run, and a revocation clears what
+    // an earlier run that failed half way left.
     {
-        use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore};
+        use attenuo_audit::{
+            ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
+            SessionPut, StepUp, StepUpRequest,
+        };
+        use sha2::{Digest, Sha256};
+        let key = |label: &str| -> [u8; 32] { Sha256::digest(fresh(label)).into() };
         let limits = ConsoleLimits {
             idle_seconds: 900,
             touch_every_seconds: 60,
@@ -742,42 +749,80 @@ fn the_role_script_limits_the_runtime_role() {
             max_pending_logins: 4,
             max_pending_logins_per_client: 2,
         };
-        let login = ConsoleLogin {
-            state_sha256: [1; 32],
-            binding_sha256: [2; 32],
-            client: "192.0.2.1".into(),
-            created_at: 1_000,
-            expires_at: 1_600,
+        let (issuer, subject) = ("https://idp.example", "s");
+        store
+            .console_revoke_subject(issuer, subject, &limits, 1_000)
+            .unwrap();
+        let sign_in = |state: [u8; 32]| {
+            let login = ConsoleLogin {
+                state_sha256: state,
+                binding_sha256: key("binding"),
+                client: "192.0.2.1".into(),
+                created_at: 1_000,
+                expires_at: 1_600,
+            };
+            store.console_put_login(&login, &limits, 1_000).unwrap();
+            assert!(store
+                .console_take_login(&state, &limits, 1_000)
+                .unwrap()
+                .is_some());
         };
-        store.console_put_login(&login, &limits, 1_000).unwrap();
-        assert!(store
-            .console_take_login(&[1; 32], &limits, 1_000)
-            .unwrap()
-            .is_some());
+        let first = key("state");
+        sign_in(first);
+        let id = key("session");
         let session = ConsoleSession {
-            id_sha256: [3; 32],
-            issuer: "https://idp.example".into(),
-            subject: "s".into(),
+            id_sha256: id,
+            issuer: issuer.into(),
+            subject: subject.into(),
             display: "S".into(),
             claims: serde_json::Map::new(),
             role: "viewer".into(),
-            csrf_sha256: [4; 32],
-            auth_time: None,
+            csrf_sha256: key("csrf"),
+            auth_time: Some(1_000),
             acr: None,
             created_at: 1_000,
             last_seen: 1_000,
             expires_at: 9_000,
         };
-        store
-            .console_create_session(&session, &limits, 1_000)
-            .unwrap();
+        assert!(matches!(
+            store
+                .console_finish_sign_in(&first, &session, &limits, 1_000)
+                .unwrap(),
+            SessionPut::Created { .. }
+        ));
         assert!(store
-            .console_touch_session(&[3; 32], &limits, 1_100)
+            .console_touch_session(&id, &limits, 1_100)
             .unwrap()
             .is_some());
         assert_eq!(store.console_live_sessions(&limits, 1_100).unwrap(), 1);
+        let second = key("state");
+        sign_in(second);
+        let claims = serde_json::Map::new();
+        let up = StepUpRequest {
+            issuer,
+            subject,
+            auth_time: 1_100,
+            acr: None,
+            grant: Some((&claims, "viewer")),
+        };
+        assert_eq!(
+            store
+                .console_step_up_session(&id, &second, &up, &limits, 1_100)
+                .unwrap(),
+            StepUp::Raised
+        );
         store.console_prune(&limits, 1_100, 10).unwrap();
-        assert!(store.console_delete_session(&[3; 32]).unwrap());
+        assert!(store.console_delete_session(&id).unwrap());
+        sign_in(key("state"));
+        assert_eq!(
+            store
+                .console_revoke_subject(issuer, subject, &limits, 1_100)
+                .unwrap(),
+            ConsoleRevoke {
+                sessions: 0,
+                sign_ins: 1
+            }
+        );
     }
     for ddl in [
         "CREATE TABLE attenuo.x (a int)",
