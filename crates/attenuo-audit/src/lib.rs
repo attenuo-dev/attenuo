@@ -71,8 +71,9 @@ pub use checkpoint::{
     ANCHOR_CONTEXT, ANCHOR_CONTEXT_V2, CHECKPOINT_CONTEXT, CHECKPOINT_CONTEXT_V2, PRUNE_TOOL,
 };
 pub use console::{
-    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
-    CONSOLE_PRUNE_BATCH,
+    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{

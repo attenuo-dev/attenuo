@@ -391,6 +391,10 @@ pub fn write_routes() -> Router<Arc<AppState>> {
         .route("/admin/keys/reload", post(keys::reload_keys))
         .route("/admin/tls/reload", post(tls_reload::reload_tls))
         .route("/admin/approvals/{id}", post(approvals::admin_decide))
+        .route(
+            "/admin/console/sessions/revoke",
+            post(crate::console_oidc::revoke_sessions),
+        )
         .route_layer(middleware::from_fn(require_json))
 }
 
@@ -450,7 +454,8 @@ fn router_with(
                 Router::new()
                     .route("/admin/ui/login", get(sign_in_off))
                     .route("/admin/ui/callback", get(sign_in_off))
-                    .route("/admin/ui/logout", post(sign_in_off)),
+                    .route("/admin/ui/logout", post(sign_in_off))
+                    .route("/admin/ui/step-up", post(sign_in_off)),
             ),
     };
 
@@ -802,9 +807,17 @@ mod tests {
 
     /// No console script touches Web Storage, IndexedDB or `document.cookie`: the admin token
     /// and the session's CSRF token live in page memory only, and the session cookie is
-    /// `HttpOnly` (the browser test checks that too).
+    /// `HttpOnly` (the browser test checks that too). One exception, in `api.js` only: the
+    /// action a step-up retries (method, path and JSON body, no credential) is kept in
+    /// `sessionStorage` under one key for the trip to the provider, and taken out at the next
+    /// load; the three calls on that key are the only Web Storage the scripts may name.
     #[test]
     fn no_asset_uses_browser_storage_or_reads_cookies() {
+        const STEP_UP_CALLS: &[&str] = &[
+            "sessionStorage.setItem(STEP_UP_KEY,",
+            "sessionStorage.getItem(STEP_UP_KEY)",
+            "sessionStorage.removeItem(STEP_UP_KEY)",
+        ];
         const STORAGE: &[&str] = &[
             "localStorage.",
             "localStorage[",
@@ -819,7 +832,13 @@ mod tests {
             .iter()
             .filter(|a| a.path.ends_with(".js") || a.path.ends_with(".html"))
         {
-            let text = std::str::from_utf8(a.bytes).unwrap();
+            let mut text = std::str::from_utf8(a.bytes).unwrap().to_owned();
+            if a.path == "api.js" {
+                for call in STEP_UP_CALLS {
+                    assert_eq!(text.matches(call).count(), 1, "api.js: {call}");
+                    text = text.replace(call, "");
+                }
+            }
             found.extend(
                 STORAGE
                     .iter()

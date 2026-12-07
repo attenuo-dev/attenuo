@@ -33,6 +33,9 @@ pub const MAX_SESSION_HOURS: u64 = 7 * 24;
 /// Longest `step_up_max_age_seconds`: one day.
 pub const MAX_STEP_UP_SECONDS: u64 = 24 * 60 * 60;
 
+/// Longest `step_up_acr`.
+pub(super) const MAX_ACR_BYTES: usize = 256;
+
 /// `[admin_ui.oidc]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,10 +64,16 @@ pub struct ConsoleOidcSection {
     /// A session ends this long after the sign-in, used or not. Default 8, at most a week.
     #[serde(default = "default_max_hours")]
     pub session_max_hours: u64,
-    /// How recent a sign-in the sensitive actions will need (step-up, a later release).
-    /// Parsed and checked only. Default 300.
+    /// How recent the provider's sign-in (the ID token's `auth_time`) must be, in seconds,
+    /// for a console session to use a step-up action
+    /// ([`crate::console_oidc::STEP_UP_ROUTES`]). Default 300, at most one day.
     #[serde(default = "default_step_up")]
     pub step_up_max_age_seconds: u64,
+    /// The `acr` a step-up must come back with: sent as `acr_values` with the step-up, and a
+    /// step-up action also needs the session's `acr` to be exactly this value. Absent: `acr`
+    /// is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_acr: Option<String>,
     /// Keep the console's token form working while sign-in is on (break-glass). Default
     /// `true`. With `false` a bearer on the console listener is refused; the admin listener
     /// and the CLI are not affected.
@@ -241,6 +250,17 @@ impl ConsoleOidcSection {
                 "[admin_ui.oidc] step_up_max_age_seconds must be 1 to {MAX_STEP_UP_SECONDS}"
             );
         }
+        if let Some(acr) = &self.step_up_acr {
+            if acr.is_empty()
+                || acr.len() > MAX_ACR_BYTES
+                || !acr.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+            {
+                anyhow::bail!(
+                    "[admin_ui.oidc] step_up_acr must be one acr value: 1 to {MAX_ACR_BYTES} \
+                     printable ASCII characters with no space"
+                );
+            }
+        }
         check_roles(&self.roles)?;
         self.check_transport(listen, console_tls)
     }
@@ -338,6 +358,7 @@ mod tests {
         assert_eq!(s.session_idle_minutes, 15);
         assert_eq!(s.session_max_hours, 8);
         assert_eq!(s.step_up_max_age_seconds, 300);
+        assert_eq!(s.step_up_acr, None);
         assert!(s.allow_token_login);
         let c = s.check(public(), false).unwrap();
         assert_eq!(c.origin, "https://console.example.com");
@@ -487,6 +508,18 @@ mod tests {
         fails(
             &|s| s.step_up_max_age_seconds = 0,
             "step_up_max_age_seconds",
+        );
+        fails(
+            &|s| s.step_up_acr = Some(String::new()),
+            "step_up_acr must be",
+        );
+        fails(
+            &|s| s.step_up_acr = Some("urn:a urn:b".into()),
+            "step_up_acr must be",
+        );
+        fails(
+            &|s| s.step_up_acr = Some("a".repeat(257)),
+            "step_up_acr must be",
         );
         fails(&|s| s.roles.clear(), "nobody could sign in");
         fails(&|s| s.roles[0].value = String::new(), "claim and value");

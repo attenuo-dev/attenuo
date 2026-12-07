@@ -19,10 +19,14 @@
 //! redirects to a `post_logout_redirect_uri` on the console's origin).
 //!
 //! The ID token's `sub` is `--subject`, its `name` is `--name` and its `groups` claim holds
-//! each `--group`. It prints `listening` once its listener is bound.
+//! each `--group`. Its `auth_time` is now for an authorization request with `prompt=login` (a
+//! step-up), and otherwise now less the sign-in age, 0 at start: `POST /control/auth-age`
+//! with the body `{"seconds": N}` sets it, so a test makes an old sign-in without waiting. It
+//! prints `listening` once its listener is bound.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
@@ -68,6 +72,8 @@ struct Grant {
     challenge: String,
     redirect_uri: String,
     used: bool,
+    /// The request had `prompt=login`: the user signed in just now.
+    fresh: bool,
 }
 
 struct Idp {
@@ -82,6 +88,8 @@ struct Idp {
     key: EncodingKey,
     x: String,
     grants: Mutex<HashMap<String, Grant>>,
+    /// Seconds before now of `auth_time` for a request without `prompt=login`.
+    auth_age: AtomicI64,
 }
 
 type Shared = Arc<Idp>;
@@ -134,6 +142,7 @@ async fn authorize(State(s): State<Shared>, Query(q): Query<HashMap<String, Stri
             challenge: get("code_challenge"),
             redirect_uri: get("redirect_uri"),
             used: false,
+            fresh: get("prompt") == "login",
         },
     );
     // `redirect_uri` has no query of its own: the config check refuses one.
@@ -174,7 +183,7 @@ async fn token(State(s): State<Shared>, headers: HeaderMap, body: String) -> Res
         return refuse("unsupported_grant_type");
     }
     let code = form.get("code").cloned().unwrap_or_default();
-    let nonce = {
+    let (nonce, fresh) = {
         let mut grants = s.grants.lock().unwrap();
         let Some(g) = grants.get_mut(&code) else {
             return refuse("invalid_grant");
@@ -188,12 +197,17 @@ async fn token(State(s): State<Shared>, headers: HeaderMap, body: String) -> Res
         if challenge != g.challenge || form.get("redirect_uri") != Some(&g.redirect_uri) {
             return refuse("invalid_grant");
         }
-        g.nonce.clone()
+        (g.nonce.clone(), g.fresh)
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let auth_time = if fresh {
+        now
+    } else {
+        now - s.auth_age.load(Ordering::SeqCst)
+    };
     let claims = json!({
         "iss": s.issuer, "aud": s.client_id, "sub": s.subject,
-        "iat": now, "exp": now + 300, "auth_time": now,
+        "iat": now, "exp": now + 300, "auth_time": auth_time,
         "nonce": nonce, "name": s.name, "groups": s.groups,
     });
     let mut h = Header::new(Algorithm::EdDSA);
@@ -204,6 +218,18 @@ async fn token(State(s): State<Shared>, headers: HeaderMap, body: String) -> Res
     // The access token is never used by the console; a fresh random value stands in for one.
     Json(json!({"access_token": random(), "token_type": "Bearer", "id_token": id_token}))
         .into_response()
+}
+
+/// `POST /control/auth-age`, body `{"seconds": N}` (0 to one day): how old the sign-in of the
+/// next requests without `prompt=login` is. A test control, as the rest of this provider.
+async fn auth_age(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
+    match body.get("seconds").and_then(Value::as_i64) {
+        Some(n) if (0..=86_400).contains(&n) => {
+            s.auth_age.store(n, Ordering::SeqCst);
+            Json(json!({ "seconds": n })).into_response()
+        }
+        _ => refuse("invalid_request"),
+    }
 }
 
 /// The provider's sign-out page: back to the console, and only to the console.
@@ -262,6 +288,7 @@ async fn main() -> anyhow::Result<()> {
         key: EncodingKey::from_ed_der(pkcs8.as_ref()),
         x: URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
         grants: Mutex::default(),
+        auth_age: AtomicI64::new(0),
     });
     let idp_app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -269,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/token", post(token))
         .route("/jwks", get(jwks))
         .route("/logout", get(logout))
+        .route("/control/auth-age", post(auth_age))
         .with_state(idp);
     let idp_listener = tokio::net::TcpListener::bind(("127.0.0.1", args.idp_port)).await?;
 

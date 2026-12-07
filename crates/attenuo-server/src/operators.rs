@@ -634,9 +634,10 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// - admin: everything else (policy reload, operators reload, agents reload, keys reload,
 ///   budget refunds, the dev root mint, the audit retention routes: the prune plan, the
 ///   prune and the anchors, `GET /admin/cluster`, which a standby serves with the
-///   operators it loaded, so it asks for the highest role, and the tenant registry's platform
+///   operators it loaded, so it asks for the highest role, the tenant registry's platform
 ///   routes `GET /admin/tenants` and `POST /admin/tenants/reload`, mounted only with tenancy
-///   on).
+///   on, and `POST /admin/console/sessions/revoke`, which ends every console session of an
+///   account, a platform route of ADR-0039).
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer),
     ("GET", "/admin/leases/{lease_id}", AdminRole::Viewer),
@@ -670,6 +671,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/cluster", AdminRole::Admin),
     ("GET", "/admin/tenants", AdminRole::Admin),
     ("POST", "/admin/tenants/reload", AdminRole::Admin),
+    ("POST", "/admin/console/sessions/revoke", AdminRole::Admin),
     ("POST", "/admin/root-token", AdminRole::Admin),
     ("GET", "/admin/audit/prune/plan", AdminRole::Admin),
     ("POST", "/admin/audit/prune", AdminRole::Admin),
@@ -692,6 +694,153 @@ pub fn required_role(method: &Method, route: Option<&str>) -> AdminRole {
                 .find(|(m, p, _)| *m == method && *p == route)
         })
         .map_or(AdminRole::Admin, |(_, _, role)| *role)
+}
+
+/// The routers merged into a scanned one from code the scans do not read, each with why it
+/// mounts no admin route: [`mounted_routes`] refuses any other merge it cannot follow.
+#[cfg(test)]
+const MERGED_FROM_ELSEWHERE: &[(&str, &str)] = &[(
+    "attenuo_proxy::router_with_clock",
+    "the MCP proxy's own routes, under /mcp/: no admin route",
+)];
+
+/// The text up to the parenthesis that closes the one already open (the whole of `s` when
+/// none does).
+#[cfg(test)]
+fn until_close(s: &str) -> &str {
+    let mut depth = 1usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Whether the router `arg` of a merge in `src` is one the scan reads: built in place
+/// (`Router::new()`), a call of a function defined in `sources`, a router of
+/// [`MERGED_FROM_ELSEWHERE`], or a local variable whose `let` is one of those.
+#[cfg(test)]
+fn merge_is_followed(arg: &str, src: &str, sources: &[&str]) -> bool {
+    let arg = arg.trim();
+    if arg.starts_with("Router::new()") {
+        return true;
+    }
+    if let Some(open) = arg.find('(') {
+        let callee = arg[..open].trim();
+        if MERGED_FROM_ELSEWHERE
+            .iter()
+            .any(|(name, _)| *name == callee)
+        {
+            return true;
+        }
+        let name = callee.rsplit("::").next().unwrap_or(callee);
+        let def = format!("fn {name}(");
+        return sources.iter().any(|s| s.contains(&def));
+    }
+    if !arg.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    for let_ in [format!("let {arg} = "), format!("let mut {arg} = ")] {
+        if let Some(at) = src.find(&let_) {
+            let rhs = src[at + let_.len()..].trim_start();
+            let end = rhs.find([';', '\n']).unwrap_or(rhs.len());
+            return merge_is_followed(&rhs[..end], src, sources);
+        }
+    }
+    false
+}
+
+/// Every route call with a literal `/admin/...` path in `sources` (the text of Rust files), as
+/// (method, path) pairs; with `with_ui`, the console's own `/admin/ui...` routes too. The route
+/// scans of the tests read the routes this way, so a route mounted anywhere is seen. What the
+/// scan cannot read makes it panic rather than miss a route: a route whose path is not a
+/// string literal (but `UI_PREFIX`, the console page's `GET`), a route service, a nested
+/// router, and a merge of a router that is not built in `sources` ([`merge_is_followed`]).
+#[cfg(test)]
+pub(crate) fn mounted_routes(sources: &[&str], with_ui: bool) -> Vec<(String, String)> {
+    // Spelled in parts, so that the route scans that read this file do not take this function
+    // for a route.
+    let call = concat!(".", "route(");
+    let refused = [
+        concat!(".", "route_service("),
+        concat!(".", "nest("),
+        concat!(".", "nest_service("),
+    ];
+    let merge = concat!(".", "merge(");
+    let mut out = Vec::new();
+    for src in sources {
+        for r in refused {
+            assert!(
+                !src.contains(r),
+                "`{r}` is used in a scanned file; the route scan cannot read what it mounts"
+            );
+        }
+        let mut rest: &str = src;
+        while let Some(at) = rest.find(merge) {
+            rest = &rest[at + merge.len()..];
+            let arg = until_close(rest);
+            assert!(
+                merge_is_followed(arg, src, sources),
+                "a router merged from code the route scan does not read: `{}`; scan its file, \
+                 or add it to MERGED_FROM_ELSEWHERE with the reason it mounts no admin route",
+                arg.trim()
+            );
+        }
+        let mut rest: &str = src;
+        while let Some(at) = rest.find(call) {
+            rest = &rest[at + call.len()..];
+            let trimmed = rest.trim_start();
+            let (path, body) = if let Some(after) = trimmed.strip_prefix("UI_PREFIX") {
+                (crate::admin_ui::UI_PREFIX, after)
+            } else {
+                let Some(after_quote) = trimmed.strip_prefix('"') else {
+                    panic!(
+                        "a route whose path is not a string literal: `{call}{}`; the route \
+                         scan reads literals only",
+                        trimmed.chars().take(40).collect::<String>()
+                    );
+                };
+                let end = after_quote
+                    .find('"')
+                    .expect("a route path literal is closed");
+                (&after_quote[..end], &after_quote[end + 1..])
+            };
+            if !path.starts_with("/admin/") || (!with_ui && path.starts_with("/admin/ui")) {
+                continue;
+            }
+            // The method router: up to the parenthesis that closes the route call.
+            let router = until_close(body);
+            let mut methods = 0;
+            for (token, method) in [
+                ("get(", "GET"),
+                ("post(", "POST"),
+                ("put(", "PUT"),
+                ("patch(", "PATCH"),
+                ("delete(", "DELETE"),
+            ] {
+                let mut from = 0;
+                while let Some(i) = router[from..].find(token) {
+                    let pos = from + i;
+                    let before = router[..pos].chars().next_back();
+                    if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        out.push((method.to_string(), path.to_string()));
+                        methods += 1;
+                    }
+                    from = pos + token.len();
+                }
+            }
+            assert!(methods > 0, "no method found for the route {path}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1184,64 +1333,14 @@ mod tests {
     /// as (method, path) pairs. The console's own asset routes (`/admin/ui...`) sit outside
     /// `require_admin` and are left out.
     fn mounted_admin_routes() -> Vec<(String, String)> {
-        let sources = [include_str!("lib.rs"), include_str!("admin_ui.rs")];
-        let mut out = Vec::new();
-        for src in sources {
-            let mut rest = src;
-            while let Some(at) = rest.find(".route(") {
-                rest = &rest[at + ".route(".len()..];
-                let trimmed = rest.trim_start();
-                let Some(after_quote) = trimmed.strip_prefix('"') else {
-                    continue;
-                };
-                let Some(end) = after_quote.find('"') else {
-                    continue;
-                };
-                let path = &after_quote[..end];
-                if !path.starts_with("/admin/") || path.starts_with("/admin/ui") {
-                    continue;
-                }
-                // The method router: up to the parenthesis that closes `.route(`.
-                let body = &after_quote[end + 1..];
-                let mut depth = 1usize;
-                let mut close = body.len();
-                for (i, ch) in body.char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = i;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let router = &body[..close];
-                let mut methods = 0;
-                for (token, method) in [
-                    ("get(", "GET"),
-                    ("post(", "POST"),
-                    ("put(", "PUT"),
-                    ("patch(", "PATCH"),
-                    ("delete(", "DELETE"),
-                ] {
-                    let mut from = 0;
-                    while let Some(i) = router[from..].find(token) {
-                        let pos = from + i;
-                        let before = router[..pos].chars().next_back();
-                        if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                            out.push((method.to_string(), path.to_string()));
-                            methods += 1;
-                        }
-                        from = pos + token.len();
-                    }
-                }
-                assert!(methods > 0, "no method found for the route {path}");
-            }
-        }
-        out
+        super::mounted_routes(
+            &[
+                include_str!("lib.rs"),
+                include_str!("admin_ui.rs"),
+                include_str!("console_oidc/mod.rs"),
+            ],
+            false,
+        )
     }
 
     /// Fail closed is the fallback, not the plan: every admin route the server mounts has
@@ -1263,5 +1362,104 @@ mod tests {
                 "{m} {p} is in ROUTE_ROLES but not mounted"
             );
         }
+    }
+
+    /// The route scan (review round 2, item 2) reads the console page's `UI_PREFIX` route and
+    /// follows the merges it can see, and refuses what it cannot read rather than miss a
+    /// route. The sources are spelled in parts so that the scans of this file skip them.
+    #[test]
+    fn the_route_scan_reads_what_it_can_and_follows_its_merges() {
+        let src = concat!(
+            "fn write_routes() -> Router { Router::new() }\n",
+            "let extra = Router::new()",
+            ".",
+            "route(\"/admin/b\", post(b));\n",
+            "let api = Router::new()",
+            ".",
+            "route(UI_PREFIX, get(index))",
+            ".",
+            "route(\"/admin/a\", get(a).post(a2))",
+            ".",
+            "merge(extra)",
+            ".",
+            "merge(write_routes())",
+            ".",
+            "merge(Router::new()",
+            ".",
+            "route(\"/admin/c\", delete(c)))",
+            ".",
+            "merge(attenuo_proxy::router_with_clock(x));\n",
+        );
+        let mut found = super::mounted_routes(&[src], true);
+        found.sort();
+        let want: Vec<(String, String)> = [
+            ("DELETE", "/admin/c"),
+            ("GET", "/admin/a"),
+            ("GET", "/admin/ui/"),
+            ("POST", "/admin/a"),
+            ("POST", "/admin/b"),
+        ]
+        .iter()
+        .map(|(m, p)| ((*m).to_owned(), (*p).to_owned()))
+        .collect();
+        assert_eq!(found, want);
+        assert_eq!(super::mounted_routes(&[src], false).len(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "a route whose path is not a string literal")]
+    fn the_route_scan_refuses_a_path_that_is_not_a_literal() {
+        super::mounted_routes(
+            &[concat!("Router::new()", ".", "route(", "PATH, post(x))")],
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the route scan cannot read what it mounts")]
+    fn the_route_scan_refuses_a_route_service() {
+        super::mounted_routes(
+            &[concat!("r", ".", "route_service(", "\"/admin/x\", s)")],
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the route scan cannot read what it mounts")]
+    fn the_route_scan_refuses_a_nested_router() {
+        super::mounted_routes(&[concat!("r", ".", "nest(", "\"/admin\", other())")], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "the route scan cannot read what it mounts")]
+    fn the_route_scan_refuses_a_nested_service() {
+        super::mounted_routes(
+            &[concat!("r", ".", "nest_service(", "\"/admin\", s)")],
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a router merged from code the route scan does not read")]
+    fn the_route_scan_refuses_a_merge_of_a_router_built_elsewhere() {
+        super::mounted_routes(
+            &[concat!("r", ".", "merge(", "crate::other::routes())")],
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a router merged from code the route scan does not read")]
+    fn the_route_scan_refuses_a_merge_of_a_variable_built_elsewhere() {
+        super::mounted_routes(
+            &[concat!(
+                "let more = crate::other::routes();\n",
+                "r",
+                ".",
+                "merge(",
+                "more)"
+            )],
+            true,
+        );
     }
 }

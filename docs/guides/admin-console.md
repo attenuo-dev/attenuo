@@ -104,13 +104,48 @@ Restart the server. It logs a warning that console sign-in is experimental. The 
 - The database holds only SHA-256 digests of the cookies and tokens. A copy of the database (a backup, say) does not let anyone sign in as an operator.
 - `attenuo store import` does not copy sessions: after a move from SQLite to Postgres, operators sign in again.
 - At most 8 sessions per account (the least recently used one ends) and 4096 in all (past that a sign-in is refused with 503 `console_sessions_full`).
-- At most 8 sign-ins in progress per client address and 1024 in all. Past that the oldest sign-in of that address gives way; nobody is refused. Behind a reverse proxy every browser has the proxy's address, so they share the 8.
+- At most 8 sign-ins in progress per client address and 1024 in all. Past that the oldest sign-in of that address that is not yet back from the provider gives way. A sign-in that is back and being completed never gives way, so a flood of new sign-ins cannot cancel one; if all 1024 are being completed at once, a new sign-in is refused with 503 `console_sign_ins_full` until they end (at most 10 minutes). Behind a reverse proxy every browser has the proxy's address, so they share the 8.
+- A sign-in whose ID token says it happened more than a minute in the future (`auth_time` ahead of the server's clock) is refused with `console_login_id_token_invalid`. Check the clocks of the server and the provider.
 
 ### Change who has which role
 
 Edit `[[admin_ui.oidc.roles]]` in the config file and run `attenuo admin operator reload` (or press the operators reload on the Reload screen). The answer says `console_roles: changed`. From each session's next request on, its role is worked out again: a lower role applies at once, and a session that matches no entry any more ends. Only the role entries are reloaded; any other change to `[admin_ui.oidc]`, and turning sign-in on or off, needs a restart (the answer says `restart_needed` when the file has no `[admin_ui.oidc]`).
 
-To remove one person at once, remove them from the group at the provider, then end their session by reloading a mapping that no longer matches them, or wait for the idle time. A session is not checked against the provider again after the sign-in.
+To remove one person at once:
+
+1. Remove them from the group at the provider. From then on a new sign-in of theirs maps to no role and is refused, and a step-up of a session they still have ends it.
+2. End every session they have, and every sign-in in progress:
+
+```sh
+curl -sS -X POST "$ATTENUO_SERVER/admin/console/sessions/revoke" \
+  -H "Authorization: Bearer $ATTENUO_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sub": "<their sub at the provider>"}'
+```
+
+The answer counts the sessions it ended (`revoked`) and the sign-ins in progress it cancelled (`sign_ins_cancelled`), and the audit log has an `admin.console.sessions.revoke` record. Sessions are in the database, so this ends them on every node. It needs the `admin` role. From the console with a session it also needs a recent sign-in (below). One caller (one admin token, one operator or one console account) may revoke at most 6 times a minute; the next gets 429 `rate_limited` with `Retry-After`.
+
+A sign-in in progress does not say whose it is until the provider sends the browser back, so the revocation cancels every sign-in in progress, of every operator: anyone who was at the provider's sign-in page at that moment gets `console_login_state_invalid` and signs in again. That is what stops a sign-in of the removed person that was already under way (say, held at the provider while step 1 happened) from making a session after step 2. It is also the cost of the route: each call makes everyone who is signing in start again, which is why it needs `admin`, a recent sign-in from the console, and is limited to 6 calls a minute per caller. Revoke the accounts you need, then stop.
+
+Reloading a mapping that no longer matches them ends their sessions too. Between sign-ins, a session is checked against the provider again only at a step-up (below), which reads their groups afresh.
+
+### Step-up: a recent sign-in for risky actions
+
+Some actions need a sign-in at the provider that is at most `step_up_max_age_seconds` old (default 300): the reloads (policies, operators, agents, keys, TLS, tenants), budget refunds, the audit prune, revoking leases by user, chain or session, revoking console sessions, and granting an approval (the operator lets a held action run). The full list is in the [HTTP API reference](../reference/http-api.md#step-up). Revoking one lease and declining an approval do not need one.
+
+Right after you sign in you can do them at once. Later, the console sends you to the provider to sign in again when you press one of them: the provider asks for your password (and second factor) again, sends you back, and the console does the action once more by itself, once, and says so in the status line.
+
+A step-up re-checks the sign-in from the provider's new ID token:
+
+- **Freshness**: its `auth_time` must be no older than the moment the step-up started (with a minute of leeway for clocks), so the provider must really have signed you in again.
+- **Strength**: with `step_up_acr`, its `acr` must be that value.
+- **Account**: its issuer and `sub` must be the session's; a sign-in as another account changes nothing.
+- **Role**: its claims are mapped with the role entries in force. The session takes the new claims, so if you were moved to a lower group at the provider you go on with the lower role; if you are in no mapped group any more, the step-up is refused with `console_step_up_no_role` and the session ends.
+
+A failed freshness, strength or account check leaves the session as it was. So does a step-up whose audit record cannot be written: the console answers `admin_action_not_audited`, and the session keeps its old sign-in time and role. A sign-in whose record cannot be written makes no session.
+
+- `step_up_acr = "<value>"` also asks the provider for that `acr` (a stronger sign-in, say with a hardware key) and refuses a step-up that comes back without it.
+- The provider must send `auth_time` in its ID tokens. One that does not cannot do step-up: these actions are then refused to every console session. Use the CLI with an admin token for them; check with a test sign-in, as `GET /admin/whoami` shows `sso.auth_time`.
+- An admin token (the CLI, or the console's token form) never needs a step-up.
 
 ### Break-glass token login
 

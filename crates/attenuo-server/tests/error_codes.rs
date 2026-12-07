@@ -147,9 +147,13 @@ fn constants(text: &str, names: &[&str]) -> Vec<(String, String)> {
 /// `invalid_scope`, `invalid_request` or `invalid_grant` and a sub-code (`docs/reference/
 /// http-api.md`, "Refused exchanges are audited").
 const NOT_ERROR_CODES: &[&str] = &[
+    // The `step_up.reason` of a 401 `step_up_required` (console sign-in), not codes.
+    "acr_mismatch",
     "admin_action",
     "approval_granted",
     "approval_requested",
+    "auth_time_missing",
+    "auth_time_too_old",
     "capability_allow",
     "exchange_actor_mismatch",
     "exchange_actor_not_permitted",

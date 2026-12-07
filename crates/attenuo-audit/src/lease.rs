@@ -2797,7 +2797,7 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         login: &crate::console::ConsoleLogin,
         limits: &crate::console::ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<crate::console::LoginPut, AuditError> {
         self.console.put_login(login, limits, now)
     }
 
@@ -2819,6 +2819,17 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.create_session(session, limits, now)
     }
 
+    fn console_finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
+        session: &crate::console::ConsoleSession,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::SessionPut, AuditError> {
+        self.console
+            .finish_sign_in(login_state, session, limits, now)
+    }
+
     fn console_touch_session(
         &self,
         id_sha256: &[u8; 32],
@@ -2830,6 +2841,37 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
 
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
         self.console.delete_session(id_sha256)
+    }
+
+    fn console_step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        login_state: &[u8; 32],
+        up: &crate::console::StepUpRequest<'_>,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::StepUp, AuditError> {
+        self.console
+            .step_up_session(id_sha256, login_state, up, limits, now)
+    }
+
+    fn console_undo_step_up(
+        &self,
+        id_sha256: &[u8; 32],
+        up: &crate::console::StepUpRequest<'_>,
+        undo: &crate::console::StepUpUndo,
+    ) -> Result<bool, AuditError> {
+        self.console.undo_step_up(id_sha256, up, undo)
+    }
+
+    fn console_revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::ConsoleRevoke, AuditError> {
+        self.console.revoke_subject(issuer, subject, limits, now)
     }
 
     fn console_live_sessions(
