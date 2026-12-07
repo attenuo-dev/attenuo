@@ -432,6 +432,24 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.dpop.drop_replay_parts_except(&served, state.now());
 }
 
+/// Whether `tenant` is the state its tenant is served from now: the default tenant always; any
+/// other while it has routes (enabled, with keys) and the state kept for its spec and keys
+/// entry in force is this one. A request that found its state before a tenants reload
+/// replaced, disabled or removed it is decided on it only while this holds.
+pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::TenantState) -> bool {
+    if tenant.id().is_default() {
+        return true;
+    }
+    let registry = app.tenants();
+    let Some((spec, keys)) = registry.routable(tenant.id()) else {
+        return false;
+    };
+    matches!(
+        registry.built(tenant.id().as_str(), &spec, &keys, app.now()),
+        Some(Some(s)) if std::ptr::eq(Arc::as_ptr(&s), tenant)
+    )
+}
+
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.
 pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
     tenants.entries.get(name).is_some_and(TenantEntry::enabled)

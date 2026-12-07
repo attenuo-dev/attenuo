@@ -1153,6 +1153,108 @@ async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_par
     );
 }
 
+/// AuthZEN decides on the tenant's state only while it is in force: an evaluation whose
+/// tenant is disabled while it is decided (after the append) is answered `decision: false`
+/// with `tenant_changed`, its allow followed by a deny naming it; in a batch, an entry allowed
+/// before the tenant was disabled during a later entry is answered with its stop too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authzen_a_tenant_out_of_force_during_the_decision_answers_no_true() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let file = f
+        .tenant_dir("alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let enabled = std::fs::read_to_string(&file).unwrap();
+    let disabled = format!("enabled = false\n{enabled}");
+    let records = |t: &crate::tenant::TenantState| -> Vec<attenuo_core::DecisionRecord> {
+        attenuo_audit::AuditSink::range(t.stores.audit.as_ref(), 1, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record)
+            .filter(|r| r.kind == attenuo_core::RecordKind::Decision)
+            .collect()
+    };
+    // Disable `alpha` in the decision number `at` (counted from 1) of its pipeline.
+    let disable_at = |alpha: &crate::tenant::TenantState, at: usize| {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let weak = Arc::downgrade(&state);
+        let (file, text) = (file.clone(), disabled.clone());
+        alpha.pipeline.set_after_append_hook(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) + 1 != at {
+                return;
+            }
+            let state = weak.upgrade().unwrap();
+            std::fs::write(&file, &text).unwrap();
+            tokio::runtime::Handle::current().block_on(reload(&state));
+        });
+    };
+
+    // One evaluation.
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    disable_at(&alpha, 1);
+    let r = send(
+        &app,
+        "POST",
+        "/t/alpha/access/v1/evaluation",
+        &[("authorization", &bearer(&token))],
+        Some(authzen_body("read_file")),
+    )
+    .await;
+    let body = r.json();
+    assert_eq!(r.status, StatusCode::OK, "{body}");
+    assert_eq!(body["decision"], false, "{body}");
+    assert_eq!(body["context"]["reason"], "tenant_changed", "{body}");
+    let written = records(&alpha);
+    let allow = written
+        .iter()
+        .find(|r| r.decision.is_allow())
+        .expect("the allow is recorded");
+    let follow = written
+        .iter()
+        .find(|r| r.id.to_string() == body["context"]["decision_id"].as_str().unwrap())
+        .expect("the follow-up is recorded");
+    assert_eq!(follow.reason, "tenant_changed");
+    assert_eq!(follow.decision_id, Some(allow.id));
+
+    // A batch of two: the tenant is disabled while the second entry is decided.
+    std::fs::write(&file, &enabled).unwrap();
+    reload(&state).await;
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    disable_at(&alpha, 2);
+    let mut batch = authzen_body("read_file");
+    batch["evaluations"] = json!([{}, {}]);
+    let r = send(
+        &app,
+        "POST",
+        "/t/alpha/access/v1/evaluations",
+        &[("authorization", &bearer(&token))],
+        Some(batch),
+    )
+    .await;
+    let body = r.json();
+    assert_eq!(r.status, StatusCode::OK, "{body}");
+    let answers = body["evaluations"].as_array().expect("two answers");
+    assert_eq!(answers.len(), 2, "{body}");
+    for a in answers {
+        assert_eq!(a["decision"], false, "{body}");
+        assert_eq!(a["context"]["reason"], "tenant_changed", "{body}");
+    }
+    // The chain holds the first evaluation's allow and stop too.
+    let written = records(&alpha);
+    assert_eq!(written.iter().filter(|r| r.decision.is_allow()).count(), 3);
+    assert_eq!(
+        written
+            .iter()
+            .filter(|r| r.reason == "tenant_changed")
+            .count(),
+        3
+    );
+}
+
 /// The keys of a fake IdP on loopback, and the ID tokens it signs.
 struct FakeIdp {
     _server: Spawned,

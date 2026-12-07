@@ -121,10 +121,22 @@ impl Pipeline {
     ) -> Vec<PipelineDecision> {
         allowed
             .iter()
-            .map(|(call, allow)| {
-                self.stop_allowed(chain, call, *allow, reason, why, Vec::new(), now)
-            })
+            .map(|(call, allow)| self.stop_one_allowed(chain, call, *allow, reason, why, now))
             .collect()
+    }
+
+    /// [`Pipeline::stop_all_allowed`] for one call, `call` allowed in the decision `allow`:
+    /// always the decision of a stop, never the allow.
+    pub fn stop_one_allowed(
+        &self,
+        chain: &DelegationChain,
+        call: &ToolCall,
+        allow: Uuid,
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> PipelineDecision {
+        self.stop_allowed(chain, call, allow, reason, why, Vec::new(), now)
     }
 
     /// Stop an allowed call whose chain the re-check found not live (or that `why` says was

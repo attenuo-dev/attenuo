@@ -41,9 +41,13 @@
 //! the dispatch always takes the proxy of the state in force. Its open streams (a listen
 //! stream, a `POST` answered over SSE) end at their next re-check: the authorizer refuses
 //! every request and lease check once its state is not the one in force
-//! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. So nothing of a session
-//! carries on against a state built from other files. The same holds when the tenant is
-//! disabled or removed.
+//! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. A call is checked before its
+//! decision, right after it (where the pipeline checks the leases again) and before its
+//! forward when other messages were screened after it; an allow found out of force is
+//! stopped with a follow-up deny. So nothing of a session carries on against a state built
+//! from other files. The same holds when the tenant is disabled or removed. What remains: a
+//! reload that lands after the last check and before the request is written upstream does
+//! not stop that call, which goes out with the old state's credential and client.
 
 use std::sync::{Arc, Weak};
 
@@ -138,19 +142,11 @@ fn mount_checked(
 /// with keys) and the state kept for its spec and keys entry in force is this one. `false` once
 /// the server or the state is gone.
 fn in_force(app: Weak<AppState>, tenant: &Arc<TenantState>) -> crate::authz::InForceCheck {
-    let id = tenant.id().clone();
     let me = Arc::downgrade(tenant);
     Arc::new(move || {
         let (Some(app), Some(me)) = (app.upgrade(), me.upgrade()) else {
             return false;
         };
-        let registry = app.tenants();
-        let Some((spec, keys)) = registry.routable(&id) else {
-            return false;
-        };
-        matches!(
-            registry.built(id.as_str(), &spec, &keys, app.now()),
-            Some(Some(s)) if Arc::ptr_eq(&s, &me)
-        )
+        crate::tenancy::in_force(&app, &me)
     })
 }

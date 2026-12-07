@@ -226,6 +226,19 @@ pub(crate) const TENANT_CHANGED: &str = "tenant_changed";
 const STATE_REPLACED: &str =
     "the tenant's state it was decided in was replaced after that decision was recorded";
 
+/// Stop the call `call`, allowed in the decision `allow` on a tenant's state that is no longer
+/// in force: a follow-up deny record naming the allow, with the reason [`TENANT_CHANGED`].
+/// Returns the decision the call is answered with, which is never an allow.
+pub(crate) fn stop_replaced(
+    pipeline: &crate::authz::Pipeline,
+    chain: &DelegationChain,
+    call: &ToolCall,
+    allow: Uuid,
+    now: OffsetDateTime,
+) -> crate::authz::PipelineDecision {
+    pipeline.stop_one_allowed(chain, call, allow, TENANT_CHANGED, STATE_REPLACED, now)
+}
+
 /// Whether a tenant's state is still the one its routes are served from
 /// ([`ServerAuthorizer::for_tenant`]).
 pub(crate) type InForceCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -558,15 +571,12 @@ impl Authorizer for ServerAuthorizer {
         // that was replaced, disabled or removed while it was decided is stopped with a
         // follow-up deny naming its allow, as `recheck_allowed` stops it.
         if d.decision.is_allow() && self.check_in_force().is_err() {
-            let allowed = vec![(call.clone(), d.decision_id)];
-            let chain = chain.clone();
-            let mut stops = on_blocking_pool(&self.pipeline, move |p| {
-                p.stop_all_allowed(&chain, &allowed, TENANT_CHANGED, STATE_REPLACED, now)
+            let (chain, call) = (chain.clone(), call.clone());
+            let stop = on_blocking_pool(&self.pipeline, move |p| {
+                stop_replaced(p, &chain, &call, d.decision_id, now)
             })
             .await;
-            if let Some(stop) = stops.pop() {
-                return auth_decision(stop);
-            }
+            return auth_decision(stop);
         }
         auth_decision(d)
     }
