@@ -85,6 +85,8 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-http = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 uuid = { workspace = true }
+# The interface addresses of this host (`tenancy::egress`, the own-listener check).
+if-addrs = { workspace = true }
 
 # The effective uid, without `unsafe`, for the `[server.tls]` key file's owner check
 # (`src/tls.rs`). Already in the lock file through tempfile and the other workspace crates.
