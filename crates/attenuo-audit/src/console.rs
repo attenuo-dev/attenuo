@@ -24,22 +24,31 @@
 //!   own oldest sign-in, and a full table loses the oldest sign-in of the address that holds
 //!   the most. A sign-in is never refused for room, and one address can never hold more than
 //!   its share.
-//! - [`console_take_login`](ConsoleSessionStore::console_take_login) deletes the sign-in and
-//!   returns it in one statement, so of two callbacks with one `state` exactly one has it.
+//! - [`console_take_login`](ConsoleSessionStore::console_take_login) moves the sign-in from
+//!   its key to its taken key ([`taken_login_key`]) and returns it in one statement, so of two
+//!   callbacks with one `state` exactly one has it, and no `state` can reach it again. The
+//!   taken row stays until the callback finishes with it, or until it ends like any sign-in.
 //! - [`console_create_session`](ConsoleSessionStore::console_create_session) ends the
 //!   sessions that ended, then the account's least recently used ones beyond
 //!   [`max_sessions_per_subject`](ConsoleLimits::max_sessions_per_subject), then refuses at
 //!   [`max_sessions`](ConsoleLimits::max_sessions) (and then changes nothing).
+//! - [`console_finish_sign_in`](ConsoleSessionStore::console_finish_sign_in) is the create of a
+//!   callback: it deletes the taken sign-in and makes the session in one transaction, and
+//!   makes none when the taken sign-in is gone (a revocation deleted it).
 //! - [`console_touch_session`](ConsoleSessionStore::console_touch_session) deletes a session
 //!   that ended and answers `None`.
-//! - [`console_step_up_session`](ConsoleSessionStore::console_step_up_session) raises the
-//!   `auth_time` of one live session, and only when the issuer and subject given are the
+//! - [`console_step_up_session`](ConsoleSessionStore::console_step_up_session) deletes the
+//!   taken sign-in, then raises the `auth_time` of one live session and puts in the claims and
+//!   role of the step-up's ID token, and only when the issuer and subject given are the
 //!   session's own: the account check and the write are one transaction, so a step-up can
-//!   never raise another account's session.
+//!   never raise another account's session. Claims that map to no role delete the session.
 //! - [`console_revoke_subject`](ConsoleSessionStore::console_revoke_subject) deletes every
-//!   session of one account in one statement. Every node reads sessions from the store on each
-//!   request (there is no cache), so a revoked session is refused everywhere from the next
-//!   request on.
+//!   sign-in in progress (pending or taken: none of them names its account yet), then every
+//!   session of one account, in one transaction. Every node reads sessions from the store on
+//!   each request (there is no cache), so a revoked session is refused everywhere from the next
+//!   request on, and a callback that took its sign-in before the revocation finds it gone when
+//!   it comes to make its session: of a revocation and a callback, either the callback made its
+//!   session first and the revocation deletes it, or the callback makes none.
 //!
 //! **The clock.** A session has ended at `now` when `now` is at or past its absolute end, when
 //! it was last seen [`idle_seconds`](ConsoleLimits::idle_seconds) ago or more, or when it was
@@ -60,6 +69,17 @@ use std::sync::Mutex;
 use serde_json::{Map, Value};
 
 use crate::error::AuditError;
+
+/// The key a taken sign-in is kept under: the SHA-256 of a fixed label and the sign-in's
+/// `state_sha256`. No `state` hashes to it (that would take a preimage), so a taken sign-in
+/// cannot be taken again, and the callback that took it names it to finish.
+pub fn taken_login_key(state_sha256: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"attenuo console taken sign-in v1\0");
+    h.update(state_sha256);
+    h.finalize().into()
+}
 
 /// The most rows one [`ConsoleSessionStore::console_prune`] call deletes from each table, by
 /// default (the server passes its `[leases] maintenance_batch_rows`).
@@ -165,6 +185,10 @@ pub enum SessionPut {
     },
     /// [`ConsoleLimits::max_sessions`] sessions are live: nothing was changed.
     Full,
+    /// Only from [`ConsoleSessionStore::console_finish_sign_in`]: the taken sign-in is gone (a
+    /// revocation deleted every sign-in in progress, or it ended and was pruned). Nothing was
+    /// changed.
+    SignInGone,
 }
 
 /// What [`ConsoleSessionStore::console_step_up_session`] did.
@@ -179,6 +203,37 @@ pub enum StepUp {
     /// No live session has that key (unknown, revoked, logged out or ended; an ended one is
     /// deleted).
     Gone,
+    /// The session was the account's, but the step-up's claims map to no role under the
+    /// mappings in force: the session was deleted.
+    NoRole,
+    /// The taken sign-in is gone (a revocation deleted every sign-in in progress): nothing was
+    /// changed.
+    SignInGone,
+}
+
+/// What a step-up's ID token says, for [`ConsoleSessionStore::console_step_up_session`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepUpRequest<'a> {
+    /// The ID token's issuer: must be the session's.
+    pub issuer: &'a str,
+    /// The ID token's `sub`: must be the session's.
+    pub subject: &'a str,
+    /// The ID token's `auth_time`.
+    pub auth_time: i64,
+    /// The ID token's `acr`, which replaces the session's (also when `auth_time` is not later).
+    pub acr: Option<&'a str>,
+    /// The claims the role mappings read, from the ID token, and the role they give under the
+    /// mappings in force; `None` when they give none, and the session is then deleted.
+    pub grant: Option<(&'a Map<String, Value>, &'a str)>,
+}
+
+/// What [`ConsoleSessionStore::console_revoke_subject`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConsoleRevoke {
+    /// The account's sessions that were live.
+    pub sessions: usize,
+    /// Sign-ins in progress (every account's).
+    pub sign_ins: usize,
 }
 
 /// What [`ConsoleSessionStore::console_prune`] deleted.
@@ -213,9 +268,10 @@ pub trait ConsoleSessionStore: Send + Sync {
         now: i64,
     ) -> Result<usize, AuditError>;
 
-    /// Delete the sign-in keyed by `state_sha256` and return it when it was live at `now`.
-    /// A second call for the same key returns `None`: a `state` is used once, also by two
-    /// callbacks at the same moment.
+    /// Take the sign-in keyed by `state_sha256`: when it is live at `now`, move it to its
+    /// taken key ([`taken_login_key`]) and return it; when it ended, delete it. A second call
+    /// for the same key returns `None`: a `state` is used once, also by two callbacks at the
+    /// same moment.
     ///
     /// # Errors
     ///
@@ -236,6 +292,23 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// A store fault (see [`ConsoleSessionStore`]); an `id_sha256` already stored.
     fn console_create_session(
         &self,
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<SessionPut, AuditError>;
+
+    /// A callback's session: delete the sign-in taken from `login_state` (its
+    /// [`taken_login_key`]) and keep `session` as
+    /// [`console_create_session`](Self::console_create_session) does, in one transaction. When
+    /// the taken sign-in is gone, [`SessionPut::SignInGone`] and nothing changed; at the total
+    /// cap, [`SessionPut::Full`] and nothing changed (the taken sign-in stays).
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]); an `id_sha256` already stored.
+    fn console_finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
         session: &ConsoleSession,
         limits: &ConsoleLimits,
         now: i64,
@@ -262,29 +335,29 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// A store fault (see [`ConsoleSessionStore`]).
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError>;
 
-    /// A step-up of the live session keyed by `id_sha256`: when its issuer and subject are
-    /// `issuer` and `subject`, set its `auth_time` to `auth_time` (or keep a later one), its
-    /// `acr` to `acr`, and its `last_seen` to `now`. A session of another account is left as
-    /// it was ([`StepUp::OtherAccount`]); a session that ended is deleted ([`StepUp::Gone`]).
-    /// The check and the write are one transaction.
+    /// A step-up of the live session keyed by `id_sha256`, in one transaction: first delete
+    /// the sign-in taken from `login_state` (gone: [`StepUp::SignInGone`], nothing changed);
+    /// then, when the session's issuer and subject are `up`'s, set its `auth_time` to
+    /// `up.auth_time` (or keep a later one), its `acr` to `up.acr`, its claims and role to
+    /// `up.grant`'s and its `last_seen` to `now` ([`StepUp::Raised`]), or delete it when
+    /// `up.grant` is `None` ([`StepUp::NoRole`]). A session of another account is left as it
+    /// was ([`StepUp::OtherAccount`]); a session that ended is deleted ([`StepUp::Gone`]).
     ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleSessionStore`]).
-    #[allow(clippy::too_many_arguments)]
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        issuer: &str,
-        subject: &str,
-        auth_time: i64,
-        acr: Option<&str>,
+        login_state: &[u8; 32],
+        up: &StepUpRequest<'_>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError>;
 
-    /// Delete every session of the account `issuer` and `subject`, ended or not; how many of
-    /// them were live at `now`.
+    /// Delete every sign-in in progress, pending or taken, then every session of the account
+    /// `issuer` and `subject`, ended or not, in one transaction; how many sign-ins and how
+    /// many of the account's live sessions (at `now`) were deleted.
     ///
     /// # Errors
     ///
@@ -295,7 +368,7 @@ pub trait ConsoleSessionStore: Send + Sync {
         subject: &str,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError>;
+    ) -> Result<ConsoleRevoke, AuditError>;
 
     /// How many sessions are live at `now`.
     ///
@@ -354,11 +427,12 @@ impl MemoryConsole {
         let mut displaced = 0;
         // The client's own oldest first, down to one less than its share.
         loop {
+            // By the map's key, which for a taken sign-in is its taken key.
             let mut mine: Vec<(i64, [u8; 32])> = inner
                 .logins
-                .values()
-                .filter(|l| l.client == login.client)
-                .map(|l| (l.created_at, l.state_sha256))
+                .iter()
+                .filter(|(_, l)| l.client == login.client)
+                .map(|(k, l)| (l.created_at, *k))
                 .collect();
             if mine.len() < limits.max_pending_logins_per_client.max(1) {
                 break;
@@ -387,9 +461,9 @@ impl MemoryConsole {
                 .expect("a full table has a client");
             let oldest = inner
                 .logins
-                .values()
-                .filter(|l| l.client == heaviest)
-                .map(|l| (l.created_at, l.state_sha256))
+                .iter()
+                .filter(|(_, l)| l.client == heaviest)
+                .map(|(k, l)| (l.created_at, *k))
                 .min()
                 .expect("the client holds a sign-in")
                 .1;
@@ -406,12 +480,17 @@ impl MemoryConsole {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
-        Ok(self
-            .inner
-            .lock()?
+        let mut inner = self.inner.lock()?;
+        let Some(l) = inner.logins.remove(state_sha256) else {
+            return Ok(None);
+        };
+        if !limits.login_live(&l, now) {
+            return Ok(None);
+        }
+        inner
             .logins
-            .remove(state_sha256)
-            .filter(|l| limits.login_live(l, now)))
+            .insert(taken_login_key(state_sha256), l.clone());
+        Ok(Some(l))
     }
 
     pub(crate) fn create_session(
@@ -420,7 +499,38 @@ impl MemoryConsole {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError> {
+        self.inner.lock()?.create_session(session, limits, now)
+    }
+
+    pub(crate) fn finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<SessionPut, AuditError> {
         let mut inner = self.inner.lock()?;
+        let key = taken_login_key(login_state);
+        let Some(taken) = inner.logins.remove(&key) else {
+            return Ok(SessionPut::SignInGone);
+        };
+        let put = inner.create_session(session, limits, now);
+        if !matches!(put, Ok(SessionPut::Created { .. })) {
+            // As the SQL stores roll back: nothing changed.
+            inner.logins.insert(key, taken);
+        }
+        put
+    }
+}
+
+impl MemoryConsoleInner {
+    fn create_session(
+        &mut self,
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<SessionPut, AuditError> {
+        let inner = self;
         if inner.sessions.contains_key(&session.id_sha256) {
             return Err(AuditError::Storage(
                 "a console session with this id is already stored".into(),
@@ -450,7 +560,9 @@ impl MemoryConsole {
         inner.sessions.insert(session.id_sha256, session.clone());
         Ok(SessionPut::Created { ended: ended.len() })
     }
+}
 
+impl MemoryConsole {
     pub(crate) fn touch_session(
         &self,
         id_sha256: &[u8; 32],
@@ -475,18 +587,18 @@ impl MemoryConsole {
         Ok(self.inner.lock()?.sessions.remove(id_sha256).is_some())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        issuer: &str,
-        subject: &str,
-        auth_time: i64,
-        acr: Option<&str>,
+        login_state: &[u8; 32],
+        up: &StepUpRequest<'_>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
         let mut inner = self.inner.lock()?;
+        if inner.logins.remove(&taken_login_key(login_state)).is_none() {
+            return Ok(StepUp::SignInGone);
+        }
         let Some(s) = inner.sessions.get_mut(id_sha256) else {
             return Ok(StepUp::Gone);
         };
@@ -494,11 +606,17 @@ impl MemoryConsole {
             inner.sessions.remove(id_sha256);
             return Ok(StepUp::Gone);
         }
-        if s.issuer != issuer || s.subject != subject {
+        if s.issuer != up.issuer || s.subject != up.subject {
             return Ok(StepUp::OtherAccount);
         }
-        s.auth_time = Some(s.auth_time.map_or(auth_time, |t| t.max(auth_time)));
-        s.acr = acr.map(str::to_owned);
+        let Some((claims, role)) = up.grant else {
+            inner.sessions.remove(id_sha256);
+            return Ok(StepUp::NoRole);
+        };
+        s.auth_time = Some(s.auth_time.map_or(up.auth_time, |t| t.max(up.auth_time)));
+        s.acr = up.acr.map(str::to_owned);
+        s.claims = claims.clone();
+        s.role = role.to_owned();
         s.last_seen = now;
         Ok(StepUp::Raised)
     }
@@ -509,8 +627,10 @@ impl MemoryConsole {
         subject: &str,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<ConsoleRevoke, AuditError> {
         let mut inner = self.inner.lock()?;
+        let sign_ins = inner.logins.len();
+        inner.logins.clear();
         let mut live = 0;
         inner.sessions.retain(|_, s| {
             let mine = s.issuer == issuer && s.subject == subject;
@@ -519,7 +639,10 @@ impl MemoryConsole {
             }
             !mine
         });
-        Ok(live)
+        Ok(ConsoleRevoke {
+            sessions: live,
+            sign_ins,
+        })
     }
 
     pub(crate) fn live_sessions(
@@ -545,9 +668,9 @@ impl MemoryConsole {
         let mut inner = self.inner.lock()?;
         let mut logins: Vec<(i64, [u8; 32])> = inner
             .logins
-            .values()
-            .filter(|l| !limits.login_live(l, now))
-            .map(|l| (l.expires_at, l.state_sha256))
+            .iter()
+            .filter(|(_, l)| !limits.login_live(l, now))
+            .map(|(k, l)| (l.expires_at, *k))
             .collect();
         logins.sort_unstable();
         logins.truncate(max_rows);

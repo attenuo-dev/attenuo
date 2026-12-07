@@ -2819,6 +2819,17 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.create_session(session, limits, now)
     }
 
+    fn console_finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
+        session: &crate::console::ConsoleSession,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::SessionPut, AuditError> {
+        self.console
+            .finish_sign_in(login_state, session, limits, now)
+    }
+
     fn console_touch_session(
         &self,
         id_sha256: &[u8; 32],
@@ -2835,15 +2846,13 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        issuer: &str,
-        subject: &str,
-        auth_time: i64,
-        acr: Option<&str>,
+        login_state: &[u8; 32],
+        up: &crate::console::StepUpRequest<'_>,
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<crate::console::StepUp, AuditError> {
         self.console
-            .step_up_session(id_sha256, issuer, subject, auth_time, acr, limits, now)
+            .step_up_session(id_sha256, login_state, up, limits, now)
     }
 
     fn console_revoke_subject(
@@ -2852,7 +2861,7 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         subject: &str,
         limits: &crate::console::ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<crate::console::ConsoleRevoke, AuditError> {
         self.console.revoke_subject(issuer, subject, limits, now)
     }
 

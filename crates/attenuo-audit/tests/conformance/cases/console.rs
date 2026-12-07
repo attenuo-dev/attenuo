@@ -7,12 +7,15 @@
 //! callbacks with one `state` (exactly one has it), creates of one account at once (never more
 //! than its cap, never past the total), a touch racing a delete (gone once both returned).
 //!
-//! Step-up (plan PR 15): a step-up raises `auth_time` (never lowers it) and sets `acr` only on
-//! a live session of the same issuer and subject; another account's session, an unknown one
-//! and an ended one are left as they were (an ended one deleted). Revocation deletes every
-//! session of one account, ended ones too, counts the live ones, and leaves every other
-//! account's sessions (the same subject at another issuer included); a step-up racing a
-//! revocation leaves no session.
+//! Step-up (plan PR 15): a step-up uses up its taken sign-in, raises `auth_time` (never lowers
+//! it) and sets `acr`, the claims and the role only on a live session of the same issuer and
+//! subject; claims that map to no role delete the session; another account's session, an
+//! unknown one and an ended one are left as they were (an ended one deleted); without its
+//! taken sign-in it changes nothing. A callback makes its session only with its taken sign-in,
+//! once. Revocation deletes every sign-in in progress and every session of one account, ended
+//! ones too, counts the live ones, and leaves every other account's sessions (the same subject
+//! at another issuer included); a step-up or a callback racing a revocation leaves no
+//! session.
 //!
 //! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
 //! second run for another tenant.
@@ -20,10 +23,10 @@
 use std::sync::Barrier;
 
 use attenuo_audit::{
-    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
-    StepUp,
+    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
+    SessionPut, StepUp, StepUpRequest,
 };
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 
 use crate::factory::{Db, Factory};
 use crate::harness::other_handle;
@@ -503,7 +506,7 @@ pub fn parallel_creates_keep_the_account_cap(f: &dyn Factory) {
         // One of the two found room, the other ended one session; or each ended one.
         let ended = |p: SessionPut| match p {
             SessionPut::Created { ended } => ended,
-            SessionPut::Full => panic!("round {round}: refused"),
+            p => panic!("round {round}: {p:?}"),
         };
         assert!(ended(x) + ended(y) >= 1, "{} round {round}", f.name());
         let mine = (0..4)
@@ -594,13 +597,74 @@ fn read(db: &Db, n: u32, now: i64) -> Option<ConsoleSession> {
         .unwrap()
 }
 
+/// A sign-in that a callback took (`n`, from its own client address): its `state_sha256`.
+fn pending(db: &Db, n: u32, now: i64) -> [u8; 32] {
+    let l = login(n, &format!("198.18.{}.{}", n / 250, n % 250), now);
+    s(db).console_put_login(&l, &LIMITS, now).unwrap();
+    assert!(s(db)
+        .console_take_login(&l.state_sha256, &LIMITS, now)
+        .unwrap()
+        .is_some());
+    l.state_sha256
+}
+
+/// The claims of an operator, and of an account in no group.
+fn claims_of(groups: &[&str]) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("groups".into(), json!(groups));
+    m
+}
+
+/// A step-up of the session `n` by `issuer`/`subject`, at `auth_time` with `acr`, granting
+/// `grant` (`None`: no role), with a sign-in taken just before (number `login_n`).
+#[allow(clippy::too_many_arguments)]
+fn up_with(
+    db: &Db,
+    n: u32,
+    login_n: u32,
+    issuer: &str,
+    subject: &str,
+    auth_time: i64,
+    acr: Option<&str>,
+    grant: Option<(&Map<String, Value>, &str)>,
+    now: i64,
+) -> StepUp {
+    let state = pending(db, login_n, now);
+    s(db)
+        .console_step_up_session(
+            &key(0x5e, n),
+            &state,
+            &StepUpRequest {
+                issuer,
+                subject,
+                auth_time,
+                acr,
+                grant,
+            },
+            &LIMITS,
+            now,
+        )
+        .unwrap()
+}
+
 pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
+    let admins = session(1, "alice", NOW).claims;
+    let logins = std::sync::atomic::AtomicU32::new(1000);
     let up = |n: u32, issuer: &str, subject: &str, at: i64, acr: Option<&str>, now: i64| {
-        s(&db)
-            .console_step_up_session(&key(0x5e, n), issuer, subject, at, acr, &LIMITS, now)
-            .unwrap()
+        let l = logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        up_with(
+            &db,
+            n,
+            l,
+            issuer,
+            subject,
+            at,
+            acr,
+            Some((&admins, "admin")),
+            now,
+        )
     };
     s(&db)
         .console_create_session(&session(1, "alice", NOW), &LIMITS, NOW)
@@ -660,7 +724,8 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     assert_eq!(a.last_seen, NOW + 120, "{name}");
     let b = read(&db, 2, NOW + 121).unwrap();
     assert_eq!(b.auth_time, Some(NOW - 5), "{name}: bob's session changed");
-    // Never lowered; `acr` follows the latest step-up (here none).
+    // Never lowered; `acr` follows the latest step-up (here none), also when `auth_time` is
+    // not raised.
     assert_eq!(
         up(1, ISSUER, "alice", NOW + 50, None, NOW + 130),
         StepUp::Raised,
@@ -668,7 +733,10 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     );
     let a = read(&db, 1, NOW + 131).unwrap();
     assert_eq!(a.auth_time, Some(NOW + 100), "{name}: lowered");
-    assert_eq!(a.acr, None, "{name}");
+    assert_eq!(
+        a.acr, None,
+        "{name}: acr kept when auth_time was not raised"
+    );
     // A session with no `auth_time` gets one.
     let mut c = session(3, "carol", NOW);
     c.auth_time = None;
@@ -698,6 +766,159 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     );
 }
 
+pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    for (n, who) in [(1, "alice"), (2, "bob"), (3, "carol")] {
+        s(&db)
+            .console_create_session(&session(n, who, NOW), &LIMITS, NOW)
+            .unwrap();
+    }
+    // Demoted at the provider: the session keeps the step-up's claims and role.
+    let operators = claims_of(&["staff", "attenuo-operators"]);
+    assert_eq!(
+        up_with(
+            &db,
+            1,
+            10,
+            ISSUER,
+            "alice",
+            NOW + 60,
+            None,
+            Some((&operators, "operator")),
+            NOW + 60
+        ),
+        StepUp::Raised,
+        "{name}"
+    );
+    let a = read(&db, 1, NOW + 61).unwrap();
+    assert_eq!(a.claims, operators, "{name}: the old claims were kept");
+    assert_eq!(a.role, "operator", "{name}");
+    // Removed from every group: the session is deleted.
+    assert_eq!(
+        up_with(&db, 2, 11, ISSUER, "bob", NOW + 60, None, None, NOW + 60),
+        StepUp::NoRole,
+        "{name}"
+    );
+    assert!(
+        read(&db, 2, NOW + 61).is_none(),
+        "{name}: the session stayed"
+    );
+    // No role, but another account's session: left as it was.
+    assert_eq!(
+        up_with(
+            &db,
+            3,
+            12,
+            ISSUER,
+            "mallory",
+            NOW + 60,
+            None,
+            None,
+            NOW + 60
+        ),
+        StepUp::OtherAccount,
+        "{name}"
+    );
+    let c = read(&db, 3, NOW + 61).unwrap();
+    assert_eq!(c.role, "admin", "{name}: another account changed the role");
+    assert_eq!(c.claims, session(3, "carol", NOW).claims, "{name}");
+    // Without its taken sign-in a step-up changes nothing: not a pending one, not one taken
+    // and already used, not an unknown one.
+    let admins = session(1, "alice", NOW).claims;
+    let req = StepUpRequest {
+        issuer: ISSUER,
+        subject: "carol",
+        auth_time: NOW + 70,
+        acr: None,
+        grant: Some((&admins, "admin")),
+    };
+    let l = login(20, "198.51.100.20", NOW + 70);
+    s(&db).console_put_login(&l, &LIMITS, NOW + 70).unwrap();
+    for state in [l.state_sha256, key(0x51, 10), key(0x51, 99)] {
+        assert_eq!(
+            s(&db)
+                .console_step_up_session(&key(0x5e, 3), &state, &req, &LIMITS, NOW + 70)
+                .unwrap(),
+            StepUp::SignInGone,
+            "{name}"
+        );
+    }
+    let c = read(&db, 3, NOW + 71).unwrap();
+    assert_eq!(
+        c.auth_time,
+        Some(NOW - 5),
+        "{name}: raised without its sign-in"
+    );
+    assert!(
+        s(&db)
+            .console_take_login(&l.state_sha256, &LIMITS, NOW + 70)
+            .unwrap()
+            .is_some(),
+        "{name}: the pending sign-in was used up"
+    );
+}
+
+pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let state = pending(&db, 1, NOW);
+    // A pending sign-in (not taken) does not finish one, nor does an unknown one.
+    let l = login(2, "198.51.100.2", NOW);
+    s(&db).console_put_login(&l, &LIMITS, NOW).unwrap();
+    for other in [l.state_sha256, key(0x51, 99)] {
+        assert_eq!(
+            s(&db)
+                .console_finish_sign_in(&other, &session(9, "alice", NOW), &LIMITS, NOW)
+                .unwrap(),
+            SessionPut::SignInGone,
+            "{name}"
+        );
+    }
+    assert!(read(&db, 9, NOW).is_none(), "{name}");
+    assert_eq!(
+        s(&db)
+            .console_finish_sign_in(&state, &session(1, "alice", NOW), &LIMITS, NOW)
+            .unwrap(),
+        SessionPut::Created { ended: 0 },
+        "{name}"
+    );
+    assert_eq!(read(&db, 1, NOW), Some(session(1, "alice", NOW)), "{name}");
+    // Used once.
+    assert_eq!(
+        s(&db)
+            .console_finish_sign_in(&state, &session(3, "alice", NOW), &LIMITS, NOW)
+            .unwrap(),
+        SessionPut::SignInGone,
+        "{name}"
+    );
+    assert!(read(&db, 3, NOW).is_none(), "{name}");
+    // At the total cap nothing changes, the taken sign-in included: it finishes once there is
+    // room.
+    for n in 10..15 {
+        s(&db)
+            .console_create_session(&session(n, &format!("u{n}"), NOW), &LIMITS, NOW)
+            .unwrap();
+    }
+    let state = pending(&db, 4, NOW);
+    assert_eq!(
+        s(&db)
+            .console_finish_sign_in(&state, &session(4, "bob", NOW), &LIMITS, NOW)
+            .unwrap(),
+        SessionPut::Full,
+        "{name}"
+    );
+    assert!(read(&db, 4, NOW).is_none(), "{name}");
+    assert!(s(&db).console_delete_session(&key(0x5e, 10)).unwrap());
+    assert_eq!(
+        s(&db)
+            .console_finish_sign_in(&state, &session(4, "bob", NOW), &LIMITS, NOW)
+            .unwrap(),
+        SessionPut::Created { ended: 0 },
+        "{name}: the refusal used up the taken sign-in"
+    );
+}
+
 pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
@@ -721,12 +942,22 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
         assert!(read(&db, n, NOW + 100).is_some(), "{name}: {n}");
     }
     let later = NOW + LIMITS.idle_seconds + 50;
+    // Sign-ins in progress, whoever started them: two pending, one taken by its callback.
+    for n in [7, 8] {
+        s(&db)
+            .console_put_login(&login(n, "192.0.2.7", later), &LIMITS, later)
+            .unwrap();
+    }
+    let held = pending(&db, 9, later);
     assert_eq!(
         s(&db)
             .console_revoke_subject(ISSUER, "alice", &LIMITS, later)
             .unwrap(),
-        2,
-        "{name}: the live sessions ended"
+        ConsoleRevoke {
+            sessions: 2,
+            sign_ins: 3
+        },
+        "{name}: the live sessions and every sign-in in progress ended"
     );
     for n in 1..=3 {
         assert!(
@@ -734,6 +965,16 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
             "{name}: alice's session {n} is still stored"
         );
     }
+    for n in [7, 8] {
+        assert!(!taken(&db, n, later), "{name}: sign-in {n} survived");
+    }
+    assert_eq!(
+        s(&db)
+            .console_finish_sign_in(&held, &session(6, "carol", later), &LIMITS, later)
+            .unwrap(),
+        SessionPut::SignInGone,
+        "{name}: a taken sign-in survived"
+    );
     assert!(
         read(&db, 4, later + 1).is_some(),
         "{name}: bob's session ended"
@@ -746,7 +987,7 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
         s(&db)
             .console_revoke_subject(ISSUER, "alice", &LIMITS, later)
             .unwrap(),
-        0,
+        ConsoleRevoke::default(),
         "{name}: nothing left"
     );
     assert_eq!(
@@ -759,11 +1000,13 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
 pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
     let a = f.open();
     let b = other_handle(f, &a);
+    let admins = session(0, "alice", NOW).claims;
     for round in 0..20u32 {
         let id = key(0x5e, round);
         s(&a)
             .console_create_session(&session(round, "alice", NOW), &LIMITS, NOW)
             .unwrap();
+        let state = pending(&a, 100 + round, NOW + 60);
         let barrier = Barrier::new(2);
         std::thread::scope(|scope| {
             let x = scope.spawn(|| {
@@ -771,10 +1014,14 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
                 s(&a)
                     .console_step_up_session(
                         &id,
-                        ISSUER,
-                        "alice",
-                        NOW + 60,
-                        None,
+                        &state,
+                        &StepUpRequest {
+                            issuer: ISSUER,
+                            subject: "alice",
+                            auth_time: NOW + 60,
+                            acr: None,
+                            grant: Some((&admins, "admin")),
+                        },
                         &LIMITS,
                         NOW + 60,
                     )
@@ -786,8 +1033,14 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
                     .console_revoke_subject(ISSUER, "alice", &LIMITS, NOW + 60)
                     .unwrap()
             });
-            let (_, revoked) = (x.join().unwrap(), y.join().unwrap());
-            assert_eq!(revoked, 1, "{} round {round}", f.name());
+            let (up, revoked) = (x.join().unwrap(), y.join().unwrap());
+            assert_eq!(revoked.sessions, 1, "{} round {round}", f.name());
+            // First, the step-up raised it; second, it found its sign-in gone.
+            assert!(
+                matches!(up, StepUp::Raised | StepUp::SignInGone),
+                "{} round {round}: {up:?}",
+                f.name()
+            );
         });
         assert!(
             read(&a, round, NOW + 61).is_none(),
@@ -795,4 +1048,68 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
             f.name()
         );
     }
+}
+
+pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
+    let a = f.open();
+    let b = other_handle(f, &a);
+    let (mut first, mut second) = (0, 0);
+    for round in 0..20u32 {
+        // The callback took its sign-in before the race (as it does before it asks the
+        // provider for the ID token); the revocation comes while it finishes.
+        let state = pending(&a, 200 + round, NOW);
+        let barrier = Barrier::new(2);
+        let (made, revoked) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                s(&a)
+                    .console_finish_sign_in(&state, &session(round, "alice", NOW), &LIMITS, NOW)
+                    .unwrap()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                s(&b)
+                    .console_revoke_subject(ISSUER, "alice", &LIMITS, NOW)
+                    .unwrap()
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        match made {
+            // The callback went first: the revocation found and deleted its session, and no
+            // sign-in was left.
+            SessionPut::Created { .. } => {
+                first += 1;
+                assert_eq!(
+                    revoked,
+                    ConsoleRevoke {
+                        sessions: 1,
+                        sign_ins: 0
+                    },
+                    "{} round {round}",
+                    f.name()
+                );
+            }
+            // The revocation went first: it deleted the taken sign-in, and the callback made
+            // nothing.
+            SessionPut::SignInGone => {
+                second += 1;
+                assert_eq!(
+                    revoked,
+                    ConsoleRevoke {
+                        sessions: 0,
+                        sign_ins: 1
+                    },
+                    "{} round {round}",
+                    f.name()
+                );
+            }
+            SessionPut::Full => panic!("{} round {round}: full", f.name()),
+        }
+        assert!(
+            read(&a, round, NOW + 1).is_none(),
+            "{} round {round}: a session outlived its revocation",
+            f.name()
+        );
+    }
+    assert_eq!(first + second, 20);
 }

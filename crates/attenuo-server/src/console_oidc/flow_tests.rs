@@ -69,6 +69,17 @@ struct Knobs {
     hs256: bool,
     /// Change the ID token's claims.
     claims: Option<ClaimsTweak>,
+    /// Hold the token endpoint: it says it was reached, then waits to be released.
+    hold_token: Option<Arc<Hold>>,
+}
+
+/// A token request held at the provider, after the callback took its sign-in.
+#[derive(Default)]
+struct Hold {
+    /// Notified when a token request arrives.
+    entered: tokio::sync::Notify,
+    /// Notified by the test to let it go on.
+    release: tokio::sync::Notify,
 }
 
 /// One authorization the test granted as the provider: what the token endpoint checks.
@@ -168,6 +179,11 @@ async fn token(
     body: String,
 ) -> axum::response::Response {
     *s.token_calls.lock().unwrap() += 1;
+    let hold = s.knobs.lock().unwrap().hold_token.clone();
+    if let Some(hold) = hold {
+        hold.entered.notify_one();
+        hold.release.notified().await;
+    }
     let bad = |e: &str| (AxStatus::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     if s.knobs.lock().unwrap().token_error {
         return bad("server_error");

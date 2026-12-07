@@ -24,7 +24,9 @@
 //!   cookie, redeems the code with the verifier and the client secret, checks the ID token with
 //!   the `[[idps]]` verifier (`IdpRegistry`: JWKS signature and algorithm allow-list, `iss`,
 //!   `aud`, `azp`, `exp`, `iat`), then `nonce` in constant time, maps its claims to a role,
-//!   makes a session and sets [`SESSION_COOKIE`].
+//!   makes a session and sets [`SESSION_COOKIE`]. The take keeps the sign-in under a taken
+//!   key, and the session is made in the transaction that deletes it: a revocation in between
+//!   deleted it, and the callback then makes no session (`console_login_state_invalid`).
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
 //!   cookie and answers the provider's `end_session_endpoint` when it has one.
 //! - `POST /admin/ui/step-up` ([`step_up`]): the CSRF rules, then a sign-in as `login` makes
@@ -42,17 +44,26 @@
 //! `step_up_acr`, its `acr` must also be that value. Otherwise [`console_auth`] answers
 //! `401 step_up_required` with a `step_up` member that says where to start one. A session
 //! whose ID token had no `auth_time` is never recent enough (fail closed). The callback of a
-//! step-up ([`callback`]) needs an ID token with an `auth_time` no older than the step-up's
-//! start, the `acr` asked for, and the same issuer and `sub` as the session; it then raises
-//! that session's `auth_time` and makes no new session. An admin bearer is not a console
-//! session: no step-up applies to it, on the console or on the admin API.
+//! step-up ([`callback`]) re-checks the sign-in from its new ID token: an `auth_time` no older
+//! than the step-up's start (not `step_up_max_age_seconds` before now), the `acr` asked for,
+//! the same issuer and `sub` as the session, and the role its claims map to under the mappings
+//! in force. No role ends the session (`console_step_up_no_role`); otherwise the session takes
+//! the new claims, so a role lowered at the provider is in force from then on, with its
+//! `auth_time` raised. It makes no new session. Which routes are on the list is held complete
+//! by a test: every route the console mounts with a method other than `GET`, and every entry of
+//! [`crate::operators::ROUTE_ROLES`] above `viewer`, is in [`STEP_UP_ROUTES`] or in
+//! [`STEP_UP_EXEMPT`] with its reason. An admin bearer is not a console session: no step-up
+//! applies to it, on the console or on the admin API.
 //!
 //! # Revocation
 //!
 //! `POST /admin/console/sessions/revoke` ([`revoke_sessions`], role `admin`, a platform
-//! route) deletes every session of one account from the store, where every node reads them, and
-//! writes an `admin.console.sessions.revoke` record. For a console session it is a step-up
-//! route itself.
+//! route) deletes every sign-in in progress (none names its account before its callback, so
+//! every one must start again) and every session of one account from the store, where every
+//! node reads them, in one transaction, and writes an `admin.console.sessions.revoke` record.
+//! A callback that took its sign-in before the revocation finds it gone when it comes to make
+//! its session, so no session of the account is left behind. For a console session it is a
+//! step-up route itself.
 //!
 //! # Where the cookies are read
 //!
@@ -76,7 +87,8 @@
 //! Worked out again on every request from the claims kept with the session and the role
 //! mappings in force ([`ConsoleOidc::roles`]), which `POST /admin/operators/reload` re-reads
 //! from the config file. A session whose claims map to no role any more is deleted and
-//! answered `401 console_session_invalid`: a removed mapping takes effect at once.
+//! answered `401 console_session_invalid`: a removed mapping takes effect at once. The kept
+//! claims are the first sign-in's until a step-up replaces them with its own ID token's.
 
 pub mod sessions;
 
@@ -176,6 +188,48 @@ pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/leases/revoke"),
     ("POST", "/admin/root-token"),
     ("POST", REVOKE_PATH),
+];
+
+/// The routes a console session uses without a recent sign-in although they are not plain
+/// reads, or need more than `viewer`, each with the reason. A test holds the two lists
+/// complete: every route the console mounts with a method other than `GET`, and every entry of
+/// [`crate::operators::ROUTE_ROLES`] above `viewer`, is in [`STEP_UP_ROUTES`] or here. So a new
+/// admin route is neither on the list nor off it by default: it fails that test until someone
+/// puts it on one of them.
+pub const STEP_UP_EXEMPT: &[(&str, &str, &str)] = &[
+    (
+        "POST",
+        "/admin/policies/evaluate",
+        "a dry run: it changes nothing and writes no record",
+    ),
+    (
+        "POST",
+        "/admin/leases/{lease_id}/revoke",
+        "routine and defensive: one lease, and it only takes access away (ADR-0039 section 9)",
+    ),
+    (
+        "POST",
+        "/admin/approvals/{id}",
+        "routine: one decision an operator is asked for (ADR-0039 section 9)",
+    ),
+    ("GET", "/admin/cluster", "a read"),
+    ("GET", "/admin/tenants", "a read"),
+    (
+        "GET",
+        "/admin/audit/prune/plan",
+        "a read: the plan changes nothing",
+    ),
+    ("GET", "/admin/audit/anchors", "a read"),
+    (
+        "POST",
+        LOGOUT_PATH,
+        "a sign-in route outside the gate: it only ends the caller's own session",
+    ),
+    (
+        "POST",
+        STEP_UP_PATH,
+        "a sign-in route outside the gate: it is how a session gets a recent sign-in",
+    ),
 ];
 const WHOAMI: &str = "/admin/whoami";
 
@@ -504,6 +558,8 @@ enum Refusal {
     StepUpAcrMismatch,
     /// A step-up's ID token is another account's than the session's.
     StepUpSubjectMismatch,
+    /// A step-up's ID token maps to no role under the mappings in force: the session ended.
+    StepUpNoRole,
     /// The session a step-up was for has ended.
     StepUpSessionGone,
 }
@@ -523,6 +579,7 @@ impl Refusal {
             Refusal::StepUpNotFresh => "console_step_up_not_fresh",
             Refusal::StepUpAcrMismatch => "console_step_up_acr_mismatch",
             Refusal::StepUpSubjectMismatch => "console_step_up_subject_mismatch",
+            Refusal::StepUpNoRole => "console_step_up_no_role",
             Refusal::StepUpSessionGone => "console_session_invalid",
         }
     }
@@ -593,6 +650,12 @@ impl Refusal {
                 "the identity provider signed in another account than the session's; the \
                  session was left as it was",
             ),
+            Refusal::StepUpNoRole => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_step_up_no_role",
+                "the identity provider signed you in again, but your account maps to no console \
+                 role any more ([[admin_ui.oidc.roles]]); the session was ended",
+            ),
             Refusal::StepUpSessionGone => ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "console_session_invalid",
@@ -606,6 +669,8 @@ impl From<SessionStoreError> for Refusal {
     fn from(e: SessionStoreError) -> Self {
         match e {
             SessionStoreError::SessionsFull => Refusal::SessionsFull,
+            // A revocation cancelled the sign-in in progress: it must start again.
+            SessionStoreError::SignInGone => Refusal::StateInvalid,
             SessionStoreError::Store(m) => {
                 tracing::error!(detail = ?m, "console session store failed");
                 Refusal::Store
@@ -1099,14 +1164,7 @@ async fn finish_login(
         return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
     }
     if let Some(session) = step_up {
-        return finish_step_up(
-            ctx,
-            session,
-            &verified,
-            pending.created_at,
-            operator.clone(),
-        )
-        .await;
+        return finish_step_up(ctx, session, &pending, &verified, operator.clone()).await;
     }
     let roles = oidc.roles();
     let kept = mapped_claims(&roles, claims);
@@ -1132,7 +1190,15 @@ async fn finish_login(
             + i64::try_from(oidc.section.session_max_hours * 3600).unwrap_or(i64::MAX / 2),
     };
     let who = identity_of(&session, role);
-    let ended = oidc.sessions.create(session, now_s).await?;
+    // With the taken sign-in, in one transaction: a revocation since the take cancelled it.
+    let ended = match oidc
+        .sessions
+        .finish(pending.state_sha256, session, now_s)
+        .await
+    {
+        Ok(ended) => ended,
+        Err(e) => return Err(refuse(Refusal::from(e)).await),
+    };
     if ended > 0 {
         tracing::info!(
             ended,
@@ -1169,18 +1235,22 @@ async fn finish_login(
 }
 
 /// The rest of a step-up's callback, after the ID token and its `nonce` verified: the ID token
-/// must have an `auth_time` no older than the step-up's start (`started`, with
+/// must have an `auth_time` no older than the step-up's start (`pending.created_at`, with
 /// [`CLOCK_STEP_SECONDS`] of leeway) and not ahead of the server's clock by more, the `acr` of
-/// `step_up_acr` when it is set, and the issuer and `sub` of `session`, whose `auth_time` and
-/// `acr` it then raises. Makes no new session and sets no session cookie: the browser keeps its
-/// own. Every refusal is audited (the provider's signature verified).
+/// `step_up_acr` when it is set, and the issuer and `sub` of `session`. Its claims are mapped to
+/// a role with the mappings in force: none ends the session ([`Refusal::StepUpNoRole`]);
+/// otherwise the session takes the new claims, role, `auth_time` and `acr` in the transaction
+/// that uses up the taken sign-in, so a lowered role is in force from the next request. Makes
+/// no new session and sets no session cookie: the browser keeps its own. Every refusal is
+/// audited (the provider's signature verified), a store fault included.
 async fn finish_step_up(
     ctx: &Ctx,
     session: [u8; 32],
+    pending: &ConsoleLogin,
     verified: &crate::idp::VerifiedAssertion,
-    started: i64,
     operator: AdminIdentity,
 ) -> Result<Response, Refusal> {
+    let started = pending.created_at;
     let refuse = |r: Refusal| {
         let args = json!({ "issuer": verified.issuer, "sub": verified.subject });
         let operator = operator.clone();
@@ -1214,21 +1284,41 @@ async fn finish_step_up(
             return Err(refuse(Refusal::StepUpAcrMismatch).await);
         }
     }
+    // The role from the step-up's own claims and the mappings in force, not the claims kept
+    // at the first sign-in: someone removed from a group at the provider since is not raised.
+    let roles = oidc.roles();
+    let kept = mapped_claims(&roles, claims);
+    let role = role_of(&roles, &kept);
     let raised = oidc
         .sessions
         .step_up(
             session,
+            pending.state_sha256,
             verified.issuer.clone(),
             verified.subject.clone(),
             auth_time,
             acr.map(str::to_owned),
+            role.map(|r| (kept, r.as_str().to_owned())),
             now,
         )
-        .await?;
+        .await;
+    let raised = match raised {
+        Ok(r) => r,
+        Err(e) => return Err(refuse(Refusal::from(e)).await),
+    };
     match raised {
         StepUp::Raised => {}
         StepUp::OtherAccount => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
         StepUp::Gone => return Err(refuse(Refusal::StepUpSessionGone).await),
+        StepUp::NoRole => {
+            tracing::info!(
+                issuer = %verified.issuer,
+                sub = ?verified.subject,
+                "console session ended at a step-up: the new ID token maps to no role"
+            );
+            return Err(refuse(Refusal::StepUpNoRole).await);
+        }
+        StepUp::SignInGone => return Err(refuse(Refusal::StateInvalid).await),
     }
     tracing::info!(
         issuer = %verified.issuer,
@@ -1247,6 +1337,7 @@ async fn finish_step_up(
             "sub": verified.subject,
             "auth_time": auth_time,
             "acr": acr,
+            "role": role,
         }),
     )
     .await;
@@ -1487,7 +1578,10 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
 /// step-up route ([`STEP_UP_ROUTES`]). A route under the tenant prefix (`/t/<tenant>`) is
 /// matched without it. `POST /admin/leases/revoke?preview=true`, the dry run, is not one: its
 /// query is read with the parser of the handler, so the two agree, and a query that parser
-/// refuses counts as no dry run. An unknown route (no template) is one (fail closed).
+/// refuses counts as no dry run. A request with no route template counts as one, but
+/// [`console_auth`] runs as a route layer, which axum calls only for a matched route, so that
+/// never happens there: what keeps a new route from being exempt by default is the test that
+/// every console route is in [`STEP_UP_ROUTES`] or [`STEP_UP_EXEMPT`].
 pub fn is_step_up_route(method: &Method, route: Option<&str>, query: Option<&str>) -> bool {
     let Some(route) = route else {
         return true;
@@ -1545,13 +1639,16 @@ pub struct RevokeBody {
 }
 
 /// `POST /admin/console/sessions/revoke` (role `admin`): body `{"sub": "...", "issuer": "..."}`
-/// (`issuer` optional, the provider's by default). Deletes every console session of that
-/// account from the store, so every node refuses them from the next request on, and writes an
-/// `admin.console.sessions.revoke` record on the default tenant's chain. The revocation stands
-/// even when the record cannot be written (undoing it would be the unsafe direction): the
-/// answer's `audit_id` is then `null`. Answers `{"issuer", "sub", "revoked": <live sessions
-/// ended>, "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this
-/// is a step-up route ([`STEP_UP_ROUTES`]).
+/// (`issuer` optional, the provider's by default). Deletes every sign-in in progress (a sign-in
+/// does not name its account until its callback, so every one must start again) and every
+/// console session of that account from the store, in one transaction, so every node refuses
+/// the sessions from the next request on and a callback held back from before the revocation
+/// makes no session. Writes an `admin.console.sessions.revoke` record on the default tenant's
+/// chain. The revocation stands even when the record cannot be written (undoing it would be the
+/// unsafe direction): the answer's `audit_id` is then `null`. Answers `{"issuer", "sub",
+/// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
+/// "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this is a
+/// step-up route ([`STEP_UP_ROUTES`]).
 ///
 /// # Errors
 ///
@@ -1579,7 +1676,7 @@ pub async fn revoke_sessions(
         }
     }
     let now = state.now().unix_timestamp();
-    let revoked = oidc
+    let done = oidc
         .sessions
         .revoke_subject(issuer.clone(), body.sub.clone(), now)
         .await
@@ -1588,7 +1685,8 @@ pub async fn revoke_sessions(
         operator = %who.name,
         issuer = %issuer,
         sub = ?body.sub,
-        revoked,
+        revoked = done.sessions,
+        sign_ins_cancelled = done.sign_ins,
         "console sessions revoked"
     );
     let audit_id = audit_event(
@@ -1597,13 +1695,19 @@ pub async fn revoke_sessions(
         "admin.console.sessions.revoke",
         attenuo_core::Decision::Allow,
         crate::routes::REASON_ADMIN_ACTION,
-        json!({ "issuer": issuer, "sub": body.sub, "revoked": revoked }),
+        json!({
+            "issuer": issuer,
+            "sub": body.sub,
+            "revoked": done.sessions,
+            "sign_ins_cancelled": done.sign_ins,
+        }),
     )
     .await;
     Ok(Json(json!({
         "issuer": issuer,
         "sub": body.sub,
-        "revoked": revoked,
+        "revoked": done.sessions,
+        "sign_ins_cancelled": done.sign_ins,
         "audit_id": audit_id,
     })))
 }

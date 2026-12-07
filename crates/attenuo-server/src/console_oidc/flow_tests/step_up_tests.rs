@@ -2,8 +2,11 @@
 //! provider of the parent module: every step-up route refused with an old sign-in and allowed
 //! after a step-up; `auth_time` read, never `iat`; a provider that sends no `auth_time` fails
 //! closed; `step_up_acr`; a step-up cannot attach to another account's session, nor to another
-//! session of the same account, and cannot be replayed; revocation ends every session of an
-//! account and only those, also when another handle on the store revokes them.
+//! session of the same account, and cannot be replayed; a step-up takes the role of its own ID
+//! token (none ends the session); a store fault in a step-up is audited; revocation ends every
+//! session of an account and only those, also when another handle on the store revokes them,
+//! and cancels the sign-ins in progress, so a callback held back from before it makes no
+//! session; the step-up list is complete; the bounds the gate and the callback read.
 
 use super::*;
 
@@ -590,7 +593,7 @@ async fn revocation_ends_every_session_of_an_account() {
         h.now(),
     )
     .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(n.sessions, 1);
     assert_eq!(h.whoami(&bob).await.0, StatusCode::UNAUTHORIZED);
 }
 
@@ -662,4 +665,403 @@ fn the_step_up_list() {
     ] {
         assert!(!is_step_up_route(&m, Some(p), None), "{m} {p}");
     }
+}
+
+/// Fix 1 of the review: a step-up re-reads the role from its own ID token with the mappings in
+/// force. Demoted at the provider, the session goes on with the lower role (and a step-up of an
+/// admin action is then refused for the role); removed from every mapped group, the step-up is
+/// refused with `console_step_up_no_role` and the session is gone. Both audited.
+#[tokio::test]
+async fn a_step_up_takes_the_role_of_its_new_id_token() {
+    let h = H::start().await;
+    let alice = h.sign_in().await;
+    h.idp.claims(|c| {
+        c.insert("sub".into(), json!("bob-0002"));
+    });
+    let bob = h.sign_in().await;
+    assert_eq!(h.whoami(&alice).await.1["role"], "admin");
+    h.clock.advance(Duration::from_secs(301));
+
+    // Alice is moved from the admins to the viewers at the provider.
+    h.idp.claims(|c| {
+        c.insert("groups".into(), json!(["staff", VIEWERS]));
+    });
+    let r = h.step_up(&alice).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let (st, who) = h.whoami(&alice).await;
+    assert_eq!(st, StatusCode::OK, "{who}");
+    assert_eq!(who["role"], "viewer", "the old role was kept: {who}");
+    let (st, v) = h.post_with(&alice, "/admin/keys/reload", "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["code"], "admin_role_insufficient");
+    let up = h.records_of("admin.console.step_up");
+    assert_eq!(up.len(), 1);
+    assert_eq!(up[0].decision, attenuo_core::Decision::Allow);
+
+    // Bob is removed from every mapped group: the step-up ends his session.
+    h.idp.claims(|c| {
+        c.insert("sub".into(), json!("bob-0002"));
+        c.insert("groups".into(), json!(["staff"]));
+    });
+    let live = h.live().await;
+    let (st, code) = refused_step_up(&h, &bob).await;
+    assert_eq!(
+        (st, code.as_str()),
+        (StatusCode::FORBIDDEN, "console_step_up_no_role")
+    );
+    let (st, v) = h.whoami(&bob).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "console_session_invalid");
+    assert_eq!(h.live().await, live - 1);
+    let up = h.records_of("admin.console.step_up");
+    assert_eq!(up.len(), 2);
+    assert_eq!(up[1].decision, attenuo_core::Decision::Deny);
+    assert_eq!(up[1].reason, "console_step_up_no_role");
+    // Alice is untouched by Bob's step-up.
+    assert_eq!(h.whoami(&alice).await.1["role"], "viewer");
+}
+
+/// Fix 4 of the review: a store fault while a step-up writes is answered 500 and audited as a
+/// deny, like every other refusal after the provider's signature verified. The fault is a
+/// trigger that refuses every update of `console_sessions`, put in after the step-up started.
+#[tokio::test]
+async fn a_store_fault_in_a_step_up_is_audited() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    h.clock.advance(Duration::from_secs(301));
+    let before = h.auth_time(&session).await;
+    let s = h.start_step_up(&session).await;
+    let code = h.idp.authorize(&s.location);
+    {
+        let conn = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER test_fault BEFORE UPDATE ON console_sessions \
+             BEGIN SELECT RAISE(ABORT, 'a test fault'); END;",
+        )
+        .unwrap();
+    }
+    let (st, code, _) = h
+        .refused(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(
+        (st, code.as_str()),
+        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    );
+    let denied = h.records_of("admin.console.step_up");
+    assert_eq!(denied.len(), 1, "the fault was not audited");
+    assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(denied[0].reason, "server_error");
+    {
+        let conn = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+        conn.execute_batch("DROP TRIGGER test_fault;").unwrap();
+    }
+    assert_eq!(
+        h.auth_time(&session).await,
+        before,
+        "the session was raised"
+    );
+}
+
+/// Fix 2 of the review: a revocation cancels the sign-ins in progress. A callback that took its
+/// sign-in and is held at the provider's token endpoint when the revocation comes makes no
+/// session when it goes on; a sign-in started before the revocation and not yet back is refused
+/// too, and a sign-in started after it works.
+#[tokio::test]
+async fn a_revocation_cancels_a_sign_in_held_back_at_the_provider() {
+    let h = H::start().await;
+    let revoke = || async {
+        let r = client()
+            .post(h.admin.url(super::super::REVOKE_PATH))
+            .bearer_auth(ADMIN)
+            .json(&json!({"sub": "alice-0001"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.json::<Value>().await.unwrap()
+    };
+    // The callback takes its sign-in, then waits at the token endpoint.
+    let s = h.start_login().await;
+    let code = h.idp.authorize(&s.location);
+    let hold = Arc::new(Hold::default());
+    h.idp.knobs(|k| k.hold_token = Some(hold.clone()));
+    let held = {
+        let url = h.url("/admin/ui/callback");
+        let (code, state, cookie) = (code.clone(), s.state.clone(), s.login_cookie.clone());
+        tokio::spawn(async move {
+            client()
+                .get(url)
+                .query(&[("code", code.as_str()), ("state", state.as_str())])
+                .header("cookie", format!("{}={cookie}", super::super::LOGIN_COOKIE))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    hold.entered.notified().await;
+    h.idp.knobs(|k| k.hold_token = None);
+    let v = revoke().await;
+    assert_eq!(v["revoked"], 0, "{v}");
+    assert_eq!(v["sign_ins_cancelled"], 1, "{v}");
+    hold.release.notify_one();
+    let r = held.await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        cookie_value(&set_cookies(r.headers()), super::super::SESSION_COOKIE).is_none(),
+        "a cancelled sign-in set a session cookie"
+    );
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "console_login_state_invalid"
+    );
+    assert_eq!(h.live().await, 0, "a session outlived its revocation");
+    let denied = h.records_of("admin.console.login");
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(denied[0].reason, "console_login_state_invalid");
+
+    // Started before the revocation, back after it.
+    let s = h.start_login().await;
+    let code = h.idp.authorize(&s.location);
+    let v = revoke().await;
+    assert_eq!(v["sign_ins_cancelled"], 1, "{v}");
+    let (st, code, _) = h
+        .refused(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(
+        (st, code.as_str()),
+        (StatusCode::BAD_REQUEST, "console_login_state_invalid")
+    );
+    assert_eq!(h.live().await, 0);
+    // A sign-in started after the revocation is a new one.
+    let session = h.sign_in().await;
+    assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+}
+
+/// Fix 3 of the review: the step-up list is complete. Every route the console mounts with a
+/// method other than `GET`, and every entry of `ROUTE_ROLES` above `viewer`, is on the list or
+/// in `STEP_UP_EXEMPT` with a reason; the two lists do not overlap; every exempt entry is a
+/// route that exists; the gate agrees with both lists.
+#[test]
+fn every_console_route_is_on_the_step_up_list_or_exempt() {
+    use super::super::{is_step_up_route, STEP_UP_EXEMPT, STEP_UP_ROUTES};
+    use crate::operators::{mounted_routes, AdminRole, ROUTE_ROLES};
+    use axum::http::Method;
+    let console = mounted_routes(
+        &[include_str!("../../admin_ui.rs"), include_str!("../mod.rs")],
+        true,
+    );
+    let listed = |m: &str, p: &str| STEP_UP_ROUTES.iter().any(|(m2, p2)| *m2 == m && *p2 == p);
+    let exempt = |m: &str, p: &str| {
+        STEP_UP_EXEMPT
+            .iter()
+            .any(|(m2, p2, _)| *m2 == m && *p2 == p)
+    };
+    let writes: Vec<&(String, String)> = console.iter().filter(|(m, _)| m != "GET").collect();
+    // A floor, so a scan that finds nothing cannot pass.
+    assert!(writes.len() >= 12, "{writes:?}");
+    for (m, p) in &writes {
+        assert!(
+            listed(m, p) || exempt(m, p),
+            "{m} {p} is mounted on the console but neither in STEP_UP_ROUTES nor in STEP_UP_EXEMPT"
+        );
+    }
+    for (m, p, role) in ROUTE_ROLES {
+        if *role > AdminRole::Viewer {
+            assert!(
+                listed(m, p) || exempt(m, p),
+                "{m} {p} needs {role} but is neither in STEP_UP_ROUTES nor in STEP_UP_EXEMPT"
+            );
+        }
+    }
+    for (m, p, reason) in STEP_UP_EXEMPT {
+        assert!(!listed(m, p), "{m} {p} is on both lists");
+        assert!(!reason.trim().is_empty(), "{m} {p} has no reason");
+        assert!(
+            ROUTE_ROLES.iter().any(|(m2, p2, _)| m2 == m && p2 == p)
+                || console.iter().any(|(m2, p2)| m2 == m && p2 == p),
+            "{m} {p} is exempt but no such route exists"
+        );
+        let method = Method::from_bytes(m.as_bytes()).unwrap();
+        assert!(!is_step_up_route(&method, Some(p), None), "{m} {p}");
+    }
+    for (m, p) in STEP_UP_ROUTES {
+        let method = Method::from_bytes(m.as_bytes()).unwrap();
+        assert!(is_step_up_route(&method, Some(p), None), "{m} {p}");
+    }
+}
+
+/// The bounds the gate and the callback read (review item 5). The gate refuses a sign-in whose
+/// `auth_time` is ahead of the server's clock by more than the minute of leeway, and allows
+/// one within it. The callback's lower bound is the step-up's start, not
+/// `step_up_max_age_seconds` before now: a token whose `auth_time` is between the two (recent
+/// enough for the gate, but from before the step-up began) is refused.
+#[tokio::test]
+async fn the_gate_and_the_callback_bounds() {
+    let h = H::start().await;
+    h.idp.claims(|c| {
+        let iat = c["iat"].as_i64().unwrap();
+        c.insert("auth_time".into(), json!(iat + 61));
+    });
+    let ahead = h.sign_in().await;
+    let (st, v) = h.post_with(&ahead, "/admin/keys/reload", "{}").await;
+    assert_step_up_required(st, &v, "auth_time_too_old", "61 seconds ahead");
+    h.idp.claims(|c| {
+        let iat = c["iat"].as_i64().unwrap();
+        c.insert("auth_time".into(), json!(iat + 60));
+    });
+    let within = h.sign_in().await;
+    let (st, v) = h.post_with(&within, "/admin/keys/reload", "{}").await;
+    assert_ran(st, &v, "60 seconds ahead");
+
+    // The callback: the step-up starts at T, the provider answers at T + 200 with an
+    // `auth_time` of T - 90: within 300 seconds of now (T - 100 would be the bound), but more
+    // than a minute before the step-up began.
+    h.idp.knobs(|k| k.claims = None);
+    let session = h.sign_in().await;
+    h.clock.advance(Duration::from_secs(301));
+    let before = h.auth_time(&session).await;
+    let t = h.now();
+    let s = h.start_step_up(&session).await;
+    h.clock.advance(Duration::from_secs(200));
+    h.idp.claims(move |c| {
+        c.insert("auth_time".into(), json!(t - 90));
+    });
+    let code = h.idp.authorize(&s.location);
+    let (st, code, _) = h
+        .refused(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(
+        (st, code.as_str()),
+        (StatusCode::BAD_REQUEST, "console_step_up_not_fresh")
+    );
+    assert_eq!(h.auth_time(&session).await, before);
+    // At T - 60, the leeway: accepted.
+    let t = h.now();
+    let s = h.start_step_up(&session).await;
+    h.clock.advance(Duration::from_secs(200));
+    h.idp.claims(move |c| {
+        c.insert("auth_time".into(), json!(t - 60));
+    });
+    let code = h.idp.authorize(&s.location);
+    let r = h
+        .callback(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(h.auth_time(&session).await, json!(t - 60));
+}
+
+/// The step-up start keeps the rules of every cookie write (review item 5): another `Origin`,
+/// no `Origin`, a body that is not JSON and a missing CSRF token are each refused with their
+/// own code, and none of them starts a sign-in.
+#[tokio::test]
+async fn the_step_up_start_keeps_the_csrf_rules() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    let req = || h.session_req(reqwest::Method::POST, super::super::STEP_UP_PATH, &session);
+    let cases = [
+        (
+            req()
+                .header("origin", "http://localhost:1")
+                .header(super::super::CSRF_HEADER, &csrf)
+                .json(&json!({})),
+            StatusCode::FORBIDDEN,
+            "console_origin_mismatch",
+        ),
+        (
+            req()
+                .header(super::super::CSRF_HEADER, &csrf)
+                .json(&json!({})),
+            StatusCode::FORBIDDEN,
+            "console_origin_mismatch",
+        ),
+        (
+            req()
+                .header("origin", &h.origin)
+                .header(super::super::CSRF_HEADER, &csrf)
+                .header("content-type", "text/plain")
+                .body("{}"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ),
+        (
+            req().header("origin", &h.origin).json(&json!({})),
+            StatusCode::FORBIDDEN,
+            "console_csrf_mismatch",
+        ),
+    ];
+    for (i, (r, status, code)) in cases.into_iter().enumerate() {
+        let r = r.send().await.unwrap();
+        assert_eq!(r.status(), status, "case {i}");
+        assert!(
+            cookie_value(&set_cookies(r.headers()), super::super::LOGIN_COOKIE).is_none(),
+            "case {i} started a sign-in"
+        );
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], code, "case {i}");
+    }
+}
+
+/// The revocation body (review item 5): `sub` and `issuer` of 1 to 1024 bytes with no control
+/// character; an explicit `issuer` names another account than the same `sub` at the
+/// provider's issuer.
+#[tokio::test]
+async fn the_revocation_body_and_an_explicit_issuer() {
+    let h = H::start().await;
+    let alice = h.sign_in().await;
+    let post = |body: Value| {
+        let url = h.admin.url(super::super::REVOKE_PATH);
+        async move {
+            let r = client()
+                .post(url)
+                .bearer_auth(ADMIN)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let st = r.status();
+            (st, r.json::<Value>().await.unwrap())
+        }
+    };
+    let long = "a".repeat(super::super::MAX_REVOKE_FIELD + 1);
+    for bad in [
+        json!({"sub": "alice\n0001"}),
+        json!({"sub": "alice\u{7f}"}),
+        json!({"sub": long.clone()}),
+        json!({"sub": "alice-0001", "issuer": ""}),
+        json!({"sub": "alice-0001", "issuer": "https://idp.example\t"}),
+        json!({"sub": "alice-0001", "issuer": long}),
+    ] {
+        let (st, v) = post(bad.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        assert_eq!(v["code"], "invalid_request", "{bad}");
+    }
+    assert_eq!(h.whoami(&alice).await.0, StatusCode::OK);
+    // The longest allowed: accepted, nothing to end.
+    let (st, v) = post(json!({"sub": "a".repeat(super::super::MAX_REVOKE_FIELD)})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 0);
+    // Alice at another issuer is another account.
+    let (st, v) = post(json!({"sub": "alice-0001", "issuer": "https://other.example"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["issuer"], "https://other.example");
+    assert_eq!(v["revoked"], 0);
+    assert_eq!(h.whoami(&alice).await.0, StatusCode::OK);
+    // Named explicitly with the provider's issuer: hers.
+    let (st, v) = post(json!({"sub": "alice-0001", "issuer": h.idp.issuer})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 1);
+    assert_eq!(h.whoami(&alice).await.0, StatusCode::UNAUTHORIZED);
 }

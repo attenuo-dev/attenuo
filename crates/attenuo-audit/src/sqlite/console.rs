@@ -8,8 +8,9 @@ use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior}
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    claims_from_text, claims_text, digest32, ConsoleLimits, ConsoleLogin, ConsolePrune,
-    ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
+    claims_from_text, claims_text, digest32, taken_login_key, ConsoleLimits, ConsoleLogin,
+    ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
+    StepUpRequest,
 };
 use crate::error::AuditError;
 
@@ -46,18 +47,6 @@ const LOGIN_ENDED: &str = "(expires_at <= ?1 OR created_at > ?2)";
 
 const SESSION_COLUMNS: &str = "id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
     auth_time, acr, created_at, last_seen, expires_at";
-
-fn login_row(r: &Row<'_>) -> Result<ConsoleLogin, AuditError> {
-    let state: Vec<u8> = r.get(0)?;
-    let binding: Vec<u8> = r.get(1)?;
-    Ok(ConsoleLogin {
-        state_sha256: digest32(&state, "sign-in state")?,
-        binding_sha256: digest32(&binding, "sign-in binding")?,
-        client: r.get(2)?,
-        created_at: r.get(3)?,
-        expires_at: r.get(4)?,
-    })
-}
 
 fn session_row(r: &Row<'_>) -> Result<ConsoleSession, AuditError> {
     let id: Vec<u8> = r.get(0)?;
@@ -114,6 +103,66 @@ fn delete_ended_logins(
 
 fn count(tx: &Transaction<'_>, sql: &str, p: impl rusqlite::Params) -> Result<i64, AuditError> {
     Ok(tx.query_row(sql, p, |r| r.get(0))?)
+}
+
+/// Delete the sign-in taken from `login_state`; whether it was there.
+fn delete_taken(tx: &Transaction<'_>, login_state: &[u8; 32]) -> Result<bool, AuditError> {
+    let n = tx.execute(
+        "DELETE FROM console_logins WHERE state_sha256 = ?1",
+        params![taken_login_key(login_state).as_slice()],
+    )?;
+    Ok(n > 0)
+}
+
+/// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, not committed.
+fn create_in(
+    tx: &Transaction<'_>,
+    session: &ConsoleSession,
+    claims: &str,
+    limits: &ConsoleLimits,
+    now: i64,
+) -> Result<SessionPut, AuditError> {
+    delete_ended_sessions(tx, limits, now, i64::MAX)?;
+    let per = usize_to_i64(limits.max_sessions_per_subject.max(1));
+    let mine = count(
+        tx,
+        "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2",
+        params![session.issuer, session.subject],
+    )?;
+    let mut ended = 0;
+    if mine >= per {
+        ended = tx.execute(
+            "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
+             console_sessions WHERE issuer = ?1 AND subject = ?2 \
+             ORDER BY last_seen, created_at, id_sha256 LIMIT ?3)",
+            params![session.issuer, session.subject, mine - per + 1],
+        )?;
+    }
+    let all = count(tx, "SELECT count(*) FROM console_sessions", [])?;
+    if all >= usize_to_i64(limits.max_sessions) {
+        return Ok(SessionPut::Full);
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO console_sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, \
+             ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+        ),
+        params![
+            session.id_sha256.as_slice(),
+            session.issuer,
+            session.subject,
+            session.display,
+            claims,
+            session.role,
+            session.csrf_sha256.as_slice(),
+            session.auth_time,
+            session.acr,
+            session.created_at,
+            session.last_seen,
+            session.expires_at
+        ],
+    )?;
+    Ok(SessionPut::Created { ended })
 }
 
 impl ConsoleSessionStore for SqliteLeaseStore {
@@ -183,17 +232,42 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = taken_login_key(state_sha256);
         let taken = tx
             .query_row(
-                "DELETE FROM console_logins WHERE state_sha256 = ?1 RETURNING state_sha256, \
-                 binding_sha256, client, created_at, expires_at",
-                params![state_sha256.as_slice()],
-                |r| Ok(login_row(r)),
+                "UPDATE console_logins SET state_sha256 = ?2 WHERE state_sha256 = ?1 \
+                 RETURNING binding_sha256, client, created_at, expires_at",
+                params![state_sha256.as_slice(), key.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
-            .optional()?
-            .transpose()?;
+            .optional()?;
+        let Some((binding, client, created_at, expires_at)) = taken else {
+            return Ok(None);
+        };
+        let l = ConsoleLogin {
+            state_sha256: *state_sha256,
+            binding_sha256: digest32(&binding, "sign-in binding")?,
+            client,
+            created_at,
+            expires_at,
+        };
+        if !limits.login_live(&l, now) {
+            tx.execute(
+                "DELETE FROM console_logins WHERE state_sha256 = ?1",
+                params![key.as_slice()],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         tx.commit()?;
-        Ok(taken.filter(|l| limits.login_live(l, now)))
+        Ok(Some(l))
     }
 
     fn console_create_session(
@@ -206,49 +280,34 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        delete_ended_sessions(&tx, limits, now, i64::MAX)?;
-        let per = usize_to_i64(limits.max_sessions_per_subject.max(1));
-        let mine = count(
-            &tx,
-            "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2",
-            params![session.issuer, session.subject],
-        )?;
-        let mut ended = 0;
-        if mine >= per {
-            ended = tx.execute(
-                "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
-                 console_sessions WHERE issuer = ?1 AND subject = ?2 \
-                 ORDER BY last_seen, created_at, id_sha256 LIMIT ?3)",
-                params![session.issuer, session.subject, mine - per + 1],
-            )?;
+        let put = create_in(&tx, session, &claims, limits, now)?;
+        // Full: dropping `tx` rolls back, nothing changed.
+        if matches!(put, SessionPut::Created { .. }) {
+            tx.commit()?;
         }
-        let all = count(&tx, "SELECT count(*) FROM console_sessions", [])?;
-        if all >= usize_to_i64(limits.max_sessions) {
-            // Dropping `tx` rolls back: nothing changed.
-            return Ok(SessionPut::Full);
+        Ok(put)
+    }
+
+    fn console_finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<SessionPut, AuditError> {
+        let claims = claims_text(&session.claims)?;
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !delete_taken(&tx, login_state)? {
+            return Ok(SessionPut::SignInGone);
         }
-        tx.execute(
-            &format!(
-                "INSERT INTO console_sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, \
-                 ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-            ),
-            params![
-                session.id_sha256.as_slice(),
-                session.issuer,
-                session.subject,
-                session.display,
-                claims,
-                session.role,
-                session.csrf_sha256.as_slice(),
-                session.auth_time,
-                session.acr,
-                session.created_at,
-                session.last_seen,
-                session.expires_at
-            ],
-        )?;
-        tx.commit()?;
-        Ok(SessionPut::Created { ended })
+        let put = create_in(&tx, session, &claims, limits, now)?;
+        // Full: dropping `tx` rolls back, the taken sign-in included.
+        if matches!(put, SessionPut::Created { .. }) {
+            tx.commit()?;
+        }
+        Ok(put)
     }
 
     fn console_touch_session(
@@ -303,16 +362,21 @@ impl ConsoleSessionStore for SqliteLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        issuer: &str,
-        subject: &str,
-        auth_time: i64,
-        acr: Option<&str>,
+        login_state: &[u8; 32],
+        up: &StepUpRequest<'_>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
+        let grant = match up.grant {
+            Some((claims, role)) => Some((claims_text(claims)?, role)),
+            None => None,
+        };
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !delete_taken(&tx, login_state)? {
+            return Ok(StepUp::SignInGone);
+        }
         let found = tx
             .query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
@@ -321,27 +385,42 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             )
             .optional()?
             .transpose()?;
+        // The taken sign-in is used up whatever comes next.
         let Some(s) = found else {
+            tx.commit()?;
             return Ok(StepUp::Gone);
         };
-        if limits.session_ended(&s, now) {
+        let delete = |tx: &Transaction<'_>| {
             tx.execute(
                 "DELETE FROM console_sessions WHERE id_sha256 = ?1",
                 params![id_sha256.as_slice()],
+            )
+        };
+        let outcome = if limits.session_ended(&s, now) {
+            delete(&tx)?;
+            StepUp::Gone
+        } else if s.issuer != up.issuer || s.subject != up.subject {
+            StepUp::OtherAccount
+        } else if let Some((claims, role)) = &grant {
+            tx.execute(
+                "UPDATE console_sessions SET auth_time = max(coalesce(auth_time, ?2), ?2), \
+                 acr = ?3, claims = ?4, role = ?5, last_seen = ?6 WHERE id_sha256 = ?1",
+                params![
+                    id_sha256.as_slice(),
+                    up.auth_time,
+                    up.acr,
+                    claims,
+                    role,
+                    now
+                ],
             )?;
-            tx.commit()?;
-            return Ok(StepUp::Gone);
-        }
-        if s.issuer != issuer || s.subject != subject {
-            return Ok(StepUp::OtherAccount);
-        }
-        tx.execute(
-            "UPDATE console_sessions SET auth_time = max(coalesce(auth_time, ?2), ?2), \
-             acr = ?3, last_seen = ?4 WHERE id_sha256 = ?1",
-            params![id_sha256.as_slice(), auth_time, acr, now],
-        )?;
+            StepUp::Raised
+        } else {
+            delete(&tx)?;
+            StepUp::NoRole
+        };
         tx.commit()?;
-        Ok(StepUp::Raised)
+        Ok(outcome)
     }
 
     fn console_revoke_subject(
@@ -350,11 +429,13 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         subject: &str,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<ConsoleRevoke, AuditError> {
         let (idle, step) = limits.cutoffs(now);
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Every sign-in in progress first: none names its account yet.
+        let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
         let live = count(
             &tx,
             "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2 \
@@ -366,7 +447,10 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             params![issuer, subject],
         )?;
         tx.commit()?;
-        Ok(usize::try_from(live).unwrap_or(0))
+        Ok(ConsoleRevoke {
+            sessions: usize::try_from(live).unwrap_or(0),
+            sign_ins,
+        })
     }
 
     fn console_live_sessions(&self, limits: &ConsoleLimits, now: i64) -> Result<usize, AuditError> {

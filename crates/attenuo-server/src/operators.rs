@@ -696,6 +696,73 @@ pub fn required_role(method: &Method, route: Option<&str>) -> AdminRole {
         .map_or(AdminRole::Admin, |(_, _, role)| *role)
 }
 
+/// Every route call with a literal `/admin/...` path in `sources` (the text of Rust files), as
+/// (method, path) pairs; with `with_ui`, the console's own `/admin/ui...` routes too. The route
+/// scans of the tests read the routes this way, so a route mounted anywhere is seen.
+#[cfg(test)]
+pub(crate) fn mounted_routes(sources: &[&str], with_ui: bool) -> Vec<(String, String)> {
+    // Spelled in two parts, so that the route scans that read this file do not take this
+    // function for a route.
+    let call = concat!(".", "route(");
+    let mut out = Vec::new();
+    for src in sources {
+        let mut rest: &str = src;
+        while let Some(at) = rest.find(call) {
+            rest = &rest[at + call.len()..];
+            let trimmed = rest.trim_start();
+            let Some(after_quote) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = after_quote.find('"') else {
+                continue;
+            };
+            let path = &after_quote[..end];
+            if !path.starts_with("/admin/") || (!with_ui && path.starts_with("/admin/ui")) {
+                continue;
+            }
+            // The method router: up to the parenthesis that closes `.route(`.
+            let body = &after_quote[end + 1..];
+            let mut depth = 1usize;
+            let mut close = body.len();
+            for (i, ch) in body.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let router = &body[..close];
+            let mut methods = 0;
+            for (token, method) in [
+                ("get(", "GET"),
+                ("post(", "POST"),
+                ("put(", "PUT"),
+                ("patch(", "PATCH"),
+                ("delete(", "DELETE"),
+            ] {
+                let mut from = 0;
+                while let Some(i) = router[from..].find(token) {
+                    let pos = from + i;
+                    let before = router[..pos].chars().next_back();
+                    if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        out.push((method.to_string(), path.to_string()));
+                        methods += 1;
+                    }
+                    from = pos + token.len();
+                }
+            }
+            assert!(methods > 0, "no method found for the route {path}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,64 +1253,10 @@ mod tests {
     /// as (method, path) pairs. The console's own asset routes (`/admin/ui...`) sit outside
     /// `require_admin` and are left out.
     fn mounted_admin_routes() -> Vec<(String, String)> {
-        let sources = [include_str!("lib.rs"), include_str!("admin_ui.rs")];
-        let mut out = Vec::new();
-        for src in sources {
-            let mut rest = src;
-            while let Some(at) = rest.find(".route(") {
-                rest = &rest[at + ".route(".len()..];
-                let trimmed = rest.trim_start();
-                let Some(after_quote) = trimmed.strip_prefix('"') else {
-                    continue;
-                };
-                let Some(end) = after_quote.find('"') else {
-                    continue;
-                };
-                let path = &after_quote[..end];
-                if !path.starts_with("/admin/") || path.starts_with("/admin/ui") {
-                    continue;
-                }
-                // The method router: up to the parenthesis that closes `.route(`.
-                let body = &after_quote[end + 1..];
-                let mut depth = 1usize;
-                let mut close = body.len();
-                for (i, ch) in body.char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = i;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let router = &body[..close];
-                let mut methods = 0;
-                for (token, method) in [
-                    ("get(", "GET"),
-                    ("post(", "POST"),
-                    ("put(", "PUT"),
-                    ("patch(", "PATCH"),
-                    ("delete(", "DELETE"),
-                ] {
-                    let mut from = 0;
-                    while let Some(i) = router[from..].find(token) {
-                        let pos = from + i;
-                        let before = router[..pos].chars().next_back();
-                        if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                            out.push((method.to_string(), path.to_string()));
-                            methods += 1;
-                        }
-                        from = pos + token.len();
-                    }
-                }
-                assert!(methods > 0, "no method found for the route {path}");
-            }
-        }
-        out
+        super::mounted_routes(
+            &[include_str!("lib.rs"), include_str!("admin_ui.rs")],
+            false,
+        )
     }
 
     /// Fail closed is the fallback, not the plan: every admin route the server mounts has

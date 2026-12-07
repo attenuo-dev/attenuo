@@ -9,26 +9,99 @@
 //! `state` meet on the row, the second waits for the first to commit and then finds nothing.
 //! A touch locks its row (`FOR UPDATE`), so a delete that races it either goes first (the
 //! touch finds nothing) or after (the session is gone once both returned).
+//!
+//! A take moves the row to its taken key (`UPDATE ... RETURNING`). A callback's create and a
+//! step-up delete the taken row first, and a revocation deletes every sign-in first (under the
+//! `console_logins` lock, so it waits for a put rather than meeting it row by row) and the
+//! account's sessions in a later statement. Each transaction is `READ COMMITTED`, so the two
+//! meet on the taken row: when the callback deleted it first, the revocation waits for the
+//! callback to commit, and its sessions statement, which reads after that, deletes the new
+//! session; when the revocation deleted it first, the callback waits, then finds nothing and
+//! makes no session. Both lock the taken row before any session row, so they cannot deadlock.
 
 use tokio_postgres::Row;
 
 use super::{get, limit, End, PostgresLeaseStore, Tx};
 use crate::console::{
-    claims_from_text, claims_text, digest32, ConsoleLimits, ConsoleLogin, ConsolePrune,
-    ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
+    claims_from_text, claims_text, digest32, taken_login_key, ConsoleLimits, ConsoleLogin,
+    ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
+    StepUpRequest,
 };
 use crate::error::AuditError;
 
-fn login_row(r: &Row) -> Result<ConsoleLogin, AuditError> {
-    let state: Vec<u8> = get(r, 0)?;
-    let binding: Vec<u8> = get(r, 1)?;
+/// The sign-in a take moved, from `binding_sha256, client, created_at, expires_at`.
+fn taken_row(state_sha256: &[u8; 32], r: &Row) -> Result<ConsoleLogin, AuditError> {
+    let binding: Vec<u8> = get(r, 0)?;
     Ok(ConsoleLogin {
-        state_sha256: digest32(&state, "sign-in state")?,
+        state_sha256: *state_sha256,
         binding_sha256: digest32(&binding, "sign-in binding")?,
-        client: get(r, 2)?,
-        created_at: get(r, 3)?,
-        expires_at: get(r, 4)?,
+        client: get(r, 1)?,
+        created_at: get(r, 2)?,
+        expires_at: get(r, 3)?,
     })
+}
+
+/// Delete the sign-in taken from `login_state`; whether it was there.
+fn delete_taken(tx: &mut Tx<'_>, login_state: &[u8; 32]) -> Result<bool, AuditError> {
+    let key = taken_login_key(login_state).to_vec();
+    Ok(tx.execute(
+        "DELETE FROM console_logins WHERE state_sha256 = $1",
+        &[&key],
+    )? > 0)
+}
+
+/// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, after its lock.
+fn create_in(
+    tx: &mut Tx<'_>,
+    session: &ConsoleSession,
+    claims: &str,
+    limits: &ConsoleLimits,
+    now: i64,
+) -> Result<End<SessionPut>, AuditError> {
+    let per = limit(limits.max_sessions_per_subject.max(1));
+    let max = limit(limits.max_sessions);
+    let id = session.id_sha256.to_vec();
+    let csrf = session.csrf_sha256.to_vec();
+    delete_ended_sessions(tx, limits, now, i64::MAX)?;
+    let mine = count(
+        tx,
+        "SELECT count(*) FROM console_sessions WHERE issuer = $1 AND subject = $2",
+        &[&session.issuer, &session.subject],
+    )?;
+    let mut ended = 0usize;
+    if mine >= per {
+        let n = tx.execute(
+            "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
+             console_sessions WHERE issuer = $1 AND subject = $2 \
+             ORDER BY last_seen, created_at, id_sha256 LIMIT $3)",
+            &[&session.issuer, &session.subject, &(mine - per + 1)],
+        )?;
+        ended = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    let all = count(tx, "SELECT count(*) FROM console_sessions", &[])?;
+    if all >= max {
+        return Ok(End::Rollback(SessionPut::Full));
+    }
+    tx.execute(
+        "INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, \
+         role, csrf_sha256, auth_time, acr, created_at, last_seen, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        &[
+            &id,
+            &session.issuer,
+            &session.subject,
+            &session.display,
+            &claims,
+            &session.role,
+            &csrf,
+            &session.auth_time,
+            &session.acr,
+            &session.created_at,
+            &session.last_seen,
+            &session.expires_at,
+        ],
+    )?;
+    Ok(End::Commit(SessionPut::Created { ended }))
 }
 
 fn session_row(r: &Row) -> Result<ConsoleSession, AuditError> {
@@ -161,17 +234,26 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
         let state = state_sha256.to_vec();
-        let taken = self.write(|tx| {
-            tx.query_opt(
-                "DELETE FROM console_logins WHERE state_sha256 = $1 RETURNING state_sha256, \
-                 binding_sha256, client, created_at, expires_at",
-                &[&state],
+        let key = taken_login_key(state_sha256).to_vec();
+        self.write(|tx| {
+            let Some(row) = tx.query_opt(
+                "UPDATE console_logins SET state_sha256 = $2 WHERE state_sha256 = $1 \
+                 RETURNING binding_sha256, client, created_at, expires_at",
+                &[&state, &key],
             )?
-            .as_ref()
-            .map(login_row)
-            .transpose()
-        })?;
-        Ok(taken.filter(|l| limits.login_live(l, now)))
+            else {
+                return Ok(None);
+            };
+            let l = taken_row(state_sha256, &row)?;
+            if !limits.login_live(&l, now) {
+                tx.execute(
+                    "DELETE FROM console_logins WHERE state_sha256 = $1",
+                    &[&key],
+                )?;
+                return Ok(None);
+            }
+            Ok(Some(l))
+        })
     }
 
     fn console_create_session(
@@ -181,52 +263,27 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         now: i64,
     ) -> Result<SessionPut, AuditError> {
         let claims = claims_text(&session.claims)?;
-        let per = limit(limits.max_sessions_per_subject.max(1));
-        let max = limit(limits.max_sessions);
-        let id = session.id_sha256.to_vec();
-        let csrf = session.csrf_sha256.to_vec();
         self.write_with(|tx| {
             tx.lock_keys([("console_sessions", Vec::new())])?;
-            delete_ended_sessions(tx, limits, now, i64::MAX)?;
-            let mine = count(
-                tx,
-                "SELECT count(*) FROM console_sessions WHERE issuer = $1 AND subject = $2",
-                &[&session.issuer, &session.subject],
-            )?;
-            let mut ended = 0usize;
-            if mine >= per {
-                let n = tx.execute(
-                    "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
-                     console_sessions WHERE issuer = $1 AND subject = $2 \
-                     ORDER BY last_seen, created_at, id_sha256 LIMIT $3)",
-                    &[&session.issuer, &session.subject, &(mine - per + 1)],
-                )?;
-                ended = usize::try_from(n).unwrap_or(usize::MAX);
+            create_in(tx, session, &claims, limits, now)
+        })
+    }
+
+    fn console_finish_sign_in(
+        &self,
+        login_state: &[u8; 32],
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<SessionPut, AuditError> {
+        let claims = claims_text(&session.claims)?;
+        self.write_with(|tx| {
+            tx.lock_keys([("console_sessions", Vec::new())])?;
+            // The taken row first: a revocation meets the callback here (module docs).
+            if !delete_taken(tx, login_state)? {
+                return Ok(End::Rollback(SessionPut::SignInGone));
             }
-            let all = count(tx, "SELECT count(*) FROM console_sessions", &[])?;
-            if all >= max {
-                return Ok(End::Rollback(SessionPut::Full));
-            }
-            tx.execute(
-                "INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, \
-                 role, csrf_sha256, auth_time, acr, created_at, last_seen, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-                &[
-                    &id,
-                    &session.issuer,
-                    &session.subject,
-                    &session.display,
-                    &claims,
-                    &session.role,
-                    &csrf,
-                    &session.auth_time,
-                    &session.acr,
-                    &session.created_at,
-                    &session.last_seen,
-                    &session.expires_at,
-                ],
-            )?;
-            Ok(End::Commit(SessionPut::Created { ended }))
+            create_in(tx, session, &claims, limits, now)
         })
     }
 
@@ -273,15 +330,20 @@ impl ConsoleSessionStore for PostgresLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        issuer: &str,
-        subject: &str,
-        auth_time: i64,
-        acr: Option<&str>,
+        login_state: &[u8; 32],
+        up: &StepUpRequest<'_>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
         let id = id_sha256.to_vec();
-        self.write(|tx| {
+        let grant = match up.grant {
+            Some((claims, role)) => Some((claims_text(claims)?, role)),
+            None => None,
+        };
+        self.write_with(|tx| {
+            if !delete_taken(tx, login_state)? {
+                return Ok(End::Rollback(StepUp::SignInGone));
+            }
             let Some(row) = tx.query_opt(
                 "SELECT id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
                  auth_time, acr, created_at, last_seen, expires_at FROM console_sessions \
@@ -289,22 +351,26 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 &[&id],
             )?
             else {
-                return Ok(StepUp::Gone);
+                return Ok(End::Commit(StepUp::Gone));
             };
             let s = session_row(&row)?;
             if limits.session_ended(&s, now) {
                 tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])?;
-                return Ok(StepUp::Gone);
+                return Ok(End::Commit(StepUp::Gone));
             }
-            if s.issuer != issuer || s.subject != subject {
-                return Ok(StepUp::OtherAccount);
+            if s.issuer != up.issuer || s.subject != up.subject {
+                return Ok(End::Commit(StepUp::OtherAccount));
             }
+            let Some((claims, role)) = &grant else {
+                tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])?;
+                return Ok(End::Commit(StepUp::NoRole));
+            };
             tx.execute(
                 "UPDATE console_sessions SET auth_time = GREATEST(coalesce(auth_time, $2), $2), \
-                 acr = $3, last_seen = $4 WHERE id_sha256 = $1",
-                &[&id, &auth_time, &acr, &now],
+                 acr = $3, claims = $4, role = $5, last_seen = $6 WHERE id_sha256 = $1",
+                &[&id, &up.auth_time, &up.acr, claims, role, &now],
             )?;
-            Ok(StepUp::Raised)
+            Ok(End::Commit(StepUp::Raised))
         })
     }
 
@@ -314,9 +380,12 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         subject: &str,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<ConsoleRevoke, AuditError> {
         let (idle, step) = limits.cutoffs(now);
         self.write(|tx| {
+            // Every sign-in in progress first, under the put's lock (module docs).
+            tx.lock_keys([("console_logins", Vec::new())])?;
+            let sign_ins = tx.execute("DELETE FROM console_logins", &[])?;
             let live = count(
                 tx,
                 "WITH gone AS (DELETE FROM console_sessions WHERE issuer = $1 AND subject = $2 \
@@ -324,7 +393,10 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                  WHERE expires_at > $3 AND last_seen > $4 AND last_seen <= $5",
                 &[&issuer, &subject, &now, &idle, &step],
             )?;
-            Ok(usize::try_from(live).unwrap_or(0))
+            Ok(ConsoleRevoke {
+                sessions: usize::try_from(live).unwrap_or(0),
+                sign_ins: usize::try_from(sign_ins).unwrap_or(usize::MAX),
+            })
         })
     }
 

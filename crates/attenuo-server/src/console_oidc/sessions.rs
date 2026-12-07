@@ -12,9 +12,10 @@
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore,
-    SessionPut, StepUp,
+    AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, SessionPut, StepUp, StepUpRequest,
 };
+use serde_json::{Map, Value};
 
 /// Why a store call did not do what was asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -22,6 +23,9 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] sessions are live.
     #[error("too many console sessions are live")]
     SessionsFull,
+    /// The callback's taken sign-in is gone: a revocation cancelled every sign-in in progress.
+    #[error("the sign-in was cancelled")]
+    SignInGone,
     /// The store failed, or this node does not lead (Postgres).
     #[error("the session store failed: {0}")]
     Store(String),
@@ -85,7 +89,8 @@ impl Sessions {
             .await
     }
 
-    /// Take the sign-in keyed by `state_sha256` (once).
+    /// Take the sign-in keyed by `state_sha256` (once): it is kept under its taken key until
+    /// [`Sessions::finish`] or [`Sessions::step_up`] uses it.
     ///
     /// # Errors
     ///
@@ -99,22 +104,27 @@ impl Sessions {
             .await
     }
 
-    /// Keep a new session; how many of the account's sessions it ended.
+    /// A callback's new session, with the sign-in it took from `login_state` used up in the
+    /// same transaction ([`ConsoleSessionStore::console_finish_sign_in`]); how many of the
+    /// account's sessions it ended.
     ///
     /// # Errors
     ///
+    /// [`SessionStoreError::SignInGone`] when a revocation cancelled the sign-in;
     /// [`SessionStoreError::SessionsFull`] at the total cap; [`SessionStoreError::Store`].
-    pub async fn create(
+    pub async fn finish(
         &self,
+        login_state: [u8; 32],
         session: ConsoleSession,
         now: i64,
     ) -> Result<usize, SessionStoreError> {
         match self
-            .run(move |s, l| s.console_create_session(&session, l, now))
+            .run(move |s, l| s.console_finish_sign_in(&login_state, &session, l, now))
             .await?
         {
             SessionPut::Created { ended } => Ok(ended),
             SessionPut::Full => Err(SessionStoreError::SessionsFull),
+            SessionPut::SignInGone => Err(SessionStoreError::SignInGone),
         }
     }
 
@@ -142,28 +152,37 @@ impl Sessions {
             .await
     }
 
-    /// A step-up of the session keyed by `id_sha256`, only when it is the account `issuer` and
-    /// `subject` ([`ConsoleSessionStore::console_step_up_session`]).
+    /// A step-up of the session keyed by `id_sha256` with the sign-in taken from
+    /// `login_state`, only when it is the account `issuer` and `subject`; `grant` is the claims
+    /// and role of the step-up's ID token, `None` when they map to no role
+    /// ([`ConsoleSessionStore::console_step_up_session`]).
     ///
     /// # Errors
     ///
     /// [`SessionStoreError::Store`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn step_up(
         &self,
         id_sha256: [u8; 32],
+        login_state: [u8; 32],
         issuer: String,
         subject: String,
         auth_time: i64,
         acr: Option<String>,
+        grant: Option<(Map<String, Value>, String)>,
         now: i64,
     ) -> Result<StepUp, SessionStoreError> {
         self.run(move |s, l| {
             s.console_step_up_session(
                 &id_sha256,
-                &issuer,
-                &subject,
-                auth_time,
-                acr.as_deref(),
+                &login_state,
+                &StepUpRequest {
+                    issuer: &issuer,
+                    subject: &subject,
+                    auth_time,
+                    acr: acr.as_deref(),
+                    grant: grant.as_ref().map(|(c, r)| (c, r.as_str())),
+                },
                 l,
                 now,
             )
@@ -171,7 +190,8 @@ impl Sessions {
         .await
     }
 
-    /// Delete every session of the account `issuer` and `subject`; how many were live.
+    /// Delete every sign-in in progress and every session of the account `issuer` and
+    /// `subject`; how many sign-ins, and how many of the sessions were live.
     ///
     /// # Errors
     ///
@@ -181,7 +201,7 @@ impl Sessions {
         issuer: String,
         subject: String,
         now: i64,
-    ) -> Result<usize, SessionStoreError> {
+    ) -> Result<ConsoleRevoke, SessionStoreError> {
         self.run(move |s, l| s.console_revoke_subject(&issuer, &subject, l, now))
             .await
     }

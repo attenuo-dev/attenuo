@@ -10,7 +10,8 @@
 // as text. The steps share one page, in order: Sign in, the role in the header, a write with
 // the CSRF header, a page on another origin of the same host that cannot write (the preflight
 // blocks the CSRF header; a request without it is refused by the Origin check), a step-up (an
-// old sign-in, a reload sent back to the provider and retried once), a reload that
+// old sign-in, a reload sent back to the provider and retried once), the kept action's rules
+// (one retry, only after a step-up, only a fresh POST to an admin route), a reload that
 // keeps the session, a session the server no longer knows (the page goes back to Sign in),
 // Sign out through the provider's sign-out page, and the token form as break-glass.
 'use strict';
@@ -232,6 +233,71 @@ test('step-up: a reload with an old sign-in goes back to the provider and is ret
     const [up] = (await admin('/admin/audit?tool=admin.console.step_up&order=desc&limit=1')).entries;
     assert.equal(up.record.decision, 'allow');
     assert.match(up.record.originating_subject, /^urn:attenuo:admin:oidc:/);
+  } finally {
+    await setAuthAge(0);
+  }
+});
+
+test('step-up: a kept action is retried once, only back from a step-up, only fresh and only a POST to an admin route', async () => {
+  const KEY = 'attenuo-console-step-up';
+  await setAuthAge(3600);
+  try {
+    // An hour-old sign-in, so the reload is refused with step_up_required whenever it is sent.
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const posts = [];
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.origin === new URL(UI).origin && r.method() !== 'GET') posts.push(`${r.method()} ${u.pathname}`);
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    // Plant `entry` as the kept action, load the page at `query`, and wait until it is in the
+    // console (the retry, if any, comes before that). What the page sent, and what was left.
+    const load = async (entry, query) => {
+      posts.length = 0;
+      await c.page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [KEY, JSON.stringify(entry)]);
+      // Through a blank page, so that the same address loads the page again (sessionStorage
+      // belongs to the tab and stays).
+      await c.page.goto('about:blank');
+      await c.page.goto(`${UI}/admin/ui/${query}#/reload`);
+      await c.page.locator('#nav:not([hidden])').waitFor();
+      await c.page.locator('#reload-operators').waitFor();
+      const left = await c.page.evaluate(() => sessionStorage.length);
+      return { sent: posts.slice(), left };
+    };
+    const fresh = (over = {}) => ({ method: 'POST', path: RELOAD, body: {}, hash: '#/reload', at: Date.now(), ...over });
+    try {
+      // Back from a step-up and refused again: sent once, shown, and no second step-up.
+      let r = await load(fresh(), '?step_up=done');
+      await c.page.locator('#status', { hasText: 'Signed in again, but POST /admin/operators/reload failed' }).waitFor();
+      assert.deepEqual(r.sent, [`POST ${RELOAD}`], 'the kept action was not sent exactly once');
+      assert.equal(authorize.length, 0, 'a refused retry started another step-up');
+      assert.equal(r.left, 0);
+      assert.equal(new URL(c.page.url()).search, '');
+      // Not back from a step-up: the kept action is dropped, not sent.
+      r = await load(fresh(), '');
+      assert.deepEqual(r.sent, [], 'a kept action was sent without ?step_up=done');
+      assert.equal(r.left, 0, 'a kept action stayed in sessionStorage');
+      // Back from a step-up, but the kept action is not one to send: each is dropped.
+      for (const [what, entry] of [
+        ['older than 10 minutes', fresh({ at: Date.now() - 11 * 60 * 1000 })],
+        ['stamped in the future', fresh({ at: Date.now() + 60 * 1000 })],
+        ['not a POST', fresh({ method: 'DELETE' })],
+        ['a sign-in route', fresh({ path: '/admin/ui/logout' })],
+        ['not an admin route', fresh({ path: '/healthz' })],
+      ]) {
+        r = await load(entry, '?step_up=done');
+        assert.deepEqual(r.sent, [], `a kept action ${what} was sent`);
+        assert.equal(r.left, 0, `a kept action ${what} stayed in sessionStorage`);
+      }
+      assert.equal(authorize.length, 0);
+      assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · admin`, 'the session ended');
+    } finally {
+      c.page.off('request', onRequest);
+    }
   } finally {
     await setAuthAge(0);
   }

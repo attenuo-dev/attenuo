@@ -772,6 +772,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_put_login", Write),
         ("ConsoleSessionStore", "console_take_login", Write),
         ("ConsoleSessionStore", "console_create_session", Write),
+        ("ConsoleSessionStore", "console_finish_sign_in", Write),
         ("ConsoleSessionStore", "console_touch_session", Write),
         ("ConsoleSessionStore", "console_delete_session", Write),
         ("ConsoleSessionStore", "console_step_up_session", Write),
@@ -1244,6 +1245,9 @@ fn call(
         ("ConsoleSessionStore", "console_create_session") => {
             unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))
         }
+        ("ConsoleSessionStore", "console_finish_sign_in") => {
+            unit(s.console_finish_sign_in(&[1; 32], &console_session(), &CONSOLE_LIMITS, 1))
+        }
         ("ConsoleSessionStore", "console_touch_session") => {
             unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
         }
@@ -1252,10 +1256,14 @@ fn call(
         }
         ("ConsoleSessionStore", "console_step_up_session") => unit(s.console_step_up_session(
             &[1; 32],
-            "https://idp.example",
-            "alice",
-            1,
-            None,
+            &[1; 32],
+            &attenuo_audit::StepUpRequest {
+                issuer: "https://idp.example",
+                subject: "alice",
+                auth_time: 1,
+                acr: None,
+                grant: None,
+            },
             &CONSOLE_LIMITS,
             1,
         )),
