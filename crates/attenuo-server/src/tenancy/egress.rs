@@ -269,8 +269,16 @@ fn is_host_name(name: &str) -> bool {
         })
 }
 
-/// Whether the key-fetch clients connect `name` to the loopback addresses themselves.
+/// `name` as every check compares it: one trailing dot dropped (`localhost.` is `localhost`
+/// in DNS), in lower case.
+fn normal_name(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Whether the key-fetch clients connect `name` to the loopback addresses themselves, in any
+/// case and with or without a trailing dot.
 fn is_localhost(name: &str) -> bool {
+    let name = normal_name(name);
     name == "localhost" || name.ends_with(".localhost")
 }
 
@@ -288,7 +296,7 @@ impl EgressAllow {
             own: OwnListeners::default(),
         };
         for raw in entries {
-            let entry = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            let entry = normal_name(raw.trim());
             if entry.is_empty() {
                 return Err("an entry is empty".into());
             }
@@ -322,10 +330,10 @@ impl EgressAllow {
         &self.own
     }
 
-    /// Whether the list allows the host name `name` (compared in lower case, without a
-    /// trailing dot).
+    /// Whether the list allows the host name `name` (compared in lower case, without one
+    /// trailing dot, as [`is_localhost`] compares it).
     pub fn allows_name(&self, name: &str) -> bool {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let name = normal_name(name);
         self.names.iter().any(|p| match p {
             NamePattern::Exact(n) => *n == name,
             NamePattern::Below(suffix) => name.len() > suffix.len() && name.ends_with(suffix),
@@ -728,6 +736,49 @@ mod tests {
         assert!(a.check_url("ftp://idp.example.com/").is_err());
         assert!(a.check_url("not a url").is_err());
         assert!(a.check_url("file:///etc/passwd").is_err());
+    }
+
+    /// A loopback name with a trailing dot, or in another case, is still a loopback name: it
+    /// needs a range holding `127.0.0.1` though the list names it, and it may not reach an own
+    /// listener. The same holds for the name the resolver is asked for.
+    #[tokio::test]
+    async fn a_loopback_name_with_a_trailing_dot_or_in_capitals_is_still_loopback() {
+        let a = allow(&["localhost", "*.localhost"]);
+        for url in [
+            "http://localhost.:9000/",
+            "http://LocalHost.:9000/",
+            "http://a.localhost.:9000/",
+            "http://A.LOCALHOST:9000/",
+        ] {
+            let e = a.check_url(url).unwrap_err();
+            assert!(e.contains("loopback name"), "{url}: {e}");
+        }
+        let own = OwnListeners::new(["127.0.0.1:9000".parse().unwrap()]);
+        let a = allow(&["localhost", "127.0.0.0/8"]).with_own_listeners(own);
+        let e = a.check_url("http://localhost.:9000/").unwrap_err();
+        assert!(e.contains("own listeners"), "{e}");
+        a.check_url("http://localhost.:9001/").unwrap();
+        for name in ["localhost.", "LOCALHOST", "a.LocalHost."] {
+            assert!(is_localhost(name), "{name}");
+        }
+        assert!(!is_localhost("localhost.example"));
+        assert!(!is_localhost("notlocalhost"));
+        // The list's entries are read the same way.
+        assert!(allow(&["LocalHost."]).allows_name("localhost"));
+        assert!(allow(&["localhost"]).allows_name("LOCALHOST."));
+        // The resolver: a loopback name with a trailing dot is not reached through the public
+        // addresses a listed name may have; it needs a range, as without the dot.
+        for name in ["localhost.", "a.localhost."] {
+            assert!(
+                resolved(&["localhost", "*.localhost"], name, &["8.8.8.8"])
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+            assert!(resolved(&["127.0.0.0/8"], name, &["127.0.0.1"])
+                .await
+                .is_ok());
+        }
     }
 
     /// A resolver that answers from a table, and counts its lookups.
