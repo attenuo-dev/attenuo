@@ -181,6 +181,11 @@ impl Limits {
         }
     }
 
+    /// The default tenant's rate tables.
+    pub(crate) fn default_tables(&self) -> Arc<RateTables> {
+        Arc::clone(&self.default_tables)
+    }
+
     /// The rate tables of `tenant`: the default tenant's own, or another tenant's, the same
     /// for as long as the process runs.
     pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Arc<RateTables> {

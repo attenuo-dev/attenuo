@@ -439,7 +439,7 @@ impl Authorizer for ServerAuthorizer {
             if let Some(run) = v.claims.chain.hops.first().map(|h| h.lease.0.as_str()) {
                 let tables = match &self.rate_tables {
                     Some(t) => Arc::clone(t),
-                    None => limits.tables_of(&attenuo_core::TenantId::default_tenant()),
+                    None => limits.default_tables(),
                 };
                 limits
                     .admit_mcp(&tables, run)
