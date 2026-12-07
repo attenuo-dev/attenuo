@@ -245,11 +245,13 @@ pub(crate) async fn handle(
                     .and_then(Authenticated::replay_key)
                     .map(str::to_owned);
                 let (agent, mark) = (agent.clone(), mark.cloned());
+                let tenant_id = tenant.id().clone();
                 return Err(state
                     .blocking(move |s| {
                         clientauth::refuse_before_commit(
                             s,
                             key.as_deref(),
+                            &tenant_id,
                             &agent,
                             mark.as_ref(),
                             now,
@@ -274,14 +276,21 @@ pub(crate) async fn handle(
         return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
     }
     if let Some(client) = client {
-        client.check_before_commit(state, headers, &tenant.path("/token"), mark, now)?;
+        client.check_before_commit(
+            state,
+            headers,
+            tenant.id(),
+            &tenant.path("/token"),
+            mark,
+            now,
+        )?;
         state
             .blocking(move |s| client.commit(&s.replay, now))
             .await?;
     }
     // `[limits] token_requests_per_minute`: before the DPoP proof, the IdP credential, the
     // lease registration, signing and the audit append.
-    state.limits.admit_agent(mark, &agent)?;
+    state.limits.admit_agent(mark, tenant.id(), &agent)?;
     // DPoP (SR-24): bind the root token to the proof's key, per `[token] dpop`; or to the
     // agent's certificate (RFC 8705 §3), per `[token]
     // tls_client_certificate_bound_access_tokens`.

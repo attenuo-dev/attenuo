@@ -241,7 +241,9 @@ pub async fn readyz(
     // in memory (`authz::quarantine`) until it expires or the server restarts. Degraded,
     // never not ready: a restart would drop the hold. The member is absent otherwise; the
     // error log names each lease or approval.
-    if tenant.pipeline.quarantine().undo_failed(state.now()) {
+    // Any tenant's hold counts; the answer names none of them (the probe needs no
+    // credential).
+    if state.any_undo_failed(state.now()) {
         body["degraded"] = json!(true);
         body["checks"]["undo"] = json!("failed");
     }

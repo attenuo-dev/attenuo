@@ -196,6 +196,11 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
             MAX_CA_FILE_BYTES / (1024 * 1024)
         )
     };
+    // A tenant's state being built: the bytes its tenants reload checked
+    // (`crate::tenancy::files`).
+    if let Some(checked) = crate::tenancy::files::checked(path, MAX_CA_FILE_BYTES) {
+        return checked;
+    }
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {

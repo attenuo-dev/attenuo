@@ -27,10 +27,23 @@
 //! egress_allow` ([`crate::idp::jwks::with_egress`]), and every URL such a client fetches,
 //! one learnt from a discovery document included, is checked against it first.
 //!
+//! **From which bytes.** Every file of the tenant is read once, through the path rule, and
+//! the digest of those bytes must be the spec's (`crate::tenancy::spec::read_checked`): the
+//! build then reads those bytes only (`crate::tenancy::files`), so a file changed after the
+//! tenants reload checked it is never served. Changed files fail the build until a tenants
+//! reload checks them.
+//!
+//! **Holds.** The pipeline takes the tenant's holds from the registry
+//! (`crate::tenant::TenantRegistry::quarantine_of`), which keeps them for the process's
+//! lifetime, so a rebuild never lets a held lease or approval through.
+//!
 //! **When it is built.** At the first request that names the tenant, and again at the first
-//! request after its spec or its keys entry changed (`crate::tenant::TenantRegistry::built`).
-//! A build that fails (a file that no longer loads) leaves the tenant without routes: it
-//! answers `404 tenant_unknown`, and the failure is logged.
+//! request after its spec or its keys entry changed (`crate::tenant::TenantRegistry::built`),
+//! in a task of its own that one request starts and every request waits on
+//! (`crate::tenancy::routes`). A build that fails (a file that no longer loads or changed, a
+//! panic) leaves the tenant without routes: it answers `404 tenant_unknown`, the failure is
+//! logged and counted (`tenant_builds_failed_total`), and the build is tried again after 5 s,
+//! doubling to 60 s, or at the first request after a tenants or keys reload.
 
 use std::sync::Arc;
 
@@ -66,6 +79,25 @@ pub(crate) fn tenant_config(platform: &Config, spec: &TenantSpec) -> anyhow::Res
 ///
 /// When the tenant has no keys, or a part of its file no longer builds.
 pub(crate) fn build(
+    state: &AppState,
+    spec: &TenantSpec,
+    keys: &TenantKeys,
+) -> anyhow::Result<TenantState> {
+    let tenancy = state
+        .tenancy()
+        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
+    // Every file once, as the tenants reload checked it, and nothing else from the disk.
+    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)
+        .map_err(anyhow::Error::msg)?;
+    #[cfg(test)]
+    state
+        .tenants()
+        .run_build_hook(&format!("checked:{}", spec.id.as_str()));
+    crate::tenancy::files::with_checked(Arc::new(files), || build_checked(state, spec, keys))
+}
+
+/// [`build`], with the tenant's checked files in place (`crate::tenancy::files`).
+fn build_checked(
     state: &AppState,
     spec: &TenantSpec,
     keys: &TenantKeys,
@@ -113,6 +145,8 @@ pub(crate) fn build(
         .with_decline_block(c.approvals.decline_block())
         .with_approval_verifier(shared.clone())
         .with_decide_wait(state.append_timeout)
+        // The tenant's holds outlive this state: a rebuild keeps them in force.
+        .with_quarantine(state.tenants().quarantine_of(name, state.append_timeout))
         .with_subjects_of(&default.pipeline);
 
     let prefix = format!("/t/{name}");

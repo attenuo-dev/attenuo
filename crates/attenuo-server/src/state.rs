@@ -903,6 +903,12 @@ impl AppState {
         self.clock.now_utc()
     }
 
+    /// Whether any tenant, the default included, holds a lease or an approval after an undo
+    /// that failed (`/readyz`: platform-wide, and it names no tenant).
+    pub(crate) fn any_undo_failed(&self, now: OffsetDateTime) -> bool {
+        self.tenants().undo_failed(now)
+    }
+
     /// Run `f` on tokio's blocking pool.
     ///
     /// SQLite audit and lease I/O is synchronous and takes a lock, so handlers run it here
@@ -1232,7 +1238,7 @@ pub(crate) fn build_engine_for(
         .with_annotation_import(config.policy.import_annotations)
         .with_track_usage(config.policy.track_usage);
     if let Some(path) = &config.policy.schema_path {
-        let base = std::fs::read_to_string(path)
+        let base = crate::tenancy::files::read_to_string(path)
             .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?;
         builder = builder.with_schema_str(&base);
         tracing::info!(path = %path.display(), "custom base schema");
@@ -1263,7 +1269,7 @@ pub(crate) fn build_engine_for(
     }
     let (builder, digest) = match &config.policy.policies_path {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
+            let text = crate::tenancy::files::read_to_string(path)
                 .with_context(|| format!("loading policies: reading {}", path.display()))?;
             let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
             (builder.with_policies_str(&text), Some(digest))

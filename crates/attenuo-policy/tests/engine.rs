@@ -734,6 +734,51 @@ fn custom_base_schema_can_extend_entities() {
     assert_eq!(engine.policy_ids(), vec!["x"]);
 }
 
+/// A custom `[policy] schema_path` base written before `context.attenuo_tenant` existed loads
+/// as before, with the policies it had, and a base that uses the name itself (a common type,
+/// an entity attribute) does not clash with it: the context type is generated, never taken
+/// from the base, so the base cannot declare or refuse the attribute (plan PR 8).
+#[test]
+fn a_custom_base_schema_and_the_tenant_context_attribute_do_not_clash() {
+    let c = call("read_file", json!({}));
+    let older = format!("{}\nentity Repo;", attenuo_policy::DEFAULT_SCHEMA);
+    let uses_the_name = format!(
+        "{}\ntype attenuo_tenant = String;\nentity Team {{ attenuo_tenant: attenuo_tenant }};",
+        attenuo_policy::DEFAULT_SCHEMA
+    );
+    for base in [older.as_str(), uses_the_name.as_str()] {
+        let build = |p: &str, tenant: &str| {
+            PolicyEngineBuilder::new()
+                .with_schema_str(base)
+                .with_catalog(catalog())
+                .with_policies_str(p)
+                .with_tenant(tenant)
+                .build()
+        };
+        // What an existing deployment has: a policy that never reads the attribute.
+        let before = build(
+            r#"@id("x") permit(principal, action, resource) when { resource.readonly };"#,
+            attenuo_core::tenant::DEFAULT_TENANT,
+        )
+        .unwrap_or_else(|e| panic!("{base}: {e}"));
+        assert_eq!(before.policy_ids(), vec!["x"]);
+        assert!(before.schema_text().contains("attenuo_tenant: String"));
+        // A policy that reads it validates against the custom base and decides by it.
+        let reads = r#"@id("acme only") permit(principal, action, resource)
+            when { context.attenuo_tenant == "acme" };"#;
+        let acme = build(reads, "acme").unwrap_or_else(|e| panic!("{base}: {e}"));
+        assert_eq!(
+            acme.authorize(&chain(), &c, now()).decision,
+            Decision::Allow
+        );
+        let other = build(reads, "other").unwrap();
+        assert_eq!(
+            other.authorize(&chain(), &c, now()).decision,
+            Decision::Deny
+        );
+    }
+}
+
 #[test]
 fn io_error_surfaces_from_missing_policy_file() {
     let err = PolicyEngineBuilder::new()

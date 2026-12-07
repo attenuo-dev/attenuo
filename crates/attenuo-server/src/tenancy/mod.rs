@@ -27,6 +27,7 @@
 
 pub(crate) mod admin;
 pub mod egress;
+pub(crate) mod files;
 pub mod key_reload;
 pub mod keys;
 pub mod paths;

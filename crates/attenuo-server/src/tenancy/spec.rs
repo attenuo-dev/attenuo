@@ -778,6 +778,51 @@ fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String>
     run().map_err(|e| format!("{e:#}"))
 }
 
+/// The files of the tenant of `spec` for a build of its state (plan PR 8,
+/// [`crate::tenancy::files`]): `tenant.toml` and every file it names, each read once through
+/// the path rule, and the digest of those very bytes compared with `spec.digest`. The build
+/// then reads these bytes only, so a file changed since the tenants reload checked it is
+/// never built from.
+///
+/// # Errors
+///
+/// When a file cannot be read through the path rule, a path now resolves elsewhere, or the
+/// digest of what was read is not `spec.digest` (the files changed since they were loaded:
+/// a tenants reload checks them and puts them in force).
+pub(crate) fn read_checked(
+    parent: &Path,
+    spec: &TenantSpec,
+) -> Result<crate::tenancy::files::CheckedFiles, String> {
+    let mut dir = TenantDir::open(parent, spec.id.clone())?;
+    let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    let mut fresh: TenantFile =
+        toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
+    let written = check_paths(&mut dir, &mut fresh)?;
+    let mut loaded = spec.file.clone();
+    let paths = |f: &mut TenantFile| -> Vec<PathBuf> {
+        path_fields(f)
+            .into_iter()
+            .map(|(_, p, _)| p.clone())
+            .collect()
+    };
+    if paths(&mut fresh) != paths(&mut loaded) {
+        return Err(
+            "a path the tenant's files name resolves elsewhere since they were loaded".into(),
+        );
+    }
+    dir.recheck()?;
+    let mut out = crate::tenancy::files::CheckedFiles::default();
+    let files = digest_files_keeping(&dir, &file_path, &bytes, &written, Some(&mut out))?;
+    if digest(&files) != spec.digest {
+        return Err(
+            "the tenant's files changed since the tenants reload checked them; a \
+                    tenants reload checks them and puts them in force"
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
 /// Each file the digest covers, relative name and SHA-256 hex: `tenant.toml` first, then every
 /// file the server reads, by name, each once. Files the server writes are left out (they
 /// change as it runs).
@@ -786,6 +831,17 @@ fn digest_files(
     file_path: &Path,
     toml_bytes: &[u8],
     written: &[PathBuf],
+) -> Result<Vec<(String, String)>, String> {
+    digest_files_keeping(dir, file_path, toml_bytes, written, None)
+}
+
+/// [`digest_files`], keeping each file's bytes, by canonical path, in `keep` when given.
+fn digest_files_keeping(
+    dir: &TenantDir,
+    file_path: &Path,
+    toml_bytes: &[u8],
+    written: &[PathBuf],
+    mut keep: Option<&mut crate::tenancy::files::CheckedFiles>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut named: BTreeMap<String, String> = BTreeMap::new();
     for (written_as, canonical) in dir.checked().to_vec() {
@@ -800,6 +856,9 @@ fn digest_files(
             .read(&canonical)
             .map_err(|e| format!("`{}` {e}", written_as.display()))?;
         named.insert(name, hex::encode(sha2::Sha256::digest(&bytes)));
+        if let Some(keep) = keep.as_deref_mut() {
+            keep.insert(canonical, bytes);
+        }
     }
     let mut out = vec![(
         dir.relative_name(file_path),

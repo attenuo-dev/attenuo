@@ -1,7 +1,11 @@
 //! The tenant routes on the main listener (plan PR 8): one cross-tenant test per route, the
 //! answer for a tenant that has no routes, and the URLs a tenant names. Every tenant here has
 //! the same agent id, PEP id, user, IdP issuer and upstream name as the others, so a key
-//! collision would show. Every secret is made at run time.
+//! collision would show: one in a token, a credential, an approval or a chain in the
+//! cross-tenant tests, and one in the token rate limit's per-agent bucket in
+//! `the_token_rate_limit_is_kept_per_tenant_and_agent`. Then how a tenant's state is built:
+//! from the bytes the tenants reload checked, with holds that outlive it, once per failure
+//! wait. Every secret is made at run time.
 
 use std::sync::Arc;
 
@@ -123,6 +127,36 @@ impl Fixture {
     fn server(&self) -> (axum::Router, Arc<AppState>) {
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap());
         (self.router(&state), state)
+    }
+
+    /// [`Fixture::server`], reading the time from `clock`.
+    fn server_on(
+        &self,
+        clock: Arc<attenuo_core::clock::ManualClock>,
+    ) -> (axum::Router, Arc<AppState>) {
+        let mut base = self.config.clone();
+        base.tenancy = None;
+        let state = AppState::from_config_with_clock(&base, clock)
+            .unwrap()
+            .with_tenancy_for_tests(&self.config)
+            .unwrap();
+        let state = Arc::new(state);
+        (self.router(&state), state)
+    }
+
+    /// The directory of the tenant `name`.
+    fn tenant_dir(&self, name: &str) -> std::path::PathBuf {
+        let tenancy = self.config.tenancy.as_ref().unwrap();
+        tenancy.directory.clone().unwrap().join(name)
+    }
+
+    /// Rewrite the tenant file of `name` with `f`.
+    fn edit_tenant(&self, name: &str, f: impl FnOnce(String) -> String) {
+        let file = self
+            .tenant_dir(name)
+            .join(crate::tenancy::spec::TENANT_FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, f(text)).unwrap();
     }
 
     fn router(&self, state: &Arc<AppState>) -> axum::Router {
@@ -384,6 +418,45 @@ async fn a_tenant_without_routes_is_tenant_unknown_on_every_route_with_the_same_
     let body = String::from_utf8(reference.unwrap()).unwrap();
     for named in ["zzz", "off", "nokey", "alpha", "beta", PUBLIC] {
         assert!(!body.contains(named), "{body} names {named}");
+    }
+    // A method a route does not serve is `405` from the router, before the dispatch: the same
+    // status, `Allow` and bytes for every segment, a tenant with routes among them.
+    for (method, rest) in [
+        ("DELETE", "token"),
+        ("GET", "access/v1/evaluation"),
+        ("PUT", "approvals/some-id"),
+        ("POST", ".well-known/jwks.json"),
+        ("PUT", "anything/else"),
+        ("PATCH", ""),
+    ] {
+        let mut reference: Option<(StatusCode, Option<String>, Vec<u8>)> = None;
+        for name in names.iter().copied().chain(["alpha", "beta"]) {
+            let path = format!("/t/{name}/{rest}");
+            let path = path.trim_end_matches('/');
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let allow = res
+                .headers()
+                .get("allow")
+                .map(|v| v.to_str().unwrap().to_owned());
+            let got = (
+                res.status(),
+                allow,
+                axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            );
+            assert_eq!(got.0, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+            match &reference {
+                None => reference = Some(got),
+                Some(r) => assert_eq!(&got, r, "{method} {path}: the same for every segment"),
+            }
+        }
     }
     // Nothing was built or locked for any of them: only `alpha`, built for the token above.
     assert_eq!(state.tenants().built_names(), vec!["alpha".to_owned()]);
@@ -1236,4 +1309,513 @@ async fn a_tenant_path_that_skipped_the_dispatch_is_never_the_default_tenants() 
     let a = send(&app, "GET", "/probe", &[], None).await;
     assert_eq!(a.status, StatusCode::OK);
     assert_eq!(a.bytes, b"default");
+}
+
+/// Set the hook every build of a tenant's state calls ([`crate::tenant::TenantRegistry::build_hook`]).
+fn set_hook(state: &AppState, hook: impl Fn(&str) + Send + Sync + 'static) {
+    *state.tenants().build_hook.lock().unwrap() = Some(Arc::new(hook));
+}
+
+/// How many builds of a tenant's state started.
+fn builds(state: &AppState) -> usize {
+    state
+        .tenants()
+        .builds
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The decision of an AuthZEN evaluation of `tool` at `tenant` with `token`.
+async fn decide(app: &axum::Router, tenant: &str, token: &str, tool: &str) -> Value {
+    let a = send(
+        app,
+        "POST",
+        &format!("/t/{tenant}/access/v1/evaluation"),
+        &[("authorization", &bearer(token))],
+        Some(authzen_body(tool)),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    a.json()
+}
+
+/// A tenant's holds (a lease and an approval held after an undo that failed) outlive a rebuild
+/// of its state: after a change of its tenant file and a tenants reload, the new state still
+/// refuses both over HTTP, and `/readyz` says the undo failed without naming the tenant.
+#[tokio::test]
+async fn the_holds_of_a_tenant_outlive_a_rebuild_of_its_state() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let first = tenant(&state, "alpha").await;
+    let (held, lease) = mint_root(&state, &first);
+    let (asker, _) = mint_root(&state, &first);
+    let ask = |app: axum::Router, token: String| async move {
+        decide(&app, "alpha", &token, "delete_repo").await["context"]["approval_id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let id = ask(app.clone(), asker.clone()).await.expect("an approval");
+    assert_eq!(
+        ask(app.clone(), asker.clone()).await.as_deref(),
+        Some(id.as_str()),
+        "a second call joins the pending approval"
+    );
+    let ready = || async {
+        let a = send(&app, "GET", "/readyz", &[], None).await;
+        (a.json(), String::from_utf8(a.bytes).unwrap())
+    };
+    assert!(ready().await.0["checks"].get("undo").is_none());
+
+    let now = state.now();
+    let until = now + time::Duration::hours(1);
+    first
+        .pipeline
+        .quarantine()
+        .hold_unrevoked(&lease, until, now);
+    first
+        .pipeline
+        .quarantine()
+        .hold_approval(&id, until, true, now);
+
+    f.edit_tenant("alpha", |t| format!("display_name = \"Alpha\"\n{t}"));
+    reload(&state).await;
+    let after = tenant(&state, "alpha").await;
+    assert!(!Arc::ptr_eq(&first, &after), "a new state");
+    let q = after.pipeline.quarantine();
+    assert!(q.lease_held(&lease, state.now()));
+    assert!(q.approval_held(&id, state.now()));
+
+    // Over HTTP, at the new state: the held lease is refused, an unheld one of the same tenant
+    // is served, and the held approval is not joined.
+    assert_eq!(
+        decide(&app, "alpha", &held, "read_file").await["decision"],
+        false
+    );
+    assert_eq!(
+        decide(&app, "alpha", &asker, "read_file").await["decision"],
+        true
+    );
+    assert_eq!(ask(app.clone(), asker.clone()).await, None);
+
+    let (body, text) = ready().await;
+    assert_eq!(body["degraded"], true, "{text}");
+    assert_eq!(body["checks"]["undo"], "failed", "{text}");
+    for named in ["alpha", "Alpha", &id, lease.0.as_str()] {
+        assert!(!text.contains(named), "{text} names {named}");
+    }
+}
+
+/// A file of a tenant changed after the tenants reload checked it is never built from: the
+/// policy file overwritten with a permit-all, or the catalog changed, leaves the tenant at
+/// `tenant_unknown` (logged and counted), never served from the unchecked bytes. A tenants
+/// reload checks the new files and puts them in force.
+#[tokio::test]
+async fn a_file_changed_after_the_reload_checked_it_is_never_built_from() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.tenant_dir("alpha").join("catalog.json"),
+        r#"{"github": {}}"#,
+    )
+    .unwrap();
+    f.edit_tenant("alpha", |t| {
+        t.replacen(
+            "[policy]\n",
+            "[policy]\ncatalog_path = \"catalog.json\"\n",
+            1,
+        )
+    });
+    let (app, state) = f.server();
+    reload(&state).await;
+
+    // beta's policy permits nothing at beta; written over with a permit-all.
+    std::fs::write(
+        f.tenant_dir("beta").join("policies.cedar"),
+        "permit (principal, action, resource);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.tenant_dir("alpha").join("catalog.json"),
+        r#"{"github": {"read_file": {}}}"#,
+    )
+    .unwrap();
+    for name in ["beta", "alpha"] {
+        let a = send(
+            &app,
+            "POST",
+            &format!("/t/{name}/access/v1/evaluation"),
+            &[("authorization", "Bearer x")],
+            Some(authzen_body("read_file")),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{name}: {:?}", a.json());
+        assert_eq!(a.code(), "tenant_unknown", "{name}");
+    }
+    assert_eq!(state.metrics.tenant_builds_failed(), 2);
+    assert!(state.tenants().built_names().contains(&"beta".to_owned()));
+
+    // A tenants reload checks them: now in force, the permit-all decides.
+    reload(&state).await;
+    let beta = tenant(&state, "beta").await;
+    let (root, _) = mint_root(&state, &beta);
+    assert_eq!(
+        decide(&app, "beta", &root, "read_file").await["decision"],
+        true
+    );
+    let _alpha = tenant(&state, "alpha").await;
+}
+
+/// A build reads each file once and builds from those bytes only: a policy file written over
+/// with a permit-all right after the build checked it is not what the state decides by.
+#[tokio::test]
+async fn a_build_uses_only_the_bytes_it_checked() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let file = f.tenant_dir("beta").join("policies.cedar");
+    set_hook(&state, move |at| {
+        if at == "checked:beta" {
+            std::fs::write(&file, "permit (principal, action, resource);\n").unwrap();
+        }
+    });
+    let beta = tenant(&state, "beta").await;
+    let on_disk = std::fs::read_to_string(f.tenant_dir("beta").join("policies.cedar")).unwrap();
+    assert!(on_disk.starts_with("permit (principal"), "the hook ran");
+    let (root, _) = mint_root(&state, &beta);
+    assert_eq!(
+        decide(&app, "beta", &root, "read_file").await["decision"],
+        false
+    );
+}
+
+/// A failed build is kept for a wait on the server's clock: 5 s, doubling up to 60 s. Inside
+/// the wait no request builds again, whatever their number or how many at once; once it has
+/// run out the next request does. A tenants reload or a keys reload, with nothing changed,
+/// ends the wait at once.
+#[tokio::test]
+async fn a_failed_build_is_tried_again_after_a_wait_that_doubles() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let f = Fixture::new();
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (app, state) = f.server_on(clock.clone());
+    let fail = Arc::new(AtomicBool::new(true));
+    let failing = Arc::clone(&fail);
+    set_hook(&state, move |at| {
+        if at == "checked:alpha" && failing.load(Ordering::SeqCst) {
+            panic!("a build that fails");
+        }
+    });
+    let get = || send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None);
+    let unknown = |a: Answer| assert_eq!(a.code(), "tenant_unknown");
+
+    // Many requests at once, then one after another: one build.
+    for a in futures_util::future::join_all((0..16).map(|_| get())).await {
+        unknown(a);
+    }
+    for _ in 0..16 {
+        unknown(get().await);
+    }
+    assert_eq!(builds(&state), 1);
+
+    // The waits: 5, 10, 20, 40, 60, 60 s.
+    let mut expected = 1;
+    for wait in [5, 10, 20, 40, 60, 60] {
+        clock.advance(Duration::from_secs(wait - 1));
+        unknown(get().await);
+        assert_eq!(builds(&state), expected, "before {wait} s");
+        clock.advance(Duration::from_secs(1));
+        unknown(get().await);
+        unknown(get().await);
+        expected += 1;
+        assert_eq!(builds(&state), expected, "after {wait} s");
+    }
+
+    // A tenants reload, with nothing changed: tried again at once (and the wait starts at 5 s).
+    reload(&state).await;
+    unknown(get().await);
+    expected += 1;
+    assert_eq!(builds(&state), expected, "after a tenants reload");
+    clock.advance(Duration::from_secs(5));
+    unknown(get().await);
+    expected += 1;
+    assert_eq!(builds(&state), expected, "the wait started again at 5 s");
+
+    // A keys reload of the tenant, with the same keys: tried again at once.
+    crate::tenancy::key_reload::reload_tenant_keys(
+        &state,
+        "alpha",
+        crate::operators::AdminIdentity::legacy(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    fail.store(false, Ordering::SeqCst);
+    let a = get().await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(builds(&state), expected + 1, "after a keys reload");
+    assert_eq!(state.metrics.tenant_builds_failed(), expected as u64);
+}
+
+/// The build runs in a task of its own: a first request that goes away mid-build neither
+/// cancels nor repeats it, and the next request gets its result.
+#[tokio::test]
+async fn a_build_whose_requester_goes_away_runs_once() {
+    let f = Fixture::new();
+    let (_, state) = f.server();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    set_hook(&state, move |at| {
+        if at == "alpha" {
+            let _ = entered_tx.send(());
+            // Until the test lets it go: the sender dropped.
+            let _ = go_rx.lock().unwrap().recv();
+        }
+    });
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let first = {
+        let (state, id) = (Arc::clone(&state), id.clone());
+        tokio::spawn(async move { super::resolve(&state, &id).await })
+    };
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    first.abort();
+    assert!(first.await.is_err_and(|e| e.is_cancelled()));
+    drop(go_tx);
+    assert!(super::resolve(&state, &id).await.is_some());
+    assert_eq!(builds(&state), 1);
+    assert_eq!(state.tenants().built_names(), vec!["alpha".to_owned()]);
+}
+
+/// A build that panics is a failed build: the tenant answers `tenant_unknown`, the failure is
+/// counted, and the next requests inside the wait build nothing. Other tenants are served.
+#[tokio::test]
+async fn a_build_that_panics_is_a_failed_build() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    set_hook(&state, |at| {
+        if at == "alpha" {
+            panic!("a build that panics");
+        }
+    });
+    for _ in 0..5 {
+        let a = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        assert_eq!(a.code(), "tenant_unknown");
+    }
+    assert_eq!(builds(&state), 1);
+    assert_eq!(state.metrics.tenant_builds_failed(), 1);
+    let b = send(&app, "GET", "/t/beta/.well-known/jwks.json", &[], None).await;
+    assert_eq!(b.status, StatusCode::OK);
+}
+
+/// The per-agent token rate limit is kept per tenant and agent: with one request a minute,
+/// `coder` of `alpha`, of `beta` and of the default each get theirs, and only `alpha`'s second
+/// is refused.
+#[tokio::test]
+async fn the_token_rate_limit_is_kept_per_tenant_and_agent() {
+    let mut f = Fixture::new();
+    f.config.limits.token_requests_per_minute = 1;
+    let (app, state) = f.server();
+    let mut roots = Vec::new();
+    for name in ["alpha", "beta", "default"] {
+        let t = tenant(&state, name).await;
+        roots.push((name, mint_root(&state, &t).0));
+    }
+    let exchange = |name: &'static str, root: String| {
+        let path = if name == "default" {
+            "/token".to_owned()
+        } else {
+            format!("/t/{name}/token")
+        };
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                &path,
+                &[],
+                Some(exchange_body(&root, &secret(name, "coder"))),
+            )
+            .await
+        }
+    };
+    for (name, root) in &roots {
+        let a = exchange(name, root.clone()).await;
+        assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+    }
+    let again = exchange("alpha", roots[0].1.clone()).await;
+    assert_eq!(
+        again.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        again.json()
+    );
+}
+
+/// A path under a tenant's prefix that is not one of its routes is a plain `404` with an empty
+/// body, as any unknown path, even where the handlers' router has a route for the rest of it:
+/// `/t/alpha/.well-known/oauth-authorization-server` is not the tenant's metadata.
+#[tokio::test]
+async fn a_catch_all_path_of_a_tenant_serves_nothing() {
+    let f = Fixture::new();
+    let (app, _state) = f.server();
+    let unknown = send(&app, "GET", "/no/such/path", &[], None).await;
+    for path in [
+        "/t/alpha/.well-known/oauth-authorization-server",
+        "/t/alpha/.well-known/oauth-protected-resource",
+        "/t/alpha/.well-known/oauth-protected-resource/mcp/github",
+        "/t/alpha/.well-known/authzen-configuration",
+        "/t/alpha/mcp/github",
+        "/t/alpha",
+        "/t/alpha/",
+        "/t/alpha/anything/else",
+    ] {
+        let a = send(&app, "GET", path, &[], None).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(a.bytes, unknown.bytes, "{path}: {:?}", a.json());
+        assert!(a.bytes.is_empty(), "{path}");
+    }
+    let a = send(
+        &app,
+        "POST",
+        "/t/alpha/approvals",
+        &[],
+        Some(json!({"decision": "approve"})),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+    assert!(a.bytes.is_empty());
+}
+
+/// A change of a tenant's file alone (it stays enabled, its keys entry the same) builds a new
+/// state at the next request after the tenants reload.
+#[tokio::test]
+async fn a_change_of_the_tenant_file_alone_builds_a_new_state() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let first = tenant(&state, "alpha").await;
+    let (_, keys_before) = state.tenants().routable(&id).unwrap();
+    f.edit_tenant("alpha", |t| format!("display_name = \"Alpha\"\n{t}"));
+    reload(&state).await;
+    let (_, keys_after) = state.tenants().routable(&id).unwrap();
+    assert!(
+        Arc::ptr_eq(&keys_before, &keys_after),
+        "the same keys entry"
+    );
+    let after = tenant(&state, "alpha").await;
+    assert!(!Arc::ptr_eq(&first, &after), "a new state for the new spec");
+    let a = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
+    assert_eq!(a.status, StatusCode::OK);
+}
+
+/// A tenant's IdP key fetch reaches only what `[tenancy] egress_allow` allows, at the route:
+/// the discovery document is on an allowed loopback address and names a `jwks_uri` on another
+/// one outside the list; an ID token presented at the tenant's token endpoint is refused, and
+/// the key server never sees a request.
+#[tokio::test]
+async fn a_tenants_idp_key_fetch_reaches_only_what_egress_allows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let keys_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&keys_hits);
+    let keys_listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let keys_base = format!("http://{}", keys_listener.local_addr().unwrap());
+    let keys_app = axum::Router::new().fallback(move || {
+        hits.fetch_add(1, Ordering::SeqCst);
+        async { axum::Json(json!({"keys": []})) }
+    });
+    tokio::spawn(async move { axum::serve(keys_listener, keys_app).await });
+
+    let disc_hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&disc_hits);
+    let disc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", disc_listener.local_addr().unwrap());
+    let doc = json!({"issuer": issuer, "jwks_uri": format!("{keys_base}/jwks")});
+    let disc_app = axum::Router::new().route(
+        "/.well-known/openid-configuration",
+        axum::routing::get(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let doc = doc.clone();
+            async move { axum::Json(doc) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(disc_listener, disc_app).await });
+
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    f.edit_tenant("alpha", |t| {
+        t.replace(
+            "[[idps]]\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n",
+            &format!("[[idps]]\nissuer = \"{issuer}\"\nallowed_algs = [\"EdDSA\", \"ES256\"]\n"),
+        )
+    });
+    let (app, state) = f.server();
+    let _alpha = tenant(&state, "alpha").await;
+
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let now = state.now().unix_timestamp();
+    let id_token = key.sign_jws(
+        &json!({"alg": key.alg(), "typ": "JWT", "kid": "k1"}),
+        &json!({"iss": issuer, "sub": "alice", "aud": "coder",
+                "iat": now, "exp": now + 300}),
+    );
+    let mut body = exchange_body(&id_token, &secret("alpha", "coder"));
+    body["subject_token_type"] = json!("urn:ietf:params:oauth:token-type:id_token");
+    let a = send(&app, "POST", "/t/alpha/token", &[], Some(body)).await;
+    assert_eq!(a.code(), "jwks_unavailable", "{}: {:?}", a.status, a.json());
+    assert!(
+        disc_hits.load(Ordering::SeqCst) > 0,
+        "the discovery document was fetched"
+    );
+    assert_eq!(
+        keys_hits.load(Ordering::SeqCst),
+        0,
+        "the key server was reached"
+    );
+}
+
+/// A tenant whose file names no policy file denies every call (no policy is loaded), even one
+/// the other tenants' policy would permit there.
+#[tokio::test]
+async fn a_tenant_without_policies_denies_every_call() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| {
+        t.replace("policies_path = \"policies.cedar\"\n", "")
+    });
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    for tool in ["read_file", "delete_repo", "anything"] {
+        let d = decide(&app, "alpha", &root, tool).await;
+        assert_eq!(d["decision"], false, "{tool}: {d:?}");
+        assert!(d["context"]["approval_id"].is_null(), "{tool}: {d:?}");
+    }
+    // (With its policy file, `read_file` with the same token is permitted at `alpha`:
+    // `authzen_a_token_or_chain_of_one_tenant_is_unknown_at_another`.)
+}
+
+/// The build's task acts as the request that started it was admitted to: it runs under that
+/// request's `Scope`, so on Postgres its store calls are fenced to that term.
+#[tokio::test]
+async fn a_build_runs_under_the_scope_of_the_request_that_started_it() {
+    let f = Fixture::new();
+    let (_, state) = f.server();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = Arc::clone(&seen);
+    set_hook(&state, move |at| {
+        saw.lock()
+            .unwrap()
+            .push((at.to_owned(), crate::cluster::Scope::current()));
+    });
+    let scope = crate::cluster::Scope::Term { term: 7, epoch: 3 };
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let built = crate::cluster::scoped(Some(scope), super::resolve(&state, &id)).await;
+    assert!(built.is_some());
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for (at, s) in seen {
+        assert_eq!(s, Some(scope), "{at}");
+    }
 }

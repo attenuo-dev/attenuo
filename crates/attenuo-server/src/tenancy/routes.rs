@@ -10,7 +10,7 @@
 //! | `GET /.well-known/authzen-configuration/t/{tenant}` | AuthZEN metadata |
 //! | `GET /.well-known/oauth-protected-resource/t/{tenant}` and `.../t/{tenant}/mcp/{server}` | RFC 9728 metadata |
 //! | `GET /.well-known/oauth-authorization-server/t/{tenant}` | RFC 8414 metadata |
-//! | `GET`, `POST /t/{*rest}` | anything else under the prefix |
+//! | `GET`, `POST /t/{tenant}` and `/t/{tenant}/{*rest}` | anything else under the prefix: `404` |
 //!
 //! They are mounted only with tenancy on: without it `/t/...` is a path like any other the
 //! server does not know. The default tenant keeps its routes without a prefix, and only those.
@@ -32,15 +32,28 @@
 //! store handle, policy engine and document they use is the tenant's. A handler that names
 //! its own URL (a DPoP proof's `htu`) does so through [`TenantState::path`], with the prefix.
 //!
+//! **Anything else under the prefix** goes to the two catch-all routes, which serve nothing:
+//! an unknown tenant is `404 tenant_unknown`, a tenant with routes `404` with an empty body, as
+//! a path the server does not know. So `/t/acme/.well-known/oauth-authorization-server` is not
+//! the tenant's metadata (that is `/.well-known/oauth-authorization-server/t/acme`). A method a
+//! route does not serve is `405` from the router, before [`dispatch`]: the same answer for every
+//! segment.
+//!
+//! **Building a tenant's state.** [`resolve`] builds it in a task of its own, holding the
+//! tenant's build lock, which the requests wait on: a requester that goes away neither cancels
+//! nor repeats the build. A build that fails or panics is kept as failed: the tenant answers
+//! `tenant_unknown` until its wait has run out (5 s, doubling to 60 s, on the server's clock)
+//! or the tenants or keys were reloaded, so whatever the rate of requests a failing tenant is
+//! built at most once per wait.
+//!
 //! **Not yet routed** (plan PR 8 leaves them to its follow-up, see the plan): the MCP proxy
 //! (`/t/{tenant}/mcp/{server}`) and the gateway check (`/t/{tenant}/ext-authz/v1/mcp/{server}`)
-//! of a tenant. Those paths fall to `/t/{*rest}`: an unknown tenant is `404 tenant_unknown`, a
-//! tenant with routes `404` with an empty body, as a path the server does not know.
+//! of a tenant. Those paths fall to the catch-all routes.
 
 use std::sync::Arc;
 
 use attenuo_core::TenantId;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::uri::PathAndQuery;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -51,6 +64,12 @@ use tower::ServiceExt as _;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenant::{RoutedTenant, TenantState};
+
+/// The catch-all routes of the prefix, as [`routes`] mounts them: they serve nothing
+/// ([`dispatch`]).
+const CATCH_ALL: &str = "/t/{tenant}";
+/// See [`CATCH_ALL`].
+const CATCH_ALL_REST: &str = "/t/{tenant}/{*rest}";
 
 /// The code of the answer for a tenant that has no routes here.
 pub(crate) const TENANT_UNKNOWN: &str = "tenant_unknown";
@@ -140,6 +159,7 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/.well-known/oauth-authorization-server/t/{tenant}",
             get(to(&inner)),
         )
+        // The catch-all routes ([`CATCH_ALL`], [`CATCH_ALL_REST`]).
         .route("/t/{tenant}", get(to(&inner)).post(to(&inner)))
         .route("/t/{tenant}/{*rest}", get(to(&inner)).post(to(&inner)))
 }
@@ -201,6 +221,11 @@ fn handlers(state: &Arc<AppState>) -> Router {
 /// tenant's handlers (see the module docs). `404 tenant_unknown` when the path names no tenant
 /// that has routes here, before anything of the request but its path is read.
 pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Request) -> Response {
+    // Which outer route was hit: a catch-all serves nothing, whatever the inner router knows.
+    let catch_all = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_none_or(|m| matches!(m.as_str(), CATCH_ALL | CATCH_ALL_REST));
     let Some((segment, path)) = split(req.uri().path()) else {
         return tenant_unknown().into_response();
     };
@@ -210,6 +235,9 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
     let Some(tenant) = resolve(&state, &id).await else {
         return tenant_unknown().into_response();
     };
+    if catch_all {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let target = match req.uri().query() {
         Some(q) => format!("{path}?{q}"),
         None => path,
@@ -234,40 +262,80 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
 
 /// The state of the tenant `id` for its routes: built at its first request, and again once its
 /// spec or keys entry changed (`crate::tenancy::runtime`). `None` when the tenant has no routes
-/// (not registered, disabled, no keys) or its state cannot be built.
-async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+/// (not registered, disabled, no keys) or its state could not be built and may not be tried
+/// again yet ([`crate::tenant::TenantRegistry::built`]).
+///
+/// The build runs in a task of its own that holds the tenant's build lock until the result is
+/// kept; this request waits on it. A request that goes away does not cancel it, and the
+/// requests that wait for the lock meanwhile find its result. A panic in the build is a
+/// failed build.
+pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
     let registry = state.tenants();
     let (spec, keys) = registry.routable(id)?;
-    if let Some(built) = registry.built(id.as_str(), &spec, &keys) {
+    if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
         return built;
     }
-    let lock = registry.build_lock(id.as_str());
-    let _building = lock.lock().await;
+    let building = registry.build_lock(id.as_str()).lock_owned().await;
     // Built by the request that held the lock, or changed meanwhile.
     let (spec, keys) = registry.routable(id)?;
-    if let Some(built) = registry.built(id.as_str(), &spec, &keys) {
+    if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
         return built;
     }
-    let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
-    let built = state
-        .blocking(move |app| crate::tenancy::runtime::build(app, &s, &k))
-        .await;
-    let built = match built {
-        Ok(t) => Some(Arc::new(t)),
-        Err(e) => {
-            tracing::warn!(
-                tenant = %id,
-                error = %format!("{e:#}"),
-                "the tenant's routes cannot be built: it answers tenant_unknown until its files \
-                 or keys change"
-            );
-            None
-        }
-    };
-    state
-        .tenants()
-        .keep_built(id.as_str(), spec, keys, built.clone());
-    built
+    let app = Arc::clone(state);
+    let name = id.clone();
+    // The task acts as this request was admitted to (`crate::cluster::Scope`), and logs in
+    // its span.
+    let scope = crate::cluster::Scope::current();
+    let span = tracing::Span::current();
+    let task = tokio::spawn(tracing::Instrument::instrument(
+        crate::cluster::scoped(scope, async move {
+            let _building = building;
+            let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
+            let tenant = name.clone();
+            let built = app
+                .blocking(move |a| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        {
+                            a.tenants()
+                                .builds
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            a.tenants().run_build_hook(tenant.as_str());
+                        }
+                        let _ = &tenant;
+                        crate::tenancy::runtime::build(a, &s, &k)
+                    }))
+                })
+                .await;
+            let built = match built {
+                Ok(Ok(t)) => Ok(Arc::new(t)),
+                Ok(Err(e)) => {
+                    app.metrics.tenant_build_failed();
+                    tracing::warn!(
+                        tenant = %name,
+                        error = %format!("{e:#}"),
+                        "the tenant's routes cannot be built: it answers tenant_unknown until a \
+                         retry or a reload builds them"
+                    );
+                    Err(())
+                }
+                Err(_) => {
+                    app.metrics.tenant_build_failed();
+                    tracing::error!(
+                        tenant = %name,
+                        "the build of the tenant's routes panicked: it answers tenant_unknown until \
+                         a retry or a reload builds them"
+                    );
+                    Err(())
+                }
+            };
+            app.tenants()
+                .keep_built(name.as_str(), spec, keys, built.clone(), app.now());
+            built.ok()
+        }),
+        span,
+    ));
+    task.await.ok().flatten()
 }
 
 #[cfg(test)]

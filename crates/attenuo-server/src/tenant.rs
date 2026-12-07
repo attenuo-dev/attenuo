@@ -374,15 +374,54 @@ pub struct TenantRegistry {
     /// One lock per tenant name, held while that tenant's state is built, so two first
     /// requests build it once and a slow build of one tenant holds up no other.
     building: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The holds of each tenant other than the default (`authz::quarantine`): one per tenant
+    /// name, handed to every pipeline built for that name, so a rebuild of its state (a
+    /// tenants reload, a keys entry made anew) keeps every lease and approval it holds
+    /// refused, and two states of one tenant live at once share one set of holds. Kept for as
+    /// long as the process runs, also once the tenant is removed: its store rows outlive the
+    /// removal, and a tenant added again under the name must still find them held. The names
+    /// are the operator's tenant directories, so the map grows with them only.
+    quarantines: std::sync::Mutex<BTreeMap<String, Arc<crate::authz::quarantine::Quarantine>>>,
+    /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
+    /// takeover and its put-back): a failed build is retried at the next request after one,
+    /// even when the spec and the keys entry are the same allocations as before.
+    reloads: std::sync::atomic::AtomicU64,
+    /// Tests: called on the blocking thread at the start of every build of a tenant's state
+    /// with the tenant's name, and with `checked:<name>` once its files were read and checked.
+    #[cfg(test)]
+    pub(crate) build_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: how many builds of a tenant's state started.
+    #[cfg(test)]
+    pub(crate) builds: std::sync::atomic::AtomicUsize,
 }
+
+/// Tests: the hook of [`TenantRegistry::build_hook`].
+#[cfg(test)]
+pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The first wait before a failed build of a tenant's state is tried again.
+pub(crate) const BUILD_RETRY_FIRST: time::Duration = time::Duration::seconds(5);
+/// The longest wait before a failed build is tried again; the wait doubles up to it.
+pub(crate) const BUILD_RETRY_MAX: time::Duration = time::Duration::seconds(60);
 
 /// A tenant's state as built for its routes, and what it was built from.
 struct BuiltTenant {
     spec: Arc<crate::tenancy::spec::TenantSpec>,
     keys: Arc<crate::tenancy::keys::TenantKeys>,
-    /// The state, or `None` when the build failed: the tenant then has no routes until its
-    /// spec or keys change, and a request does not try the build again.
-    state: Option<Arc<TenantState>>,
+    /// The state, or why there is none: the build failed, and is tried again only once its
+    /// wait has run out or the tenants or keys were reloaded since.
+    state: Result<Arc<TenantState>, FailedBuild>,
+}
+
+/// A failed build of a tenant's state.
+#[derive(Clone, Copy)]
+struct FailedBuild {
+    /// Not tried again before this (on the server's clock).
+    retry_at: time::OffsetDateTime,
+    /// The wait that set `retry_at`: the next failure of the same build waits twice as long.
+    wait: time::Duration,
+    /// [`TenantRegistry::reloads`] when it failed.
+    reloads: u64,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -408,6 +447,12 @@ impl TenantRegistry {
             keyring_lock: std::sync::Mutex::new(()),
             built: std::sync::Mutex::new(BTreeMap::new()),
             building: std::sync::Mutex::new(BTreeMap::new()),
+            quarantines: std::sync::Mutex::new(BTreeMap::new()),
+            reloads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            build_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -435,38 +480,114 @@ impl TenantRegistry {
     }
 
     /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
-    /// `Some(Some(state))`, `Some(None)` when that build failed, `None` when nothing was built
-    /// from them.
+    /// `Some(Some(state))`; `Some(None)` when that build failed and may not be tried again yet
+    /// at `now` (its wait has not run out and nothing was reloaded since); `None` when it is to
+    /// be built.
     pub(crate) fn built(
         &self,
         name: &str,
         spec: &Arc<crate::tenancy::spec::TenantSpec>,
         keys: &Arc<crate::tenancy::keys::TenantKeys>,
+        now: time::OffsetDateTime,
     ) -> Option<Option<Arc<TenantState>>> {
+        let reloads = self.reloads.load(std::sync::atomic::Ordering::Acquire);
         let built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        built
+        let b = built
             .get(name)
-            .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))
-            .map(|b| b.state.clone())
+            .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
+        match &b.state {
+            Ok(state) => Some(Some(Arc::clone(state))),
+            Err(f) if f.reloads == reloads && now < f.retry_at => Some(None),
+            Err(_) => None,
+        }
     }
 
-    /// Keep what was built for `name` from `spec` and `keys` (`None` for a failed build) in
+    /// Keep what was built for `name` from `spec` and `keys` (`Err(())` for a failed build) in
     /// place of what was built for it before; the states of tenants no longer registered are
-    /// dropped.
+    /// dropped. A failed build waits [`BUILD_RETRY_FIRST`] before it is tried again, twice as
+    /// long after each failure of the same build in a row, at most [`BUILD_RETRY_MAX`].
     pub(crate) fn keep_built(
         &self,
         name: &str,
         spec: Arc<crate::tenancy::spec::TenantSpec>,
         keys: Arc<crate::tenancy::keys::TenantKeys>,
-        state: Option<Arc<TenantState>>,
+        state: Result<Arc<TenantState>, ()>,
+        now: time::OffsetDateTime,
     ) {
+        let reloads = self.reloads.load(std::sync::atomic::Ordering::Acquire);
         let others = self.others.snapshot();
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         built.retain(|n, _| others.entries.contains_key(n));
+        let state = state.map_err(|()| {
+            let wait = built
+                .get(name)
+                .filter(|b| Arc::ptr_eq(&b.spec, &spec) && Arc::ptr_eq(&b.keys, &keys))
+                .and_then(|b| b.state.as_ref().err())
+                .filter(|f| f.reloads == reloads)
+                .map_or(BUILD_RETRY_FIRST, |f: &FailedBuild| {
+                    f.wait.saturating_mul(2).min(BUILD_RETRY_MAX)
+                });
+            FailedBuild {
+                retry_at: now + wait,
+                wait,
+                reloads,
+            }
+        });
         built.insert(name.to_owned(), BuiltTenant { spec, keys, state });
         drop(built);
         let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
         building.retain(|n, _| n == name || others.entries.contains_key(n));
+    }
+
+    /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.
+    #[cfg(test)]
+    pub(crate) fn run_build_hook(&self, at: &str) {
+        let hook = self
+            .build_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
+    }
+
+    /// Note a change of the tenants or of their keys: a failed build is tried again at the
+    /// next request ([`TenantRegistry::reloads`]).
+    pub(crate) fn note_reload(&self) {
+        self.reloads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The holds of the tenant `name` (not the default): the same for as long as the process
+    /// runs ([`TenantRegistry::quarantines`]).
+    pub(crate) fn quarantine_of(
+        &self,
+        name: &str,
+        decide_wait: std::time::Duration,
+    ) -> Arc<crate::authz::quarantine::Quarantine> {
+        let mut q = self
+            .quarantines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            q.entry(name.to_owned()).or_insert_with(|| {
+                Arc::new(crate::authz::quarantine::Quarantine::new(decide_wait))
+            }),
+        )
+    }
+
+    /// Whether any tenant, the default included, holds a lease or an approval after an undo
+    /// that failed (`/readyz`, which names no tenant).
+    pub(crate) fn undo_failed(&self, now: time::OffsetDateTime) -> bool {
+        if self.default.pipeline.quarantine().undo_failed(now) {
+            return true;
+        }
+        let q = self
+            .quarantines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.values().any(|q| q.undo_failed(now))
     }
 
     /// The lock held while the state of `name` is built.
@@ -545,7 +666,9 @@ impl TenantRegistry {
         changing: &crate::in_force::Changing<'_>,
         keyring: Arc<crate::tenancy::keys::Keyring>,
     ) -> Arc<crate::tenancy::keys::Keyring> {
-        self.keyring.replace(changing, keyring)
+        let old = self.keyring.replace(changing, keyring);
+        self.note_reload();
+        old
     }
 
     /// The default tenant, which every registry holds. For platform jobs (the takeover, the
@@ -573,7 +696,9 @@ impl TenantRegistry {
         changing: &crate::in_force::Changing<'_>,
         tenants: Tenants,
     ) -> Arc<Tenants> {
-        self.others.replace(changing, Arc::new(tenants))
+        let old = self.others.replace(changing, Arc::new(tenants));
+        self.note_reload();
+        old
     }
 
     /// Put back `tenants`, a snapshot [`others`](Self::others) gave (a failed takeover).
@@ -583,6 +708,7 @@ impl TenantRegistry {
         tenants: Arc<Tenants>,
     ) {
         self.others.replace(changing, tenants);
+        self.note_reload();
     }
 }
 

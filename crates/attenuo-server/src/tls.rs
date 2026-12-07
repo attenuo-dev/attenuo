@@ -623,6 +623,14 @@ pub(crate) fn handshake_failure(e: &std::io::Error) -> HandshakeFailure {
 pub(crate) fn read_file(path: &Path, max: u64, secret: bool) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
+    // A tenant's state being built: the bytes its tenants reload checked, never the disk's
+    // (`crate::tenancy::files`). A secret file's mode is still checked.
+    if let Some(checked) = crate::tenancy::files::checked(path, max) {
+        if secret {
+            check_key_mode(&std::fs::metadata(path).map_err(unreadable)?)?;
+        }
+        return checked;
+    }
     let too_big = || format!("the file is larger than {} KiB", max / 1024);
     let file = open_nonblocking(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;

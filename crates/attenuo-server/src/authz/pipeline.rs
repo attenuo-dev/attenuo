@@ -161,7 +161,7 @@ pub struct Pipeline {
     after_append_hook: Mutex<Option<AfterAppendHook>>,
     /// Changes the store keeps that their audit record does not show, refused here (see
     /// [`Quarantine`]).
-    quarantine: Quarantine,
+    quarantine: Arc<Quarantine>,
 }
 
 /// A hook of [`Pipeline::set_after_append_hook`].
@@ -282,14 +282,22 @@ impl Pipeline {
             mid_decision_hook: Mutex::new(None),
             #[cfg(test)]
             after_append_hook: Mutex::new(None),
-            quarantine: Quarantine::default(),
+            quarantine: Arc::new(Quarantine::default()),
         }
     }
 
     /// How long a call that took an approval whose grant is still being recorded waits for
     /// that record (`[audit] append_timeout_seconds`).
     pub(crate) fn with_decide_wait(mut self, wait: std::time::Duration) -> Self {
-        self.quarantine = Quarantine::new(wait);
+        self.quarantine = Arc::new(Quarantine::new(wait));
+        self
+    }
+
+    /// Use `quarantine` for this pipeline's holds: a tenant other than the default keeps one
+    /// for as long as the process runs (`TenantRegistry::quarantine_of`), so a rebuild of its
+    /// state for a reload keeps every hold in force (plan PR 8).
+    pub(crate) fn with_quarantine(mut self, quarantine: Arc<Quarantine>) -> Self {
+        self.quarantine = quarantine;
         self
     }
 
