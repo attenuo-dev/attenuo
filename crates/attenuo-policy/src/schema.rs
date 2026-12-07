@@ -229,7 +229,7 @@ fn record(attrs: &BTreeMap<String, ArgType>) -> String {
 
 fn context_type(inputs: &BTreeMap<String, ArgType>) -> String {
     format!(
-        "{{ input: {}, originating_user: UserContext, chain: ChainContext, session_id?: String, now_unix: Long, \
+        "{{ input: {}, originating_user: UserContext, chain: ChainContext, attenuo_tenant: String, session_id?: String, now_unix: Long, \
          session: SessionContext, args_contain_untrusted: Bool, untrusted_args: Set<String>, untrusted_outbound: Bool, \
          approval: ApprovalContext, \
          budget: BudgetContext, usage: UsageContext }}",

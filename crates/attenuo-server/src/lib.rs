@@ -603,6 +603,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         // Never on the forwarding listener (`forwarded::only_served_routes` below).
         api = api.merge(admin_routes(&state));
     }
+    // The routes of the tenants other than the default, under `/t/{tenant}/` (ADR-0039
+    // section 3, plan PR 8): only with tenancy on. Without it the paths are unknown, as before.
+    if state.tenancy().is_some() {
+        api = api.merge(tenancy::routes::routes(&state));
+    }
     let api = api
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
@@ -907,8 +912,9 @@ where
     let mut total = 0;
     // Each tenant's rows in passes of their own: a pass names its tenant (ADR-0039 section 7),
     // and one tenant's passes never reach another's rows.
-    for tenant in state.tenants().all() {
-        let id = tenant.id().clone();
+    // Every registered tenant, not only those with state in memory: a tenant's rows outlive a
+    // build of its routes, and a disabled tenant keeps its state (ADR-0039 section 2).
+    for id in state.tenants().ids() {
         for _ in 0..state.lease_maintenance.max_passes {
             let now = state.now();
             let t = id.clone();

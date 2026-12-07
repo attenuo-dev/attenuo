@@ -187,6 +187,7 @@ impl Limits {
     pub(crate) fn admit_agent(
         &self,
         mark: Option<&CallerMark>,
+        tenant: &attenuo_core::TenantId,
         agent: &str,
     ) -> Result<(), ApiError> {
         if let Some(mark) = mark {
@@ -195,7 +196,7 @@ impl Limits {
         let Some(limiter) = &self.token else {
             return Ok(());
         };
-        match limiter.admit(agent, Instant::now()) {
+        match limiter.admit(&agent_key(tenant, agent), Instant::now()) {
             Verdict::Admit => Ok(()),
             refused => Err(self.agent_refused(&refused, agent)),
         }
@@ -214,6 +215,7 @@ impl Limits {
     pub(crate) fn check_agent(
         &self,
         mark: Option<&CallerMark>,
+        tenant: &attenuo_core::TenantId,
         agent: &str,
     ) -> Result<(), ApiError> {
         if let Some(mark) = mark {
@@ -222,7 +224,7 @@ impl Limits {
         let Some(limiter) = &self.token else {
             return Ok(());
         };
-        match limiter.check(agent, Instant::now()) {
+        match limiter.check(&agent_key(tenant, agent), Instant::now()) {
             Verdict::Admit => Ok(()),
             refused => Err(self.agent_refused(&refused, agent)),
         }
@@ -715,6 +717,22 @@ pub(crate) fn refuse_unless_certificate_only(
     Ok(())
 }
 
+/// The key of `agent` of `tenant` in the `token_requests_per_minute` table: the agent id alone
+/// for the default tenant, as before tenancy, and the tenant's name, a NUL and the agent id
+/// for any other (plan PR 8), so tenants that name an agent alike have buckets of their own.
+/// A tenant name holds no NUL; a default tenant's key could equal a tenant's only if the
+/// platform's own config named an agent id that starts with a tenant name and a NUL.
+pub(crate) fn agent_key<'a>(
+    tenant: &attenuo_core::TenantId,
+    agent: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if tenant.is_default() {
+        std::borrow::Cow::Borrowed(agent)
+    } else {
+        std::borrow::Cow::Owned(format!("{tenant}\u{0}{agent}"))
+    }
+}
+
 /// The key of a peer address: the address itself for IPv4 (and IPv4-mapped IPv6), the /64 for
 /// IPv6, since one host commonly holds a whole /64. `unknown` when the request came without
 /// one (a router driven without the server's accept loop).
@@ -1135,7 +1153,11 @@ mod tests {
                     }
                     attempts.fetch_add(1, Ordering::SeqCst);
                     match headers.get("x-agent").and_then(|v| v.to_str().ok()) {
-                        Some(agent) => match limits.admit_agent(Some(&mark), agent) {
+                        Some(agent) => match limits.admit_agent(
+                            Some(&mark),
+                            &attenuo_core::TenantId::default_tenant(),
+                            agent,
+                        ) {
                             Ok(()) => StatusCode::OK.into_response(),
                             Err(e) => e.into_response(),
                         },

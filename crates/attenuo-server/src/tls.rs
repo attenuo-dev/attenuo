@@ -623,6 +623,16 @@ pub(crate) fn handshake_failure(e: &std::io::Error) -> HandshakeFailure {
 pub(crate) fn read_file(path: &Path, max: u64, secret: bool) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
+    // A tenant's state being built: the bytes its tenants reload checked, never the disk's
+    // (`crate::tenancy::files`). A secret file's owner and mode are those of the handle the
+    // checked bytes were read from, not of whatever is at the path now.
+    if let Some(checked) = crate::tenancy::files::checked_file(path, max) {
+        let (bytes, uid, mode) = checked?;
+        if secret {
+            check_key_mode_of(uid, mode)?;
+        }
+        return Ok(bytes);
+    }
     let too_big = || format!("the file is larger than {} KiB", max / 1024);
     let file = open_nonblocking(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
@@ -672,7 +682,14 @@ fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(unix)]
 fn check_key_mode(meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    key_mode_ok(meta.uid(), meta.mode(), rustix::process::geteuid().as_raw())
+    check_key_mode_of(meta.uid(), meta.mode())
+}
+
+/// On Unix, the rule of [`key_mode_ok`] for a file owned by `uid` with `mode` (as an open
+/// handle reported them) and this process.
+#[cfg(unix)]
+fn check_key_mode_of(uid: u32, mode: u32) -> Result<(), String> {
+    key_mode_ok(uid, mode, rustix::process::geteuid().as_raw())
 }
 
 /// The key file rule, PostgreSQL's for `ssl_key_file`: the file is owned by the server's
@@ -725,6 +742,12 @@ pub(crate) fn key_mode_ok(file_uid: u32, mode: u32, euid: u32) -> Result<(), Str
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 fn check_key_mode(_meta: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn check_key_mode_of(_uid: u32, _mode: u32) -> Result<(), String> {
     Ok(())
 }
 

@@ -29,6 +29,16 @@ use attenuo_core::TenantId;
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// A file read through the path rule ([`TenantDir::read_file`]).
+pub struct ReadFile {
+    /// Its bytes, zeroed when dropped.
+    pub bytes: zeroize::Zeroizing<Vec<u8>>,
+    /// The owner of the open handle the bytes came from (0 where there is none).
+    pub uid: u32,
+    /// The mode of that handle, file type bits included (0 where there is none).
+    pub mode: u32,
+}
+
 /// One tenant's directory, canonical, with every path checked in it so far.
 #[derive(Debug)]
 pub struct TenantDir {
@@ -166,12 +176,17 @@ impl TenantDir {
 
     /// Read the file at `canonical` (a path [`file`](Self::file) returned, or the
     /// `tenant.toml`), without following a symbolic link at its last component, at most
-    /// [`MAX_FILE_BYTES`].
+    /// [`MAX_FILE_BYTES`]: its bytes, and the owner and mode of the open handle they came from.
+    ///
+    /// The bytes are read into room for the whole file, sized from the open handle, so the
+    /// buffer is never grown and no copy of its first bytes is left behind in freed memory; it
+    /// is zeroed when dropped, since the file may hold a secret. A file that grew while it was
+    /// read is refused.
     ///
     /// # Errors
     ///
     /// Why it cannot be read.
-    pub fn read(&self, canonical: &Path) -> Result<Vec<u8>, String> {
+    pub fn read_file(&self, canonical: &Path) -> Result<ReadFile, String> {
         use std::io::Read as _;
         let file = open_no_follow(canonical).map_err(|e| format!("cannot be read: {e}"))?;
         let meta = file
@@ -183,14 +198,38 @@ impl TenantDir {
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
         }
-        let mut out = Vec::new();
-        file.take(MAX_FILE_BYTES + 1)
+        // One byte more than the file holds, to see that it did not grow.
+        let room = meta.len() + 1;
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
+            usize::try_from(room).map_err(|_| "is too large for this platform".to_owned())?,
+        ));
+        file.take(room)
             .read_to_end(&mut out)
             .map_err(|e| format!("cannot be read: {e}"))?;
-        if out.len() as u64 > MAX_FILE_BYTES {
-            return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
+        if out.len() as u64 > meta.len() {
+            return Err("grew while it was read".into());
         }
-        Ok(out)
+        #[cfg(unix)]
+        let (uid, mode) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.uid(), meta.mode())
+        };
+        #[cfg(not(unix))]
+        let (uid, mode) = (0, 0);
+        Ok(ReadFile {
+            bytes: out,
+            uid,
+            mode,
+        })
+    }
+
+    /// The bytes of [`read_file`](Self::read_file).
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub fn read(&self, canonical: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        self.read_file(canonical).map(|f| f.bytes)
     }
 
     /// Resolve every path checked so far again: each must still resolve to the same canonical
@@ -308,7 +347,10 @@ mod tests {
             .unwrap();
         assert_eq!(got, t.root().join("sub/p.cedar"));
         assert_eq!(t.relative_name(&got), "sub/p.cedar");
-        assert_eq!(t.read(&got).unwrap(), b"permit(principal,action,resource);");
+        assert_eq!(
+            &**t.read(&got).unwrap(),
+            b"permit(principal,action,resource);"
+        );
         t.recheck().unwrap();
     }
 

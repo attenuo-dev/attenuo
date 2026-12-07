@@ -147,9 +147,13 @@ impl PolicyEngine {
         attrs: &ToolAttrs,
         with_session_id: bool,
     ) -> bool {
-        let Ok((request, entities)) =
-            base.partial_request(tool, attrs, self.legacy_bare_actions, with_session_id)
-        else {
+        let Ok((request, entities)) = base.partial_request(
+            tool,
+            attrs,
+            self.legacy_bare_actions,
+            with_session_id,
+            &self.tenant,
+        ) else {
             return false;
         };
         let policies = self

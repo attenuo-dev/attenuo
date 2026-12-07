@@ -143,15 +143,46 @@ impl Discovery {
         Ok(Some(built))
     }
 
+    /// The documents of a tenant other than the default (plan PR 8): `config` is the platform
+    /// config with the tenant's sections in place and its issuer URL
+    /// (`<public_url>/t/<tenant>`) as `[issuer] issuer`, and `prefix` is `/t/<tenant>`. Its
+    /// resources are `<public_url>/t/<tenant>` and `<public_url>/t/<tenant>/mcp/{server}`, and
+    /// the documents are served where RFC 9728 §3.1 and RFC 8414 §3.1 put the metadata of a
+    /// URL with a path: the well-known path, then the path
+    /// (`/.well-known/oauth-protected-resource/t/<tenant>/mcp/{server}`,
+    /// `/.well-known/oauth-authorization-server/t/<tenant>`). Nothing in them names the default
+    /// tenant or another tenant. `None` when `[oauth_discovery]` is off, or the platform's
+    /// public URL cannot carry the documents ([`unavailable_because`]); nothing is logged,
+    /// since the platform's own start logged why.
+    pub(crate) fn for_tenant(config: &Config, prefix: &str) -> Option<Self> {
+        if config.oauth_discovery.mode == OAuthDiscoveryMode::Off {
+            return None;
+        }
+        // The tenant's issuer is its own URL by construction: what is left to check is the
+        // platform's public URL.
+        let mut probe = config.clone();
+        probe.issuer.issuer = probe.server.public_url.clone().unwrap_or_default();
+        if unavailable_because(&probe).is_some() {
+            return None;
+        }
+        Some(Self::build_at(config, prefix))
+    }
+
     /// The documents of a config [`unavailable_because`] has nothing against.
     fn build(config: &Config) -> Self {
-        let base = config
+        Self::build_at(config, "")
+    }
+
+    /// The documents of the tenant whose routes start with `prefix` (empty for the default).
+    fn build_at(config: &Config, prefix: &str) -> Self {
+        let host = config
             .server
             .public_url
             .as_deref()
             .unwrap_or_default()
             .trim_end_matches('/')
             .to_owned();
+        let base = format!("{host}{prefix}");
         let to_bytes = |v: &Value| Bytes::from(serde_json::to_vec(v).unwrap_or_default());
         let root = to_bytes(&protected_resource(config, &base));
         let mut servers = HashMap::new();
@@ -166,7 +197,10 @@ impl Discovery {
             );
             metadata_urls.insert(
                 upstream.name.clone(),
-                format!("{base}{PROTECTED_RESOURCE_PATH}/mcp/{}", upstream.name),
+                format!(
+                    "{host}{PROTECTED_RESOURCE_PATH}{prefix}/mcp/{}",
+                    upstream.name
+                ),
             );
         }
         Self {
@@ -464,11 +498,13 @@ pub async fn protected_resource_root(tenant: TenantCtx) -> Response {
 /// an empty body, as an unknown path; the name is not logged or echoed.
 pub async fn protected_resource_server(
     tenant: TenantCtx,
-    server: Result<Path<String>, PathRejection>,
+    server: Result<Path<HashMap<String, String>>, PathRejection>,
 ) -> Response {
+    // A map, not one `String`: on a tenant route the request's parameters also hold the
+    // route's `{tenant}` (`crate::routes::extract::param`).
     let doc = discovery(&tenant)
         .zip(server.ok())
-        .and_then(|(d, Path(name))| d.servers.get(&name));
+        .and_then(|(d, Path(mut params))| d.servers.get(&params.remove("server")?));
     match doc {
         Some(body) => document(body),
         None => not_found(),

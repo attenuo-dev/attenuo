@@ -696,6 +696,54 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "/.well-known/oauth-authorization-server",
         "MCP clients read the token endpoint's metadata at the public URL (RFC 8414)",
     ),
+    // The routes of the tenants other than the default (plan PR 8, mounted only with tenancy
+    // on): each as the default tenant's route it serves.
+    ("/t/{tenant}/token", "as /token, for the tenant"),
+    ("/t/{tenant}/token/renew", "as /token/renew, for the tenant"),
+    (
+        "/t/{tenant}/access/v1/evaluation",
+        "as /access/v1/evaluation, for the tenant",
+    ),
+    (
+        "/t/{tenant}/access/v1/evaluations",
+        "as /access/v1/evaluations, for the tenant",
+    ),
+    (
+        "/t/{tenant}/access/v1/search/action",
+        "as /access/v1/search/action, for the tenant",
+    ),
+    (
+        "/t/{tenant}/approvals/{id}",
+        "as /approvals/{id}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/.well-known/jwks.json",
+        "as /.well-known/jwks.json, for the tenant",
+    ),
+    (
+        "/.well-known/authzen-configuration/t/{tenant}",
+        "as /.well-known/authzen-configuration, for the tenant",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/t/{tenant}",
+        "as /.well-known/oauth-protected-resource, for the tenant",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/t/{tenant}/mcp/{server}",
+        "as /.well-known/oauth-protected-resource/mcp/{server}, for the tenant",
+    ),
+    (
+        "/.well-known/oauth-authorization-server/t/{tenant}",
+        "as /.well-known/oauth-authorization-server, for the tenant",
+    ),
+    (
+        "/t/{tenant}",
+        "answers 404 (tenant_unknown for a path that names no tenant), as on the main listener",
+    ),
+    (
+        "/t/{tenant}/{*rest}",
+        "answers 404 (tenant_unknown for a path that names no tenant), as on the main listener",
+    ),
     ("/healthz", "the proxy's health check"),
     (
         "/leaderz",

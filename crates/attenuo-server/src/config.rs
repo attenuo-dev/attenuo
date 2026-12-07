@@ -1171,7 +1171,7 @@ impl PolicySection {
         };
         add(&self.catalog);
         if let Some(path) = &self.catalog_path {
-            let text = std::fs::read_to_string(path)
+            let text = crate::tenancy::files::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("reading catalog {}: {e}", path.display()))?;
             let tables: BTreeMap<String, BTreeMap<String, ToolAttrs>> = serde_json::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing catalog {}: {e}", path.display()))?;

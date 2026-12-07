@@ -1,0 +1,387 @@
+//! The routes of the tenants other than the default on the main listener (ADR-0039 section 3,
+//! "W1: a path prefix"; plan PR 8).
+//!
+//! | Route | The tenant's |
+//! |---|---|
+//! | `POST /t/{tenant}/token`, `POST /t/{tenant}/token/renew` | token endpoint and renewal |
+//! | `POST /t/{tenant}/access/v1/evaluation`, `/evaluations`, `/search/action` | AuthZEN endpoints |
+//! | `GET`, `POST /t/{tenant}/approvals/{id}` | approval page |
+//! | `GET /t/{tenant}/.well-known/jwks.json` | keys |
+//! | `GET /.well-known/authzen-configuration/t/{tenant}` | AuthZEN metadata |
+//! | `GET /.well-known/oauth-protected-resource/t/{tenant}` and `.../t/{tenant}/mcp/{server}` | RFC 9728 metadata |
+//! | `GET /.well-known/oauth-authorization-server/t/{tenant}` | RFC 8414 metadata |
+//! | `GET`, `POST /t/{tenant}` and `/t/{tenant}/{*rest}` | anything else under the prefix: `404` |
+//!
+//! They are mounted only with tenancy on: without it `/t/...` is a path like any other the
+//! server does not know. The default tenant keeps its routes without a prefix, and only those.
+//!
+//! **The tenant comes from the path, and is resolved before anything else.** Each route goes
+//! to [`dispatch`], which reads the tenant segment from the raw path (never a decoded one, so
+//! `%2F` is not a separator), checks it is a tenant name ([`TenantId::parse`]: length,
+//! characters, reserved names, so `default`, upper case, dots, `..` and an encoded slash are
+//! refused without a lookup), and looks it up in the registry. A name that is not a tenant
+//! name, a tenant that is not registered, never loaded, disabled or has no keys, and a tenant
+//! whose state cannot be built all answer the same `404` with code `tenant_unknown` and the
+//! same body ([`tenant_unknown`]), before any header, credential or body is read. The time of
+//! that answer is a parse and a map lookup either way; only a tenant with routes goes further.
+//!
+//! **Then the tenant's own handlers.** The request goes on, with its path made the
+//! unprefixed one (`/t/acme/token` is `/token`) and the tenant's [`TenantState`] in its
+//! extensions, to a router of the same handlers as the default tenant's. Their
+//! [`crate::tenant::TenantCtx`] is that tenant, so every key, verifier, client list, IdP,
+//! store handle, policy engine and document they use is the tenant's. A handler that names
+//! its own URL (a DPoP proof's `htu`) does so through [`TenantState::path`], with the prefix.
+//!
+//! **Anything else under the prefix** goes to the two catch-all routes, which serve nothing:
+//! an unknown tenant is `404 tenant_unknown`, a tenant with routes `404` with an empty body, as
+//! a path the server does not know. So `/t/acme/.well-known/oauth-authorization-server` is not
+//! the tenant's metadata (that is `/.well-known/oauth-authorization-server/t/acme`). A method a
+//! route does not serve is `405` from the router, before [`dispatch`]: the same answer for every
+//! segment.
+//!
+//! **Building a tenant's state.** [`resolve`] builds it in a task of its own, holding the
+//! tenant's build lock, which the requests wait on: a requester that goes away neither cancels
+//! nor repeats the build. A build that fails or panics is kept as failed: the tenant answers
+//! `tenant_unknown` until its wait has run out (5 s, doubling to 60 s, on the server's clock)
+//! or the tenants or keys were reloaded, so whatever the rate of requests a failing tenant is
+//! built at most once per wait.
+//!
+//! **Not yet routed** (plan PR 8 leaves them to its follow-up, see the plan): the MCP proxy
+//! (`/t/{tenant}/mcp/{server}`) and the gateway check (`/t/{tenant}/ext-authz/v1/mcp/{server}`)
+//! of a tenant. Those paths fall to the catch-all routes.
+
+use std::sync::Arc;
+
+use attenuo_core::TenantId;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::uri::PathAndQuery;
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use tower::ServiceExt as _;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::tenant::{RoutedTenant, TenantState};
+
+/// The catch-all routes of the prefix, as [`routes`] mounts them: they serve nothing
+/// ([`dispatch`]).
+const CATCH_ALL: &str = "/t/{tenant}";
+/// See [`CATCH_ALL`].
+const CATCH_ALL_REST: &str = "/t/{tenant}/{*rest}";
+
+/// The code of the answer for a tenant that has no routes here.
+pub(crate) const TENANT_UNKNOWN: &str = "tenant_unknown";
+
+/// The `detail` of [`tenant_unknown`]: the same for every such answer, naming nothing of the
+/// request.
+const TENANT_UNKNOWN_DETAIL: &str = "no such tenant here";
+
+/// The discovery paths whose tenant comes after the well-known part (RFC 8414 §3.1,
+/// RFC 9728 §3.1, and AuthZEN's PDP metadata the same way).
+const WELL_KNOWN: [&str; 3] = [
+    "/.well-known/authzen-configuration",
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-authorization-server",
+];
+
+/// The answer for a tenant that has no routes here: `404 tenant_unknown`. The same for a name
+/// that is not a tenant name, a tenant that is not registered, a disabled one, one with no
+/// keys, and one whose credential belongs elsewhere.
+pub(crate) fn tenant_unknown() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, TENANT_UNKNOWN, TENANT_UNKNOWN_DETAIL)
+}
+
+/// The tenant segment of `path` and the path the tenant's router serves, when `path` is a
+/// tenant route's: `/t/<segment>/<rest>` is `/<rest>`, and
+/// `/.well-known/<doc>/t/<segment>/<rest>` is `/.well-known/<doc>/<rest>` (without the last
+/// `/` when there is no rest). The segment is as sent, not decoded.
+pub(crate) fn split(path: &str) -> Option<(&str, String)> {
+    let (rest, base) = match path.strip_prefix("/t/") {
+        Some(rest) => (rest, ""),
+        None => WELL_KNOWN.iter().find_map(|w| {
+            path.strip_prefix(w)
+                .and_then(|r| r.strip_prefix("/t/"))
+                .map(|r| (r, *w))
+        })?,
+    };
+    let (segment, after) = rest.split_once('/').unwrap_or((rest, ""));
+    let inner = match (base, after) {
+        ("", a) => format!("/{a}"),
+        (b, "") => b.to_owned(),
+        (b, a) => format!("{b}/{a}"),
+    };
+    Some((segment, inner))
+}
+
+/// Whether `path` is under a tenant's prefix: a request there is the tenant's, never the
+/// default tenant's.
+pub(crate) fn names_a_tenant(path: &str) -> bool {
+    split(path).is_some()
+}
+
+/// The routes of the tenants, for the main router (mounted only with tenancy on; see the
+/// module docs). Each goes to [`dispatch`] with the router of the tenants' handlers.
+pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let inner = handlers(state);
+    let to = |inner: &Router| {
+        let inner = inner.clone();
+        move |State(state): State<Arc<AppState>>, req: Request| {
+            let inner = inner.clone();
+            async move { dispatch(state, inner, req).await }
+        }
+    };
+    Router::new()
+        .route("/t/{tenant}/token", post(to(&inner)))
+        .route("/t/{tenant}/token/renew", post(to(&inner)))
+        .route("/t/{tenant}/access/v1/evaluation", post(to(&inner)))
+        .route("/t/{tenant}/access/v1/evaluations", post(to(&inner)))
+        .route("/t/{tenant}/access/v1/search/action", post(to(&inner)))
+        .route(
+            "/t/{tenant}/approvals/{id}",
+            get(to(&inner)).post(to(&inner)),
+        )
+        .route("/t/{tenant}/.well-known/jwks.json", get(to(&inner)))
+        .route(
+            "/.well-known/authzen-configuration/t/{tenant}",
+            get(to(&inner)),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/t/{tenant}",
+            get(to(&inner)),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/t/{tenant}/mcp/{server}",
+            get(to(&inner)),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/t/{tenant}",
+            get(to(&inner)),
+        )
+        // The catch-all routes ([`CATCH_ALL`], [`CATCH_ALL_REST`]).
+        .route("/t/{tenant}", get(to(&inner)).post(to(&inner)))
+        .route("/t/{tenant}/{*rest}", get(to(&inner)).post(to(&inner)))
+}
+
+/// The router of the tenants' handlers: the default tenant's handlers at their unprefixed
+/// paths, which [`dispatch`] calls with the tenant in the request. Any other path is `404`
+/// with an empty body.
+fn handlers(state: &Arc<AppState>) -> Router {
+    use crate::routes::{approvals, authzen, renew, token, wellknown};
+
+    let mut authzen_routes = Router::new()
+        .route("/access/v1/evaluation", post(authzen::evaluation))
+        .route("/access/v1/evaluations", post(authzen::evaluations))
+        .route("/access/v1/search/action", post(authzen::search_action))
+        .route_layer(axum::middleware::from_fn(authzen::echo_request_id));
+    let mut token_routes = Router::new()
+        .route(
+            "/token",
+            post(token::exchange).layer(axum::middleware::from_fn_with_state(
+                state.limits.clone(),
+                crate::limits::token_peer_limit,
+            )),
+        )
+        .route("/token/renew", post(renew::renew));
+    if state.trace.is_some() {
+        let layer =
+            axum::middleware::from_fn_with_state(state.clone(), crate::telemetry::trace_route);
+        token_routes = token_routes.route_layer(layer.clone());
+        authzen_routes = authzen_routes.route_layer(layer);
+    }
+    Router::new()
+        .route("/.well-known/jwks.json", get(wellknown::jwks))
+        .route(
+            "/.well-known/authzen-configuration",
+            get(wellknown::authzen_configuration),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::discovery::protected_resource_root),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/{server}",
+            get(crate::discovery::protected_resource_server),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::discovery::authorization_server_metadata),
+        )
+        .merge(token_routes)
+        .route(
+            "/approvals/{id}",
+            get(approvals::user_get).post(approvals::user_decide),
+        )
+        .merge(authzen_routes)
+        .with_state(state.clone())
+}
+
+/// A tenant route: resolve the tenant its path names, then serve the request with the
+/// tenant's handlers (see the module docs). `404 tenant_unknown` when the path names no tenant
+/// that has routes here, before anything of the request but its path is read.
+pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Request) -> Response {
+    // Which outer route was hit: a catch-all serves nothing, whatever the inner router knows.
+    let catch_all = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_none_or(|m| matches!(m.as_str(), CATCH_ALL | CATCH_ALL_REST));
+    let Some((segment, path)) = split(req.uri().path()) else {
+        return tenant_unknown().into_response();
+    };
+    let Ok(id) = TenantId::parse(segment) else {
+        return tenant_unknown().into_response();
+    };
+    let Some(tenant) = resolve(&state, &id).await else {
+        return tenant_unknown().into_response();
+    };
+    if catch_all {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let target = match req.uri().query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
+    };
+    let Ok(target) = PathAndQuery::try_from(target) else {
+        return tenant_unknown().into_response();
+    };
+    let mut parts = req.uri().clone().into_parts();
+    parts.path_and_query = Some(target);
+    let Ok(uri) = Uri::from_parts(parts) else {
+        return tenant_unknown().into_response();
+    };
+    *req.uri_mut() = uri;
+    // The tenant's router matches the unprefixed path afresh.
+    req.extensions_mut().remove::<axum::extract::MatchedPath>();
+    req.extensions_mut().insert(RoutedTenant(tenant));
+    match inner.oneshot(req).await {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
+}
+
+/// The state of the tenant `id` for its routes: built at its first request, and again once its
+/// spec or keys entry changed (`crate::tenancy::runtime`). `None` when the tenant has no routes
+/// (not registered, disabled, no keys) or its state could not be built and may not be tried
+/// again yet ([`crate::tenant::TenantRegistry::built`]).
+///
+/// The build runs in a task of its own that holds the tenant's build lock until the result is
+/// kept; this request waits on it. A request that goes away does not cancel it, and the
+/// requests that wait for the lock meanwhile find its result. A panic in the build is a
+/// failed build.
+pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+    let registry = state.tenants();
+    let (spec, keys) = registry.routable(id)?;
+    if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
+        return built;
+    }
+    let building = registry.build_lock(id.as_str()).lock_owned().await;
+    // The reloads as the build begins: a failure is stamped with this count, so a reload
+    // made while it runs is not hidden behind its wait.
+    let reloads = registry.reloads_now();
+    // Built by the request that held the lock, or changed meanwhile.
+    let (spec, keys) = registry.routable(id)?;
+    if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
+        return built;
+    }
+    let app = Arc::clone(state);
+    let name = id.clone();
+    // The task acts as this request was admitted to (`crate::cluster::Scope`), and logs in
+    // its span.
+    let scope = crate::cluster::Scope::current();
+    let span = tracing::Span::current();
+    let task = tokio::spawn(tracing::Instrument::instrument(
+        crate::cluster::scoped(scope, async move {
+            let _building = building;
+            let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
+            let tenant = name.clone();
+            let built = app
+                .blocking(move |a| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        {
+                            a.tenants()
+                                .builds
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            a.tenants().run_build_hook(tenant.as_str());
+                        }
+                        let _ = &tenant;
+                        crate::tenancy::runtime::build(a, &s, &k)
+                    }))
+                })
+                .await;
+            let built = match built {
+                Ok(Ok(t)) => Ok(Arc::new(t)),
+                Ok(Err(e)) => {
+                    app.metrics.tenant_build_failed();
+                    tracing::warn!(
+                        tenant = %name,
+                        error = %format!("{e:#}"),
+                        "the tenant's routes cannot be built: it answers tenant_unknown until a \
+                         retry or a reload builds them"
+                    );
+                    Err(())
+                }
+                Err(_) => {
+                    app.metrics.tenant_build_failed();
+                    tracing::error!(
+                        tenant = %name,
+                        "the build of the tenant's routes panicked: it answers tenant_unknown until \
+                         a retry or a reload builds them"
+                    );
+                    Err(())
+                }
+            };
+            app.tenants()
+                .keep_built(name.as_str(), spec, keys, built.clone(), reloads, app.now());
+            built.ok()
+        }),
+        span,
+    ));
+    task.await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tenant_path_splits_into_its_segment_and_the_unprefixed_path() {
+        let cases = [
+            ("/t/acme/token", Some(("acme", "/token"))),
+            ("/t/acme/token/renew", Some(("acme", "/token/renew"))),
+            ("/t/acme", Some(("acme", "/"))),
+            ("/t/acme/", Some(("acme", "/"))),
+            ("/t//token", Some(("", "/token"))),
+            ("/t/a%2Fb/token", Some(("a%2Fb", "/token"))),
+            ("/t/../token", Some(("..", "/token"))),
+            (
+                "/.well-known/oauth-authorization-server/t/acme",
+                Some(("acme", "/.well-known/oauth-authorization-server")),
+            ),
+            (
+                "/.well-known/oauth-protected-resource/t/acme/mcp/github",
+                Some(("acme", "/.well-known/oauth-protected-resource/mcp/github")),
+            ),
+            (
+                "/.well-known/authzen-configuration/t/acme",
+                Some(("acme", "/.well-known/authzen-configuration")),
+            ),
+            ("/token", None),
+            ("/tenants", None),
+            ("/.well-known/jwks.json", None),
+            ("/.well-known/oauth-authorization-server", None),
+            ("/.well-known/oauth-authorization-serverx/t/acme", None),
+            ("/admin/t/acme", None),
+        ];
+        for (path, want) in cases {
+            let got = split(path);
+            assert_eq!(got.as_ref().map(|(s, p)| (*s, p.as_str())), want, "{path}");
+            assert_eq!(names_a_tenant(path), want.is_some(), "{path}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "routes_tests.rs"]
+mod routes_tests;
