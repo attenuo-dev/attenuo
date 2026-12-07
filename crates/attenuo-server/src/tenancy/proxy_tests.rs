@@ -811,6 +811,170 @@ async fn ext_authz_of_one_tenant_decides_for_that_tenant_only() {
     );
 }
 
+/// The DPoP replay part of a proof is its tenant's, whatever URL the proof names: `alpha`'s
+/// gateway entry names a `dpop_url` outside the public URL (the default tenant's place) or under
+/// `/t/beta/`, and `alpha` filling its part (`dpop_replay_capacity = 2`) through its gateway
+/// route refuses no proof of the default tenant or of `beta`.
+#[tokio::test]
+async fn a_full_dpop_replay_part_of_one_tenant_refuses_no_other_tenant() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let beta_url = format!("{PUBLIC}/t/beta/mcp/github");
+    for (dpop_url, victim, victim_url) in [
+        (
+            "https://gw.example/mcp/s".to_owned(),
+            "default",
+            format!("{PUBLIC}/mcp/github"),
+        ),
+        (beta_url.clone(), "beta", beta_url.clone()),
+    ] {
+        let mut f = fixture_at(&up.url("/mcp"));
+        f.config.proxy.require_listed_tools = false;
+        f.config.token.dpop_replay_capacity = 2;
+        let digest = sha256_hex(&gateway_secret("alpha"));
+        f.edit_tenant("alpha", |t| {
+            format!(
+                "{t}[[ext_authz]]\nserver = \"github\"\nsecret_sha256 = \"{digest}\"\n\
+                 dpop_url = \"{dpop_url}\"\n"
+            )
+        });
+        let (app, state) = f.server();
+        let alpha = tenant(&state, "alpha").await;
+        let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+        let cnf = || Some(attenuo_token::dpop::Confirmation::jkt(key.thumbprint()));
+        let (a, _) = mint_bound_root(&state, &alpha, cnf());
+        let secret = gateway_secret("alpha");
+        let gateway = |n: usize| {
+            let proof = key.proof("POST", &dpop_url, Some(&a), state.now());
+            let (app, auth, secret) = (app.clone(), format!("DPoP {a}"), secret.clone());
+            async move {
+                let headers = [
+                    ("authorization", auth.as_str()),
+                    ("dpop", proof.as_str()),
+                    ("x-attenuo-gateway-secret", secret.as_str()),
+                    ("x-envoy-auth-partial-body", "false"),
+                ];
+                let r = mcp(
+                    &app,
+                    "POST",
+                    "/t/alpha/ext-authz/v1/mcp/github",
+                    None,
+                    None,
+                    &headers,
+                    Some(call("read_file")),
+                )
+                .await;
+                (n, r)
+            }
+        };
+        for n in 0..2 {
+            let (n, r) = gateway(n).await;
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{dpop_url} proof {n}: {:?}",
+                r.body
+            );
+        }
+        // `alpha`'s part is full: its own next proof is refused.
+        let (_, r) = gateway(2).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{dpop_url}: {:?}",
+            r.body
+        );
+        // The other tenant's proof, at its own MCP route, is not.
+        let other = tenant(&state, victim).await;
+        let (v, _) = mint_bound_root(&state, &other, cnf());
+        let proof = key.proof("POST", &victim_url, Some(&v), state.now());
+        let auth = format!("DPoP {v}");
+        let path = victim_url.strip_prefix(PUBLIC).unwrap();
+        let headers = [("authorization", auth.as_str()), ("dpop", proof.as_str())];
+        let r = mcp(&app, "POST", path, None, None, &headers, Some(initialize())).await;
+        assert_eq!(r.status, StatusCode::OK, "{dpop_url}: {:?}", r.body);
+    }
+}
+
+/// A tenants reload drops the rate tables of a tenant it disables or removes at once, and its
+/// DPoP replay part once none of its proofs is live; it keeps those of a tenant it rebuilds (a
+/// changed file) and of the default tenant.
+#[tokio::test]
+async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer_served() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.token.dpop_max_age_seconds = 60;
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let initialize_at = |name: &'static str| {
+        let (app, state, key) = (app.clone(), Arc::clone(&state), &key);
+        async move {
+            let t = tenant(&state, name).await;
+            let cnf = attenuo_token::dpop::Confirmation::jkt(key.thumbprint());
+            let (token, _) = mint_bound_root(&state, &t, Some(cnf));
+            let path = if name == "default" {
+                "/mcp/github".to_owned()
+            } else {
+                format!("/t/{name}/mcp/github")
+            };
+            let proof = key.proof(
+                "POST",
+                &format!("{PUBLIC}{path}"),
+                Some(&token),
+                state.now(),
+            );
+            let auth = format!("DPoP {token}");
+            let headers = [("authorization", auth.as_str()), ("dpop", proof.as_str())];
+            let r = mcp(
+                &app,
+                "POST",
+                &path,
+                None,
+                None,
+                &headers,
+                Some(initialize()),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{name}: {:?}", r.body);
+        }
+    };
+    for name in ["default", "alpha", "beta"] {
+        initialize_at(name).await;
+    }
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let default = attenuo_core::tenant::DEFAULT_TENANT;
+    assert_eq!(
+        state.limits.tenants_with_tables(),
+        names(&["alpha", "beta"])
+    );
+    assert_eq!(
+        state.dpop.replay_parts(),
+        names(&["alpha", "beta", default])
+    );
+    // `alpha` rebuilt (a changed file), `beta` disabled: `beta`'s tables go at once, its part
+    // once its proof has expired (the next proof checked after that).
+    f.edit_tenant("alpha", |t| format!("display_name = \"Alpha\"\n{t}"));
+    f.edit_tenant("beta", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    assert_eq!(state.limits.tenants_with_tables(), names(&["alpha"]));
+    assert_eq!(
+        state.dpop.replay_parts(),
+        names(&["alpha", "beta", default])
+    );
+    clock.advance(std::time::Duration::from_secs(120));
+    initialize_at("alpha").await;
+    assert_eq!(state.limits.tenants_with_tables(), names(&["alpha"]));
+    assert_eq!(state.dpop.replay_parts(), names(&["alpha", default]));
+    // `alpha` removed, its proof expired: both go at the reload.
+    clock.advance(std::time::Duration::from_secs(120));
+    std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
+    reload(&state).await;
+    assert!(state.limits.tenants_with_tables().is_empty());
+    assert_eq!(state.dpop.replay_parts(), names(&[default]));
+}
+
 /// The keys of a fake IdP on loopback, and the ID tokens it signs.
 struct FakeIdp {
     _server: Spawned,
@@ -1410,11 +1574,12 @@ async fn a_request_past_the_in_force_check_is_not_decided_on_the_old_state() {
     let call = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/site"}));
     let ctx = attenuo_proxy::CallContext::default();
     let authorizer = |in_force: bool| {
-        crate::authz::ServerAuthorizer::new(alpha.keys.clone(), alpha.pipeline.clone()).for_tenant(
-            &alpha,
-            Arc::new(move || in_force),
-            state.limits.tables_of(alpha.id()),
+        crate::authz::ServerAuthorizer::new(
+            alpha.keys.clone(),
+            alpha.pipeline.clone(),
+            alpha.id().clone(),
         )
+        .for_tenant(&alpha, Arc::new(move || in_force))
     };
     let live = authorizer(true);
     let allowed = live.authorize_with(&chain, &call, &ctx, now).await;
@@ -1562,12 +1727,12 @@ async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
     let chain = alpha.keys().verifier.verify(&token, now).unwrap().chain;
     let call = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/site"}));
     let ctx = attenuo_proxy::CallContext::default();
-    let authorizer =
-        crate::authz::ServerAuthorizer::new(alpha.keys.clone(), alpha.pipeline.clone()).for_tenant(
-            &alpha,
-            Arc::new(|| false),
-            state.limits.tables_of(alpha.id()),
-        );
+    let authorizer = crate::authz::ServerAuthorizer::new(
+        alpha.keys.clone(),
+        alpha.pipeline.clone(),
+        alpha.id().clone(),
+    )
+    .for_tenant(&alpha, Arc::new(|| false));
     let default_chain = |s: &Arc<AppState>| {
         attenuo_audit::AuditSink::range(s.tenants().default_tenant().stores.audit.as_ref(), 1, 1000)
             .unwrap()

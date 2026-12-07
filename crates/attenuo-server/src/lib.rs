@@ -614,12 +614,16 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
 
     let authorizer = Arc::new(
-        ServerAuthorizer::new(tenant.keys.clone(), tenant.pipeline.clone())
-            .with_dpop(state.dpop.clone())
-            .with_trace(state.trace.clone())
-            .with_limits(state.limits.clone())
-            .with_clients(tenant.clone())
-            .with_leadership(state.leadership.clone()),
+        ServerAuthorizer::new(
+            tenant.keys.clone(),
+            tenant.pipeline.clone(),
+            tenant.id().clone(),
+        )
+        .with_dpop(state.dpop.clone())
+        .with_trace(state.trace.clone())
+        .with_limits(state.limits.clone(), state.limits.tables_of(tenant.id()))
+        .with_clients(tenant.clone())
+        .with_leadership(state.leadership.clone()),
     );
     let proxy = attenuo_proxy::router_with_clock(
         // Validated in `AppState::from_config`.

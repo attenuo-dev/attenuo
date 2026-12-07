@@ -113,17 +113,16 @@ fn mount_checked(
         .with_resource_binding(tenant.resource_indicators.binding().clone())
         .with_credentials(tenant.upstream_credentials.clone())
         .with_upstream_client(attenuo_proxy::UpstreamClient::new(client));
-    let authorizer =
-        crate::authz::ServerAuthorizer::new(tenant.keys.clone(), tenant.pipeline.clone())
-            .with_dpop(state.dpop.clone())
-            .with_trace(state.trace.clone())
-            .with_limits(state.limits.clone())
-            .with_leadership(state.leadership.clone())
-            .for_tenant(
-                tenant,
-                in_force(app, tenant),
-                state.limits.tables_of(tenant.id()),
-            );
+    let authorizer = crate::authz::ServerAuthorizer::new(
+        tenant.keys.clone(),
+        tenant.pipeline.clone(),
+        tenant.id().clone(),
+    )
+    .with_dpop(state.dpop.clone())
+    .with_trace(state.trace.clone())
+    .with_limits(state.limits.clone(), state.limits.tables_of(tenant.id()))
+    .with_leadership(state.leadership.clone())
+    .for_tenant(tenant, in_force(app, tenant));
     let router =
         attenuo_proxy::router_with_clock(config, Arc::new(authorizer), state.clock.clone())
             // As on the default tenant's proxy: the request's client certificate as its

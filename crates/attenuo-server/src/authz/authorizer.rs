@@ -30,10 +30,12 @@ pub struct ServerAuthorizer {
     pub(super) verified: VerifiedTokens,
     dpop: Option<Arc<crate::dpop::Dpop>>,
     trace: Option<Arc<crate::telemetry::ServerTrace>>,
-    limits: Option<Arc<crate::limits::Limits>>,
-    /// The rate tables [`Self::limits`] counts in: the tenant's own ([`Self::for_tenant`]).
-    /// `None`: the default tenant's.
-    rate_tables: Option<Arc<crate::limits::RateTables>>,
+    /// The limits, with the rate tables of this authorizer's tenant they count in
+    /// ([`Self::with_limits`]). `None`: nothing is counted.
+    limits: Option<(Arc<crate::limits::Limits>, Arc<crate::limits::RateTables>)>,
+    /// The tenant this authorizer decides for: the part of the DPoP replay cache its proofs
+    /// are kept in. Given at construction, never derived from a URL.
+    tenant: attenuo_core::TenantId,
     /// The tenant, for the `[[agents]]` in force: the revocation check of a token bound to a
     /// certificate (`crate::cert_binding::check_revocation`).
     clients: Option<TenantOf>,
@@ -55,9 +57,13 @@ pub struct ServerAuthorizer {
 impl ServerAuthorizer {
     /// An authorizer that verifies tokens with `verifier` (a [`attenuo_token::Verifier`], or
     /// the server's [`crate::issuer_keys::SharedKeys`], which a key reload swaps) and decides
-    /// with `pipeline`. DPoP is not checked until [`Self::with_dpop`], so a bound token is
-    /// refused until then.
-    pub fn new(verifier: impl Into<VerifierSource>, pipeline: Arc<Pipeline>) -> Self {
+    /// with `pipeline`, for `tenant` (the default tenant for the default proxy). DPoP is not
+    /// checked until [`Self::with_dpop`], so a bound token is refused until then.
+    pub fn new(
+        verifier: impl Into<VerifierSource>,
+        pipeline: Arc<Pipeline>,
+        tenant: attenuo_core::TenantId,
+    ) -> Self {
         Self {
             verifier: verifier.into(),
             pipeline,
@@ -65,7 +71,7 @@ impl ServerAuthorizer {
             dpop: None,
             trace: None,
             limits: None,
-            rate_tables: None,
+            tenant,
             clients: None,
             route_prefix: String::new(),
             in_force: None,
@@ -77,20 +83,21 @@ impl ServerAuthorizer {
     /// `tenant` for the revocation check, held weakly (the tenant's state holds the proxy
     /// that holds this authorizer, so a strong one would keep every old state alive); DPoP
     /// proofs checked against the URLs under its prefix; and every request and lease check
-    /// refused once `in_force` says the state is no longer the one the tenant is served from;
-    /// and its requests counted in `rate_tables`, the tenant's own
-    /// ([`crate::limits::Limits::tables_of`]), so a tenant that fills its table refuses no
-    /// other tenant. A revocation check after the state is gone fails closed.
+    /// refused once `in_force` says the state is no longer the one the tenant is served from.
+    /// A revocation check after the state is gone fails closed.
     pub(crate) fn for_tenant(
         mut self,
         tenant: &Arc<crate::tenant::TenantState>,
         in_force: InForceCheck,
-        rate_tables: Arc<crate::limits::RateTables>,
     ) -> Self {
+        debug_assert_eq!(
+            tenant.id(),
+            &self.tenant,
+            "an authorizer for another tenant"
+        );
         self.route_prefix = tenant.route_prefix().to_owned();
         self.clients = Some(TenantOf::Weak(Arc::downgrade(tenant)));
         self.in_force = Some(in_force);
-        self.rate_tables = Some(rate_tables);
         self
     }
 
@@ -121,9 +128,15 @@ impl ServerAuthorizer {
     }
 
     /// Count each authenticated request against `[limits] mcp_requests_per_minute` of its run
-    /// ([`crate::limits`]). Without this nothing is counted.
-    pub(crate) fn with_limits(mut self, limits: Arc<crate::limits::Limits>) -> Self {
-        self.limits = Some(limits);
+    /// ([`crate::limits`]) in `tables`, the rate tables of this authorizer's tenant
+    /// ([`crate::limits::Limits::tables_of`]), so a tenant that fills its table refuses no
+    /// other tenant. Without this nothing is counted.
+    pub(crate) fn with_limits(
+        mut self,
+        limits: Arc<crate::limits::Limits>,
+        tables: Arc<crate::limits::RateTables>,
+    ) -> Self {
+        self.limits = Some((limits, tables));
         self
     }
 
@@ -391,6 +404,7 @@ impl Authorizer for ServerAuthorizer {
                         cert: req.client_cert.as_ref(),
                         method: req.method,
                         url: &url,
+                        tenant: &self.tenant,
                     },
                     now,
                 )?
@@ -435,14 +449,10 @@ impl Authorizer for ServerAuthorizer {
         // cache hit after the first request), before any lease lookup, decision, audit append
         // or upstream call. Counted only once the token and its DPoP proof verified, so a
         // caller without the token's key cannot use up a run's requests.
-        if let Some(limits) = &self.limits {
+        if let Some((limits, tables)) = &self.limits {
             if let Some(run) = v.claims.chain.hops.first().map(|h| h.lease.0.as_str()) {
-                let tables = match &self.rate_tables {
-                    Some(t) => Arc::clone(t),
-                    None => limits.default_tables(),
-                };
                 limits
-                    .admit_mcp(&tables, run)
+                    .admit_mcp(tables, run)
                     .map_err(AuthError::RateLimited)?;
             }
         }

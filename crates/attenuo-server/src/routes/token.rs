@@ -580,6 +580,7 @@ fn exchange_sync(
             issuing: issuing.as_ref(),
             cert: cert.map(ClientCertificate::sha256),
             url: &state.dpop.expected_url_for(headers, &tenant.path("/token")),
+            tenant: tenant.id(),
         },
         now,
     )?;

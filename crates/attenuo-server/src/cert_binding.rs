@@ -247,6 +247,9 @@ pub(crate) struct Presented<'a> {
     pub(crate) method: &'a str,
     /// The request's URL, for a DPoP proof's `htu`.
     pub(crate) url: &'a str,
+    /// The tenant whose route the request was sent to: the part of the DPoP replay cache the
+    /// proof is kept in. Never derived from `url`.
+    pub(crate) tenant: &'a attenuo_core::TenantId,
 }
 
 /// Check the binding of a presented token (the MCP proxy's bearer, `POST /token/renew`, the
@@ -270,7 +273,8 @@ pub(crate) fn check_presented(
         check_cert(bound, p.cert)?;
         return Ok(Binding::Cert);
     }
-    let dpop_bound = dpop.check_presented(p.cnf, p.token, p.proof, p.method, p.url, now)?;
+    let dpop_bound =
+        dpop.check_presented(p.cnf, p.token, p.proof, p.method, p.url, p.tenant, now)?;
     Ok(if dpop_bound {
         Binding::Dpop
     } else {
@@ -358,6 +362,7 @@ pub(crate) fn bind_root(
     cert: Option<&ClientCertificate>,
     header: Option<&str>,
     url: &str,
+    tenant: &attenuo_core::TenantId,
     now: OffsetDateTime,
 ) -> Result<Option<Confirmation>, BindingFailure> {
     if let Some(cert) = cert {
@@ -366,7 +371,7 @@ pub(crate) fn bind_root(
         }
         return Ok(Some(Confirmation::x5t_s256(cert.x5t_s256())));
     }
-    Ok(dpop.bind_new(header, "POST", url, now)?)
+    Ok(dpop.bind_new(header, "POST", url, tenant, now)?)
 }
 
 /// The latest expiry a new token with `cnf` may have at `now`: for a token bound to a
@@ -443,6 +448,8 @@ pub(crate) struct ExchangeBinding<'a> {
     pub(crate) cert: Option<&'a [u8; 32]>,
     /// The `/token` URL a DPoP proof names.
     pub(crate) url: &'a str,
+    /// The tenant whose token route the request was sent to (see [`Presented::tenant`]).
+    pub(crate) tenant: &'a attenuo_core::TenantId,
 }
 
 /// The binding of an exchange's child (see the module docs):
@@ -478,9 +485,10 @@ pub(crate) fn bind_exchange(
             x.header,
             x.subject_proof,
             x.url,
+            x.tenant,
             now,
         )?),
-        None => bind_root(dpop, x.issuing, x.header, x.url, now),
+        None => bind_root(dpop, x.issuing, x.header, x.url, x.tenant, now),
     }
 }
 

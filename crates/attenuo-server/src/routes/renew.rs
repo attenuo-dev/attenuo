@@ -106,6 +106,7 @@ fn renew_sync(
             url: &state
                 .dpop
                 .expected_url_for(headers, &tenant.path("/token/renew")),
+            tenant: tenant.id(),
         },
         now,
     )?;

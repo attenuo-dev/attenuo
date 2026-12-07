@@ -82,10 +82,11 @@ pub(crate) struct Limits {
     /// The per-run and per-agent tables of the default tenant.
     default_tables: Arc<RateTables>,
     /// The same tables for each other tenant, by name, made at its first request and kept for
-    /// as long as the process runs (a rebuild of the tenant's state does not reset a count).
-    /// One tenant that fills its tables is refused `table_full`; the others are not. The
-    /// names are the operator's tenant directories (a request reaches these tables only once
-    /// its tenant was found), so the map grows with them only.
+    /// as long as the tenant is served (a rebuild of the tenant's state does not reset a
+    /// count; a tenants reload that removes or disables it drops them). One tenant that fills
+    /// its tables is refused `table_full`; the others are not. The names are the operator's
+    /// tenant directories (a request reaches these tables only once its tenant was found), so
+    /// the map grows with them only.
     tenant_tables: Mutex<BTreeMap<String, Arc<RateTables>>>,
     /// What each new set of tables is made with.
     rates: Rates,
@@ -181,13 +182,8 @@ impl Limits {
         }
     }
 
-    /// The default tenant's rate tables.
-    pub(crate) fn default_tables(&self) -> Arc<RateTables> {
-        Arc::clone(&self.default_tables)
-    }
-
     /// The rate tables of `tenant`: the default tenant's own, or another tenant's, the same
-    /// for as long as the process runs.
+    /// for as long as it is served.
     pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Arc<RateTables> {
         if tenant.is_default() {
             return Arc::clone(&self.default_tables);
@@ -201,6 +197,26 @@ impl Limits {
                 .entry(tenant.as_str().to_owned())
                 .or_insert_with(|| Arc::new(self.rates.tables())),
         )
+    }
+
+    /// Drop the tables of each other tenant that `keep` does not name: a tenant removed or
+    /// disabled at a tenants reload. A tenant served again later starts with new tables.
+    pub(crate) fn retain_tenants(&self, keep: &dyn Fn(&str) -> bool) {
+        self.tenant_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|name, _| keep(name));
+    }
+
+    /// The names of the other tenants that have tables.
+    #[cfg(test)]
+    pub(crate) fn tenants_with_tables(&self) -> Vec<String> {
+        self.tenant_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Count one `/mcp/{server}` request of the run `chain_id` in `tables` (its tenant's,

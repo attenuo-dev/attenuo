@@ -356,6 +356,17 @@ impl Changes {
     }
 }
 
+/// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
+/// tenants in force no longer serve (removed or disabled), after that set changed; a replay
+/// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
+/// A tenant still served keeps them, rebuilt or not, so a reload resets no count.
+pub(crate) fn forget_unserved(state: &crate::state::AppState) {
+    let others = state.tenants().others();
+    let served = |name: &str| others.entries.get(name).is_some_and(TenantEntry::enabled);
+    state.limits.retain_tenants(&served);
+    state.dpop.drop_replay_parts_except(&served, state.now());
+}
+
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,
 /// disabled or unchanged); a tenant whose files are refused keeps its old spec, with the
 /// reason; a tenant gone from the directory is removed.

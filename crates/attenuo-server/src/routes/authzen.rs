@@ -1179,6 +1179,7 @@ fn bearer_auth(
             cert: cert.map(ClientCertificate::sha256),
             method: "POST",
             url: &state.dpop.expected_url_for(headers, &tenant.path(path)),
+            tenant: tenant.id(),
         },
         now,
     )?;

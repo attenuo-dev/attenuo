@@ -64,11 +64,16 @@
 //! holds `[token] dpop_replay_capacity` live entries, new proofs are refused with 503
 //! `temporarily_unavailable` (`dpop_replay_cache_full`): fail closed, as the credential replay
 //! cache does (`crate::replay`). With tenancy on, the cache has one part per tenant, each
-//! holding up to that many entries: a proof is kept in the part of the tenant its URL names
-//! (`/t/{tenant}/...`, the default tenant's otherwise), so one tenant that fills its part
-//! refuses no other tenant's proofs. Replay detection is the same as with one table: a proof
-//! is accepted only for the URL its `htu` names, and that URL names one tenant, so a proof can
-//! only ever be used, and used again, in the part of that tenant.
+//! holding up to that many entries: a proof is kept in the part of the tenant whose route
+//! received it, which the caller passes (never a URL, since an `[[ext_authz]] dpop_url` is
+//! written by the tenant and could name another tenant's routes or none), so one tenant that
+//! fills its part refuses no other tenant's proofs. Replay detection is the same as with one
+//! table: a proof can be accepted only at the routes of one tenant. A proof with a token
+//! carries `ath`, the token's hash, and the token verifies only at its own tenant's routes; a
+//! proof without one (hop 0, the dev root mint, an exchange's new key) names in its `htu` a
+//! URL the server builds under the tenant's own prefix. So a proof used at one tenant's routes
+//! is never accepted at another's, and needs no entry there. A tenants reload that removes or
+//! disables a tenant drops its part.
 //!
 //! Unlike the credential markers, proof `jti`s are not written to the database. A proof is
 //! checked on every proxied call with a bound token, so persisting them would put a write,
@@ -612,7 +617,8 @@ impl Dpop {
     }
 
     /// Verify `proof` for a request (`method`, `url`), with `ath` checked when `access_token`
-    /// is given, and use its `jti` once.
+    /// is given, and use its `jti` once in the replay cache's part of `tenant`, the tenant whose
+    /// route the request was sent to (never taken from the URL).
     ///
     /// # Errors
     ///
@@ -628,10 +634,11 @@ impl Dpop {
         method: &str,
         url: &str,
         access_token: Option<&str>,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<VerifiedProof, DpopFailure> {
         let verified = self.check(proof, method, url, access_token, now)?;
-        self.use_once(&[&verified], url, now)?;
+        self.use_once(&[&verified], tenant, now)?;
         Ok(verified)
     }
 
@@ -711,12 +718,13 @@ impl Dpop {
     /// accepted, so it is where the marker must cover `now`: a proof accepted at `now` has
     /// `iat <= now + future_skew`, which the stored marker then covers for the next process.
     ///
-    /// The `jti`s are kept in the replay cache's part of the tenant `url` names
-    /// ([`Dpop::replay_part`]), the URL every one of `proofs` was checked against.
+    /// The `jti`s are kept in the replay cache's part of `tenant`, the tenant whose route the
+    /// request was sent to. It is given by the caller, never read from a URL: a URL can be
+    /// one a tenant wrote (an `[[ext_authz]] dpop_url`), which could name another tenant.
     fn use_once(
         &self,
         proofs: &[&VerifiedProof],
-        url: &str,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<(), DpopFailure> {
         self.admits(now)?;
@@ -724,28 +732,26 @@ impl Dpop {
             .iter()
             .map(|p| (p.replay_key(), p.replay_until(self.max_age)))
             .collect();
-        self.replay.use_all_once(
-            Self::replay_part(self.public_url.as_deref(), url),
-            &keys,
-            now.unix_timestamp(),
-        )
+        self.replay
+            .use_all_once(tenant.as_str(), &keys, now.unix_timestamp())
     }
 
-    /// The part of the replay cache a proof checked against `url` is kept in: the tenant
-    /// segment of a `/t/{tenant}/...` path, or `""` (the default tenant) for any other path.
-    /// `url` is the server's own expected URL ([`Dpop::expected_url`]), never the proof's: a
-    /// URL that does not start with `public_url` counts as the default tenant's.
-    fn replay_part<'u>(public_url: Option<&str>, url: &'u str) -> &'u str {
-        let path = match public_url {
-            Some(base) => url.strip_prefix(base).unwrap_or(""),
-            None => url
-                .split_once("://")
-                .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
-                .unwrap_or(""),
-        };
-        path.strip_prefix("/t/")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or("")
+    /// Drop the replay-cache parts of every tenant but the default and those in `keep` (a
+    /// tenants reload that removed or disabled a tenant), each once none of its entries is
+    /// live at `now` or later: a tenant served again within the window keeps its entries, so
+    /// a replay of a proof it accepted before is still refused.
+    pub(crate) fn drop_replay_parts_except(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+        now: OffsetDateTime,
+    ) {
+        self.replay.retain_parts(keep, now.unix_timestamp());
+    }
+
+    /// The tenants with a part in the replay cache, sorted.
+    #[cfg(test)]
+    pub(crate) fn replay_parts(&self) -> Vec<String> {
+        self.replay.parts()
     }
 
     /// A presented token (proxy bearer, renewal, AuthZEN bearer): when it is bound
@@ -759,6 +765,7 @@ impl Dpop {
     /// "required"`; [`DpopFailure::Invalid`] for a proof that fails [`verify`](Self::verify)'s
     /// checks or is by another key than the token's; and the nonce and replay-cache failures of
     /// [`verify`](Self::verify).
+    #[allow(clippy::too_many_arguments)]
     pub fn check_presented(
         &self,
         cnf: Option<&Confirmation>,
@@ -766,6 +773,7 @@ impl Dpop {
         proof: Option<&str>,
         method: &str,
         url: &str,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<bool, DpopFailure> {
         let Some(cnf) = cnf else {
@@ -793,7 +801,7 @@ impl Dpop {
             // proofs only with keys of its own, must not be able to fill the cache (SR-41).
             return Err(DpopError::KeyMismatch.into());
         }
-        self.use_once(&[&verified], url, now)?;
+        self.use_once(&[&verified], tenant, now)?;
         Ok(true)
     }
 
@@ -810,6 +818,7 @@ impl Dpop {
         proof: Option<&str>,
         method: &str,
         url: &str,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<Option<Confirmation>, DpopFailure> {
         match (self.mode, proof) {
@@ -819,7 +828,7 @@ impl Dpop {
             )),
             (DpopMode::Optional, None) => Ok(None),
             (_, Some(p)) => {
-                let v = self.verify(p, method, url, None, now)?;
+                let v = self.verify(p, method, url, None, tenant, now)?;
                 Ok(Some(Confirmation::jkt(v.jkt)))
             }
         }
@@ -890,10 +899,11 @@ impl Dpop {
         header: Option<&str>,
         subject_proof: Option<&str>,
         url: &str,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<Option<Confirmation>, DpopFailure> {
         let Some(parent) = parent_cnf else {
-            return self.bind_new(header, "POST", url, now);
+            return self.bind_new(header, "POST", url, tenant, now);
         };
         // A certificate-bound parent has its own rule (`crate::cert_binding::bind_exchange`),
         // which does not call this for it.
@@ -915,7 +925,7 @@ impl Dpop {
             if !child.covers(subject_token) {
                 return Err(DpopError::AthMismatch.into());
             }
-            self.use_once(&[&child], url, now)?;
+            self.use_once(&[&child], tenant, now)?;
         } else {
             // A new key for the child: the parent's holder signs off with its own proof, which
             // names the child's key and agent (SR-40), so it cannot be used for another key or
@@ -937,7 +947,7 @@ impl Dpop {
             {
                 return Err(DpopError::SignOffMismatch.into());
             }
-            self.use_once(&[&child, &parent_proof], url, now)?;
+            self.use_once(&[&child, &parent_proof], tenant, now)?;
         }
         Ok(Some(Confirmation::jkt(child.jkt)))
     }
@@ -1039,14 +1049,25 @@ pub fn header_proof(headers: &HeaderMap) -> Result<Option<&str>, DpopFailure> {
 /// time, without scanning. An entry may outlive its expiry by up to one bucket width, which
 /// only makes the cache stricter. Full of live entries, it refuses (fail closed).
 ///
-/// One part per tenant, by the tenant's name (`""` for the default tenant), each with
-/// `capacity` entries of its own: a part is made at a tenant's first proof, only for a tenant
-/// whose routes were found (any other `/t/{segment}/` is answered `404 tenant_unknown` before a
-/// proof is read), so the parts grow with the tenants only.
+/// One part per tenant, by the tenant's name, each with `capacity` entries of its own: a part
+/// is made at a tenant's first proof, only for a tenant whose routes were found (any other
+/// `/t/{segment}/` is answered `404 tenant_unknown` before a proof is read). When a tenants
+/// reload removes or disables a tenant, its part is dropped once none of its entries is live
+/// (at once when none is), so the parts follow the tenants served and a tenant served again
+/// within the window still refuses a replay of its earlier proofs.
 struct ProofReplayCache {
-    inner: Mutex<HashMap<String, Buckets>>,
+    inner: Mutex<Parts>,
     capacity: usize,
     width: i64,
+}
+
+#[derive(Default)]
+struct Parts {
+    /// By tenant name.
+    by_tenant: HashMap<String, Buckets>,
+    /// The tenants no longer served whose part still holds live entries: each is dropped at
+    /// the first use of the cache after its last entry expired.
+    leaving: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -1055,10 +1076,46 @@ struct Buckets {
     len: usize,
 }
 
+impl Buckets {
+    /// Drop every bucket whose entries have all expired at `now`.
+    fn expire(&mut self, now: i64) {
+        while let Some((&end, _)) = self.by_end.first_key_value() {
+            if end > now {
+                break;
+            }
+            if let Some(set) = self.by_end.remove(&end) {
+                self.len -= set.len();
+            }
+        }
+    }
+}
+
+impl Parts {
+    /// Drop the part of each tenant in `leaving` other than `served` whose entries have all
+    /// expired at `now`; `served` is served again and leaves the list.
+    fn drop_expired_leaving(&mut self, served: Option<&str>, now: i64) {
+        if let Some(name) = served {
+            self.leaving.remove(name);
+        }
+        let by_tenant = &mut self.by_tenant;
+        self.leaving.retain(|name| {
+            let Some(b) = by_tenant.get_mut(name) else {
+                return false;
+            };
+            b.expire(now);
+            if b.len == 0 {
+                by_tenant.remove(name);
+                return false;
+            }
+            true
+        });
+    }
+}
+
 impl ProofReplayCache {
     fn new(capacity: usize, window_seconds: i64) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Parts::default()),
             capacity: capacity.max(1),
             width: (window_seconds / 4).max(1),
         }
@@ -1066,7 +1123,7 @@ impl ProofReplayCache {
 
     #[cfg(test)]
     fn use_once(&self, key: &str, until: i64, now: i64) -> Result<(), DpopFailure> {
-        self.use_all_once("", &[(key.to_owned(), until)], now)
+        self.use_all_once("default", &[(key.to_owned(), until)], now)
     }
 
     /// Record every `(key, until)` as used in the part `part`, or none: a key already used
@@ -1080,16 +1137,11 @@ impl ProofReplayCache {
     ) -> Result<(), DpopFailure> {
         let digests: Vec<[u8; 16]> = keys.iter().map(|(k, _)| key_digest(k)).collect();
         let mut parts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let b = parts.entry(part.to_owned()).or_default();
-        // Drop every bucket whose entries have all expired.
-        while let Some((&end, _)) = b.by_end.first_key_value() {
-            if end > now {
-                break;
-            }
-            if let Some(set) = b.by_end.remove(&end) {
-                b.len -= set.len();
-            }
+        if !parts.leaving.is_empty() {
+            parts.drop_expired_leaving(Some(part), now);
         }
+        let b = parts.by_tenant.entry(part.to_owned()).or_default();
+        b.expire(now);
         for (i, digest) in digests.iter().enumerate() {
             if digests[..i].contains(digest) || b.by_end.values().any(|set| set.contains(digest)) {
                 return Err(DpopError::Replayed.into());
@@ -1098,7 +1150,7 @@ impl ProofReplayCache {
         if b.len.saturating_add(digests.len()) > self.capacity {
             tracing::error!(
                 capacity = self.capacity,
-                tenant = if part.is_empty() { "default" } else { part },
+                tenant = part,
                 "DPoP replay cache full of live proofs; refusing"
             );
             return Err(DpopFailure::Unavailable);
@@ -1112,11 +1164,40 @@ impl ProofReplayCache {
         Ok(())
     }
 
+    /// The default tenant's part and the parts `keep` names are kept; each other part is
+    /// dropped once none of its entries is live at `now` or later.
+    fn retain_parts(&self, keep: &dyn Fn(&str) -> bool, now: i64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let parts = &mut *guard;
+        parts.leaving = parts
+            .by_tenant
+            .keys()
+            .filter(|name| name.as_str() != attenuo_core::tenant::DEFAULT_TENANT && !keep(name))
+            .cloned()
+            .collect();
+        parts.drop_expired_leaving(None, now);
+    }
+
+    #[cfg(test)]
+    fn parts(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_tenant
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_tenant
             .values()
             .map(|b| b.len)
             .sum()
@@ -1164,37 +1245,34 @@ mod tests {
         assert_eq!(url, "http://127.0.0.1:8080/token");
         let proof = key.proof("POST", &url, None, now);
         assert!(d
-            .bind_new(Some(&proof), "POST", &url, now)
+            .bind_new(Some(&proof), "POST", &url, &dt(), now)
             .unwrap()
             .is_some());
         assert!(matches!(
-            d.bind_new(Some(&proof), "POST", &url, now),
+            d.bind_new(Some(&proof), "POST", &url, &dt(), now),
             Err(DpopFailure::Invalid(_))
         ));
     }
 
-    /// The part of the replay cache a URL's proofs are kept in: the tenant of a `/t/{tenant}/`
-    /// path, the default tenant's (`""`) for any other, with or without a public URL.
-    #[test]
-    fn a_proof_is_kept_in_the_part_of_the_tenant_its_url_names() {
-        let base = Some("https://ob.example");
-        for (public, url, part) in [
-            (base, "https://ob.example/t/alpha/mcp/github", "alpha"),
-            (base, "https://ob.example/t/beta/token", "beta"),
-            (base, "https://ob.example/mcp/github", ""),
-            (base, "https://ob.example/token", ""),
-            (base, "https://other.example/t/alpha/token", ""),
-            (None, "http://127.0.0.1:8080/t/alpha/token", "alpha"),
-            (None, "http://localhost/token", ""),
-            (None, "http://localhost", ""),
-        ] {
-            assert_eq!(Dpop::replay_part(public, url), part, "{url}");
-        }
+    /// The default tenant.
+    fn dt() -> attenuo_core::TenantId {
+        attenuo_core::TenantId::default_tenant()
+    }
+
+    /// The tenants `alpha` and `beta` and the default tenant.
+    fn tenants() -> [attenuo_core::TenantId; 3] {
+        [
+            attenuo_core::TenantId::parse("alpha").unwrap(),
+            attenuo_core::TenantId::parse("beta").unwrap(),
+            attenuo_core::TenantId::default_tenant(),
+        ]
     }
 
     /// One tenant that fills its part of the replay cache refuses its own new proofs only:
-    /// another tenant's and the default tenant's are accepted. A replay is refused as before,
-    /// in its own part, and at another tenant's URL (its `htu` names its own).
+    /// another tenant's and the default tenant's are accepted. The part is the one the caller
+    /// names, whatever the URL: proofs checked against a URL under another tenant's prefix, or
+    /// outside `public_url`, still fill only the caller's part. A replay is refused in its own
+    /// part.
     #[test]
     fn a_full_replay_part_of_one_tenant_refuses_no_other_tenant() {
         let d = Dpop::new(
@@ -1203,42 +1281,86 @@ mod tests {
             2,
             Some("https://ob.example".into()),
         );
+        let [alpha, beta, default] = tenants();
         let key = DpopKey::generate().unwrap();
         let now = t(1_000_000);
-        let alpha = d.expected_url(None, "/t/alpha/token");
-        let beta = d.expected_url(None, "/t/beta/token");
-        let default = d.expected_url(None, "/token");
-        let first = key.proof("POST", &alpha, None, now);
-        d.bind_new(Some(&first), "POST", &alpha, now).unwrap();
+        // URLs alpha's own file could name: beta's prefix, and one outside the public URL.
+        let urls = [
+            d.expected_url(None, "/t/beta/ext-authz/v1/mcp/s"),
+            "https://gw.example/mcp/s".to_owned(),
+        ];
+        let first = key.proof("POST", &urls[0], None, now);
+        d.bind_new(Some(&first), "POST", &urls[0], &alpha, now)
+            .unwrap();
         d.bind_new(
-            Some(&key.proof("POST", &alpha, None, now)),
+            Some(&key.proof("POST", &urls[1], None, now)),
             "POST",
+            &urls[1],
             &alpha,
             now,
         )
         .unwrap();
         assert!(matches!(
             d.bind_new(
-                Some(&key.proof("POST", &alpha, None, now)),
+                Some(&key.proof("POST", &urls[1], None, now)),
                 "POST",
+                &urls[1],
                 &alpha,
                 now
             ),
             Err(DpopFailure::Unavailable)
         ));
-        for url in [&beta, &default] {
-            d.bind_new(Some(&key.proof("POST", url, None, now)), "POST", url, now)
-                .unwrap();
+        for (tenant, url) in [(&beta, &urls[0]), (&default, &urls[1])] {
+            d.bind_new(
+                Some(&key.proof("POST", url, None, now)),
+                "POST",
+                url,
+                tenant,
+                now,
+            )
+            .unwrap();
         }
         assert!(matches!(
-            d.bind_new(Some(&first), "POST", &alpha, now),
+            d.bind_new(Some(&first), "POST", &urls[0], &alpha, now),
             Err(DpopFailure::Invalid(_))
         ));
+        assert_eq!(d.replay.parts(), ["alpha", "beta", "default"]);
+    }
+
+    /// A tenants reload drops the parts of the tenants it no longer serves, each once none of
+    /// its entries is live, and keeps the default tenant's and the served ones'. A tenant served
+    /// again while its entries are live still refuses a replay of its earlier proof.
+    #[test]
+    fn replay_parts_of_tenants_no_longer_served_are_dropped() {
+        let d = Dpop::new(DpopMode::Optional, 300, 10, None);
+        let key = DpopKey::generate().unwrap();
+        let now = t(1_000_000);
+        let url = d.expected_url(None, "/token");
+        let [alpha, beta, default] = tenants();
+        let mut first = None;
+        for tenant in [&alpha, &beta, &default] {
+            let proof = key.proof("POST", &url, None, now);
+            d.bind_new(Some(&proof), "POST", &url, tenant, now).unwrap();
+            first.get_or_insert(proof);
+        }
+        let alphas = first.unwrap();
+        // Live entries: nothing is dropped yet, and `alpha`, served again, refuses its replay.
+        d.drop_replay_parts_except(&|name| name == "beta", now);
+        assert_eq!(d.replay.parts(), ["alpha", "beta", "default"]);
         assert!(matches!(
-            d.bind_new(Some(&first), "POST", &beta, now),
+            d.bind_new(Some(&alphas), "POST", &url, &alpha, now),
             Err(DpopFailure::Invalid(_))
         ));
-        assert_eq!(d.replay.len(), 4);
+        // `alpha` not served again: its part goes at the first use after its entries expired.
+        d.drop_replay_parts_except(&|name| name == "beta", now);
+        let later = now + Duration::seconds(300 + 75 + 1);
+        let proof = key.proof("POST", &url, None, later);
+        d.bind_new(Some(&proof), "POST", &url, &default, later)
+            .unwrap();
+        assert_eq!(d.replay.parts(), ["beta", "default"]);
+        // Expired at the reload itself: dropped at once.
+        d.drop_replay_parts_except(&|_| false, later);
+        assert_eq!(d.replay.parts(), ["default"]);
     }
 
     #[test]
@@ -1254,8 +1376,9 @@ mod tests {
         let url = d.expected_url(Some("ignored"), "/token/renew");
         assert_eq!(url, "https://ob.example/token/renew");
         let cnf = Confirmation::jkt(key.thumbprint());
-        let check =
-            |proof: Option<&str>| d.check_presented(Some(&cnf), "tok", proof, "POST", &url, now);
+        let check = |proof: Option<&str>| {
+            d.check_presented(Some(&cnf), "tok", proof, "POST", &url, &dt(), now)
+        };
         assert!(matches!(check(None), Err(DpopFailure::Required(_))));
         let wrong_key = other.proof("POST", &url, Some("tok"), now);
         assert_eq!(check(Some(&wrong_key)), Err(DpopError::KeyMismatch.into()));
@@ -1265,12 +1388,12 @@ mod tests {
         );
         // Unbound tokens pass unless DPoP is required.
         assert_eq!(
-            d.check_presented(None, "tok", None, "POST", &url, now),
+            d.check_presented(None, "tok", None, "POST", &url, &dt(), now),
             Ok(false)
         );
         let strict = Dpop::new(DpopMode::Required, 300, 100, None);
         assert!(matches!(
-            strict.check_presented(None, "tok", None, "POST", &url, now),
+            strict.check_presented(None, "tok", None, "POST", &url, &dt(), now),
             Err(DpopFailure::Required(_))
         ));
     }
@@ -1283,7 +1406,7 @@ mod tests {
         let url = d.expected_url(None, "/token");
         let cnf = Confirmation::jkt(parent.thumbprint());
         let bind = |h: Option<&str>, s: Option<&str>| {
-            d.bind_exchange(Some(&cnf), "sub", "coder", h, s, &url, now)
+            d.bind_exchange(Some(&cnf), "sub", "coder", h, s, &url, &dt(), now)
         };
         // No proof at all: the child cannot be unbound.
         assert!(matches!(bind(None, None), Err(DpopFailure::Required(_))));
@@ -1337,12 +1460,12 @@ mod tests {
         let off = Dpop::new(DpopMode::Off, 300, 100, None);
         let p = child.proof("POST", &url, None, now);
         assert_eq!(
-            off.bind_exchange(None, "sub", "coder", Some(&p), None, &url, now),
+            off.bind_exchange(None, "sub", "coder", Some(&p), None, &url, &dt(), now),
             Ok(None)
         );
         let strict = Dpop::new(DpopMode::Required, 300, 100, None);
         assert!(matches!(
-            strict.bind_exchange(None, "sub", "coder", None, None, &url, now),
+            strict.bind_exchange(None, "sub", "coder", None, None, &url, &dt(), now),
             Err(DpopFailure::Required(_))
         ));
     }
@@ -1359,14 +1482,14 @@ mod tests {
         for _ in 0..5 {
             let p = thief.proof("POST", &url, Some("tok"), now);
             assert_eq!(
-                d.check_presented(Some(&cnf), "tok", Some(&p), "POST", &url, now),
+                d.check_presented(Some(&cnf), "tok", Some(&p), "POST", &url, &dt(), now),
                 Err(DpopError::KeyMismatch.into())
             );
         }
         assert_eq!(d.replay.len(), 0);
         let p = key.proof("POST", &url, Some("tok"), now);
         assert_eq!(
-            d.check_presented(Some(&cnf), "tok", Some(&p), "POST", &url, now),
+            d.check_presented(Some(&cnf), "tok", Some(&p), "POST", &url, &dt(), now),
             Ok(true)
         );
     }
@@ -1407,7 +1530,7 @@ mod tests {
         let now = t(1_000_000);
         let url = d.expected_url(None, "/token");
         let current = d.current_nonce(now).unwrap();
-        let bind = |p: &str| d.bind_new(Some(p), "POST", &url, now);
+        let bind = |p: &str| d.bind_new(Some(p), "POST", &url, &dt(), now);
         // Missing.
         assert!(matches!(
             bind(&key.proof("POST", &url, None, now)),
@@ -1430,12 +1553,12 @@ mod tests {
         let mcp = d.expected_url(None, "/mcp/github");
         let without = key.proof("POST", &mcp, Some("tok"), now);
         assert!(matches!(
-            d.check_presented(Some(&cnf), "tok", Some(&without), "POST", &mcp, now),
+            d.check_presented(Some(&cnf), "tok", Some(&without), "POST", &mcp, &dt(), now),
             Err(DpopFailure::UseNonce(_))
         ));
         let with = key.proof_with_nonce("POST", &mcp, Some("tok"), Some(&current), now);
         assert_eq!(
-            d.check_presented(Some(&cnf), "tok", Some(&with), "POST", &mcp, now),
+            d.check_presented(Some(&cnf), "tok", Some(&with), "POST", &mcp, &dt(), now),
             Ok(true)
         );
         // The failure maps to 401 `use_dpop_nonce` and the matching proxy reason.
@@ -1467,6 +1590,7 @@ mod tests {
                 Some(&header),
                 Some(&sign_off),
                 &url,
+                &dt(),
                 now
             ),
             Ok(Some(Confirmation::jkt(child.thumbprint())))
@@ -1483,7 +1607,10 @@ mod tests {
         let url = d.expected_url(None, "/token");
         for nonce in [None, Some("anything at all")] {
             let p = key.proof_with_nonce("POST", &url, None, nonce, now);
-            assert!(d.bind_new(Some(&p), "POST", &url, now).unwrap().is_some());
+            assert!(d
+                .bind_new(Some(&p), "POST", &url, &dt(), now)
+                .unwrap()
+                .is_some());
         }
     }
 
@@ -1562,6 +1689,7 @@ mod tests {
                 Some(&key.proof("POST", &url, None, t(iat))),
                 "POST",
                 &url,
+                &dt(),
                 now,
             )
         };
@@ -1573,8 +1701,14 @@ mod tests {
         assert_eq!(d.replay.len(), 0, "a fenced proof takes no replay slot");
         // The same proof again is fenced again, not a replay: its `jti` was not stored.
         let p = key.proof("POST", &url, None, t(marker));
-        assert_eq!(d.bind_new(Some(&p), "POST", &url, now), Err(before.clone()));
-        assert_eq!(d.bind_new(Some(&p), "POST", &url, now), Err(before.clone()));
+        assert_eq!(
+            d.bind_new(Some(&p), "POST", &url, &dt(), now),
+            Err(before.clone())
+        );
+        assert_eq!(
+            d.bind_new(Some(&p), "POST", &url, &dt(), now),
+            Err(before.clone())
+        );
         assert_eq!(d.replay.len(), 0);
         // Just after the marker: accepted (within the 10 s future skew of `now`).
         assert!(bind(marker + 1).unwrap().is_some());
@@ -1582,14 +1716,14 @@ mod tests {
         // A bad proof is still refused for what is wrong with it first.
         let wrong_url = key.proof("POST", "http://localhost/x", None, t(marker));
         assert_eq!(
-            d.bind_new(Some(&wrong_url), "POST", &url, now),
+            d.bind_new(Some(&wrong_url), "POST", &url, &dt(), now),
             Err(DpopError::UrlMismatch.into())
         );
         // The same holds for a presented bound token and for an exchange sign-off.
         let cnf = Confirmation::jkt(key.thumbprint());
         let old = key.proof("POST", &url, Some("tok"), t(marker));
         assert_eq!(
-            d.check_presented(Some(&cnf), "tok", Some(&old), "POST", &url, now),
+            d.check_presented(Some(&cnf), "tok", Some(&old), "POST", &url, &dt(), now),
             Err(before.clone())
         );
         let child = DpopKey::generate().unwrap();
@@ -1603,6 +1737,7 @@ mod tests {
                 Some(&header),
                 Some(&sign_off),
                 &url,
+                &dt(),
                 now
             ),
             Err(before.clone())
@@ -1626,14 +1761,14 @@ mod tests {
         for iat in [marker - 5, marker] {
             let p = key.proof("POST", &url, None, t(iat));
             assert_eq!(
-                d.bind_new(Some(&p), "POST", &url, t(now)),
+                d.bind_new(Some(&p), "POST", &url, &dt(), t(now)),
                 Err(DpopError::Stale.into()),
                 "iat {iat}"
             );
         }
         let fresh = key.proof("POST", &url, None, t(now));
         assert!(d
-            .bind_new(Some(&fresh), "POST", &url, t(now))
+            .bind_new(Some(&fresh), "POST", &url, &dt(), t(now))
             .unwrap()
             .is_some());
     }
@@ -1654,6 +1789,7 @@ mod tests {
                 Some(&key.proof("POST", &url, None, t(iat))),
                 "POST",
                 &url,
+                &dt(),
                 t(now),
             )
         };
@@ -1681,7 +1817,7 @@ mod tests {
         let url = d.expected_url(None, "/token");
         let p = key.proof("POST", &url, None, t(999_990));
         assert!(d
-            .bind_new(Some(&p), "POST", &url, t(1_000_000))
+            .bind_new(Some(&p), "POST", &url, &dt(), t(1_000_000))
             .unwrap()
             .is_some());
         assert_eq!(marker.stored(), Some(1_000_020));
@@ -1698,7 +1834,7 @@ mod tests {
         let url = d.expected_url(None, "/token");
         let bind = |now: i64| {
             let p = key.proof("POST", &url, None, t(now));
-            d.bind_new(Some(&p), "POST", &url, t(now))
+            d.bind_new(Some(&p), "POST", &url, &dt(), t(now))
         };
         // Still covered by the last write (alive until 1_000_010): accepted.
         assert!(bind(1_000_010).unwrap().is_some());
@@ -1881,12 +2017,12 @@ mod tests {
         let after = mk(Some(marker));
         let now = t(1_000_015);
         assert_eq!(
-            after.check_presented(Some(&cnf), "tok", Some(&old), "POST", &url, now),
+            after.check_presented(Some(&cnf), "tok", Some(&old), "POST", &url, &dt(), now),
             Err(DpopError::BeforeRestart.into())
         );
         let fresh = key.proof_with_nonce("POST", &url, Some("tok"), Some(&nonce), t(marker + 1));
         assert_eq!(
-            after.check_presented(Some(&cnf), "tok", Some(&fresh), "POST", &url, now),
+            after.check_presented(Some(&cnf), "tok", Some(&fresh), "POST", &url, &dt(), now),
             Ok(true)
         );
     }
