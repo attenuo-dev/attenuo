@@ -1433,6 +1433,70 @@ mod tests {
         assert_eq!(d.replay.parts(), ["default", "gamma"]);
     }
 
+    /// A tenant disabled, a proof of a request still in flight checked against its leaving
+    /// part, then the tenant enabled again within the proof window: the same proof replayed
+    /// is refused, and the part is served again (off the leaving list), so it is kept once its
+    /// entries expire, as a served tenant's part is.
+    #[test]
+    fn a_tenant_served_again_keeps_its_part_and_refuses_a_replay_made_while_it_was_leaving() {
+        let d = Dpop::new(DpopMode::Optional, 300, 10, None);
+        let served = Arc::new(Mutex::new(vec!["alpha".to_owned()]));
+        let seen = Arc::clone(&served);
+        d.watch_served(Arc::new(move |name: &str| {
+            seen.lock().unwrap().iter().any(|s| s == name)
+        }));
+        let leaving = |d: &Dpop| d.replay.inner.lock().unwrap().leaving.contains("alpha");
+        let key = DpopKey::generate().unwrap();
+        let now = t(1_000_000);
+        let url = d.expected_url(None, "/token");
+        let [alpha, _, default] = tenants();
+        let first = key.proof("POST", &url, None, now);
+        d.bind_new(Some(&first), "POST", &url, &alpha, now).unwrap();
+        // Disabled: the sweep finds a live entry, so the part is leaving.
+        served.lock().unwrap().clear();
+        d.drop_replay_parts_except(&|name| seen_by(&served, name), now);
+        assert!(leaving(&d));
+        // A request past the tenant lookup before the reload checks its proof there.
+        let late = key.proof("POST", &url, None, now);
+        d.bind_new(Some(&late), "POST", &url, &alpha, now).unwrap();
+        assert!(leaving(&d));
+        // Enabled again within the window: both proofs are still refused.
+        served.lock().unwrap().push("alpha".to_owned());
+        d.drop_replay_parts_except(&|name| seen_by(&served, name), now);
+        for proof in [&late, &first] {
+            assert!(matches!(
+                d.bind_new(Some(proof), "POST", &url, &alpha, now),
+                Err(DpopFailure::Invalid(_))
+            ));
+        }
+        assert!(!leaving(&d));
+        // Served, its part stays once its entries expired.
+        let later = now + Duration::seconds(300 + 75 + 1);
+        let proof = key.proof("POST", &url, None, later);
+        d.bind_new(Some(&proof), "POST", &url, &default, later)
+            .unwrap();
+        assert_eq!(d.replay.parts(), ["alpha", "default"]);
+        // The same without a sweep at the second reload: the part's first use while served
+        // takes it off the leaving list.
+        let d2 = Dpop::new(DpopMode::Optional, 300, 10, None);
+        let seen = Arc::clone(&served);
+        d2.watch_served(Arc::new(move |name: &str| seen_by(&seen, name)));
+        served.lock().unwrap().clear();
+        d2.bind_new(Some(&first), "POST", &url, &alpha, now)
+            .unwrap();
+        assert!(leaving(&d2));
+        served.lock().unwrap().push("alpha".to_owned());
+        assert!(matches!(
+            d2.bind_new(Some(&first), "POST", &url, &alpha, now),
+            Err(DpopFailure::Invalid(_))
+        ));
+        assert!(!leaving(&d2));
+    }
+
+    fn seen_by(served: &Mutex<Vec<String>>, name: &str) -> bool {
+        served.lock().unwrap().iter().any(|s| s == name)
+    }
+
     #[test]
     fn presented_tokens_need_a_proof_by_their_key() {
         let d = Dpop::new(
