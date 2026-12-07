@@ -94,6 +94,11 @@ pub struct Tenancy {
     /// its term between the records and the grant does (`not_leader`).
     #[cfg(test)]
     pub(crate) fail_access_grant: std::sync::atomic::AtomicBool,
+    /// Tests: run with the tenant's name on the blocking thread of
+    /// `POST /admin/tenants/{tenant}/access`, after its records and right before its grant, so
+    /// a test can reload the tenants in between.
+    #[cfg(test)]
+    pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
 }
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
@@ -146,6 +151,8 @@ impl Tenancy {
             before_policy_load: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_access_grant: Default::default(),
+            #[cfg(test)]
+            before_access_grant: std::sync::Mutex::new(None),
         }))
     }
 
@@ -420,135 +427,71 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.dpop.drop_replay_parts_except(&served, state.now());
 }
 
-/// Refuse, in `scan`, each tenant whose `[[operators]]` share a token with a credential of
-/// `platform` (`[admin] token` or `[[admin.operators]]`) or with another tenant's operators,
-/// before [`merge`] (ADR-0039 section 4). The tenant side loses: a token of the platform's is
-/// never a tenant's, and between tenants the one that held the token in `old` keeps it and
-/// every other tenant that now names it is refused; when none held it, all of them are. A
-/// refused tenant keeps what it had (as for any refusal), and its previous operators count in
-/// the next round, which repeats until nothing more is refused. The reason names the operator,
-/// never the token or its digest.
-pub fn refuse_shared_tokens(
-    old: &Tenants,
-    scan: &mut Scan,
-    platform: &crate::operators::AdminCredentials,
-) {
-    use std::collections::{BTreeSet, HashMap};
-    let platform: BTreeSet<[u8; 32]> = platform.named_digests().map(|(_, d)| d).collect();
-    let before = |name: &str| old.entries.get(name).and_then(|e| e.spec.clone());
-    let held_before = |name: &str, d: &[u8; 32]| {
-        before(name).is_some_and(|s| s.operators.named_digests().any(|(_, x)| x == *d))
-    };
-    let refuse = |scan: &mut Scan, name: &str, why: String| {
-        if let Some(slot) = scan.tenants.get_mut(name) {
-            if slot.is_ok() {
-                *slot = Err(format!("tenant `{name}`: {why}"));
-            }
-        }
-    };
-    // A token of the platform's.
-    let mut refusals = Vec::new();
-    for (name, loaded) in &scan.tenants {
-        if let Ok(spec) = loaded {
-            if let Some((op, _)) = spec
-                .operators
-                .named_digests()
-                .find(|(_, d)| platform.contains(d))
-            {
-                refusals.push((
-                    name.clone(),
-                    format!(
-                        "[[operators]] `{op}` has the token of a platform credential; a \
-                         tenant's operator may not share a token with any other credential"
-                    ),
-                ));
-            }
-        }
-    }
-    for (name, why) in refusals {
-        refuse(scan, &name, why);
-    }
-    // A token of two tenants.
-    loop {
-        // Each digest with the tenants that would hold it: (name, operator, new spec or kept).
-        let mut holders: HashMap<[u8; 32], Vec<(String, String, bool)>> = HashMap::new();
-        for (name, loaded) in &scan.tenants {
-            let (ops, new) = match loaded {
-                Ok(spec) => (Arc::clone(&spec.operators), true),
-                Err(_) => match before(name) {
-                    Some(s) => (Arc::clone(&s.operators), false),
-                    None => continue,
-                },
-            };
-            for (op, d) in ops.named_digests() {
-                holders
-                    .entry(d)
-                    .or_default()
-                    .push((name.clone(), op.to_owned(), new));
-            }
-        }
-        let mut refusals: Vec<(String, String)> = Vec::new();
-        for (d, list) in &holders {
-            if list.len() < 2 {
-                continue;
-            }
-            let keeps: Vec<&String> = list
-                .iter()
-                .filter(|(name, _, new)| !*new || held_before(name, d))
-                .map(|(name, _, _)| name)
-                .collect();
-            for (name, op, new) in list {
-                let stays = keeps.len() == 1 && keeps[0] == name;
-                if *new && !stays && !refusals.iter().any(|(n, _)| n == name) {
-                    refusals.push((
-                        name.clone(),
-                        format!(
-                            "[[operators]] `{op}` has the token of another tenant's operator; \
-                             a tenant's operator may not share a token with any other credential"
-                        ),
-                    ));
-                }
-            }
-        }
-        if refusals.is_empty() {
-            break;
-        }
-        for (name, why) in refusals {
-            refuse(scan, &name, why);
+/// Refuse, in `scan`, each tenant whose `[[operators]]` hold the token of a credential of
+/// `platform` (`[admin] token` or any `[[admin.operators]]` entry, expired or not), before
+/// [`merge`] (ADR-0039 section 4): a token is never both a platform credential and a tenant's
+/// operator. A tenant refused on a reload keeps what it had (as for any refusal); at the
+/// start it is not served. The same token in two tenants is allowed: a tenant's operator is
+/// only ever tried on its own tenant's path. The reason names the operator, never the token
+/// or its digest.
+pub fn refuse_platform_tokens(scan: &mut Scan, platform: &crate::operators::AdminCredentials) {
+    let platform: std::collections::BTreeSet<[u8; 32]> =
+        platform.named_digests().map(|(_, d)| d).collect();
+    for (name, slot) in &mut scan.tenants {
+        let Ok(spec) = slot else { continue };
+        let mut taken: Vec<&str> = spec
+            .operators
+            .named_digests()
+            .filter(|(_, d)| platform.contains(d))
+            .map(|(op, _)| op)
+            .collect();
+        taken.sort_unstable();
+        if let Some(op) = taken.first() {
+            *slot = Err(format!(
+                "tenant `{name}`: [[operators]] `{op}` has the token of a platform credential; a \
+                 tenant's operator may not share a token with a platform credential"
+            ));
         }
     }
 }
 
-/// After an operators reload put `platform` in force: log each enabled tenant's operator whose
-/// token is now a platform credential's. The platform's credential wins at authentication
-/// ([`crate::operators::CredentialsNow::authenticate`]), so such an operator no longer acts
-/// as the tenant's, and the next tenants reload refuses the tenant's files until the operator
-/// goes. Neither the token nor its digest is logged.
-pub(crate) fn log_shadowed_operators(
+/// Each loaded tenant's operator (enabled tenant or not) whose token `platform` would hold,
+/// as `(tenant, operator)`, sorted: an operators reload that would make one of them a
+/// platform credential is refused (ADR-0039 section 4). Empty with tenancy off.
+pub(crate) fn tenant_operators_in(
     state: &crate::state::AppState,
     platform: &crate::operators::AdminCredentials,
-) {
+) -> Vec<(String, String)> {
     if state.tenancy().is_none() {
-        return;
+        return Vec::new();
     }
     let platform: std::collections::BTreeSet<[u8; 32]> =
         platform.named_digests().map(|(_, d)| d).collect();
+    let mut taken: Vec<(String, String)> = Vec::new();
     for (name, entry) in &state.tenants().others().entries {
-        let Some(spec) = entry.spec.as_ref().filter(|s| s.enabled) else {
+        let Some(spec) = entry.spec.as_ref() else {
             continue;
         };
         for (op, d) in spec.operators.named_digests() {
             if platform.contains(&d) {
-                tracing::error!(
-                    tenant = %name,
-                    operator = %op,
-                    "operators reload: a tenant's operator has the token of a platform \
-                     credential; it is dropped from the tenant (the token now acts as the \
-                     platform's credential only), and the tenant's files are refused at the \
-                     next tenants reload until the operator is removed or given a new token"
-                );
+                taken.push((name.clone(), op.to_owned()));
             }
         }
+    }
+    taken.sort();
+    taken
+}
+
+/// The lock that keeps an operators reload and a tenants reload apart, so that each checks
+/// the other's credentials as they are at its swap ([`tenant_operators_in`],
+/// [`refuse_platform_tokens`]): the tenants reload's lock, `None` with tenancy off. Taken
+/// after `AppState::operators_reload`, never before it.
+pub(crate) async fn lock_tenants_reload(
+    state: &crate::state::AppState,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match state.tenancy() {
+        Some(t) => Some(Arc::clone(&t.reload).lock_owned().await),
+        None => None,
     }
 }
 

@@ -26,7 +26,8 @@
 //! records cannot both be written is not granted (`admin_action_not_audited`). When the
 //! tenant's record was written and the platform's was not, a `deny` with the same tool and the
 //! reason `admin_action_not_audited` follows in the tenant's chain; when both were written and
-//! the grant itself is refused (the node lost its term), a `deny` follows in both chains. So
+//! the grant itself is refused (the node lost its term, or a reload changed, disabled or
+//! removed the tenant after it was checked), a `deny` follows in both chains. So
 //! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
 //! be written is logged.
 //!
@@ -46,6 +47,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::error::ApiError;
 use crate::operators::{AdminIdentity, ACCESS_LIFETIME};
 use crate::state::AppState;
+use crate::tenancy::spec::TenantSpec;
 
 /// The audit record's tool, in the tenant's chain and in the platform's.
 pub(crate) const TOOL: &str = "platform.access";
@@ -66,22 +68,53 @@ pub(crate) struct AccessBody {
     pub(crate) reason: String,
 }
 
+/// The characters a reason may not hold besides the controls, as inclusive ranges: every
+/// character of the general categories Cf (format), Zl (line separator) and Zp (paragraph
+/// separator) as of Unicode 15.1, and the characters that show nothing although they are not
+/// format characters (the combining grapheme joiner, the Hangul fillers, the variation
+/// selectors).
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),   // Cf: soft hyphen
+    ('\u{034F}', '\u{034F}'),   // combining grapheme joiner
+    ('\u{0600}', '\u{0605}'),   // Cf: Arabic number signs
+    ('\u{061C}', '\u{061C}'),   // Cf: Arabic letter mark
+    ('\u{06DD}', '\u{06DD}'),   // Cf: Arabic end of ayah
+    ('\u{070F}', '\u{070F}'),   // Cf: Syriac abbreviation mark
+    ('\u{0890}', '\u{0891}'),   // Cf: Arabic pound and piastre marks above
+    ('\u{08E2}', '\u{08E2}'),   // Cf: Arabic disputed end of ayah
+    ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
+    ('\u{180B}', '\u{180F}'),   // Mongolian variation selectors and vowel separator (Cf)
+    ('\u{200B}', '\u{200F}'),   // Cf: zero-width characters, direction marks
+    ('\u{2028}', '\u{2029}'),   // Zl, Zp: line and paragraph separators
+    ('\u{202A}', '\u{202E}'),   // Cf: embeddings, overrides
+    ('\u{2060}', '\u{2064}'),   // Cf: word joiner, invisible operators
+    ('\u{2066}', '\u{206F}'),   // Cf: isolates, deprecated format characters
+    ('\u{3164}', '\u{3164}'),   // Hangul filler
+    ('\u{FE00}', '\u{FE0F}'),   // variation selectors
+    ('\u{FEFF}', '\u{FEFF}'),   // Cf: byte order mark
+    ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
+    ('\u{FFF9}', '\u{FFFB}'),   // Cf: interlinear annotation
+    ('\u{110BD}', '\u{110BD}'), // Cf: Kaithi number sign
+    ('\u{110CD}', '\u{110CD}'), // Cf: Kaithi number sign above
+    ('\u{13430}', '\u{1343F}'), // Cf: Egyptian hieroglyph format controls
+    ('\u{1BCA0}', '\u{1BCA3}'), // Cf: shorthand format controls
+    ('\u{1D173}', '\u{1D17A}'), // Cf: musical symbol format controls
+    ('\u{E0000}', '\u{E007F}'), // tags (Cf), with the unassigned rest of the block
+    ('\u{E0100}', '\u{E01EF}'), // variation selectors supplement
+];
+
+/// Whether `c` is one of [`INVISIBLE`].
+fn is_invisible(c: char) -> bool {
+    INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
 /// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
 /// a control character or a character that changes how text around it reads without showing
-/// (bidirectional controls and isolates, zero-width characters, the word joiner, the byte
-/// order mark, the soft hyphen), so that a reason shown later reads as it was written.
+/// ([`INVISIBLE`]: format characters such as bidirectional controls and isolates, zero-width
+/// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
+/// paragraph separators; fillers and variation selectors), so that a reason shown later reads
+/// as it was written.
 pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
-    const INVISIBLE: &[char] = &[
-        '\u{00AD}', // soft hyphen
-        '\u{061C}', // Arabic letter mark
-        '\u{180E}', // Mongolian vowel separator
-        '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', // zero-width, marks
-        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // embeddings, overrides
-        '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', // word joiner, invisibles
-        '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // isolates
-        '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}', '\u{206E}', '\u{206F}', // deprecated
-        '\u{FEFF}', // byte order mark
-    ];
     if reason.trim().is_empty() {
         return Some("is blank");
     }
@@ -91,54 +124,78 @@ pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
     if reason.chars().any(char::is_control) {
         return Some("holds a control character");
     }
-    if reason.chars().any(|c| INVISIBLE.contains(&c)) {
+    if reason.chars().any(is_invisible) {
         return Some("holds an invisible formatting character");
     }
     None
 }
 
-/// The tenant a path segment names for an access: any enabled tenant the registry routes, or
-/// the default tenant by its name.
-fn tenant_of(state: &AppState, segment: &str) -> Result<TenantId, ApiError> {
+/// The tenant a path segment names for an access: any enabled tenant the registry routes, with
+/// the spec it is served with, or the default tenant by its name (no spec).
+fn tenant_of(
+    state: &AppState,
+    segment: &str,
+) -> Result<(TenantId, Option<Arc<TenantSpec>>), ApiError> {
     if segment == crate::tenant::DEFAULT_TENANT {
-        return Ok(TenantId::default_tenant());
+        return Ok((TenantId::default_tenant(), None));
     }
     let id = TenantId::parse(segment).map_err(|_| crate::tenancy::routes::tenant_unknown())?;
-    state
-        .tenants()
-        .routable(&id)
-        .map(|_| id)
-        .ok_or_else(crate::tenancy::routes::tenant_unknown)
+    match state.tenants().routable(&id) {
+        Some((spec, _)) => Ok((id, Some(spec))),
+        None => Err(crate::tenancy::routes::tenant_unknown()),
+    }
 }
 
 /// The grant, through [`crate::cluster::Leadership::change_memory`]: only in the term that
-/// wrote the records.
+/// wrote the records, and only while `tenant` is served with `spec`, the spec the request
+/// was checked against (none for the default tenant). A tenants reload that changed, disabled
+/// or removed the tenant meanwhile, or a reload of the tenant's policies, is
+/// `404 tenant_unknown` and grants nothing. Both swap the tenants under `change_memory` too,
+/// so none falls between this check and the grant.
 fn grant(
     s: &AppState,
     who: &AdminIdentity,
     tenant: &TenantId,
+    spec: Option<&Arc<TenantSpec>>,
     until: time::OffsetDateTime,
     now: time::OffsetDateTime,
 ) -> Result<(), ApiError> {
     #[cfg(test)]
-    if s.tenancy().is_some_and(|t| {
-        t.fail_access_grant
+    if let Some(t) = s.tenancy() {
+        if t.fail_access_grant
             .load(std::sync::atomic::Ordering::SeqCst)
-    }) {
-        return Err(attenuo_audit::AuditError::NotLeader { epoch: None }.into());
+        {
+            return Err(attenuo_audit::AuditError::NotLeader { epoch: None }.into());
+        }
+        let hook = t
+            .before_access_grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(tenant.as_str());
+        }
     }
     let granted = s.leadership.change_memory(|_| {
+        let served = spec.is_none_or(|spec| {
+            s.tenants()
+                .routable(tenant)
+                .is_some_and(|(now_spec, _)| Arc::ptr_eq(&now_spec, spec))
+        });
+        if !served {
+            return None;
+        }
         // The term served now is the request's: `change_memory` checked it.
         let term = s.leadership.serving();
-        s.admin_access.grant(who, tenant, until, now, term)
+        Some(s.admin_access.grant(who, tenant, until, now, term))
     })?;
-    if granted {
-        Ok(())
-    } else {
+    match granted {
+        Some(true) => Ok(()),
+        None => Err(crate::tenancy::routes::tenant_unknown()),
         // Not expected: `require_admin` gives every bearer its credential.
-        Err(ApiError::internal(
+        Some(false) => Err(ApiError::internal(
             "a platform access asked by an identity with no credential",
-        ))
+        )),
     }
 }
 
@@ -151,7 +208,9 @@ fn grant(
 ///
 /// # Errors
 ///
-/// `404 tenant_unknown` for a segment that is not a tenant served here; `400 invalid_request`
+/// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
+/// reload changed, disabled or removed before the grant (its records are followed by a `deny`
+/// in both chains); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written. None of them
 /// grants anything.
@@ -165,7 +224,7 @@ pub(crate) async fn grant_access(
         // Mounted only with tenancy on; fail closed anyway.
         return Err(ApiError::not_found("tenancy is not on"));
     }
-    let tenant = tenant_of(&state, &segment)?;
+    let (tenant, spec) = tenant_of(&state, &segment)?;
     let parsed: AccessBody = crate::routes::parse_json(&body)?;
     let reason = parsed.reason;
     if let Some(problem) = reason_problem(&reason) {
@@ -234,8 +293,9 @@ pub(crate) async fn grant_access(
                 id
             };
             // The grant changes what this node enforces: only in the term that wrote the
-            // records. Refused, both chains get their `deny`.
-            if let Err(e) = grant(s, &who, &t, until, now) {
+            // records, and only for the tenant as it was checked. Refused, both chains get
+            // their `deny`.
+            if let Err(e) = grant(s, &who, &t, spec.as_ref(), until, now) {
                 follow_up(&t);
                 if !t.is_default() {
                     follow_up(&platform);

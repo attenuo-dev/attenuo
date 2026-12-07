@@ -57,10 +57,14 @@ pub const DEFAULT_AUDIT_PAGE: usize = 100;
 /// - A bearer that matches an operator whose `expires_at` has passed: the same 401, with the
 ///   code `admin_credential_expired`. The expiry is checked only after the comparison with
 ///   every credential.
+/// - With tenancy on, the credentials tried are the platform's and, under
+///   `/t/{tenant}/admin/`, that tenant's operators ([`authenticate_bearer`]): on the path of a
+///   tenant other than the default, a bearer that is no credential there answers the fixed
+///   `404 tenant_unknown` in place of the two 401s above, but for the tenant's own expired
+///   operator.
 /// - With tenancy on, a credential whose scope does not cover the route (ADR-0039 section 4,
-///   [`crate::operators::reaches`]): a tenant's operator on another tenant's path, on the
-///   default tenant's or on a platform route; a platform operator on a tenant's route without
-///   a live grant of `POST /admin/tenants/{tenant}/access`; a credential with no scope
+///   [`crate::operators::reaches`]): a default tenant's operator on a platform route; a
+///   platform operator on a tenant's route without a live grant of `POST /admin/tenants/{tenant}/access`; a credential with no scope
 ///   anywhere. The answer is the fixed `404 tenant_unknown` of a tenant that does not exist,
 ///   before the role is looked at, so it says nothing of the tenant or the role.
 /// - A role below [`required_role`] of the matched route (a route with no entry in
@@ -78,7 +82,9 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let identity = match authenticate_bearer(&state, req.headers()) {
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let routed = prefixed.then_some(&tenant);
+    let identity = match authenticate_bearer(&state, req.headers(), routed) {
         Ok(identity) => identity,
         Err(resp) => return *resp,
     };
@@ -132,13 +138,26 @@ pub(crate) fn check_scope(
 /// The bearer half of [`require_admin`]: the identity of the admin credential whose token
 /// `headers` carry, or the answer that refuses the request (403 `admin_disabled`, or 401 with
 /// `WWW-Authenticate`). Reads `Authorization` and nothing else: never a cookie.
+///
+/// `routed` is the tenant a `/t/{tenant}/admin/` path named (`None` unprefixed and on the
+/// console): the credentials tried are the platform's and that tenant's operators only
+/// ([`AppState::admin_credentials_now`]). On the path of a tenant other than the default, a
+/// token that is not one of those credentials (an unknown token, another tenant's operator,
+/// an expired platform credential) answers the fixed `404 tenant_unknown` of a tenant that
+/// does not exist, so a caller with a token cannot tell whether the tenant exists. A request
+/// with no token there answers 401, as anywhere; the tenant's own expired operator answers 401
+/// with the expiry reason.
 pub(crate) fn authenticate_bearer(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    routed: Option<&attenuo_core::TenantId>,
 ) -> Result<AdminIdentity, Box<Response>> {
     // One snapshot per request: a reload that swaps the set meanwhile does not affect it.
-    let creds = state.admin_credentials_now();
-    if creds.is_empty() {
+    let creds = state.admin_credentials_now(routed);
+    let bearer = bearer_of(headers);
+    // A token on another tenant's path: whatever fails answers as a tenant that does not exist.
+    let hide = routed.is_some_and(|t| !t.is_default()) && !matches!(bearer, Ok(None));
+    if creds.is_empty() && !hide {
         return Err(Box::new(
             ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -148,12 +167,20 @@ pub(crate) fn authenticate_bearer(
             .into_response(),
         ));
     }
-    let identity = match bearer_of(headers) {
-        Ok(Some(token)) => creds.authenticate(token, state.now()),
+    let now = state.now();
+    let identity = match bearer {
+        Ok(Some(token)) => creds.authenticate(token, now),
         _ => Err(AuthFailure::Unknown),
+    };
+    let own_expired = match (&identity, bearer_of(headers)) {
+        (Err(AuthFailure::Expired { .. }), Ok(Some(token))) => creds.is_tenants_expired(token, now),
+        _ => false,
     };
     drop(creds);
     identity.map_err(|failure| {
+        if hide && !own_expired {
+            return Box::new(crate::tenancy::routes::tenant_unknown().into_response());
+        }
         let reason = match (&failure, bearer_of(headers)) {
             (AuthFailure::Expired { name }, _) => {
                 tracing::info!(operator = %name, "an expired admin credential was presented");
@@ -2271,6 +2298,9 @@ pub async fn reload_operators(
     // One reload at a time, from reading the file to the swap. The guard is handed to the
     // blocking task that records and swaps (below).
     let reloading = Arc::clone(&state.operators_reload).lock_owned().await;
+    // With tenancy on, the tenants reload's lock too: the tenants' operators checked below
+    // stay those in force until the swap.
+    let tenants_reloading = crate::tenancy::lock_tenants_reload(&state).await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -2285,6 +2315,24 @@ pub async fn reload_operators(
     let checked = console_roles.and_then(|roles| {
         crate::operators::operators_from_toml(&text)
             .and_then(|ops| current.with_operators(&ops))
+            .and_then(|new| {
+                // A token is never both a platform credential and a tenant's operator.
+                let taken = crate::tenancy::tenant_operators_in(&state, &new);
+                if taken.is_empty() {
+                    Ok(new)
+                } else {
+                    let names: Vec<String> = taken
+                        .iter()
+                        .map(|(t, op)| format!("tenant `{t}` operator `{op}`"))
+                        .collect();
+                    Err(anyhow::anyhow!(
+                        "the list gives a platform credential the token of a tenant's \
+                         operator ({}); a platform credential may not share a token with a \
+                         tenant's operator",
+                        names.join(", ")
+                    ))
+                }
+            })
             .map(|new| (new, roles))
     });
     let (new, console_roles) = match checked {
@@ -2372,6 +2420,7 @@ pub async fn reload_operators(
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
+            let _tenants_reloading = tenants_reloading;
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
@@ -2405,7 +2454,6 @@ pub async fn reload_operators(
                     oidc.set_roles(roles);
                 }
             })?;
-            crate::tenancy::log_shadowed_operators(state, &in_force_now);
             if let Some(w) = in_force {
                 w.done();
             }

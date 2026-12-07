@@ -369,11 +369,9 @@ pub(crate) async fn reload_tenant_policies(
                             last_error: None,
                         },
                     );
+                    // A platform admin's grant of access stays: the tenant's operators would
+                    // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
-                    // A platform admin's grant was made for the tenant as it was: it ends
-                    // with the spec it was made for, the grant of the admin who asked
-                    // included.
-                    s.admin_access.forget_tenant(&name);
                 })?;
                 crate::cluster_status::record_in_force_now(s);
             }

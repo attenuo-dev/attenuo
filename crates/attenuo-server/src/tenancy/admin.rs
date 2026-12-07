@@ -163,9 +163,10 @@ pub(crate) async fn reload_tenants(
     })?;
     let old = state.tenants().others();
     let mut scan = scan;
-    // A tenant's operator that shares a token with a platform credential or with another
-    // tenant's operator refuses the tenant, which keeps what it had (ADR-0039 section 4).
-    crate::tenancy::refuse_shared_tokens(&old, &mut scan, &state.admin_credentials.snapshot());
+    // A tenant's operator that has the token of a platform credential refuses the tenant,
+    // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
+    // lock from its check to its swap, so the platform's set does not change meanwhile.
+    crate::tenancy::refuse_platform_tokens(&mut scan, &state.admin_credentials.snapshot());
     let (next, changes) = crate::tenancy::merge(&old, scan, now);
     for r in &changes.refused {
         tracing::warn!(

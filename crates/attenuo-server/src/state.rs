@@ -853,13 +853,9 @@ impl AppState {
         let mut scan = tenancy
             .scan(now, self.tenants.guard())
             .map_err(|e| anyhow::anyhow!(e))?;
-        // A tenant's operator never shares a token with a platform credential or another
-        // tenant's operator: such a tenant is refused (ADR-0039 section 4).
-        crate::tenancy::refuse_shared_tokens(
-            &crate::tenancy::Tenants::default(),
-            &mut scan,
-            &self.admin_credentials.snapshot(),
-        );
+        // A tenant's operator never has the token of a platform credential: such a tenant is
+        // refused, and is not served (ADR-0039 section 4).
+        crate::tenancy::refuse_platform_tokens(&mut scan, &self.admin_credentials.snapshot());
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
@@ -889,24 +885,28 @@ impl AppState {
     }
 
     /// The admin credentials in force for one request: the platform config's
-    /// ([`AppState::admin_credentials`]) and, with tenancy on, the `[[operators]]` of every
-    /// enabled tenant (ADR-0039 section 4), each set as one snapshot. A handler authenticates
-    /// against this, so it never reaches the tenant registry itself.
-    pub(crate) fn admin_credentials_now(&self) -> crate::operators::CredentialsNow {
+    /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
+    /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
+    /// of that tenant when it is enabled (ADR-0039 section 4), each set as one snapshot. A
+    /// tenant's operators are never tried for another tenant, so a handler authenticates
+    /// against this and never reaches the tenant registry itself.
+    pub(crate) fn admin_credentials_now(
+        &self,
+        routed: Option<&attenuo_core::TenantId>,
+    ) -> crate::operators::CredentialsNow {
         let platform = self.admin_credentials.snapshot();
-        let tenants = if self.tenancy.is_some() {
-            self.tenants
+        let tenant = match routed {
+            Some(id) if self.tenancy.is_some() && !id.is_default() => self
+                .tenants
                 .others()
                 .entries
-                .values()
-                .filter_map(|e| e.spec.as_ref())
+                .get(id.as_str())
+                .and_then(|e| e.spec.as_ref())
                 .filter(|spec| spec.enabled)
-                .map(|spec| Arc::clone(&spec.operators))
-                .collect()
-        } else {
-            Vec::new()
+                .map(|spec| Arc::clone(&spec.operators)),
+            _ => None,
         };
-        crate::operators::CredentialsNow { platform, tenants }
+        crate::operators::CredentialsNow { platform, tenant }
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,

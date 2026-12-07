@@ -1999,16 +1999,13 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
     assert_eq!(r.status(), StatusCode::OK);
     let who: Value = r.json().await.unwrap();
     assert_eq!(who["scope"], json!({"platform": true, "tenant": "default"}));
-    // Alpha's operator: who it is, and nothing of the default tenant's.
-    let r = bearer("/admin/whoami", &alpha_token).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let who: Value = r.json().await.unwrap();
-    assert_eq!(who["scope"], json!({"platform": false, "tenant": "alpha"}));
-    for path in ["/admin/audit", "/admin/policies"] {
+    // Alpha's operator: the console tries the platform's credentials only, so its token is an
+    // unknown credential there, whoami included.
+    for path in ["/admin/whoami", "/admin/audit", "/admin/policies"] {
         let r = bearer(path, &alpha_token).await.unwrap();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
         let v: Value = r.json().await.unwrap();
-        assert_eq!(v["code"], "tenant_unknown", "{path}");
+        assert_eq!(v["code"], "invalid_token", "{path}");
     }
     // A sign-in session carries no scope: with tenancy on it reaches nothing.
     let session = h.sign_in().await;

@@ -918,30 +918,30 @@ pub fn authenticate_among(
     identity_of(one, now)
 }
 
-/// The admin credentials of one request (ADR-0039 section 4): the platform config's set and
-/// the `[[operators]]` of every enabled tenant, each as it was when the request arrived
-/// (`AppState::admin_credentials_now`).
+/// The admin credentials of one request (ADR-0039 section 4): the platform config's set and,
+/// on a `/t/{tenant}/admin/` route, the `[[operators]]` of that one tenant, each as it was
+/// when the request arrived (`AppState::admin_credentials_now`). A tenant's operator is never
+/// tried on another tenant's path, on an unprefixed route or on the console.
 #[derive(Debug, Clone)]
 pub struct CredentialsNow {
     /// `[admin] token` and `[[admin.operators]]`.
     pub platform: Arc<AdminCredentials>,
-    /// Each enabled tenant's `[[operators]]` (none with tenancy off).
-    pub tenants: Vec<Arc<AdminCredentials>>,
+    /// The `[[operators]]` of the tenant the request's path names, when it is enabled (none
+    /// on an unprefixed route, on the default tenant's path and with tenancy off).
+    pub tenant: Option<Arc<AdminCredentials>>,
 }
 
 impl CredentialsNow {
     /// No credential at all: the admin API answers 403 `admin_disabled`.
     pub fn is_empty(&self) -> bool {
-        self.platform.is_empty() && self.tenants.iter().all(|t| t.is_empty())
+        self.platform.is_empty() && self.tenant.as_ref().is_none_or(|t| t.is_empty())
     }
 
-    /// The credential `token` is, the platform's first (ADR-0039 section 4). The token is
-    /// compared with every credential of every set in constant time. One match among the
-    /// platform's credentials wins whatever the tenants' sets hold, so a tenant operator that
-    /// shares the token of `[admin] token` or of a platform operator (which the tenants'
-    /// loads refuse, and an operators reload can bring about) never locks it out: the tenant's
-    /// operator is the one dropped. Without a platform match, exactly one match among the
-    /// tenants' operators; two or more match nobody.
+    /// The credential `token` is, among the platform's and the routed tenant's (ADR-0039
+    /// section 4). The token is compared with every credential of both sets in constant time.
+    /// Exactly one match authenticates; a token that matches both a platform credential and
+    /// the tenant's operator (which the loads and reloads refuse in both directions)
+    /// authenticates nobody.
     ///
     /// # Errors
     ///
@@ -951,16 +951,20 @@ impl CredentialsNow {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<AdminIdentity, AuthFailure> {
-        let presented = token_sha256(token);
-        let tenants: Vec<&AdminCredentials> = self.tenants.iter().map(AsRef::as_ref).collect();
-        let (platform_hits, platform) = matches_in(&[&self.platform], &presented);
-        let (tenant_hits, tenant) = matches_in(&tenants, &presented);
-        let one = match (platform_hits, tenant_hits) {
-            (1, _) => platform,
-            (0, 1) => tenant,
-            _ => None,
-        };
-        identity_of(one, now)
+        match &self.tenant {
+            Some(tenant) => authenticate_among(&[&self.platform, tenant], token, now),
+            None => authenticate_among(&[&self.platform], token, now),
+        }
+    }
+
+    /// Whether `token` is an operator of the routed tenant whose credential has expired.
+    pub fn is_tenants_expired(&self, token: &str, now: OffsetDateTime) -> bool {
+        self.tenant.as_ref().is_some_and(|t| {
+            matches!(
+                authenticate_among(&[t], token, now),
+                Err(AuthFailure::Expired { .. })
+            )
+        })
     }
 }
 
@@ -2367,10 +2371,10 @@ mod tests {
     }
 
     /// A tenant's operators: their scope is the tenant's, their subject names it; a token that
-    /// the platform's set and a tenant's both hold is the platform's, and one that two tenants'
-    /// sets hold authenticates as nobody.
+    /// the platform's set and the routed tenant's both hold authenticates as nobody, and a
+    /// tenant's operators are tried only for that tenant.
     #[test]
-    fn a_tenants_operators_are_its_own_and_a_shared_digest_is_the_platforms() {
+    fn a_tenants_operators_are_its_own_and_a_shared_digest_is_nobodys() {
         let alpha = TenantId::parse("alpha").unwrap();
         let ops = AdminCredentials::of_tenant(
             &alpha,
@@ -2393,40 +2397,45 @@ mod tests {
             ..crate::config::AdminSection::default()
         })
         .unwrap();
-        assert_eq!(
-            authenticate_among(&[&platform, &ops], "ann-token", now).unwrap(),
-            ann
-        );
-        assert_eq!(
-            authenticate_among(&[&platform, &ops], "dup-token", now),
-            Err(AuthFailure::Unknown)
-        );
-        let pat = CredentialsNow {
-            platform: Arc::new(platform.clone()),
-            tenants: vec![Arc::new(ops.clone())],
-        }
-        .authenticate("dup-token", now)
-        .unwrap();
-        assert_eq!(
-            (pat.name.as_str(), &pat.scope),
-            ("pat", &AdminScope::Platform)
-        );
-        let beta = AdminCredentials::of_tenant(
-            &TenantId::parse("beta").unwrap(),
-            &[op("bob", "dup-token", AdminRole::Admin)],
-        )
-        .unwrap();
-        let two_tenants = CredentialsNow {
-            platform: Arc::new(AdminCredentials::default()),
-            tenants: vec![Arc::new(ops.clone()), Arc::new(beta)],
+        let platform = Arc::new(platform);
+        let ops = Arc::new(ops);
+        let routed = CredentialsNow {
+            platform: Arc::clone(&platform),
+            tenant: Some(Arc::clone(&ops)),
         };
         assert_eq!(
-            two_tenants.authenticate("dup-token", now),
+            routed.authenticate("dup-token", now),
             Err(AuthFailure::Unknown)
         );
+        assert_eq!(routed.authenticate("ann-token", now).unwrap().name, "ann");
+        let unprefixed = CredentialsNow {
+            platform: Arc::clone(&platform),
+            tenant: None,
+        };
         assert_eq!(
-            two_tenants.authenticate("ann-token", now).unwrap().name,
-            "ann"
+            unprefixed.authenticate("dup-token", now).unwrap().name,
+            "pat"
+        );
+        assert_eq!(
+            unprefixed.authenticate("ann-token", now),
+            Err(AuthFailure::Unknown)
+        );
+        // The same digest in two tenants: each is its own tenant's operator.
+        let beta = Arc::new(
+            AdminCredentials::of_tenant(
+                &TenantId::parse("beta").unwrap(),
+                &[op("bob", "ann-token", AdminRole::Admin)],
+            )
+            .unwrap(),
+        );
+        let on_beta = CredentialsNow {
+            platform: Arc::new(AdminCredentials::default()),
+            tenant: Some(beta),
+        };
+        let bob = on_beta.authenticate("ann-token", now).unwrap();
+        assert_eq!(
+            (bob.name.as_str(), &bob.scope),
+            ("bob", &AdminScope::Tenant(TenantId::parse("beta").unwrap()))
         );
         assert!(AdminCredentials::of_tenant(&TenantId::default_tenant(), &[]).is_err());
         let err = AdminCredentials::of_tenant(

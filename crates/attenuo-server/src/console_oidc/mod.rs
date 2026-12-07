@@ -1673,7 +1673,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
             )
             .into_response();
         }
-        let identity = match authenticate_bearer(&ctx.state, req.headers()) {
+        let identity = match authenticate_bearer(&ctx.state, req.headers(), None) {
             Ok(i) => i,
             Err(resp) => return *resp,
         };
@@ -1701,7 +1701,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     }
     if cookie(req.headers(), SESSION_COOKIE).is_none() {
         // As the admin API answers a request with no credential.
-        return match authenticate_bearer(&ctx.state, req.headers()) {
+        return match authenticate_bearer(&ctx.state, req.headers(), None) {
             Err(resp) => *resp,
             Ok(_) => ApiError::internal("a request without a bearer authenticated").into_response(),
         };

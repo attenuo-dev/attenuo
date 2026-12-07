@@ -1133,7 +1133,8 @@ async fn the_guard_reload_is_a_platform_route_and_the_policy_reload_a_tenant_rou
     let (status, body) = post(&app, "/t/nobody/admin/policies/reload", &token, json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "tenant_unknown");
-    // A tenant's own agent token is no admin credential.
+    // A tenant's own agent token is no admin credential: on a tenant's path, the answer of a
+    // tenant that does not exist.
     let alpha = tenant(&state, "alpha").await;
     let tenant_token = mint_root(&state, &alpha);
     let (status, body) = post(
@@ -1143,7 +1144,8 @@ async fn the_guard_reload_is_a_platform_route_and_the_policy_reload_a_tenant_rou
         json!({}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown");
 }
 
 /// A takeover re-reads the guard from this node's disk, before the tenants: a node that takes
