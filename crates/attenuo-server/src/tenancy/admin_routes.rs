@@ -75,6 +75,12 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/t/{tenant}/admin/approvals/{id}",
             get(to(&inner)).post(to(&inner)),
         )
+        // The admin headers on every answer, the dispatch's `404 tenant_unknown` for an
+        // unknown tenant included: an out-of-scope answer (which `require_admin` gives inside,
+        // with these headers) is then the same, headers and all, as an unknown tenant's.
+        .route_layer(axum::middleware::from_fn(
+            crate::routes::admin::admin_response_headers,
+        ))
 }
 
 /// The router of the tenants' admin handlers at their unprefixed paths, which [`dispatch`]

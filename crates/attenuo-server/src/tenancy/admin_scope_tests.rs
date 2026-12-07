@@ -707,3 +707,42 @@ async fn an_access_whose_platform_record_fails_grants_nothing() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(records_of(&*tenant(&state, "default").await, tool).is_empty());
 }
+
+/// An out-of-scope answer on a tenant's admin path is the unknown tenant's, headers included,
+/// so neither the status, the body nor a header tells whether the tenant exists.
+#[tokio::test]
+async fn an_out_of_scope_answer_is_the_unknown_tenants_whole_answer() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    tenant(&state, "beta").await;
+    let answer = |path: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", tenant_op("alpha", "admin")),
+                )
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let mut headers: Vec<(String, String)> = res
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+                .collect();
+            headers.sort();
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, headers, body)
+        }
+    };
+    let unknown = answer("/t/nobody/admin/audit").await;
+    let out_of_scope = answer("/t/beta/admin/audit").await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert_eq!(unknown, out_of_scope);
+}
