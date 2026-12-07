@@ -160,7 +160,8 @@ impl PolicyEngine {
     }
 
     /// Whether every call of a partial request is denied: a forbid of the platform guard that
-    /// applies whatever the unknowns are (the guard is evaluated apart, as for a call), or a
+    /// applies, or a guard policy that errors, whatever the unknowns are (the guard is
+    /// evaluated apart, as for a call, and its error denies), or a
     /// definite deny of the policy set with the approval forbids lifted and no evaluation
     /// error.
     pub(crate) fn screen_denied(
@@ -172,7 +173,11 @@ impl PolicyEngine {
             let response =
                 self.authorizer
                     .is_authorized_partial(request, &guard.policies, entities);
-            if response.definitely_satisfied().next().is_some() {
+            // An error of the guard denies a call (fail closed), so one that occurs whatever
+            // the unknowns are hides the tool, as an applying forbid does.
+            if response.definitely_satisfied().next().is_some()
+                || response.definitely_errored().next().is_some()
+            {
                 return true;
             }
         }

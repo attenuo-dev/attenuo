@@ -478,6 +478,34 @@ fn the_list_screen_hides_what_the_guard_forbids() {
     );
 }
 
+/// A guard policy that errors for every call of a tool (whatever its arguments) hides that
+/// tool, as a call of it is denied with `policy_error`: the screen fails closed on a guard
+/// error. A tool the erroring policy does not reach stays listed.
+#[test]
+fn the_list_screen_hides_a_tool_whose_guard_evaluation_errors() {
+    let guarded = engine(
+        PERMIT_ALL,
+        Some(guard(
+            r#"@id("overflow") forbid(principal, action, resource)
+                 when { resource == Tool::"github/delete_repo" && 9223372036854775807 + 1 > 0 };"#,
+        )),
+    );
+    let delete = call("github", "delete_repo", json!({"repo": "acme/api"}));
+    assert_eq!(
+        guarded.authorize(&chain(), &delete, now()).reason,
+        "policy_error"
+    );
+    let tools = vec!["read_file".to_string(), "delete_repo".to_string()];
+    assert_eq!(
+        guarded.screen_tools_uncached(&chain(), "github", &tools),
+        [ListScreen::Keep, ListScreen::Hide(HIDE_POLICY)]
+    );
+    assert_eq!(
+        guarded.screen_tools(&chain(), "github", &tools),
+        [ListScreen::Keep, ListScreen::Hide(HIDE_POLICY)]
+    );
+}
+
 /// The AuthZEN evaluation of the engine goes through the guard.
 #[test]
 fn an_authzen_evaluation_goes_through_the_guard() {
