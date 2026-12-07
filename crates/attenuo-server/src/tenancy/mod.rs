@@ -425,6 +425,7 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     let served = |name: &str| others.entries.get(name).is_some_and(TenantEntry::enabled);
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
+    state.serve_tenant_shares(&others);
 }
 
 /// Refuse, in `scan`, each tenant whose `[[operators]]` hold the token of a credential of

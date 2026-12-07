@@ -51,7 +51,7 @@
 use std::sync::Arc;
 
 use attenuo_audit::LeaseRegistry;
-use attenuo_core::{DelegationChain, ToolCall};
+use attenuo_core::{DelegationChain, TenantId, ToolCall};
 use attenuo_policy::authzen::{self, EvaluationRequest, EvaluationResponse};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -322,6 +322,7 @@ fn evaluate_batch(
     let Some(semantic) = semantic else {
         let pep = pep_assertion(
             state,
+            tenant.id(),
             &clients.peps,
             &peps.fetched,
             &peps.cert,
@@ -344,6 +345,7 @@ fn evaluate_batch(
     // `jti` can be used only once, so the entries cannot each check it.
     let pep = pep_assertion(
         state,
+        tenant.id(),
         &clients.peps,
         &peps.fetched,
         &peps.cert,
@@ -653,6 +655,7 @@ fn search_actions(
     caller_may_authenticate(state, bearer.as_ref())?;
     let pep = pep_assertion(
         state,
+        tenant.id(),
         &clients.peps,
         &peps.fetched,
         &peps.cert,
@@ -901,6 +904,7 @@ fn evaluate(
     caller_may_authenticate(state, bearer.as_ref())?;
     let pep = pep_assertion(
         state,
+        tenant.id(),
         &clients.peps,
         &peps.fetched,
         &peps.cert,
@@ -926,6 +930,7 @@ fn evaluate(
 /// Basic credentials alongside it are `multiple_client_auth`.
 fn pep_assertion(
     state: &AppState,
+    tenant: &TenantId,
     peps: &clientauth::Clients,
     fetched: &clientauth::FetchedKey,
     cert: &ConnCert,
@@ -949,7 +954,7 @@ fn pep_assertion(
         cert.get(),
         now,
     )?;
-    pep.commit(&state.replay, now).map(Some)
+    pep.commit(&state.replay, tenant, now).map(Some)
 }
 
 /// The `[[agents]]` and `[[peps]]` one AuthZEN request is checked against, the key of its
@@ -1281,10 +1286,11 @@ fn admit(
                 (Some(pep), _) => Some(pep.to_owned()),
                 (None, Some(secret)) => Some(
                     peps.authenticate(headers, pep_id.as_deref(), Some(secret), None, cert, now)?
-                        .commit(&state.replay, now)?,
+                        .commit(&state.replay, tenant.id(), now)?,
                 ),
                 (None, None) if pep_id.is_some() && cert.is_some() => Some(by_certificate(
                     state,
+                    tenant.id(),
                     peps,
                     headers,
                     conn,
@@ -1302,7 +1308,15 @@ fn admit(
             let id = match pep_by_assertion {
                 Some(pep) => pep.to_owned(),
                 None if pep_secret.is_none() && pep_id.is_some() && cert.is_some() => {
-                    by_certificate(state, peps, headers, conn, pep_id.as_deref(), now)?
+                    by_certificate(
+                        state,
+                        tenant.id(),
+                        peps,
+                        headers,
+                        conn,
+                        pep_id.as_deref(),
+                        now,
+                    )?
                 }
                 None => peps
                     .authenticate(
@@ -1313,7 +1327,7 @@ fn admit(
                         cert,
                         now,
                     )?
-                    .commit(&state.replay, now)?,
+                    .commit(&state.replay, tenant.id(), now)?,
             };
             (Some(id), true)
         }
@@ -1368,6 +1382,7 @@ fn admit(
 /// request and `pep_id` ([`ConnCert::authenticate_once`]).
 fn by_certificate(
     state: &AppState,
+    tenant: &TenantId,
     peps: &clientauth::Clients,
     headers: &HeaderMap,
     conn: &ConnCert,
@@ -1378,7 +1393,7 @@ fn by_certificate(
         let a =
             peps.authenticate_with(headers, pep_id, None, None, &conn.fetched, conn.get(), now)?;
         let by_cert = a.client_cert_audit().is_some();
-        Ok((a.commit(&state.replay, now)?, by_cert))
+        Ok((a.commit(&state.replay, tenant, now)?, by_cert))
     };
     match pep_id {
         Some(id) => conn.authenticate_once(id, check),

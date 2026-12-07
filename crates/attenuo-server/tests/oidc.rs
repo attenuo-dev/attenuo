@@ -2741,6 +2741,7 @@ async fn an_id_token_only_entry_refuses_id_jags_sr122() {
     h.state
         .replay
         .use_once(
+            &attenuo_core::TenantId::default_tenant(),
             &format!("idp\n{}\n{jti}", h.idp.issuer),
             exp,
             OffsetDateTime::now_utc(),

@@ -1038,7 +1038,10 @@ async fn a_full_dpop_replay_part_of_one_tenant_refuses_no_other_tenant() {
 
 /// A tenants reload drops the rate tables of a tenant it disables or removes at once, and its
 /// DPoP replay part once none of its proofs is live; it keeps those of a tenant it rebuilds (a
-/// changed file) and of the default tenant.
+/// changed file) and of the default tenant. The same holds for the shares of the in-flight
+/// cap, the replay markers and the audit writer, and for the tenant's metric series: a tenant
+/// no longer served has none (the default tenant never has one). `nokey`, served throughout,
+/// keeps its own.
 #[tokio::test]
 async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer_served() {
     let fake = FakeMcpServer::new(&["read_file"]);
@@ -1085,6 +1088,20 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     }
     let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let default = attenuo_core::tenant::DEFAULT_TENANT;
+    let shares = |v: &[&str]| {
+        let want = names(v);
+        assert_eq!(state.limits.tenants_with_shares(), want, "in-flight shares");
+        assert_eq!(state.replay.tenants_with_shares(), want, "replay shares");
+        assert_eq!(state.tenants_with_writer_shares(), want, "writer shares");
+        let text = state.metrics.render();
+        let labelled: std::collections::BTreeSet<String> = text
+            .lines()
+            .filter(|l| l.starts_with("attenuo_tenant_requests_shed_total{"))
+            .map(|l| l.split('"').nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(labelled.into_iter().collect::<Vec<_>>(), want, "series");
+    };
+    shares(&["alpha", "beta", "nokey"]);
     assert_eq!(
         state.limits.tenants_with_tables(),
         names(&["alpha", "beta"])
@@ -1099,6 +1116,7 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     f.edit_tenant("beta", |t| format!("enabled = false\n{t}"));
     reload(&state).await;
     assert_eq!(state.limits.tenants_with_tables(), names(&["alpha"]));
+    shares(&["alpha", "nokey"]);
     assert_eq!(
         state.dpop.replay_parts(),
         names(&["alpha", "beta", default])
@@ -1112,6 +1130,7 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
     reload(&state).await;
     assert!(state.limits.tenants_with_tables().is_empty());
+    shares(&["nokey"]);
     assert_eq!(state.dpop.replay_parts(), names(&[default]));
 }
 
@@ -1438,9 +1457,10 @@ async fn a_node_that_does_not_lead_answers_a_tenants_mcp_route_in_json_rpc() {
     assert!(fake.recorded_requests().is_empty(), "nothing went upstream");
 }
 
-/// An overloaded node (`max_in_flight` requests running) answers a tenant's MCP route as it
+/// A tenant at its in-flight share (plan PR 11) answers its MCP route as an overloaded node
 /// answers the default tenant's: `503` with the JSON-RPC `-32006` body (`overloaded`). A
-/// tenant's REST route keeps the REST shape. The request that held the slot is answered.
+/// tenant's REST route keeps the REST shape. The default tenant, below the global cap, is
+/// still served. The request that held the slot is answered.
 #[tokio::test]
 async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1459,7 +1479,8 @@ async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     )
     .await;
     let mut f = fixture_at(&up.url("/mcp"));
-    f.config.limits.max_in_flight = 1;
+    f.config.limits.max_in_flight = 2;
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(1);
     let (app, state) = f.server();
     let alpha = tenant(&state, "alpha").await;
     let default = tenant(&state, "default").await;
@@ -1485,19 +1506,19 @@ async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
         .await
         .expect("the held call reached the upstream");
-    for (path, token) in [(p, &a), ("/mcp/github", &d)] {
-        let r = mcp(
-            &app,
-            "POST",
-            path,
-            Some(token),
-            None,
-            &[],
-            Some(initialize()),
-        )
-        .await;
-        assert_unavailable_rpc(&r, "overloaded", path);
-    }
+    let r = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize())).await;
+    assert_unavailable_rpc(&r, "overloaded", p);
+    let r = mcp(
+        &app,
+        "POST",
+        "/mcp/github",
+        Some(&d),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let r = send(&app, "POST", "/t/alpha/token", &[], None).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json()["error"], json!("temporarily_unavailable"));

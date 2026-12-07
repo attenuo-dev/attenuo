@@ -147,6 +147,8 @@ impl Pipeline {
         now: OffsetDateTime,
     ) -> PipelineDecision {
         self.metrics.decision(Decision::Deny.as_str(), reason);
+        self.metrics
+            .tenant_decision(&self.tenant, Decision::Deny.as_str());
         let mut record = DecisionRecord::new(now, Decision::Deny, reason, chain, call, Vec::new());
         record.decision_id = Some(allow);
         let decision_id = record.id;

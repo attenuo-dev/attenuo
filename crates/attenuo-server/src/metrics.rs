@@ -334,6 +334,9 @@ pub struct Metrics {
     /// reason). Tools come from a fixed set ([`is_lease_refusal_tool`]), so the map stays
     /// small; a series appears once counted.
     lease_refusal_suppressed: Mutex<BTreeMap<(String, usize), u64>>,
+    /// With tenancy on, the series of each tenant served now, other than the default, by name
+    /// ([`Metrics::serve_tenants`]); `None` with tenancy off, when no tenant series is written.
+    tenants: Mutex<Option<BTreeMap<String, Arc<TenantCounters>>>>,
     /// `tools/list` entries the list screen hid (ADR-0011), by [`LIST_HIDE_REASONS`] index.
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
@@ -468,6 +471,7 @@ impl Default for Metrics {
             streams_ended: Default::default(),
             stream_end_suppressed: Default::default(),
             lease_refusal_suppressed: Mutex::default(),
+            tenants: Mutex::new(None),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
@@ -672,6 +676,194 @@ impl Metrics {
     /// Count one request refused by a `[limits]` rate limit.
     pub fn rate_limited(&self, by: RateLimitedBy, cause: RateLimitCause) {
         self.rate_limited[by as usize][cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// With tenancy on: write the series of the tenants `served` (each served tenant other
+    /// than the default, with its share of the audit writer when the store has one) from now
+    /// on. A tenant served before keeps its counts; one not in `served` loses its series. The
+    /// label values are these names only, the operator's tenant directories, never a value a
+    /// request sent, so the series are as many as the tenants.
+    pub(crate) fn serve_tenants(
+        &self,
+        served: &[(String, Option<Arc<attenuo_audit::ChainShare>>)],
+    ) {
+        let mut tenants = self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = tenants.take().unwrap_or_default();
+        let next = served
+            .iter()
+            .map(|(name, audit)| {
+                let counters = match old.get(name) {
+                    Some(c) => {
+                        *c.audit
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = audit.clone();
+                        Arc::clone(c)
+                    }
+                    None => Arc::new(TenantCounters {
+                        audit: Mutex::new(audit.clone()),
+                        ..TenantCounters::default()
+                    }),
+                };
+                (name.clone(), counters)
+            })
+            .collect();
+        *tenants = Some(next);
+    }
+
+    /// The counters of the served tenant `name`; `None` for any other name.
+    fn tenant(&self, name: &str) -> Option<Arc<TenantCounters>> {
+        self.tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .get(name)
+            .cloned()
+    }
+
+    /// Count one request of the served tenant `tenant` refused by its in-flight share.
+    pub(crate) fn tenant_request_shed(&self, tenant: &str) {
+        if let Some(c) = self.tenant(tenant) {
+            c.shed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one request of the served tenant `tenant` refused by one of its rate tables.
+    pub(crate) fn tenant_rate_limited(
+        &self,
+        tenant: &str,
+        by: RateLimitedBy,
+        cause: RateLimitCause,
+    ) {
+        if let Some(c) = self.tenant(tenant) {
+            c.rate_limited[by as usize][cause as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one credential of the served tenant `tenant` refused because the tenant held its
+    /// share of replay markers.
+    pub(crate) fn tenant_replay_full(&self, tenant: &str) {
+        if let Some(c) = self.tenant(tenant) {
+            c.replay_full.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one decision record of `tenant` (`allow` or `deny`), when it is a served tenant
+    /// other than the default.
+    pub(crate) fn tenant_decision(&self, tenant: &attenuo_core::TenantId, decision: &str) {
+        if tenant.is_default() {
+            return;
+        }
+        if let Some(c) = self.tenant(tenant.as_str()) {
+            let i = usize::from(decision != "allow");
+            c.decisions[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The series of the tenants, with tenancy on.
+    fn render_tenants(&self, out: &mut String) {
+        let tenants: Vec<(String, Arc<TenantCounters>)> = match &*self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            None => return,
+            Some(t) => t.iter().map(|(n, c)| (n.clone(), Arc::clone(c))).collect(),
+        };
+        let line = |out: &mut String, name: &str, labels: String, v: u64| {
+            let _ = writeln!(out, "{PREFIX}_{name}{{{labels}}} {v}");
+        };
+        header_lines(
+            out,
+            "tenant_requests_shed_total",
+            "Requests of a tenant answered 503 overloaded because the tenant's share of [limits] max_in_flight ([tenancy] max_in_flight) was running. Also counted in requests_shed_total.",
+            "counter",
+        );
+        for (t, c) in &tenants {
+            let v = c.shed.load(Ordering::Relaxed);
+            line(out, "tenant_requests_shed_total", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_requests_rate_limited_total",
+            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
+            "counter",
+        );
+        for (t, c) in &tenants {
+            for by in [
+                RateLimitedBy::Token,
+                RateLimitedBy::Mcp,
+                RateLimitedBy::AuthzenSearch,
+            ] {
+                for (cause, n) in ["limit", "table_full"]
+                    .iter()
+                    .zip(&c.rate_limited[by as usize])
+                {
+                    let labels = format!(
+                        "{},limit=\"{}\",cause=\"{cause}\"",
+                        tenant_label(t),
+                        by.label()
+                    );
+                    let v = n.load(Ordering::Relaxed);
+                    line(out, "tenant_requests_rate_limited_total", labels, v);
+                }
+            }
+        }
+        header_lines(
+            out,
+            "tenant_replay_refused_total",
+            "Credentials of a tenant refused 503 replay_cache_full because the tenant held its share of replay markers ([tenancy] replay_capacity).",
+            "counter",
+        );
+        for (t, c) in &tenants {
+            let v = c.replay_full.load(Ordering::Relaxed);
+            line(out, "tenant_replay_refused_total", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_audit_share_refused_total",
+            "Audit appends of a tenant refused at once because the tenant's share of the audit writer ([tenancy] audit_queue_max) was held; the call failed closed.",
+            "counter",
+        );
+        let audit = |c: &TenantCounters| {
+            c.audit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        for (t, c) in &tenants {
+            let v = audit(c).map_or(0, |a| a.refused());
+            line(out, "tenant_audit_share_refused_total", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_audit_share_held",
+            "Audit appends of a tenant waiting for the writer or being written now.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = audit(c).map_or(0, |a| a.held() as u64);
+            line(out, "tenant_audit_share_held", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_decisions_total",
+            "Decision records of a tenant, by decision (allow or deny). Also counted in decisions_total.",
+            "counter",
+        );
+        for (t, c) in &tenants {
+            for (d, n) in ["allow", "deny"].iter().zip(&c.decisions) {
+                let labels = format!("{},decision=\"{d}\"", tenant_label(t));
+                line(
+                    out,
+                    "tenant_decisions_total",
+                    labels,
+                    n.load(Ordering::Relaxed),
+                );
+            }
+        }
     }
 
     /// Count one request past a `[limits]` deadline.
@@ -1576,6 +1768,7 @@ impl Metrics {
                 c.load(Ordering::Relaxed)
             );
         }
+        self.render_tenants(&mut out);
         self.render_tls(&mut out);
         self.render_cluster(&mut out);
         self.authorize.render(
@@ -2167,6 +2360,28 @@ fn render_wal(out: &mut String, s: &WalStats) {
 fn unix_secs(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs().max(1))
+}
+
+/// The `tenant` label of a served tenant's series. A tenant name is `a-z`, `0-9` and `-`,
+/// so it needs no escaping; it is escaped all the same.
+fn tenant_label(name: &str) -> String {
+    format!("tenant=\"{}\"", escape(name))
+}
+
+/// The series of one tenant other than the default ([`Metrics::serve_tenants`]).
+#[derive(Debug, Default)]
+struct TenantCounters {
+    /// Requests refused by the tenant's in-flight share.
+    shed: AtomicU64,
+    /// Requests refused by the tenant's rate tables, by [`RateLimitedBy`] and
+    /// [`RateLimitCause`].
+    rate_limited: [[AtomicU64; 2]; 4],
+    /// Credentials refused for the tenant's share of replay markers.
+    replay_full: AtomicU64,
+    /// Decision records: allow, deny.
+    decisions: [AtomicU64; 2],
+    /// The tenant's share of the audit writer, read at a render.
+    audit: Mutex<Option<Arc<attenuo_audit::ChainShare>>>,
 }
 
 fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {

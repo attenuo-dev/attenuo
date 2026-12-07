@@ -538,7 +538,8 @@ impl AppState {
         let dpop = Arc::new(dpop);
         // Single use of credentials, in the same file as the leases it guards (`crate::replay`).
         let replay =
-            crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY);
+            crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY)
+                .with_metrics(metrics.clone());
         // The default tenant's handles on the stores: its requests, its pipeline and its
         // notifiers reach the stores only through them (ADR-0039 section 7).
         let stores = TenantStores::new(
@@ -875,6 +876,8 @@ impl AppState {
             .replace_keyring(&changing, Arc::clone(&keyring));
         self.tenancy = Some(Arc::new(tenancy));
         install_chain_keys(&self, &keyring, &crate::tenancy::keys::Keyring::new());
+        // Each served tenant's shares of the limits (plan PR 11), before any request.
+        crate::tenancy::forget_unserved(&self);
         Ok(self)
     }
 
@@ -991,6 +994,58 @@ impl AppState {
             Arc::clone(&self.audit),
             Arc::clone(&self.recorded),
         )
+    }
+
+    /// Put in force the shares of the tenants `others` serves (loaded and enabled), other than
+    /// the default, from their caps (ADR-0039 section 8; plan PR 11): the in-flight share and
+    /// the size of the rate tables ([`crate::limits::Limits::serve_shares`]), the share of
+    /// replay markers ([`crate::replay::ReplayCache::serve_shares`]), the share of the audit
+    /// writer (`attenuo_audit::ChainShares`) and the tenant's metric series. A tenant not
+    /// served loses them (its replay count once its markers expire). Called with every change
+    /// of the tenants in force, never by a request, so a share exists only for a tenant the
+    /// registry serves.
+    pub(crate) fn serve_tenant_shares(&self, others: &crate::tenancy::Tenants) {
+        let served: Vec<(TenantId, crate::config::TenantCaps)> = others
+            .entries
+            .iter()
+            .filter_map(|(name, e)| {
+                let spec = e.spec.as_ref().filter(|s| s.enabled)?;
+                let id = TenantId::parse(name).ok().filter(|id| !id.is_default())?;
+                Some((id, spec.caps))
+            })
+            .collect();
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let named: Vec<(String, crate::config::TenantCaps)> = served
+            .iter()
+            .map(|(id, caps)| (id.as_str().to_owned(), *caps))
+            .collect();
+        self.limits.serve_shares(&named);
+        let replay: Vec<(String, usize)> = named
+            .iter()
+            .map(|(n, caps)| (n.clone(), to_usize(caps.replay_capacity)))
+            .collect();
+        self.replay.serve_shares(&replay, self.now());
+        let writer = self.audit.chain_shares();
+        writer.retain(&|t| served.iter().any(|(id, _)| id == t));
+        for (id, caps) in &served {
+            writer.set(id, to_usize(caps.audit_queue_max));
+        }
+        let series: Vec<(String, Option<Arc<attenuo_audit::ChainShare>>)> = served
+            .iter()
+            .map(|(id, _)| (id.as_str().to_owned(), writer.get(id)))
+            .collect();
+        self.metrics.serve_tenants(&series);
+    }
+
+    /// The tenants that have a share of the audit writer.
+    #[cfg(test)]
+    pub(crate) fn tenants_with_writer_shares(&self) -> Vec<String> {
+        self.audit
+            .chain_shares()
+            .tenants()
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect()
     }
 
     /// `[admin_ui.oidc]`: console sign-in, when the section is set.

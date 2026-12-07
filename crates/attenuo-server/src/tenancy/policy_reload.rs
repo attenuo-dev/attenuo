@@ -373,6 +373,8 @@ pub(crate) async fn reload_tenant_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
+                // Its `[limits]` may have changed with its file (plan PR 11).
+                crate::tenancy::forget_unserved(s);
                 crate::cluster_status::record_in_force_now(s);
             }
             Ok::<_, ApiError>(audit_id)

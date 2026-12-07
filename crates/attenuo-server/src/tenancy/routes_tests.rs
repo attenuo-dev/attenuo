@@ -1662,6 +1662,68 @@ async fn the_token_rate_limit_is_kept_per_tenant_and_agent() {
     );
 }
 
+/// A tenant that holds its share of replay markers (its `[limits] replay_capacity`) is refused
+/// alone: its next exchange is `503` `replay_cache_full`, the answer a full store gives, which
+/// names no tenant and no count; `beta` and the default tenant still exchange. The refusal is
+/// counted under `alpha`'s label only.
+#[tokio::test]
+async fn a_tenant_at_its_replay_share_is_refused_alone() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| format!("{t}[limits]\nreplay_capacity = 2\n"));
+    let (app, state) = f.server();
+    let exchange = |name: &'static str, root: String| {
+        let path = if name == "default" {
+            "/token".to_owned()
+        } else {
+            format!("/t/{name}/token")
+        };
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                &path,
+                &[],
+                Some(exchange_body(&root, &secret(name, "coder"))),
+            )
+            .await
+        }
+    };
+    let alpha = tenant(&state, "alpha").await;
+    for _ in 0..2 {
+        let a = exchange("alpha", mint_root(&state, &alpha).0).await;
+        assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    }
+    assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    let full = exchange("alpha", mint_root(&state, &alpha).0).await;
+    assert_eq!(
+        full.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        full.json()
+    );
+    let body = full.json();
+    assert_eq!(body["error"], "temporarily_unavailable");
+    assert_eq!(body["error_description"], "replay_cache_full");
+    let text = String::from_utf8_lossy(&full.bytes);
+    assert!(!text.contains("alpha") && !text.contains('2'), "{text}");
+    assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    for name in ["beta", "default"] {
+        let t = tenant(&state, name).await;
+        let a = exchange(name, mint_root(&state, &t).0).await;
+        assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+    }
+    let m = state.metrics.render();
+    assert!(
+        m.contains("attenuo_tenant_replay_refused_total{tenant=\"alpha\"} 1\n"),
+        "{m}"
+    );
+    assert!(
+        m.contains("attenuo_tenant_replay_refused_total{tenant=\"beta\"} 0\n"),
+        "{m}"
+    );
+}
+
 /// A path under a tenant's prefix that is not one of its routes is a plain `404` with an empty
 /// body, as any unknown path, even where the handlers' router has a route for the rest of it:
 /// `/t/alpha/.well-known/oauth-authorization-server` is not the tenant's metadata, and a path
