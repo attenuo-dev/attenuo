@@ -1379,6 +1379,11 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "as /access/v1/search/action",
     ),
     ("/t/{tenant}/approvals/{id}", "as /approvals/{id}"),
+    ("/t/{tenant}/mcp/{server}", "as /mcp/{server}"),
+    (
+        "/t/{tenant}/ext-authz/v1/mcp/{server}",
+        "as /ext-authz/v1/mcp/{server}",
+    ),
     (
         "/t/{tenant}/.well-known/jwks.json",
         "as /.well-known/jwks.json",
@@ -3333,7 +3338,7 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 6, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
-            ("tenant.rs", 16, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; and the build hook and build count of the tests (cfg(test))"),
+            ("tenant.rs", 17, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),

@@ -1,0 +1,979 @@
+//! The MCP proxy and the gateway check of the tenants (plan PR 8, second part): one proxy per
+//! state of a tenant, with its own sessions, upstreams, credentials, listed tools, limits,
+//! authorizer and egress-bound client. Every tenant here names the same server, `github`, and
+//! most of the tests give every tenant the same upstream URL, so a table keyed by a server name
+//! or a session id alone would show. Every secret is made at run time.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use attenuo_proxy::testing::{FakeMcpServer, Spawned};
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use futures_util::StreamExt as _;
+use serde_json::{json, Value};
+
+use super::*;
+
+/// The answer of an MCP request.
+struct Mcp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl Mcp {
+    /// The stable code of a JSON-RPC error (`error.data.code`), or `""`.
+    fn code(&self) -> String {
+        self.body["error"]["data"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The `Mcp-Session-Id` the answer binds.
+    fn session(&self) -> String {
+        self.headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("a session id: {:?} {:?}", self.status, self.body))
+            .to_owned()
+    }
+}
+
+/// `method path` with `token` as a bearer (or `DPoP` with `proof`), the session id `session`,
+/// `extra` headers and the JSON-RPC message `body`.
+async fn mcp(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    session: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Option<Value>,
+) -> Mcp {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("accept", "application/json, text/event-stream");
+    if let Some(t) = token {
+        req = req.header("authorization", bearer(t));
+    }
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Mcp {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn initialize() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+           "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                      "clientInfo": {"name": "test", "version": "1"}}})
+}
+
+fn tools_list() -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+}
+
+fn call(tool: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+           "params": {"name": tool, "arguments": {"repo": "alice/site"}}})
+}
+
+/// The secret of `tenant`'s upstream credential.
+fn upstream_secret(tenant: &str) -> String {
+    format!("{tenant}-upstream-value")
+}
+
+/// The fixture of `routes_tests`, with the default tenant, `alpha` and `beta` all naming
+/// `github` at `url`; `beta`'s policy permits in `beta` (its file names `beta`).
+fn fixture_at(url: &str) -> Fixture {
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    f.config.upstreams[0].url = url.to_owned();
+    for name in ["alpha", "beta"] {
+        f.edit_tenant(name, |t| t.replace("https://mcp.example.com/github", url));
+    }
+    std::fs::write(f.tenant_dir("beta").join("policies.cedar"), policy("beta")).unwrap();
+    f
+}
+
+/// Give the `github` upstream of `name` a bearer credential read from its own directory.
+fn with_credential(f: &Fixture, name: &str) {
+    let path = f.tenant_dir(name).join("upstream.secret");
+    std::fs::write(&path, upstream_secret(name)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // The upstream table is the last one of the file.
+    f.edit_tenant(name, |t| {
+        format!("{t}[upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"upstream.secret\"\n")
+    });
+}
+
+/// A fake upstream with `tools`.
+async fn upstream(fake: &FakeMcpServer) -> Spawned {
+    fake.spawn().await.unwrap()
+}
+
+/// `/t/{tenant}/mcp/{server}`: A's token at B's MCP endpoint is `401`, and so are A's at the
+/// default tenant's `/mcp/{server}` and the default tenant's at A's and B's, on every method;
+/// the upstream (the same URL for all three) sees none of them. Each tenant's own token passes.
+#[tokio::test]
+async fn mcp_a_token_of_one_tenant_is_refused_at_another() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    for (path, token) in [
+        ("/t/beta/mcp/github", &a),
+        ("/mcp/github", &a),
+        ("/t/alpha/mcp/github", &b),
+        ("/t/alpha/mcp/github", &d),
+        ("/t/beta/mcp/github", &d),
+    ] {
+        for (method, body) in [
+            ("POST", Some(initialize())),
+            ("GET", None),
+            ("DELETE", None),
+        ] {
+            let r = mcp(&app, method, path, Some(token), None, &[], body).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(r.code(), "invalid_token", "{method} {path}: {:?}", r.body);
+        }
+    }
+    assert!(fake.recorded_requests().is_empty(), "the upstream saw none");
+    for (path, token) in [
+        ("/t/alpha/mcp/github", &a),
+        ("/t/beta/mcp/github", &b),
+        ("/mcp/github", &d),
+    ] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            None,
+            &[],
+            Some(initialize()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {:?}", r.body);
+    }
+    assert_eq!(fake.recorded_requests().len(), 3);
+}
+
+/// A's MCP session id is unknown at B and at the default tenant, and the default tenant's and
+/// B's are unknown at A (`404 session_unknown`); A's token with A's session at the default
+/// tenant's endpoint is `401`. At A, A's session goes on.
+#[tokio::test]
+async fn mcp_a_session_of_one_tenant_is_unknown_at_another() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    let open = |path: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            mcp(
+                &app,
+                "POST",
+                path,
+                Some(&token),
+                None,
+                &[],
+                Some(initialize()),
+            )
+            .await
+            .session()
+        }
+    };
+    let sa = open("/t/alpha/mcp/github", a.clone()).await;
+    let sb = open("/t/beta/mcp/github", b.clone()).await;
+    let sd = open("/mcp/github", d.clone()).await;
+    let seen = fake.recorded_requests().len();
+    for (path, token, session) in [
+        ("/t/beta/mcp/github", &b, &sa),
+        ("/mcp/github", &d, &sa),
+        ("/t/alpha/mcp/github", &a, &sb),
+        ("/t/alpha/mcp/github", &a, &sd),
+        ("/t/beta/mcp/github", &b, &sd),
+    ] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            Some(session),
+            &[],
+            Some(tools_list()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {:?}", r.body);
+        assert_eq!(r.code(), "session_unknown", "{path}");
+    }
+    let r = mcp(
+        &app,
+        "POST",
+        "/mcp/github",
+        Some(&a),
+        Some(&sa),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        fake.recorded_requests().len(),
+        seen,
+        "nothing went upstream"
+    );
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        Some(&sa),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+/// Two tenants with the same server name and the same upstream URL, whose upstream gives every
+/// session the same id, stay apart: each binds that id for its own principal (no
+/// `session_mismatch`), each upstream request carries the tenant's own credential, and a tool
+/// one tenant's upstream listed is not listed for the other (`tool_not_listed` there until it
+/// lists it itself).
+#[tokio::test]
+async fn two_tenants_with_the_same_server_and_upstream_url_stay_apart() {
+    let fake = FakeMcpServer::new(&["read_file", "write_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    with_credential(&f, "alpha");
+    with_credential(&f, "beta");
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (pa, pb) = ("/t/alpha/mcp/github", "/t/beta/mcp/github");
+
+    let sa = mcp(&app, "POST", pa, Some(&a), None, &[], Some(initialize()))
+        .await
+        .session();
+    let r = mcp(
+        &app,
+        "POST",
+        pa,
+        Some(&a),
+        Some(&sa),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let sb = mcp(&app, "POST", pb, Some(&b), None, &[], Some(initialize()))
+        .await
+        .session();
+    assert_eq!(sa, sb, "the upstream gives the same id to both");
+    // `write_file` was listed at alpha only.
+    let r = mcp(
+        &app,
+        "POST",
+        pb,
+        Some(&b),
+        Some(&sb),
+        &[],
+        Some(call("write_file")),
+    )
+    .await;
+    assert_eq!(r.code(), "tool_not_listed", "{:?}", r.body);
+    let r = mcp(
+        &app,
+        "POST",
+        pa,
+        Some(&a),
+        Some(&sa),
+        &[],
+        Some(call("write_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["error"].is_null(), "{:?}", r.body);
+    // Once beta lists it, beta's call passes too, in its own binding of the same id.
+    let r = mcp(
+        &app,
+        "POST",
+        pb,
+        Some(&b),
+        Some(&sb),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = mcp(
+        &app,
+        "POST",
+        pb,
+        Some(&b),
+        Some(&sb),
+        &[],
+        Some(call("write_file")),
+    )
+    .await;
+    assert!(r.body["error"].is_null(), "{:?}", r.body);
+
+    // Each request upstream carried its own tenant's credential, in order.
+    let seen: Vec<String> = fake
+        .recorded_requests()
+        .iter()
+        .map(|r| {
+            r.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let (ca, cb) = (
+        format!("Bearer {}", upstream_secret("alpha")),
+        format!("Bearer {}", upstream_secret("beta")),
+    );
+    assert_eq!(seen, [&ca, &ca, &cb, &ca, &cb, &cb].map(String::clone));
+}
+
+/// `[limits] mcp_requests_per_minute` counts each run apart: a run of `alpha` that used up its
+/// minute does not use up a run of `beta` or of the default tenant at the same server.
+#[tokio::test]
+async fn the_mcp_rate_limit_is_kept_per_run_of_each_tenant() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.mcp_requests_per_minute = 1;
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    let first = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let again = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS);
+    for (path, token) in [("/t/beta/mcp/github", &b), ("/mcp/github", &d)] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            None,
+            &[],
+            Some(initialize()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {:?}", r.body);
+    }
+}
+
+/// A resolver that answers from a table.
+struct Table(HashMap<String, Vec<IpAddr>>);
+
+impl reqwest::dns::Resolve for Table {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let addrs: Vec<SocketAddr> = self
+            .0
+            .get(name.as_str())
+            .into_iter()
+            .flatten()
+            .map(|ip| SocketAddr::new(*ip, 0))
+            .collect();
+        Box::pin(std::future::ready(Ok(
+            Box::new(addrs.into_iter()) as reqwest::dns::Addrs
+        )))
+    }
+}
+
+/// A tenant's upstream is reached only where `[tenancy] egress_allow` lets it: a listed name
+/// that resolves to a loopback address outside every listed range (as a rebound name does) is
+/// never contacted (`502`, the loopback server sees nothing); with the range listed it is.
+/// A literal address outside the list never loads at all.
+#[tokio::test]
+async fn a_tenant_upstream_outside_egress_allow_is_never_contacted() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let counted = fake.router().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            next.run(req)
+        },
+    ));
+    let _up = attenuo_proxy::testing::spawn_router_on(listener, counted)
+        .await
+        .unwrap();
+    let resolver = Arc::new(Table(HashMap::from([(
+        "up.test".to_owned(),
+        vec![IpAddr::from([127, 0, 0, 1])],
+    )])));
+    let server = |ranges: &[&str], url: String| {
+        let mut f = Fixture::new();
+        if let Some(t) = f.config.tenancy.as_mut() {
+            t.egress_allow.push("up.test".into());
+            t.egress_allow
+                .extend(ranges.iter().map(|r| (*r).to_owned()));
+        }
+        f.edit_tenant("alpha", |t| {
+            t.replace("https://mcp.example.com/github", &url)
+        });
+        let mut base = f.config.clone();
+        base.tenancy = None;
+        let state = AppState::from_config(&base)
+            .unwrap()
+            .with_tenancy_resolving_for_tests(&f.config, resolver.clone())
+            .unwrap();
+        let state = Arc::new(state);
+        (f.router(&state), state, f)
+    };
+
+    // Listed by name, resolving outside the ranges: refused before any connection.
+    let (app, state, _f) = server(&[], format!("http://up.test:{port}/mcp"));
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{:?}", r.body);
+    assert_eq!(r.code(), "upstream_unreachable", "{:?}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the upstream was reached");
+
+    // A literal address outside the list: the tenant does not load, so it has no routes.
+    let (app, _state, _f) = server(&[], format!("http://127.0.0.1:{port}/mcp"));
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the upstream was reached");
+
+    // With the range listed, the same name is reached, through the tenant's own client (the
+    // name resolves only through the tenant's resolver).
+    let (app, state, _f) = server(&["127.0.0.1/32"], format!("http://up.test:{port}/mcp"));
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// A `401` at `/t/{tenant}/mcp/{server}` names the tenant's protected-resource metadata in
+/// `resource_metadata`, and that URL serves the document whose `resource` is the tenant's
+/// endpoint; the default tenant's names its own.
+#[tokio::test]
+async fn the_challenge_names_the_tenants_own_resource_metadata() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, _state) = f.server();
+    for (path, prefix) in [("/t/alpha/mcp/github", "/t/alpha"), ("/mcp/github", "")] {
+        let r = mcp(&app, "POST", path, None, None, &[], Some(initialize())).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let challenges: Vec<String> = r
+            .headers
+            .get_all("www-authenticate")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        let metadata = format!("{PUBLIC}/.well-known/oauth-protected-resource{prefix}/mcp/github");
+        assert!(!challenges.is_empty(), "{path}");
+        for c in &challenges {
+            assert!(
+                c.contains(&format!("resource_metadata=\"{metadata}\"")),
+                "{path}: {c}"
+            );
+        }
+        let doc = send(
+            &app,
+            "GET",
+            metadata.strip_prefix(PUBLIC).unwrap(),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(doc.status, StatusCode::OK, "{metadata}");
+        assert_eq!(doc.json()["resource"], json!(format!("{PUBLIC}{path}")));
+    }
+}
+
+/// A DPoP-bound token of A needs a proof for A's own MCP URL: a proof for the default
+/// tenant's URL of the same server is refused there.
+#[tokio::test]
+async fn a_dpop_proof_at_a_tenants_mcp_endpoint_names_its_own_url() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let cnf = attenuo_token::dpop::Confirmation::jkt(key.thumbprint());
+    let (bound, _) = mint_bound_root(&state, &alpha, Some(cnf));
+    let now = state.now();
+    let auth = format!("DPoP {bound}");
+    let send_with = |proof: String| {
+        let (app, auth) = (app.clone(), auth.clone());
+        async move {
+            let headers = [("authorization", auth.as_str()), ("dpop", proof.as_str())];
+            mcp(
+                &app,
+                "POST",
+                "/t/alpha/mcp/github",
+                None,
+                None,
+                &headers,
+                Some(initialize()),
+            )
+            .await
+        }
+    };
+    let wrong = key.proof("POST", &format!("{PUBLIC}/mcp/github"), Some(&bound), now);
+    let r = send_with(wrong).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+    assert_eq!(r.code(), "invalid_dpop_proof");
+    let right = key.proof(
+        "POST",
+        &format!("{PUBLIC}/t/alpha/mcp/github"),
+        Some(&bound),
+        now,
+    );
+    let r = send_with(right).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+/// Read `body` until it ends, at most 15 s: its text.
+async fn read_to_end(body: Body) -> String {
+    let mut stream = body.into_data_stream();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+            Ok(Some(Err(_)) | None) => return text,
+            Err(_) => panic!("the stream did not end: {text}"),
+        }
+    }
+}
+
+/// Open the `GET` listen stream of `session` at `alpha` with `token`, and read its first event.
+async fn listen(app: &axum::Router, token: &str, session: &str) -> Body {
+    let req = Request::builder()
+        .method("GET")
+        .uri("/t/alpha/mcp/github")
+        .header("accept", "text/event-stream")
+        .header("authorization", bearer(token))
+        .header("mcp-session-id", session)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut stream = res.into_body().into_data_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("a first event")
+        .expect("a first event")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("notifications/message"));
+    Body::from_stream(stream)
+}
+
+/// The sessions of a tenant end when its state is rebuilt (here a tenants reload that changed
+/// its file, then one that disabled it): an open listen stream ends at its next re-check with
+/// `tenant_changed`, and the old session id is unknown to the new state, where a new session
+/// starts with every check a first one gets.
+#[tokio::test]
+async fn the_sessions_of_a_tenant_end_when_its_state_is_rebuilt() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.stream_recheck_seconds = 1;
+    let (app, state) = f.server();
+    let first = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &first);
+    let p = "/t/alpha/mcp/github";
+    let s = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize()))
+        .await
+        .session();
+    let open = listen(&app, &a, &s).await;
+
+    f.edit_tenant("alpha", |t| format!("display_name = \"Alpha\"\n{t}"));
+    reload(&state).await;
+    let ended = read_to_end(open).await;
+    assert!(ended.contains("tenant_changed"), "{ended}");
+    let r = mcp(&app, "POST", p, Some(&a), Some(&s), &[], Some(tools_list())).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    assert_eq!(r.code(), "session_unknown");
+    let second = tenant(&state, "alpha").await;
+    assert!(!Arc::ptr_eq(&first, &second), "a new state");
+    // The old state's own proxy, now that the new state is built and in force: every request
+    // through it is refused, its own session id included. The in-force check asks which state
+    // is served, not only whether one was built.
+    let old = first.proxy().expect("the old state has a proxy").clone();
+    let r = mcp(
+        &old,
+        "POST",
+        "/mcp/github",
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    assert_eq!(r.code(), "tenant_changed");
+    drop(first);
+    let s = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize()))
+        .await
+        .session();
+    let open = listen(&app, &a, &s).await;
+
+    // Disabled: the stream of the state that served it ends too.
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    let ended = read_to_end(open).await;
+    assert!(ended.contains("tenant_changed"), "{ended}");
+    let r = mcp(&app, "POST", p, Some(&a), Some(&s), &[], Some(tools_list())).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        serde_json::to_value(&r.body).unwrap()["code"],
+        "tenant_unknown"
+    );
+}
+
+/// The gateway secret of a tenant's `[[ext_authz]]` entry.
+fn gateway_secret(tenant: &str) -> String {
+    format!("{tenant}-gateway-value")
+}
+
+/// `/t/{tenant}/ext-authz/v1/mcp/{server}`: each tenant's entry for `github` takes its own
+/// gateway secret and its own tokens and decides with its own policy; A's secret or A's token
+/// at B is refused, and the default tenant, which has no entry, does not serve the route. A
+/// tenant without an entry answers its route as an unknown path.
+#[tokio::test]
+async fn ext_authz_of_one_tenant_decides_for_that_tenant_only() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.require_listed_tools = false;
+    for name in ["alpha", "beta"] {
+        let digest = sha256_hex(&gateway_secret(name));
+        f.edit_tenant(name, |t| {
+            format!("{t}[[ext_authz]]\nserver = \"github\"\nsecret_sha256 = \"{digest}\"\n")
+        });
+    }
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    let check = |path: &'static str, secret: String, token: String| {
+        let app = app.clone();
+        async move {
+            let headers = [
+                ("x-attenuo-gateway-secret", secret.as_str()),
+                ("x-envoy-auth-partial-body", "false"),
+            ];
+            mcp(
+                &app,
+                "POST",
+                path,
+                Some(&token),
+                None,
+                &headers,
+                Some(call("read_file")),
+            )
+            .await
+        }
+    };
+    let (ga, gb) = (gateway_secret("alpha"), gateway_secret("beta"));
+    let (xa, xb) = (
+        "/t/alpha/ext-authz/v1/mcp/github",
+        "/t/beta/ext-authz/v1/mcp/github",
+    );
+    // At each tenant, with its own secret and token: its own policy decides.
+    let r = check(xa, ga.clone(), a.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = check(xb, gb.clone(), b.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // A's secret at B, whatever the token.
+    for token in [&a, &b] {
+        let r = check(xb, ga.clone(), token.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.code(), "ext_authz_unauthenticated");
+    }
+    // B's secret with A's or the default's token at B.
+    for token in [&a, &d] {
+        let r = check(xb, gb.clone(), token.clone()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        assert_eq!(r.code(), "invalid_token");
+    }
+    // The default tenant has no entry: its route is an unknown path.
+    let unknown = send(&app, "POST", "/no/such/path", &[], None).await;
+    let r = send(&app, "POST", "/ext-authz/v1/mcp/github", &[], None).await;
+    assert_eq!((r.status, &r.bytes), (unknown.status, &unknown.bytes));
+    // Nor has a tenant whose file names none: the same answer.
+    f.edit_tenant("beta", |t| t[..t.find("[[ext_authz]]").unwrap()].to_owned());
+    reload(&state).await;
+    let r = send(&app, "POST", xb, &[], None).await;
+    assert_eq!((r.status, &r.bytes), (unknown.status, &unknown.bytes));
+    assert!(
+        fake.recorded_requests().is_empty(),
+        "the gateway route calls no upstream"
+    );
+}
+
+/// The keys of a fake IdP on loopback, and the ID tokens it signs.
+struct FakeIdp {
+    _server: Spawned,
+    issuer: String,
+    key: attenuo_token::dpop::DpopKey,
+}
+
+impl FakeIdp {
+    async fn start() -> Self {
+        let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+        let mut jwk = key.public_jwk().clone();
+        jwk["kid"] = json!("idp-1");
+        let jwks = json!({ "keys": [jwk] });
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let jwks = jwks.clone();
+                async move { axum::Json(jwks) }
+            }),
+        );
+        let server = attenuo_proxy::testing::spawn_router(app).await.unwrap();
+        Self {
+            issuer: format!("http://{}", server.addr),
+            _server: server,
+            key,
+        }
+    }
+
+    /// An ID token of `alice` for the client `aud`.
+    fn id_token(&self, aud: &str, now: time::OffsetDateTime) -> String {
+        let now = now.unix_timestamp();
+        self.key.sign_jws(
+            &json!({"alg": self.key.alg(), "typ": "JWT", "kid": "idp-1"}),
+            &json!({"iss": self.issuer, "sub": "alice", "aud": aud,
+                    "iat": now, "exp": now + 300}),
+        )
+    }
+}
+
+/// `/t/{tenant}/approvals/{id}`, with a real ID token: both tenants trust the same IdP (a fake
+/// one on loopback, inside `egress_allow`) and the same user. A's approval at B, with A's
+/// user's valid ID token, is `404` for `GET` and for a decision, and the token is not used up
+/// there: at A the same token then decides it.
+#[tokio::test]
+async fn approvals_an_approval_of_one_tenant_is_unknown_at_another_with_its_users_id_token() {
+    let idp = FakeIdp::start().await;
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    let section = format!(
+        "[[idps]]\nissuer = \"{}\"\njwks_url = \"{}/jwks\"\nallowed_algs = [\"EdDSA\", \"ES256\"]\n",
+        idp.issuer, idp.issuer
+    );
+    for name in ["alpha", "beta"] {
+        f.edit_tenant(name, |t| {
+            t.replace(
+                "[[idps]]\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n",
+                &section,
+            )
+        });
+    }
+    std::fs::write(f.tenant_dir("beta").join("policies.cedar"), policy("beta")).unwrap();
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let (a_root, _) = mint_root_of(&state, &alpha, None, &idp.issuer);
+    let (b_root, _) = mint_root_of(&state, &beta, None, &idp.issuer);
+    let ask = |tenant: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let asked = send(
+                &app,
+                "POST",
+                &format!("/t/{tenant}/access/v1/evaluation"),
+                &[("authorization", &bearer(&token))],
+                Some(authzen_body("delete_repo")),
+            )
+            .await;
+            asked.json()["context"]["approval_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an approval: {:?}", asked.json()))
+                .to_owned()
+        }
+    };
+    let id = ask("alpha", a_root).await;
+    let b_id = ask("beta", b_root).await;
+    // The root agent is `planner`: an approval ID token names it as its audience.
+    let id_token = idp.id_token("planner", state.now());
+    let auth = [("authorization", bearer(&id_token))];
+    let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // The same user's token reads B's own approval at B: the IdP is trusted there.
+    let theirs = send(
+        &app,
+        "GET",
+        &format!("/t/beta/approvals/{b_id}"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{:?}", theirs.json());
+    for path in [
+        format!("/t/beta/approvals/{id}"),
+        format!("/approvals/{id}"),
+    ] {
+        let x = send(&app, "GET", &path, &auth, None).await;
+        assert_eq!(
+            x.status,
+            StatusCode::NOT_FOUND,
+            "GET {path}: {:?}",
+            x.json()
+        );
+        let body = Some(json!({"decision": "grant"}));
+        let x = send(&app, "POST", &path, &auth, body).await;
+        assert_eq!(
+            x.status,
+            StatusCode::NOT_FOUND,
+            "POST {path}: {:?}",
+            x.json()
+        );
+        assert!(
+            !String::from_utf8_lossy(&x.bytes).contains("alpha"),
+            "{path}"
+        );
+    }
+    // At A, the same ID token, not used up at B, decides A's approval.
+    let body = Some(json!({"decision": "grant"}));
+    let x = send(
+        &app,
+        "POST",
+        &format!("/t/alpha/approvals/{id}"),
+        &auth,
+        body,
+    )
+    .await;
+    assert_eq!(x.status, StatusCode::OK, "{:?}", x.json());
+    assert_eq!(x.json()["state"], "granted");
+}
+
+/// The metrics' route label of a tenant's MCP request is the outer template, the same series
+/// for every tenant, naming none.
+#[tokio::test]
+async fn a_tenants_mcp_request_is_counted_under_the_outer_template() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let text = state.metrics.render();
+    assert!(
+        text.contains("route=\"/t/{tenant}/mcp/{server}\""),
+        "{text}"
+    );
+    assert!(!text.contains("/t/alpha"), "{text}");
+}

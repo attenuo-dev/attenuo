@@ -220,6 +220,11 @@ pub struct TenantState {
     /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
     /// made with it ([`TenantState::path`]).
     route_prefix: String,
+    /// The MCP proxy of a tenant other than the default (plan PR 8): its own router, session
+    /// table and upstream clients, set once right after the state is built
+    /// (`crate::tenancy::proxy`), before any request can reach the state. Empty for the
+    /// default tenant, whose proxy is part of the main router.
+    proxy: std::sync::OnceLock<axum::Router>,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -255,6 +260,7 @@ impl TenantState {
         };
         Self {
             route_prefix,
+            proxy: std::sync::OnceLock::new(),
             id,
             stores: p.stores,
             keys: p.keys,
@@ -302,6 +308,16 @@ impl TenantState {
     /// otherwise.
     pub fn route_prefix(&self) -> &str {
         &self.route_prefix
+    }
+
+    /// The MCP proxy of this state of a tenant other than the default, once set.
+    pub(crate) fn proxy(&self) -> Option<&axum::Router> {
+        self.proxy.get()
+    }
+
+    /// Set the MCP proxy of this state; `false` when it was set already (it is kept).
+    pub(crate) fn set_proxy(&self, router: axum::Router) -> bool {
+        self.proxy.set(router).is_ok()
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so

@@ -1,0 +1,153 @@
+//! The MCP proxy of a tenant other than the default (plan PR 8): `/t/{tenant}/mcp/{server}`
+//! and `/t/{tenant}/ext-authz/v1/mcp/{server}`, served by a proxy router of the tenant's own.
+//!
+//! **One proxy per state of a tenant.** [`mount`] builds it right after the tenant's state
+//! ([`crate::tenancy::runtime::build`]) and before the state is kept for requests, and sets it
+//! in the state ([`TenantState::proxy`]). Everything the proxy holds in memory is then the
+//! tenant's alone: the session table (`Mcp-Session-Id` bindings and the per-principal caps),
+//! the tool names each upstream listed, the answers awaited on listen streams with their
+//! labels, the bounded record windows, and the upstreams themselves, by the tenant's server
+//! names. Nothing is keyed by a server name or a session id across tenants, because no table
+//! is shared: two tenants with the same server name and the same upstream URL have two
+//! proxies.
+//!
+//! **What it is built from.** All the tenant's: its `[[upstreams]]` and `[[ext_authz]]` (from
+//! its `tenant.toml`, as `crate::tenancy::spec::as_config` puts them in the config), the
+//! upstream credentials its state read through the checked readers, its resource indicators
+//! and the URLs of its protected-resource metadata (so a `401`'s `resource_metadata` is
+//! `/.well-known/oauth-protected-resource/t/<name>/mcp/<server>`, the document served for it),
+//! and an authorizer ([`crate::authz::ServerAuthorizer`]) over its keys and its pipeline, so
+//! its tokens verify under its issuer and keys only, its policy decides, and its records go
+//! to its chain through its store handles. The DPoP proof of a request names the URL under the
+//! tenant's prefix. The platform gives only what is platform-wide by design: `[proxy]` (limits
+//! and timeouts), `[token] dpop` with the DPoP checker and its replay cache, `[limits]` (the
+//! MCP bucket is keyed by the run's root lease, which the server makes and which is unique
+//! across tenants), tracing, the clock and the leadership.
+//!
+//! **Egress.** Every upstream request of the tenant goes through one HTTP client made with
+//! the platform's `[tenancy] egress_allow` ([`crate::tenancy::egress::Egress::apply`]: names
+//! resolved through the allow list, no redirect, no proxy from the environment), with a
+//! credential or without. Every upstream URL is checked against the list
+//! ([`crate::tenancy::egress::Egress::check_target`]) before the proxy is built, and a URL that
+//! fails stops the build: the tenant answers `tenant_unknown`. A tenants reload checked the same
+//! URLs already; an upstream's URL and the list cannot change while the proxy lives, so this
+//! check holds for each of its requests, and a name that resolves outside the list at connect
+//! is refused by the client's resolver before any connection.
+//!
+//! **When the state is rebuilt, its sessions end.** A new state (a tenants reload that changed
+//! the tenant's files, a keys entry made anew) has a new proxy with an empty session table, so
+//! a session id of the old state is unknown there (`404`, the MCP signal to start a new
+//! session, which gets every check a first session gets). The old proxy serves no new request:
+//! the dispatch always takes the proxy of the state in force. Its open streams (a listen
+//! stream, a `POST` answered over SSE) end at their next re-check: the authorizer refuses
+//! every request and lease check once its state is not the one in force
+//! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. So nothing of a session
+//! carries on against a state built from other files. The same holds when the tenant is
+//! disabled or removed.
+
+use std::sync::{Arc, Weak};
+
+use crate::state::AppState;
+use crate::tenancy::spec::TenantSpec;
+use crate::tenant::TenantState;
+
+/// Build the MCP proxy of `tenant`, the state just built from `spec`, and set it in the state.
+/// `app` is the server's state, held weakly by the check of whether `tenant` is still in force.
+/// Blocking: it builds HTTP clients. It reads no file: it runs with an empty set of checked
+/// files, so a reader that asked for one would be refused.
+///
+/// # Errors
+///
+/// When tenancy is off, an upstream URL is refused by `[tenancy] egress_allow`, a metadata URL
+/// cannot be put in a challenge, the client cannot be built, or the state has a proxy already.
+pub(crate) fn mount(
+    app: Weak<AppState>,
+    state: &AppState,
+    tenant: &Arc<TenantState>,
+    spec: &TenantSpec,
+) -> anyhow::Result<()> {
+    crate::tenancy::files::with_checked(
+        Arc::new(crate::tenancy::files::CheckedFiles::default()),
+        || mount_checked(app, state, tenant, spec),
+    )
+}
+
+fn mount_checked(
+    app: Weak<AppState>,
+    state: &AppState,
+    tenant: &Arc<TenantState>,
+    spec: &TenantSpec,
+) -> anyhow::Result<()> {
+    let tenancy = state
+        .tenancy()
+        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
+    let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
+    let egress = tenancy.egress();
+    for u in &c.upstreams {
+        let url = reqwest::Url::parse(&u.url)
+            .map_err(|_| anyhow::anyhow!("[[upstreams]] `{}`: the URL does not parse", u.name))?;
+        egress
+            .check_target(&url)
+            .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}", u.name))?;
+    }
+    let config = c
+        .proxy
+        .apply(attenuo_proxy::ProxyConfig::new(
+            c.server.listen,
+            c.upstreams.clone(),
+        ))
+        .with_ext_authz(c.ext_authz.clone());
+    let client = egress
+        .apply(reqwest::Client::builder().connect_timeout(config.upstream_connect_timeout))
+        .build()
+        .map_err(|e| anyhow::anyhow!("the tenant's upstream client: {e}"))?;
+    let config = config
+        .with_challenges(
+            tenant
+                .oauth_discovery
+                .as_ref()
+                .map(|d| d.metadata_urls())
+                .unwrap_or_default(),
+            c.token.dpop != crate::config::DpopMode::Off,
+        )?
+        .with_resource_binding(tenant.resource_indicators.binding().clone())
+        .with_credentials(tenant.upstream_credentials.clone())
+        .with_upstream_client(attenuo_proxy::UpstreamClient::new(client));
+    let authorizer =
+        crate::authz::ServerAuthorizer::new(tenant.keys.clone(), tenant.pipeline.clone())
+            .with_dpop(state.dpop.clone())
+            .with_trace(state.trace.clone())
+            .with_limits(state.limits.clone())
+            .with_leadership(state.leadership.clone())
+            .for_tenant(tenant, in_force(app, tenant));
+    let router =
+        attenuo_proxy::router_with_clock(config, Arc::new(authorizer), state.clock.clone())
+            // As on the default tenant's proxy: the request's client certificate as its
+            // thumbprint only, for tokens bound to a certificate.
+            .layer(axum::middleware::from_fn(
+                crate::cert_binding::expose_to_proxy,
+            ));
+    anyhow::ensure!(tenant.set_proxy(router), "the tenant's state has a proxy");
+    Ok(())
+}
+
+/// Whether `tenant` is the state its tenant is served from now: the tenant has routes (enabled,
+/// with keys) and the state kept for its spec and keys entry in force is this one. `false` once
+/// the server or the state is gone.
+fn in_force(app: Weak<AppState>, tenant: &Arc<TenantState>) -> crate::authz::InForceCheck {
+    let id = tenant.id().clone();
+    let me = Arc::downgrade(tenant);
+    Arc::new(move || {
+        let (Some(app), Some(me)) = (app.upgrade(), me.upgrade()) else {
+            return false;
+        };
+        let registry = app.tenants();
+        let Some((spec, keys)) = registry.routable(&id) else {
+            return false;
+        };
+        matches!(
+            registry.built(id.as_str(), &spec, &keys, app.now()),
+            Some(Some(s)) if Arc::ptr_eq(&s, &me)
+        )
+    })
+}

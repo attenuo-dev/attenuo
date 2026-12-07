@@ -18,8 +18,9 @@
 //! the caps in force, its digest and whether it is enabled; and its keys (PR 7). Its routes on
 //! the main listener, under `/t/{tenant}/` (`routes`, PR 8), are served from a
 //! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). It has no
-//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), no notifiers or export
-//! sinks (PR 12), and no MCP proxy or gateway route (the follow-up of PR 8).
+//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), and no notifiers or
+//! export sinks (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
+//! with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
@@ -31,6 +32,7 @@ pub(crate) mod files;
 pub mod key_reload;
 pub mod keys;
 pub mod paths;
+pub(crate) mod proxy;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -136,6 +138,16 @@ impl Tenancy {
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
+    }
+
+    /// Tests: `self`, with the egress rule resolving names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_resolver_for_tests(
+        mut self,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Self {
+        self.egress = egress::Egress::with_resolver(self.egress.allow().clone(), resolver);
+        self
     }
 
     /// Where the tenants' keys are.

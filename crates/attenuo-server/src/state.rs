@@ -757,9 +757,31 @@ impl AppState {
     /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read.
     #[cfg(test)]
     pub(crate) fn with_tenancy_for_tests(self, config: &Config) -> anyhow::Result<Self> {
-        let mut state = self;
         let tenancy = crate::tenancy::Tenancy::from_config(config)?
             .context("the test config has no [tenancy] with enabled = true")?;
+        self.with_given_tenancy_for_tests(tenancy)
+    }
+
+    /// Tests: [`AppState::with_tenancy_for_tests`], with the tenants' egress rule resolving
+    /// names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_tenancy_resolving_for_tests(
+        self,
+        config: &Config,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> anyhow::Result<Self> {
+        let tenancy = crate::tenancy::Tenancy::from_config(config)?
+            .context("the test config has no [tenancy] with enabled = true")?
+            .with_resolver_for_tests(resolver);
+        self.with_given_tenancy_for_tests(tenancy)
+    }
+
+    #[cfg(test)]
+    fn with_given_tenancy_for_tests(
+        self,
+        tenancy: crate::tenancy::Tenancy,
+    ) -> anyhow::Result<Self> {
+        let mut state = self;
         let now = state.now();
         let scan = tenancy.scan(now).map_err(|e| anyhow::anyhow!(e))?;
         let (tenants, changes) =
