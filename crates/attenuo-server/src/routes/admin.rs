@@ -1928,11 +1928,17 @@ pub async fn audit_export(
 /// `POST /admin/policies/reload`: re-read `policy.policies_path` and swap the policy set if it
 /// parses and validates.
 ///
+/// With tenancy on (plan PR 9) the default tenant is bounded as every tenant is: a file larger
+/// than `[tenancy] max_policy_bytes` is refused before it is parsed (`422 policy_too_large`),
+/// a `platform:` policy id is refused, and the platform guard stays with the new set
+/// (`PolicyEngine::with_policies_reloaded` keeps it). Without tenancy nothing of this applies.
+///
 /// # Errors
 ///
 /// 409 `reload_unavailable` when `policy.policies_path` is not configured, 500 `server_error` when
-/// the file cannot be read or the loaded policy info lock is poisoned, and 422 when the file does not parse or
-/// validate (the previous set stays in force).
+/// the file cannot be read or the loaded policy info lock is poisoned, 422 `policy_too_large`
+/// with tenancy on and a file above `[tenancy] max_policy_bytes`, and 422 `policy_invalid` when
+/// the file does not parse or validate (the previous set stays in force).
 pub async fn reload_policies(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -1949,11 +1955,26 @@ pub async fn reload_policies(
     // blocking task that records and swaps, so a reload whose client went away still ends
     // before the next one starts.
     let reloading = Arc::clone(&tenant.policy_reload).lock_owned().await;
+    let now = state.now();
+    // With tenancy on, the bound of every tenant's policy file, before the file is read whole
+    // and again on the text read, before it is parsed (plan PR 9).
+    let bounds = crate::state::PolicyBounds::of_default(&state);
+    if bounds.max_bytes.is_some() {
+        let len = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?
+            .len();
+        if let Err(e) = bounds.check_size("[policy] policies_path", len) {
+            return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
+        }
+    }
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
+    if let Err(e) = bounds.check_size("[policy] policies_path", text.len() as u64) {
+        return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
+    }
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
-    let now = state.now();
     // Compile the new set on the blocking pool from a snapshot of the engine in force, with no
     // lock held: decisions go on with the old engine meanwhile (A-7). Then swap it in whole.
     let compiling = tenant.clone();
@@ -2074,6 +2095,24 @@ pub async fn reload_policies(
         "sha256": digest,
         "audit_id": audit_id,
     })))
+}
+
+/// A default tenant's policy reload refused for its size (`422 policy_too_large`, plan PR 9),
+/// recorded as a `deny`.
+async fn policy_too_large(
+    state: &Arc<AppState>,
+    tenant: &TenantCtx,
+    who: AdminIdentity,
+    path: &std::path::Path,
+    e: anyhow::Error,
+    now: OffsetDateTime,
+) -> ApiError {
+    let refusal = ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "policy_too_large",
+        format!("{e}; the previous set stays in force"),
+    );
+    audited_refusal(state, tenant, who, POLICY_RELOAD_TOOL, path, refusal, now).await
 }
 
 /// Audit a refused reload (`tool` is `admin.operators.reload`, `admin.agents.reload` or

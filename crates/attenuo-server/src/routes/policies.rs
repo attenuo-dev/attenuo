@@ -45,7 +45,11 @@ fn lock_poisoned() -> ApiError {
 /// `{path, sha256, loaded_at, policy_ids, warnings, policies: [{id, text}]}`. `sha256` and
 /// `loaded_at` describe the file text the engine loaded (at startup or by the last successful
 /// reload), so after an edit that was not reloaded they still describe the old text. `path`
-/// and `sha256` are `null` when no `policy.policies_path` is configured.
+/// and `sha256` are `null` when no `policy.policies_path` is configured. With a platform guard
+/// (tenancy on with `[tenancy] guard_policies`, plan PR 9) the answer also has `guard:
+/// {policy_ids, policies: [{id, text}]}`, the guard the engine holds apart from the set: a
+/// tenant must be able to read the rules that deny its calls. Without one the member is
+/// absent and the answer is as before.
 ///
 /// # Errors
 ///
@@ -62,14 +66,25 @@ pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
         .into_iter()
         .map(|(id, text)| json!({ "id": id, "text": text }))
         .collect();
-    Ok(Json(json!({
+    let mut body = json!({
         "path": tenant.policies_path,
         "sha256": loaded.sha256,
         "loaded_at": loaded.loaded_at.format(&Rfc3339).map_err(ApiError::internal)?,
         "policy_ids": engine.policy_ids(),
         "warnings": engine.validation_warnings(),
         "policies": policies,
-    })))
+    });
+    if let Some(guard) = engine.guard() {
+        body["guard"] = json!({
+            "policy_ids": guard.policy_ids(),
+            "policies": guard
+                .policy_texts()
+                .into_iter()
+                .map(|(id, text)| json!({ "id": id, "text": text }))
+                .collect::<Vec<_>>(),
+        });
+    }
+    Ok(Json(body))
 }
 
 /// `GET /admin/policies/check`: lint `policy.policies_path` as it is on disk now, against the

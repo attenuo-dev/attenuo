@@ -761,7 +761,27 @@ impl AppState {
         let tenancy = crate::tenancy::Tenancy::from_config(config)?
             .context("the test config has no [tenancy] with enabled = true")?;
         let now = state.now();
-        let scan = tenancy.scan(now).map_err(|e| anyhow::anyhow!(e))?;
+        // The platform guard first (plan PR 9), then the default tenant's engine with it and
+        // with every tenant's bounds, then the tenants, each checked with it.
+        let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
+        let bounds = PolicyBounds {
+            max_bytes: Some(tenancy.caps().max_policy_bytes),
+            guard: guard.guard.clone(),
+            reserve_platform_ids: true,
+        };
+        let (engine, _) = build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
+            .context("the default tenant's policies with tenancy on")?;
+        let default = Arc::clone(state.tenants.default_tenant());
+        default
+            .pipeline
+            .policy()
+            .swap(Arc::new(engine), &crate::in_force::Changing::for_tests());
+        state
+            .tenants
+            .replace_guard(&crate::in_force::Changing::for_tests(), Arc::new(guard));
+        let scan = tenancy
+            .scan(now, state.tenants.guard())
+            .map_err(|e| anyhow::anyhow!(e))?;
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
@@ -1220,18 +1240,78 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 /// The file is read here (not by the builder) so the digest is of exactly the text the engine
 /// holds.
 pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(config, crate::tenant::DEFAULT_TENANT)
+    build_engine_for(
+        config,
+        crate::tenant::DEFAULT_TENANT,
+        &PolicyBounds::default(),
+    )
+}
+
+/// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
+/// largest policy file, the platform guard, and the reservation of the guard's policy ids.
+/// The default value, with tenancy off, puts nothing: the engine is built as before.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PolicyBounds {
+    /// The largest policy file in bytes (`[tenancy] max_policy_bytes`, as the tenant's caps
+    /// lower it), checked before the text is parsed; `None`: no bound.
+    pub(crate) max_bytes: Option<u64>,
+    /// The platform guard in force, put with the engine (validated against its schema).
+    pub(crate) guard: Option<Arc<attenuo_policy::Guard>>,
+    /// Refuse a policy id only the guard may use (`platform:`) in the tenant's set.
+    pub(crate) reserve_platform_ids: bool,
+}
+
+impl PolicyBounds {
+    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes`, the
+    /// guard of `registry` in force now, and the guard's ids reserved.
+    pub(crate) fn tenancy(max_bytes: u64, registry: &crate::tenant::TenantRegistry) -> Self {
+        Self {
+            max_bytes: Some(max_bytes),
+            guard: registry.guard(),
+            reserve_platform_ids: true,
+        }
+    }
+
+    /// The bounds of `state`'s default tenant: [`PolicyBounds::tenancy`] with the platform's
+    /// caps with tenancy on, none without.
+    pub(crate) fn of_default(state: &AppState) -> Self {
+        match state.tenancy() {
+            Some(t) => Self::tenancy(t.caps().max_policy_bytes, state.tenants()),
+            None => Self::default(),
+        }
+    }
+
+    /// Refuse a policy text of `len` bytes above [`max_bytes`](Self::max_bytes), before it is
+    /// parsed.
+    ///
+    /// # Errors
+    ///
+    /// When it is larger; the message names the size and the bound, never the text.
+    pub(crate) fn check_size(&self, what: &str, len: u64) -> anyhow::Result<()> {
+        match self.max_bytes {
+            Some(max) if len > max => anyhow::bail!(
+                "{what} is {len} bytes, above max_policy_bytes ({max}): the policies are not \
+                 parsed"
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
-/// request the engine builds (ADR-0039 section 3, "Naming in Cedar").
+/// request the engine builds (ADR-0039 section 3, "Naming in Cedar"), with `bounds` (the
+/// largest policy file, the platform guard and the reservation of its ids; none with tenancy
+/// off). Every engine a tenant decides with, the default included, is built here, so each
+/// carries the guard in force when it was built.
 pub(crate) fn build_engine_for(
     config: &Config,
     tenant: &str,
+    bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
     let catalog = config.policy.load_catalog()?;
     let mut builder = PolicyEngineBuilder::new()
         .with_tenant(tenant)
+        .with_platform_ids_reserved(bounds.reserve_platform_ids)
         .with_catalog(catalog)
         .with_unknown_tools(config.policy.unknown_tools)
         .with_legacy_bare_actions(config.policy.legacy_bare_actions)
@@ -1267,10 +1347,12 @@ pub(crate) fn build_engine_for(
              apply to them"
         ),
     }
-    let (builder, digest) = match &config.policy.policies_path {
+    let (mut builder, digest) = match &config.policy.policies_path {
         Some(path) => {
             let text = crate::tenancy::files::read_to_string(path)
                 .with_context(|| format!("loading policies: reading {}", path.display()))?;
+            // The bound before the text is parsed.
+            bounds.check_size("[policy] policies_path", text.len() as u64)?;
             let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
             (builder.with_policies_str(&text), Some(digest))
         }
@@ -1281,6 +1363,9 @@ pub(crate) fn build_engine_for(
             (builder, None)
         }
     };
+    if let Some(guard) = &bounds.guard {
+        builder = builder.with_platform_guard(Arc::clone(guard));
+    }
     let engine = builder.build().context("loading policies")?;
     for w in engine.validation_warnings() {
         tracing::warn!(warning = %w, "policy validation warning");

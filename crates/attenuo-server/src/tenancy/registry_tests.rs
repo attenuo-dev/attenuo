@@ -97,7 +97,7 @@ impl Fixture {
 
     fn scan(&self) -> Scan {
         self.tenancy()
-            .scan(time::OffsetDateTime::now_utc())
+            .scan(time::OffsetDateTime::now_utc(), None)
             .unwrap()
     }
 
@@ -798,7 +798,12 @@ async fn the_routes_need_the_admin_role() {
         expires_at: None,
     });
     let (app, _) = server(&f);
-    for (method, path) in [("GET", "/admin/tenants"), ("POST", "/admin/tenants/reload")] {
+    for (method, path) in [
+        ("GET", "/admin/tenants"),
+        ("POST", "/admin/tenants/reload"),
+        ("POST", "/admin/guard/reload"),
+        ("POST", "/admin/tenants/acme/policies/reload"),
+    ] {
         let (status, body) = send(&app, method, path, &viewer).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
         assert_eq!(body["code"], "admin_role_insufficient");
@@ -815,7 +820,12 @@ async fn without_tenancy_the_routes_are_absent() {
     let (app, state) = crate::build(&plain).unwrap();
     assert!(state.tenancy().is_none());
     let token = admin_token();
-    for (method, path) in [("GET", "/admin/tenants"), ("POST", "/admin/tenants/reload")] {
+    for (method, path) in [
+        ("GET", "/admin/tenants"),
+        ("POST", "/admin/tenants/reload"),
+        ("POST", "/admin/guard/reload"),
+        ("POST", "/admin/tenants/acme/policies/reload"),
+    ] {
         let (status, _) = send(&app, method, path, &token).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
     }

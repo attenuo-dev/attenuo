@@ -1339,6 +1339,14 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "/admin/tenants/reload",
         "a reload acts on the leader, with its record (mounted only with tenancy on)",
     ),
+    (
+        "/admin/tenants/{tenant}/policies/reload",
+        "a reload acts on the leader, with its record (mounted only with tenancy on)",
+    ),
+    (
+        "/admin/guard/reload",
+        "a reload acts on the leader, with its record (mounted only with tenancy on)",
+    ),
     ("/admin/approvals", "reads approvals"),
     ("/admin/approvals/{id}", "reads or decides an approval"),
     (
@@ -3221,6 +3229,7 @@ mod tests {
             ".replace_others(",
             ".put_back_others(",
             ".replace_keyring(",
+            ".replace_guard(",
             "chain_set_signer(",
             "chain_apply_trust(",
         ];
@@ -3243,6 +3252,23 @@ mod tests {
             ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".replace_keyring(", 3, GUARDED),
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
+            ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
+            ("tenancy/guard.rs", ".swap(", 1, GUARDED),
+            ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
+            ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
+            ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
+            (
+                "state.rs",
+                ".swap(",
+                1,
+                "the test-only constructor with tenancy (cfg(test)), before the state serves",
+            ),
+            (
+                "state.rs",
+                ".replace_guard(",
+                1,
+                "the test-only constructor with tenancy (cfg(test)), before the state serves",
+            ),
             (
                 "state.rs",
                 ".replace_keyring(",
@@ -3277,7 +3303,7 @@ mod tests {
             (
                 "state.rs",
                 "Changing::for_tests(",
-                2,
+                4,
                 "the test-only constructor with tenancy (cfg(test)), before the state serves",
             ),
             (
@@ -3333,7 +3359,7 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 6, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
-            ("tenant.rs", 16, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; and the build hook and build count of the tests (cfg(test))"),
+            ("tenant.rs", 17, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),

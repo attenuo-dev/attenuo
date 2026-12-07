@@ -764,7 +764,12 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             .route(
                 "/admin/tenants/reload",
                 post(tenancy::admin::reload_tenants),
-            );
+            )
+            .route(
+                "/admin/tenants/{tenant}/policies/reload",
+                post(tenancy::policy_reload::reload_tenant_policies_route),
+            )
+            .route("/admin/guard/reload", post(tenancy::guard::reload_guard));
     }
     admin_routes
         .route_layer(axum::middleware::from_fn_with_state(

@@ -1,0 +1,341 @@
+//! A tenant's policy reload (ADR-0039 section 5; plan PR 9): the function behind
+//! `POST /t/{tenant}/admin/policies/reload`, which plan PR 10 mounts with the tenant admin
+//! routes. Until then the platform admin reaches it at
+//! `POST /admin/tenants/{tenant}/policies/reload` (mounted only with tenancy on).
+//!
+//! **What it reads, and from which bytes.** A tenant's state is built only from the bytes a
+//! load checked and whose digest is recorded in its spec (plan PR 8, "From the bytes the reload
+//! checked"). A policy reload keeps that rule: it puts a new spec in force, never an engine
+//! built from a file read on the side. It reads every file of the tenant again through the path
+//! rule; every file but the policy file must be the one the spec in force recorded
+//! (`409 tenant_files_changed` otherwise: a tenants reload puts such changes in force). Then it
+//! loads the tenant as a tenants reload does ([`crate::tenancy::Tenancy::load_one`]): the
+//! policy file within the tenant's `max_policy_bytes` before it is parsed, no `platform:` id
+//! in its set, the platform guard in force validated against its schema, and every section
+//! checked, from the bytes it digests. The engine of the answer is built again from exactly
+//! those bytes ([`crate::tenancy::spec::read_checked`]). Its record names the new SHA-256 of
+//! the policy file and the new digest of the tenant's files.
+//!
+//! **What it changes.** Only the tenant's entry in the registry: its spec, with the new digest.
+//! The next request of the tenant builds its state again from that spec (its holds kept, as for
+//! any rebuild: `TenantRegistry::quarantine_of`), with the guard in force. No other tenant's
+//! entry, state or decisions change, nor the default tenant's. A reload that is refused changes
+//! nothing and keeps the old spec, and so the old engine.
+//!
+//! **Order and locks.** It holds the tenants reload's lock from its first read to its swap, so
+//! a tenants reload, a guard reload or another policy reload never crosses it. A node that no
+//! longer serves the request's term answers `503 not_leader` before anything is written. The
+//! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
+//! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
+//! are recorded again after the swap ([`crate::cluster_status::record_in_force_now`]).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use attenuo_core::{Decision, TenantId};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use serde_json::{json, Value};
+
+use crate::error::ApiError;
+use crate::operators::AdminIdentity;
+use crate::state::{AppState, PolicyBounds};
+use crate::tenancy::{Tenancy, TenantEntry};
+
+/// The audit record's tool, as the default tenant's policy reload.
+pub(crate) const TOOL: &str = "admin.policies.reload";
+
+/// What the answer says is unchanged after a refusal.
+const UNCHANGED: &str = "the tenant's policies in force are unchanged";
+
+/// `canonical` relative to the tenant's directory, with `/` separators: how the spec's file
+/// list names it, and how a record or an answer may name it (never the host's path).
+fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
+    let root = tenancy.directory().join(id.as_str());
+    canonical
+        .strip_prefix(&root)
+        .unwrap_or(canonical)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Reload the policies of the tenant `tenant` (not the default, whose reload is
+/// `POST /admin/policies/reload`) as `who` (see the module docs). Answers `tenant`,
+/// `policy_ids`, `warnings`, `path` (relative to the tenant's directory), `sha256` (of the
+/// policy file), `digest` (of the tenant's files), `changed` (whether the policy file differs
+/// from the one in force) and `audit_id`.
+///
+/// # Errors
+///
+/// `409 reload_unavailable` with tenancy off or when the tenant has no `[policy]
+/// policies_path`; `404 tenant_unknown` for a name that is not an enabled tenant here (the
+/// default included); `409 tenant_files_changed` when a file of the tenant other than its
+/// policy file changed since its last load; `422 policy_too_large` when the policy file is
+/// larger than its `max_policy_bytes`; `422 policy_invalid` when the tenant does not load with
+/// it (it does not parse or validate, holds a `platform:` id, the guard in force does not
+/// validate against its schema, or another check of its files refuses it); the refusals of
+/// every reload (`503 not_leader`, `admin_action_not_audited`). Each changes nothing; the
+/// `409 tenant_files_changed` and the 422s are recorded as a `deny` in the tenant's chain.
+pub(crate) async fn reload_tenant_policies(
+    state: &Arc<AppState>,
+    tenant: &str,
+    who: AdminIdentity,
+) -> Result<Value, ApiError> {
+    let tenancy = state.tenancy().cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "reload_unavailable",
+            "tenancy is off: no tenant other than the default has policies to reload",
+        )
+    })?;
+    let unknown = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "tenant_unknown",
+            "no such tenant has policies here",
+        )
+    };
+    let id = TenantId::parse(tenant).map_err(|_| unknown())?;
+    if id.is_default() {
+        return Err(unknown());
+    }
+    // From the first read to the swap: no tenants reload, guard reload or other policy reload
+    // crosses it.
+    let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    let now = state.now();
+    let entry: TenantEntry = state
+        .tenants()
+        .others()
+        .entries
+        .get(id.as_str())
+        .cloned()
+        .filter(TenantEntry::enabled)
+        .ok_or_else(unknown)?;
+    let old = entry.spec.clone().ok_or_else(unknown)?;
+    let policy_path = old.file.policy.policies_path.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "reload_unavailable",
+            format!("tenant `{tenant}` has no [policy] policies_path; there is nothing to reload"),
+        )
+    })?;
+    let rel = relative_name(&tenancy, &id, &policy_path);
+
+    // Every file as it is now, by the path rule: all but the policy file must be the ones the
+    // spec in force recorded.
+    let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let on_disk = state
+        .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
+        .await;
+    let on_disk = match on_disk {
+        Ok(files) => files,
+        Err(why) => {
+            let refusal = files_changed(&tenancy, tenant, &why);
+            return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+        }
+    };
+    let others_of = |files: &[(String, String)]| -> Vec<(String, String)> {
+        files.iter().filter(|(n, _)| *n != rel).cloned().collect()
+    };
+    if others_of(&on_disk) != others_of(&old.files) {
+        let refusal = files_changed(
+            &tenancy,
+            tenant,
+            "a file other than the policy file changed since the tenant was last loaded",
+        );
+        return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+    }
+    let new_sha = on_disk
+        .iter()
+        .find(|(n, _)| *n == rel)
+        .map(|(_, sha)| sha.clone());
+    // The bound before anything is parsed, so the answer names it.
+    let max = old.caps.max_policy_bytes;
+    let size = std::fs::metadata(&policy_path).map(|m| m.len()).ok();
+    if let Some(len) = size.filter(|len| *len > max) {
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "policy_too_large",
+            format!(
+                "tenant `{tenant}`: the policy file `{rel}` is {len} bytes, above \
+                 max_policy_bytes ({max}); {UNCHANGED}"
+            ),
+        );
+        let args = json!({ "path": rel, "sha256": new_sha });
+        return Err(refused(state, &id, who, args, refusal, now).await);
+    }
+
+    // Load the tenant as a tenants reload does, with the guard in force, and build the engine
+    // again from exactly the bytes that load digested.
+    let guard = state.tenants().guard();
+    let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let loaded = state
+        .blocking(move |_| {
+            let spec = t.load_one(&i, now, guard.clone())?;
+            let files = crate::tenancy::spec::read_checked(t.directory(), &spec)?;
+            let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
+                let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
+                let bounds = PolicyBounds {
+                    max_bytes: Some(spec.caps.max_policy_bytes),
+                    guard,
+                    reserve_platform_ids: true,
+                };
+                crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
+            })
+            .map_err(|e| format!("tenant `{i}`: {e:#}"))?;
+            Ok::<_, String>((spec, engine))
+        })
+        .await;
+    let (spec, engine) = match loaded {
+        Ok(ok) => ok,
+        Err(why) => {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "policy_invalid",
+                format!(
+                    "{}; {UNCHANGED}",
+                    crate::tenancy::admin::scrub(&tenancy, &why)
+                ),
+            );
+            let args = json!({ "path": rel, "sha256": new_sha });
+            return Err(refused(state, &id, who, args, refusal, now).await);
+        }
+    };
+    // The files must still be the ones checked above: a file changed while the tenant loaded
+    // is a change of another file, or a policy file other than the one this reload names.
+    if others_of(&spec.files) != others_of(&old.files)
+        || spec.files.iter().find(|(n, _)| *n == rel).map(|(_, s)| s) != new_sha.as_ref()
+    {
+        let refusal = files_changed(
+            &tenancy,
+            tenant,
+            "the tenant's files changed during the reload",
+        );
+        return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+    }
+    let changed = spec.digest != old.digest;
+    let policy_ids = engine.policy_ids();
+    let warnings = engine.validation_warnings().to_vec();
+    let args = json!({
+        "tenant": tenant,
+        "path": rel,
+        "sha256": new_sha,
+        "digest": spec.digest,
+        "previous_digest": old.digest,
+        "changed": changed,
+        "policy_ids": policy_ids,
+    });
+    let digest = spec.digest.clone();
+    let name = tenant.to_owned();
+    let record_tenant = id.clone();
+    let audit_id = state
+        .blocking(move |s| {
+            let _reloading = reloading;
+            // A node that lost its term writes nothing and changes nothing.
+            s.leadership.may_change()?;
+            // The `allow` in the tenant's own chain, before the swap: applied only with it.
+            let record = crate::routes::admin_record(
+                &who,
+                TOOL,
+                Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Vec::new(),
+                args,
+                now,
+            );
+            let audit_id = record.id;
+            attenuo_audit::AuditSink::append(s.stores_of(record_tenant).audit.as_ref(), record)
+                .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))?;
+            if changed {
+                // Only this tenant's entry changes; every other entry is the same allocation,
+                // so no other tenant's built state is dropped.
+                s.leadership.change_memory(|c| {
+                    let mut next = (*s.tenants().others()).clone();
+                    next.entries.insert(
+                        name.clone(),
+                        TenantEntry {
+                            spec: Some(Arc::new(spec)),
+                            loaded_at: Some(now),
+                            last_error: None,
+                        },
+                    );
+                    s.tenants().replace_others(c, next);
+                })?;
+                crate::cluster_status::record_in_force_now(s);
+            }
+            Ok::<_, ApiError>(audit_id)
+        })
+        .await?;
+    tracing::info!(tenant = %tenant, policies = ?policy_ids, changed, "tenant policies reloaded");
+    Ok(json!({
+        "tenant": tenant,
+        "policy_ids": policy_ids,
+        "warnings": warnings,
+        "path": rel,
+        "sha256": new_sha,
+        "digest": digest,
+        "changed": changed,
+        "audit_id": audit_id,
+    }))
+}
+
+fn files_changed(tenancy: &Tenancy, tenant: &str, why: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "tenant_files_changed",
+        format!(
+            "tenant `{tenant}`: {}; a policy reload puts a new policy file in force only, and a \
+             tenants reload (POST /admin/tenants/reload) checks the other files; {UNCHANGED}",
+            crate::tenancy::admin::scrub(tenancy, why)
+        ),
+    )
+}
+
+/// Record a refused reload as a `deny` in the tenant's chain, whose reason is the refusal's
+/// code, and hand the refusal back. A failure to record is logged.
+async fn refused(
+    state: &Arc<AppState>,
+    id: &TenantId,
+    who: AdminIdentity,
+    mut args: Value,
+    refusal: ApiError,
+    now: time::OffsetDateTime,
+) -> ApiError {
+    args["tenant"] = json!(id.as_str());
+    let reason = refusal.stable_code().to_string();
+    let tenant = id.clone();
+    let _ = state
+        .blocking(move |s| {
+            let record = crate::routes::admin_record(
+                &who,
+                TOOL,
+                Decision::Deny,
+                &reason,
+                Vec::new(),
+                args,
+                now,
+            );
+            attenuo_audit::AuditSink::append(s.stores_of(tenant).audit.as_ref(), record)
+        })
+        .await
+        .inspect_err(|e| tracing::error!(error = %e, "refused tenant policy reload not audited"));
+    refusal
+}
+
+/// `POST /admin/tenants/{tenant}/policies/reload` (role `admin`, platform; mounted only with
+/// tenancy on): [`reload_tenant_policies`] for the tenant the path names. Plan PR 10 mounts the
+/// same function as `POST /t/{tenant}/admin/policies/reload` for the tenant's own admins.
+///
+/// # Errors
+///
+/// As [`reload_tenant_policies`].
+pub(crate) async fn reload_tenant_policies_route(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(tenant): axum::extract::Path<String>,
+    Extension(who): Extension<AdminIdentity>,
+) -> Result<Json<Value>, ApiError> {
+    reload_tenant_policies(&state, &tenant, who).await.map(Json)
+}

@@ -15,8 +15,10 @@
 //! - `keys_directory` and `[tenancy.vault]` (PR 7): where each tenant's signing key is
 //!   (`crate::tenancy::keys`). The tenant's issuer URL is `[server] public_url` with
 //!   `/t/<tenant>` after it, so `public_url` is required when tenancy is on.
-//! - `guard_policies` (PR 9): parsed and checked only.
-//! - The caps of ADR-0039 section 8: parsed and checked only; PR 11 enforces them.
+//! - `guard_policies` (PR 9): the platform guard, loaded with tenancy on
+//!   (`crate::tenancy::guard`).
+//! - The caps of ADR-0039 section 8: parsed and checked; `max_policy_bytes` is enforced at
+//!   every policy load and reload (PR 9), PR 11 enforces the others.
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +47,8 @@ pub struct TenancySection {
     #[serde(default)]
     pub directory: Option<PathBuf>,
     /// One Cedar file of `forbid` policies that applies to every tenant (ADR-0039 section 5).
-    /// Checked to be a readable file outside `directory`; PR 9 loads it.
+    /// Checked to be a readable file outside `directory`; loaded as the platform guard
+    /// (`crate::tenancy::guard`).
     #[serde(default)]
     pub guard_policies: Option<PathBuf>,
     /// The directory that holds one subdirectory of signing keys per tenant, outside

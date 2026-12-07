@@ -1017,6 +1017,43 @@ impl Drop for InForceWrite<'_> {
     }
 }
 
+/// Record the digests of what this node enforces now as the ones in force, on a leader on
+/// Postgres serving a term; nothing elsewhere. For a change whose record goes in a tenant's
+/// own chain (a tenant's policy reload, plan PR 9), made after its swap: a failure is logged,
+/// and the digests in force then name the tenant's files before the change, so a standby with
+/// the new files is refused at a takeover until an operator accepts them (fail closed).
+pub(crate) fn record_in_force_now(state: &AppState) {
+    #[cfg(feature = "postgres")]
+    if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
+        state.leadership.cluster_store(),
+        crate::cluster::Scope::current(),
+    ) {
+        let _lock = state
+            .leadership
+            .in_force_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let digests = in_memory(state);
+        if let Err(e) = store.record_in_force(
+            epoch,
+            &digests.json(),
+            &state
+                .tenants()
+                .default_tenant()
+                .keys()
+                .issuer
+                .detached_signer(),
+        ) {
+            tracing::error!(
+                error = %e,
+                "the digests in force could not be recorded after a change: a standby with the \
+                 new files is refused at a takeover until they are recorded or accepted"
+            );
+        }
+    }
+    let _ = state;
+}
+
 /// The audit record of an `/admin/*/reload` that passed its checks, as [`record_reload`]
 /// writes it: allowed, reason `admin_action`, no leases.
 pub(crate) struct ReloadRecord {

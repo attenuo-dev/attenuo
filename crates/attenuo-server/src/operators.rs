@@ -635,8 +635,9 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   budget refunds, the dev root mint, the audit retention routes: the prune plan, the
 ///   prune and the anchors, `GET /admin/cluster`, which a standby serves with the
 ///   operators it loaded, so it asks for the highest role, and the tenant registry's platform
-///   routes `GET /admin/tenants` and `POST /admin/tenants/reload`, mounted only with tenancy
-///   on).
+///   routes `GET /admin/tenants`, `POST /admin/tenants/reload`,
+///   `POST /admin/tenants/{tenant}/policies/reload` and `POST /admin/guard/reload`, mounted
+///   only with tenancy on).
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer),
     ("GET", "/admin/leases/{lease_id}", AdminRole::Viewer),
@@ -670,6 +671,12 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/cluster", AdminRole::Admin),
     ("GET", "/admin/tenants", AdminRole::Admin),
     ("POST", "/admin/tenants/reload", AdminRole::Admin),
+    (
+        "POST",
+        "/admin/tenants/{tenant}/policies/reload",
+        AdminRole::Admin,
+    ),
+    ("POST", "/admin/guard/reload", AdminRole::Admin),
     ("POST", "/admin/root-token", AdminRole::Admin),
     ("GET", "/admin/audit/prune/plan", AdminRole::Admin),
     ("POST", "/admin/audit/prune", AdminRole::Admin),

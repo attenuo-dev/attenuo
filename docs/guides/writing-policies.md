@@ -390,6 +390,36 @@ Until 2026-10-23 the action was the bare tool name, `Action::"read_file"`, and i
 
 If you cannot rewrite the policies before upgrading, `[policy] legacy_bare_actions = true` keeps the old ids (and their old, unscoped meaning) for the whole policy set. It is deprecated: the server logs a warning at start, lint reports each bare action as a warning instead of an error, and the two forms cannot be mixed. `attenuo policy test` follows the same switch from the config its `catalog:` names, or from `legacy_bare_actions: true` in the test file.
 
+## The platform guard (tenancy)
+
+This section is for a deployment with many tenants ([`[tenancy]`](../reference/config.md#tenancy), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 5). This release still refuses `[tenancy] enabled = true` at start, so it describes what is built and tested, not what a running server does yet. With tenancy off nothing here applies, and your policies decide as before.
+
+Each tenant has its own policy set, from its own `tenant.toml`. The platform operator may add one more file, `[tenancy] guard_policies`: the **platform guard**. It applies to every tenant's calls, the default tenant's included, and it can only take away.
+
+**What a guard may hold.** Only `forbid` policies. A `permit`, a template, or a policy with an `@obligation` annotation (whatever its value) is refused when the guard is loaded: the server does not start, and a reload (`POST /admin/guard/reload`) keeps the guard in force. A guard forbid is always a hard deny, never a request for approval.
+
+```cedar
+@id("no-prod-deletes")
+forbid (principal, action, resource)
+when { resource.name == "delete_repo" && context.input has repo && context.input.repo like "prod/*" };
+```
+
+**How it decides.** For each call the server evaluates the guard first, on its own, with the same request as the tenant's set (principal, action, resource, context and entities). Then:
+
+- A guard forbid applies: the call is denied with reason `policy_deny`, whatever the tenant's set says. The decision's `policy_ids` (in the audit record and the AuthZEN answer) are the guard's, each renamed `platform:<id>`, here `platform:no-prod-deletes`, so a tenant can see which platform rule denied its call.
+- The guard raises an evaluation error (an overflow, an attribute that is missing at run time): the call is denied with `policy_error`. Cedar skips a policy that errors, and a skipped forbid must not turn into an allow.
+- Otherwise the tenant's set decides, exactly as it would without a guard: the same reasons, ids and approvals.
+
+The guard is kept apart from the tenant's set, never merged into it. A tenant's set may not use an id that starts with `platform:` (in any case, after leading white space, on a policy or a template): it is refused at load, so a tenant can neither name nor shadow a guard policy. With tenancy on this holds for every tenant, also when no guard is configured. A tool list (`tools/list`) hides what the guard forbids for every call, as it hides what the tenant's set forbids.
+
+**One file for many schemas.** The guard is validated (Cedar strict mode) against each tenant's schema. A guard that names an action, an attribute or an entity type a tenant's schema lacks does not validate against that tenant: that tenant stops (its routes answer `404 tenant_unknown`) until its files or the guard fit, and the other tenants go on. A guard that does not validate against the default tenant's schema is refused outright. Each tenant's catalog declares its own actions, so prefer conditions on the resource that every schema has (`resource.name`, `resource in Server::"github"`, `resource.readonly`) over `action == Action::"github/delete_repo"`, which fails for every tenant whose catalog lacks that tool.
+
+**What the guard sees, and who controls it.** The guard reads the same request the tenant's set reads, and most of it comes from the tenant: the server and tool names (the tenant names its upstreams), the catalog attributes, the agent ids, the user's attributes (from the tenant's IdPs), the capabilities in its tokens, and the call's arguments. The platform controls only `context.attenuo_tenant` (the tenant's name, from the route), the shape of the delegation chain and the clock. Write a guard rule as a floor that holds whatever a tenant writes in those: a rule keyed on a tenant-chosen name is one that tenant can step around by choosing another name. A tenant's custom base schema can add entity types and attributes but cannot change the entity data the server builds; a schema the guard does not fit stops only that tenant.
+
+**Size.** Every policy file, the guard and the default tenant's included, is at most `[tenancy] max_policy_bytes` (default 1 MiB; a tenant may set a lower `[limits] max_policy_bytes`). A larger file is refused before it is parsed (`422 policy_too_large` at a reload).
+
+**Reloads.** `POST /admin/guard/reload` reads the guard again; `POST /admin/tenants/{tenant}/policies/reload` reads one tenant's policy file again and changes no other tenant ([HTTP API](../reference/http-api.md#tenant-policies-and-the-platform-guard)). `GET /admin/policies` shows the guard in force (`guard: {policy_ids, policies}`), so it can be read when a denial needs explaining.
+
 ## Testing policies
 
 Policies are code. Test them offline, with no server, using `attenuo policy test`.
