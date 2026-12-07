@@ -661,3 +661,26 @@ fn the_soundness_suites_hide_and_keep_tools() {
     }
     assert!(hidden >= 10 && kept >= 20, "hidden {hidden}, kept {kept}");
 }
+
+/// The screen sees the engine's tenant as `context.attenuo_tenant`, as a decision does: a
+/// tool permitted only in tenant `acme` is kept there and hidden elsewhere.
+#[test]
+fn the_screen_sees_the_engines_tenant() {
+    let policies = r#"@id("acme only") permit(principal, action, resource)
+        when { context.attenuo_tenant == "acme" };"#;
+    let build = |tenant: &str| {
+        PolicyEngineBuilder::new()
+            .with_catalog(github_catalog())
+            .with_unknown_tools(UnknownTools::Deny)
+            .with_policies_str(policies)
+            .with_tenant(tenant)
+            .build()
+            .unwrap()
+    };
+    let c = chain(1, Some(true), &["github"]);
+    assert_eq!(
+        screen(&build("acme"), &c, &["read_file"]),
+        vec![ListScreen::Keep]
+    );
+    assert_eq!(screen(&build("other"), &c, &["read_file"]), vec![HIDE]);
+}

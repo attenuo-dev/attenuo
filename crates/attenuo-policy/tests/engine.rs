@@ -1423,3 +1423,59 @@ fn reload_empties_the_request_cache() {
         Decision::Deny
     );
 }
+
+/// `context.attenuo_tenant` is the engine's tenant (ADR-0039, plan PR 8): `default` unless the
+/// builder names another, kept across a reload of the policies, and always present, so a
+/// policy reads it with no `has`.
+#[test]
+fn the_context_names_the_engines_tenant() {
+    let policies = r#"@id("acme only") permit(principal, action, resource)
+        when { context.attenuo_tenant == "acme" };"#;
+    let c = call("read_file", json!({}));
+    let acme = |p: &str| {
+        PolicyEngineBuilder::new()
+            .with_catalog(catalog())
+            .with_policies_str(p)
+            .with_tenant("acme")
+            .build()
+            .expect("policies load")
+    };
+    let mut engine = acme(policies);
+    assert_eq!(engine.tenant(), "acme");
+    assert_eq!(
+        engine.authorize(&chain(), &c, now()).decision,
+        Decision::Allow
+    );
+    let other = PolicyEngineBuilder::new()
+        .with_catalog(catalog())
+        .with_policies_str(policies)
+        .with_tenant("other")
+        .build()
+        .unwrap();
+    assert_eq!(
+        other.authorize(&chain(), &c, now()).decision,
+        Decision::Deny
+    );
+    let default = engine_with(policies);
+    assert_eq!(default.tenant(), attenuo_core::tenant::DEFAULT_TENANT);
+    assert_eq!(
+        default.authorize(&chain(), &c, now()).decision,
+        Decision::Deny
+    );
+    let named_default = engine_with(
+        r#"@id("default only") permit(principal, action, resource)
+           when { context.attenuo_tenant == "default" };"#,
+    );
+    assert_eq!(
+        named_default.authorize(&chain(), &c, now()).decision,
+        Decision::Allow
+    );
+    engine
+        .reload_policies_str(&format!("{policies}\n@id(\"x\") forbid(principal, action, resource) when {{ context.attenuo_tenant != \"acme\" }};"))
+        .unwrap();
+    assert_eq!(engine.tenant(), "acme");
+    assert_eq!(
+        engine.authorize(&chain(), &c, now()).decision,
+        Decision::Allow
+    );
+}

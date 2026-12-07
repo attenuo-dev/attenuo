@@ -258,6 +258,7 @@ pub mod authzen;
 mod catalog;
 mod lint;
 mod request;
+pub use request::ATTENUO_TENANT;
 mod schema;
 mod screen;
 pub mod testing;
@@ -594,6 +595,7 @@ pub struct PolicyEngineBuilder {
     legacy_bare_actions: bool,
     annotation_import: AnnotationImport,
     track_usage: TrackUsage,
+    tenant: String,
 }
 
 impl Default for PolicyEngineBuilder {
@@ -616,7 +618,16 @@ impl PolicyEngineBuilder {
             legacy_bare_actions: false,
             annotation_import: AnnotationImport::default(),
             track_usage: TrackUsage::default(),
+            tenant: attenuo_core::tenant::DEFAULT_TENANT.to_owned(),
         }
+    }
+
+    /// The attenuo tenant the engine decides for: the value of `context.attenuo_tenant` in
+    /// every request it builds (ADR-0039 section 3, "Naming in Cedar"). Default `"default"`.
+    /// It is not `originating_user.attributes.tenant`, the IdP's own tenant claim.
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = tenant.into();
+        self
     }
 
     /// Whether the server keeps run usage when nothing reads it (`[policy] track_usage`).
@@ -797,6 +808,7 @@ impl PolicyEngineBuilder {
             request_cache: request::RequestCache::new(request::REQUEST_CACHE_CAPACITY),
             generation: 0,
             screen_memo: screen::ScreenMemo::default(),
+            tenant: self.tenant,
         })
     }
 }
@@ -1019,8 +1031,14 @@ pub mod bench_support {
                 .iter()
                 .map(|t| {
                     let attrs = engine.effective_attrs(server, t).expect("catalog tool");
-                    base.partial_request(t, &attrs, engine.legacy_bare_actions, true)
-                        .expect("request translates")
+                    base.partial_request(
+                        t,
+                        &attrs,
+                        engine.legacy_bare_actions,
+                        true,
+                        &engine.tenant,
+                    )
+                    .expect("request translates")
                 })
                 .collect(),
         )
@@ -1082,6 +1100,8 @@ pub struct PolicyEngine {
     generation: u64,
     /// The list screen's verdicts ([`PolicyEngine::screen_tools`]).
     screen_memo: screen::ScreenMemo,
+    /// `context.attenuo_tenant` of every request ([`PolicyEngineBuilder::with_tenant`]).
+    tenant: String,
     /// Some loaded policy may read `context.usage`; recomputed on reload.
     policies_read_usage: bool,
     /// The per-user window kinds loaded policies may read; recomputed on reload.
@@ -1236,7 +1256,7 @@ impl PolicyEngine {
             .get_or_build(chain, call, attrs, self.legacy_bare_actions)
             .map_err(|e| e.to_string())?;
         let request = parts
-            .request(call, attrs, labels, now)
+            .request(call, attrs, labels, now, &self.tenant)
             .map_err(|e| e.to_string())?;
         Ok(Prepared { request, parts })
     }
@@ -1467,6 +1487,7 @@ impl PolicyEngine {
             // A new policy set may hide or show other tools.
             generation: self.generation + 1,
             screen_memo: screen::ScreenMemo::default(),
+            tenant: self.tenant.clone(),
             policies_read_usage: loaded.reads_usage,
             policies_read_user_window: loaded.reads_user_window,
             policies_read_session_id: loaded.reads_session_id,
@@ -1513,6 +1534,11 @@ impl PolicyEngine {
     /// then the catalog's ([`ToolCatalog::warnings`]).
     pub fn validation_warnings(&self) -> &[String] {
         &self.validation_warnings
+    }
+
+    /// The attenuo tenant this engine decides for (`context.attenuo_tenant`).
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     /// The complete schema text the policies were validated against.
