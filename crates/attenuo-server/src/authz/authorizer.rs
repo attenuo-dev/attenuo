@@ -538,11 +538,11 @@ impl Authorizer for ServerAuthorizer {
                 .await;
             return AuthDecision::deny(TENANT_CHANGED, id);
         }
-        let (chain, call, ctx) = (chain.clone(), call.clone(), ctx.clone());
+        let (owned_chain, owned_call, ctx) = (chain.clone(), call.clone(), ctx.clone());
         let started = Instant::now();
         let (d, decide_time) = on_blocking_pool(&self.pipeline, move |p| {
             let t = Instant::now();
-            let d = p.decide_with(&chain, &call, &ctx, now);
+            let d = p.decide_with(&owned_chain, &owned_call, &ctx, now);
             (d, t.elapsed())
         })
         .await;
@@ -552,6 +552,22 @@ impl Authorizer for ServerAuthorizer {
             .metrics()
             .observe_stage(Stage::BlockingPool, hop);
         tracing::debug!(blocking_pool_us = micros(hop), "decision returned");
+        // The pipeline checked the leases again after its append, and the proxy relies on
+        // that (`rechecks_after_append`) to forward a lone allowed call without another check.
+        // The tenant's state is checked again at the same point: a call allowed on a state
+        // that was replaced, disabled or removed while it was decided is stopped with a
+        // follow-up deny naming its allow, as `recheck_allowed` stops it.
+        if d.decision.is_allow() && self.check_in_force().is_err() {
+            let allowed = vec![(call.clone(), d.decision_id)];
+            let chain = chain.clone();
+            let mut stops = on_blocking_pool(&self.pipeline, move |p| {
+                p.stop_all_allowed(&chain, &allowed, TENANT_CHANGED, STATE_REPLACED, now)
+            })
+            .await;
+            if let Some(stop) = stops.pop() {
+                return auth_decision(stop);
+            }
+        }
         auth_decision(d)
     }
 
