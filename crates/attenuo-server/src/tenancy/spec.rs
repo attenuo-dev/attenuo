@@ -296,8 +296,16 @@ fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), Strin
         .read(&file_path)
         .map_err(|e| format!("{TENANT_FILE} {e}"))?;
     let text =
-        String::from_utf8(bytes.clone()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
-    Ok((file_path, bytes, text))
+        String::from_utf8(bytes.to_vec()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
+    Ok((file_path, bytes.to_vec(), text))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the loading thread once a tenant's files are read and digested, before
+    /// its sections are checked.
+    pub(crate) static AFTER_DIGEST: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
@@ -330,9 +338,20 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
             .check_url(&url)
             .map_err(|e| format!("{field}: the URL is refused: {e}"))?;
     }
-    check_sections(cx, &file)?;
+    // Every file read once, and its bytes digested; the sections are checked from those very
+    // bytes, so the digest covers exactly what was validated (`crate::tenancy::files`).
+    let mut checked = crate::tenancy::files::CheckedFiles::default();
+    let files = digest_files_keeping(&dir, &file_path, &bytes, &written, Some(&mut checked))?;
+    #[cfg(test)]
+    AFTER_DIGEST.with(|h| {
+        if let Some(h) = h.borrow().as_ref() {
+            h();
+        }
+    });
+    crate::tenancy::files::with_checked(std::sync::Arc::new(checked), || {
+        check_sections(cx, &file)
+    })?;
     dir.recheck()?;
-    let files = digest_files(&dir, &file_path, &bytes, &written)?;
     Ok(TenantSpec {
         id: id.clone(),
         enabled: file.enabled,
@@ -852,12 +871,12 @@ fn digest_files_keeping(
         if named.contains_key(&name) {
             continue;
         }
-        let bytes = dir
-            .read(&canonical)
+        let read = dir
+            .read_file(&canonical)
             .map_err(|e| format!("`{}` {e}", written_as.display()))?;
-        named.insert(name, hex::encode(sha2::Sha256::digest(&bytes)));
+        named.insert(name, hex::encode(sha2::Sha256::digest(&*read.bytes)));
         if let Some(keep) = keep.as_deref_mut() {
-            keep.insert(canonical, bytes);
+            keep.insert(canonical, read);
         }
     }
     let mut out = vec![(

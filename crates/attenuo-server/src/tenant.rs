@@ -482,7 +482,8 @@ impl TenantRegistry {
     /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
     /// `Some(Some(state))`; `Some(None)` when that build failed and may not be tried again yet
     /// at `now` (its wait has not run out and nothing was reloaded since); `None` when it is to
-    /// be built.
+    /// be built. A `now` before the failure itself (the clock stepped back) ends the wait too,
+    /// so a step back of the clock never stretches it.
     pub(crate) fn built(
         &self,
         name: &str,
@@ -497,7 +498,9 @@ impl TenantRegistry {
             .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
         match &b.state {
             Ok(state) => Some(Some(Arc::clone(state))),
-            Err(f) if f.reloads == reloads && now < f.retry_at => Some(None),
+            Err(f) if f.reloads == reloads && now < f.retry_at && now >= f.retry_at - f.wait => {
+                Some(None)
+            }
             Err(_) => None,
         }
     }
@@ -506,15 +509,17 @@ impl TenantRegistry {
     /// place of what was built for it before; the states of tenants no longer registered are
     /// dropped. A failed build waits [`BUILD_RETRY_FIRST`] before it is tried again, twice as
     /// long after each failure of the same build in a row, at most [`BUILD_RETRY_MAX`].
+    /// `reloads` is [`TenantRegistry::reloads_now`] as the build began: a failure is stamped
+    /// with it, so a reload made while the build ran lets the next request build again.
     pub(crate) fn keep_built(
         &self,
         name: &str,
         spec: Arc<crate::tenancy::spec::TenantSpec>,
         keys: Arc<crate::tenancy::keys::TenantKeys>,
         state: Result<Arc<TenantState>, ()>,
+        reloads: u64,
         now: time::OffsetDateTime,
     ) {
-        let reloads = self.reloads.load(std::sync::atomic::Ordering::Acquire);
         let others = self.others.snapshot();
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         built.retain(|n, _| others.entries.contains_key(n));
@@ -537,6 +542,13 @@ impl TenantRegistry {
         drop(built);
         let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
         building.retain(|n, _| n == name || others.entries.contains_key(n));
+    }
+
+    /// How many reloads of the tenants or their keys there have been
+    /// ([`TenantRegistry::reloads`]): read as a build begins, and given to
+    /// [`TenantRegistry::keep_built`].
+    pub(crate) fn reloads_now(&self) -> u64 {
+        self.reloads.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.

@@ -130,10 +130,7 @@ impl Fixture {
     }
 
     /// [`Fixture::server`], reading the time from `clock`.
-    fn server_on(
-        &self,
-        clock: Arc<attenuo_core::clock::ManualClock>,
-    ) -> (axum::Router, Arc<AppState>) {
+    fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
         let state = AppState::from_config_with_clock(&base, clock)
@@ -1495,7 +1492,7 @@ async fn a_failed_build_is_tried_again_after_a_wait_that_doubles() {
     use std::time::Duration;
     let f = Fixture::new();
     let clock = attenuo_core::clock::ManualClock::new();
-    let (app, state) = f.server_on(clock.clone());
+    let (app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
     let fail = Arc::new(AtomicBool::new(true));
     let failing = Arc::clone(&fail);
     set_hook(&state, move |at| {
@@ -1818,4 +1815,312 @@ async fn a_build_runs_under_the_scope_of_the_request_that_started_it() {
     for (at, s) in seen {
         assert_eq!(s, Some(scope), "{at}");
     }
+}
+
+/// A failed build that overlaps a reload does not keep its wait: the failure is stamped with
+/// the reloads as the build began, so the next request builds again at once.
+#[tokio::test]
+async fn a_build_that_fails_while_a_reload_is_made_is_tried_again_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = Fixture::new();
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
+    let weak = Arc::downgrade(&state);
+    let first = AtomicBool::new(true);
+    set_hook(&state, move |at| {
+        if at == "checked:alpha" && first.swap(false, Ordering::SeqCst) {
+            // A reload lands while this build runs, and the build fails.
+            weak.upgrade().unwrap().tenants().note_reload();
+            panic!("a build that fails during a reload");
+        }
+    });
+    let get = || send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None);
+    assert_eq!(get().await.code(), "tenant_unknown");
+    assert_eq!(builds(&state), 1);
+    // No time passes: the reload made during the build lets this request build.
+    let a = get().await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(builds(&state), 2);
+}
+
+/// A wall clock that can be stepped back: its monotonic reading is the system's.
+#[derive(Debug, Default)]
+struct SteppingClock {
+    offset_secs: std::sync::Mutex<i64>,
+}
+
+impl SteppingClock {
+    fn step(&self, secs: i64) {
+        *self.offset_secs.lock().unwrap() += secs;
+    }
+}
+
+impl attenuo_core::Clock for SteppingClock {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(*self.offset_secs.lock().unwrap())
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+/// A step back of the clock does not stretch a failed build's wait: a time before the failure
+/// ends the wait, so 5 s after a step back of an hour the build is tried again.
+#[tokio::test]
+async fn a_step_back_of_the_clock_does_not_stretch_the_wait() {
+    let f = Fixture::new();
+    let clock = Arc::new(SteppingClock::default());
+    let (app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
+    set_hook(&state, |at| {
+        if at == "checked:alpha" {
+            panic!("a build that fails");
+        }
+    });
+    let get = || send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None);
+    assert_eq!(get().await.code(), "tenant_unknown");
+    assert_eq!(builds(&state), 1);
+    get().await;
+    assert_eq!(builds(&state), 1, "inside the wait");
+    clock.step(-3600);
+    clock.step(5);
+    assert_eq!(get().await.code(), "tenant_unknown");
+    assert_eq!(builds(&state), 2, "the step back ended the wait");
+}
+
+/// A self-signed CA (valid since yesterday) for the per-site test: its params, key, PEM and DER.
+struct SiteCa {
+    params: rcgen::CertificateParams,
+    key: rcgen::KeyPair,
+    pem: String,
+    der: Vec<u8>,
+}
+
+impl SiteCa {
+    fn new(name: &str, issuer: Option<&SiteCa>) -> Self {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::days(30);
+        let cert = match issuer {
+            None => params.self_signed(&key).unwrap(),
+            Some(i) => params
+                .signed_by(&key, &rcgen::Issuer::from_params(&i.params, &i.key))
+                .unwrap(),
+        };
+        Self {
+            pem: cert.pem(),
+            der: cert.der().to_vec(),
+            params,
+            key,
+        }
+    }
+
+    /// An empty CRL of this CA, current now, as PEM.
+    fn crl(&self) -> String {
+        let now = time::OffsetDateTime::now_utc();
+        let der = rcgen::CertificateRevocationListParams {
+            this_update: now - time::Duration::hours(1),
+            next_update: now + time::Duration::days(1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: Vec::new(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&rcgen::Issuer::from_params(&self.params, &self.key))
+        .unwrap()
+        .der()
+        .to_vec();
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN X509 CRL-----\n{b64}\n-----END X509 CRL-----\n")
+    }
+}
+
+/// Every place a build reads a tenant file takes the bytes the tenants reload checked: with a
+/// tenant that sets every file field a build reads (schema, policies, catalog, an IdP's CA, an
+/// actor trust entry's CA, an agent's key-fetch CA, a SPIFFE bundle endpoint's CA and a
+/// bootstrap bundle, a client CA, a CRL and its issuers, an upstream secret), the hook writes
+/// over every one of them right after the build checked them: the files that parse with
+/// something that does not, the secret with another secret. The build succeeds, and its state
+/// holds what was checked (the policy digest, the CRL set, the credential). A site that read
+/// the disk instead would fail the build or hold the other secret.
+#[tokio::test]
+async fn every_file_a_build_reads_is_the_checked_one() {
+    use sha2::Digest as _;
+    let mut f = Fixture::new();
+    let dir = f.tenant_dir("alpha");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+
+    // The platform's listener takes client certificates, as client CA and SPIFFE entries need.
+    let server_ca = SiteCa::new("server", None);
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .signed_by(
+            &server_key,
+            &rcgen::Issuer::from_params(&server_ca.params, &server_ca.key),
+        )
+        .unwrap();
+    let tls_dir = f._tmp.path().join("tls");
+    std::fs::create_dir(&tls_dir).unwrap();
+    std::fs::write(tls_dir.join("cert.pem"), server_cert.pem()).unwrap();
+    std::fs::write(tls_dir.join("key.pem"), server_key.serialize_pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            tls_dir.join("key.pem"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    f.config.server.tls = Some(crate::config::ServerTlsSection {
+        cert_pem_path: tls_dir.join("cert.pem"),
+        key_pem_path: tls_dir.join("key.pem"),
+        client_certificates: crate::config::ClientCertificates::Optional,
+    });
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("spire.example.org".into());
+    }
+
+    let (client_ca, idp_ca, actor_ca, agent_ca, bundle_ca, root) = (
+        SiteCa::new("client", None),
+        SiteCa::new("idp", None),
+        SiteCa::new("actor", None),
+        SiteCa::new("agent keys", None),
+        SiteCa::new("bundle endpoint", None),
+        SiteCa::new("example.org root", None),
+    );
+    let crl_issuer = SiteCa::new("crl issuer", Some(&client_ca));
+    let policy_text = policy("alpha");
+    let secret_text = "upstream-secret-value";
+    use base64::Engine as _;
+    let bundle = json!({
+        "keys": [{"use": "x509-svid", "kty": "EC",
+                  "x5c": [base64::engine::general_purpose::STANDARD.encode(&root.der)]}],
+        "spiffe_sequence": 1,
+    });
+    let files: Vec<(&str, String)> = vec![
+        (
+            "schema.cedarschema",
+            attenuo_policy::DEFAULT_SCHEMA.to_owned(),
+        ),
+        (
+            "catalog.json",
+            r#"{"github": {"read_file": {}}}"#.to_owned(),
+        ),
+        ("idp-ca.pem", idp_ca.pem.clone()),
+        ("actor-ca.pem", actor_ca.pem.clone()),
+        ("agent-ca.pem", agent_ca.pem.clone()),
+        ("bundle-ca.pem", bundle_ca.pem.clone()),
+        ("bootstrap.json", bundle.to_string()),
+        ("client-ca.pem", client_ca.pem.clone()),
+        ("client.crl", client_ca.crl()),
+        ("crl-issuer.pem", crl_issuer.pem.clone()),
+    ];
+    for (name, text) in &files {
+        write(name, text);
+    }
+    write("upstream.secret", secret_text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            dir.join("upstream.secret"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    f.edit_tenant("alpha", |t| {
+        let t = t
+            .replacen(
+                "[policy]\n",
+                "[policy]\nschema_path = \"schema.cedarschema\"\ncatalog_path = \"catalog.json\"\n",
+                1,
+            )
+            .replacen(
+                "jwks_url = \"https://idp.example/jwks\"\n",
+                "jwks_url = \"https://idp.example/jwks\"\nca_pem_path = \"idp-ca.pem\"\n",
+                1,
+            );
+        format!(
+            "{t}[upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"upstream.secret\"\n\
+             [[agents]]\nid = \"keyed\"\njwks_url = \"https://idp.example/agent-keys\"\n\
+             ca_pem_path = \"agent-ca.pem\"\n\
+             [[agents]]\nid = \"mtls\"\ntls_client_ca_pem_path = \"client-ca.pem\"\n\
+             tls_client_auth_san_dns = \"mtls.agents\"\ntls_client_crl_paths = [\"client.crl\"]\n\
+             tls_client_crl_issuer_pem_path = \"crl-issuer.pem\"\n\
+             [[agents]]\nid = \"web\"\n\
+             tls_client_spiffe_bundle_url = \"https://spire.example.org/web\"\n\
+             tls_client_auth_san_uri = \"spiffe://example.org/ns/agents/sa/web\"\n\
+             tls_client_spiffe_bundle_ca_pem_path = \"bundle-ca.pem\"\n\
+             [[agents]]\nid = \"spiffe\"\n\
+             tls_client_spiffe_bundle_url = \"https://spire.example.org/spiffe\"\n\
+             tls_client_auth_san_uri = \"spiffe://example.org/ns/agents/sa/spiffe\"\n\
+             tls_client_spiffe_bundle_profile = \"https_spiffe\"\n\
+             tls_client_spiffe_bundle_endpoint_spiffe_id = \"spiffe://example.org/spire/server\"\n\
+             tls_client_spiffe_bundle_bootstrap_path = \"bootstrap.json\"\n\
+             tls_client_spiffe_bundle_state_path = \"state.json\"\n\
+             [[actor_trust]]\nissuer = \"https://idp.example\"\n\
+             jwks_url = \"https://idp.example/actor-keys\"\naudience = \"attenuo\"\n\
+             ca_pem_path = \"actor-ca.pem\"\n"
+        )
+    });
+    let (app, state) = f.server();
+    let spec_files = {
+        let id = attenuo_core::TenantId::parse("alpha").unwrap();
+        let (spec, _) = state
+            .tenants()
+            .routable(&id)
+            .expect("alpha loaded with every file field");
+        spec.files.clone()
+    };
+    for name in files
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(["upstream.secret", "policies.cedar"])
+    {
+        assert!(
+            spec_files.iter().any(|(n, _)| n == name),
+            "{name} is digested"
+        );
+    }
+
+    // Right after the build checked them, every file is written over.
+    let over = dir.clone();
+    let names: Vec<String> = files.iter().map(|(n, _)| (*n).to_owned()).collect();
+    set_hook(&state, move |at| {
+        if at == "checked:alpha" {
+            for name in names.iter().map(String::as_str).chain(["policies.cedar"]) {
+                std::fs::write(over.join(name), "not what was checked\n").unwrap();
+            }
+            std::fs::write(over.join("upstream.secret"), "another-secret").unwrap();
+        }
+    });
+    let alpha = tenant(&state, "alpha").await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("upstream.secret")).unwrap(),
+        "another-secret",
+        "the hook ran"
+    );
+    assert_eq!(
+        alpha.loaded_policies.snapshot().sha256.as_deref(),
+        Some(hex::encode(sha2::Sha256::digest(policy_text.as_bytes())).as_str())
+    );
+    assert_eq!(alpha.clients.snapshot().crl_sets().count(), 1);
+    let credential = alpha
+        .upstream_credentials
+        .get("github")
+        .expect("a credential");
+    assert!(credential.appears_in(secret_text.as_bytes()));
+    assert!(!credential.appears_in(b"another-secret"));
+    // (No request here: with `[server.tls]` set the router refuses with `500` a request that
+    // did not come over its TLS listener, as one made in a test does not.)
+    drop(app);
 }

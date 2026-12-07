@@ -276,6 +276,9 @@ pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<
         return built;
     }
     let building = registry.build_lock(id.as_str()).lock_owned().await;
+    // The reloads as the build begins: a failure is stamped with this count, so a reload
+    // made while it runs is not hidden behind its wait.
+    let reloads = registry.reloads_now();
     // Built by the request that held the lock, or changed meanwhile.
     let (spec, keys) = registry.routable(id)?;
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
@@ -330,7 +333,7 @@ pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<
                 }
             };
             app.tenants()
-                .keep_built(name.as_str(), spec, keys, built.clone(), app.now());
+                .keep_built(name.as_str(), spec, keys, built.clone(), reloads, app.now());
             built.ok()
         }),
         span,
