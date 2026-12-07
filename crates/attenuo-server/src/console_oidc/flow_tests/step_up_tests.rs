@@ -368,6 +368,9 @@ async fn a_step_up_cannot_attach_to_another_session() {
     let bob = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
     let (a0, b0) = (h.auth_time(&alice).await, h.auth_time(&bob).await);
+    // Alice's second session has its own sign-in time: the clock runs on between the two
+    // sign-ins, and may cross a second.
+    let a2 = h.auth_time(&alice_two).await;
 
     // Bob's browser starts a step-up; the provider signs in Alice.
     h.idp.knobs(|k| k.claims = None);
@@ -407,7 +410,7 @@ async fn a_step_up_cannot_attach_to_another_session() {
     );
     assert_eq!(
         h.auth_time(&alice_two).await,
-        a0,
+        a2,
         "the other session was raised"
     );
     assert_eq!(h.auth_time(&alice).await, a0);

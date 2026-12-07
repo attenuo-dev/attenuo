@@ -113,6 +113,7 @@ fn outcome_round_trips_through_response() {
         reason: "policy_deny".into(),
         policy_ids: vec!["forbid_deep_chains".into()],
         diagnostics: vec!["note".into()],
+        policy_source: None,
     };
     let resp = from_outcome(&outcome);
     assert!(!resp.decision);
@@ -120,8 +121,19 @@ fn outcome_round_trips_through_response() {
     assert_eq!(wire["decision"], false);
     assert_eq!(wire["context"]["reason"], "policy_deny");
     assert_eq!(wire["context"]["policy_ids"][0], "forbid_deep_chains");
+    // No `policy_source` member without one: the context is as it was before the guard.
+    assert!(wire["context"].get("policy_source").is_none(), "{wire}");
     let back: EvaluationResponse = serde_json::from_value(wire).unwrap();
     assert_eq!(to_outcome(&back), outcome);
+    // A guard deny carries it, both ways.
+    let guarded = Outcome {
+        policy_source: Some("platform".into()),
+        ..outcome.clone()
+    };
+    let wire = serde_json::to_value(from_outcome(&guarded)).unwrap();
+    assert_eq!(wire["context"]["policy_source"], "platform");
+    let back: EvaluationResponse = serde_json::from_value(wire).unwrap();
+    assert_eq!(to_outcome(&back), guarded);
 
     // A bare response still maps to a sane outcome.
     let bare: EvaluationResponse = serde_json::from_value(json!({"decision": true})).unwrap();

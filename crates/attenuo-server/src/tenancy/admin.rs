@@ -145,7 +145,12 @@ pub(crate) async fn reload_tenants(
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
     let now = state.now();
     let scanning = Arc::clone(&tenancy);
-    let scan = state.blocking(move |_| scanning.scan(now)).await;
+    // Each tenant's policies are checked with the guard in force: a tenant the guard does not
+    // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The
+    // guard reload and this one hold the tenants reload's lock, so the guard does not change
+    // between this check and the swap.
+    let guard = state.tenants().guard();
+    let scan = state.blocking(move |_| scanning.scan(now, guard)).await;
     let scan = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(

@@ -398,9 +398,16 @@ pub struct TenantRegistry {
     /// removal, and a tenant added again under the name must still find them held. The names
     /// are the operator's tenant directories, so the map grows with them only.
     quarantines: std::sync::Mutex<BTreeMap<String, Arc<crate::authz::quarantine::Quarantine>>>,
+    /// The platform guard in force (ADR-0039 section 5; plan PR 9), `None` without
+    /// `[tenancy] guard_policies`. Every tenant's engine is built with the guard in force when
+    /// it is built ([`crate::state::PolicyBounds`]), and a state built with another guard is not
+    /// served ([`TenantRegistry::built`]): the next request builds it again with this one. The
+    /// default tenant's engine is put back with each new guard by the guard reload.
+    guard: InForce<GuardInForce>,
     /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
-    /// takeover and its put-back): a failed build is retried at the next request after one,
-    /// even when the spec and the keys entry are the same allocations as before.
+    /// takeover and its put-back) and of the guard: a failed build is retried at the next
+    /// request after one, even when the spec and the keys entry are the same allocations as
+    /// before.
     reloads: std::sync::atomic::AtomicU64,
     /// Tests: called on the blocking thread at the start of every build of a tenant's state
     /// with the tenant's name, and with `checked:<name>` once its files were read and checked.
@@ -419,6 +426,17 @@ pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) const BUILD_RETRY_FIRST: time::Duration = time::Duration::seconds(5);
 /// The longest wait before a failed build is tried again; the wait doubles up to it.
 pub(crate) const BUILD_RETRY_MAX: time::Duration = time::Duration::seconds(60);
+
+/// The platform guard in force and what it was loaded from (`[tenancy] guard_policies`).
+#[derive(Debug, Clone, Default)]
+pub struct GuardInForce {
+    /// The guard; `None` without `[tenancy] guard_policies`.
+    pub guard: Option<Arc<attenuo_policy::Guard>>,
+    /// The SHA-256 (hex) of the file text it was parsed from.
+    pub sha256: Option<String>,
+    /// When it was loaded.
+    pub loaded_at: Option<OffsetDateTime>,
+}
 
 /// A tenant's state as built for its routes, and what it was built from.
 struct BuiltTenant {
@@ -464,6 +482,7 @@ impl TenantRegistry {
             built: std::sync::Mutex::new(BTreeMap::new()),
             building: std::sync::Mutex::new(BTreeMap::new()),
             quarantines: std::sync::Mutex::new(BTreeMap::new()),
+            guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             build_hook: std::sync::Mutex::new(None),
@@ -495,11 +514,14 @@ impl TenantRegistry {
         Some((spec, keys))
     }
 
-    /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
-    /// `Some(Some(state))`; `Some(None)` when that build failed and may not be tried again yet
-    /// at `now` (its wait has not run out and nothing was reloaded since); `None` when it is to
-    /// be built. A `now` before the failure itself (the clock stepped back) ends the wait too,
-    /// so a step back of the clock never stretches it.
+    /// What was built for `name` from exactly `spec` and `keys` (the same allocations), with
+    /// the guard in force now in its engine: `Some(Some(state))`; `Some(None)` when that build
+    /// failed and may not be tried again yet at `now` (its wait has not run out and nothing was
+    /// reloaded since); `None` when it is to be built. A state whose engine holds another guard
+    /// than the one in force (a guard reload since, or a build that read the guard before the
+    /// reload swapped it) is to be built again, so a tenant never decides with a guard that is
+    /// no longer in force. A `now` before the failure itself (the clock stepped back) ends the
+    /// wait too, so a step back of the clock never stretches it.
     pub(crate) fn built(
         &self,
         name: &str,
@@ -513,7 +535,10 @@ impl TenantRegistry {
             .get(name)
             .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
         match &b.state {
-            Ok(state) => Some(Some(Arc::clone(state))),
+            Ok(state) if same_guard(&state.pipeline.policy_snapshot(), &self.guard()) => {
+                Some(Some(Arc::clone(state)))
+            }
+            Ok(_) => None,
             Err(f) if f.reloads == reloads && now < f.retry_at && now >= f.retry_at - f.wait => {
                 Some(None)
             }
@@ -660,6 +685,28 @@ impl TenantRegistry {
         out
     }
 
+    /// The platform guard in force now, `None` without one.
+    pub fn guard(&self) -> Option<Arc<attenuo_policy::Guard>> {
+        self.guard.snapshot().guard.clone()
+    }
+
+    /// The platform guard in force now, with its digest and load time.
+    pub fn guard_in_force(&self) -> Arc<GuardInForce> {
+        self.guard.snapshot()
+    }
+
+    /// Put `guard` in force; returns what it replaces. A failed build is tried again at the
+    /// next request, and every state built with the guard it replaces is built again.
+    pub(crate) fn replace_guard(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        guard: Arc<GuardInForce>,
+    ) -> Arc<GuardInForce> {
+        let old = self.guard.replace(changing, guard);
+        self.note_reload();
+        old
+    }
+
     /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
     pub(crate) fn lock_keyring(&self) -> std::sync::MutexGuard<'_, ()> {
         self.keyring_lock
@@ -737,6 +784,18 @@ impl TenantRegistry {
     ) {
         self.others.replace(changing, tenants);
         self.note_reload();
+    }
+}
+
+/// Whether `engine` holds exactly `guard` (the same allocation), or neither has one.
+pub(crate) fn same_guard(
+    engine: &attenuo_policy::PolicyEngine,
+    guard: &Option<Arc<attenuo_policy::Guard>>,
+) -> bool {
+    match (engine.guard(), guard) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
@@ -852,8 +911,9 @@ mod tests {
     /// registry: the router and shutdown, the takeover (which calls the reload handlers with
     /// the default tenant's context), the cluster digests and `GET /admin/cluster` (a platform
     /// route), the state itself, this module, the platform routes of the tenant registry
-    /// (`GET /admin/tenants`, `POST /admin/tenants/reload`), and console sign-in, whose
-    /// sessions are platform rows (`POST /admin/console/sessions/revoke`, a platform route).
+    /// (`GET /admin/tenants`, `POST /admin/tenants/reload`, the guard reload and a tenant's
+    /// policy reload), and console sign-in, whose sessions are platform rows
+    /// (`POST /admin/console/sessions/revoke`, a platform route).
     const PLATFORM_MODULES: &[&str] = &[
         "lib.rs",
         "console_oidc/mod.rs",
@@ -863,6 +923,11 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The platform guard's reload and a tenant's policy reload (plan PR 9): platform
+        // routes (`POST /admin/guard/reload`, `POST /admin/tenants/{tenant}/policies/reload`)
+        // that name the tenant they change in the registry.
+        "tenancy/guard.rs",
+        "tenancy/policy_reload.rs",
         // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
         // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.

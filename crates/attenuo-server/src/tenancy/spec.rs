@@ -240,6 +240,10 @@ pub struct LoadContext<'a> {
     pub caps: TenantCaps,
     /// The time the checks of time-bound files (CRLs) use.
     pub now: time::OffsetDateTime,
+    /// The platform guard in force (plan PR 9): the tenant's policies are checked with it, so
+    /// a tenant whose schema the guard does not validate against is refused and keeps what it
+    /// had.
+    pub guard: Option<std::sync::Arc<attenuo_policy::Guard>>,
 }
 
 /// Load the tenant `id` from its directory under `parent` (canonical).
@@ -263,7 +267,18 @@ pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tenant
 /// When `tenant.toml` or a file it names cannot be found or read through the path rule, or
 /// `tenant.toml` does not parse; the text starts with ``tenant `<name>`:``.
 pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
-    let inner = || -> Result<String, String> {
+    file_digests(parent, id).map(|files| digest(&files))
+}
+
+/// Each file of the tenant `id` as it is on disk now, read through the path rule, with its
+/// SHA-256 (hex), in the order [`digest`] takes them (`tenant.toml` first): what
+/// [`files_digest`] digests, file by file. Nothing is checked or built.
+///
+/// # Errors
+///
+/// As [`files_digest`].
+pub fn file_digests(parent: &Path, id: &TenantId) -> Result<Vec<(String, String)>, String> {
+    let inner = || -> Result<Vec<(String, String)>, String> {
         let mut dir = TenantDir::open(parent, id.clone())?;
         let (file_path, bytes, text) = read_tenant_file(&dir)?;
         let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
@@ -273,7 +288,7 @@ pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
             )
         })?;
         let written = check_paths(&mut dir, &mut file)?;
-        Ok(digest(&digest_files(&dir, &file_path, &bytes, &written)?))
+        digest_files(&dir, &file_path, &bytes, &written)
     };
     inner().map_err(|e| format!("tenant `{id}`: {e}"))
 }
@@ -349,7 +364,7 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         }
     });
     crate::tenancy::files::with_checked(std::sync::Arc::new(checked), || {
-        check_sections(cx, &file)
+        check_sections(cx, id, &caps, &file)
     })?;
     dir.recheck()?;
     Ok(TenantSpec {
@@ -763,8 +778,16 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
 }
 
 /// The platform's checks of the sections a tenant may set, on [`as_config`]. Builds what
-/// they build (the policy engine, the client lists, the registries) and drops it.
-fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String> {
+/// they build (the policy engine, the client lists, the registries) and drops it. The policy
+/// engine is built as the tenant's state builds it (plan PR 9): its policy file within the
+/// tenant's `max_policy_bytes`, no `platform:` id in its set, and the guard in force validated
+/// against its schema.
+fn check_sections(
+    cx: &LoadContext<'_>,
+    id: &TenantId,
+    caps: &TenantCaps,
+    file: &TenantFile,
+) -> Result<(), String> {
     let c = as_config(cx.platform, file);
     let run = || -> anyhow::Result<()> {
         crate::state::issuer_config(&c)?;
@@ -783,7 +806,15 @@ fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String>
             n.validate()?;
         }
         crate::audit_export::config::check(&c.audit.export)?;
-        crate::state::build_engine(&c)?;
+        crate::state::build_engine_for(
+            &c,
+            id.as_str(),
+            &crate::state::PolicyBounds {
+                max_bytes: Some(caps.max_policy_bytes),
+                guard: cx.guard.clone(),
+                reserve_platform_ids: true,
+            },
+        )?;
         crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
         if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {

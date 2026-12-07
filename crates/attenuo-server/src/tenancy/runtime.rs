@@ -12,10 +12,13 @@
 //!   once;
 //! - its `[[agents]]`, `[[peps]]`, `[[idps]]` (with its issuer URL as the ID-JAG audience),
 //!   `[[actor_trust]]` and `[[root_grants]]`; a client assertion's audience is its issuer URL;
-//! - a policy engine built from its own `[policy]`, whose `context.attenuo_tenant` is its name.
-//!   It is built once, with the state, and is not reloaded on its own: per-tenant policy reload
-//!   and the platform guard come with plan PR 9. A tenant with no `policies_path` denies every
-//!   call, as the default tenant does;
+//! - a policy engine built from its own `[policy]`, whose `context.attenuo_tenant` is its name,
+//!   with the platform guard in force (evaluated apart from its set, plan PR 9), its policy
+//!   file bounded by its `max_policy_bytes` and the guard's `platform:` ids refused in its set.
+//!   It is built once, with the state: a tenant's policy reload
+//!   (`crate::tenancy::policy_reload`) puts a new spec in force, and a guard reload a new
+//!   guard, and either makes the next request build the state again. A tenant with no
+//!   `policies_path` denies every call, as the default tenant does;
 //! - its discovery documents and RFC 8707 canonical URLs under `/t/<name>`
 //!   ([`crate::discovery::Discovery::for_tenant`]);
 //! - its `[issuer]` lifetimes and `[approvals]` settings;
@@ -113,7 +116,14 @@ fn build_checked(
     let name = spec.id.as_str();
     let now = state.now();
 
-    let (engine, policies_sha256) = crate::state::build_engine_for(&c, name)?;
+    // With the tenant's `max_policy_bytes` and the platform guard in force now (plan PR 9):
+    // a state built with a guard that is no longer in force is built again
+    // (`TenantRegistry::built`).
+    let bounds = crate::state::PolicyBounds::tenancy(spec.caps.max_policy_bytes, state.tenants());
+    let (engine, policies_sha256) = crate::state::build_engine_for(&c, name, &bounds)?;
+    // Tests: once the engine holds the guard it read (a guard reload may land after this).
+    #[cfg(test)]
+    state.tenants().run_build_hook(&format!("engine:{name}"));
     let loaded_policies = crate::in_force::InForce::new(Arc::new(crate::state::LoadedPolicies {
         sha256: policies_sha256,
         loaded_at: now,

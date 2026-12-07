@@ -29,9 +29,11 @@
 pub(crate) mod admin;
 pub mod egress;
 pub(crate) mod files;
+pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
 pub mod paths;
+pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod routes;
 pub(crate) mod runtime;
@@ -80,6 +82,11 @@ pub struct Tenancy {
     /// (its `allow` or a `deny`) to the tenant's chain.
     #[cfg(test)]
     pub(crate) before_tenant_record: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with the tenant's name on the blocking thread of a tenant's policy reload,
+    /// after its size check and right before it loads the tenant, so a test can change the
+    /// policy file in between.
+    #[cfg(test)]
+    pub(crate) before_policy_load: std::sync::Mutex<Option<TestHook>>,
 }
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
@@ -128,6 +135,8 @@ impl Tenancy {
             key_reads_total: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_tenant_record: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_policy_load: std::sync::Mutex::new(None),
         }))
     }
 
@@ -161,6 +170,11 @@ impl Tenancy {
         &self.platform
     }
 
+    /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
+    pub fn caps(&self) -> &TenantCaps {
+        &self.caps
+    }
+
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
     /// `old_keys` ([`keys::next_keyring`]): a tenant with an entry keeps it, an enabled tenant
     /// with none gets its first keys from `read` ([`Tenancy::read_first_loads`]), and a
@@ -179,9 +193,8 @@ impl Tenancy {
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
     /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
     /// nothing else waits. A reload reads them with deadlines
-    /// ([`crate::tenancy::key_reload::read_keys`]). Tests: tenancy is refused at a real start
-    /// (plan PR 13 starts it).
-    #[cfg(test)]
+    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `AppState::install_tenancy`,
+    /// which a real start reaches once plan PR 13 accepts `[tenancy] enabled = true`.
     pub(crate) fn read_first_loads(
         &self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -197,19 +210,19 @@ impl Tenancy {
             .collect()
     }
 
-    /// Read every entry of the directory and load each tenant. Blocking: it reads files and
-    /// builds what the checks build.
+    /// Read every entry of the directory and load each tenant, its policies checked with
+    /// `guard` (the platform guard in force). Blocking: it reads files and builds what the
+    /// checks build.
     ///
     /// # Errors
     ///
     /// When the directory itself cannot be read: nothing is loaded.
-    pub fn scan(&self, now: OffsetDateTime) -> Result<Scan, String> {
-        let cx = spec::LoadContext {
-            platform: &self.platform,
-            egress: self.egress.allow(),
-            caps: self.caps,
-            now,
-        };
+    pub fn scan(
+        &self,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<Scan, String> {
+        let cx = self.load_context(now, guard);
         let (ids, refused) = self.entries()?;
         let mut out = Scan {
             refused,
@@ -220,6 +233,37 @@ impl Tenancy {
             out.tenants.insert(id.as_str().to_owned(), loaded);
         }
         Ok(out)
+    }
+
+    /// Load the tenant `id` from its directory, as a tenants reload loads it, its policies
+    /// checked with `guard`. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// Why the tenant is refused ([`spec::load`]).
+    pub(crate) fn load_one(
+        &self,
+        id: &TenantId,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<TenantSpec, String> {
+        spec::load(&self.directory, id, &self.load_context(now, guard))
+    }
+
+    /// What a tenant is loaded with: the platform's config, egress rule and caps, `now`, and
+    /// the platform guard `guard`.
+    pub(crate) fn load_context(
+        &self,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> spec::LoadContext<'_> {
+        spec::LoadContext {
+            platform: &self.platform,
+            egress: self.egress.allow(),
+            caps: self.caps,
+            now,
+            guard,
+        }
     }
 
     /// The digest of each tenant directory's files as they are on disk now, by name

@@ -39,7 +39,8 @@
 //! otherwise trusted for the decisions of every chain the server issued.
 //!
 //! The response is the AuthZEN `{decision, context}` with `context.reason`,
-//! `context.policy_ids`, `context.diagnostics` and `context.decision_id` (the audit record).
+//! `context.policy_ids`, `context.diagnostics` and `context.decision_id` (the audit record),
+//! and `context.policy_source: "platform"` only when the platform guard denied the call.
 //! `context.diagnostics` (effective capabilities, lease ids, Cedar errors) is empty unless
 //! `[authzen] diagnostics` allows the caller: by default only a caller that authenticated as a
 //! `[[peps]]` entry gets it. With a bearer token, a PEP authenticates with `pep_id` and
@@ -1522,6 +1523,11 @@ fn answer(
         "diagnostics": diagnostics,
         "decision_id": d.decision_id,
     });
+    // Only on a deny of the platform guard (ADR-0039 section 5): without one the context is
+    // as before.
+    if let Some(source) = &d.policy_source {
+        context["policy_source"] = json!(source);
+    }
     if d.reason == attenuo_policy::REASON_APPROVAL_REQUIRED {
         // What an approval is bound to (ADR-0009), as the proxy's `-32008` carries it.
         context["call_hash"] = json!(call.call_hash());

@@ -491,16 +491,20 @@ fn catalog_from_policy(text: &str) -> (attenuo_policy::ToolCatalog, Vec<String>)
 /// `attenuo policy lint <policy.cedar> [--config server.toml] [--schema]`
 #[cfg(test)]
 pub(crate) fn lint(policy: &Path, config: Option<&Path>, show_schema: bool, json_out: bool) -> Run {
-    lint_with_schema(policy, config, None, show_schema, json_out)
+    lint_with_schema(policy, config, None, false, show_schema, json_out)
 }
 
-/// `attenuo policy lint <policy.cedar> [--config server.toml] [--schema-file F] [--schema]`.
-/// The base schema is `schema_file`, else the config's `[policy] schema_path`, else the
-/// built-in one.
+/// `attenuo policy lint <policy.cedar> [--config server.toml] [--schema-file F] [--tenancy]
+/// [--schema]`. The base schema is `schema_file`, else the config's `[policy] schema_path`,
+/// else the built-in one. With `tenancy`, the file is linted as a tenant's policy file with
+/// tenancy on (ADR-0039 section 5): every policy id a reload there refuses is an error (an id
+/// only the platform guard may use, or one that is not printable ASCII or has a space at either
+/// end).
 pub(crate) fn lint_with_schema(
     policy: &Path,
     config: Option<&Path>,
     schema_file: Option<&Path>,
+    tenancy: bool,
     show_schema: bool,
     json_out: bool,
 ) -> Run {
@@ -579,6 +583,7 @@ pub(crate) fn lint_with_schema(
         attenuo_policy::LintOptions {
             legacy_bare_actions,
             undeclared_catalog: config.is_none(),
+            platform_ids_reserved: tenancy,
         },
     );
 
@@ -845,6 +850,25 @@ capabilities = [
         assert!(bare.stdout.contains("0 warning(s)"), "{}", bare.stdout);
     }
 
+    /// `--tenancy` lints as a tenant's file: the ids a reload refuses with tenancy on are
+    /// errors (exit 2); without it the same file is clean.
+    #[test]
+    fn lint_with_tenancy_refuses_the_ids_a_tenant_reload_refuses() {
+        let d = tempfile::tempdir().unwrap();
+        for id in ["platform:x", "\u{200b}platform:x", "pl\u{0430}tform:x"] {
+            let p = write(
+                d.path(),
+                "p.cedar",
+                &format!("@id(\"{id}\")\npermit(principal, action, resource);\n"),
+            );
+            let open = lint_with_schema(&p, None, None, false, false, false);
+            assert_eq!(open.status, Status::Ok, "{id:?}: {}", open.stdout);
+            let tenant = lint_with_schema(&p, None, None, true, false, false);
+            assert_eq!(tenant.status, Status::Failed, "{id:?}: {}", tenant.stdout);
+            assert!(tenant.stdout.contains("error[ids]"), "{}", tenant.stdout);
+        }
+    }
+
     #[test]
     fn lint_reports_line_and_column_and_schema() {
         let d = tempfile::tempdir().unwrap();
@@ -982,6 +1006,7 @@ cases:
             policy,
             config,
             schema_file,
+            tenancy,
             schema,
         }) = cli.command
         else {
@@ -991,6 +1016,13 @@ cases:
         assert_eq!(config, Some(PathBuf::from("s.toml")));
         assert!(schema);
         assert_eq!(schema_file, None);
+        assert!(!tenancy);
+        let cli =
+            Cli::try_parse_from(["attenuo", "policy", "lint", "p.cedar", "--tenancy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Policy(PolicyCmd::Lint { tenancy: true, .. })
+        ));
 
         assert!(Cli::try_parse_from(["attenuo", "policy", "test"]).is_err());
     }
@@ -1067,6 +1099,7 @@ cases:
             &policy,
             Some(&d.path().join("c.toml")),
             Some(&schema),
+            false,
             true,
             false,
         );
@@ -1107,7 +1140,7 @@ cases:
         assert!(r.stderr.contains("custom base schema"), "{}", r.stderr);
         assert!(r.stderr.contains("chain_depth"), "{}", r.stderr);
 
-        let l = lint_with_schema(&policy, None, Some(&bad), false, false);
+        let l = lint_with_schema(&policy, None, Some(&bad), false, false, false);
         assert_eq!(l.status, Status::Error);
         assert!(l.stderr.contains("custom base schema"), "{}", l.stderr);
 
@@ -1116,14 +1149,21 @@ cases:
             "noserver.cedarschema",
             "entity User; entity Agent in [User, Agent]; entity Tool;",
         );
-        let l = lint_with_schema(&policy, None, Some(&no_server), false, false);
+        let l = lint_with_schema(&policy, None, Some(&no_server), false, false, false);
         assert!(
             l.stderr
                 .contains("does not declare the entity type(s) Server"),
             "{}",
             l.stderr
         );
-        let missing = lint_with_schema(&policy, None, Some(&d.path().join("nope")), false, false);
+        let missing = lint_with_schema(
+            &policy,
+            None,
+            Some(&d.path().join("nope")),
+            false,
+            false,
+            false,
+        );
         assert_eq!(missing.status, Status::Error);
     }
 }
