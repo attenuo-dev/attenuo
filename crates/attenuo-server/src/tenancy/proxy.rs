@@ -117,6 +117,12 @@ fn mount_checked(
         .with_resource_binding(tenant.resource_indicators.binding().clone())
         .with_credentials(tenant.upstream_credentials.clone())
         .with_upstream_client(attenuo_proxy::UpstreamClient::new(client));
+    // A tenant that a reload disabled or removed while this state was built gets no tables
+    // and no proxy: the build fails, and the tenant answers as one not served.
+    let tables = state
+        .limits
+        .tables_of(tenant.id())
+        .ok_or_else(|| anyhow::anyhow!("the tenant is no longer served"))?;
     let authorizer = crate::authz::ServerAuthorizer::new(
         tenant.keys.clone(),
         tenant.pipeline.clone(),
@@ -124,7 +130,7 @@ fn mount_checked(
     )
     .with_dpop(state.dpop.clone())
     .with_trace(state.trace.clone())
-    .with_limits(state.limits.clone(), state.limits.tables_of(tenant.id()))
+    .with_limits(state.limits.clone(), tables)
     .with_leadership(state.leadership.clone())
     .for_tenant(tenant, in_force(app, tenant));
     let router =

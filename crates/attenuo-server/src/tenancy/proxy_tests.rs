@@ -1138,7 +1138,7 @@ async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_par
         .dpop
         .bind_new(Some(&proof), "POST", &url, &alpha, state.now())
         .unwrap();
-    let _ = state.limits.tables_of(&alpha);
+    assert!(state.limits.tables_of(&alpha).is_none());
     assert!(state.limits.tenants_with_tables().is_empty());
     clock.advance(std::time::Duration::from_secs(120));
     let url = format!("{PUBLIC}/token");
@@ -1151,6 +1151,36 @@ async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_par
         state.dpop.replay_parts(),
         [attenuo_core::tenant::DEFAULT_TENANT]
     );
+}
+
+/// A state of a tenant whose build was under way when a reload disabled it gets no proxy:
+/// the mount finds the tenant no longer served, makes it no rate tables, and fails, so the
+/// tenant answers as one not served and no proxy counts its requests in tables nothing keeps.
+#[tokio::test]
+async fn a_proxy_mounted_after_its_tenant_was_disabled_is_refused() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let (spec, keys) = state.tenants().routable(&id).expect("alpha has routes");
+    let built = state
+        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys))
+        .await
+        .map(Arc::new)
+        .unwrap();
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    let weak = Arc::downgrade(&state);
+    let (b, s) = (Arc::clone(&built), state.tenants().others());
+    let spec = s.entries["alpha"].spec.clone().unwrap();
+    let e = state
+        .blocking(move |app| crate::tenancy::proxy::mount(weak, app, &b, &spec))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no longer served"), "{e}");
+    assert!(built.proxy().is_none());
+    assert!(state.limits.tenants_with_tables().is_empty());
 }
 
 /// AuthZEN decides on the tenant's state only while it is in force: an evaluation whose

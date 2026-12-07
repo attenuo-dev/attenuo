@@ -626,7 +626,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         )
         .with_dpop(state.dpop.clone())
         .with_trace(state.trace.clone())
-        .with_limits(state.limits.clone(), state.limits.tables_of(tenant.id()))
+        .with_limits(state.limits.clone(), state.limits.default_tables())
         .with_clients(tenant.clone())
         .with_leadership(state.leadership.clone()),
     );
