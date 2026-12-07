@@ -1134,6 +1134,176 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     assert_eq!(state.dpop.replay_parts(), names(&[default]));
 }
 
+/// The server's tables and replay cache ask the tenants in force: after a reload removed a
+/// tenant, a request of it still in flight (past the tenant lookup) leaves no tables and no
+/// replay part behind once its proof has expired.
+#[tokio::test]
+async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_part() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.token.dpop = crate::config::DpopMode::Optional;
+    f.config.token.dpop_max_age_seconds = 60;
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let url = format!("{PUBLIC}/t/alpha/token");
+    std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
+    reload(&state).await;
+    let proof = key.proof("POST", &url, None, state.now());
+    state
+        .dpop
+        .bind_new(Some(&proof), "POST", &url, &alpha, state.now())
+        .unwrap();
+    assert!(state.limits.tables_of(&alpha).is_none());
+    assert!(state.limits.tenants_with_tables().is_empty());
+    clock.advance(std::time::Duration::from_secs(120));
+    let url = format!("{PUBLIC}/token");
+    let proof = key.proof("POST", &url, None, state.now());
+    state
+        .dpop
+        .bind_new(Some(&proof), "POST", &url, &default, state.now())
+        .unwrap();
+    assert_eq!(
+        state.dpop.replay_parts(),
+        [attenuo_core::tenant::DEFAULT_TENANT]
+    );
+}
+
+/// A state of a tenant whose build was under way when a reload disabled it gets no proxy:
+/// the mount finds the tenant no longer served, makes it no rate tables, and fails, so the
+/// tenant answers as one not served and no proxy counts its requests in tables nothing keeps.
+#[tokio::test]
+async fn a_proxy_mounted_after_its_tenant_was_disabled_is_refused() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let (spec, keys) = state.tenants().routable(&id).expect("alpha has routes");
+    let built = state
+        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys))
+        .await
+        .map(Arc::new)
+        .unwrap();
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    let weak = Arc::downgrade(&state);
+    let (b, s) = (Arc::clone(&built), state.tenants().others());
+    let spec = s.entries["alpha"].spec.clone().unwrap();
+    let e = state
+        .blocking(move |app| crate::tenancy::proxy::mount(weak, app, &b, &spec))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no longer served"), "{e}");
+    assert!(built.proxy().is_none());
+    assert!(state.limits.tenants_with_tables().is_empty());
+}
+
+/// AuthZEN decides on the tenant's state only while it is in force: an evaluation whose
+/// tenant is disabled while it is decided (after the append) is answered `decision: false`
+/// with `tenant_changed`, its allow followed by a deny naming it; in a batch, an entry allowed
+/// before the tenant was disabled during a later entry is answered with its stop too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authzen_a_tenant_out_of_force_during_the_decision_answers_no_true() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let file = f
+        .tenant_dir("alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let enabled = std::fs::read_to_string(&file).unwrap();
+    let disabled = format!("enabled = false\n{enabled}");
+    let records = |t: &crate::tenant::TenantState| -> Vec<attenuo_core::DecisionRecord> {
+        attenuo_audit::AuditSink::range(t.stores.audit.as_ref(), 1, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record)
+            .filter(|r| r.kind == attenuo_core::RecordKind::Decision)
+            .collect()
+    };
+    // Disable `alpha` in the decision number `at` (counted from 1) of its pipeline.
+    let disable_at = |alpha: &crate::tenant::TenantState, at: usize| {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let weak = Arc::downgrade(&state);
+        let (file, text) = (file.clone(), disabled.clone());
+        alpha.pipeline.set_after_append_hook(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) + 1 != at {
+                return;
+            }
+            let state = weak.upgrade().unwrap();
+            std::fs::write(&file, &text).unwrap();
+            tokio::runtime::Handle::current().block_on(reload(&state));
+        });
+    };
+
+    // One evaluation.
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    disable_at(&alpha, 1);
+    let r = send(
+        &app,
+        "POST",
+        "/t/alpha/access/v1/evaluation",
+        &[("authorization", &bearer(&token))],
+        Some(authzen_body("read_file")),
+    )
+    .await;
+    let body = r.json();
+    assert_eq!(r.status, StatusCode::OK, "{body}");
+    assert_eq!(body["decision"], false, "{body}");
+    assert_eq!(body["context"]["reason"], "tenant_changed", "{body}");
+    let written = records(&alpha);
+    let allow = written
+        .iter()
+        .find(|r| r.decision.is_allow())
+        .expect("the allow is recorded");
+    let follow = written
+        .iter()
+        .find(|r| r.id.to_string() == body["context"]["decision_id"].as_str().unwrap())
+        .expect("the follow-up is recorded");
+    assert_eq!(follow.reason, "tenant_changed");
+    assert_eq!(follow.decision_id, Some(allow.id));
+
+    // A batch of two: the tenant is disabled while the second entry is decided.
+    std::fs::write(&file, &enabled).unwrap();
+    reload(&state).await;
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    disable_at(&alpha, 2);
+    let mut batch = authzen_body("read_file");
+    batch["evaluations"] = json!([{}, {}]);
+    let r = send(
+        &app,
+        "POST",
+        "/t/alpha/access/v1/evaluations",
+        &[("authorization", &bearer(&token))],
+        Some(batch),
+    )
+    .await;
+    let body = r.json();
+    assert_eq!(r.status, StatusCode::OK, "{body}");
+    let answers = body["evaluations"].as_array().expect("two answers");
+    assert_eq!(answers.len(), 2, "{body}");
+    for a in answers {
+        assert_eq!(a["decision"], false, "{body}");
+        assert_eq!(a["context"]["reason"], "tenant_changed", "{body}");
+    }
+    // The chain holds the first evaluation's allow and stop too.
+    let written = records(&alpha);
+    assert_eq!(written.iter().filter(|r| r.decision.is_allow()).count(), 3);
+    assert_eq!(
+        written
+            .iter()
+            .filter(|r| r.reason == "tenant_changed")
+            .count(),
+        3
+    );
+}
+
 /// The keys of a fake IdP on loopback, and the ID tokens it signs.
 struct FakeIdp {
     _server: Spawned,
@@ -1791,6 +1961,61 @@ async fn a_request_past_the_in_force_check_is_not_decided_on_the_old_state() {
     assert!(records.iter().any(|r| {
         r.kind == attenuo_core::RecordKind::ToolResult && r.decision_id == Some(allowed.decision_id)
     }));
+}
+
+/// A call whose tenant's state goes out of force while it is decided (past the check at the
+/// start of `authorize_with`) is not answered with its allow: the pipeline's own re-check
+/// after the append covers the leases only, so `authorize_with` checks the state again and
+/// stops the allow with a follow-up `tenant_changed` deny naming it. A lone allowed call is
+/// forwarded on this answer with no other check.
+#[tokio::test]
+async fn a_tenant_out_of_force_during_the_decision_stops_the_allow() {
+    use attenuo_proxy::Authorizer as _;
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    let now = state.now();
+    let chain = alpha.keys().verifier.verify(&token, now).unwrap().chain;
+    let call = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/site"}));
+    let ctx = attenuo_proxy::CallContext::default();
+    // In force for the first check only: the tenant is disabled while the call is decided.
+    let checks = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&checks);
+    let authorizer = crate::authz::ServerAuthorizer::new(
+        alpha.keys.clone(),
+        alpha.pipeline.clone(),
+        alpha.id().clone(),
+    )
+    .for_tenant(
+        &alpha,
+        Arc::new(move || seen.fetch_add(1, Ordering::SeqCst) == 0),
+    );
+    let answer = authorizer.authorize_with(&chain, &call, &ctx, now).await;
+    assert!(
+        checks.load(Ordering::SeqCst) >= 2,
+        "checked again after the decision"
+    );
+    assert!(!answer.decision.is_allow(), "{}", answer.reason);
+    assert_eq!(answer.reason, "tenant_changed");
+    let records: Vec<attenuo_core::DecisionRecord> =
+        attenuo_audit::AuditSink::range(alpha.stores.audit.as_ref(), 1, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record)
+            .collect();
+    let allow = records
+        .iter()
+        .find(|r| r.decision.is_allow() && r.kind == attenuo_core::RecordKind::Decision)
+        .expect("the allow is recorded");
+    let follow = records
+        .iter()
+        .find(|r| r.id == answer.decision_id)
+        .expect("the follow-up is recorded");
+    assert_eq!(follow.reason, "tenant_changed");
+    assert_eq!(follow.decision_id, Some(allow.id));
 }
 
 /// A tenant upstream at a listed name that resolves to one of the server's own listeners is

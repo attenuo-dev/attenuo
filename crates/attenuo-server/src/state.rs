@@ -739,6 +739,11 @@ impl AppState {
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
         };
+        // What is kept per tenant other than the default follows the tenants served
+        // (`crate::tenancy::forget_unserved`).
+        let served = state.tenants.served_check();
+        state.limits.watch_served(Arc::clone(&served));
+        state.dpop.watch_served(served);
         // With tenancy on, the platform's policy and the tenants, before the state serves
         // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
         // through it, so none starts without the guard, the reservation of its ids and the

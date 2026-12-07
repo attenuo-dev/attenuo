@@ -346,6 +346,10 @@ impl TenantState {
 /// ([`crate::tenancy`]).
 pub(crate) type Tenants = crate::tenancy::Tenants;
 
+/// Whether the tenant of a name other than the default is served now
+/// ([`TenantRegistry::served_check`]).
+pub(crate) type ServedCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The tenants a server holds. The default tenant lives as long as the server: it is built
 /// from the top-level config, and its reloads change what it holds, never which tenant it is.
 /// The others are a snapshot, read whole, that `POST /admin/tenants/reload` swaps (PR 6 of the
@@ -354,7 +358,8 @@ pub(crate) type Tenants = crate::tenancy::Tenants;
 /// snapshot is empty.
 pub struct TenantRegistry {
     default: Arc<TenantState>,
-    others: InForce<Tenants>,
+    /// Shared with the check of [`served_check`](Self::served_check).
+    others: Arc<InForce<Tenants>>,
     /// The keys of the tenants other than the default (plan PR 7,
     /// [`crate::tenancy::keys`]): kept across reloads of the tenants, so a tenant's key is
     /// read once and swapped only by its own keys reload or a change of its files.
@@ -482,7 +487,7 @@ impl TenantRegistry {
         debug_assert_eq!(default.name(), DEFAULT_TENANT);
         Self {
             default: Arc::new(default),
-            others: InForce::new(Arc::new(Tenants::default())),
+            others: Arc::new(InForce::new(Arc::new(Tenants::default()))),
             keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
             keyring_lock: std::sync::Mutex::new(()),
             built: std::sync::Mutex::new(BTreeMap::new()),
@@ -769,6 +774,16 @@ impl TenantRegistry {
     /// cluster digests.
     pub fn others(&self) -> Arc<Tenants> {
         self.others.snapshot()
+    }
+
+    /// Whether a tenant other than the default is served now (loaded and enabled), read from
+    /// the tenants in force at each call: what [`crate::tenancy::forget_unserved`] keeps. The
+    /// rate tables and the DPoP replay cache ask it before they keep anything new for a tenant
+    /// (`Limits::tables_of`, `Dpop::use_once`), under their own lock, so a request still in
+    /// flight for a tenant just removed or disabled cannot make them again after the sweep.
+    pub(crate) fn served_check(&self) -> ServedCheck {
+        let others = Arc::clone(&self.others);
+        Arc::new(move |name: &str| crate::tenancy::serves(&others.snapshot(), name))
     }
 
     /// Put `tenants` in force in place of the others; returns what it replaces.

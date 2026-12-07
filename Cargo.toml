@@ -84,6 +84,10 @@ tokio-postgres = { version = "0.7.13", default-features = false, features = ["ru
 # The socket options (keepalive, `TCP_USER_TIMEOUT`) of the connections attenuo-audit opens
 # itself, without TLS, to a loopback address. Already in the lock file through tokio-postgres.
 socket2 = { version = "0.6", features = ["all"] }
+# The addresses of this host's interfaces, for the egress check of a tenant's URLs against the
+# server's own listeners (attenuo-server `tenancy::egress`). `link-local` keeps the link-local
+# addresses in the list, so they count as this host's too.
+if-addrs = { version = "0.16", features = ["link-local"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 clap = { version = "4", features = ["derive"] }
 toml = "1"
