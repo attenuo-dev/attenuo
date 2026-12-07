@@ -902,6 +902,7 @@ fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
             sub: s.subject.clone(),
             display: s.display.clone(),
         })),
+        credential: None,
     }
 }
 
@@ -1191,6 +1192,7 @@ async fn finish_login(
             sub: verified.subject.clone(),
             display: display.clone(),
         })),
+        credential: None,
     };
     // A refusal after the provider's signature verified is audited; earlier ones, which
     // anyone can cause, are only logged.

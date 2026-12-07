@@ -85,6 +85,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
             let Some(state) = weak.upgrade() else {
                 return Err("the server is stopping".to_owned());
             };
+            // A new term on this node: every grant of a tenant's access ends first (each is
+            // also live in its own term only), whatever the takeover does next.
+            state.admin_access.clear();
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
             // nothing may be chained onto a database that lost commits), then the DPoP fence
@@ -174,6 +177,7 @@ pub(crate) fn who() -> AdminIdentity {
         scope: crate::operators::AdminScope::Unscoped,
         expires_at: None,
         sso: None,
+        credential: None,
     }
 }
 

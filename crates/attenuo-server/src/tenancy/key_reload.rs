@@ -21,10 +21,12 @@
 //! The record (`admin.keys.reload`, an `allow` or a refused `deny`) goes in the tenant's own
 //! audit chain. A reload that passed its checks is applied even when its record cannot be
 //! written, since it is how a tenant whose signer fails is put right: the action is then
-//! logged and counted as unaudited. The exception is the default tenant's too: on a leader on
-//! Postgres serving a term, a reload that drops a key from the chain's trust is applied only
-//! with its record, and refused (`admin_action_not_audited`) when the record cannot be
-//! written. On SQLite it is applied with the checkpoint slack, as the default's.
+//! logged and counted as unaudited. Two exceptions are applied only with their record, and
+//! refused (`admin_action_not_audited`) when it cannot be written: a reload sent with
+//! `allow_drop_current` or `allow_drop_audit_key`, whose flag waives a check that guards the
+//! tenant's trust, and, as for the default tenant, on a leader on Postgres serving a term, a
+//! reload that drops a key from the chain's trust. Otherwise a reload that drops a key is
+//! applied on SQLite with the checkpoint slack, as the default's.
 //!
 //! **One change of keys at a time.** The checks that matter to other owners (the tenant still
 //! registered and enabled, with the entry the reload began with; no `kid` of the platform's or
@@ -158,8 +160,9 @@ fn other_tenants_kids(state: &AppState, tenant: &str) -> Vec<(String, BTreeSet<S
 /// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
 /// of the platform or of another tenant; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides. The 422s are audited as a `deny` in
-/// the tenant's chain. `admin_action_not_audited` for a reload that drops a key whose record
-/// cannot be written on a leader on Postgres (see the module docs).
+/// the tenant's chain. `admin_action_not_audited`, and nothing changes, when the record cannot
+/// be written for a reload sent with `allow_drop_current` or `allow_drop_audit_key`, or for one
+/// that drops a key on a leader on Postgres (see the module docs).
 pub async fn reload_tenant_keys(
     state: &Arc<AppState>,
     tenant: &str,
@@ -359,6 +362,10 @@ pub async fn reload_tenant_keys(
     let answer_signing = new_signing.clone();
     let swapped = changed || config_changed || current.is_none();
     let drops = !removed.is_empty();
+    // A reload sent with a flag that waives a refusal (`allow_drop_current`,
+    // `allow_drop_audit_key`) overrides a check that guards the tenant's trust: it is applied
+    // only with its record.
+    let overrides = opts.allow_drop_current || opts.allow_drop_audit_key;
     let new_kid_set = kids_of(&new);
     let refusal_args = args.clone();
     #[cfg(test)]
@@ -405,11 +412,12 @@ pub async fn reload_tenant_keys(
             }
             let stores = s.stores_of(id.clone());
             // A reload that passed its checks stands even when it cannot be recorded (logged
-            // and counted), as the default tenant's, with one exception that is the default's
-            // too: on a leader on Postgres serving a term, a reload that drops a key from the
-            // chain's trust is applied only with its record, and refused when the record
-            // cannot be written.
-            let bound = drops && crate::cluster_status::drops_need_record(s);
+            // and counted), as the default tenant's, with two exceptions, applied only with
+            // their record and refused when it cannot be written: a reload sent with
+            // `allow_drop_current` or `allow_drop_audit_key`, and, on a leader on Postgres
+            // serving a term, a reload that drops a key from the chain's trust (the default's
+            // rule too).
+            let bound = overrides || (drops && crate::cluster_status::drops_need_record(s));
             let record = crate::routes::admin_record(
                 &who,
                 TOOL,

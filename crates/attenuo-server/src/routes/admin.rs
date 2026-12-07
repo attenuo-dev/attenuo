@@ -109,8 +109,11 @@ pub(crate) fn check_scope(
     let kind = route_scope(req.method(), route);
     let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
     let now = state.now();
-    let granted =
-        |subject: &str, t: &attenuo_core::TenantId| state.admin_access.live(subject, t, now);
+    // A grant is live in the (term, epoch) it was made in only.
+    let term = state.leadership.serving();
+    let granted = |who: &AdminIdentity, t: &attenuo_core::TenantId| {
+        state.admin_access.live(who, t, now, term)
+    };
     if reaches(
         identity,
         kind,
@@ -2388,13 +2391,21 @@ pub async fn reload_operators(
                 },
             )?;
             // Only while the request's term is the one served (see `change_memory`).
+            let in_force_now = Arc::clone(&new);
             state.leadership.change_memory(|c| {
                 new.warn_expired(now, "by the reload");
                 state.admin_credentials.swap(new, c);
+                // A grant of a tenant's access is held by a platform admin's credential: it
+                // ends when the reload removes the credential, changes its token or name, or
+                // takes away its role `admin` or its platform scope.
+                state
+                    .admin_access
+                    .retain(|c, subject| in_force_now.holds_platform_admin(c, subject));
                 if let Some((oidc, Some(roles), _)) = console_roles {
                     oidc.set_roles(roles);
                 }
             })?;
+            crate::tenancy::log_shadowed_operators(state, &in_force_now);
             if let Some(w) = in_force {
                 w.done();
             }

@@ -850,9 +850,16 @@ impl AppState {
             }),
         );
         self.tenants.replace_guard(&changing, Arc::new(guard));
-        let scan = tenancy
+        let mut scan = tenancy
             .scan(now, self.tenants.guard())
             .map_err(|e| anyhow::anyhow!(e))?;
+        // A tenant's operator never shares a token with a platform credential or another
+        // tenant's operator: such a tenant is refused (ADR-0039 section 4).
+        crate::tenancy::refuse_shared_tokens(
+            &crate::tenancy::Tenants::default(),
+            &mut scan,
+            &self.admin_credentials.snapshot(),
+        );
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {

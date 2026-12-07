@@ -162,6 +162,10 @@ pub(crate) async fn reload_tenants(
         .with_code("tenants_directory_unreadable")
     })?;
     let old = state.tenants().others();
+    let mut scan = scan;
+    // A tenant's operator that shares a token with a platform credential or with another
+    // tenant's operator refuses the tenant, which keeps what it had (ADR-0039 section 4).
+    crate::tenancy::refuse_shared_tokens(&old, &mut scan, &state.admin_credentials.snapshot());
     let (next, changes) = crate::tenancy::merge(&old, scan, now);
     for r in &changes.refused {
         tracing::warn!(
@@ -187,6 +191,15 @@ pub(crate) async fn reload_tenants(
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
+    // The grants of a platform admin's access end for each tenant loaded with other files,
+    // disabled or removed: a grant was made for the tenant as it was.
+    let ended: Vec<String> = changes
+        .changed
+        .iter()
+        .chain(&changes.disabled)
+        .chain(&changes.removed)
+        .cloned()
+        .collect();
     let keys_of = Arc::clone(&tenancy);
     let audit_id = state
         .blocking(move |s| {
@@ -225,6 +238,9 @@ pub(crate) async fn reload_tenants(
             s.leadership.change_memory(|c| {
                 s.tenants().replace_others(c, next);
                 s.tenants().replace_keyring(c, Arc::clone(&keyring));
+                for name in &ended {
+                    s.admin_access.forget_tenant(name);
+                }
             })?;
             crate::state::install_chain_keys(s, &keyring, &before);
             crate::tenancy::forget_unserved(s);

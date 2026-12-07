@@ -112,15 +112,21 @@ pub enum ScopeKind {
     ///
     /// [`Tenant`]: ScopeKind::Tenant
     Caller,
+    /// A tenant's route under its prefix, and a platform route without one: the unprefixed
+    /// route changes the keys of the default chain, which holds the platform's records until
+    /// the platform has a chain of its own (plan PR 13), so an operator of the default tenant
+    /// alone does not reach it. `POST /admin/keys/reload`.
+    PlatformUnprefixed,
 }
 
 impl ScopeKind {
-    /// `tenant`, `platform` or `caller`, as the docs name them.
+    /// `tenant`, `platform`, `caller` or `platform-unprefixed`, as the docs name them.
     pub fn as_str(self) -> &'static str {
         match self {
             ScopeKind::Tenant => "tenant",
             ScopeKind::Platform => "platform",
             ScopeKind::Caller => "caller",
+            ScopeKind::PlatformUnprefixed => "platform-unprefixed",
         }
     }
 }
@@ -173,6 +179,22 @@ pub struct AdminIdentity {
     /// The identity provider's account behind a console sign-in session
     /// (`[admin_ui.oidc]`); `None` for every bearer credential.
     pub sso: Option<Arc<SsoOperator>>,
+    /// The credential the request authenticated with (the SHA-256 of its token), set by
+    /// [`authenticate_among`]; `None` for an identity made by hand (a takeover's records) and
+    /// for a console sign-in. A grant of `POST /admin/tenants/{tenant}/access` is held by
+    /// it, so a new token given the same name does not hold the old one's grant.
+    pub credential: Option<CredentialId>,
+}
+
+/// The SHA-256 of an admin credential's token, as an identity carries it. Its `Debug` shows
+/// no digest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CredentialId([u8; 32]);
+
+impl fmt::Debug for CredentialId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CredentialId(..)")
+    }
 }
 
 /// The provider account of an operator signed in to the console (ADR-0039 section 4).
@@ -212,6 +234,7 @@ impl AdminIdentity {
             scope: AdminScope::Unscoped,
             expires_at: None,
             sso: None,
+            credential: None,
         }
     }
 
@@ -532,15 +555,23 @@ impl AdminCredentials {
     /// (ADR-0039 section 4): each in the scope of that tenant only, whatever the entry says
     /// (the tenant file's checks refuse `scope` and `tenant` keys before this), with the
     /// subject `urn:attenuo:admin:t:<tenant>:<name>`. Checked as `[[admin.operators]]` are:
-    /// names, digests, no name or digest used twice. Never the default tenant, whose operators
-    /// are the platform config's.
+    /// names, digests, no name or digest used twice. At most [`MAX_TENANT_OPERATORS`]. Never
+    /// the default tenant, whose operators are the platform config's.
     ///
     /// # Errors
     ///
-    /// On the first entry that breaks a rule, or for the default tenant.
+    /// On the first entry that breaks a rule, for more than [`MAX_TENANT_OPERATORS`] entries,
+    /// or for the default tenant.
     pub fn of_tenant(tenant: &TenantId, ops: &[AdminOperator]) -> anyhow::Result<Self> {
         if tenant.is_default() {
             anyhow::bail!("the default tenant's operators are the platform config's");
+        }
+        if ops.len() > MAX_TENANT_OPERATORS {
+            anyhow::bail!(
+                "[[operators]] holds {} entries; a tenant may have at most \
+                 {MAX_TENANT_OPERATORS}",
+                ops.len()
+            );
         }
         let plain: Vec<AdminOperator> = ops
             .iter()
@@ -566,6 +597,7 @@ impl AdminCredentials {
                     scope: AdminScope::Tenant(tenant.clone()),
                     expires_at: op.expires_at,
                     sso: None,
+                    credential: None,
                 },
                 sha256,
             });
@@ -592,11 +624,35 @@ impl AdminCredentials {
                     scope,
                     expires_at: op.expires_at,
                     sso: None,
+                    credential: None,
                 },
                 sha256,
             });
         }
         Ok(())
+    }
+
+    /// Each credential's name with the SHA-256 of its token: for the check that no tenant's
+    /// operator shares a token with another credential (`crate::tenancy`). Never shown.
+    pub(crate) fn named_digests(&self) -> impl Iterator<Item = (&str, [u8; 32])> {
+        self.creds
+            .iter()
+            .map(|c| (c.identity.name.as_str(), c.sha256))
+    }
+
+    /// Whether this set holds the credential `credential` as `subject`, with role `admin` and
+    /// a platform scope: a grant of `POST /admin/tenants/{tenant}/access` made to it stays
+    /// after an operators reload only then.
+    pub fn holds_platform_admin(&self, credential: &CredentialId, subject: &str) -> bool {
+        self.creds.iter().any(|c| {
+            c.sha256 == credential.0
+                && c.identity.role == AdminRole::Admin
+                && matches!(
+                    c.identity.scope,
+                    AdminScope::Platform | AdminScope::PlatformAndDefault
+                )
+                && c.identity.subject() == subject
+        })
     }
 
     /// The SHA-256 of `[admin] token`, when one is configured.
@@ -803,11 +859,52 @@ impl AdminCredentials {
     }
 }
 
-/// [`AdminCredentials::authenticate`] over several sets at once: the platform's and each
-/// tenant's (ADR-0039 section 4). The token is hashed once and compared with every credential
-/// of every set in constant time, without stopping at a match. A token that matches more than
-/// one credential (two sets that hold one digest; each set alone refuses that) matches none:
-/// it is [`AuthFailure::Unknown`], never one of them picked by order.
+/// Compare `presented` with every credential of `sets` in constant time, without stopping at
+/// a match: the number of matches, and the match when there is exactly one.
+fn matches_in<'a>(
+    sets: &[&'a AdminCredentials],
+    presented: &[u8; 32],
+) -> (usize, Option<&'a Credential>) {
+    // 1 + the index of the match across all sets, 0 for none, and the number of matches,
+    // selected without a branch on the result.
+    let mut found = 0usize;
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    for set in sets {
+        for c in &set.creds {
+            let hit = usize::from(ct_eq32(presented, &c.sha256));
+            found |= hit.wrapping_neg() & (i + 1);
+            hits += hit;
+            i += 1;
+        }
+    }
+    let one = if hits == 1 {
+        found
+            .checked_sub(1)
+            .and_then(|i| sets.iter().flat_map(|s| s.creds.iter()).nth(i))
+    } else {
+        None
+    };
+    (hits, one)
+}
+
+/// The identity of the credential `c` matched, or why it does not authenticate.
+fn identity_of(c: Option<&Credential>, now: OffsetDateTime) -> Result<AdminIdentity, AuthFailure> {
+    let c = c.ok_or(AuthFailure::Unknown)?;
+    let mut identity = c.identity.clone();
+    identity.credential = Some(CredentialId(c.sha256));
+    match identity.expires_at {
+        Some(at) if at <= now => Err(AuthFailure::Expired {
+            name: identity.name,
+        }),
+        _ => Ok(identity),
+    }
+}
+
+/// [`AdminCredentials::authenticate`] over several sets at once. The token is hashed once and
+/// compared with every credential of every set in constant time, without stopping at a match.
+/// A token that matches more than one credential matches none: it is
+/// [`AuthFailure::Unknown`], never one of them picked by order.
 ///
 /// # Errors
 ///
@@ -817,34 +914,8 @@ pub fn authenticate_among(
     token: &str,
     now: OffsetDateTime,
 ) -> Result<AdminIdentity, AuthFailure> {
-    let presented = token_sha256(token);
-    // 1 + the index of the match across all sets, 0 for none, and the number of matches,
-    // selected without a branch on the result.
-    let mut found = 0usize;
-    let mut hits = 0usize;
-    let mut i = 0usize;
-    for set in sets {
-        for c in &set.creds {
-            let hit = usize::from(ct_eq32(&presented, &c.sha256));
-            found |= hit.wrapping_neg() & (i + 1);
-            hits += hit;
-            i += 1;
-        }
-    }
-    if hits != 1 {
-        return Err(AuthFailure::Unknown);
-    }
-    let identity = found
-        .checked_sub(1)
-        .and_then(|i| sets.iter().flat_map(|s| s.creds.iter()).nth(i))
-        .map(|c| c.identity.clone())
-        .ok_or(AuthFailure::Unknown)?;
-    match identity.expires_at {
-        Some(at) if at <= now => Err(AuthFailure::Expired {
-            name: identity.name,
-        }),
-        _ => Ok(identity),
-    }
+    let (_, one) = matches_in(sets, &token_sha256(token));
+    identity_of(one, now)
 }
 
 /// The admin credentials of one request (ADR-0039 section 4): the platform config's set and
@@ -864,7 +935,13 @@ impl CredentialsNow {
         self.platform.is_empty() && self.tenants.iter().all(|t| t.is_empty())
     }
 
-    /// [`authenticate_among`] over every set.
+    /// The credential `token` is, the platform's first (ADR-0039 section 4). The token is
+    /// compared with every credential of every set in constant time. One match among the
+    /// platform's credentials wins whatever the tenants' sets hold, so a tenant operator that
+    /// shares the token of `[admin] token` or of a platform operator (which the tenants'
+    /// loads refuse, and an operators reload can bring about) never locks it out: the tenant's
+    /// operator is the one dropped. Without a platform match, exactly one match among the
+    /// tenants' operators; two or more match nobody.
     ///
     /// # Errors
     ///
@@ -874,10 +951,16 @@ impl CredentialsNow {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<AdminIdentity, AuthFailure> {
-        let mut sets: Vec<&AdminCredentials> = Vec::with_capacity(1 + self.tenants.len());
-        sets.push(&self.platform);
-        sets.extend(self.tenants.iter().map(AsRef::as_ref));
-        authenticate_among(&sets, token, now)
+        let presented = token_sha256(token);
+        let tenants: Vec<&AdminCredentials> = self.tenants.iter().map(AsRef::as_ref).collect();
+        let (platform_hits, platform) = matches_in(&[&self.platform], &presented);
+        let (tenant_hits, tenant) = matches_in(&tenants, &presented);
+        let one = match (platform_hits, tenant_hits) {
+            (1, _) => platform,
+            (0, 1) => tenant,
+            _ => None,
+        };
+        identity_of(one, now)
     }
 }
 
@@ -944,10 +1027,14 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   of an account, a platform route of ADR-0039).
 ///
 /// The scope kinds (ADR-0039 section 4): the platform's routes are the tenant registry's, the
-/// guard reload, TLS reload, the cluster view, console session revocation, and the reload of
-/// `[[admin.operators]]` (the platform config's operators); `GET /admin/whoami` names its
-/// caller ([`ScopeKind::Caller`]); every other route acts on the tenant of its path. With
-/// tenancy off the kinds change nothing.
+/// guard reload, TLS reload, the cluster view, console session revocation, the reload of
+/// `[[admin.operators]]` (the platform config's operators) and the audit prune, which removes
+/// records of the default chain, the platform's records among them until the platform chain
+/// exists (plan PR 13); `POST /admin/keys/reload` is the platform's without a prefix (it
+/// changes the default chain's keys) and the tenant's under one
+/// ([`ScopeKind::PlatformUnprefixed`]); `GET /admin/whoami` names its caller
+/// ([`ScopeKind::Caller`]); every other route acts on the tenant of its path. With tenancy
+/// off the kinds change nothing.
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer, ScopeKind::Caller),
     (
@@ -1081,7 +1168,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         "POST",
         "/admin/keys/reload",
         AdminRole::Admin,
-        ScopeKind::Tenant,
+        ScopeKind::PlatformUnprefixed,
     ),
     (
         "POST",
@@ -1141,7 +1228,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         "POST",
         "/admin/audit/prune",
         AdminRole::Admin,
-        ScopeKind::Tenant,
+        ScopeKind::Platform,
     ),
     (
         "GET",
@@ -1203,7 +1290,7 @@ pub fn reaches(
     path_tenant: &TenantId,
     prefixed: bool,
     tenancy: bool,
-    granted: impl Fn(&str, &TenantId) -> bool,
+    granted: impl Fn(&AdminIdentity, &TenantId) -> bool,
 ) -> bool {
     if !tenancy {
         return true;
@@ -1213,7 +1300,7 @@ pub fn reaches(
         AdminScope::Tenant(own) => own == t,
         AdminScope::PlatformAndDefault if t.is_default() => true,
         AdminScope::PlatformAndDefault | AdminScope::Platform => {
-            identity.role == AdminRole::Admin && granted(&identity.subject(), t)
+            identity.role == AdminRole::Admin && granted(identity, t)
         }
     };
     let covers_platform = matches!(
@@ -1222,71 +1309,120 @@ pub fn reaches(
     );
     match (kind, prefixed) {
         (ScopeKind::Platform, true) => false,
-        (ScopeKind::Platform, false) => covers_platform,
-        (ScopeKind::Tenant | ScopeKind::Caller, true) | (ScopeKind::Tenant, false) => {
-            covers_tenant(path_tenant)
-        }
+        (ScopeKind::Platform | ScopeKind::PlatformUnprefixed, false) => covers_platform,
+        (ScopeKind::Tenant | ScopeKind::Caller | ScopeKind::PlatformUnprefixed, true)
+        | (ScopeKind::Tenant, false) => covers_tenant(path_tenant),
         (ScopeKind::Caller, false) => !matches!(identity.scope, AdminScope::Unscoped),
     }
 }
+
+/// The most `[[operators]]` entries one `tenant.toml` may hold: every admin request compares
+/// its token with every tenant's operators, so each tenant's share of that work is bounded.
+pub const MAX_TENANT_OPERATORS: usize = 32;
 
 /// How long a grant of `POST /admin/tenants/{tenant}/access` lasts (ADR-0039 section 1: at
 /// most one hour).
 pub const ACCESS_LIFETIME: time::Duration = time::Duration::hours(1);
 
-/// The live grants of `POST /admin/tenants/{tenant}/access`: which platform admin (by subject)
-/// may act as the admin of which tenant, until when (ADR-0039 sections 1 and 4). Kept in the
-/// memory of the node that granted it, which is the leader: a restart ends every grant, and a
-/// node that did not grant it (a standby, or the leader after a takeover) knows none (fail
-/// closed).
+/// One grant's key: the credential it was made to, that credential's subject, the tenant.
+type GrantKey = (CredentialId, String, String);
+
+/// The live grants of `POST /admin/tenants/{tenant}/access`: which platform admin may act as
+/// the admin of which tenant, until when (ADR-0039 sections 1 and 4). A grant is held by the
+/// credential it was made to and that credential's subject together, so neither a new token
+/// given the same name nor another platform admin holds it. Kept in the memory of the node
+/// that granted it, which is the leader, and in the term it was granted in: a restart ends
+/// every grant, a takeover ends them all ([`AccessGrants::clear`]), a grant is not live in any
+/// other (term, epoch) than its own, and a node that did not grant it knows none (fail
+/// closed). A
+/// tenant's grants end when the tenant is disabled, removed or loaded with new files, and a
+/// credential's when an operators reload removes it or changes its role or token.
 #[derive(Debug, Default)]
 pub struct AccessGrants {
-    grants: std::sync::Mutex<std::collections::HashMap<(String, String), OffsetDateTime>>,
+    grants: std::sync::Mutex<std::collections::HashMap<GrantKey, Grant>>,
+}
+
+/// One grant: when it ends, and the (term, epoch) it was made in
+/// ([`crate::cluster::Leadership::serving`]).
+#[derive(Debug, Clone, Copy)]
+struct Grant {
+    until: OffsetDateTime,
+    term: Option<(u64, u64)>,
 }
 
 impl AccessGrants {
-    /// Let `subject` act as `tenant`'s admin until `until`, replacing an earlier grant of the
-    /// pair. Grants that have ended by `now` are dropped first, so the map holds live grants
-    /// only.
+    fn key(who: &AdminIdentity, tenant: &str) -> Option<GrantKey> {
+        who.credential
+            .map(|c| (c, who.subject(), tenant.to_owned()))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<GrantKey, Grant>> {
+        self.grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Let `who` act as `tenant`'s admin until `until`, in the (term, epoch) `term` only,
+    /// replacing an earlier grant of the same credential, subject and tenant. Grants that have
+    /// ended by `now`, or were made in another term, are dropped first. `false`, and nothing
+    /// granted, for an identity that did not authenticate with a credential.
     pub fn grant(
         &self,
-        subject: &str,
+        who: &AdminIdentity,
         tenant: &TenantId,
         until: OffsetDateTime,
         now: OffsetDateTime,
-    ) {
-        let mut g = self
-            .grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.retain(|_, end| now < *end);
-        g.insert((subject.to_owned(), tenant.as_str().to_owned()), until);
+        term: Option<(u64, u64)>,
+    ) -> bool {
+        let Some(key) = Self::key(who, tenant.as_str()) else {
+            return false;
+        };
+        let mut g = self.lock();
+        g.retain(|_, held| now < held.until && held.term == term);
+        g.insert(key, Grant { until, term });
+        true
     }
 
-    /// Whether `subject` holds a grant for `tenant` that is live at `now`.
-    pub fn live(&self, subject: &str, tenant: &TenantId, now: OffsetDateTime) -> bool {
-        let g = self
-            .grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.get(&(subject.to_owned(), tenant.as_str().to_owned()))
-            .is_some_and(|end| now < *end)
-    }
-
-    /// The end of `subject`'s live grant for `tenant` at `now`, if one.
-    pub fn until(
+    /// Whether `who` holds a grant for `tenant` that is live at `now` in the (term, epoch)
+    /// `term`. `None` for `term` (the node serves no term) matches no grant made in one.
+    pub fn live(
         &self,
-        subject: &str,
+        who: &AdminIdentity,
         tenant: &TenantId,
         now: OffsetDateTime,
-    ) -> Option<OffsetDateTime> {
-        let g = self
-            .grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.get(&(subject.to_owned(), tenant.as_str().to_owned()))
-            .copied()
-            .filter(|end| now < *end)
+        term: Option<(u64, u64)>,
+    ) -> bool {
+        let Some(key) = Self::key(who, tenant.as_str()) else {
+            return false;
+        };
+        self.lock()
+            .get(&key)
+            .is_some_and(|held| now < held.until && held.term.is_some() && held.term == term)
+    }
+
+    /// End every grant for the tenant named `tenant`.
+    pub fn forget_tenant(&self, tenant: &str) {
+        self.lock().retain(|(_, _, t), _| t != tenant);
+    }
+
+    /// Keep only the grants whose credential and subject `keep` accepts.
+    pub fn retain(&self, keep: impl Fn(&CredentialId, &str) -> bool) {
+        self.lock().retain(|(c, subject, _), _| keep(c, subject));
+    }
+
+    /// End every grant.
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    /// How many grants are held, ended ones included until the next grant drops them.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// No grant is held.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 }
 
@@ -1472,7 +1608,7 @@ mod tests {
         let creds = AdminCredentials::from_config(&admin).unwrap();
         let now = OffsetDateTime::now_utc();
         assert_eq!(
-            creds.authenticate("legacy-token", now),
+            creds.authenticate("legacy-token", now).map(no_credential),
             Ok(AdminIdentity::legacy())
         );
         let alice = creds.authenticate("alice-token", now).unwrap();
@@ -1728,7 +1864,7 @@ mod tests {
             }
         );
         assert_eq!(
-            new.authenticate("legacy-token", now),
+            new.authenticate("legacy-token", now).map(no_credential),
             Ok(AdminIdentity::legacy())
         );
         assert_eq!(
@@ -1831,6 +1967,7 @@ mod tests {
             scope: AdminScope::Unscoped,
             expires_at: None,
             sso: None,
+            credential: None,
         };
         assert_eq!(alice.subject(), "urn:attenuo:admin:alice");
         assert!(crate::routes::is_reserved_subject(&alice.subject()));
@@ -1848,6 +1985,7 @@ mod tests {
                 sub: sub.into(),
                 display: "Alice".into(),
             })),
+            credential: None,
         };
         let a = sso("https://idp.example", "alice");
         // The exact bytes hashed: 8-byte big-endian length, then the text, for each.
@@ -2033,8 +2171,31 @@ mod tests {
                 "/admin/tenants/{tenant}/access",
                 "/admin/guard/reload",
                 "/admin/console/sessions/revoke",
+                "/admin/audit/prune",
             ]
         );
+        // The routes that are the platform's without a prefix and a tenant's under one: the
+        // keys reload, whose unprefixed form changes the keys of the default chain, which
+        // holds the platform's records (ADR-0039 section 6).
+        let both: Vec<&str> = ROUTE_ROLES
+            .iter()
+            .filter(|(_, _, _, k)| *k == ScopeKind::PlatformUnprefixed)
+            .map(|(_, p, _, _)| *p)
+            .collect();
+        assert_eq!(both, ["/admin/keys/reload"]);
+    }
+
+    /// `identity` without the credential it authenticated with, to compare with one made by
+    /// hand.
+    fn no_credential(identity: AdminIdentity) -> AdminIdentity {
+        assert!(
+            identity.credential.is_some(),
+            "an authenticated identity has its credential"
+        );
+        AdminIdentity {
+            credential: None,
+            ..identity
+        }
     }
 
     fn who(scope: AdminScope, role: AdminRole) -> AdminIdentity {
@@ -2044,6 +2205,7 @@ mod tests {
             scope,
             expires_at: None,
             sso: None,
+            credential: Some(CredentialId([7; 32])),
         }
     }
 
@@ -2057,15 +2219,19 @@ mod tests {
         let alpha = TenantId::parse("alpha").unwrap();
         let beta = TenantId::parse("beta").unwrap();
         let default = TenantId::default_tenant();
-        let none = |_: &str, _: &TenantId| false;
-        let to_alpha = |_: &str, t: &TenantId| t.as_str() == "alpha";
+        let none = |_: &AdminIdentity, _: &TenantId| false;
+        let to_alpha = |_: &AdminIdentity, t: &TenantId| t.as_str() == "alpha";
         let a = who(AdminScope::Tenant(alpha.clone()), AdminRole::Admin);
         let plat = who(AdminScope::Platform, AdminRole::Admin);
         let plat_viewer = who(AdminScope::Platform, AdminRole::Viewer);
         let legacy = AdminIdentity::legacy_with_tenancy();
         let unscoped = who(AdminScope::Unscoped, AdminRole::Admin);
-        let r = |w: &AdminIdentity, k, t: &TenantId, pre, g: &dyn Fn(&str, &TenantId) -> bool| {
-            reaches(w, k, t, pre, true, g)
+        let r = |w: &AdminIdentity,
+                 k,
+                 t: &TenantId,
+                 pre,
+                 g: &dyn Fn(&AdminIdentity, &TenantId) -> bool| {
+            reaches(w, k, t, pre, true, |w, t| g(w, t))
         };
         // A tenant's credential.
         assert!(r(&a, ScopeKind::Tenant, &alpha, true, &none));
@@ -2103,6 +2269,18 @@ mod tests {
             // Tenancy off: everything, as ADR-0016.
             assert!(reaches(&unscoped, k, t, pre, false, none));
         }
+        // A platform route without a prefix, a tenant's under one: never the default
+        // tenant's own operator, which reaches the route only under no prefix it may use.
+        let d = who(AdminScope::Tenant(default.clone()), AdminRole::Admin);
+        let u = ScopeKind::PlatformUnprefixed;
+        assert!(r(&plat, u, &default, false, &none));
+        assert!(r(&legacy, u, &default, false, &none));
+        assert!(!r(&d, u, &default, false, &none));
+        assert!(!r(&a, u, &default, false, &none));
+        assert!(r(&a, u, &alpha, true, &none));
+        assert!(!r(&a, u, &beta, true, &none));
+        assert!(!r(&plat, u, &alpha, true, &none));
+        assert!(r(&plat, u, &alpha, true, &to_alpha));
         // An unlisted route is a platform route.
         assert_eq!(
             route_scope(&Method::GET, Some("/admin/something-new")),
@@ -2177,16 +2355,22 @@ mod tests {
         })
         .unwrap();
         assert!(on.with_operators(&[base]).is_err());
+        let legacy = on.authenticate("legacy-token", now).unwrap();
+        assert!(legacy.credential.is_some());
         assert_eq!(
-            on.authenticate("legacy-token", now).unwrap(),
+            AdminIdentity {
+                credential: None,
+                ..legacy
+            },
             AdminIdentity::legacy_with_tenancy()
         );
     }
 
-    /// A tenant's operators: their scope is the tenant's, their subject names it, and a token
-    /// that two sets both hold authenticates as nobody.
+    /// A tenant's operators: their scope is the tenant's, their subject names it; a token that
+    /// the platform's set and a tenant's both hold is the platform's, and one that two tenants'
+    /// sets hold authenticates as nobody.
     #[test]
-    fn a_tenants_operators_are_its_own_and_a_shared_digest_is_nobody() {
+    fn a_tenants_operators_are_its_own_and_a_shared_digest_is_the_platforms() {
         let alpha = TenantId::parse("alpha").unwrap();
         let ops = AdminCredentials::of_tenant(
             &alpha,
@@ -2217,6 +2401,33 @@ mod tests {
             authenticate_among(&[&platform, &ops], "dup-token", now),
             Err(AuthFailure::Unknown)
         );
+        let pat = CredentialsNow {
+            platform: Arc::new(platform.clone()),
+            tenants: vec![Arc::new(ops.clone())],
+        }
+        .authenticate("dup-token", now)
+        .unwrap();
+        assert_eq!(
+            (pat.name.as_str(), &pat.scope),
+            ("pat", &AdminScope::Platform)
+        );
+        let beta = AdminCredentials::of_tenant(
+            &TenantId::parse("beta").unwrap(),
+            &[op("bob", "dup-token", AdminRole::Admin)],
+        )
+        .unwrap();
+        let two_tenants = CredentialsNow {
+            platform: Arc::new(AdminCredentials::default()),
+            tenants: vec![Arc::new(ops.clone()), Arc::new(beta)],
+        };
+        assert_eq!(
+            two_tenants.authenticate("dup-token", now),
+            Err(AuthFailure::Unknown)
+        );
+        assert_eq!(
+            two_tenants.authenticate("ann-token", now).unwrap().name,
+            "ann"
+        );
         assert!(AdminCredentials::of_tenant(&TenantId::default_tenant(), &[]).is_err());
         let err = AdminCredentials::of_tenant(
             &alpha,
@@ -2233,23 +2444,80 @@ mod tests {
         );
     }
 
-    /// A grant is live until its end, for its subject and tenant only.
+    /// A grant is live until its end, for its credential, subject and tenant only: another
+    /// platform admin, `[admin] token` and a new token given the same name hold none of it.
     #[test]
     fn an_access_grant_ends_at_its_time() {
         let grants = AccessGrants::default();
         let alpha = TenantId::parse("alpha").unwrap();
         let beta = TenantId::parse("beta").unwrap();
         let t0 = at("2026-12-01T10:00:00Z");
-        grants.grant("urn:attenuo:admin:pat", &alpha, t0 + ACCESS_LIFETIME, t0);
-        assert!(grants.live("urn:attenuo:admin:pat", &alpha, t0));
+        const T: Option<(u64, u64)> = Some((3, 5));
+        let pat = AdminIdentity {
+            name: "pat".into(),
+            ..who(AdminScope::Platform, AdminRole::Admin)
+        };
+        assert!(grants.grant(&pat, &alpha, t0 + ACCESS_LIFETIME, t0, T));
+        assert!(grants.live(&pat, &alpha, t0, T));
         assert!(grants.live(
-            "urn:attenuo:admin:pat",
+            &pat,
             &alpha,
-            t0 + ACCESS_LIFETIME - time::Duration::seconds(1)
+            t0 + ACCESS_LIFETIME - time::Duration::seconds(1),
+            T
         ));
-        assert!(!grants.live("urn:attenuo:admin:pat", &alpha, t0 + ACCESS_LIFETIME));
-        assert!(!grants.live("urn:attenuo:admin:pat", &beta, t0));
-        assert!(!grants.live("urn:attenuo:admin:other", &alpha, t0));
+        assert!(!grants.live(&pat, &alpha, t0 + ACCESS_LIFETIME, T));
+        assert!(!grants.live(&pat, &beta, t0, T));
+        // Another platform admin, with its own token.
+        let other = AdminIdentity {
+            name: "other".into(),
+            credential: Some(CredentialId([8; 32])),
+            ..pat.clone()
+        };
+        assert!(!grants.live(&other, &alpha, t0, T));
+        // The same name with a new token.
+        let new_token = AdminIdentity {
+            credential: Some(CredentialId([9; 32])),
+            ..pat.clone()
+        };
+        assert!(!grants.live(&new_token, &alpha, t0, T));
+        // The same token under another name.
+        let renamed = AdminIdentity {
+            name: "pat2".into(),
+            ..pat.clone()
+        };
+        assert!(!grants.live(&renamed, &alpha, t0, T));
+        // `[admin] token`.
+        let legacy = AdminIdentity {
+            credential: Some(CredentialId([10; 32])),
+            ..AdminIdentity::legacy_with_tenancy()
+        };
+        assert!(!grants.live(&legacy, &alpha, t0, T));
+        // An identity without a credential is granted nothing.
+        let hand = AdminIdentity {
+            credential: None,
+            ..pat.clone()
+        };
+        assert!(!grants.grant(&hand, &beta, t0 + ACCESS_LIFETIME, t0, T));
+        assert!(!grants.live(&hand, &beta, t0, T));
+        // Forgetting a tenant, keeping some credentials, clearing.
+        assert!(grants.grant(&pat, &beta, t0 + ACCESS_LIFETIME, t0, T));
+        assert!(grants.grant(&other, &alpha, t0 + ACCESS_LIFETIME, t0, T));
+        grants.forget_tenant("alpha");
+        assert!(!grants.live(&pat, &alpha, t0, T) && !grants.live(&other, &alpha, t0, T));
+        assert!(grants.live(&pat, &beta, t0, T));
+        assert!(grants.grant(&other, &alpha, t0 + ACCESS_LIFETIME, t0, T));
+        grants.retain(|c, subject| *c == CredentialId([7; 32]) && subject == pat.subject());
+        assert!(grants.live(&pat, &beta, t0, T));
+        assert!(!grants.live(&other, &alpha, t0, T));
+        // Another term, or none: no grant made in this one is live.
+        assert!(!grants.live(&pat, &beta, t0, Some((4, 5))));
+        assert!(!grants.live(&pat, &beta, t0, Some((3, 6))));
+        assert!(!grants.live(&pat, &beta, t0, None));
+        // A grant made in no term is live in none.
+        assert!(grants.grant(&pat, &alpha, t0 + ACCESS_LIFETIME, t0, None));
+        assert!(!grants.live(&pat, &alpha, t0, None));
+        grants.clear();
+        assert!(grants.is_empty());
     }
 
     /// The route scan (review round 2, item 2) reads the console page's `UI_PREFIX` route and
