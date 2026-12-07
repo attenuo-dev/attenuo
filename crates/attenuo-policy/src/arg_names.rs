@@ -85,6 +85,19 @@ impl PolicyArgNames {
         Ok(Self { by_fold })
     }
 
+    /// The names either set reads: the platform guard's with the tenant's (ADR-0039 section
+    /// 5), so the argument name check covers what the guard reads too.
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        let mut by_fold = self.by_fold.clone();
+        for (fold, names) in &other.by_fold {
+            by_fold
+                .entry(fold.clone())
+                .or_default()
+                .extend(names.iter().cloned());
+        }
+        Self { by_fold }
+    }
+
     fn with_fold(&self, folded: &str) -> impl Iterator<Item = &str> {
         self.by_fold
             .get(folded)
