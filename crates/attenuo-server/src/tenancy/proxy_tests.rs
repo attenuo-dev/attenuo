@@ -728,6 +728,146 @@ async fn the_sessions_of_a_tenant_end_when_its_state_is_rebuilt() {
     );
 }
 
+/// A guard reload is seen by the next request of a session opened before it: the session's id
+/// is unknown to the state built with the new guard (nothing goes upstream), the old state's
+/// proxy refuses `tenant_changed`, a new session's call is denied by the new guard, and so is
+/// the same call through the tenant's gateway route.
+#[tokio::test]
+async fn a_guard_reload_is_seen_by_the_next_request_on_an_open_session() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.require_listed_tools = false;
+    let guard = f
+        .tenant_dir("alpha")
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("guard.cedar");
+    let forbid = |tool: &str| {
+        format!(
+            "@id(\"no-{tool}\")\nforbid (principal, action, resource) when {{ resource.name == \"{tool}\" }};\n"
+        )
+    };
+    std::fs::write(&guard, forbid("push")).unwrap();
+    f.config.tenancy.as_mut().unwrap().guard_policies = Some(guard.clone());
+    let digest = sha256_hex(&gateway_secret("alpha"));
+    f.edit_tenant("alpha", |t| {
+        format!("{t}[[ext_authz]]\nserver = \"github\"\nsecret_sha256 = \"{digest}\"\n")
+    });
+    let (app, state) = f.server();
+    let first = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &first);
+    let p = "/t/alpha/mcp/github";
+    let s = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize()))
+        .await
+        .session();
+    let r = mcp(
+        &app,
+        "POST",
+        p,
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(call("read_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.body["result"].is_object(), "{:?}", r.body);
+    let gateway = || {
+        let (app, a, secret) = (app.clone(), a.clone(), gateway_secret("alpha"));
+        async move {
+            let headers = [
+                ("x-attenuo-gateway-secret", secret.as_str()),
+                ("x-envoy-auth-partial-body", "false"),
+            ];
+            mcp(
+                &app,
+                "POST",
+                "/t/alpha/ext-authz/v1/mcp/github",
+                Some(&a),
+                None,
+                &headers,
+                Some(call("read_file")),
+            )
+            .await
+        }
+    };
+    assert_eq!(gateway().await.status, StatusCode::OK);
+    let forwarded = fake.recorded_requests().len();
+
+    // The guard now forbids `read_file`.
+    std::fs::write(&guard, forbid("read_file")).unwrap();
+    let _reloaded = crate::tenancy::guard::reload_guard(
+        axum::extract::State(state.clone()),
+        axum::Extension(crate::operators::AdminIdentity::legacy()),
+        crate::routes::extract::Body(axum::body::Bytes::new()),
+    )
+    .await
+    .unwrap();
+    // The open session, at its next request: unknown to the state with the new guard.
+    let r = mcp(
+        &app,
+        "POST",
+        p,
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(call("read_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    assert_eq!(r.code(), "session_unknown");
+    // The old state's own proxy is out of force.
+    let old = first.proxy().expect("the old state has a proxy").clone();
+    let r = mcp(
+        &old,
+        "POST",
+        "/mcp/github",
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(call("read_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    assert_eq!(r.code(), "tenant_changed");
+    // A new session decides with the new guard.
+    let second = tenant(&state, "alpha").await;
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "a state built with the new guard"
+    );
+    assert!(crate::tenant::same_guard(
+        &second.pipeline.policy_snapshot(),
+        &state.tenants().guard()
+    ));
+    let s = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize()))
+        .await
+        .session();
+    let r = mcp(
+        &app,
+        "POST",
+        p,
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(call("read_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["error"]["code"], -32003, "{:?}", r.body);
+    // The gateway route too.
+    let r = gateway().await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(
+        fake.recorded_requests().len(),
+        forwarded + 1,
+        "only the new session's initialize reached the upstream"
+    );
+}
+
 /// The gateway secret of a tenant's `[[ext_authz]]` entry.
 fn gateway_secret(tenant: &str) -> String {
     format!("{tenant}-gateway-value")
