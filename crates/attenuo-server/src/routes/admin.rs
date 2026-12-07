@@ -58,7 +58,7 @@ pub const DEFAULT_AUDIT_PAGE: usize = 100;
 ///   code `admin_credential_expired`. The expiry is checked only after the comparison with
 ///   every credential.
 /// - With tenancy on, the credentials tried are the platform's and, under
-///   `/t/{tenant}/admin/`, that tenant's operators ([`authenticate_bearer`]): on the path of a
+///   `/t/{tenant}/admin/`, that tenant's operators (`authenticate_bearer`): on the path of a
 ///   tenant other than the default, a bearer that is no credential there answers the fixed
 ///   `404 tenant_unknown` in place of the two 401s above, but for the tenant's own expired
 ///   operator.
