@@ -1009,7 +1009,8 @@ fn every_engine_is_built_with_the_guard() {
             .join("\n");
         for way in [
             "build_engine(",
-            "PolicyBounds::default()",
+            "build_engine_for(",
+            "with_policies_reloaded(",
             "guard: None",
             "PolicyBounds {",
         ] {
@@ -1018,6 +1019,18 @@ fn every_engine_is_built_with_the_guard() {
                 unguarded.insert((rel.clone(), way), n);
             }
         }
+        // Bounds made by `Default` in any spelling (`PolicyBounds::default()`,
+        // `Default::default()` given the type, `<PolicyBounds as Default>::default()`): the
+        // bounds of tenancy off, with no guard. Counted by line.
+        let defaulted = lines
+            .lines()
+            .filter(|l| {
+                l.contains("PolicyBounds") && (l.contains("Default") || l.contains("::default"))
+            })
+            .count();
+        if defaulted > 0 {
+            unguarded.insert((rel.clone(), "PolicyBounds by Default"), defaulted);
+        }
     }
     let want_unguarded: std::collections::BTreeMap<(String, &str), usize> = [
         // `build_engine` itself and the start's first build of the default engine, both
@@ -1025,7 +1038,23 @@ fn every_engine_is_built_with_the_guard() {
         // the tenancy bounds before the state serves.
         (("state.rs".to_owned(), "build_engine("), 2),
         // `build_engine` (tenancy off), and `PolicyBounds::of_default` without tenancy.
-        (("state.rs".to_owned(), "PolicyBounds::default()"), 2),
+        (("state.rs".to_owned(), "PolicyBounds by Default"), 2),
+        // `build_engine_for` itself, `build_engine` (tenancy off) and `install_tenancy` (the
+        // default tenant's engine with the guard loaded at start).
+        (("state.rs".to_owned(), "build_engine_for("), 3),
+        // A tenant's build: `PolicyBounds::tenancy` with the registry's guard.
+        (("tenancy/runtime.rs".to_owned(), "build_engine_for("), 1),
+        // A tenant's load and its policy reload: the guard in force (counted above).
+        (("tenancy/spec.rs".to_owned(), "build_engine_for("), 1),
+        (
+            ("tenancy/policy_reload.rs".to_owned(), "build_engine_for("),
+            1,
+        ),
+        // `check_tenant`: the engine built only to check a new guard against (counted above).
+        (("tenancy/guard.rs".to_owned(), "build_engine_for("), 1),
+        // The default tenant's policy reload: it compiles from the engine in force, which
+        // keeps its guard and its reservation.
+        (("routes/admin.rs".to_owned(), "with_policies_reloaded("), 1),
         // The struct, its impl, and `install_tenancy` (the guard loaded at start).
         (("state.rs".to_owned(), "PolicyBounds {"), 3),
         // A tenant's load: the guard of the load's context (the guard in force).
@@ -1061,7 +1090,7 @@ fn every_engine_is_built_with_the_guard() {
     );
 }
 
-/// Both reloads are platform admin routes on the main listener, mounted with tenancy on: the
+/// Both reloads are platform admin routes (with the other admin routes: here the main listener), mounted with tenancy on: the
 /// guard reload at `POST /admin/guard/reload`, a tenant's policy reload at
 /// `POST /admin/tenants/{tenant}/policies/reload`. No tenant admin route is mounted for it
 /// (`/t/{tenant}/admin/...` is plan PR 10's): such a path is the tenant's catch-all.
@@ -1243,6 +1272,111 @@ async fn a_guard_file_that_leads_into_the_tenants_directory_is_refused() {
         crate::tenancy::guard::file_digest(&tenancy).unwrap(),
         sha256_hex(GUARD)
     );
+}
+
+/// A guard path that names a FIFO (here through a symbolic link) is refused without being
+/// opened: the reload answers `guard_unreadable` at once instead of waiting for a writer, the
+/// guard in force stays, and the node's report of its files marks the guard `unreadable` and
+/// still digests every tenant. The same holds for the default tenant's policy file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_guard_path_that_names_a_fifo_is_refused_without_blocking() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let before = state.tenants().guard_in_force();
+    let fifo = f.root.join("guard.fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    std::fs::remove_file(f.guard_file()).unwrap();
+    std::os::unix::fs::symlink(&fifo, f.guard_file()).unwrap();
+    let within = std::time::Duration::from_secs(10);
+    // When a read does block (the rule broken), open and close the FIFO's other end so the
+    // blocked thread ends and the test fails instead of hanging.
+    let unblock = |fifo: &std::path::Path| {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+            .open(fifo);
+    };
+    let Ok(answer) = tokio::time::timeout(within, reload_guard(&state)).await else {
+        unblock(&fifo);
+        panic!("the reload waited on the FIFO");
+    };
+    let err = answer.unwrap_err();
+    assert_eq!(err.stable_code(), "guard_unreadable", "{}", err.detail);
+    assert!(err.detail.contains("not a regular file"), "{}", err.detail);
+    assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
+    let Ok(disk) = tokio::time::timeout(within, crate::cluster_status::on_disk(&state)).await
+    else {
+        unblock(&fifo);
+        panic!("the report waited on the FIFO");
+    };
+    let disk = disk.unwrap();
+    assert_eq!(
+        disk.digests
+            .0
+            .get(crate::cluster_status::GUARD)
+            .map(String::as_str),
+        Some(crate::cluster_status::UNREADABLE)
+    );
+    assert!(disk.guard_error.is_some());
+    for name in ["alpha", "beta"] {
+        let key = format!("tenant:{name}");
+        let digest = disk.digests.0.get(&key).unwrap_or_else(|| panic!("{key}"));
+        assert_ne!(digest, crate::cluster_status::UNREADABLE, "{key}");
+    }
+    // The default tenant's policy file, read bounded with tenancy on.
+    let reading = fifo.clone();
+    let Ok(bounded) = tokio::time::timeout(
+        within,
+        tokio::task::spawn_blocking(move || crate::state::read_policy_bounded(&reading, 1024)),
+    )
+    .await
+    else {
+        unblock(&fifo);
+        panic!("the bounded read waited on the FIFO");
+    };
+    let bounded = bounded.unwrap();
+    assert!(bounded.is_err());
+}
+
+/// A takeover reads the guard file again; an emptied file is not taken in silence. With a
+/// guard of rules in force and no `[tenancy] guard_allow_empty`, the takeover fails (fail
+/// closed: on a single node, or a cluster with no digests in force yet, nothing would compare
+/// it) and the rules stay in force. With an empty guard already in force, or with
+/// `guard_allow_empty`, an empty file is taken.
+#[tokio::test]
+async fn a_takeover_does_not_take_an_emptied_guard_file() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let before = state.tenants().guard_in_force();
+    std::fs::write(f.guard_file(), "// emptied\n").unwrap();
+    let err = crate::takeover::reload_files(&state).await.unwrap_err();
+    assert!(err.contains("guard"), "{err}");
+    assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
+    assert!(state.tenants().guard().is_some_and(|g| !g.is_empty()));
+    // An empty guard put in force by an operator: a takeover keeps taking the empty file.
+    reload_guard_with(&state, r#"{"allow_empty": true}"#)
+        .await
+        .unwrap();
+    crate::takeover::reload_files(&state).await.unwrap();
+    assert!(state.tenants().guard().is_some_and(|g| g.is_empty()));
+    // `guard_allow_empty`: the takeover takes an emptied file over a guard of rules.
+    let mut allowed = f.config.clone();
+    allowed.tenancy.as_mut().unwrap().guard_allow_empty = true;
+    std::fs::write(f.guard_file(), GUARD).unwrap();
+    let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&allowed).unwrap());
+    assert!(state.tenants().guard().is_some_and(|g| !g.is_empty()));
+    std::fs::write(f.guard_file(), "// emptied\n").unwrap();
+    crate::takeover::reload_files(&state).await.unwrap();
+    assert!(state.tenants().guard().is_some_and(|g| g.is_empty()));
 }
 
 /// A guard reload that lands while a tenant's state is built reaches the request that started

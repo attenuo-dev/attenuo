@@ -351,16 +351,27 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     if state.tenancy().is_some() {
         // The platform guard first, so that the tenants reload checks every tenant with the
         // guard on this node's disk (`reload_unavailable` without `guard_policies`, skipped).
-        // An empty guard file is taken as it is: the digest check after the reload compares
-        // the `guard` digest with the one the last leader enforced.
+        // An empty guard file is taken only when an empty guard is already in force or
+        // `[tenancy] guard_allow_empty` is set; otherwise it fails the takeover (fail closed:
+        // with no digests in force to compare, nothing else would notice that every platform
+        // rule was dropped).
+        let tenancy_section = state.tenancy().and_then(|t| t.platform().tenancy.clone());
+        let allow_empty = state
+            .tenants()
+            .guard_in_force()
+            .guard
+            .as_ref()
+            .is_some_and(|g| g.is_empty())
+            || tenancy_section.is_some_and(|t| t.guard_allow_empty);
+        let guard_body = if allow_empty {
+            body(br#"{"allow_empty": true}"#)
+        } else {
+            body(br#"{}"#)
+        };
         outcome(
             "guard",
-            crate::tenancy::guard::reload_guard(
-                State(state.clone()),
-                Extension(who()),
-                body(br#"{"allow_empty": true}"#),
-            )
-            .await,
+            crate::tenancy::guard::reload_guard(State(state.clone()), Extension(who()), guard_body)
+                .await,
         )?;
         outcome(
             "tenants",
@@ -406,6 +417,7 @@ mod tests {
                 r#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
                 r#"{"allow_empty": true}"#,
                 r#"{"allow_empty": true}"#,
+                r#"{}"#,
             ]
         );
     }

@@ -1346,21 +1346,27 @@ pub(crate) enum BoundedRead {
 }
 
 /// Read the policy file at `path` through one open handle, at most `max` bytes (plan PR 9):
-/// its size is checked from the open handle before anything is read, and the read stops one
-/// byte past the bound, so a file that grows meanwhile is never read whole. Blocking.
+/// what the path names must be a regular file before it is opened (a FIFO or a device is
+/// refused, never opened), the open does not block, its size is checked from the open handle
+/// before anything is read, and the read stops one byte past the bound, so a file that grows
+/// meanwhile is never read whole. Blocking.
 ///
 /// # Errors
 ///
 /// When it cannot be opened or read, is not a regular file, or is not UTF-8.
 pub(crate) fn read_policy_bounded(path: &Path, max: u64) -> std::io::Result<BoundedRead> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
+    let not_regular =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    // What the path names first, with nothing opened: a FIFO or a device is refused before an
+    // open could block. Then the open does not block either, and the handle is checked again.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = crate::tenancy::paths::open_nonblocking(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+        return Err(not_regular());
     }
     if meta.len() > max {
         return Ok(BoundedRead::TooLarge(meta.len()));

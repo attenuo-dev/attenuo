@@ -117,12 +117,18 @@ impl std::fmt::Display for GuardFileError {
 }
 
 /// The text of the guard file at `path` and its SHA-256 (hex), read once through one open
-/// handle, at most `max` bytes, and only when that handle's file is outside `tenants` (the
-/// canonical tenants directory). The path is canonicalized at each read (a symbolic link
-/// into the tenants directory is refused) and, on Unix, the open handle must be the very file
-/// at the canonical path (same device and inode), so a link swapped in between is refused too.
-/// The size is checked from the open file before anything is read, and the read stops one byte
-/// past the bound, so a file that grows meanwhile is refused as well.
+/// handle, at most `max` bytes, and only when that file is outside `tenants` (the canonical
+/// tenants directory).
+///
+/// The path is checked before anything is opened: it is canonicalized (every symbolic link
+/// resolved, so one into the tenants directory is refused), and what it names must be a
+/// regular file, so a FIFO or a device is refused without being opened (opening one could
+/// block the reload). The canonical path is then opened without following a link at its last
+/// component and without blocking ([`crate::tenancy::paths::open_no_follow`]), and the open
+/// handle must again be a regular file and, on Unix, the very file checked (same device and
+/// inode), with the path still resolving to the same place; a file swapped in between is
+/// refused. The size is checked from the open file before anything is read, and the read stops
+/// one byte past the bound, so a file that grows meanwhile is refused as well.
 ///
 /// # Errors
 ///
@@ -134,22 +140,31 @@ pub(crate) fn read_guard_file(
 ) -> Result<(String, String), GuardFileError> {
     use std::io::Read as _;
     let unreadable = |e: std::io::Error| GuardFileError::Unreadable(e.kind().to_string());
-    let file = std::fs::File::open(path).map_err(unreadable)?;
-    let meta = file.metadata().map_err(unreadable)?;
-    if !meta.is_file() {
-        return Err(GuardFileError::Unreadable("not a regular file".into()));
-    }
+    let not_regular = || GuardFileError::Unreadable("not a regular file".into());
+    // The path first, with nothing opened.
     let canonical = std::fs::canonicalize(path).map_err(unreadable)?;
     if canonical.starts_with(tenants) {
         return Err(GuardFileError::InsideTenants);
     }
+    let checked = std::fs::symlink_metadata(&canonical).map_err(unreadable)?;
+    if !checked.is_file() {
+        return Err(not_regular());
+    }
+    // Then the file, without following a link and without blocking.
+    let file = crate::tenancy::paths::open_no_follow(&canonical).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let there = std::fs::metadata(&canonical).map_err(unreadable)?;
-        if (there.dev(), there.ino()) != (meta.dev(), meta.ino()) {
+        if (checked.dev(), checked.ino()) != (meta.dev(), meta.ino()) {
             return Err(GuardFileError::InsideTenants);
         }
+    }
+    if std::fs::canonicalize(path).map_err(unreadable)? != canonical {
+        return Err(GuardFileError::InsideTenants);
     }
     if meta.len() > max {
         return Err(GuardFileError::TooLarge {

@@ -320,6 +320,9 @@ pub(crate) struct OnDisk {
     pub(crate) tls_certificate: Option<String>,
     /// Each tenant whose files could not be read, with why (its digest is [`UNREADABLE`]).
     pub(crate) tenant_errors: BTreeMap<String, String>,
+    /// Why the platform guard's file could not be read (its digest is [`UNREADABLE`]), when
+    /// it could not.
+    pub(crate) guard_error: Option<String>,
 }
 
 impl OnDisk {
@@ -335,6 +338,9 @@ impl OnDisk {
                 .iter()
                 .map(|(n, e)| (n.clone(), json!({ "error": e })))
                 .collect::<serde_json::Map<_, _>>());
+        }
+        if let Some(e) = &self.guard_error {
+            v["guard_error"] = json!(e);
         }
         v
     }
@@ -413,14 +419,20 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     // it names, through the path rule), with nothing validated or built: this runs every few
     // seconds. A tenant whose files cannot be read is `unreadable`, with why.
     let mut tenant_errors = BTreeMap::new();
+    let mut guard_error = None;
     if let Some(tenancy) = state.tenancy().cloned() {
         // The platform guard: the bytes of `guard_policies` as a guard reload reads them (the
-        // same path checks and bound), nothing parsed.
+        // same path checks and bound), nothing parsed. A guard file that cannot be read is
+        // `unreadable`, with why, and the rest is still reported: it differs from every
+        // digest a leader records, so a takeover is refused all the same.
         let reading = Arc::clone(&tenancy);
         let guard = state
             .blocking(move |_| crate::tenancy::guard::file_digest(&reading))
             .await
-            .map_err(|e| format!("guard: {e}"))?;
+            .unwrap_or_else(|e| {
+                guard_error = Some(e);
+                UNREADABLE.to_owned()
+            });
         d.set(GUARD, guard);
         let scrub = Arc::clone(&tenancy);
         let found = state
@@ -451,6 +463,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         keys,
         tls_certificate,
         tenant_errors,
+        guard_error,
     })
 }
 
@@ -1883,6 +1896,7 @@ mod tests {
             keys: None,
             tls_certificate: None,
             tenant_errors: BTreeMap::new(),
+            guard_error: None,
         };
         let leadership = crate::cluster::Leadership::manual(None);
         let read = files("1");

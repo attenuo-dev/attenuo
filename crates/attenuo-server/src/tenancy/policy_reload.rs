@@ -24,7 +24,8 @@
 //!
 //! **Its size.** The policy file is bounded by the tenant's `max_policy_bytes` before any file
 //! is read whole: found by the path rule, opened once without following a link at its last
-//! component, its size checked first, and a read that stops one byte past the bound (`422
+//! component and without blocking, checked to be the file at the resolved path (else `409
+//! tenant_files_changed`), its size checked first, and a read that stops one byte past the bound (`422
 //! policy_too_large`). A file that grows past it while the tenant loads is
 //! refused for its size too, not as invalid. Every file of a tenant is also capped at 16 MiB by
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
@@ -71,25 +72,54 @@ const UNCHANGED: &str = "the tenant's policies in force are unchanged";
 
 /// `canonical` relative to the tenant's directory, with `/` separators: how the spec's file
 /// list names it, and how a record or an answer may name it (never the host's path).
-/// How large the tenant's policy file `rel` is when it is above `max`, `None` when it is
-/// within it: read by the path rule (inside the tenant's directory once links are resolved, no
-/// link at its last component), through one handle, at most one byte past `max`. Nothing of
-/// the file is kept: the load reads it again through the path rule. A file that cannot be read
-/// this way is `None` here, and the load refuses it.
-fn size_above(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Option<u64> {
+/// What [`size_of`] found of a tenant's policy file.
+enum Sized {
+    /// Within the bound, or not readable this way (the load then refuses it).
+    Within,
+    /// Above the bound: its size, or at least one byte over it when it grew.
+    Above(u64),
+    /// The file opened is not the file at the resolved path (another device or inode): it
+    /// was swapped while it was opened.
+    Changed,
+}
+
+/// How large the tenant's policy file `rel` is against `max`: read by the path rule (inside
+/// the tenant's directory once links are resolved, a regular file, no link at its last
+/// component, opened without blocking), through one handle whose device and inode must be
+/// those of the file at the resolved path, at most one byte past `max`. Nothing of the file is
+/// kept: the load reads it again through the path rule.
+fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
     use std::io::Read as _;
-    let mut dir = crate::tenancy::paths::TenantDir::open(directory, id.clone()).ok()?;
-    let canonical = dir.file("policies_path", Path::new(rel)).ok()?;
-    let file = crate::tenancy::paths::open_no_follow(&canonical).ok()?;
-    let meta = file.metadata().ok()?;
+    let Ok(mut dir) = crate::tenancy::paths::TenantDir::open(directory, id.clone()) else {
+        return Sized::Within;
+    };
+    let Ok(canonical) = dir.file("policies_path", Path::new(rel)) else {
+        return Sized::Within;
+    };
+    let Ok(file) = crate::tenancy::paths::open_no_follow(&canonical) else {
+        return Sized::Within;
+    };
+    let Ok(meta) = file.metadata() else {
+        return Sized::Within;
+    };
     if !meta.is_file() {
-        return None;
+        return Sized::Within;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match std::fs::symlink_metadata(&canonical) {
+            Ok(there) if (there.dev(), there.ino()) == (meta.dev(), meta.ino()) => {}
+            _ => return Sized::Changed,
+        }
     }
     if meta.len() > max {
-        return Some(meta.len());
+        return Sized::Above(meta.len());
     }
-    let read = std::io::copy(&mut file.take(max.saturating_add(1)), &mut std::io::sink()).ok()?;
-    (read > max).then_some(read)
+    match std::io::copy(&mut file.take(max.saturating_add(1)), &mut std::io::sink()) {
+        Ok(read) if read > max => Sized::Above(read),
+        _ => Sized::Within,
+    }
 }
 
 fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
@@ -175,14 +205,22 @@ pub(crate) async fn reload_tenant_policies(
             ),
         )
     };
-    // The bound first, before any file is read whole (`size_above`).
+    // The bound first, before any file is read whole (`size_of`).
     let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
     let sized = state
-        .blocking(move |_| size_above(t.directory(), &i, &r, max))
+        .blocking(move |_| size_of(t.directory(), &i, &r, max))
         .await;
-    if let Some(len) = sized {
-        let args = json!({ "path": rel });
-        return Err(refused(state, &id, who, args, too_large(len), now).await);
+    let swapped = "the policy file changed while it was opened";
+    match sized {
+        Sized::Within => {}
+        Sized::Above(len) => {
+            let args = json!({ "path": rel });
+            return Err(refused(state, &id, who, args, too_large(len), now).await);
+        }
+        Sized::Changed => {
+            let refusal = files_changed(&tenancy, tenant, swapped);
+            return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+        }
     }
 
     // Every file as it is now, by the path rule: all but the policy file must be the ones the
@@ -253,11 +291,12 @@ pub(crate) async fn reload_tenant_policies(
             // not as invalid: the same bounded read says which.
             let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
             let sized = state
-                .blocking(move |_| size_above(t.directory(), &i, &r, max))
+                .blocking(move |_| size_of(t.directory(), &i, &r, max))
                 .await;
             let refusal = match sized {
-                Some(len) => too_large(len),
-                _ => ApiError::new(
+                Sized::Above(len) => too_large(len),
+                Sized::Changed => files_changed(&tenancy, tenant, swapped),
+                Sized::Within => ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "policy_invalid",
                     format!(
