@@ -379,7 +379,10 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         Err(e) => return Err(e.into()),
     };
     let wal = wal_path(&path);
-    let wal_had_frames = file_len(&wal) > 0;
+    // A WAL file there before this run, with commits in it (a server that was killed) or
+    // empty: SQLite leaves an empty one behind when the last connection to close was
+    // read-only, which the server's own reader connection can be.
+    let wal_was_there = wal.exists();
     let wal_bytes_before = file_len(&wal);
     let disk_bytes_before = file_len(&path) + wal_bytes_before;
 
@@ -387,16 +390,18 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    // Closing the last connection copies the WAL into the file. Until `VACUUM`, which only a
-    // run that passed every check reaches, a WAL with commits in it (a server that was killed)
-    // is left as it is, so a dry run or a refusal changes no byte of either file.
+    // Closing the last connection copies the WAL into the file and deletes the WAL. Until
+    // `VACUUM`, which only a run that passed every check reaches, a WAL that was there is left
+    // as it is, with commits in it (a server that was killed) or empty, so a dry run or a
+    // refusal changes no byte of either file and neither makes nor deletes one. A WAL this
+    // run made (there was none) is deleted at the close as usual.
     let no_checkpoint_on_close = |on: bool| {
         conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             on,
         )
     };
-    if wal_had_frames {
+    if wal_was_there {
         no_checkpoint_on_close(true)?;
     }
     lock_exclusive(&conn, options.busy_timeout)?;
@@ -488,7 +493,7 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         });
     }
 
-    if wal_had_frames {
+    if wal_was_there {
         no_checkpoint_on_close(false)?;
     }
     conn.execute_batch("VACUUM")?;
