@@ -129,6 +129,7 @@ impl Row {
             arguments_digest: "args".into(),
             session_id: None,
             policy_ids: Vec::new(),
+            policy_source: None,
             dpop_bound: false,
             cert_bound: false,
             decision_id: None,

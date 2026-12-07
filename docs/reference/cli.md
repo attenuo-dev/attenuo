@@ -830,7 +830,7 @@ The policy set the server has in force (`GET /admin/policies`): the file path, t
 
 ### `policy check`
 
-Lint the policy file as it is on the server's disk now, against the running schema, without loading it (`GET /admin/policies/check`). Prints the issues as `policy lint` does (`path:line:column: severity[stage] (policy id): message`), the counts, whether the file differs from the loaded set, and whether a reload would succeed. Exit 0 when it would, 2 when the file has errors. Needs the admin token.
+Lint the policy file as it is on the server's disk now, against the running schema and with the id rules the running engine applies (with tenancy on, those of `policy lint --tenancy`), without loading it (`GET /admin/policies/check`). Prints the issues as `policy lint` does (`path:line:column: severity[stage] (policy id): message`), the counts, whether the file differs from the loaded set, and whether a reload would succeed. Exit 0 when it would, 2 when the file has errors. Needs the admin token.
 
 ### `policy evaluate`
 
@@ -886,6 +886,7 @@ With `--config`, it also reads the config's `[[root_grants]]` capabilities and p
 | --- | --- |
 | `--config` | Server config whose `[policy.catalog]` declares the tools, or a JSON catalog. Without it, the tools are declared from the policy's own `<server>/<tool>` action names and a `note:` lists what could not be checked (tool attributes, input types, user attributes). |
 | `--schema-file PATH` | Cedar schema file replacing the built-in base schema, over the config's `[policy] schema_path`. Checked as the server checks it at start: a file without the required entity types, attributes or hierarchy is an error (exit 1). |
+| `--tenancy` | Lint the file as a tenant's policy file with tenancy on: a policy id a reload there refuses is an error (stage `ids`, exit 2). That is an id that starts with `platform:` in any case (the [platform guard](../guides/writing-policies.md#the-platform-guard-tenancy)'s), or one that is not printable ASCII or has a space at either end. |
 | `--schema` | Also print the generated schema. |
 
 ### `approval list` / `show` / `grant` / `decline` / `verify`

@@ -269,7 +269,23 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
 /// kept; this request waits on it. A request that goes away does not cancel it, and the
 /// requests that wait for the lock meanwhile find its result. A panic in the build is a
 /// failed build.
+///
+/// A state whose engine holds another guard than the one in force when it comes back (a
+/// guard reload landed during its build) is built once more; if that one is stale too, the
+/// request answers `tenant_unknown` (fail closed), and no failure is kept, so the next request
+/// builds without a wait (plan PR 9).
 pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+    for _ in 0..2 {
+        let built = resolve_once(state, id).await?;
+        if crate::tenant::same_guard(&built.pipeline.policy_snapshot(), &state.tenants().guard()) {
+            return Some(built);
+        }
+    }
+    None
+}
+
+/// One try of [`resolve`].
+async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
     let registry = state.tenants();
     let (spec, keys) = registry.routable(id)?;
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {

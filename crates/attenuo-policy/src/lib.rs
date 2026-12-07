@@ -256,6 +256,10 @@
 mod arg_names;
 pub mod authzen;
 mod catalog;
+mod guard;
+pub use guard::{
+    is_platform_id, tenant_policy_id_problem, Guard, PLATFORM_POLICY_PREFIX, POLICY_SOURCE_PLATFORM,
+};
 mod lint;
 mod request;
 pub use request::ATTENUO_TENANT;
@@ -565,6 +569,12 @@ pub struct Outcome {
     pub policy_ids: Vec<String>,
     /// Human-readable details: evaluation errors, translation problems, capability mismatches.
     pub diagnostics: Vec<String>,
+    /// Who decided, when it is not the engine's own policy set: `Some("platform")`
+    /// ([`POLICY_SOURCE_PLATFORM`]) for a deny of the platform guard (a guard forbid applied or
+    /// a guard policy raised an error), set only by the guard's evaluation. `None` for every
+    /// other outcome, so an outcome without a guard is as before. A reader tells a guard deny
+    /// by this field, never by the `platform:` prefix of an id.
+    pub policy_source: Option<String>,
 }
 
 impl Outcome {
@@ -574,7 +584,13 @@ impl Outcome {
             reason: reason.to_string(),
             policy_ids: Vec::new(),
             diagnostics,
+            policy_source: None,
         }
+    }
+
+    /// Whether the platform guard decided this outcome ([`Outcome::policy_source`]).
+    pub fn by_platform_guard(&self) -> bool {
+        self.policy_source.as_deref() == Some(POLICY_SOURCE_PLATFORM)
     }
 }
 
@@ -596,6 +612,8 @@ pub struct PolicyEngineBuilder {
     annotation_import: AnnotationImport,
     track_usage: TrackUsage,
     tenant: String,
+    guard: Option<Arc<Guard>>,
+    reserve_platform_ids: bool,
 }
 
 impl Default for PolicyEngineBuilder {
@@ -619,7 +637,28 @@ impl PolicyEngineBuilder {
             annotation_import: AnnotationImport::default(),
             track_usage: TrackUsage::default(),
             tenant: attenuo_core::tenant::DEFAULT_TENANT.to_owned(),
+            guard: None,
+            reserve_platform_ids: false,
         }
+    }
+
+    /// Put the platform guard `guard` with the engine (ADR-0039 section 5): evaluated apart
+    /// from the policy set and before it, with the same request, so a guard forbid denies
+    /// whatever the set says (see [`Guard`]). [`build`](Self::build) validates it against the
+    /// engine's schema. Implies [`with_platform_ids_reserved`](Self::with_platform_ids_reserved).
+    pub fn with_platform_guard(mut self, guard: Arc<Guard>) -> Self {
+        self.guard = Some(guard);
+        self.reserve_platform_ids = true;
+        self
+    }
+
+    /// Refuse, at build and at every reload, a policy or template whose id only the platform
+    /// guard may use ([`is_platform_id`]). Off by default, so a policy set loads as before; a
+    /// server with tenancy on turns it on for every tenant's engine, and an engine with a guard
+    /// always has it.
+    pub fn with_platform_ids_reserved(mut self, on: bool) -> Self {
+        self.reserve_platform_ids = on;
+        self
     }
 
     /// The attenuo tenant the engine decides for: the value of `context.attenuo_tenant` in
@@ -762,9 +801,10 @@ impl PolicyEngineBuilder {
     ///
     /// [`PolicyError::Catalog`] when [`ToolCatalog::validate`] refuses the catalog; the errors
     /// of [`check_schema`](Self::check_schema); [`PolicyError::Io`] when a policy file cannot
-    /// be read; [`PolicyError::Parse`] when the policy text does not parse or two policies share
-    /// an `@id`; [`PolicyError::Validation`] when a policy does not type-check against the
-    /// schema (strict mode; all errors, joined); [`PolicyError::Obligation`] for an
+    /// be read; [`PolicyError::Parse`] when the policy text does not parse, two policies share
+    /// an `@id`, or (with platform ids reserved) an id is one only the guard may use;
+    /// [`PolicyError::Validation`] when a policy, or the platform guard, does not type-check
+    /// against the schema (strict mode; all errors, joined); [`PolicyError::Obligation`] for an
     /// `@obligation` the engine cannot honour.
     pub fn build(self) -> Result<PolicyEngine, PolicyError> {
         self.catalog.validate().map_err(PolicyError::Catalog)?;
@@ -778,19 +818,24 @@ impl PolicyEngineBuilder {
             }
             text.push('\n');
         }
-        let loaded = load_policies(&text, &schema)?;
-        let mut validation_warnings = loaded.warnings;
-        validation_warnings.extend(self.catalog.warnings());
+        let loaded = load_policies(&text, &schema, self.reserve_platform_ids)?;
+        let mut tenant_warnings = loaded.warnings;
+        tenant_warnings.extend(self.catalog.warnings());
+        let guard_warnings = match &self.guard {
+            Some(g) => g.validate(&schema)?,
+            None => Vec::new(),
+        };
         let catalog_names_usage = self
             .catalog
             .iter()
             .any(|(_, a)| a.amount.is_some() || a.destination.is_some());
         Ok(PolicyEngine {
-            policies_read_usage: loaded.reads_usage,
-            policies_read_user_window: loaded.reads_user_window,
-            policies_read_session_id: loaded.reads_session_id,
-            policies_read_arg_taint: loaded.reads_arg_taint,
-            policy_arg_names: loaded.arg_names,
+            reads: effective_reads(&loaded.reads, self.guard.as_deref()),
+            validation_warnings: [tenant_warnings.clone(), guard_warnings].concat(),
+            tenant_reads: loaded.reads,
+            tenant_warnings,
+            guard: self.guard,
+            platform_ids_reserved: self.reserve_platform_ids,
             catalog_names_usage,
             track_usage: self.track_usage,
             schema,
@@ -804,7 +849,6 @@ impl PolicyEngineBuilder {
             annotation_import: self.annotation_import,
             narrowed: Arc::new(RwLock::new(HashMap::new())),
             authorizer: Authorizer::new(),
-            validation_warnings,
             request_cache: request::RequestCache::new(request::REQUEST_CACHE_CAPACITY),
             generation: 0,
             screen_memo: screen::ScreenMemo::default(),
@@ -813,23 +857,71 @@ impl PolicyEngineBuilder {
     }
 }
 
+/// What the engine reads for a call: its tenant set's reads with the guard's, when it has one.
+fn effective_reads(tenant: &Reads, guard: Option<&Guard>) -> Reads {
+    match guard {
+        Some(g) => tenant.union(&g.reads),
+        None => tenant.clone(),
+    }
+}
+
 /// A validated policy set and what the engine derives from it.
 struct LoadedPolicies {
     policies: PolicySet,
     obligations: Obligations,
     warnings: Vec<String>,
+    /// What the policies may read.
+    reads: Reads,
+}
+
+/// What a policy set may read, which decides what the server computes for a call. The engine
+/// takes the union of its tenant set's and its platform guard's ([`Reads::union`]), so a guard
+/// that reads `context.usage` makes the server keep usage as a tenant policy would: a figure
+/// the guard reads is never left at zero.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Reads {
     /// Some policy may read `context.usage` ([`policies_read_usage`]).
-    reads_usage: bool,
-    /// The window kinds some policy may read ([`policies_read_user_window`]).
-    reads_user_window: Vec<attenuo_core::WindowKind>,
+    usage: bool,
+    /// The window kinds some policy may read ([`policies_read_user_window`]), shortest first.
+    user_window: Vec<attenuo_core::WindowKind>,
     /// Some policy may read `context.session_id`, the one optional context member (the list
     /// screen evaluates both its presence and its absence then).
-    reads_session_id: bool,
+    session_id: bool,
     /// Some policy may read `context.args_contain_untrusted`, `context.untrusted_args` or
     /// `context.untrusted_outbound` ([`PolicyEngine::reads_arg_taint`]).
-    reads_arg_taint: bool,
+    arg_taint: bool,
     /// The argument names the policies read (`context.input`, `context.untrusted_args`).
     arg_names: arg_names::PolicyArgNames,
+}
+
+impl Reads {
+    /// What `policies` may read.
+    fn of(policies: &PolicySet) -> Result<Self, PolicyError> {
+        Ok(Self {
+            arg_names: arg_names::PolicyArgNames::of(policies).map_err(PolicyError::Parse)?,
+            usage: policies_read_usage(policies),
+            user_window: policies_read_user_window(policies),
+            session_id: usage::policies_read_context_attr(policies, "session_id"),
+            arg_taint: usage::policies_read_context_attr(policies, "args_contain_untrusted")
+                || usage::policies_read_context_attr(policies, "untrusted_args")
+                || usage::policies_read_context_attr(policies, "untrusted_outbound"),
+        })
+    }
+
+    /// What either may read.
+    fn union(&self, other: &Self) -> Self {
+        let user_window = attenuo_core::WindowKind::ALL
+            .into_iter()
+            .filter(|k| self.user_window.contains(k) || other.user_window.contains(k))
+            .collect();
+        Self {
+            usage: self.usage || other.usage,
+            user_window,
+            session_id: self.session_id || other.session_id,
+            arg_taint: self.arg_taint || other.arg_taint,
+            arg_names: self.arg_names.union(&other.arg_names),
+        }
+    }
 }
 
 /// The forbids annotated `@obligation("approval")`, and the policy set without them, used to
@@ -892,10 +984,18 @@ pub(crate) fn approval_obligations(
     }
 }
 
-/// Parse, re-id (from `@id` annotations) and validate a policy set.
-fn load_policies(text: &str, schema: &Schema) -> Result<LoadedPolicies, PolicyError> {
+/// Parse, re-id (from `@id` annotations) and validate a policy set. With `reserved`, an id
+/// only the platform guard may use ([`is_platform_id`]) is refused, on a policy or a template.
+fn load_policies(
+    text: &str,
+    schema: &Schema,
+    reserved: bool,
+) -> Result<LoadedPolicies, PolicyError> {
     let parsed = PolicySet::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
     let policies = apply_id_annotations(&parsed)?;
+    if reserved {
+        refuse_platform_ids(&policies)?;
+    }
     let result = Validator::new(schema.clone()).validate(&policies, ValidationMode::Strict);
     if !result.validation_passed() {
         let msgs: Vec<String> = result
@@ -928,15 +1028,8 @@ fn load_policies(text: &str, schema: &Schema) -> Result<LoadedPolicies, PolicyEr
         }
         Some(set)
     };
-    let arg_names = arg_names::PolicyArgNames::of(&policies).map_err(PolicyError::Parse)?;
     Ok(LoadedPolicies {
-        arg_names,
-        reads_usage: policies_read_usage(&policies),
-        reads_user_window: policies_read_user_window(&policies),
-        reads_session_id: usage::policies_read_context_attr(&policies, "session_id"),
-        reads_arg_taint: usage::policies_read_context_attr(&policies, "args_contain_untrusted")
-            || usage::policies_read_context_attr(&policies, "untrusted_args")
-            || usage::policies_read_context_attr(&policies, "untrusted_outbound"),
+        reads: Reads::of(&policies)?,
         policies,
         obligations: Obligations {
             approval_ids,
@@ -944,6 +1037,46 @@ fn load_policies(text: &str, schema: &Schema) -> Result<LoadedPolicies, PolicyEr
         },
         warnings,
     })
+}
+
+/// Refuse every policy, template or template link of `policies` whose id a tenant's set may
+/// not use with tenancy on ([`tenant_policy_id_problem`]): one only the platform guard may use,
+/// so that a tenant can neither name nor shadow a guard policy, nor pass one of its own for one
+/// in a record, and one that is not printable ASCII or has a space at either end, so that no
+/// look-alike passes the prefix check.
+fn refuse_platform_ids(policies: &PolicySet) -> Result<(), PolicyError> {
+    let problems = tenant_id_problems(policies);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(PolicyError::Parse(
+        problems
+            .into_iter()
+            .map(|(_, why)| why)
+            .collect::<Vec<_>>()
+            .join("; "),
+    ))
+}
+
+/// Each id of `policies` (policies, templates, links) a tenant's set may not use with tenancy
+/// on, with why ([`tenant_policy_id_problem`]), sorted by id.
+pub(crate) fn tenant_id_problems(policies: &PolicySet) -> Vec<(String, String)> {
+    let mut bad: Vec<(String, String)> = policies
+        .policies()
+        // The raw id, never `to_string()`: Cedar's `Display` of an id escapes what is not
+        // printable (a zero-width space prints as `\u{200b}`), which would hide the very
+        // characters this check is for.
+        .map(|p| AsRef::<str>::as_ref(p.id()).to_owned())
+        .chain(
+            policies
+                .templates()
+                .map(|t| AsRef::<str>::as_ref(t.id()).to_owned()),
+        )
+        .filter_map(|id| tenant_policy_id_problem(&id).map(|why| (id, why)))
+        .collect();
+    bad.sort();
+    bad.dedup();
+    bad
 }
 
 /// Cedar names policies `policy0`, `policy1`, ... when parsing a set. Rename each one that
@@ -1044,24 +1177,14 @@ pub mod bench_support {
         )
     }
 
-    /// Partially evaluate prepared screen requests against the policy set without approval
-    /// forbids; returns how many are a definite deny.
+    /// Partially evaluate prepared screen requests as the list screen does (the platform
+    /// guard, then the policy set without approval forbids); returns how many are a definite
+    /// deny.
     pub fn screen_evaluate(engine: &PolicyEngine, prepared: &PreparedScreen) -> usize {
-        let policies = engine
-            .obligations
-            .without_approval
-            .as_ref()
-            .unwrap_or(&engine.policies);
         prepared
             .0
             .iter()
-            .filter(|(r, e)| {
-                engine
-                    .authorizer
-                    .is_authorized_partial(r, policies, e)
-                    .decision()
-                    == Some(CedarDecision::Deny)
-            })
+            .filter(|(r, e)| engine.screen_denied(r, e))
             .count()
     }
 }
@@ -1102,18 +1225,20 @@ pub struct PolicyEngine {
     screen_memo: screen::ScreenMemo,
     /// `context.attenuo_tenant` of every request ([`PolicyEngineBuilder::with_tenant`]).
     tenant: String,
-    /// Some loaded policy may read `context.usage`; recomputed on reload.
-    policies_read_usage: bool,
-    /// The per-user window kinds loaded policies may read; recomputed on reload.
-    policies_read_user_window: Vec<attenuo_core::WindowKind>,
-    /// Some loaded policy may read `context.session_id`; recomputed on reload.
-    policies_read_session_id: bool,
-    /// Some loaded policy may read `context.args_contain_untrusted`,
-    /// `context.untrusted_args` or `context.untrusted_outbound`; recomputed on reload.
-    policies_read_arg_taint: bool,
-    /// The argument names the loaded policies read, for the argument name check (stage 0a);
-    /// recomputed on reload.
-    policy_arg_names: arg_names::PolicyArgNames,
+    /// The platform guard, evaluated apart from `policies` and before it (ADR-0039 section
+    /// 5, [`Guard`]); `None` without one.
+    guard: Option<Arc<Guard>>,
+    /// A policy id only the guard may use is refused in `policies`
+    /// ([`PolicyEngineBuilder::with_platform_ids_reserved`]); kept by a reload.
+    platform_ids_reserved: bool,
+    /// What the loaded policies and the guard may read (usage, windows, `session_id`,
+    /// argument taint, argument names); recomputed on reload and when the guard changes.
+    reads: Reads,
+    /// What the loaded policies alone may read, so a new guard is joined to them.
+    tenant_reads: Reads,
+    /// The validation warnings of the loaded policies, then the catalog's, without the
+    /// guard's.
+    tenant_warnings: Vec<String>,
     /// The catalog declares `amount` or `destination` for some tool.
     catalog_names_usage: bool,
     track_usage: TrackUsage,
@@ -1155,7 +1280,7 @@ impl PolicyEngine {
             call,
             chain,
             self.catalog.entry(&call.server, &call.tool),
-            &self.policy_arg_names,
+            &self.reads.arg_names,
         ) {
             return Outcome::deny(REASON_ARGUMENT_CASE_MISMATCH, vec![e]);
         }
@@ -1338,8 +1463,14 @@ impl PolicyEngine {
         self.annotation_import
     }
 
-    /// Stage 2, second half: evaluate a prepared request against the policy set.
+    /// Stage 2, second half: evaluate a prepared request against the platform guard, then,
+    /// when no guard forbid applies and the guard raised no error, against the policy set.
     fn evaluate_prepared(&self, prepared: &Prepared) -> Outcome {
+        // The guard first, apart from the policy set (ADR-0039 section 5): a forbid of it
+        // denies whatever the set says, and so does an error in it.
+        if let Some(denied) = self.guard_denies(prepared) {
+            return denied;
+        }
         let response = self.authorizer.is_authorized(
             &prepared.request,
             &self.policies,
@@ -1360,6 +1491,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ERROR.to_string(),
                 policy_ids,
                 diagnostics: errors,
+                policy_source: None,
             };
         }
         match response.decision() {
@@ -1368,9 +1500,49 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ALLOW.to_string(),
                 policy_ids,
                 diagnostics: Vec::new(),
+                policy_source: None,
             },
             CedarDecision::Deny => self.deny_or_ask(prepared, policy_ids),
         }
+    }
+
+    /// The platform guard's verdict on a prepared request, evaluated alone (never merged into
+    /// the policy set): `Some` deny when a guard forbid applies (`policy_deny`, the guard's ids)
+    /// or a guard policy raised an evaluation error (`policy_error`: Cedar skips a policy that
+    /// errors, and a skipped forbid is a silent grant); `None` when there is no guard or it lets
+    /// the call go on to the policy set.
+    fn guard_denies(&self, prepared: &Prepared) -> Option<Outcome> {
+        let guard = self.guard.as_deref()?;
+        let response = self.authorizer.is_authorized(
+            &prepared.request,
+            &guard.policies,
+            &prepared.parts.entities,
+        );
+        let diagnostics = response.diagnostics();
+        let mut errors: Vec<String> = diagnostics.errors().map(|e| e.to_string()).collect();
+        let mut policy_ids: Vec<String> = diagnostics.reason().map(|id| id.to_string()).collect();
+        errors.sort_unstable();
+        policy_ids.sort_unstable();
+        if !errors.is_empty() {
+            return Some(Outcome {
+                decision: Decision::Deny,
+                reason: REASON_POLICY_ERROR.to_string(),
+                policy_ids,
+                diagnostics: errors,
+                policy_source: Some(POLICY_SOURCE_PLATFORM.to_owned()),
+            });
+        }
+        // The guard holds forbids only, so every policy that applied is a forbid that denies.
+        if !policy_ids.is_empty() {
+            return Some(Outcome {
+                decision: Decision::Deny,
+                reason: REASON_POLICY_DENY.to_string(),
+                policy_ids,
+                diagnostics: Vec::new(),
+                policy_source: Some(POLICY_SOURCE_PLATFORM.to_owned()),
+            });
+        }
+        None
     }
 
     /// A Cedar deny: `approval_required` when every forbid that applied carries
@@ -1382,6 +1554,7 @@ impl PolicyEngine {
             reason: REASON_POLICY_DENY.to_string(),
             policy_ids,
             diagnostics: Vec::new(),
+            policy_source: None,
         };
         let Some(relaxed) = &self.obligations.without_approval else {
             return deny(policy_ids);
@@ -1409,6 +1582,7 @@ impl PolicyEngine {
                 reason: REASON_POLICY_ERROR.to_string(),
                 policy_ids,
                 diagnostics: errors,
+                policy_source: None,
             };
         }
         match response.decision() {
@@ -1417,6 +1591,7 @@ impl PolicyEngine {
                 reason: REASON_APPROVAL_REQUIRED.to_string(),
                 policy_ids,
                 diagnostics: Vec::new(),
+                policy_source: None,
             },
             CedarDecision::Deny => deny(policy_ids),
         }
@@ -1465,14 +1640,86 @@ impl PolicyEngine {
     /// As for the policies in [`PolicyEngineBuilder::build`]: [`PolicyError::Parse`],
     /// [`PolicyError::Validation`] or [`PolicyError::Obligation`].
     pub fn with_policies_reloaded(&self, policies: &str) -> Result<PolicyEngine, PolicyError> {
-        let loaded = load_policies(policies, &self.schema)?;
-        let mut validation_warnings = loaded.warnings;
-        validation_warnings.extend(self.catalog.warnings());
-        Ok(PolicyEngine {
+        let loaded = load_policies(policies, &self.schema, self.platform_ids_reserved)?;
+        let mut tenant_warnings = loaded.warnings;
+        tenant_warnings.extend(self.catalog.warnings());
+        // The guard is kept as it is: the schema is the same, so it still validates.
+        let guard_warnings = match &self.guard {
+            Some(g) => g.validate(&self.schema)?,
+            None => Vec::new(),
+        };
+        Ok(self.recomposed(
+            loaded.policies,
+            loaded.obligations,
+            loaded.reads,
+            tenant_warnings,
+            self.guard.clone(),
+            guard_warnings,
+        ))
+    }
+
+    /// A new engine with `guard` in place of this one's platform guard (`None`: no guard), and
+    /// everything else as here, the policy set included: the guard is held apart from it, never
+    /// merged in. The guard is validated against the engine's schema first, and the policy set
+    /// is checked for an id only the guard may use (an engine with a guard reserves them, and
+    /// keeps them reserved at every reload). Like
+    /// [`with_policies_reloaded`](Self::with_policies_reloaded), it only reads `self`, so a
+    /// server compiles it with no lock held and swaps it in whole.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicyError::Validation`] when the guard does not validate against the schema;
+    /// [`PolicyError::Parse`] when the policy set holds an id only the guard may use.
+    pub fn with_guard(&self, guard: Option<Arc<Guard>>) -> Result<PolicyEngine, PolicyError> {
+        let guard_warnings = match &guard {
+            Some(g) => {
+                refuse_platform_ids(&self.policies)?;
+                g.validate(&self.schema)?
+            }
+            None => Vec::new(),
+        };
+        let mut engine = self.recomposed(
+            self.policies.clone(),
+            Obligations {
+                approval_ids: self.obligations.approval_ids.clone(),
+                without_approval: self.obligations.without_approval.clone(),
+            },
+            self.tenant_reads.clone(),
+            self.tenant_warnings.clone(),
+            guard.clone(),
+            guard_warnings,
+        );
+        engine.platform_ids_reserved |= guard.is_some();
+        Ok(engine)
+    }
+
+    /// Whether `guard` validates against this engine's schema and may be put with its policy
+    /// set ([`with_guard`](Self::with_guard)), without building an engine. A server checks a
+    /// new guard against every tenant's engine with it before it puts the guard in force.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_guard`](Self::with_guard).
+    pub fn check_guard(&self, guard: &Guard) -> Result<(), PolicyError> {
+        refuse_platform_ids(&self.policies)?;
+        guard.validate(&self.schema).map(drop)
+    }
+
+    /// The engine with these parts, and the rest as here: new caches, the next generation.
+    fn recomposed(
+        &self,
+        policies: PolicySet,
+        obligations: Obligations,
+        tenant_reads: Reads,
+        tenant_warnings: Vec<String>,
+        guard: Option<Arc<Guard>>,
+        guard_warnings: Vec<String>,
+    ) -> PolicyEngine {
+        PolicyEngine {
             schema: self.schema.clone(),
             schema_text: self.schema_text.clone(),
-            policies: loaded.policies,
-            obligations: loaded.obligations,
+            policies,
+            obligations,
             catalog: self.catalog.clone(),
             user_attrs: self.user_attrs.clone(),
             unknown_tools: self.unknown_tools,
@@ -1480,22 +1727,33 @@ impl PolicyEngine {
             annotation_import: self.annotation_import,
             narrowed: Arc::clone(&self.narrowed),
             authorizer: Authorizer::new(),
-            validation_warnings,
+            validation_warnings: [tenant_warnings.clone(), guard_warnings].concat(),
             // The cached request parts do not depend on the policies, but a reload is the
             // operator's "start from scratch", so it starts with an empty cache too.
             request_cache: request::RequestCache::new(request::REQUEST_CACHE_CAPACITY),
-            // A new policy set may hide or show other tools.
+            // A new policy set or guard may hide or show other tools.
             generation: self.generation + 1,
             screen_memo: screen::ScreenMemo::default(),
             tenant: self.tenant.clone(),
-            policies_read_usage: loaded.reads_usage,
-            policies_read_user_window: loaded.reads_user_window,
-            policies_read_session_id: loaded.reads_session_id,
-            policies_read_arg_taint: loaded.reads_arg_taint,
-            policy_arg_names: loaded.arg_names,
+            reads: effective_reads(&tenant_reads, guard.as_deref()),
+            tenant_reads,
+            tenant_warnings,
+            guard,
+            platform_ids_reserved: self.platform_ids_reserved,
             catalog_names_usage: self.catalog_names_usage,
             track_usage: self.track_usage,
-        })
+        }
+    }
+
+    /// The platform guard put with this engine, `None` without one.
+    pub fn guard(&self) -> Option<&Arc<Guard>> {
+        self.guard.as_ref()
+    }
+
+    /// Whether a policy id only the platform guard may use is refused in this engine's policy
+    /// set ([`PolicyEngineBuilder::with_platform_ids_reserved`]).
+    pub fn platform_ids_reserved(&self) -> bool {
+        self.platform_ids_reserved
     }
 
     /// Ids of the loaded policies (static policies and templates), sorted.
@@ -1571,9 +1829,7 @@ impl PolicyEngine {
     /// for figures no loaded policy can observe, so the server skips it and evaluates with
     /// zeros.
     pub fn tracks_usage(&self) -> bool {
-        self.track_usage == TrackUsage::Always
-            || self.policies_read_usage
-            || self.catalog_names_usage
+        self.track_usage == TrackUsage::Always || self.reads.usage || self.catalog_names_usage
     }
 
     /// The per-user window kinds (run limits phase 3) the server keeps under this engine: those
@@ -1583,7 +1839,7 @@ impl PolicyEngine {
     /// ([`tracks_usage`](Self::tracks_usage), which a read of `context.usage` implies).
     /// Decided at build and at every [`reload_policies_str`](Self::reload_policies_str).
     pub fn user_window_kinds(&self) -> &[attenuo_core::WindowKind] {
-        &self.policies_read_user_window
+        &self.reads.user_window
     }
 
     /// Whether some loaded policy (or template) may read `context.args_contain_untrusted`,
@@ -1596,7 +1852,7 @@ impl PolicyEngine {
     /// otherwise (for the decision record), so a policy set that never looks at argument taint
     /// pays nothing for the calls of reads.
     pub fn reads_arg_taint(&self) -> bool {
-        self.policies_read_arg_taint
+        self.reads.arg_taint
     }
 
     /// Whether some loaded policy carries `@obligation("approval")`, so that the server may
@@ -1610,7 +1866,7 @@ impl PolicyEngine {
     /// reasons that hold (`"policy"`, `"catalog"`, `"config"`), empty when usage is not kept.
     pub fn usage_tracking_reasons(&self) -> Vec<&'static str> {
         [
-            (self.policies_read_usage, "policy"),
+            (self.reads.usage, "policy"),
             (self.catalog_names_usage, "catalog"),
             (self.track_usage == TrackUsage::Always, "config"),
         ]

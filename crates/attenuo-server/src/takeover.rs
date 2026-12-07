@@ -7,7 +7,8 @@
 //! Each reload runs as its route would, with its audit record, as the operator
 //! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
 //! `[[agents]]` and `[[peps]]` (with their CRLs), the `[server.tls]` certificate, and, with
-//! `[tenancy]` on, the tenants directory (`POST /admin/tenants/reload`) and then every
+//! `[tenancy]` on, the platform guard (`POST /admin/guard/reload`, plan PR 9), the tenants
+//! directory (`POST /admin/tenants/reload`) and then every
 //! tenant's keys, read again and failing closed
 //! (`tenancy::key_reload::reread_for_takeover`). The
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
@@ -201,6 +202,8 @@ struct InForce {
     tenants: Arc<crate::tenancy::Tenants>,
     /// Their keys, which the tenants reload reads for the tenants it adds or changes.
     keyring: Arc<crate::tenancy::keys::Keyring>,
+    /// The platform guard (the guard reload, with `[tenancy]` on).
+    guard: Arc<crate::tenant::GuardInForce>,
 }
 
 impl InForce {
@@ -219,6 +222,7 @@ impl InForce {
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
             tenants: state.tenants().others(),
             keyring: state.tenants().keyring(),
+            guard: state.tenants().guard_in_force(),
         }
     }
 
@@ -275,6 +279,7 @@ impl InForce {
                 tls.put_back(material, c);
             }
             state.tenants().put_back_others(c, self.tenants);
+            state.tenants().replace_guard(c, self.guard);
             replaced = Some(
                 state
                     .tenants()
@@ -344,6 +349,30 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     // when the directory cannot be read or the record cannot be written. The digest check
     // after the reload compares each tenant's digest.
     if state.tenancy().is_some() {
+        // The platform guard first, so that the tenants reload checks every tenant with the
+        // guard on this node's disk (`reload_unavailable` without `guard_policies`, skipped).
+        // An empty guard file is taken only when an empty guard is already in force or
+        // `[tenancy] guard_allow_empty` is set; otherwise it fails the takeover (fail closed:
+        // with no digests in force to compare, nothing else would notice that every platform
+        // rule was dropped).
+        let tenancy_section = state.tenancy().and_then(|t| t.platform().tenancy.clone());
+        let allow_empty = state
+            .tenants()
+            .guard_in_force()
+            .guard
+            .as_ref()
+            .is_some_and(|g| g.is_empty())
+            || tenancy_section.is_some_and(|t| t.guard_allow_empty);
+        let guard_body = if allow_empty {
+            body(br#"{"allow_empty": true}"#)
+        } else {
+            body(br#"{}"#)
+        };
+        outcome(
+            "guard",
+            crate::tenancy::guard::reload_guard(State(state.clone()), Extension(who()), guard_body)
+                .await,
+        )?;
         outcome(
             "tenants",
             crate::tenancy::admin::reload_tenants(State(state.clone()), Extension(who())).await,
@@ -387,6 +416,8 @@ mod tests {
             [
                 r#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
                 r#"{"allow_empty": true}"#,
+                r#"{"allow_empty": true}"#,
+                r#"{}"#,
             ]
         );
     }

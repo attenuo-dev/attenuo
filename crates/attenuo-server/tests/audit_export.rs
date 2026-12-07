@@ -351,6 +351,7 @@ fn record(i: usize, kind: RecordKind, at: OffsetDateTime) -> DecisionRecord {
         arguments_digest: call.arguments_digest(),
         session_id: None,
         policy_ids: Vec::new(),
+        policy_source: None,
         dpop_bound: false,
         cert_bound: false,
         decision_id: None,
@@ -694,8 +695,24 @@ async fn appends_do_not_wait_for_a_sink_catching_up() {
     );
     assert!(caught_up_during > 0, "the sink was catching up meanwhile");
     assert!(max < std::time::Duration::from_secs(1), "{max:?}");
+    // The rest of the catch-up: about 2,300 records in batches of 5, each with a WAL sync,
+    // which on a loaded machine takes longer than a fixed deadline allows. So the wait fails
+    // only when the sink stops making progress for 20 s, not when it is merely slow.
     let head = srv.head();
-    wait_for(|| c.lines().len() as u64 >= head).await;
+    let mut delivered = c.lines().len() as u64;
+    let mut moved = Instant::now();
+    while delivered < head {
+        assert!(
+            moved.elapsed() < std::time::Duration::from_secs(20),
+            "the sink stopped at {delivered} of {head} records"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let now_delivered = c.lines().len() as u64;
+        if now_delivered > delivered {
+            delivered = now_delivered;
+            moved = Instant::now();
+        }
+    }
     srv.down().await;
 }
 

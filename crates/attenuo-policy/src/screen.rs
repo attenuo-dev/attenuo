@@ -127,7 +127,7 @@ impl PolicyEngine {
         tool: &str,
         attrs: &ToolAttrs,
     ) -> ListScreen {
-        let shapes: &[bool] = if self.policies_read_session_id {
+        let shapes: &[bool] = if self.reads.session_id {
             &[true, false]
         } else {
             &[true]
@@ -156,6 +156,31 @@ impl PolicyEngine {
         ) else {
             return false;
         };
+        self.screen_denied(&request, &entities)
+    }
+
+    /// Whether every call of a partial request is denied: a forbid of the platform guard that
+    /// applies, or a guard policy that errors, whatever the unknowns are (the guard is
+    /// evaluated apart, as for a call, and its error denies), or a
+    /// definite deny of the policy set with the approval forbids lifted and no evaluation
+    /// error.
+    pub(crate) fn screen_denied(
+        &self,
+        request: &cedar_policy::Request,
+        entities: &cedar_policy::Entities,
+    ) -> bool {
+        if let Some(guard) = &self.guard {
+            let response =
+                self.authorizer
+                    .is_authorized_partial(request, &guard.policies, entities);
+            // An error of the guard denies a call (fail closed), so one that occurs whatever
+            // the unknowns are hides the tool, as an applying forbid does.
+            if response.definitely_satisfied().next().is_some()
+                || response.definitely_errored().next().is_some()
+            {
+                return true;
+            }
+        }
         let policies = self
             .obligations
             .without_approval
@@ -163,7 +188,7 @@ impl PolicyEngine {
             .unwrap_or(&self.policies);
         let response = self
             .authorizer
-            .is_authorized_partial(&request, policies, &entities);
+            .is_authorized_partial(request, policies, entities);
         response.definitely_errored().next().is_none()
             && response.decision() == Some(CedarDecision::Deny)
     }

@@ -2193,17 +2193,23 @@ mod tests {
         let h = sink.handle();
         wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
         h.push(&cp(1));
-        // The node loses the lead, the receiver comes back: nothing of term 1 goes out.
+        // The node loses the lead: checkpoint 1 waits, undelivered.
         l.set_serving(None);
-        fake.fail.store(false, Ordering::SeqCst);
         assert_eq!(h.status().queued, 1, "checkpoint 1 waits, undelivered");
-        // A new term: checkpoint 1 is dropped from memory, the rebuild ships 100 first.
+        // A new term: checkpoint 1 is dropped from memory (the queue empties once the delivery
+        // thread enters the term), and the rebuild's 100 is tried first. The receiver comes
+        // back only then: an attempt of term 1 that had passed its term check just before the
+        // lead was lost may still be on its way, and it must meet a receiver that is down, or
+        // this test would see it delivered (a delivery already started is not called back).
         l.set_serving(Some(1));
         rt.block_on(l.ensure_ready());
-        wait_until(|| h.delivered() == 1);
+        wait_until(|| h.status().queued == 0);
+        fake.fail.store(false, Ordering::SeqCst);
+        wait_until(|| h.delivered() >= 1);
         h.push(&cp(2));
-        wait_until(|| h.delivered() == 2);
+        wait_until(|| h.delivered() >= 2);
         assert_eq!(*fake.got.lock().unwrap(), vec![100, 2]);
+        assert_eq!(h.delivered(), 2);
         sink.shutdown(Duration::from_secs(1));
     }
 

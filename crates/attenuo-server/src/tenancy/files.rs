@@ -203,7 +203,7 @@ mod tests {
     const BUILD_MODULES: &[(&str, usize, &str)] = &[
         ("tenancy/runtime.rs", 0, ""),
         ("tenancy/spec.rs", 0, ""),
-        ("tenancy/paths.rs", 2, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves"),
+        ("tenancy/paths.rs", 3, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves; open_nonblocking: the open of a platform file (the default tenant's bounded policy read)"),
         ("tenancy/files.rs", 1, "read_to_string: the disk only when no build is on this thread"),
         ("state.rs", 3, "the platform's issuer key and previous keys at start (a tenant's keys come from its keyring), and the write of a new key file"),
         ("config.rs", 3, "the platform's config file (Config::load, load_with_env) and the archive_dir write probe"),

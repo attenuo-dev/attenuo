@@ -3117,6 +3117,7 @@ fn append_synthetic(h: &Harness, n: usize) {
             arguments_digest: format!("{i:064}"),
             session_id: None,
             policy_ids: Vec::new(),
+            policy_source: None,
             dpop_bound: false,
             cert_bound: false,
             decision_id: None,

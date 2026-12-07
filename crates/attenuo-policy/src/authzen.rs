@@ -198,19 +198,26 @@ pub fn to_chain_and_call(
 }
 
 /// Map an [`Outcome`] to an AuthZEN response.
+///
+/// `context.policy_source` is there only when the outcome has one (`"platform"`: the platform
+/// guard denied, [`Outcome::policy_source`]); without it the context is as before.
 pub fn from_outcome(o: &Outcome) -> EvaluationResponse {
+    let mut context = json!({
+        "reason": o.reason,
+        "policy_ids": o.policy_ids,
+        "diagnostics": o.diagnostics,
+    });
+    if let Some(source) = &o.policy_source {
+        context["policy_source"] = json!(source);
+    }
     EvaluationResponse {
         decision: o.decision.is_allow(),
-        context: Some(json!({
-            "reason": o.reason,
-            "policy_ids": o.policy_ids,
-            "diagnostics": o.diagnostics,
-        })),
+        context: Some(context),
     }
 }
 
 /// Map an AuthZEN response back to an [`Outcome`]. Missing context fields default to an empty
-/// reason, no policy ids and no diagnostics.
+/// reason, no policy ids, no diagnostics and no `policy_source`.
 pub fn to_outcome(r: &EvaluationResponse) -> Outcome {
     let get_strings = |key: &str| -> Vec<String> {
         r.context
@@ -240,5 +247,11 @@ pub fn to_outcome(r: &EvaluationResponse) -> Outcome {
             .to_string(),
         policy_ids: get_strings("policy_ids"),
         diagnostics: get_strings("diagnostics"),
+        policy_source: r
+            .context
+            .as_ref()
+            .and_then(|c| c.get("policy_source"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
