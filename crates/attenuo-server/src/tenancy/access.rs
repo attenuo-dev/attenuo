@@ -271,6 +271,8 @@ enum Granted {
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written. None of them
 /// grants anything.
+// The `Err` is a full response, built once per refused request; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn grant_access(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(segment): axum::extract::Path<String>,
