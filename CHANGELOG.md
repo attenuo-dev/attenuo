@@ -172,6 +172,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- With tenancy on (not reachable yet): a request still in flight for a tenant that a tenants reload removed or disabled no longer makes that tenant's rate tables or DPoP replay part again after the reload dropped them. Such tables and parts stayed in memory until a later reload. A request in that window is still checked against replays, and its part goes once none of its proofs is live.
 - With tenancy on (not reachable yet): a lone MCP `tools/call` of a tenant, or a gateway check of one, that was allowed while the tenant was disabled, removed or rebuilt is no longer forwarded. The tenant's state is now checked again right after the decision, where the leases are, and such a call is answered `tenant_changed` with a follow-up deny record naming its allow.
 - `attenuo audit compact --dry-run`, and a refused compact, no longer delete an empty `-wal` file left next to the database. SQLite leaves one when the last connection to close was read-only, which a stopped server's can be; the dry run then deleted it, though it promises to change no file. A WAL that was there is now kept as it is, empty or not.
 - Dependencies: `serde_json` 1.0.157, which fixes RUSTSEC-2026-0649 (a `RawValue` read from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could overflow the stack). `cargo audit` passes again.

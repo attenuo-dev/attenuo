@@ -1115,6 +1115,44 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     assert_eq!(state.dpop.replay_parts(), names(&[default]));
 }
 
+/// The server's tables and replay cache ask the tenants in force: after a reload removed a
+/// tenant, a request of it still in flight (past the tenant lookup) leaves no tables and no
+/// replay part behind once its proof has expired.
+#[tokio::test]
+async fn a_request_in_flight_for_a_removed_tenant_leaves_no_tables_or_replay_part() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.token.dpop = crate::config::DpopMode::Optional;
+    f.config.token.dpop_max_age_seconds = 60;
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let url = format!("{PUBLIC}/t/alpha/token");
+    std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
+    reload(&state).await;
+    let proof = key.proof("POST", &url, None, state.now());
+    state
+        .dpop
+        .bind_new(Some(&proof), "POST", &url, &alpha, state.now())
+        .unwrap();
+    let _ = state.limits.tables_of(&alpha);
+    assert!(state.limits.tenants_with_tables().is_empty());
+    clock.advance(std::time::Duration::from_secs(120));
+    let url = format!("{PUBLIC}/token");
+    let proof = key.proof("POST", &url, None, state.now());
+    state
+        .dpop
+        .bind_new(Some(&proof), "POST", &url, &default, state.now())
+        .unwrap();
+    assert_eq!(
+        state.dpop.replay_parts(),
+        [attenuo_core::tenant::DEFAULT_TENANT]
+    );
+}
+
 /// The keys of a fake IdP on loopback, and the ID tokens it signs.
 struct FakeIdp {
     _server: Spawned,

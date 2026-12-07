@@ -88,6 +88,8 @@ pub(crate) struct Limits {
     /// tenant directories (a request reaches these tables only once its tenant was found), so
     /// the map grows with them only.
     tenant_tables: Mutex<BTreeMap<String, Arc<RateTables>>>,
+    /// Whether a tenant is served now ([`Self::watch_served`]); unset, every tenant is.
+    served: std::sync::OnceLock<crate::tenant::ServedCheck>,
     /// What each new set of tables is made with.
     rates: Rates,
     metrics: Arc<Metrics>,
@@ -176,14 +178,26 @@ impl Limits {
             }),
             default_tables: Arc::new(rates.tables()),
             tenant_tables: Mutex::new(BTreeMap::new()),
+            served: std::sync::OnceLock::new(),
             rates,
             metrics,
             full_logged: Mutex::new(None),
         }
     }
 
+    /// Ask `served` whether a tenant is served before new tables are kept for it. Set once,
+    /// when the server's state is made; a later call does nothing.
+    pub(crate) fn watch_served(&self, served: crate::tenant::ServedCheck) {
+        let _ = self.served.set(served);
+    }
+
     /// The rate tables of `tenant`: the default tenant's own, or another tenant's, the same
     /// for as long as it is served.
+    ///
+    /// New tables are kept only for a tenant that is served when they are made, asked under
+    /// the lock [`retain_tenants`](Self::retain_tenants) takes: a request still in flight for
+    /// a tenant that a reload just removed or disabled gets tables of its own that nothing
+    /// keeps, so it does not leave tables behind after that reload dropped them.
     pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Arc<RateTables> {
         if tenant.is_default() {
             return Arc::clone(&self.default_tables);
@@ -192,11 +206,18 @@ impl Limits {
             .tenant_tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            tables
-                .entry(tenant.as_str().to_owned())
-                .or_insert_with(|| Arc::new(self.rates.tables())),
-        )
+        if let Some(t) = tables.get(tenant.as_str()) {
+            return Arc::clone(t);
+        }
+        let made = Arc::new(self.rates.tables());
+        if self
+            .served
+            .get()
+            .is_none_or(|served| served(tenant.as_str()))
+        {
+            tables.insert(tenant.as_str().to_owned(), Arc::clone(&made));
+        }
+        made
     }
 
     /// Drop the tables of each other tenant that `keep` does not name: a tenant removed or
@@ -1183,6 +1204,39 @@ mod tests {
             l.admit_search(t, "r3").unwrap();
             l.admit_agent(None, t, "r3").unwrap();
         }
+    }
+
+    /// Tables are kept only for a tenant served when they are made: a request still in flight
+    /// for a tenant that a reload just stopped serving is counted in tables that nothing keeps,
+    /// so none is left after the reload dropped that tenant's. A tenant served keeps its own.
+    #[test]
+    fn tables_asked_for_after_the_sweep_are_not_kept_for_a_tenant_no_longer_served() {
+        let section = LimitsSection {
+            token_requests_per_minute: 5,
+            ..LimitsSection::default()
+        };
+        let l = Limits::new(&section, Metrics::new());
+        let served = Arc::new(Mutex::new(vec!["alpha".to_owned()]));
+        let seen = Arc::clone(&served);
+        l.watch_served(Arc::new(move |name: &str| {
+            seen.lock().unwrap().iter().any(|s| s == name)
+        }));
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let beta = attenuo_core::TenantId::parse("beta").unwrap();
+        l.admit_agent(None, &alpha, "a").unwrap();
+        assert_eq!(l.tenants_with_tables(), ["alpha"]);
+        // `alpha` removed; the reload's sweep drops its tables.
+        served.lock().unwrap().clear();
+        l.retain_tenants(&|name| served.lock().unwrap().iter().any(|s| s == name));
+        assert!(l.tenants_with_tables().is_empty());
+        // A request that was past the tenant lookup before the reload.
+        l.admit_agent(None, &alpha, "a").unwrap();
+        assert!(!Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&alpha)));
+        assert!(l.tenants_with_tables().is_empty());
+        // `beta` added and served.
+        served.lock().unwrap().push("beta".to_owned());
+        assert!(Arc::ptr_eq(&l.tables_of(&beta), &l.tables_of(&beta)));
+        assert_eq!(l.tenants_with_tables(), ["beta"]);
     }
 
     /// `authzen_search_requests_per_minute` (SR-117): off by default; on, a run gets N
