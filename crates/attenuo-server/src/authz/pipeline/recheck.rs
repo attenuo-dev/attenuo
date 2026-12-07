@@ -135,6 +135,7 @@ impl Pipeline {
     /// `decision_id` is the follow-up's, which is not in the log when the append failed
     /// (`audit_seq` is then `None`, and `lease_recheck_unrecorded_total` counts it). Nothing
     /// is refunded or given back.
+    #[allow(clippy::too_many_arguments)]
     fn stop_allowed(
         &self,
         chain: &DelegationChain,
