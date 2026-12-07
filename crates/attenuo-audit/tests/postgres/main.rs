@@ -668,7 +668,10 @@ fn migration_12_adds_the_console_tables() {
         created_at: 1_000,
         expires_at: 1_600,
     };
-    assert_eq!(store.console_put_login(&login, &limits, 1_000).unwrap(), 0);
+    assert_eq!(
+        store.console_put_login(&login, &limits, 1_000).unwrap(),
+        attenuo_audit::LoginPut::Kept { displaced: 0 }
+    );
     assert_eq!(
         store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
         Some(login)
@@ -805,12 +808,13 @@ fn the_role_script_limits_the_runtime_role() {
             acr: None,
             grant: Some((&claims, "viewer")),
         };
-        assert_eq!(
-            store
-                .console_step_up_session(&id, &second, &up, &limits, 1_100)
-                .unwrap(),
-            StepUp::Raised
-        );
+        let StepUp::Raised { undo } = store
+            .console_step_up_session(&id, &second, &up, &limits, 1_100)
+            .unwrap()
+        else {
+            panic!("the step-up did not raise the session");
+        };
+        assert!(store.console_undo_step_up(&id, &up, &undo).unwrap());
         store.console_prune(&limits, 1_100, 10).unwrap();
         assert!(store.console_delete_session(&id).unwrap());
         sign_in(key("state"));

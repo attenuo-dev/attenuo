@@ -632,12 +632,16 @@ pub async fn user_get(
 /// `POST /admin/approvals/{id}` with `{"decision": "grant" | "decline"}`: an operator decides
 /// (`by = "operator"`, method `admin_token`, approver the operator's subject:
 /// `urn:attenuo:admin` for `[admin] token`, `urn:attenuo:admin:<name>` for a named operator,
-/// [`AdminIdentity::subject`]).
+/// [`AdminIdentity::subject`]). On the console with sign-in on, a grant from a console
+/// session needs a recent sign-in at the provider, as the step-up routes do
+/// ([`crate::console_oidc::require_recent_for`], checked here because the gate runs before the
+/// body is read); a decline does not, nor does an admin bearer.
 ///
 /// # Errors
 ///
 /// 400 `invalid_request` when the body is not JSON or its `decision` is neither `grant` nor
-/// `decline`; 404 `not_found` for an unknown approval; 409 `approval_not_pending`,
+/// `decline`; 401 `step_up_required` for a grant from a console session whose sign-in is not
+/// recent; 404 `not_found` for an unknown approval; 409 `approval_not_pending`,
 /// `approval_expired` or `lease_revoked` when it cannot be decided, and 409
 /// `approval_unrecorded` when the server holds it after a change to it was not recorded; 500
 /// `server_error` when the store fails or the decision cannot be audited (the decision is then
@@ -646,11 +650,15 @@ pub async fn admin_decide(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
+    console: Option<Extension<crate::console_oidc::ConsoleAuth>>,
     Path(id): Path<String>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
     let body: DecideBody = parse_json(&body)?;
     let grant = body.grant()?;
+    if grant {
+        crate::console_oidc::require_recent_for(&state, console.as_ref().map(|c| &c.0))?;
+    }
     let now = state.now();
     state
         .blocking(move |s| {

@@ -72,7 +72,8 @@ pub use checkpoint::{
 };
 pub use console::{
     taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, SessionPut, StepUp, StepUpRequest, CONSOLE_PRUNE_BATCH,
+    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{

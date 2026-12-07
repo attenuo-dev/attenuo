@@ -10,6 +10,8 @@
 
 use super::*;
 
+mod order_tests;
+
 /// The step-up routes the console listener mounts (with `allow_write`), with a body each.
 /// The handlers' own answers do not matter here, only whether the step-up rule let them run.
 const ON_THE_CONSOLE: &[(&str, &str)] = &[
@@ -895,23 +897,50 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
         let method = Method::from_bytes(m.as_bytes()).unwrap();
         assert!(is_step_up_route(&method, Some(p), None), "{m} {p}");
     }
+    // Fail closed (round 2, item 2): a write on neither list is a step-up route; a read is not.
+    for route in ["/admin/new", "/t/acme/admin/new"] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(
+                is_step_up_route(&method, Some(route), None),
+                "{method} {route}"
+            );
+        }
+        assert!(
+            !is_step_up_route(&Method::GET, Some(route), None),
+            "GET {route}"
+        );
+        assert!(
+            !is_step_up_route(&Method::HEAD, Some(route), None),
+            "HEAD {route}"
+        );
+    }
 }
 
 /// The bounds the gate and the callback read (review item 5). The gate refuses a sign-in whose
 /// `auth_time` is ahead of the server's clock by more than the minute of leeway, and allows
-/// one within it. The callback's lower bound is the step-up's start, not
+/// one within it; since the sign-in refuses such an ID token (round 2, item 6), a session gets
+/// one only when the clock went back, so the rule is read at the shared check, and a session
+/// 60 seconds ahead runs end to end. The callback's lower bound is the step-up's start, not
 /// `step_up_max_age_seconds` before now: a token whose `auth_time` is between the two (recent
 /// enough for the gate, but from before the step-up began) is refused.
 #[tokio::test]
 async fn the_gate_and_the_callback_bounds() {
     let h = H::start().await;
-    h.idp.claims(|c| {
-        let iat = c["iat"].as_i64().unwrap();
-        c.insert("auth_time".into(), json!(iat + 61));
-    });
-    let ahead = h.sign_in().await;
-    let (st, v) = h.post_with(&ahead, "/admin/keys/reload", "{}").await;
-    assert_step_up_required(st, &v, "auth_time_too_old", "61 seconds ahead");
+    let now = h.now();
+    let acr = Some("urn:test:mfa");
+    for (ahead, refused) in [(61, true), (60, false), (0, false)] {
+        let r = super::super::require_recent(&h.oidc, Some(now + ahead), acr, now);
+        assert_eq!(r.is_err(), refused, "{ahead} seconds ahead");
+        if let Err(e) = r {
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(e.into_response().into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_step_up_required(StatusCode::UNAUTHORIZED, &v, "auth_time_too_old", "ahead");
+        }
+    }
     h.idp.claims(|c| {
         let iat = c["iat"].as_i64().unwrap();
         c.insert("auth_time".into(), json!(iat + 60));

@@ -8,9 +8,9 @@ use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior}
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    claims_from_text, claims_text, digest32, taken_login_key, ConsoleLimits, ConsoleLogin,
-    ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
-    StepUpRequest,
+    claims_from_text, claims_text, digest32, raised_auth_time, taken_login_key, ConsoleLimits,
+    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
+    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use crate::error::AuditError;
 
@@ -171,7 +171,12 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         login: &ConsoleLogin,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<LoginPut, AuditError> {
+        if login.client == TAKEN_CLIENT {
+            return Err(AuditError::Storage(
+                "a console sign-in cannot be put with the taken address key".into(),
+            ));
+        }
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -179,6 +184,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         // deleting every sign-in that ended is bounded by it.
         delete_ended_logins(&tx, limits, now, i64::MAX)?;
         let per = usize_to_i64(limits.max_pending_logins_per_client.max(1));
+        // A taken sign-in has the address key `TAKEN_CLIENT`: it is never the client's.
         let mine = count(
             &tx,
             "SELECT count(*) FROM console_logins WHERE client = ?1",
@@ -198,15 +204,20 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             if all < max {
                 break;
             }
-            // The oldest sign-in of the client that holds the most (ties: the client whose
-            // oldest is oldest, then by name).
-            displaced += tx.execute(
+            // The oldest sign-in not yet taken of the client that holds the most of them (ties:
+            // the client whose oldest is oldest, then by name). Taken ones count, never go.
+            let n = tx.execute(
                 "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                 console_logins WHERE client = (SELECT client FROM console_logins GROUP BY \
-                 client ORDER BY count(*) DESC, min(created_at), client LIMIT 1) \
-                 ORDER BY created_at, state_sha256 LIMIT 1)",
-                [],
+                 console_logins WHERE client = (SELECT client FROM console_logins \
+                 WHERE client <> ?1 GROUP BY client ORDER BY count(*) DESC, min(created_at), \
+                 client LIMIT 1) ORDER BY created_at, state_sha256 LIMIT 1)",
+                params![TAKEN_CLIENT],
             )?;
+            if n == 0 {
+                // Only taken sign-ins are left: dropping `tx` rolls back, nothing changed.
+                return Ok(LoginPut::Full);
+            }
+            displaced += n;
         }
         tx.execute(
             "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
@@ -220,7 +231,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             ],
         )?;
         tx.commit()?;
-        Ok(displaced)
+        Ok(LoginPut::Kept { displaced })
     }
 
     fn console_take_login(
@@ -232,12 +243,12 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let key = taken_login_key(state_sha256);
-        let taken = tx
+        // Read, then moved in the same transaction: the file's writers are serial.
+        let found = tx
             .query_row(
-                "UPDATE console_logins SET state_sha256 = ?2 WHERE state_sha256 = ?1 \
-                 RETURNING binding_sha256, client, created_at, expires_at",
-                params![state_sha256.as_slice(), key.as_slice()],
+                "SELECT binding_sha256, client, created_at, expires_at FROM console_logins \
+                 WHERE state_sha256 = ?1",
+                params![state_sha256.as_slice()],
                 |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
@@ -248,7 +259,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
                 },
             )
             .optional()?;
-        let Some((binding, client, created_at, expires_at)) = taken else {
+        let Some((binding, client, created_at, expires_at)) = found else {
             return Ok(None);
         };
         let l = ConsoleLogin {
@@ -261,11 +272,19 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         if !limits.login_live(&l, now) {
             tx.execute(
                 "DELETE FROM console_logins WHERE state_sha256 = ?1",
-                params![key.as_slice()],
+                params![state_sha256.as_slice()],
             )?;
             tx.commit()?;
             return Ok(None);
         }
+        tx.execute(
+            "UPDATE console_logins SET state_sha256 = ?2, client = ?3 WHERE state_sha256 = ?1",
+            params![
+                state_sha256.as_slice(),
+                taken_login_key(state_sha256).as_slice(),
+                TAKEN_CLIENT
+            ],
+        )?;
         tx.commit()?;
         Ok(Some(l))
     }
@@ -402,25 +421,60 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         } else if s.issuer != up.issuer || s.subject != up.subject {
             StepUp::OtherAccount
         } else if let Some((claims, role)) = &grant {
+            let raised = raised_auth_time(s.auth_time, up.auth_time, now);
             tx.execute(
-                "UPDATE console_sessions SET auth_time = max(coalesce(auth_time, ?2), ?2), \
-                 acr = ?3, claims = ?4, role = ?5, last_seen = ?6 WHERE id_sha256 = ?1",
-                params![
-                    id_sha256.as_slice(),
-                    up.auth_time,
-                    up.acr,
-                    claims,
-                    role,
-                    now
-                ],
+                "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, role = ?5, \
+                 last_seen = ?6 WHERE id_sha256 = ?1",
+                params![id_sha256.as_slice(), raised, up.acr, claims, role, now],
             )?;
-            StepUp::Raised
+            StepUp::Raised {
+                undo: StepUpUndo {
+                    auth_time: s.auth_time,
+                    acr: s.acr,
+                    claims: s.claims,
+                    role: s.role,
+                    raised_auth_time: raised,
+                },
+            }
         } else {
             delete(&tx)?;
             StepUp::NoRole
         };
         tx.commit()?;
         Ok(outcome)
+    }
+
+    fn console_undo_step_up(
+        &self,
+        id_sha256: &[u8; 32],
+        up: &StepUpRequest<'_>,
+        undo: &StepUpUndo,
+    ) -> Result<bool, AuditError> {
+        let Some((claims, role)) = up.grant else {
+            return Ok(false);
+        };
+        let written = claims_text(claims)?;
+        let before = claims_text(&undo.claims)?;
+        let _gate = self.gate.hold();
+        let conn = self.conn.lock()?;
+        // One statement: it puts back only what still holds the step-up's values.
+        let n = conn.execute(
+            "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, role = ?5 \
+             WHERE id_sha256 = ?1 AND auth_time IS ?6 AND acr IS ?7 AND claims = ?8 \
+             AND role = ?9",
+            params![
+                id_sha256.as_slice(),
+                undo.auth_time,
+                undo.acr,
+                before,
+                undo.role,
+                undo.raised_auth_time,
+                up.acr,
+                written,
+                role
+            ],
+        )?;
+        Ok(n > 0)
     }
 
     fn console_revoke_subject(

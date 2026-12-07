@@ -24,7 +24,7 @@ use std::sync::Barrier;
 
 use attenuo_audit::{
     ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
-    SessionPut, StepUp, StepUpRequest,
+    LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use serde_json::{json, Map, Value};
 
@@ -82,6 +82,11 @@ fn s(db: &Db) -> &dyn ConsoleSessionStore {
     &*db.raw
 }
 
+/// A put that kept its sign-in, `displaced` others giving way.
+fn kept(displaced: usize) -> LoginPut {
+    LoginPut::Kept { displaced }
+}
+
 /// Whether the sign-in `n` is still there: taking it says so (and uses it up).
 fn taken(db: &Db, n: u32, now: i64) -> bool {
     s(db)
@@ -94,7 +99,7 @@ pub fn logins_are_taken_once(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
     let l = login(1, "192.0.2.1", NOW);
-    assert_eq!(s(&db).console_put_login(&l, &LIMITS, NOW).unwrap(), 0);
+    assert_eq!(s(&db).console_put_login(&l, &LIMITS, NOW).unwrap(), kept(0));
     // The same state twice is a fault, never a second sign-in.
     assert!(
         s(&db).console_put_login(&l, &LIMITS, NOW).is_err(),
@@ -146,7 +151,7 @@ pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
             s(&db)
                 .console_put_login(&login(n, a, t), &LIMITS, t)
                 .unwrap(),
-            0,
+            kept(0),
             "{name}"
         );
     }
@@ -154,7 +159,7 @@ pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
         s(&db)
             .console_put_login(&login(4, a, NOW + 4), &LIMITS, NOW + 4)
             .unwrap(),
-        1,
+        kept(1),
         "{name}"
     );
     assert!(
@@ -185,7 +190,7 @@ pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
         s(&db)
             .console_put_login(&login(50, "192.0.2.99", t), &LIMITS, t)
             .unwrap(),
-        1,
+        kept(1),
         "{name}"
     );
     assert!(
@@ -215,7 +220,7 @@ pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
         s(&db)
             .console_put_login(&login(9, "192.0.2.1", later), &LIMITS, later)
             .unwrap(),
-        0,
+        kept(0),
         "{name}: every old one ended, nothing live gave way"
     );
     assert!(taken(&db, 9, later), "{name}");
@@ -468,12 +473,18 @@ pub fn two_callbacks_with_one_state_have_one_winner(f: &dyn Factory) {
     let a = f.open();
     let b = other_handle(f, &a);
     for round in 0..20 {
-        s(&a)
-            .console_put_login(&login(round, "192.0.2.1", NOW), &LIMITS, NOW)
-            .unwrap();
+        // Each round after the last one's sign-in ended: a taken sign-in that no callback
+        // finishes stays until its end, and never gives way to a new one.
+        let t = NOW + i64::from(round) * 600;
+        assert_eq!(
+            s(&a)
+                .console_put_login(&login(round, "192.0.2.1", t), &LIMITS, t)
+                .unwrap(),
+            kept(0)
+        );
         let (x, y) = race(&a, &b, |db| {
             s(db)
-                .console_take_login(&key(0x51, round), &LIMITS, NOW + 1)
+                .console_take_login(&key(0x51, round), &LIMITS, t + 1)
                 .unwrap()
         });
         assert_eq!(
@@ -615,10 +626,50 @@ fn claims_of(groups: &[&str]) -> Map<String, Value> {
     m
 }
 
+/// [`StepUp::Raised`] with what it replaced left out, for comparing outcomes.
+fn raised() -> StepUp {
+    StepUp::Raised {
+        undo: StepUpUndo {
+            auth_time: None,
+            acr: None,
+            claims: Map::new(),
+            role: String::new(),
+            raised_auth_time: 0,
+        },
+    }
+}
+
+/// `up` with what a raise replaced left out ([`raised`]).
+fn bare(up: StepUp) -> StepUp {
+    match up {
+        StepUp::Raised { .. } => raised(),
+        other => other,
+    }
+}
+
 /// A step-up of the session `n` by `issuer`/`subject`, at `auth_time` with `acr`, granting
-/// `grant` (`None`: no role), with a sign-in taken just before (number `login_n`).
+/// `grant` (`None`: no role), with a sign-in taken just before (number `login_n`), with what a
+/// raise replaced left out ([`bare`]).
 #[allow(clippy::too_many_arguments)]
 fn up_with(
+    db: &Db,
+    n: u32,
+    login_n: u32,
+    issuer: &str,
+    subject: &str,
+    auth_time: i64,
+    acr: Option<&str>,
+    grant: Option<(&Map<String, Value>, &str)>,
+    now: i64,
+) -> StepUp {
+    bare(up_raw(
+        db, n, login_n, issuer, subject, auth_time, acr, grant, now,
+    ))
+}
+
+/// [`up_with`], with what a raise replaced.
+#[allow(clippy::too_many_arguments)]
+fn up_raw(
     db: &Db,
     n: u32,
     login_n: u32,
@@ -715,7 +766,7 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
             Some("urn:test:phr"),
             NOW + 120
         ),
-        StepUp::Raised,
+        raised(),
         "{name}"
     );
     let a = read(&db, 1, NOW + 121).unwrap();
@@ -728,7 +779,7 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     // not raised.
     assert_eq!(
         up(1, ISSUER, "alice", NOW + 50, None, NOW + 130),
-        StepUp::Raised,
+        raised(),
         "{name}"
     );
     let a = read(&db, 1, NOW + 131).unwrap();
@@ -744,7 +795,7 @@ pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
     s(&db).console_create_session(&c, &LIMITS, NOW).unwrap();
     assert_eq!(
         up(3, ISSUER, "carol", NOW + 10, None, NOW + 10),
-        StepUp::Raised,
+        raised(),
         "{name}"
     );
     assert_eq!(read(&db, 3, NOW + 11).unwrap().auth_time, Some(NOW + 10));
@@ -788,7 +839,7 @@ pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Facto
             Some((&operators, "operator")),
             NOW + 60
         ),
-        StepUp::Raised,
+        raised(),
         "{name}"
     );
     let a = read(&db, 1, NOW + 61).unwrap();
@@ -1037,7 +1088,7 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
             assert_eq!(revoked.sessions, 1, "{} round {round}", f.name());
             // First, the step-up raised it; second, it found its sign-in gone.
             assert!(
-                matches!(up, StepUp::Raised | StepUp::SignInGone),
+                matches!(up, StepUp::Raised { .. } | StepUp::SignInGone),
                 "{} round {round}: {up:?}",
                 f.name()
             );
@@ -1112,4 +1163,306 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
         );
     }
     assert_eq!(first + second, 20);
+}
+
+/// Whether the sign-in taken from `state` is still kept: a callback finishing with it says so
+/// (and uses it up, making the session `n`, which is then deleted to leave room).
+fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
+    match s(db)
+        .console_finish_sign_in(state, &session(n, &format!("t{n}"), now), &LIMITS, now)
+        .unwrap()
+    {
+        SessionPut::Created { .. } => {
+            assert!(s(db).console_delete_session(&key(0x5e, n)).unwrap());
+            true
+        }
+        SessionPut::SignInGone => false,
+        SessionPut::Full => panic!("the total cap of sessions"),
+    }
+}
+
+/// Review round 2, item 5: a flood of new sign-ins displaces only sign-ins not yet taken. A
+/// taken one (a callback redeeming its code) is never the client's oldest nor the heaviest
+/// client's; it still counts toward the total cap and still ends; when only taken ones are left
+/// at the cap, a new sign-in is refused and nothing changes. The taken address key cannot be
+/// put.
+pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
+    let name = f.name();
+    // One client at its share, its oldest taken: the next one of that client displaces
+    // nothing (the taken one is not the client's any more), and the callback still finishes.
+    let db = f.open();
+    let a = "198.51.100.7";
+    for n in 1..=3 {
+        let t = NOW + i64::from(n);
+        s(&db)
+            .console_put_login(&login(n, a, t), &LIMITS, t)
+            .unwrap();
+    }
+    let first = key(0x51, 1);
+    assert!(s(&db)
+        .console_take_login(&first, &LIMITS, NOW + 4)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(4, a, NOW + 5), &LIMITS, NOW + 5)
+            .unwrap(),
+        kept(0),
+        "{name}: the client's taken sign-in counted toward its share"
+    );
+    // A fifth: now its oldest not taken (2) gives way, never the taken one.
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(5, a, NOW + 6), &LIMITS, NOW + 6)
+            .unwrap(),
+        kept(1),
+        "{name}"
+    );
+    assert!(!taken(&db, 2, NOW + 7), "{name}: 2 should have given way");
+    assert!(
+        still_taken(&db, &first, 1, NOW + 7),
+        "{name}: the client's own put displaced its taken sign-in"
+    );
+
+    // A full table with taken sign-ins: a flood from new clients displaces the others only.
+    let db = f.open();
+    let mut held = Vec::new();
+    for n in 1..=8u32 {
+        let t = NOW + i64::from(n);
+        let c = format!("192.0.2.{}", n % 3);
+        s(&db)
+            .console_put_login(&login(n, &c, t), &LIMITS, t)
+            .unwrap();
+        if n <= 3 {
+            assert!(s(&db)
+                .console_take_login(&key(0x51, n), &LIMITS, t)
+                .unwrap()
+                .is_some());
+            held.push(key(0x51, n));
+        }
+    }
+    for n in 20..40u32 {
+        let t = NOW + i64::from(n);
+        assert_eq!(
+            s(&db)
+                .console_put_login(&login(n, &format!("203.0.113.{n}"), t), &LIMITS, t)
+                .unwrap(),
+            kept(1),
+            "{name}: sign-in {n}"
+        );
+    }
+    for (i, state) in held.iter().enumerate() {
+        let n = 50 + u32::try_from(i).unwrap();
+        assert!(
+            still_taken(&db, state, n, NOW + 41),
+            "{name}: a flood displaced a taken sign-in"
+        );
+    }
+
+    // Only taken sign-ins left at the cap: the new one is refused, nothing changes.
+    let db = f.open();
+    let mut held = Vec::new();
+    for n in 1..=8u32 {
+        let t = NOW + i64::from(n);
+        s(&db)
+            .console_put_login(&login(n, &format!("192.0.2.{n}"), t), &LIMITS, t)
+            .unwrap();
+        assert!(s(&db)
+            .console_take_login(&key(0x51, n), &LIMITS, t)
+            .unwrap()
+            .is_some());
+        held.push(key(0x51, n));
+    }
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(9, "203.0.113.9", NOW + 9), &LIMITS, NOW + 9)
+            .unwrap(),
+        LoginPut::Full,
+        "{name}"
+    );
+    assert!(
+        !taken(&db, 9, NOW + 10),
+        "{name}: the refused sign-in was kept"
+    );
+    // They still end: past their end they are dropped, and a new sign-in is kept.
+    let later = NOW + 1 + 600;
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(10, "203.0.113.10", later), &LIMITS, later)
+            .unwrap(),
+        kept(0),
+        "{name}: the first taken sign-in ended and made room"
+    );
+    for (i, state) in held.iter().enumerate().skip(1) {
+        let n = 60 + u32::try_from(i).unwrap();
+        assert!(
+            still_taken(&db, state, n, later),
+            "{name}: taken sign-in {i}"
+        );
+    }
+
+    // The taken address key is not an address.
+    assert!(
+        s(&db)
+            .console_put_login(&login(11, TAKEN_CLIENT, NOW), &LIMITS, NOW)
+            .is_err(),
+        "{name}"
+    );
+}
+
+/// Review round 2, item 6: a step-up writes its own `auth_time` over a stored one that is
+/// ahead of `now` (it came from a clock ahead), and keeps a later stored one that is not.
+pub fn a_step_up_replaces_an_auth_time_ahead_of_the_clock(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let mut a = session(1, "alice", NOW);
+    a.auth_time = Some(NOW + 3600);
+    s(&db).console_create_session(&a, &LIMITS, NOW).unwrap();
+    let admins = a.claims.clone();
+    let StepUp::Raised { undo } = up_raw(
+        &db,
+        1,
+        1,
+        ISSUER,
+        "alice",
+        NOW + 10,
+        None,
+        Some((&admins, "admin")),
+        NOW + 10,
+    ) else {
+        panic!("{name}: not raised");
+    };
+    assert_eq!(undo.auth_time, Some(NOW + 3600), "{name}");
+    assert_eq!(undo.raised_auth_time, NOW + 10, "{name}");
+    assert_eq!(
+        read(&db, 1, NOW + 11).unwrap().auth_time,
+        Some(NOW + 10),
+        "{name}: the auth_time ahead of the clock was kept"
+    );
+    // A later one within the clock is kept.
+    assert_eq!(
+        bare(up_raw(
+            &db,
+            1,
+            2,
+            ISSUER,
+            "alice",
+            NOW + 5,
+            None,
+            Some((&admins, "admin")),
+            NOW + 20
+        )),
+        raised(),
+        "{name}"
+    );
+    assert_eq!(
+        read(&db, 1, NOW + 21).unwrap().auth_time,
+        Some(NOW + 10),
+        "{name}: lowered"
+    );
+}
+
+/// Review round 2, item 3: a raise is undone (its `auth_time`, `acr`, claims and role put
+/// back, `last_seen` left) only while the session holds what that step-up wrote: not after a
+/// later step-up, not twice, not on a session that is gone.
+pub fn a_step_up_is_undone_only_while_the_session_holds_it(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let before = session(1, "alice", NOW);
+    s(&db)
+        .console_create_session(&before, &LIMITS, NOW)
+        .unwrap();
+    let operators = claims_of(&["staff", "attenuo-operators"]);
+    let req = |at: i64, acr: Option<&'static str>, grant| StepUpRequest {
+        issuer: ISSUER,
+        subject: "alice",
+        auth_time: at,
+        acr,
+        grant,
+    };
+    let step = |n: u32, r: &StepUpRequest<'_>, now: i64| {
+        let state = pending(&db, n, now);
+        s(&db)
+            .console_step_up_session(&key(0x5e, 1), &state, r, &LIMITS, now)
+            .unwrap()
+    };
+    let first = req(
+        NOW + 60,
+        Some("urn:test:phr"),
+        Some((&operators, "operator")),
+    );
+    let StepUp::Raised { undo } = step(10, &first, NOW + 60) else {
+        panic!("{name}: not raised");
+    };
+    assert_eq!(
+        undo,
+        StepUpUndo {
+            auth_time: before.auth_time,
+            acr: before.acr.clone(),
+            claims: before.claims.clone(),
+            role: before.role.clone(),
+            raised_auth_time: NOW + 60,
+        },
+        "{name}"
+    );
+    assert!(
+        s(&db)
+            .console_undo_step_up(&key(0x5e, 1), &first, &undo)
+            .unwrap(),
+        "{name}"
+    );
+    let back = read(&db, 1, NOW + 61).unwrap();
+    assert_eq!(
+        (
+            back.auth_time,
+            back.acr.clone(),
+            back.claims.clone(),
+            back.role.clone()
+        ),
+        (
+            before.auth_time,
+            before.acr.clone(),
+            before.claims.clone(),
+            before.role.clone()
+        ),
+        "{name}: not put back"
+    );
+    assert_eq!(back.last_seen, NOW + 60, "{name}: last_seen was undone");
+    assert!(
+        !s(&db)
+            .console_undo_step_up(&key(0x5e, 1), &first, &undo)
+            .unwrap(),
+        "{name}: undone twice"
+    );
+
+    // A later step-up since: the first is not undone, the later one stands.
+    let StepUp::Raised { undo } = step(11, &first, NOW + 70) else {
+        panic!("{name}: not raised");
+    };
+    let later = req(NOW + 80, None, Some((&operators, "operator")));
+    assert!(matches!(step(12, &later, NOW + 80), StepUp::Raised { .. }));
+    assert!(
+        !s(&db)
+            .console_undo_step_up(&key(0x5e, 1), &first, &undo)
+            .unwrap(),
+        "{name}: a later step-up was undone"
+    );
+    let now = read(&db, 1, NOW + 81).unwrap();
+    assert_eq!((now.auth_time, now.acr), (Some(NOW + 80), None), "{name}");
+
+    // A session that is gone, and a request with no grant: nothing.
+    assert!(s(&db).console_delete_session(&key(0x5e, 1)).unwrap());
+    assert!(
+        !s(&db)
+            .console_undo_step_up(&key(0x5e, 1), &later, &undo)
+            .unwrap(),
+        "{name}"
+    );
+    assert!(read(&db, 1, NOW + 90).is_none(), "{name}: brought back");
+    assert!(
+        !s(&db)
+            .console_undo_step_up(&key(0x5e, 1), &req(NOW + 80, None, None), &undo)
+            .unwrap(),
+        "{name}"
+    );
 }

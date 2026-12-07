@@ -3284,6 +3284,11 @@ mod tests {
                 "the console's IdP discovery document, fetched from it, and the role mappings \
                  in force (changed only through change_memory, by the operators reload)",
             ),
+            (
+                "console_oidc/sessions.rs",
+                1,
+                "tests only (cfg(test)): the store fault a test asks for, enforced nowhere",
+            ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),

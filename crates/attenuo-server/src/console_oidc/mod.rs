@@ -166,13 +166,21 @@ pub const REVOKE_PATH: &str = "/admin/console/sessions/revoke";
 pub const STEP_UP_DONE_QUERY: &str = "step_up=done";
 /// Longest `sub` and `issuer` of a revocation.
 pub const MAX_REVOKE_FIELD: usize = 1024;
+/// Most revocations of console sessions one operator (the caller's subject) may make in a
+/// minute. Each cancels every sign-in in progress, so a caller that sent them without pause
+/// would keep anyone from signing in; past this the route answers `429 rate_limited`.
+pub const REVOCATIONS_PER_MINUTE: u64 = 6;
+/// Most callers [`REVOCATIONS_PER_MINUTE`] keeps a count for at once.
+const REVOCATION_CALLERS: usize = 1024;
 
 /// The routes a console session may use only after a recent sign-in at the provider (see the
 /// module docs), by method and route template: the reloads of policy, the guard (with the
 /// policy reload), operators, agents, keys, TLS and tenants; budget refunds; the audit prune;
 /// revocation of leases by selector (not its `?preview=true` dry run); the dev root mint; and
-/// the revocation of console sessions. Revoking one lease and deciding one approval are not
-/// here: they are routine and defensive (ADR-0039 section 9). Some of these are not mounted on
+/// the revocation of console sessions. Revoking one lease and declining an approval are not
+/// here: they are routine and defensive (ADR-0039 section 9). Granting an approval needs a
+/// recent sign-in, but its route is in [`STEP_UP_EXEMPT`]: the gate runs before the body is
+/// read, so the handler applies the rule to a grant ([`require_recent_for`]). Some of these are not mounted on
 /// the console listener today (tenants reload, the audit prune, the root mint); they are
 /// listed so that the rule holds if the console mounts them later. A route under the tenant
 /// prefix `/t/{tenant}` is matched without the prefix.
@@ -210,7 +218,9 @@ pub const STEP_UP_EXEMPT: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/admin/approvals/{id}",
-        "routine: one decision an operator is asked for (ADR-0039 section 9)",
+        "a decline is routine and defensive; a grant, an override of a held action, needs a \
+         recent sign-in all the same, checked in the handler once the body is read \
+         (require_recent_for, ADR-0039 section 9)",
     ),
     ("GET", "/admin/cluster", "a read"),
     ("GET", "/admin/tenants", "a read"),
@@ -254,6 +264,8 @@ pub struct ConsoleOidc {
     /// `[[admin_ui.oidc.roles]]` in force: from the config at start, swapped by
     /// `POST /admin/operators/reload`.
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
+    /// [`REVOCATIONS_PER_MINUTE`] per caller.
+    revocations: crate::limits::RateLimiter,
 }
 
 impl ConsoleOidc {
@@ -310,6 +322,11 @@ impl ConsoleOidc {
             verifier,
             discovery: Mutex::new(None),
             sessions,
+            revocations: crate::limits::RateLimiter::new(
+                REVOCATIONS_PER_MINUTE,
+                Duration::from_secs(60),
+                REVOCATION_CALLERS,
+            ),
         }))
     }
 
@@ -545,6 +562,9 @@ enum Refusal {
     NoRole,
     /// [`MAX_SESSIONS`] sessions are live.
     SessionsFull,
+    /// [`MAX_PENDING_LOGINS`] sign-ins are in progress and every one is a callback redeeming
+    /// its code: none gives way to a new one.
+    SignInsFull,
     /// The provider cannot be reached, or its discovery document is refused.
     IdpUnavailable,
     /// The session store failed.
@@ -573,6 +593,7 @@ impl Refusal {
             Refusal::IdTokenInvalid(_) => "console_login_id_token_invalid",
             Refusal::NoRole => "console_login_no_role",
             Refusal::SessionsFull => "console_sessions_full",
+            Refusal::SignInsFull => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
             Refusal::Store => "server_error",
             Refusal::StepUpAuthTimeMissing => "console_step_up_auth_time_missing",
@@ -617,6 +638,11 @@ impl Refusal {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "console_sessions_full",
                 "too many console sessions are live; try again later",
+            ),
+            Refusal::SignInsFull => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_sign_ins_full",
+                "too many console sign-ins are being completed at once; try again later",
             ),
             Refusal::IdpUnavailable => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -669,6 +695,7 @@ impl From<SessionStoreError> for Refusal {
     fn from(e: SessionStoreError) -> Self {
         match e {
             SessionStoreError::SessionsFull => Refusal::SessionsFull,
+            SessionStoreError::SignInsFull => Refusal::SignInsFull,
             // A revocation cancelled the sign-in in progress: it must start again.
             SessionStoreError::SignInGone => Refusal::StateInvalid,
             SessionStoreError::Store(m) => {
@@ -879,9 +906,28 @@ async fn audit_event(
     reason: &'static str,
     arguments: Value,
 ) -> Option<uuid::Uuid> {
+    match audit_record(state, actor, tool, decision, reason, arguments).await {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited");
+            None
+        }
+    }
+}
+
+/// [`audit_event`] for an event that must not stand without its record (a sign-in's session,
+/// a step-up's raise): the error of the append, for [`crate::routes::not_audited`].
+async fn audit_record(
+    state: &Arc<AppState>,
+    actor: AdminIdentity,
+    tool: &'static str,
+    decision: attenuo_core::Decision,
+    reason: &'static str,
+    arguments: Value,
+) -> Result<uuid::Uuid, ApiError> {
     let state = state.clone();
     let now = state.now();
-    let done = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let tenant = state.tenants().default_tenant().clone();
         crate::routes::audit_admin(
             &state,
@@ -895,18 +941,12 @@ async fn audit_event(
             now,
         )
     })
-    .await;
-    match done {
-        Ok(Ok(id)) => Some(id),
-        Ok(Err(e)) => {
-            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited");
-            None
-        }
-        Err(e) => {
-            tracing::error!(tool, error = %e, "console sign-in event was not audited");
-            None
-        }
-    }
+    .await
+    .unwrap_or_else(|e| {
+        Err(ApiError::internal(format!(
+            "the audit append did not finish: {e}"
+        )))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1166,6 +1206,13 @@ async fn finish_login(
     if let Some(session) = step_up {
         return finish_step_up(ctx, session, &pending, &verified, operator.clone()).await;
     }
+    let auth_time = crate::idp::numeric_date(claims, "auth_time");
+    let now_s = now.unix_timestamp();
+    // Not ahead of the clock by more than the leeway, as at a step-up: the step-up gate would
+    // otherwise read a sign-in from a clock ahead as recent for longer.
+    if auth_time.is_some_and(|t| t > now_s.saturating_add(CLOCK_STEP_SECONDS)) {
+        return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
+    }
     let roles = oidc.roles();
     let kept = mapped_claims(&roles, claims);
     let Some(role) = role_of(&roles, &kept) else {
@@ -1173,16 +1220,16 @@ async fn finish_login(
     };
     let id = random32();
     let csrf = csrf_token_of(&id);
-    let now_s = now.unix_timestamp();
+    let id_sha256 = sha256(&id);
     let session = ConsoleSession {
-        id_sha256: sha256(&id),
+        id_sha256,
         issuer: verified.issuer.clone(),
         subject: verified.subject.clone(),
         display,
         claims: kept,
         role: role.as_str().to_owned(),
         csrf_sha256: sha256(csrf.as_bytes()),
-        auth_time: crate::idp::numeric_date(claims, "auth_time"),
+        auth_time,
         acr: claims.get("acr").and_then(Value::as_str).map(str::to_owned),
         created_at: now_s,
         last_seen: now_s,
@@ -1197,6 +1244,26 @@ async fn finish_login(
         .await
     {
         Ok(ended) => ended,
+        Err(SessionStoreError::Store(detail)) => {
+            // The commit may have happened all the same (an error at the commit, on Postgres):
+            // look, and record what is true. Unknown and not removable: no record at all.
+            tracing::error!(detail = ?detail, "console sign-in: the session store failed");
+            match oidc.sessions.touch(id_sha256, now_s).await {
+                Ok(Some(_)) => 0,
+                Ok(None) => return Err(refuse(Refusal::Store).await),
+                Err(_) => {
+                    if oidc.sessions.delete(id_sha256).await.is_err() {
+                        tracing::error!(
+                            "console sign-in: whether the session was made is unknown and it \
+                             could not be removed; no record is written (its cookie was never \
+                             sent, so no browser holds it)"
+                        );
+                        return Err(Refusal::Store);
+                    }
+                    return Err(refuse(Refusal::Store).await);
+                }
+            }
+        }
         Err(e) => return Err(refuse(Refusal::from(e)).await),
     };
     if ended > 0 {
@@ -1207,6 +1274,27 @@ async fn finish_login(
             MAX_SESSIONS_PER_SUBJECT
         );
     }
+    // The session stands only with its record: when the record cannot be written, the session
+    // is deleted (its cookie was never sent) and the answer is `admin_action_not_audited`.
+    if let Err(e) = audit_record(
+        &ctx.state,
+        who.clone(),
+        "admin.console.login",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        json!({ "issuer": verified.issuer, "sub": verified.subject, "role": role }),
+    )
+    .await
+    {
+        if let Err(d) = oidc.sessions.delete(id_sha256).await {
+            tracing::error!(
+                error = %d,
+                "console sign-in: the session without its record could not be deleted (its \
+                 cookie was never sent, so no browser holds it; the maintenance pass ends it)"
+            );
+        }
+        return Ok(crate::routes::not_audited("admin.console.login", &e).into_response());
+    }
     tracing::info!(
         issuer = %verified.issuer,
         sub = ?verified.subject,
@@ -1215,15 +1303,6 @@ async fn finish_login(
         subject = %who.subject(),
         "console sign-in"
     );
-    audit_event(
-        &ctx.state,
-        who,
-        "admin.console.login",
-        attenuo_core::Decision::Allow,
-        crate::routes::REASON_ADMIN_ACTION,
-        json!({ "issuer": verified.issuer, "sub": verified.subject, "role": role }),
-    )
-    .await;
     let mut resp = StatusCode::SEE_OTHER.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -1289,6 +1368,8 @@ async fn finish_step_up(
     let roles = oidc.roles();
     let kept = mapped_claims(&roles, claims);
     let role = role_of(&roles, &kept);
+    let grant = role.map(|r| (kept.clone(), r.as_str().to_owned()));
+    let acr = acr.map(str::to_owned);
     let raised = oidc
         .sessions
         .step_up(
@@ -1297,20 +1378,35 @@ async fn finish_step_up(
             verified.issuer.clone(),
             verified.subject.clone(),
             auth_time,
-            acr.map(str::to_owned),
-            role.map(|r| (kept, r.as_str().to_owned())),
+            acr.clone(),
+            grant.clone(),
             now,
         )
         .await;
-    let raised = match raised {
-        Ok(r) => r,
-        Err(e) => return Err(refuse(Refusal::from(e)).await),
+    let allow_args = json!({
+        "issuer": verified.issuer,
+        "sub": verified.subject,
+        "auth_time": auth_time,
+        "acr": acr,
+        "role": role,
+    });
+    // The raise stands only with its record: raised first, then recorded, and undone when the
+    // record cannot be written (the session store and the audit log are separate stores).
+    let record_raise = || {
+        audit_record(
+            &ctx.state,
+            operator.clone(),
+            "admin.console.step_up",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            allow_args.clone(),
+        )
     };
-    match raised {
-        StepUp::Raised => {}
-        StepUp::OtherAccount => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
-        StepUp::Gone => return Err(refuse(Refusal::StepUpSessionGone).await),
-        StepUp::NoRole => {
+    let undo = match raised {
+        Ok(StepUp::Raised { undo }) => Some(undo),
+        Ok(StepUp::OtherAccount) => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
+        Ok(StepUp::Gone) => return Err(refuse(Refusal::StepUpSessionGone).await),
+        Ok(StepUp::NoRole) => {
             tracing::info!(
                 issuer = %verified.issuer,
                 sub = ?verified.subject,
@@ -1318,7 +1414,62 @@ async fn finish_step_up(
             );
             return Err(refuse(Refusal::StepUpNoRole).await);
         }
-        StepUp::SignInGone => return Err(refuse(Refusal::StateInvalid).await),
+        Ok(StepUp::SignInGone) => return Err(refuse(Refusal::StateInvalid).await),
+        Err(SessionStoreError::Store(detail)) => {
+            // The commit may have happened all the same (an error at the commit, on Postgres):
+            // never a deny for a raise that may stand. Look at the session and record what is
+            // true; what cannot be known is removed, and what cannot be removed has no record.
+            tracing::error!(detail = ?detail, "console step-up: the session store failed");
+            let ours = |s: &ConsoleSession| {
+                s.issuer == verified.issuer
+                    && s.subject == verified.subject
+                    && s.auth_time.is_some_and(|t| t >= auth_time)
+                    && s.acr == acr
+                    && grant
+                        .as_ref()
+                        .is_some_and(|(c, r)| s.claims == *c && s.role == *r)
+            };
+            match oidc.sessions.touch(session, now).await {
+                Ok(Some(s)) if ours(&s) => None,
+                Ok(_) => return Err(refuse(Refusal::Store).await),
+                Err(_) => {
+                    if oidc.sessions.delete(session).await.is_err() {
+                        tracing::error!(
+                            "console step-up: whether the session was raised is unknown and it \
+                             could not be ended; no record is written"
+                        );
+                        return Err(Refusal::Store);
+                    }
+                    return Err(refuse(Refusal::Store).await);
+                }
+            }
+        }
+        Err(e) => return Err(refuse(Refusal::from(e)).await),
+    };
+    if let Err(e) = record_raise().await {
+        match (undo, grant) {
+            (Some(undo), Some(grant)) => {
+                match oidc
+                    .sessions
+                    .undo_step_up(session, auth_time, acr.clone(), grant, undo)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => tracing::info!(
+                        "console step-up without its record: the session ended or changed \
+                         since, so there was nothing to undo"
+                    ),
+                    Err(u) => {
+                        tracing::error!(error = %u, "console step-up without its record: the undo failed; ending the session");
+                        end_unrecorded(oidc, session).await;
+                    }
+                }
+            }
+            // Raised as the session store's second look found it: nothing to put back from,
+            // so the session ends.
+            _ => end_unrecorded(oidc, session).await,
+        }
+        return Ok(crate::routes::not_audited("admin.console.step_up", &e).into_response());
     }
     tracing::info!(
         issuer = %verified.issuer,
@@ -1326,21 +1477,6 @@ async fn finish_step_up(
         auth_time,
         "console step-up"
     );
-    audit_event(
-        &ctx.state,
-        operator,
-        "admin.console.step_up",
-        attenuo_core::Decision::Allow,
-        crate::routes::REASON_ADMIN_ACTION,
-        json!({
-            "issuer": verified.issuer,
-            "sub": verified.subject,
-            "auth_time": auth_time,
-            "acr": acr,
-            "role": role,
-        }),
-    )
-    .await;
     let back = format!("{}?{STEP_UP_DONE_QUERY}", oidc.checked.ui_path);
     let mut resp = StatusCode::SEE_OTHER.into_response();
     resp.headers_mut().insert(
@@ -1348,6 +1484,17 @@ async fn finish_step_up(
         HeaderValue::from_str(&back).map_err(|_| Refusal::Store)?,
     );
     Ok(resp)
+}
+
+/// End the session keyed by `session` whose raise has no record and cannot be undone; a
+/// failure is logged.
+async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
+    if let Err(e) = oidc.sessions.delete(session).await {
+        tracing::error!(
+            error = %e,
+            "console step-up without its record: the session could not be ended"
+        );
+    }
 }
 
 /// `POST /admin/ui/logout`: the CSRF rules of [`console_auth`], then the session is deleted
@@ -1558,11 +1705,8 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned());
     if is_step_up_route(req.method(), route.as_deref(), req.uri().query()) {
-        if let Some(reason) =
-            ctx.oidc
-                .step_up_reason(session.auth_time, session.acr.as_deref(), now)
-        {
-            return step_up_required(&ctx.oidc, reason).into_response();
+        if let Err(e) = require_recent(&ctx.oidc, session.auth_time, session.acr.as_deref(), now) {
+            return e.into_response();
         }
     }
     req.extensions_mut().insert(identity);
@@ -1574,14 +1718,15 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
-/// Whether a request with `method` to the route template `route` and the query `query` is a
-/// step-up route ([`STEP_UP_ROUTES`]). A route under the tenant prefix (`/t/<tenant>`) is
-/// matched without it. `POST /admin/leases/revoke?preview=true`, the dry run, is not one: its
-/// query is read with the parser of the handler, so the two agree, and a query that parser
-/// refuses counts as no dry run. A request with no route template counts as one, but
-/// [`console_auth`] runs as a route layer, which axum calls only for a matched route, so that
-/// never happens there: what keeps a new route from being exempt by default is the test that
-/// every console route is in [`STEP_UP_ROUTES`] or [`STEP_UP_EXEMPT`].
+/// Whether a request with `method` to the route template `route` and the query `query` needs
+/// a recent sign-in: a route of [`STEP_UP_ROUTES`], or any route with a method other than `GET`
+/// or `HEAD` that is not in [`STEP_UP_EXEMPT`] (fail closed: a new write is a step-up route
+/// until someone exempts it). A route under the tenant prefix (`/t/<tenant>`) is matched
+/// without it. `POST /admin/leases/revoke?preview=true`, the dry run, is not one: its query is
+/// read with the parser of the handler, so the two agree, and a query that parser refuses
+/// counts as no dry run. A request with no route template counts as one ([`console_auth`] runs
+/// as a route layer, which axum calls only for a matched route, so that does not happen
+/// there). A test holds the two lists complete, so that no route depends on this default.
 pub fn is_step_up_route(method: &Method, route: Option<&str>, query: Option<&str>) -> bool {
     let Some(route) = route else {
         return true;
@@ -1590,19 +1735,71 @@ pub fn is_step_up_route(method: &Method, route: Option<&str>, query: Option<&str
         .strip_prefix("/t/")
         .and_then(|r| r.find('/').map(|i| &r[i..]))
         .unwrap_or(route);
-    if !STEP_UP_ROUTES
+    if STEP_UP_ROUTES
         .iter()
         .any(|(m, p)| *m == method.as_str() && *p == route)
     {
+        if route == "/admin/leases/revoke" {
+            let preview = Query::<crate::routes::admin::SelectorRevokeQuery>::parse(
+                query.unwrap_or_default(),
+            )
+            .is_ok_and(|q| q.preview);
+            return !preview;
+        }
+        return true;
+    }
+    if method == Method::GET || method == Method::HEAD {
         return false;
     }
-    if route == "/admin/leases/revoke" {
-        let preview =
-            Query::<crate::routes::admin::SelectorRevokeQuery>::parse(query.unwrap_or_default())
-                .is_ok_and(|q| q.preview);
-        return !preview;
+    !STEP_UP_EXEMPT
+        .iter()
+        .any(|(m, p, _)| *m == method.as_str() && *p == route)
+}
+
+/// The step-up rule for a console session with `auth_time` and `acr` at `now`: `Ok` when its
+/// sign-in is recent enough ([`ConsoleOidc::step_up_reason`]), else `401 step_up_required`.
+/// The one place the rule is applied: the gate ([`console_auth`]) for the step-up routes, and
+/// [`require_recent_for`] in a handler that needs it for some requests only.
+///
+/// # Errors
+///
+/// `401 step_up_required`, with the `step_up` member the page starts a step-up from.
+pub fn require_recent(
+    oidc: &ConsoleOidc,
+    auth_time: Option<i64>,
+    acr: Option<&str>,
+    now: i64,
+) -> Result<(), ApiError> {
+    match oidc.step_up_reason(auth_time, acr, now) {
+        None => Ok(()),
+        Some(reason) => Err(step_up_required(oidc, reason)),
     }
-    true
+}
+
+/// [`require_recent`] for a handler that needs a recent sign-in for some requests only, whose
+/// body the gate has not read: `POST /admin/approvals/{id}` with `decision: grant` (an
+/// operator override of a held action; a decline needs none). `auth` is the request's
+/// [`ConsoleAuth`]: a console session must have a recent sign-in; an admin bearer (on the
+/// console or the admin API, where there is no `ConsoleAuth`) passes, as at the gate.
+///
+/// # Errors
+///
+/// `401 step_up_required`; 500 when a console session reached a server without sign-in.
+pub fn require_recent_for(state: &AppState, auth: Option<&ConsoleAuth>) -> Result<(), ApiError> {
+    let Some(ConsoleAuth::Session { auth_time, acr, .. }) = auth else {
+        return Ok(());
+    };
+    let Some(oidc) = state.console_oidc() else {
+        return Err(ApiError::internal(
+            "a console session on a server without console sign-in",
+        ));
+    };
+    require_recent(
+        oidc,
+        *auth_time,
+        acr.as_deref(),
+        state.now().unix_timestamp(),
+    )
 }
 
 /// `401 step_up_required`, with what the page needs to start a step-up: `step_up: {"start":
@@ -1648,13 +1845,16 @@ pub struct RevokeBody {
 /// unsafe direction): the answer's `audit_id` is then `null`. Answers `{"issuer", "sub",
 /// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
 /// "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this is a
-/// step-up route ([`STEP_UP_ROUTES`]).
+/// step-up route ([`STEP_UP_ROUTES`]). One caller (its subject, a bearer or a console session
+/// alike) makes at most [`REVOCATIONS_PER_MINUTE`] revocations a minute: each cancels every
+/// sign-in in progress, so this keeps the route from being used to stop everyone signing in.
 ///
 /// # Errors
 ///
 /// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is not
 /// `{"sub", "issuer"?}` with values of 1 to [`MAX_REVOKE_FIELD`] bytes and no control
-/// character; 500 on a store fault.
+/// character; 429 `rate_limited` (with `Retry-After`) past [`REVOCATIONS_PER_MINUTE`]; 500 on
+/// a store fault.
 pub async fn revoke_sessions(
     State(state): State<Arc<AppState>>,
     axum::Extension(who): axum::Extension<AdminIdentity>,
@@ -1674,6 +1874,22 @@ pub async fn revoke_sessions(
                 format!("`{name}` must be 1 to {MAX_REVOKE_FIELD} bytes with no control character"),
             ));
         }
+    }
+    let caller = who.subject();
+    if let Some(retry) = crate::limits::refused_after(
+        oidc.revocations
+            .admit(&caller, attenuo_core::Clock::now(state.clock.as_ref())),
+    ) {
+        tracing::warn!(
+            operator = %who.name,
+            retry_after_seconds = retry,
+            "console sessions revocation refused: at most {REVOCATIONS_PER_MINUTE} a minute per \
+             caller"
+        );
+        return Err(crate::limits::rate_limited(
+            "too many revocations of console sessions from this caller; retry later",
+            retry,
+        ));
     }
     let now = state.now().unix_timestamp();
     let done = oidc

@@ -2797,7 +2797,7 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         login: &crate::console::ConsoleLogin,
         limits: &crate::console::ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<crate::console::LoginPut, AuditError> {
         self.console.put_login(login, limits, now)
     }
 
@@ -2853,6 +2853,15 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
     ) -> Result<crate::console::StepUp, AuditError> {
         self.console
             .step_up_session(id_sha256, login_state, up, limits, now)
+    }
+
+    fn console_undo_step_up(
+        &self,
+        id_sha256: &[u8; 32],
+        up: &crate::console::StepUpRequest<'_>,
+        undo: &crate::console::StepUpUndo,
+    ) -> Result<bool, AuditError> {
+        self.console.undo_step_up(id_sha256, up, undo)
     }
 
     fn console_revoke_subject(

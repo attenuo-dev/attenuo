@@ -776,6 +776,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_touch_session", Write),
         ("ConsoleSessionStore", "console_delete_session", Write),
         ("ConsoleSessionStore", "console_step_up_session", Write),
+        ("ConsoleSessionStore", "console_undo_step_up", Write),
         ("ConsoleSessionStore", "console_revoke_subject", Write),
         ("ConsoleSessionStore", "console_live_sessions", Read),
         ("ConsoleSessionStore", "console_prune", Write),
@@ -1267,6 +1268,26 @@ fn call(
             &CONSOLE_LIMITS,
             1,
         )),
+        ("ConsoleSessionStore", "console_undo_step_up") => {
+            let claims = serde_json::Map::new();
+            unit(s.console_undo_step_up(
+                &[1; 32],
+                &attenuo_audit::StepUpRequest {
+                    issuer: "https://idp.example",
+                    subject: "alice",
+                    auth_time: 1,
+                    acr: None,
+                    grant: Some((&claims, "viewer")),
+                },
+                &attenuo_audit::StepUpUndo {
+                    auth_time: None,
+                    acr: None,
+                    claims: serde_json::Map::new(),
+                    role: "viewer".into(),
+                    raised_auth_time: 1,
+                },
+            ))
+        }
         ("ConsoleSessionStore", "console_revoke_subject") => {
             unit(s.console_revoke_subject("https://idp.example", "alice", &CONSOLE_LIMITS, 1))
         }

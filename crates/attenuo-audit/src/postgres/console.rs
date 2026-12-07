@@ -5,8 +5,9 @@
 //! does not lead changes nothing, and its reads are fenced reads, so it answers nothing either.
 //! A put takes the advisory lock `console_logins` and a create the lock `console_sessions`
 //! first, so the caps, which are counts, hold under concurrent sign-ins: two creates of one
-//! account never both see room. A take is one `DELETE ... RETURNING`: two callbacks with one
-//! `state` meet on the row, the second waits for the first to commit and then finds nothing.
+//! account never both see room. A take is one statement that locks the row (`FOR UPDATE`) and
+//! moves it to its taken key, marked taken: two callbacks with one `state` meet on the row,
+//! the second waits for the first to commit and then finds nothing.
 //! A touch locks its row (`FOR UPDATE`), so a delete that races it either goes first (the
 //! touch finds nothing) or after (the session is gone once both returned).
 //!
@@ -17,15 +18,18 @@
 //! meet on the taken row: when the callback deleted it first, the revocation waits for the
 //! callback to commit, and its sessions statement, which reads after that, deletes the new
 //! session; when the revocation deleted it first, the callback waits, then finds nothing and
-//! makes no session. Both lock the taken row before any session row, so they cannot deadlock.
+//! makes no session. They cannot deadlock: every path locks the taken row before any session
+//! row (a callback's create and a step-up delete it first; a revocation deletes every sign-in
+//! before its sessions statement), and no path takes both advisory locks (a put and a
+//! revocation take `console_logins`, a create `console_sessions`, a step-up neither).
 
 use tokio_postgres::Row;
 
 use super::{get, limit, End, PostgresLeaseStore, Tx};
 use crate::console::{
-    claims_from_text, claims_text, digest32, taken_login_key, ConsoleLimits, ConsoleLogin,
-    ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
-    StepUpRequest,
+    claims_from_text, claims_text, digest32, raised_auth_time, taken_login_key, ConsoleLimits,
+    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
+    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use crate::error::AuditError;
 
@@ -172,15 +176,23 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         login: &ConsoleLogin,
         limits: &ConsoleLimits,
         now: i64,
-    ) -> Result<usize, AuditError> {
+    ) -> Result<LoginPut, AuditError> {
+        if login.client == TAKEN_CLIENT {
+            return Err(AuditError::Storage(
+                "a console sign-in cannot be put with the taken address key".into(),
+            ));
+        }
         let per = limit(limits.max_pending_logins_per_client.max(1));
         let max = limit(limits.max_pending_logins.max(1));
         let state = login.state_sha256.to_vec();
         let binding = login.binding_sha256.to_vec();
-        self.write(|tx| {
+        self.write_with(|tx| {
             tx.lock_keys([("console_logins", Vec::new())])?;
             delete_ended_logins(tx, limits, now, i64::MAX)?;
             let mut displaced = 0usize;
+            // A taken sign-in has the address key `TAKEN_CLIENT`: it is never the client's. A
+            // take does not wait for this lock, so a row picked here may be taken before it is
+            // deleted: the delete then re-reads the row, finds its new key, and leaves it.
             let mine = count(
                 tx,
                 "SELECT count(*) FROM console_logins WHERE client = $1",
@@ -202,15 +214,25 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 }
                 let n = tx.execute(
                     "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                     console_logins WHERE client = (SELECT client FROM console_logins GROUP BY \
-                     client ORDER BY count(*) DESC, min(created_at), client COLLATE \"C\" \
-                     LIMIT 1) ORDER BY created_at, state_sha256 LIMIT 1)",
-                    &[],
+                     console_logins WHERE client = (SELECT client FROM console_logins \
+                     WHERE client <> $1 GROUP BY client ORDER BY count(*) DESC, \
+                     min(created_at), client COLLATE \"C\" LIMIT 1) \
+                     ORDER BY created_at, state_sha256 LIMIT 1)",
+                    &[&TAKEN_CLIENT],
                 )?;
-                if n == 0 {
-                    break;
+                if n > 0 {
+                    displaced += 1;
+                    continue;
                 }
-                displaced += 1;
+                // Nothing deleted: the row picked was taken meanwhile, or none is left to go.
+                let open = count(
+                    tx,
+                    "SELECT count(*) FROM console_logins WHERE client <> $1",
+                    &[&TAKEN_CLIENT],
+                )?;
+                if open == 0 {
+                    return Ok(End::Rollback(LoginPut::Full));
+                }
             }
             tx.execute(
                 "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
@@ -223,7 +245,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                     &login.expires_at,
                 ],
             )?;
-            Ok(displaced)
+            Ok(End::Commit(LoginPut::Kept { displaced }))
         })
     }
 
@@ -236,10 +258,15 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         let state = state_sha256.to_vec();
         let key = taken_login_key(state_sha256).to_vec();
         self.write(|tx| {
+            // The row is locked by the CTE, so its address key from before the move is the one
+            // returned; a second take with the same `state` waits, then finds the new key.
             let Some(row) = tx.query_opt(
-                "UPDATE console_logins SET state_sha256 = $2 WHERE state_sha256 = $1 \
-                 RETURNING binding_sha256, client, created_at, expires_at",
-                &[&state, &key],
+                "WITH old AS (SELECT state_sha256, client FROM console_logins \
+                 WHERE state_sha256 = $1 FOR UPDATE) \
+                 UPDATE console_logins c SET state_sha256 = $2, client = $3 FROM old \
+                 WHERE c.state_sha256 = old.state_sha256 \
+                 RETURNING c.binding_sha256, old.client, c.created_at, c.expires_at",
+                &[&state, &key, &TAKEN_CLIENT],
             )?
             else {
                 return Ok(None);
@@ -365,12 +392,55 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])?;
                 return Ok(End::Commit(StepUp::NoRole));
             };
+            let raised = raised_auth_time(s.auth_time, up.auth_time, now);
             tx.execute(
-                "UPDATE console_sessions SET auth_time = GREATEST(coalesce(auth_time, $2), $2), \
-                 acr = $3, claims = $4, role = $5, last_seen = $6 WHERE id_sha256 = $1",
-                &[&id, &up.auth_time, &up.acr, claims, role, &now],
+                "UPDATE console_sessions SET auth_time = $2, acr = $3, claims = $4, role = $5, \
+                 last_seen = $6 WHERE id_sha256 = $1",
+                &[&id, &raised, &up.acr, claims, role, &now],
             )?;
-            Ok(End::Commit(StepUp::Raised))
+            Ok(End::Commit(StepUp::Raised {
+                undo: StepUpUndo {
+                    auth_time: s.auth_time,
+                    acr: s.acr,
+                    claims: s.claims,
+                    role: s.role,
+                    raised_auth_time: raised,
+                },
+            }))
+        })
+    }
+
+    fn console_undo_step_up(
+        &self,
+        id_sha256: &[u8; 32],
+        up: &StepUpRequest<'_>,
+        undo: &StepUpUndo,
+    ) -> Result<bool, AuditError> {
+        let Some((claims, role)) = up.grant else {
+            return Ok(false);
+        };
+        let id = id_sha256.to_vec();
+        let written = claims_text(claims)?;
+        let before = claims_text(&undo.claims)?;
+        self.write(|tx| {
+            // One statement: it puts back only what still holds the step-up's values.
+            let n = tx.execute(
+                "UPDATE console_sessions SET auth_time = $2, acr = $3, claims = $4, role = $5 \
+                 WHERE id_sha256 = $1 AND auth_time IS NOT DISTINCT FROM $6 \
+                 AND acr IS NOT DISTINCT FROM $7 AND claims = $8 AND role = $9",
+                &[
+                    &id,
+                    &undo.auth_time,
+                    &undo.acr,
+                    &before,
+                    &undo.role,
+                    &undo.raised_auth_time,
+                    &up.acr,
+                    &written,
+                    &role,
+                ],
+            )?;
+            Ok(n > 0)
         })
     }
 

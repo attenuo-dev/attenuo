@@ -11,7 +11,8 @@
 // the CSRF header, a page on another origin of the same host that cannot write (the preflight
 // blocks the CSRF header; a request without it is refused by the Origin check), a step-up (an
 // old sign-in, a reload sent back to the provider and retried once), the kept action's rules
-// (one retry, only after a step-up, only a fresh POST to an admin route), a reload that
+// (one retry, only after a step-up, only a fresh POST to an admin route), an approval grant
+// with an old sign-in (sent back to the provider and retried once, as the reload), a reload that
 // keeps the session, a session the server no longer knows (the page goes back to Sign in),
 // Sign out through the provider's sign-out page, and the token form as break-glass.
 'use strict';
@@ -20,6 +21,7 @@ const http = require('node:http');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Console } = require('./lib/browser.cjs');
+const { env, populateRoles } = require('./lib/populate.cjs');
 
 function need(k) {
   const v = process.env[k];
@@ -33,6 +35,8 @@ const NAME = need('CONSOLE_SMOKE_SSO_NAME');
 const ADMIN_TOKEN = need('CONSOLE_SMOKE_ADMIN_TOKEN');
 const PLAIN_UI = need('CONSOLE_SMOKE_UI');
 const IDP = need('CONSOLE_SMOKE_SSO_IDP');
+// The sign-in server's main listener, where the CLI makes a call the policy holds.
+const SSO_SERVER = need('CONSOLE_SMOKE_SSO_SERVER');
 const SHOTS = process.env.CONSOLE_SMOKE_SHOTS;
 const SESSION = '__Host-attenuo-session';
 const RELOAD = '/admin/operators/reload';
@@ -298,6 +302,37 @@ test('step-up: a kept action is retried once, only back from a step-up, only fre
     } finally {
       c.page.off('request', onRequest);
     }
+  } finally {
+    await setAuthAge(0);
+  }
+});
+
+test('step-up: an approval grant with an old sign-in goes back to the provider and is granted once', async () => {
+  const { pendingApproval } = populateRoles({ ...env(), server: SSO_SERVER });
+  const path = `/admin/approvals/${pendingApproval}`;
+  await setAuthAge(3600);
+  try {
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    const requests = recordAdminRequests(c.page);
+    await c.go(`#/approval/${pendingApproval}`);
+    await c.page.locator('#approval-title').waitFor();
+    await c.page.getByRole('button', { name: 'Grant', exact: true }).click();
+    // 401 step_up_required for the grant, the provider, back to the page, the grant once more.
+    await c.page.locator('#status', { hasText: `Signed in again. POST ${path} was done.` }).waitFor();
+    c.page.off('request', onRequest);
+    assert.equal(authorize.length, 1, 'the provider was not asked for exactly one new sign-in');
+    const posts = requests.filter((r) => r.method === 'POST' && r.path === path);
+    assert.equal(posts.length, 2, 'the grant was not sent, refused, then retried once');
+    assert.equal((await admin(path)).state, 'granted');
+    assert.equal(new URL(c.page.url()).hash, `#/approval/${pendingApproval}`);
   } finally {
     await setAuthAge(0);
   }
