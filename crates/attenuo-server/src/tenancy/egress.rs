@@ -94,7 +94,7 @@ impl OwnListeners {
 
     /// Whether a connection to `to` reaches one of the listeners: the same address and port;
     /// a listener on the unspecified address (`0.0.0.0` or `::`) and an address of this host
-    /// (loopback, or an address of one of its interfaces, [`is_this_host`]) with its port; or
+    /// (loopback, or an address of one of its interfaces, `is_this_host`) with its port; or
     /// the unspecified address itself with the port of any listener (a connection to it goes
     /// to this host).
     pub fn reached_by(&self, to: SocketAddr) -> bool {
@@ -388,7 +388,7 @@ impl EgressAllow {
     }
 
     /// Whether the list allows the host name `name` (compared in lower case, without one
-    /// trailing dot, as [`is_localhost`] compares it).
+    /// trailing dot, as `is_localhost` compares it).
     pub fn allows_name(&self, name: &str) -> bool {
         let name = normal_name(name);
         self.names.iter().any(|p| match p {
