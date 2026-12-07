@@ -80,6 +80,7 @@ scopes = ["openid", "profile"]
 session_idle_minutes = 15
 session_max_hours = 8
 step_up_max_age_seconds = 300
+step_up_acr = "urn:example:mfa"
 allow_token_login = true
 
 [[admin_ui.oidc.roles]]

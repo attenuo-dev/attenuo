@@ -16,6 +16,7 @@ import { h, replace } from './dom.js';
 import {
   api, setToken, forgetToken, hasToken, setUnauthorizedHandler, clearStatus, showError,
   setIdentity, getIdentity, SIGN_IN, LOGIN_PATH, setSession, inSession, signOut,
+  takeStepUpAction, showNotice,
 } from './api.js';
 import { approvalsView, approvalView } from './view-approvals.js';
 import { auditView } from './view-audit.js';
@@ -255,7 +256,25 @@ async function trySession() {
   }
 }
 
-function enterConsole() {
+/**
+ * After a step-up: send the kept action once more, once (a second `step_up_required` is not
+ * followed). A function that shows the outcome once the page is drawn, or null when the
+ * session ended meanwhile.
+ */
+async function retryStepUp(action) {
+  try {
+    await api(action.path, {
+      method: action.method, body: action.body, stepUp: false,
+      quiet: [400, 401, 403, 404, 409, 410, 413, 415, 422, 429, 500, 502, 503, 504],
+    });
+    return () => showNotice(`Signed in again. ${action.method} ${action.path} was done.`);
+  } catch (e) {
+    if (!hasToken()) return null;
+    return () => showError(`Signed in again, but ${action.method} ${action.path} failed: ${e.message} (${e.status} ${e.code})`);
+  }
+}
+
+function enterConsole(after = null) {
   nav.hidden = false;
   lockBtn.hidden = false;
   lockBtn.textContent = inSession() ? 'Sign out' : 'Lock';
@@ -283,7 +302,7 @@ function enterConsole() {
   if (!location.hash || location.hash === '#' || location.hash === '#/') {
     location.hash = '#/audit';
   } else {
-    route();
+    route().then(() => { if (after) after(); });
   }
 }
 
@@ -351,7 +370,18 @@ async function route() {
 window.addEventListener('hashchange', route);
 if (SIGN_IN !== null) {
   // A session may already be there (the provider just sent the browser back, or a reload).
-  trySession().then((ok) => (ok ? enterConsole() : showLogin()));
+  // Back from a step-up (`?step_up=done`): the kept action is retried once, on its page.
+  const kept = takeStepUpAction();
+  const back = new URLSearchParams(location.search).get('step_up') === 'done';
+  if (back) history.replaceState(null, '', location.pathname + (kept ? kept.hash : location.hash));
+  trySession().then(async (ok) => {
+    if (!ok) {
+      showLogin();
+      return;
+    }
+    const after = back && kept ? await retryStepUp(kept) : null;
+    if (hasToken()) enterConsole(after);
+  });
 } else {
   showLogin();
 }

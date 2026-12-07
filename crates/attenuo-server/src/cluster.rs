@@ -1269,6 +1269,14 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ),
     ("/admin/ui/logout", "ends a console session"),
     (
+        "/admin/ui/step-up",
+        "console step-up: writes a sign-in in progress to the store",
+    ),
+    (
+        "/admin/console/sessions/revoke",
+        "deletes console sessions from the store, with its record",
+    ),
+    (
         "/token",
         "issues a token: replay markers and a lease are written",
     ),
@@ -3336,6 +3344,11 @@ mod tests {
                 2,
                 "the console's IdP discovery document, fetched from it, and the role mappings \
                  in force (changed only through change_memory, by the operators reload)",
+            ),
+            (
+                "console_oidc/sessions.rs",
+                1,
+                "tests only (cfg(test)): the store fault a test asks for, enforced nowhere",
             ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),

@@ -772,8 +772,12 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_put_login", Write),
         ("ConsoleSessionStore", "console_take_login", Write),
         ("ConsoleSessionStore", "console_create_session", Write),
+        ("ConsoleSessionStore", "console_finish_sign_in", Write),
         ("ConsoleSessionStore", "console_touch_session", Write),
         ("ConsoleSessionStore", "console_delete_session", Write),
+        ("ConsoleSessionStore", "console_step_up_session", Write),
+        ("ConsoleSessionStore", "console_undo_step_up", Write),
+        ("ConsoleSessionStore", "console_revoke_subject", Write),
         ("ConsoleSessionStore", "console_live_sessions", Read),
         ("ConsoleSessionStore", "console_prune", Write),
         ("PendingRecords", "revoke_recorded", Write),
@@ -1242,11 +1246,50 @@ fn call(
         ("ConsoleSessionStore", "console_create_session") => {
             unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))
         }
+        ("ConsoleSessionStore", "console_finish_sign_in") => {
+            unit(s.console_finish_sign_in(&[1; 32], &console_session(), &CONSOLE_LIMITS, 1))
+        }
         ("ConsoleSessionStore", "console_touch_session") => {
             unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_delete_session") => {
             unit(s.console_delete_session(&[1; 32]))
+        }
+        ("ConsoleSessionStore", "console_step_up_session") => unit(s.console_step_up_session(
+            &[1; 32],
+            &[1; 32],
+            &attenuo_audit::StepUpRequest {
+                issuer: "https://idp.example",
+                subject: "alice",
+                auth_time: 1,
+                acr: None,
+                grant: None,
+            },
+            &CONSOLE_LIMITS,
+            1,
+        )),
+        ("ConsoleSessionStore", "console_undo_step_up") => {
+            let claims = serde_json::Map::new();
+            unit(s.console_undo_step_up(
+                &[1; 32],
+                &attenuo_audit::StepUpRequest {
+                    issuer: "https://idp.example",
+                    subject: "alice",
+                    auth_time: 1,
+                    acr: None,
+                    grant: Some((&claims, "viewer")),
+                },
+                &attenuo_audit::StepUpUndo {
+                    auth_time: None,
+                    acr: None,
+                    claims: serde_json::Map::new(),
+                    role: "viewer".into(),
+                    raised_auth_time: 1,
+                },
+            ))
+        }
+        ("ConsoleSessionStore", "console_revoke_subject") => {
+            unit(s.console_revoke_subject("https://idp.example", "alice", &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_live_sessions") => {
             unit(s.console_live_sessions(&CONSOLE_LIMITS, 1))

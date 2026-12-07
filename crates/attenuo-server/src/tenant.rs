@@ -894,11 +894,13 @@ mod tests {
     /// Modules that serve or call handlers but are platform code, and so may reach the
     /// registry: the router and shutdown, the takeover (which calls the reload handlers with
     /// the default tenant's context), the cluster digests and `GET /admin/cluster` (a platform
-    /// route), the state itself, this module, and the platform routes of the tenant registry
+    /// route), the state itself, this module, the platform routes of the tenant registry
     /// (`GET /admin/tenants`, `POST /admin/tenants/reload`, the guard reload and a tenant's
-    /// policy reload).
+    /// policy reload), and console sign-in, whose sessions are platform rows
+    /// (`POST /admin/console/sessions/revoke`, a platform route).
     const PLATFORM_MODULES: &[&str] = &[
         "lib.rs",
+        "console_oidc/mod.rs",
         "takeover.rs",
         "cluster_status.rs",
         "state.rs",

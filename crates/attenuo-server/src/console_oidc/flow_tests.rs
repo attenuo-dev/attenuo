@@ -69,6 +69,17 @@ struct Knobs {
     hs256: bool,
     /// Change the ID token's claims.
     claims: Option<ClaimsTweak>,
+    /// Hold the token endpoint: it says it was reached, then waits to be released.
+    hold_token: Option<Arc<Hold>>,
+}
+
+/// A token request held at the provider, after the callback took its sign-in.
+#[derive(Default)]
+struct Hold {
+    /// Notified when a token request arrives.
+    entered: tokio::sync::Notify,
+    /// Notified by the test to let it go on.
+    release: tokio::sync::Notify,
 }
 
 /// One authorization the test granted as the provider: what the token endpoint checks.
@@ -79,6 +90,8 @@ struct Grant {
     redirect_uri: String,
     client_id: String,
     used: bool,
+    /// The request asked for a new sign-in (`prompt=login`): `auth_time` is now.
+    fresh: bool,
 }
 
 #[derive(Clone)]
@@ -105,13 +118,14 @@ impl IdpShared {
         attenuo_core::Clock::now_utc(self.clock.as_ref()).unix_timestamp()
     }
 
-    fn id_token(&self, nonce: &str) -> String {
+    fn id_token(&self, nonce: &str, fresh: bool) -> String {
         let knobs = self.knobs.lock().unwrap().clone();
         let now = self.now();
         let issuer = self.issuer.lock().unwrap().clone();
+        let auth_time = if fresh { now } else { now - 5 };
         let mut claims = json!({
             "iss": issuer, "aud": CLIENT_ID, "sub": "alice-0001",
-            "iat": now, "exp": now + 300, "auth_time": now - 5, "acr": "urn:test:mfa",
+            "iat": now, "exp": now + 300, "auth_time": auth_time, "acr": "urn:test:mfa",
             "nonce": nonce, "name": "Alice Example", "groups": ["staff", ADMINS],
         })
         .as_object()
@@ -165,6 +179,11 @@ async fn token(
     body: String,
 ) -> axum::response::Response {
     *s.token_calls.lock().unwrap() += 1;
+    let hold = s.knobs.lock().unwrap().hold_token.clone();
+    if let Some(hold) = hold {
+        hold.entered.notify_one();
+        hold.release.notified().await;
+    }
     let bad = |e: &str| (AxStatus::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     if s.knobs.lock().unwrap().token_error {
         return bad("server_error");
@@ -207,9 +226,9 @@ async fn token(
     {
         return bad("invalid_grant");
     }
-    let nonce = g.nonce.clone();
+    let (nonce, fresh) = (g.nonce.clone(), g.fresh);
     drop(grants);
-    Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": s.id_token(&nonce)}))
+    Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": s.id_token(&nonce, fresh)}))
         .into_response()
 }
 
@@ -261,6 +280,7 @@ impl Idp {
                 redirect_uri: q["redirect_uri"].clone(),
                 client_id: q["client_id"].clone(),
                 used: false,
+                fresh: q.get("prompt").is_some_and(|p| p == "login"),
             },
         );
         code
@@ -1902,6 +1922,8 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
         .contains("attenuo_console_token_logins_total 0\n"));
 }
 
+mod step_up_tests;
+
 #[test]
 fn each_refusal_answers_its_own_code() {
     use super::Refusal;
@@ -1914,6 +1936,11 @@ fn each_refusal_answers_its_own_code() {
         Refusal::SessionsFull,
         Refusal::IdpUnavailable,
         Refusal::Store,
+        Refusal::StepUpAuthTimeMissing,
+        Refusal::StepUpNotFresh,
+        Refusal::StepUpAcrMismatch,
+        Refusal::StepUpSubjectMismatch,
+        Refusal::StepUpSessionGone,
     ] {
         assert_eq!(r.code(), r.into_api().stable_code(), "{r:?}");
     }

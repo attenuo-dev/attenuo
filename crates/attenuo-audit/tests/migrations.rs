@@ -2141,7 +2141,10 @@ fn a_version_11_file_gains_the_console_tables() {
         created_at: 1_000,
         expires_at: 1_600,
     };
-    assert_eq!(store.console_put_login(&login, &limits, 1_000).unwrap(), 0);
+    assert_eq!(
+        store.console_put_login(&login, &limits, 1_000).unwrap(),
+        attenuo_audit::LoginPut::Kept { displaced: 0 }
+    );
     assert_eq!(
         store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
         Some(login)
