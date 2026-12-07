@@ -998,28 +998,52 @@ mod tests {
             "{handlers:?}"
         );
         for rel in &handlers {
-            let code = code(rel);
-            for way in REGISTRY_WAYS {
-                assert!(
-                    !code.contains(way),
-                    "{rel} names `{way}`: a request handler reaches its tenant through the \
-                     `TenantCtx` extractor only"
-                );
-            }
-            for way in UNSCOPED_WAYS {
-                assert!(
-                    !code.contains(way),
-                    "{rel} names `{way}`: a request handler reaches the stores through its \
-                     tenant's scoped handles (`TenantState::stores`) only"
-                );
-            }
-            let renames = crate_renames(&code);
-            assert!(
-                renames.is_empty(),
-                "{rel} renames an item of this crate ({renames:?}): a request handler names \
-                 what it uses as it is, so the names above stay found"
-            );
+            let found = handler_findings(&code(rel));
+            assert!(found.is_empty(), "{rel}: {found:?}");
         }
+    }
+
+    /// What the scan of a handler module finds in `code`: each registry or store way it names,
+    /// and each item of this crate it renames.
+    fn handler_findings(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for way in REGISTRY_WAYS {
+            if code.contains(way) {
+                found.push(format!(
+                    "names `{way}`: a request handler reaches its tenant through the `TenantCtx` \
+                     extractor only"
+                ));
+            }
+        }
+        for way in UNSCOPED_WAYS {
+            if code.contains(way) {
+                found.push(format!(
+                    "names `{way}`: a request handler reaches the stores through its tenant's \
+                     scoped handles (`TenantState::stores`) only"
+                ));
+            }
+        }
+        for stmt in crate_renames(code) {
+            found.push(format!(
+                "renames an item of this crate (`{stmt}`): a request handler names what it uses \
+                 as it is, so the names above stay found"
+            ));
+        }
+        found
+    }
+
+    /// The scan finds a handler that reaches another tenant's rate tables, or that hides a
+    /// registry name behind a rename, and passes a handler that uses its context's id.
+    #[test]
+    fn the_handler_scan_sees_tables_and_renames() {
+        for seen in [
+            "let t = state.limits.tables_of(&id);",
+            "use crate::tenant::TenantCtx as C;\nlet ctx = C::of(state, id);",
+        ] {
+            assert_eq!(handler_findings(seen).len(), 1, "{seen}");
+        }
+        let passed = "state.limits.admit_search(tenant.id(), &run)?;";
+        assert!(handler_findings(passed).is_empty());
     }
 
     /// The rename check sees a renamed item of this crate, alone or in a group, and lets an
