@@ -9,7 +9,8 @@
 // The provider's display name, CONSOLE_SMOKE_SSO_NAME, holds markup that the page must show
 // as text. The steps share one page, in order: Sign in, the role in the header, a write with
 // the CSRF header, a page on another origin of the same host that cannot write (the preflight
-// blocks the CSRF header; a request without it is refused by the Origin check), a reload that
+// blocks the CSRF header; a request without it is refused by the Origin check), a step-up (an
+// old sign-in, a reload sent back to the provider and retried once), a reload that
 // keeps the session, a session the server no longer knows (the page goes back to Sign in),
 // Sign out through the provider's sign-out page, and the token form as break-glass.
 'use strict';
@@ -30,6 +31,7 @@ const OFF_UI = need('CONSOLE_SMOKE_SSO_OFF_UI');
 const NAME = need('CONSOLE_SMOKE_SSO_NAME');
 const ADMIN_TOKEN = need('CONSOLE_SMOKE_ADMIN_TOKEN');
 const PLAIN_UI = need('CONSOLE_SMOKE_UI');
+const IDP = need('CONSOLE_SMOKE_SSO_IDP');
 const SHOTS = process.env.CONSOLE_SMOKE_SHOTS;
 const SESSION = '__Host-attenuo-session';
 const RELOAD = '/admin/operators/reload';
@@ -81,6 +83,14 @@ async function bothThemes(p, name) {
     assert.ok(overflow <= 0, `${name}, ${theme} theme: the page scrolls sideways by ${overflow}px`);
     if (SHOTS) await p.screenshot(SHOTS, `${name}-${theme}`);
   }
+}
+
+/** How old the fake provider says its next ordinary sign-ins are (`auth_time`), in seconds. */
+async function setAuthAge(seconds) {
+  const resp = await fetch(`${IDP}/control/auth-age`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seconds }),
+  });
+  assert.equal(resp.status, 200, 'the provider did not take the sign-in age');
 }
 
 async function signIn(p) {
@@ -173,6 +183,58 @@ test('a write with the session: the operators reload carries the CSRF header, Or
   const [last] = (await admin(`/admin/audit?tool=admin.operators.reload&order=desc&limit=1`)).entries;
   assert.equal(last.record.decision, 'allow');
   assert.match(last.record.originating_subject, /^urn:attenuo:admin:oidc:/);
+});
+
+test('step-up: a reload with an old sign-in goes back to the provider and is retried once', async () => {
+  await setAuthAge(3600);
+  try {
+    // Sign out and in again: the provider now says this sign-in is an hour old.
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const who = await c.page.evaluate(async () => (await (await fetch('/admin/whoami', { credentials: 'same-origin' })).json()).sso);
+    assert.ok(Date.now() / 1000 - who.auth_time > 3000, `the sign-in is not old: ${who.auth_time}`);
+    const before = await reloads();
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    const requests = recordAdminRequests(c.page);
+    await c.go('#/reload');
+    const panel = c.page.locator('#reload-operators');
+    await panel.waitFor();
+    await panel.getByRole('button', { name: 'Reload operators…' }).click();
+    const dialog = c.page.locator('dialog[open]');
+    await dialog.locator('h2').waitFor();
+    await dialog.getByRole('button', { name: 'Reload', exact: true }).click();
+    // 401 step_up_required, the provider with prompt=login and max_age=0, back to the page,
+    // and the reload sent once more.
+    await c.page.locator('#status', { hasText: 'Signed in again. POST /admin/operators/reload was done.' }).waitFor();
+    c.page.off('request', onRequest);
+    assert.equal(authorize.length, 1, 'the provider was not asked for exactly one new sign-in');
+    assert.equal(authorize[0].searchParams.get('prompt'), 'login');
+    assert.equal(authorize[0].searchParams.get('max_age'), '0');
+    const posts = requests.filter((r) => r.method === 'POST' && r.path === RELOAD);
+    assert.equal(posts.length, 2, 'the reload was not sent, refused, then retried once');
+    for (const r of posts) assert.ok(r.headers['x-attenuo-csrf'], 'a reload without X-Attenuo-CSRF');
+    assert.equal(await reloads(), before + 1, 'the retried reload left no record');
+    const url = new URL(c.page.url());
+    assert.equal(url.pathname, '/admin/ui/');
+    assert.equal(url.search, '', 'the step-up marker stayed in the address');
+    assert.equal(url.hash, '#/reload', 'the page did not come back to the reload page');
+    assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · admin`);
+    // The kept action is gone from sessionStorage, and the session's sign-in is recent.
+    assert.deepEqual(await c.page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+    const after = await c.page.evaluate(async () => (await (await fetch('/admin/whoami', { credentials: 'same-origin' })).json()).sso);
+    assert.ok(Date.now() / 1000 - after.auth_time < 120, `the step-up did not raise auth_time: ${after.auth_time}`);
+    const [up] = (await admin('/admin/audit?tool=admin.console.step_up&order=desc&limit=1')).entries;
+    assert.equal(up.record.decision, 'allow');
+    assert.match(up.record.originating_subject, /^urn:attenuo:admin:oidc:/);
+  } finally {
+    await setAuthAge(0);
+  }
 });
 
 test('a page on another origin of the same host cannot write with the session', async () => {

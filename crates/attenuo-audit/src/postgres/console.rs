@@ -15,7 +15,7 @@ use tokio_postgres::Row;
 use super::{get, limit, End, PostgresLeaseStore, Tx};
 use crate::console::{
     claims_from_text, claims_text, digest32, ConsoleLimits, ConsoleLogin, ConsolePrune,
-    ConsoleSession, ConsoleSessionStore, SessionPut,
+    ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
 };
 use crate::error::AuditError;
 
@@ -267,6 +267,64 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         let id = id_sha256.to_vec();
         self.write(|tx| {
             Ok(tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])? > 0)
+        })
+    }
+
+    fn console_step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        issuer: &str,
+        subject: &str,
+        auth_time: i64,
+        acr: Option<&str>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<StepUp, AuditError> {
+        let id = id_sha256.to_vec();
+        self.write(|tx| {
+            let Some(row) = tx.query_opt(
+                "SELECT id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
+                 auth_time, acr, created_at, last_seen, expires_at FROM console_sessions \
+                 WHERE id_sha256 = $1 FOR UPDATE",
+                &[&id],
+            )?
+            else {
+                return Ok(StepUp::Gone);
+            };
+            let s = session_row(&row)?;
+            if limits.session_ended(&s, now) {
+                tx.execute("DELETE FROM console_sessions WHERE id_sha256 = $1", &[&id])?;
+                return Ok(StepUp::Gone);
+            }
+            if s.issuer != issuer || s.subject != subject {
+                return Ok(StepUp::OtherAccount);
+            }
+            tx.execute(
+                "UPDATE console_sessions SET auth_time = GREATEST(coalesce(auth_time, $2), $2), \
+                 acr = $3, last_seen = $4 WHERE id_sha256 = $1",
+                &[&id, &auth_time, &acr, &now],
+            )?;
+            Ok(StepUp::Raised)
+        })
+    }
+
+    fn console_revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        let (idle, step) = limits.cutoffs(now);
+        self.write(|tx| {
+            let live = count(
+                tx,
+                "WITH gone AS (DELETE FROM console_sessions WHERE issuer = $1 AND subject = $2 \
+                 RETURNING expires_at, last_seen) SELECT count(*) FROM gone \
+                 WHERE expires_at > $3 AND last_seen > $4 AND last_seen <= $5",
+                &[&issuer, &subject, &now, &idle, &step],
+            )?;
+            Ok(usize::try_from(live).unwrap_or(0))
         })
     }
 

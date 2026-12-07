@@ -141,6 +141,10 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `console_origin_mismatch` | 403 |  |  | A console request authenticated by the session cookie that is not a `GET` has no `Origin` header, or not the console's origin. Nothing was done. |
 | `console_session_invalid` | 401 |  |  | The console session cookie names no live session: unknown, logged out, or past its idle timeout or absolute lifetime. |
 | `console_sessions_full` | 503 |  |  | The console has as many live sessions as it keeps; the sign-in made none. |
+| `console_step_up_acr_mismatch` | 403 |  |  | The identity provider answered a console step-up with an `acr` other than `[admin_ui.oidc] step_up_acr`; the session was left as it was. |
+| `console_step_up_auth_time_missing` | 400 |  |  | The ID token of a console step-up has no `auth_time`, so the console cannot tell how recent the sign-in is. With such a provider the step-up actions are not available to console sessions; use the CLI with an admin token. |
+| `console_step_up_not_fresh` | 400 |  |  | The ID token of a console step-up has an `auth_time` from before the step-up started (the provider did not sign the user in again), or more than 60 seconds ahead of the server's clock; the session was left as it was. |
+| `console_step_up_subject_mismatch` | 403 |  |  | The identity provider signed in another account (issuer and `sub`) than the console session the step-up was for; the session was left as it was. |
 | `console_token_login_disabled` | 403 |  |  | A bearer was sent to the console listener while `[admin_ui.oidc] allow_token_login = false`; sign in, or use the admin API. |
 | `credential_audience_mismatch` | 400 `invalid_grant`, 401 `invalid_token` |  |  | The ID token was not issued to the presenting agent: its `aud` or `azp` names another client. |
 | `credential_cert_mismatch` | 400 `invalid_grant` |  |  | The ID-JAG is bound to a TLS client certificate (`cnf.x5t#S256`) and the agent authenticated with another certificate. |
@@ -256,6 +260,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `session_unknown` |  | `-32600` (404) |  | The `Mcp-Session-Id` is not bound; start a new session. |
 | `signer_unavailable` | 503 `temporarily_unavailable` |  |  | The external signer that holds the issuer key (`[issuer.vault]`) gave no usable signature (unreachable, too slow, refused the token, or answered with a signature that does not verify), so nothing was signed: no token, approval token or audit checkpoint, and the request's audit record was not written; retry later. `GET /admin/audit/checkpoint` answers it when the checkpoint signer gave no checkpoint within the signing budget (2500 ms). |
 | `sink_behind` | 409 |  |  | The checkpoint sink is degraded or has not delivered the checkpoint at the requested boundary. |
+| `step_up_required` | 401 |  |  | A console session asked for a step-up action (the reloads, budget refunds, the audit prune, revocation of leases by selector, revocation of console sessions; see [Step-up](#step-up)) while its sign-in at the identity provider is older than `step_up_max_age_seconds`, has no `auth_time`, or lacks `step_up_acr`. The `step_up` member says where to start a step-up. An admin bearer never gets it. |
 | `tenant_key_shared` | 422 |  |  | A keys reload with tenancy on: a key read for a tenant has the `kid` of one of the platform's keys (its verifying keys, or a key the store's own audit chain signs with or trusts, a dropped key kept under a ceiling among them) or of another tenant's; or, at `POST /admin/keys/reload`, a new platform key has the `kid` of a tenant's key. A tenant signs and verifies with keys of its own only, and the platform with none of a tenant's. The message names the `kid` and the other owner. The keys in force are unchanged. A tenant whose key is refused this way when it is first loaded, or at a takeover, has no keys and fails closed. |
 | `tenant_mismatch` | 400 `invalid_grant` |  |  | The ID-JAG's `tenant` is not the `[[idps]] tenant` of its issuer. |
 | `tenant_unknown` | 404 |  |  | A tenant's keys reload (with tenancy on): the tenant is not one whose keys the server holds (not a tenant, never loaded, disabled, or `default`, whose keys reload is `POST /admin/keys/reload`), or a tenants reload removed, disabled or loaded it again while the keys reload ran. Also `POST /admin/keys/reload` for a tenant other than the default. Nothing changed. |
@@ -758,6 +763,7 @@ Where they are served: on the main listener by default; with `[admin] listen` se
 | `GET /admin/policies/check` | Lint the policy file as it is on disk now against the running schema, with line and column for each issue, and say whether it differs from the loaded one. Loads nothing, audits nothing. 409 `check_unavailable` without `policy.policies_path`. |
 | `POST /admin/policies/evaluate` | Dry run: what the loaded policies decide for one call, given a token or a chain, and optionally the run-limit state to assume (`budget`). No lease check, no charge, no audit record, no decision metric. |
 | `POST /admin/budgets/refund` | Body `{"decision_id": "<uuid>", "reason": "..."}`: give back to every run-limit counter what that decision charged, once, for an allowed call whose effect did not happen. Answers `{decision_id, refunded, reason, audit_id}` (`refunded` counts the token-limit counters credited; the run usage and the per-user windows the decision charged are returned too (each window to the window it was charged to, even one that has ended) but not counted, so a call that charged only usage answers 0; a `distinct` value is freed, and counted, only when no other unrefunded decision used it, SR-62) and appends an `admin.budget.refund` record. When there is nothing to refund, the audit log says why: 410 `charge_pruned` when the decision's record shows a run-limit charge whose charge-log entry was pruned, 404 `not_found` for a decision that charged nothing or an unknown id, 409 `already_refunded`; see [Budget refund](#budget-refund). The id of a `deny` that stopped an allowed call after its allow was recorded (it names the allow in `decision_id`) refunds that allow: the answer's `decision_id` and the record are then the allow's. Also on the console listener with `[admin_ui] allow_write = true`. |
+| `POST /admin/console/sessions/revoke` | Role `admin`. Body `{"sub": "...", "issuer": "..."}` (`issuer` optional, the provider's by default): end every [console session](#console-sign-in) of that account, on every node (sessions are in the database, and every request reads its session there). Answers `{issuer, sub, revoked, audit_id}`, `revoked` counting the live sessions it ended, and writes an `admin.console.sessions.revoke` record (arguments: the issuer, `sub` and the count). The revocation stands even when its record cannot be written; `audit_id` is then `null`. 400 `invalid_request` for a missing or empty `sub`, an unknown member, or a value over 1024 bytes or with a control character; 404 `not_found` without `[admin_ui.oidc]`. With a console session it is itself a [step-up action](#step-up). Also on the console listener with `[admin_ui] allow_write = true`. A platform route of ADR-0039. |
 | `POST /admin/root-token` | Development root mint. Mounted only when `[dev] allow_root_mint = true`, which refuses to start when the admin API's listener (`[admin] listen`, else `[server] listen`) is not a loopback address. |
 
 ### Console listener
@@ -774,17 +780,20 @@ The console listener (`[admin_ui] enabled = true`, [config](config.md#adminui)) 
 
 ### Console sign-in
 
-**Experimental** ([config](config.md#adminuioidc)): tried only against test providers. Without `[admin_ui.oidc]` the console listener answers each of the three (method, path) pairs 404 `not_found` (a standby, `503 not_leader`), sets no cookie and reads none. With it, they are on the console listener only, and only the leader serves them (a standby answers `503 not_leader`):
+**Experimental** ([config](config.md#adminuioidc)): tried only against test providers. Without `[admin_ui.oidc]` the console listener answers each of the four (method, path) pairs 404 `not_found` (a standby, `503 not_leader`), sets no cookie and reads none. With it, they are on the console listener only, and only the leader serves them (a standby answers `503 not_leader`):
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /admin/ui/login` | Start a sign-in: redirects (303) to the provider's `authorization_endpoint` with `response_type=code`, the client id, `redirect_uri`, the scopes, a fresh `state` and `nonce`, and a PKCE `code_challenge` (`S256`). Sets `__Host-attenuo-login` (`HttpOnly; Secure; SameSite=Lax; Path=/`), which binds this browser to the sign-in. A sign-in must complete within 10 minutes. At most 8 sign-ins are in progress per client address (the TCP peer, an IPv6 /64 counting as one; no header is read) and 1024 in all: past either bound the oldest sign-in of that address, or of the address with the most, gives way, and its callback later gets `console_login_state_invalid`. A sign-in is never refused for room. 503 `console_idp_unavailable` when the provider's discovery document cannot be fetched or names another issuer. |
 | `GET /admin/ui/callback` | Where the provider sends the browser back. The `state` must be one in progress (used once), and the login cookie the one set with it; then the code is redeemed with the verifier and the client secret, and the ID token checked: signature through the provider's JWKS (`RS256`, `ES256` or `EdDSA`), `iss`, `aud` holding `client_id`, `azp` equal to it when present or when `aud` has several values, `exp` and `iat` (60 seconds of leeway), and `nonce`. Its claims are mapped to a role. Success: a session, the cookie `__Host-attenuo-session` (`HttpOnly; Secure; SameSite=Strict; Path=/`) and a redirect (303) to `/admin/ui/`. Every answer clears the login cookie. Refusals: 400 `console_login_state_invalid`, `console_login_idp_error` (an `error` from the provider, which is never shown, or an `iss` that is not the issuer), `console_login_code_refused`, `console_login_id_token_invalid` (`detail` is the fixed sub-code); 403 `console_login_no_role`; 503 `console_sessions_full`, `console_idp_unavailable`. |
 | `POST /admin/ui/logout` | With the session cookie and the CSRF rules below: deletes the session, clears the cookie, and answers `{"end_session_url": <url> \| null}`, the provider's `end_session_endpoint` with `client_id` and `post_logout_redirect_uri` when it has one. |
+| `POST /admin/ui/step-up` | With the session cookie and the CSRF rules below: start a [step-up](#step-up) of that session. Answers `{"authorization_url": <url>}`, a sign-in request as `GET /admin/ui/login` makes, plus `prompt=login`, `max_age=0` and, with `step_up_acr`, `acr_values`; sets `__Host-attenuo-login`, whose value also names the session (the SHA-256 of its id), so the session a step-up raises is fixed when it starts. The page navigates to the URL. 503 `console_idp_unavailable` as for `GET /admin/ui/login`. |
 
 **Sessions.** A session ends after `session_idle_minutes` without a request or `session_max_hours` after its sign-in, by the server's clock, or when its last use is more than 60 seconds after the server's clock (the clock was set back); the cookie then gets 401 `console_session_invalid` (and is cleared). The same answer ends a session whose kept claims map to no role under the mappings in force ([Operators reload](#operators-reload)); its role is otherwise worked out again on each request. Sessions and sign-ins in progress are kept in the database (schema 12), so they survive a restart and, on Postgres, a failover. The database holds only SHA-256 digests of the session id, the CSRF token, the `state` and the login cookie; the PKCE verifier and the nonce are not stored but worked out again from the login cookie at the callback. One account keeps at most 8 sessions (a ninth sign-in ends its least recently used one), and the console at most 4096 (503 `console_sessions_full`).
 
 **Requests with the cookie.** The cookie authenticates the console's admin routes on the console listener, and nowhere else: the main and admin listeners never read cookies, and the proxy never forwards a `Cookie` header to an upstream. A bearer on the same request wins. A request with the cookie that is not a `GET` or `HEAD` must carry `Origin` equal to the console's origin (taken from `redirect_uri`; 403 `console_origin_mismatch`) and `Content-Type: application/json` (415 `unsupported_media_type`). Every request with the cookie but `GET /admin/whoami` must carry the session's CSRF token in `X-Attenuo-CSRF` (403 `console_csrf_mismatch`). The console sends no CORS headers, so a page on another origin, the main listener on the same host included, cannot send that header.
+
+**Step-up.** The reloads, budget refunds, revocation of leases by selector and revocation of console sessions need a recent sign-in at the provider: see [Step-up](#step-up).
 
 **`GET /admin/whoami`** on the console with sign-in on adds `"auth": "token" | "session"` and `console.sso: {"allow_token_login": bool}`; for a session also `csrf_token` and `sso: {issuer, sub, display, auth_time, acr}`. A bearer never gets a CSRF token. Without sign-in the answer is as before.
 
@@ -792,7 +801,53 @@ The console listener (`[admin_ui] enabled = true`, [config](config.md#adminui)) 
 
 **Break-glass.** With `allow_token_login = true` (the default) the token form keeps working; each console login with a token (`GET /admin/whoami` with a bearer) is logged as a warning and counted in `console_token_logins_total`. With `false`, a bearer on the console listener is 403 `console_token_login_disabled`; the admin listener and the CLI are not affected.
 
-**Audit.** A session's admin records name `urn:attenuo:admin:oidc:<digest>` as `originating_subject`: the first 32 hex characters of the SHA-256 of the issuer and `sub`, each preceded by its length in bytes as an 8-byte big-endian number. A sign-in writes an `admin.console.login` record (`allow`), a refusal after the provider's signature verified (no role, a wrong `nonce`) one with `deny` and the refusal's code as `reason`, and a logout an `admin.console.logout` record; the arguments, kept as their digest, are the issuer and `sub`. Refusals before that (a bad `state`, a refused code) are only logged.
+**Audit.** A session's admin records name `urn:attenuo:admin:oidc:<digest>` as `originating_subject`: the first 32 hex characters of the SHA-256 of the issuer and `sub`, each preceded by its length in bytes as an 8-byte big-endian number. A sign-in writes an `admin.console.login` record (`allow`), a refusal after the provider's signature verified (no role, a wrong `nonce`) one with `deny` and the refusal's code as `reason`, a logout an `admin.console.logout` record, and a step-up an `admin.console.step_up` record (`allow`, or `deny` with the refusal's code; a wrong `nonce` in a step-up is recorded as `admin.console.login`); the arguments, kept as their digest, are the issuer and `sub` (and for a step-up `auth_time` and `acr`). Refusals before that (a bad `state`, a refused code) are only logged.
+
+### Step-up
+
+With [console sign-in](#console-sign-in), these actions need a recent sign-in at the provider when a console session asks for them:
+
+| Method and path | Why |
+| --- | --- |
+| `POST /admin/policies/reload` | changes what is allowed (the guard, with tenancy, too) |
+| `POST /admin/operators/reload` | changes who is trusted (operators and the console's role mappings) |
+| `POST /admin/agents/reload` | changes who is trusted (agents and PEPs) |
+| `POST /admin/keys/reload` | changes the keys tokens and checkpoints are signed and checked with |
+| `POST /admin/tls/reload` | changes the certificates |
+| `POST /admin/tenants/reload` | changes the tenants (not on the console listener today) |
+| `POST /admin/budgets/refund` | gives back budget |
+| `POST /admin/audit/prune` | deletes audit entries (not on the console listener) |
+| `POST /admin/leases/revoke` | revokes leases in bulk, by user, chain or session; not its `?preview=true` dry run |
+| `POST /admin/root-token` | mints a root token (never on the console listener) |
+| `POST /admin/console/sessions/revoke` | ends console sessions |
+
+Revoking one lease and deciding one approval are not on the list: they are routine and defensive. `platform.access` (a later step of the multi-tenancy plan) will be added when it exists. A route under a tenant prefix (`/t/{tenant}/admin/...`) is matched without the prefix.
+
+**The rule.** A listed request made with the session cookie runs only when the session's `auth_time` (taken from the ID token at sign-in or at the last step-up; never `iat`) is at most `step_up_max_age_seconds` old and not more than 60 seconds ahead of the server's clock, and, with `step_up_acr` set, the session's `acr` is exactly that value. Otherwise it is refused, after the role check and before the handler runs, with:
+
+```json
+{"error": "step_up_required", "code": "step_up_required", "detail": "...",
+ "step_up": {"start": "/admin/ui/step-up", "method": "POST", "max_age_seconds": 300,
+             "acr": null, "reason": "auth_time_too_old"}}
+```
+
+`reason` is `auth_time_missing`, `auth_time_too_old` or `acr_mismatch`. A sign-in is enough on its own while it is recent: right after signing in, nothing more is asked.
+
+**The step-up.** The page posts to `step_up.start` (`POST /admin/ui/step-up`) and sends the browser to the `authorization_url` it answers. The provider sends it back to `GET /admin/ui/callback`, which checks `state`, the login cookie, the code, PKCE, the ID token and `nonce` as for a sign-in, and then:
+
+1. the ID token must have an `auth_time`, else 400 `console_step_up_auth_time_missing`;
+2. that `auth_time` must not be older than the step-up's start, nor more than 60 seconds ahead of the server's clock (60 seconds of leeway both ways), else 400 `console_step_up_not_fresh`;
+3. with `step_up_acr`, its `acr` must be that value, else 403 `console_step_up_acr_mismatch`;
+4. its issuer and `sub` must be the session's, else 403 `console_step_up_subject_mismatch`;
+5. the session must still be live, else 401 `console_session_invalid`.
+
+On success the session's `auth_time` becomes the new one (it never goes down) and its `acr` the new one; no session is made and no session cookie is set, and the answer is a redirect (303) to `/admin/ui/?step_up=done`. Each refusal leaves the session as it was. The step-up is bound to the session that started it: the login cookie names that session and the database keeps the SHA-256 of the whole cookie, so changing the cookie in the browser makes the callback fail (`console_login_state_invalid`). A step-up's `state` is used once, like a sign-in's, so a callback cannot be replayed. Each outcome after the provider's signature verified writes an `admin.console.step_up` record: `allow`, or `deny` with the refusal's code as `reason`.
+
+**A provider without `auth_time`.** Then a session never has a recent enough sign-in, and every listed action is refused to console sessions (fail closed); the step-up fails with `console_step_up_auth_time_missing`. Most providers send `auth_time` when asked with `max_age`, which a step-up does. Use the CLI with an admin token for those actions.
+
+**Admin bearers.** `[admin] token` and `[[admin.operators]]` tokens are not console sessions, and no step-up applies to them: on the admin API and the CLI as before, and on the console's token form (break-glass) too. Their behaviour does not change.
+
+**Revocation.** `POST /admin/console/sessions/revoke` (role `admin`) ends every session of one account. It is on the list above, so a console session needs a recent sign-in to use it; an operator who just signed in to respond to an incident has one, and a session stolen hours ago does not. From the CLI (`curl` with an admin token on the admin API) it needs nothing more.
 
 ### Operators reload
 

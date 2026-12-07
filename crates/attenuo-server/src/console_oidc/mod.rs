@@ -27,6 +27,32 @@
 //!   makes a session and sets [`SESSION_COOKIE`].
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
 //!   cookie and answers the provider's `end_session_endpoint` when it has one.
+//! - `POST /admin/ui/step-up` ([`step_up`]): the CSRF rules, then a sign-in as `login` makes
+//!   one, with `prompt=login`, `max_age=0` and `acr_values` (`step_up_acr`, when set), whose
+//!   login cookie also names the session (the SHA-256 of its id) after a `.`. The store keeps
+//!   the SHA-256 of that whole value, so the session a step-up raises is fixed when it starts
+//!   and cannot be changed in the browser. Answers `{"authorization_url": ...}` for the page
+//!   to navigate to.
+//!
+//! # Step-up ([`STEP_UP_ROUTES`])
+//!
+//! A console session may use a listed route only while the provider's sign-in is recent: the
+//! session's `auth_time` (from the ID token, never `iat`) at most `step_up_max_age_seconds`
+//! old, and not more than [`CLOCK_STEP_SECONDS`] ahead of the server's clock; with
+//! `step_up_acr`, its `acr` must also be that value. Otherwise [`console_auth`] answers
+//! `401 step_up_required` with a `step_up` member that says where to start one. A session
+//! whose ID token had no `auth_time` is never recent enough (fail closed). The callback of a
+//! step-up ([`callback`]) needs an ID token with an `auth_time` no older than the step-up's
+//! start, the `acr` asked for, and the same issuer and `sub` as the session; it then raises
+//! that session's `auth_time` and makes no new session. An admin bearer is not a console
+//! session: no step-up applies to it, on the console or on the admin API.
+//!
+//! # Revocation
+//!
+//! `POST /admin/console/sessions/revoke` ([`revoke_sessions`], role `admin`, a platform
+//! route) deletes every session of one account from the store, where every node reads them, and
+//! writes an `admin.console.sessions.revoke` record. For a console session it is a step-up
+//! route itself.
 //!
 //! # Where the cookies are read
 //!
@@ -79,7 +105,7 @@ use crate::operators::{AdminIdentity, AdminRole, SsoOperator, MAX_OPERATOR_NAME}
 use crate::routes::admin::{authenticate_bearer, check_role, constant_time_eq};
 use crate::routes::extract::Query;
 use crate::state::AppState;
-use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore};
+use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, StepUp};
 pub use sessions::{SessionStoreError, Sessions};
 
 /// The cookie that binds the browser that started a sign-in to it.
@@ -120,6 +146,37 @@ pub const LOGIN_PATH: &str = "/admin/ui/login";
 pub const CALLBACK_ROUTE: &str = crate::config::CALLBACK_PATH;
 /// See [`LOGIN_PATH`].
 pub const LOGOUT_PATH: &str = "/admin/ui/logout";
+/// See [`LOGIN_PATH`]: where the page starts a step-up.
+pub const STEP_UP_PATH: &str = "/admin/ui/step-up";
+/// The admin route that ends every session of an account.
+pub const REVOKE_PATH: &str = "/admin/console/sessions/revoke";
+/// The query the callback of a step-up sends the browser back to the page with.
+pub const STEP_UP_DONE_QUERY: &str = "step_up=done";
+/// Longest `sub` and `issuer` of a revocation.
+pub const MAX_REVOKE_FIELD: usize = 1024;
+
+/// The routes a console session may use only after a recent sign-in at the provider (see the
+/// module docs), by method and route template: the reloads of policy, the guard (with the
+/// policy reload), operators, agents, keys, TLS and tenants; budget refunds; the audit prune;
+/// revocation of leases by selector (not its `?preview=true` dry run); the dev root mint; and
+/// the revocation of console sessions. Revoking one lease and deciding one approval are not
+/// here: they are routine and defensive (ADR-0039 section 9). Some of these are not mounted on
+/// the console listener today (tenants reload, the audit prune, the root mint); they are
+/// listed so that the rule holds if the console mounts them later. A route under the tenant
+/// prefix `/t/{tenant}` is matched without the prefix.
+pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/admin/policies/reload"),
+    ("POST", "/admin/operators/reload"),
+    ("POST", "/admin/agents/reload"),
+    ("POST", "/admin/keys/reload"),
+    ("POST", "/admin/tls/reload"),
+    ("POST", "/admin/tenants/reload"),
+    ("POST", "/admin/budgets/refund"),
+    ("POST", "/admin/audit/prune"),
+    ("POST", "/admin/leases/revoke"),
+    ("POST", "/admin/root-token"),
+    ("POST", REVOKE_PATH),
+];
 const WHOAMI: &str = "/admin/whoami";
 
 /// The endpoints of the provider's discovery document that sign-in uses.
@@ -236,6 +293,34 @@ impl ConsoleOidc {
     /// The console's origin, from `redirect_uri`.
     pub fn origin(&self) -> &str {
         &self.checked.origin
+    }
+
+    /// The provider's issuer.
+    pub fn issuer(&self) -> &str {
+        &self.section.issuer
+    }
+
+    /// Why a session with `auth_time` and `acr` is not recent enough at `now` for a step-up
+    /// route, or `None` when it is: the fixed reason sent in the `step_up` member.
+    pub fn step_up_reason(
+        &self,
+        auth_time: Option<i64>,
+        acr: Option<&str>,
+        now: i64,
+    ) -> Option<&'static str> {
+        let max_age = i64::try_from(self.section.step_up_max_age_seconds).unwrap_or(i64::MAX);
+        let Some(t) = auth_time else {
+            return Some("auth_time_missing");
+        };
+        if t > now.saturating_add(CLOCK_STEP_SECONDS) || now.saturating_sub(t) > max_age {
+            return Some("auth_time_too_old");
+        }
+        if let Some(want) = &self.section.step_up_acr {
+            if acr != Some(want.as_str()) {
+                return Some("acr_mismatch");
+            }
+        }
+        None
     }
 
     async fn discovery(&self) -> Result<Arc<Discovery>, Refusal> {
@@ -410,6 +495,17 @@ enum Refusal {
     IdpUnavailable,
     /// The session store failed.
     Store,
+    /// A step-up's ID token has no `auth_time`.
+    StepUpAuthTimeMissing,
+    /// A step-up's ID token has an `auth_time` from before the step-up started, or ahead of
+    /// the server's clock.
+    StepUpNotFresh,
+    /// A step-up's ID token has another `acr` than `step_up_acr`.
+    StepUpAcrMismatch,
+    /// A step-up's ID token is another account's than the session's.
+    StepUpSubjectMismatch,
+    /// The session a step-up was for has ended.
+    StepUpSessionGone,
 }
 
 impl Refusal {
@@ -423,6 +519,11 @@ impl Refusal {
             Refusal::SessionsFull => "console_sessions_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
             Refusal::Store => "server_error",
+            Refusal::StepUpAuthTimeMissing => "console_step_up_auth_time_missing",
+            Refusal::StepUpNotFresh => "console_step_up_not_fresh",
+            Refusal::StepUpAcrMismatch => "console_step_up_acr_mismatch",
+            Refusal::StepUpSubjectMismatch => "console_step_up_subject_mismatch",
+            Refusal::StepUpSessionGone => "console_session_invalid",
         }
     }
 
@@ -467,6 +568,36 @@ impl Refusal {
                  admin token",
             ),
             Refusal::Store => ApiError::internal("the console session store failed"),
+            Refusal::StepUpAuthTimeMissing => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_step_up_auth_time_missing",
+                "the identity provider sent no auth_time, so the console cannot tell how \
+                 recent the sign-in is; this action is not available to console sessions with \
+                 this provider: use the CLI with an admin token",
+            ),
+            Refusal::StepUpNotFresh => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_step_up_not_fresh",
+                "the identity provider did not sign you in again (its auth_time is older than \
+                 the step-up); try again",
+            ),
+            Refusal::StepUpAcrMismatch => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_step_up_acr_mismatch",
+                "the identity provider signed you in, but not with the strength this console \
+                 asks for ([admin_ui.oidc] step_up_acr)",
+            ),
+            Refusal::StepUpSubjectMismatch => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_step_up_subject_mismatch",
+                "the identity provider signed in another account than the session's; the \
+                 session was left as it was",
+            ),
+            Refusal::StepUpSessionGone => ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "console_session_invalid",
+                "the session this step-up was for has ended; sign in again",
+            ),
         }
     }
 }
@@ -674,7 +805,7 @@ fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
 }
 
 /// Write an admin record of a sign-in event (tool `tool`) for `actor` on the default
-/// tenant's chain; a failure is logged, the event stands.
+/// tenant's chain; a failure is logged, the event stands. The record's id, when written.
 async fn audit_event(
     state: &Arc<AppState>,
     actor: AdminIdentity,
@@ -682,7 +813,7 @@ async fn audit_event(
     decision: attenuo_core::Decision,
     reason: &'static str,
     arguments: Value,
-) {
+) -> Option<uuid::Uuid> {
     let state = state.clone();
     let now = state.now();
     let done = tokio::task::spawn_blocking(move || {
@@ -701,11 +832,15 @@ async fn audit_event(
     })
     .await;
     match done {
-        Ok(Ok(_)) => {}
+        Ok(Ok(id)) => Some(id),
         Ok(Err(e)) => {
-            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited")
+            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited");
+            None
         }
-        Err(e) => tracing::error!(tool, error = %e, "console sign-in event was not audited"),
+        Err(e) => {
+            tracing::error!(tool, error = %e, "console sign-in event was not audited");
+            None
+        }
     }
 }
 
@@ -722,13 +857,14 @@ pub struct Ctx {
     pub oidc: Arc<ConsoleOidc>,
 }
 
-/// The sign-in routes of the console listener: login, callback and logout.
+/// The sign-in routes of the console listener: login, callback, logout and step-up.
 pub fn routes(ctx: Ctx) -> Router {
     Router::new()
         // Literal paths: the route scans of `cluster` and `forwarded` read them.
         .route("/admin/ui/login", get(login))
         .route("/admin/ui/callback", get(callback))
         .route("/admin/ui/logout", post(logout))
+        .route("/admin/ui/step-up", post(step_up))
         .with_state(ctx)
 }
 
@@ -748,8 +884,32 @@ pub async fn login(State(ctx): State<Ctx>, req: Request) -> Response {
 }
 
 async fn start_login(ctx: &Ctx, client: String) -> Result<Response, Refusal> {
+    let (url, binding) = begin_sign_in(ctx, client, None).await?;
+    let location = HeaderValue::from_str(&url).map_err(|_| Refusal::IdpUnavailable)?;
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, login_cookie(&binding));
+    Ok(resp)
+}
+
+/// Keep a sign-in in progress and build the provider's authorization URL. `step_up` names the
+/// session (the SHA-256 of its id) a step-up is for: the login cookie's value is then the
+/// login secret, a `.` and that digest in base64url, and the store keeps the SHA-256 of the
+/// whole value, so the session cannot be changed after the start; the request asks the
+/// provider for a new sign-in (`prompt=login`, `max_age=0`) and `step_up_acr`. The URL and
+/// the login cookie's value.
+async fn begin_sign_in(
+    ctx: &Ctx,
+    client: String,
+    step_up: Option<[u8; 32]>,
+) -> Result<(String, String), Refusal> {
     let d = ctx.oidc.discovery().await?;
-    let (state, binding) = (b64(&random32()), b64(&random32()));
+    let state = b64(&random32());
+    let binding = match step_up {
+        None => b64(&random32()),
+        Some(session) => format!("{}.{}", b64(&random32()), b64(&session)),
+    };
     let (nonce, verifier) = derived(&binding);
     let now = ctx.state.now().unix_timestamp();
     let displaced = ctx
@@ -776,21 +936,48 @@ async fn start_login(ctx: &Ctx, client: String) -> Result<Response, Refusal> {
     let challenge = b64(&sha256(verifier.as_bytes()));
     let mut url =
         reqwest::Url::parse(&d.authorization_endpoint).map_err(|_| Refusal::IdpUnavailable)?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &ctx.oidc.section.client_id)
-        .append_pair("redirect_uri", &ctx.oidc.section.redirect_uri)
-        .append_pair("scope", &ctx.oidc.section.scopes.join(" "))
-        .append_pair("state", &state)
-        .append_pair("nonce", &nonce)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256");
-    let location = HeaderValue::from_str(url.as_str()).map_err(|_| Refusal::IdpUnavailable)?;
-    let mut resp = StatusCode::SEE_OTHER.into_response();
-    resp.headers_mut().insert(header::LOCATION, location);
-    resp.headers_mut()
-        .append(header::SET_COOKIE, login_cookie(&binding));
-    Ok(resp)
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("response_type", "code")
+            .append_pair("client_id", &ctx.oidc.section.client_id)
+            .append_pair("redirect_uri", &ctx.oidc.section.redirect_uri)
+            .append_pair("scope", &ctx.oidc.section.scopes.join(" "))
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        if step_up.is_some() {
+            q.append_pair("prompt", "login").append_pair("max_age", "0");
+            if let Some(acr) = &ctx.oidc.section.step_up_acr {
+                q.append_pair("acr_values", acr);
+            }
+        }
+    }
+    Ok((url.to_string(), binding))
+}
+
+/// `POST /admin/ui/step-up`: with the session cookie and the CSRF rules of [`console_auth`],
+/// start a step-up of that session (see the module docs). Answers
+/// `{"authorization_url": <url>}` and sets the login cookie; the page navigates to the URL.
+pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let now = ctx.state.now().unix_timestamp();
+    let (_, session, _) = match session_of(&ctx.oidc, request_parts(&req), now).await {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    match begin_sign_in(&ctx, crate::limits::peer_key(peer), Some(session.id_sha256)).await {
+        Ok((url, binding)) => {
+            let mut resp = Json(json!({ "authorization_url": url })).into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, login_cookie(&binding));
+            resp
+        }
+        Err(r) => r.into_api().into_response(),
+    }
 }
 
 /// The query of the provider's redirect to the callback.
@@ -845,6 +1032,11 @@ async fn finish_login(
     let secret = cookie(headers, LOGIN_COOKIE)
         .filter(|v| constant_time_eq(&sha256(v.as_bytes()), &pending.binding_sha256))
         .ok_or(Refusal::StateInvalid)?;
+    // A step-up's cookie names its session after a `.`; the digest just checked covers it.
+    let step_up = match secret.split_once('.') {
+        None => None,
+        Some((_, session)) => Some(cookie_bytes(session).ok_or(Refusal::StateInvalid)?),
+    };
     let (nonce, verifier) = derived(secret);
     if q.iss
         .as_deref()
@@ -906,6 +1098,16 @@ async fn finish_login(
     if !nonce_ok {
         return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
     }
+    if let Some(session) = step_up {
+        return finish_step_up(
+            ctx,
+            session,
+            &verified,
+            pending.created_at,
+            operator.clone(),
+        )
+        .await;
+    }
     let roles = oidc.roles();
     let kept = mapped_claims(&roles, claims);
     let Some(role) = role_of(&roles, &kept) else {
@@ -963,6 +1165,97 @@ async fn finish_login(
         HeaderValue::from_str(&oidc.checked.ui_path).map_err(|_| Refusal::Store)?,
     );
     h.append(header::SET_COOKIE, session_cookie(&b64(&id)));
+    Ok(resp)
+}
+
+/// The rest of a step-up's callback, after the ID token and its `nonce` verified: the ID token
+/// must have an `auth_time` no older than the step-up's start (`started`, with
+/// [`CLOCK_STEP_SECONDS`] of leeway) and not ahead of the server's clock by more, the `acr` of
+/// `step_up_acr` when it is set, and the issuer and `sub` of `session`, whose `auth_time` and
+/// `acr` it then raises. Makes no new session and sets no session cookie: the browser keeps its
+/// own. Every refusal is audited (the provider's signature verified).
+async fn finish_step_up(
+    ctx: &Ctx,
+    session: [u8; 32],
+    verified: &crate::idp::VerifiedAssertion,
+    started: i64,
+    operator: AdminIdentity,
+) -> Result<Response, Refusal> {
+    let refuse = |r: Refusal| {
+        let args = json!({ "issuer": verified.issuer, "sub": verified.subject });
+        let operator = operator.clone();
+        async move {
+            audit_event(
+                &ctx.state,
+                operator,
+                "admin.console.step_up",
+                attenuo_core::Decision::Deny,
+                r.code(),
+                args,
+            )
+            .await;
+            r
+        }
+    };
+    let oidc = &ctx.oidc;
+    let now = ctx.state.now().unix_timestamp();
+    let claims = &verified.claims;
+    let Some(auth_time) = crate::idp::numeric_date(claims, "auth_time") else {
+        return Err(refuse(Refusal::StepUpAuthTimeMissing).await);
+    };
+    if auth_time < started.saturating_sub(CLOCK_STEP_SECONDS)
+        || auth_time > now.saturating_add(CLOCK_STEP_SECONDS)
+    {
+        return Err(refuse(Refusal::StepUpNotFresh).await);
+    }
+    let acr = claims.get("acr").and_then(Value::as_str);
+    if let Some(want) = &oidc.section.step_up_acr {
+        if acr != Some(want.as_str()) {
+            return Err(refuse(Refusal::StepUpAcrMismatch).await);
+        }
+    }
+    let raised = oidc
+        .sessions
+        .step_up(
+            session,
+            verified.issuer.clone(),
+            verified.subject.clone(),
+            auth_time,
+            acr.map(str::to_owned),
+            now,
+        )
+        .await?;
+    match raised {
+        StepUp::Raised => {}
+        StepUp::OtherAccount => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
+        StepUp::Gone => return Err(refuse(Refusal::StepUpSessionGone).await),
+    }
+    tracing::info!(
+        issuer = %verified.issuer,
+        sub = ?verified.subject,
+        auth_time,
+        "console step-up"
+    );
+    audit_event(
+        &ctx.state,
+        operator,
+        "admin.console.step_up",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        json!({
+            "issuer": verified.issuer,
+            "sub": verified.subject,
+            "auth_time": auth_time,
+            "acr": acr,
+        }),
+    )
+    .await;
+    let back = format!("{}?{STEP_UP_DONE_QUERY}", oidc.checked.ui_path);
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    resp.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(&back).map_err(|_| Refusal::Store)?,
+    );
     Ok(resp)
 }
 
@@ -1169,6 +1462,18 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     if let Err(resp) = check_role(&identity, &req) {
         return *resp;
     }
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned());
+    if is_step_up_route(req.method(), route.as_deref(), req.uri().query()) {
+        if let Some(reason) =
+            ctx.oidc
+                .step_up_reason(session.auth_time, session.acr.as_deref(), now)
+        {
+            return step_up_required(&ctx.oidc, reason).into_response();
+        }
+    }
     req.extensions_mut().insert(identity);
     req.extensions_mut().insert(ConsoleAuth::Session {
         csrf: csrf_token_of(&id),
@@ -1176,6 +1481,131 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         acr: session.acr,
     });
     next.run(req).await
+}
+
+/// Whether a request with `method` to the route template `route` and the query `query` is a
+/// step-up route ([`STEP_UP_ROUTES`]). A route under the tenant prefix (`/t/<tenant>`) is
+/// matched without it. `POST /admin/leases/revoke?preview=true`, the dry run, is not one: its
+/// query is read with the parser of the handler, so the two agree, and a query that parser
+/// refuses counts as no dry run. An unknown route (no template) is one (fail closed).
+pub fn is_step_up_route(method: &Method, route: Option<&str>, query: Option<&str>) -> bool {
+    let Some(route) = route else {
+        return true;
+    };
+    let route = route
+        .strip_prefix("/t/")
+        .and_then(|r| r.find('/').map(|i| &r[i..]))
+        .unwrap_or(route);
+    if !STEP_UP_ROUTES
+        .iter()
+        .any(|(m, p)| *m == method.as_str() && *p == route)
+    {
+        return false;
+    }
+    if route == "/admin/leases/revoke" {
+        let preview =
+            Query::<crate::routes::admin::SelectorRevokeQuery>::parse(query.unwrap_or_default())
+                .is_ok_and(|q| q.preview);
+        return !preview;
+    }
+    true
+}
+
+/// `401 step_up_required`, with what the page needs to start a step-up: `step_up: {"start":
+/// "/admin/ui/step-up", "method": "POST", "max_age_seconds": N, "acr": <step_up_acr> | null,
+/// "reason": "auth_time_missing" | "auth_time_too_old" | "acr_mismatch"}`.
+fn step_up_required(oidc: &ConsoleOidc, reason: &'static str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "step_up_required",
+        "this action needs a recent sign-in at the identity provider; sign in again (the \
+         console does it for you) and retry",
+    )
+    .with_member(
+        "step_up",
+        json!({
+            "start": STEP_UP_PATH,
+            "method": "POST",
+            "max_age_seconds": oidc.section.step_up_max_age_seconds,
+            "acr": oidc.section.step_up_acr,
+            "reason": reason,
+        }),
+    )
+}
+
+/// The body of `POST /admin/console/sessions/revoke`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeBody {
+    /// The account's `sub`.
+    sub: String,
+    /// The account's issuer; default the provider's.
+    #[serde(default)]
+    issuer: Option<String>,
+}
+
+/// `POST /admin/console/sessions/revoke` (role `admin`): body `{"sub": "...", "issuer": "..."}`
+/// (`issuer` optional, the provider's by default). Deletes every console session of that
+/// account from the store, so every node refuses them from the next request on, and writes an
+/// `admin.console.sessions.revoke` record on the default tenant's chain. The revocation stands
+/// even when the record cannot be written (undoing it would be the unsafe direction): the
+/// answer's `audit_id` is then `null`. Answers `{"issuer", "sub", "revoked": <live sessions
+/// ended>, "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this
+/// is a step-up route ([`STEP_UP_ROUTES`]).
+///
+/// # Errors
+///
+/// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is not
+/// `{"sub", "issuer"?}` with values of 1 to [`MAX_REVOKE_FIELD`] bytes and no control
+/// character; 500 on a store fault.
+pub async fn revoke_sessions(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(who): axum::Extension<AdminIdentity>,
+    crate::routes::extract::Body(body): crate::routes::extract::Body,
+) -> Result<Json<Value>, ApiError> {
+    let Some(oidc) = state.console_oidc().cloned() else {
+        return Err(ApiError::not_found(
+            "console sign-in is not configured ([admin_ui.oidc])",
+        ));
+    };
+    let body: RevokeBody = crate::routes::parse_json(&body)?;
+    let issuer = body.issuer.unwrap_or_else(|| oidc.issuer().to_owned());
+    for (name, v) in [("sub", &body.sub), ("issuer", &issuer)] {
+        if v.is_empty() || v.len() > MAX_REVOKE_FIELD || v.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                format!("`{name}` must be 1 to {MAX_REVOKE_FIELD} bytes with no control character"),
+            ));
+        }
+    }
+    let now = state.now().unix_timestamp();
+    let revoked = oidc
+        .sessions
+        .revoke_subject(issuer.clone(), body.sub.clone(), now)
+        .await
+        .map_err(|e| Refusal::from(e).into_api())?;
+    tracing::warn!(
+        operator = %who.name,
+        issuer = %issuer,
+        sub = ?body.sub,
+        revoked,
+        "console sessions revoked"
+    );
+    let audit_id = audit_event(
+        &state,
+        who,
+        "admin.console.sessions.revoke",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        json!({ "issuer": issuer, "sub": body.sub, "revoked": revoked }),
+    )
+    .await;
+    Ok(Json(json!({
+        "issuer": issuer,
+        "sub": body.sub,
+        "revoked": revoked,
+        "audit_id": audit_id,
+    })))
 }
 
 #[cfg(test)]

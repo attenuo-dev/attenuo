@@ -2832,6 +2832,30 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.delete_session(id_sha256)
     }
 
+    fn console_step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        issuer: &str,
+        subject: &str,
+        auth_time: i64,
+        acr: Option<&str>,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::StepUp, AuditError> {
+        self.console
+            .step_up_session(id_sha256, issuer, subject, auth_time, acr, limits, now)
+    }
+
+    fn console_revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        self.console.revoke_subject(issuer, subject, limits, now)
+    }
+
     fn console_live_sessions(
         &self,
         limits: &crate::console::ConsoleLimits,

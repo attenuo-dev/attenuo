@@ -743,6 +743,10 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/keys/reload", post(keys::reload_keys))
         .route("/admin/tls/reload", post(tls_reload::reload_tls))
         .route("/admin/cluster", get(cluster_status::cluster_status))
+        .route(
+            "/admin/console/sessions/revoke",
+            post(console_oidc::revoke_sessions),
+        )
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",

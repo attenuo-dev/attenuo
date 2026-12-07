@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore,
-    SessionPut,
+    SessionPut, StepUp,
 };
 
 /// Why a store call did not do what was asked.
@@ -139,6 +139,50 @@ impl Sessions {
     /// [`SessionStoreError::Store`].
     pub async fn delete(&self, id_sha256: [u8; 32]) -> Result<bool, SessionStoreError> {
         self.run(move |s, _| s.console_delete_session(&id_sha256))
+            .await
+    }
+
+    /// A step-up of the session keyed by `id_sha256`, only when it is the account `issuer` and
+    /// `subject` ([`ConsoleSessionStore::console_step_up_session`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionStoreError::Store`].
+    pub async fn step_up(
+        &self,
+        id_sha256: [u8; 32],
+        issuer: String,
+        subject: String,
+        auth_time: i64,
+        acr: Option<String>,
+        now: i64,
+    ) -> Result<StepUp, SessionStoreError> {
+        self.run(move |s, l| {
+            s.console_step_up_session(
+                &id_sha256,
+                &issuer,
+                &subject,
+                auth_time,
+                acr.as_deref(),
+                l,
+                now,
+            )
+        })
+        .await
+    }
+
+    /// Delete every session of the account `issuer` and `subject`; how many were live.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionStoreError::Store`].
+    pub async fn revoke_subject(
+        &self,
+        issuer: String,
+        subject: String,
+        now: i64,
+    ) -> Result<usize, SessionStoreError> {
+        self.run(move |s, l| s.console_revoke_subject(&issuer, &subject, l, now))
             .await
     }
 

@@ -72,7 +72,7 @@ pub use checkpoint::{
 };
 pub use console::{
     ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
-    CONSOLE_PRUNE_BATCH,
+    StepUp, CONSOLE_PRUNE_BATCH,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{

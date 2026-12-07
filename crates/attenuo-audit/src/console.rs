@@ -32,6 +32,14 @@
 //!   [`max_sessions`](ConsoleLimits::max_sessions) (and then changes nothing).
 //! - [`console_touch_session`](ConsoleSessionStore::console_touch_session) deletes a session
 //!   that ended and answers `None`.
+//! - [`console_step_up_session`](ConsoleSessionStore::console_step_up_session) raises the
+//!   `auth_time` of one live session, and only when the issuer and subject given are the
+//!   session's own: the account check and the write are one transaction, so a step-up can
+//!   never raise another account's session.
+//! - [`console_revoke_subject`](ConsoleSessionStore::console_revoke_subject) deletes every
+//!   session of one account in one statement. Every node reads sessions from the store on each
+//!   request (there is no cache), so a revoked session is refused everywhere from the next
+//!   request on.
 //!
 //! **The clock.** A session has ended at `now` when `now` is at or past its absolute end, when
 //! it was last seen [`idle_seconds`](ConsoleLimits::idle_seconds) ago or more, or when it was
@@ -159,6 +167,20 @@ pub enum SessionPut {
     Full,
 }
 
+/// What [`ConsoleSessionStore::console_step_up_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUp {
+    /// The session's `auth_time` is now the step-up's (or was already later), its `acr` the
+    /// step-up's, and it was touched.
+    Raised,
+    /// The session is live but belongs to another account (issuer or subject differ): nothing
+    /// was changed.
+    OtherAccount,
+    /// No live session has that key (unknown, revoked, logged out or ended; an ended one is
+    /// deleted).
+    Gone,
+}
+
 /// What [`ConsoleSessionStore::console_prune`] deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConsolePrune {
@@ -239,6 +261,41 @@ pub trait ConsoleSessionStore: Send + Sync {
     ///
     /// A store fault (see [`ConsoleSessionStore`]).
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError>;
+
+    /// A step-up of the live session keyed by `id_sha256`: when its issuer and subject are
+    /// `issuer` and `subject`, set its `auth_time` to `auth_time` (or keep a later one), its
+    /// `acr` to `acr`, and its `last_seen` to `now`. A session of another account is left as
+    /// it was ([`StepUp::OtherAccount`]); a session that ended is deleted ([`StepUp::Gone`]).
+    /// The check and the write are one transaction.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    #[allow(clippy::too_many_arguments)]
+    fn console_step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        issuer: &str,
+        subject: &str,
+        auth_time: i64,
+        acr: Option<&str>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<StepUp, AuditError>;
+
+    /// Delete every session of the account `issuer` and `subject`, ended or not; how many of
+    /// them were live at `now`.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    fn console_revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError>;
 
     /// How many sessions are live at `now`.
     ///
@@ -416,6 +473,53 @@ impl MemoryConsole {
 
     pub(crate) fn delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
         Ok(self.inner.lock()?.sessions.remove(id_sha256).is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        issuer: &str,
+        subject: &str,
+        auth_time: i64,
+        acr: Option<&str>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<StepUp, AuditError> {
+        let mut inner = self.inner.lock()?;
+        let Some(s) = inner.sessions.get_mut(id_sha256) else {
+            return Ok(StepUp::Gone);
+        };
+        if limits.session_ended(s, now) {
+            inner.sessions.remove(id_sha256);
+            return Ok(StepUp::Gone);
+        }
+        if s.issuer != issuer || s.subject != subject {
+            return Ok(StepUp::OtherAccount);
+        }
+        s.auth_time = Some(s.auth_time.map_or(auth_time, |t| t.max(auth_time)));
+        s.acr = acr.map(str::to_owned);
+        s.last_seen = now;
+        Ok(StepUp::Raised)
+    }
+
+    pub(crate) fn revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        let mut inner = self.inner.lock()?;
+        let mut live = 0;
+        inner.sessions.retain(|_, s| {
+            let mine = s.issuer == issuer && s.subject == subject;
+            if mine && !limits.session_ended(s, now) {
+                live += 1;
+            }
+            !mine
+        });
+        Ok(live)
     }
 
     pub(crate) fn live_sessions(

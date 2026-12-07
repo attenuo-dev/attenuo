@@ -774,6 +774,8 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_create_session", Write),
         ("ConsoleSessionStore", "console_touch_session", Write),
         ("ConsoleSessionStore", "console_delete_session", Write),
+        ("ConsoleSessionStore", "console_step_up_session", Write),
+        ("ConsoleSessionStore", "console_revoke_subject", Write),
         ("ConsoleSessionStore", "console_live_sessions", Read),
         ("ConsoleSessionStore", "console_prune", Write),
         ("PendingRecords", "revoke_recorded", Write),
@@ -1247,6 +1249,18 @@ fn call(
         }
         ("ConsoleSessionStore", "console_delete_session") => {
             unit(s.console_delete_session(&[1; 32]))
+        }
+        ("ConsoleSessionStore", "console_step_up_session") => unit(s.console_step_up_session(
+            &[1; 32],
+            "https://idp.example",
+            "alice",
+            1,
+            None,
+            &CONSOLE_LIMITS,
+            1,
+        )),
+        ("ConsoleSessionStore", "console_revoke_subject") => {
+            unit(s.console_revoke_subject("https://idp.example", "alice", &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_live_sessions") => {
             unit(s.console_live_sessions(&CONSOLE_LIMITS, 1))

@@ -9,7 +9,7 @@ use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
     claims_from_text, claims_text, digest32, ConsoleLimits, ConsoleLogin, ConsolePrune,
-    ConsoleSession, ConsoleSessionStore, SessionPut,
+    ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
 };
 use crate::error::AuditError;
 
@@ -298,6 +298,75 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             params![id_sha256.as_slice()],
         )?;
         Ok(n > 0)
+    }
+
+    fn console_step_up_session(
+        &self,
+        id_sha256: &[u8; 32],
+        issuer: &str,
+        subject: &str,
+        auth_time: i64,
+        acr: Option<&str>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<StepUp, AuditError> {
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found = tx
+            .query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
+                params![id_sha256.as_slice()],
+                |r| Ok(session_row(r)),
+            )
+            .optional()?
+            .transpose()?;
+        let Some(s) = found else {
+            return Ok(StepUp::Gone);
+        };
+        if limits.session_ended(&s, now) {
+            tx.execute(
+                "DELETE FROM console_sessions WHERE id_sha256 = ?1",
+                params![id_sha256.as_slice()],
+            )?;
+            tx.commit()?;
+            return Ok(StepUp::Gone);
+        }
+        if s.issuer != issuer || s.subject != subject {
+            return Ok(StepUp::OtherAccount);
+        }
+        tx.execute(
+            "UPDATE console_sessions SET auth_time = max(coalesce(auth_time, ?2), ?2), \
+             acr = ?3, last_seen = ?4 WHERE id_sha256 = ?1",
+            params![id_sha256.as_slice(), auth_time, acr, now],
+        )?;
+        tx.commit()?;
+        Ok(StepUp::Raised)
+    }
+
+    fn console_revoke_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        let (idle, step) = limits.cutoffs(now);
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live = count(
+            &tx,
+            "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2 \
+             AND expires_at > ?3 AND last_seen > ?4 AND last_seen <= ?5",
+            params![issuer, subject, now, idle, step],
+        )?;
+        tx.execute(
+            "DELETE FROM console_sessions WHERE issuer = ?1 AND subject = ?2",
+            params![issuer, subject],
+        )?;
+        tx.commit()?;
+        Ok(usize::try_from(live).unwrap_or(0))
     }
 
     fn console_live_sessions(&self, limits: &ConsoleLimits, now: i64) -> Result<usize, AuditError> {

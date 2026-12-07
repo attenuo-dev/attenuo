@@ -110,7 +110,25 @@ Restart the server. It logs a warning that console sign-in is experimental. The 
 
 Edit `[[admin_ui.oidc.roles]]` in the config file and run `attenuo admin operator reload` (or press the operators reload on the Reload screen). The answer says `console_roles: changed`. From each session's next request on, its role is worked out again: a lower role applies at once, and a session that matches no entry any more ends. Only the role entries are reloaded; any other change to `[admin_ui.oidc]`, and turning sign-in on or off, needs a restart (the answer says `restart_needed` when the file has no `[admin_ui.oidc]`).
 
-To remove one person at once, remove them from the group at the provider, then end their session by reloading a mapping that no longer matches them, or wait for the idle time. A session is not checked against the provider again after the sign-in.
+To remove one person at once, remove them from the group at the provider, then end every session they have:
+
+```sh
+curl -sS -X POST "$ATTENUO_SERVER/admin/console/sessions/revoke" \
+  -H "Authorization: Bearer $ATTENUO_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sub": "<their sub at the provider>"}'
+```
+
+The answer counts the sessions it ended (`revoked`), and the audit log has an `admin.console.sessions.revoke` record. Sessions are in the database, so this ends them on every node. It needs the `admin` role. From the console with a session it also needs a recent sign-in (below). Reloading a mapping that no longer matches them ends their sessions too. A session is not checked against the provider again after the sign-in.
+
+### Step-up: a recent sign-in for risky actions
+
+Some actions need a sign-in at the provider that is at most `step_up_max_age_seconds` old (default 300): the reloads (policies, operators, agents, keys, TLS, tenants), budget refunds, the audit prune, revoking leases by user, chain or session, and revoking console sessions. The full list is in the [HTTP API reference](../reference/http-api.md#step-up). Revoking one lease and deciding one approval do not need one.
+
+Right after you sign in you can do them at once. Later, the console sends you to the provider to sign in again when you press one of them: the provider asks for your password (and second factor) again, sends you back, and the console does the action once more by itself and says so in the status line. If you sign in there as another account, or the provider does not really sign you in again, the step-up is refused and your session stays as it was.
+
+- `step_up_acr = "<value>"` also asks the provider for that `acr` (a stronger sign-in, say with a hardware key) and refuses a step-up that comes back without it.
+- The provider must send `auth_time` in its ID tokens. One that does not cannot do step-up: these actions are then refused to every console session. Use the CLI with an admin token for them; check with a test sign-in, as `GET /admin/whoami` shows `sso.auth_time`.
+- An admin token (the CLI, or the console's token form) never needs a step-up.
 
 ### Break-glass token login
 

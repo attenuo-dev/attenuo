@@ -7,6 +7,13 @@
 //! callbacks with one `state` (exactly one has it), creates of one account at once (never more
 //! than its cap, never past the total), a touch racing a delete (gone once both returned).
 //!
+//! Step-up (plan PR 15): a step-up raises `auth_time` (never lowers it) and sets `acr` only on
+//! a live session of the same issuer and subject; another account's session, an unknown one
+//! and an ended one are left as they were (an ended one deleted). Revocation deletes every
+//! session of one account, ended ones too, counts the live ones, and leaves every other
+//! account's sessions (the same subject at another issuer included); a step-up racing a
+//! revocation leaves no session.
+//!
 //! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
 //! second run for another tenant.
 
@@ -14,6 +21,7 @@ use std::sync::Barrier;
 
 use attenuo_audit::{
     ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
+    StepUp,
 };
 use serde_json::{json, Map};
 
@@ -574,5 +582,217 @@ pub fn a_touch_racing_a_delete_leaves_no_session(f: &dyn Factory) {
             f.name()
         );
         assert!(!s(&b).console_delete_session(&id).unwrap());
+    }
+}
+
+const ISSUER: &str = "https://idp.example";
+
+/// The session `n` as the store has it now (touching it at `now`).
+fn read(db: &Db, n: u32, now: i64) -> Option<ConsoleSession> {
+    s(db)
+        .console_touch_session(&key(0x5e, n), &LIMITS, now)
+        .unwrap()
+}
+
+pub fn a_step_up_raises_only_its_own_accounts_session(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let up = |n: u32, issuer: &str, subject: &str, at: i64, acr: Option<&str>, now: i64| {
+        s(&db)
+            .console_step_up_session(&key(0x5e, n), issuer, subject, at, acr, &LIMITS, now)
+            .unwrap()
+    };
+    s(&db)
+        .console_create_session(&session(1, "alice", NOW), &LIMITS, NOW)
+        .unwrap();
+    s(&db)
+        .console_create_session(&session(2, "bob", NOW), &LIMITS, NOW)
+        .unwrap();
+    // Another account, by subject or by issuer: nothing changes.
+    assert_eq!(
+        up(
+            1,
+            ISSUER,
+            "bob",
+            NOW + 100,
+            Some("urn:test:other"),
+            NOW + 100
+        ),
+        StepUp::OtherAccount,
+        "{name}"
+    );
+    assert_eq!(
+        up(
+            1,
+            "https://other.example",
+            "alice",
+            NOW + 100,
+            None,
+            NOW + 100
+        ),
+        StepUp::OtherAccount,
+        "{name}"
+    );
+    let a = read(&db, 1, NOW + 30).unwrap();
+    assert_eq!(
+        a.auth_time,
+        Some(NOW - 5),
+        "{name}: another account raised it"
+    );
+    assert_eq!(a.acr.as_deref(), Some("urn:test:mfa"), "{name}");
+    assert_eq!(a.last_seen, NOW, "{name}: touched by another account");
+    // Its own account: raised, `acr` set, touched; bob's session is untouched.
+    assert_eq!(
+        up(
+            1,
+            ISSUER,
+            "alice",
+            NOW + 100,
+            Some("urn:test:phr"),
+            NOW + 120
+        ),
+        StepUp::Raised,
+        "{name}"
+    );
+    let a = read(&db, 1, NOW + 121).unwrap();
+    assert_eq!(a.auth_time, Some(NOW + 100), "{name}");
+    assert_eq!(a.acr.as_deref(), Some("urn:test:phr"), "{name}");
+    assert_eq!(a.last_seen, NOW + 120, "{name}");
+    let b = read(&db, 2, NOW + 121).unwrap();
+    assert_eq!(b.auth_time, Some(NOW - 5), "{name}: bob's session changed");
+    // Never lowered; `acr` follows the latest step-up (here none).
+    assert_eq!(
+        up(1, ISSUER, "alice", NOW + 50, None, NOW + 130),
+        StepUp::Raised,
+        "{name}"
+    );
+    let a = read(&db, 1, NOW + 131).unwrap();
+    assert_eq!(a.auth_time, Some(NOW + 100), "{name}: lowered");
+    assert_eq!(a.acr, None, "{name}");
+    // A session with no `auth_time` gets one.
+    let mut c = session(3, "carol", NOW);
+    c.auth_time = None;
+    c.acr = None;
+    s(&db).console_create_session(&c, &LIMITS, NOW).unwrap();
+    assert_eq!(
+        up(3, ISSUER, "carol", NOW + 10, None, NOW + 10),
+        StepUp::Raised,
+        "{name}"
+    );
+    assert_eq!(read(&db, 3, NOW + 11).unwrap().auth_time, Some(NOW + 10));
+    // Unknown, and ended (idle): gone, and the ended one deleted.
+    assert_eq!(
+        up(99, ISSUER, "alice", NOW, None, NOW),
+        StepUp::Gone,
+        "{name}"
+    );
+    let idle = NOW + 131 + LIMITS.idle_seconds;
+    assert_eq!(
+        up(1, ISSUER, "alice", idle, None, idle),
+        StepUp::Gone,
+        "{name}: an ended session was raised"
+    );
+    assert!(
+        !s(&db).console_delete_session(&key(0x5e, 1)).unwrap(),
+        "{name}: the ended session is still stored"
+    );
+}
+
+pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    for n in 1..=3 {
+        s(&db)
+            .console_create_session(&session(n, "alice", NOW + i64::from(n)), &LIMITS, NOW + 3)
+            .unwrap();
+    }
+    s(&db)
+        .console_create_session(&session(4, "bob", NOW), &LIMITS, NOW + 3)
+        .unwrap();
+    // The same subject at another issuer is another account.
+    let mut other = session(5, "alice", NOW);
+    other.issuer = "https://other.example".into();
+    s(&db)
+        .console_create_session(&other, &LIMITS, NOW + 3)
+        .unwrap();
+    // Every session but alice's first is used later, so that one has ended (idle) when the
+    // revocation comes, but is still stored.
+    for n in [2, 3, 4, 5] {
+        assert!(read(&db, n, NOW + 100).is_some(), "{name}: {n}");
+    }
+    let later = NOW + LIMITS.idle_seconds + 50;
+    assert_eq!(
+        s(&db)
+            .console_revoke_subject(ISSUER, "alice", &LIMITS, later)
+            .unwrap(),
+        2,
+        "{name}: the live sessions ended"
+    );
+    for n in 1..=3 {
+        assert!(
+            !s(&db).console_delete_session(&key(0x5e, n)).unwrap(),
+            "{name}: alice's session {n} is still stored"
+        );
+    }
+    assert!(
+        read(&db, 4, later + 1).is_some(),
+        "{name}: bob's session ended"
+    );
+    assert!(
+        read(&db, 5, later + 1).is_some(),
+        "{name}: the other issuer's alice ended"
+    );
+    assert_eq!(
+        s(&db)
+            .console_revoke_subject(ISSUER, "alice", &LIMITS, later)
+            .unwrap(),
+        0,
+        "{name}: nothing left"
+    );
+    assert_eq!(
+        s(&db).console_live_sessions(&LIMITS, later + 1).unwrap(),
+        2,
+        "{name}"
+    );
+}
+
+pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
+    let a = f.open();
+    let b = other_handle(f, &a);
+    for round in 0..20u32 {
+        let id = key(0x5e, round);
+        s(&a)
+            .console_create_session(&session(round, "alice", NOW), &LIMITS, NOW)
+            .unwrap();
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                s(&a)
+                    .console_step_up_session(
+                        &id,
+                        ISSUER,
+                        "alice",
+                        NOW + 60,
+                        None,
+                        &LIMITS,
+                        NOW + 60,
+                    )
+                    .unwrap()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                s(&b)
+                    .console_revoke_subject(ISSUER, "alice", &LIMITS, NOW + 60)
+                    .unwrap()
+            });
+            let (_, revoked) = (x.join().unwrap(), y.join().unwrap());
+            assert_eq!(revoked, 1, "{} round {round}", f.name());
+        });
+        assert!(
+            read(&a, round, NOW + 61).is_none(),
+            "{} round {round}: a session outlived its revocation",
+            f.name()
+        );
     }
 }
