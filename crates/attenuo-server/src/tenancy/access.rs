@@ -26,8 +26,9 @@
 //! records cannot both be written is not granted (`admin_action_not_audited`). When the
 //! tenant's record was written and the platform's was not, a `deny` with the same tool and the
 //! reason `admin_action_not_audited` follows in the tenant's chain; when both were written and
-//! the grant itself is refused (the node lost its term, or a tenants reload changed, disabled
-//! or removed the tenant after it was checked), a `deny` follows in both chains. So
+//! the grant itself is refused (the node lost its term, a tenants reload changed, disabled
+//! or removed the tenant after it was checked, or an operators reload removed or demoted the
+//! credential that asked), a `deny` follows in both chains. So
 //! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
 //! be written is logged.
 //!
@@ -153,7 +154,9 @@ fn tenant_of(state: &AppState, segment: &str) -> Result<(TenantId, u64), ApiErro
 /// wrote the records, only while the tenant is served, and only when the tenant's grants were
 /// not ended since the access checked it (`mark`): a tenants reload that loaded the tenant
 /// with other files, disabled or removed it meanwhile is `404 tenant_unknown` and grants
-/// nothing. A reload of the tenant's policies ends no grant, so it stops no access either.
+/// nothing. Only while the credential that asked still holds role `admin` with a platform
+/// scope in the operators in force: an operators reload that removed or demoted it meanwhile
+/// is `403 admin_role_insufficient` and grants nothing. A reload of the tenant's policies ends no grant, so it stops no access either.
 /// The tenants reload swaps the tenants and ends their grants under `change_memory` too, so
 /// none falls between this check and the grant.
 fn grant(
@@ -182,21 +185,57 @@ fn grant(
     }
     let granted = s.leadership.change_memory(|_| {
         if !tenant.is_default() && s.tenants().routable(tenant).is_none() {
-            return None;
+            return Granted::TenantChanged;
+        }
+        // An operators reload swaps the credentials and ends the grants of the ones that no
+        // longer hold `admin` on the platform under `change_memory` too: a credential it
+        // removed or demoted after the access was checked is granted nothing.
+        if let Some(credential) = &who.credential {
+            if !s
+                .admin_credentials
+                .snapshot()
+                .holds_platform_admin(credential, &who.subject())
+            {
+                return Granted::CredentialChanged;
+            }
         }
         // The term served now is the request's: `change_memory` checked it.
         let term = s.leadership.serving();
-        s.admin_access
+        match s
+            .admin_access
             .grant_unless_ended(who, tenant, mark, until, now, term)
+        {
+            Some(true) => Granted::Yes,
+            None => Granted::TenantChanged,
+            Some(false) => Granted::NoCredential,
+        }
     })?;
     match granted {
-        Some(true) => Ok(()),
-        None => Err(crate::tenancy::routes::tenant_unknown()),
+        Granted::Yes => Ok(()),
+        Granted::TenantChanged => Err(crate::tenancy::routes::tenant_unknown()),
+        Granted::CredentialChanged => Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "admin_role_insufficient",
+            "an operators reload removed this credential, or took away its role `admin` or its \
+             platform scope, after the access was checked; no access was granted",
+        )),
         // Not expected: `require_admin` gives every bearer its credential.
-        Some(false) => Err(ApiError::internal(
+        Granted::NoCredential => Err(ApiError::internal(
             "a platform access asked by an identity with no credential",
         )),
     }
+}
+
+/// What [`grant`] found under `change_memory`.
+enum Granted {
+    Yes,
+    /// A tenants reload changed, disabled or removed the tenant since the access checked it.
+    TenantChanged,
+    /// An operators reload removed the credential, or took away its role `admin` or its
+    /// platform scope, since the access checked it.
+    CredentialChanged,
+    /// The identity has no credential.
+    NoCredential,
 }
 
 /// `POST /admin/tenants/{tenant}/access` with `{"reason": "..."}` (role `admin`, a platform
@@ -210,7 +249,8 @@ fn grant(
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
 /// tenants reload changed, disabled or removed before the grant (its records are followed by a
-/// `deny` in both chains); `400 invalid_request`
+/// `deny` in both chains); `403 admin_role_insufficient` when an operators reload removed or
+/// demoted the credential before the grant (the same follow-ups); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written. None of them
 /// grants anything.

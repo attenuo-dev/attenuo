@@ -1398,6 +1398,103 @@ async fn a_grant_ends_when_an_operators_reload_changes_its_admin() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
+/// An operators reload between an access's check and its grant that demotes the credential
+/// that asked, or removes it, leaves no grant: the access answers `403
+/// admin_role_insufficient`, and its `allow` in each chain is followed by a `deny`. A reload
+/// that keeps the credential as it was stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_access_whose_credential_is_demoted_or_removed_before_its_grant_grants_nothing() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = fixture_operators();
+    let path = operators_file(dir.path(), &ops);
+    let mut config = f.config.clone();
+    config.admin.operators =
+        crate::operators::operators_from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let f = Fixture { config, ..f };
+    let (app, state) = f.server_with_config_file(&path);
+    let beta = tenant(&state, "beta").await;
+    let default = tenant(&state, "default").await;
+    let tool = crate::tenancy::access::TOOL;
+    let token = platform_op("admin");
+    let decisions = |t: &TenantState| -> Vec<(attenuo_core::Decision, String)> {
+        records_of(t, tool)
+            .iter()
+            .map(|r| (r.decision.clone(), r.reason.clone()))
+            .collect()
+    };
+    let allow = (
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION.to_owned(),
+    );
+    let deny = (
+        attenuo_core::Decision::Deny,
+        "admin_action_not_audited".to_owned(),
+    );
+    let answers = Arc::new(std::sync::Mutex::new(None));
+    // Write `operators` and reload them from the hook.
+    let install = |operators: Vec<(&'static str, String, &'static str)>| {
+        let reloader = app.clone();
+        let seen = Arc::clone(&answers);
+        let dir = dir.path().to_owned();
+        let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+            assert_eq!(name, "beta");
+            operators_file(&dir, &operators);
+            let answer = tokio::runtime::Handle::current().block_on(post(
+                &reloader,
+                "/admin/operators/reload",
+                &legacy(),
+                json!({}),
+            ));
+            *seen.lock().unwrap() = Some(answer);
+        });
+        *state.tenancy().unwrap().before_access_grant.lock().unwrap() = Some(hook);
+    };
+    let mut expected = Vec::new();
+
+    // The same operators in between: the access is granted.
+    install(ops.clone());
+    let (status, body) = access(&app, "beta", &token).await;
+    let (reload_status, reload) = answers.lock().unwrap().take().unwrap();
+    assert_eq!(reload_status, StatusCode::OK, "{reload}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    expected.push(allow.clone());
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    state.admin_access.retain(|_, _| false);
+
+    // Demoted to `operator`, then removed, in between: no grant.
+    let mut demoted = ops.clone();
+    demoted[1].2 = "operator";
+    let mut removed = ops.clone();
+    removed.remove(1);
+    for (what, operators) in [("demoted", demoted), ("removed", removed)] {
+        install(operators);
+        let (status, body) = access(&app, "beta", &token).await;
+        let (reload_status, reload) = answers.lock().unwrap().take().unwrap();
+        assert_eq!(reload_status, StatusCode::OK, "{what}: {reload}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+        assert_eq!(body["code"], "admin_role_insufficient", "{what}: {body}");
+        expected.extend([allow.clone(), deny.clone()]);
+        for (chain, t) in [("beta", &beta), ("default", &default)] {
+            assert_eq!(decisions(t), expected, "{what}: {chain}");
+        }
+        assert!(state.admin_access.is_empty(), "{what}");
+        // Back as it was, for the next round and the control.
+        operators_file(dir.path(), &ops);
+        let (status, body) = post(&app, "/admin/operators/reload", &legacy(), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = get(&app, "/t/beta/admin/audit", &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+    }
+    // The control: nothing in between.
+    *state.tenancy().unwrap().before_access_grant.lock().unwrap() = None;
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// A grant is live in the term it was made in only: once the node served another term, it
 /// is gone, though its hour is not over.
 #[tokio::test]
