@@ -474,8 +474,9 @@ fn new_key() -> attenuo_token::Issuer {
 
 /// On a leader on Postgres, a tenant's keys reload that drops a key is applied only with its
 /// record, as the default tenant's is: when the record cannot be written it is refused and
-/// nothing changes. One that drops no key is applied without its record, as everywhere. A key
-/// the store's chain trusts is refused to a tenant (`tenant_key_shared`).
+/// nothing changes. One that drops no key, sent without a flag, is applied without its
+/// record; one sent with a drop flag needs its record whatever it drops. A key the store's
+/// chain trusts is refused to a tenant (`tenant_key_shared`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_keys_reload_that_drops_a_key_needs_its_record_on_postgres() {
     let Some(db) =
@@ -505,11 +506,16 @@ async fn a_tenant_keys_reload_that_drops_a_key_needs_its_record_on_postgres() {
     assert_eq!(e.stable_code(), "admin_action_not_audited", "{e:?}");
     assert_eq!(signing_kid(&a, "acme"), k0);
 
-    // Adding a key drops none: applied, unrecorded.
+    // Adding a key drops none: sent with a drop flag, it needs its record all the same;
+    // sent without one, it is applied, unrecorded.
     std::fs::write(&signing, &old_pem).unwrap();
     std::fs::create_dir_all(&prev).unwrap();
     std::fs::write(prev.join("1.pem"), k1.private_key_pem()).unwrap();
-    let answer = reload_in_term(&a, "acme", drop_both()).await.unwrap();
+    let e = reload_in_term(&a, "acme", drop_both()).await.unwrap_err();
+    assert_eq!(e.stable_code(), "admin_action_not_audited", "{e:?}");
+    let answer = reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
     assert_eq!(answer["audit_id"], Value::Null, "{answer}");
     assert_eq!(answer["added"], json!([k1.key_id()]), "{answer}");
     unrefuse(&db, "tenant_audit");
