@@ -130,6 +130,67 @@ impl Fixture {
         Self { _tmp: tmp, config }
     }
 
+    /// The tenants directory.
+    fn tenants(&self) -> std::path::PathBuf {
+        self.config
+            .tenancy
+            .as_ref()
+            .unwrap()
+            .directory
+            .clone()
+            .unwrap()
+    }
+
+    /// `name`'s `tenant.toml`.
+    fn tenant_file(&self, name: &str) -> std::path::PathBuf {
+        self.tenants()
+            .join(name)
+            .join(crate::tenancy::spec::TENANT_FILE)
+    }
+
+    /// A tenant `name` with its policies and agents, and `extra` at the end of its file.
+    fn add_tenant(&self, name: &str, extra: &str) {
+        let dir = self.tenants().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("policies.cedar"), policy(name)).unwrap();
+        std::fs::write(
+            self.tenant_file(name),
+            format!("{}{extra}", sections(name, "policies.cedar", false)),
+        )
+        .unwrap();
+    }
+
+    /// Add `extra` at the end of `name`'s `tenant.toml`.
+    fn append(&self, name: &str, extra: &str) {
+        let file = self.tenant_file(name);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{text}{extra}")).unwrap();
+    }
+
+    /// [`Fixture::server`] with the platform config file at `path`, for the operators reload.
+    fn server_with_config_file(&self, path: &std::path::Path) -> (axum::Router, Arc<AppState>) {
+        let mut state = AppState::from_config_with_tenancy_for_tests(&self.config).unwrap();
+        state.config_path = Some(path.to_owned());
+        let state = Arc::new(state);
+        (self.router(&state), state)
+    }
+
+    /// [`Fixture::server`] on a node whose leadership the test sets, leading at epoch 1.
+    fn led_server(&self) -> (axum::Router, Arc<AppState>) {
+        let mut base = self.config.clone();
+        base.tenancy = None;
+        let state = AppState::from_config_with_leadership(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(Some(1)),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&self.config)
+        .unwrap();
+        let state = Arc::new(state);
+        (self.router(&state), state)
+    }
+
     fn router(&self, state: &Arc<AppState>) -> axum::Router {
         let mut plain = self.config.clone();
         plain.tenancy = None;
@@ -199,6 +260,38 @@ async fn access(app: &axum::Router, tenant: &str, token: &str) -> (StatusCode, V
         json!({"reason": "support case 12"}),
     )
     .await
+}
+
+/// An `[[operators]]` entry of role `admin` named `name` whose token is `token`.
+fn operator_entry(name: &str, token: &str) -> String {
+    format!(
+        "[[operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",
+        sha256_hex(token)
+    )
+}
+
+/// A platform config file holding `[[admin.operators]]`: `operators`, as `(name, token, role)`,
+/// each with the platform's scope.
+fn operators_file(dir: &std::path::Path, operators: &[(&str, String, &str)]) -> std::path::PathBuf {
+    let path = dir.join("attenuo.toml");
+    let mut text = String::new();
+    for (name, token, role) in operators {
+        text.push_str(&format!(
+            "[[admin.operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"{role}\"\n\
+             scope = \"platform\"\n",
+            sha256_hex(token)
+        ));
+    }
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// The fixture's platform operators, as [`operators_file`] takes them.
+fn fixture_operators() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        ("platform-viewer", platform_op("viewer"), "viewer"),
+        ("platform-admin", platform_op("admin"), "admin"),
+    ]
 }
 
 async fn tenant(state: &Arc<AppState>, name: &str) -> Arc<TenantState> {
@@ -709,23 +802,29 @@ async fn an_access_whose_platform_record_fails_grants_nothing() {
 }
 
 /// An out-of-scope answer on a tenant's admin path is the unknown tenant's, headers included,
-/// so neither the status, the body nor a header tells whether the tenant exists.
+/// so neither the status, the body nor a header tells whether the tenant exists: on a read
+/// route and on a write route.
 #[tokio::test]
 async fn an_out_of_scope_answer_is_the_unknown_tenants_whole_answer() {
     let f = Fixture::new();
     let (app, state) = f.server();
     tenant(&state, "beta").await;
-    let answer = |path: &'static str| {
+    let answer = |method: &'static str, path: &'static str| {
         let app = app.clone();
         async move {
             let req = Request::builder()
-                .method("GET")
+                .method(method)
                 .uri(path)
                 .header(
                     "authorization",
                     format!("Bearer {}", tenant_op("alpha", "admin")),
                 )
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                .body(if method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from("{}")
+                })
                 .unwrap();
             let res = app.oneshot(req).await.unwrap();
             let status = res.status();
@@ -741,8 +840,560 @@ async fn an_out_of_scope_answer_is_the_unknown_tenants_whole_answer() {
             (status, headers, body)
         }
     };
-    let unknown = answer("/t/nobody/admin/audit").await;
-    let out_of_scope = answer("/t/beta/admin/audit").await;
+    let unknown = answer("GET", "/t/nobody/admin/audit").await;
+    let out_of_scope = answer("GET", "/t/beta/admin/audit").await;
     assert_eq!(unknown.0, StatusCode::NOT_FOUND);
     assert_eq!(unknown, out_of_scope);
+    let unknown = answer("POST", "/t/nobody/admin/policies/reload").await;
+    let out_of_scope = answer("POST", "/t/beta/admin/policies/reload").await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert_eq!(unknown, out_of_scope);
+    // Nothing was done in beta.
+    let beta = tenant(&state, "beta").await;
+    assert!(records_of(&beta, crate::tenancy::policy_reload::TOOL).is_empty());
+}
+
+/// Assert that `reason` names why and never shows a token or its digest.
+fn refused_for(reason: &str, why: &str, tokens: &[String]) {
+    assert!(reason.contains(why), "{reason}");
+    for t in tokens {
+        assert!(!reason.contains(t.as_str()), "{reason}");
+        assert!(!reason.contains(&sha256_hex(t)), "{reason}");
+    }
+}
+
+/// At start, a tenant whose operator has the token of `[admin] token`, of a platform operator
+/// or of another tenant's operator is refused (two tenants that share one are both refused,
+/// neither held it before); `[admin] token` and the platform operators keep working, and the
+/// other tenants load.
+#[tokio::test]
+async fn a_tenant_operator_with_a_taken_token_is_refused_at_start() {
+    let f = Fixture::new();
+    f.add_tenant("gamma", &operator_entry("thief", &legacy()));
+    f.add_tenant("delta", &operator_entry("thief", &platform_op("admin")));
+    f.add_tenant("eps", &operator_entry("twin", &secret("twin")));
+    f.add_tenant("zeta", &operator_entry("twin", &secret("twin")));
+    let (app, state) = f.server();
+    let tokens = [legacy(), platform_op("admin"), secret("twin")];
+    let others = state.tenants().others();
+    for (name, why) in [
+        (
+            "gamma",
+            "[[operators]] `thief` has the token of a platform credential",
+        ),
+        (
+            "delta",
+            "[[operators]] `thief` has the token of a platform credential",
+        ),
+        (
+            "eps",
+            "[[operators]] `twin` has the token of another tenant's operator",
+        ),
+        (
+            "zeta",
+            "[[operators]] `twin` has the token of another tenant's operator",
+        ),
+    ] {
+        let entry = &others.entries[name];
+        assert!(entry.spec.is_none(), "{name}");
+        refused_for(entry.last_error.as_deref().unwrap(), why, &tokens);
+    }
+    // Break-glass and the platform's operators.
+    let (status, body) = get(&app, "/admin/audit", &legacy()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/admin/whoami", &legacy()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "admin");
+    let (status, body) = get(&app, "/admin/whoami", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "platform-admin");
+    let (status, _) = get(&app, "/admin/whoami", &secret("twin")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The tenants that share nothing load.
+    let (status, body) = get(&app, "/t/alpha/admin/whoami", &tenant_op("alpha", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// At a tenants reload, a tenant that now names a token another credential holds is refused
+/// and keeps what it had: the tenant that held the token keeps it, `[admin] token` and the
+/// platform operators keep theirs, and the answer shows no token or digest. Once the entry is
+/// gone, the tenant loads.
+#[tokio::test]
+async fn a_tenants_reload_refuses_a_tenant_operator_with_a_taken_token() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    // Built before their files change on disk, as a tenant that serves is.
+    tenant(&state, "alpha").await;
+    tenant(&state, "beta").await;
+    let tokens = [legacy(), platform_op("admin"), tenant_op("alpha", "admin")];
+    // Beta names alpha's admin token: alpha held it, so beta is refused.
+    let beta_before = std::fs::read_to_string(f.tenant_file("beta")).unwrap();
+    f.append(
+        "beta",
+        &operator_entry("copy", &tenant_op("alpha", "admin")),
+    );
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
+    let refused = &body["changes"]["refused"];
+    assert_eq!(refused.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(refused[0]["name"], "beta");
+    assert_eq!(refused[0]["kept_previous"], true);
+    refused_for(
+        refused[0]["reason"].as_str().unwrap(),
+        "[[operators]] `copy` has the token of another tenant's operator",
+        &tokens,
+    );
+    for t in &tokens {
+        assert!(!body.to_string().contains(&sha256_hex(t)));
+    }
+    let (status, body) = get(&app, "/t/alpha/admin/whoami", &tenant_op("alpha", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["tenant"], "alpha");
+    let (status, body) = get(&app, "/t/beta/admin/whoami", &tenant_op("beta", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Alpha names `[admin] token`, then a platform operator's: refused, keeps what it had.
+    std::fs::write(f.tenant_file("beta"), &beta_before).unwrap();
+    for (taken, what) in [
+        (legacy(), "`[admin] token`"),
+        (platform_op("admin"), "operator"),
+    ] {
+        let alpha_before = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+        f.append("alpha", &operator_entry("thief", &taken));
+        let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        let refused = &body["changes"]["refused"];
+        assert_eq!(refused.as_array().unwrap().len(), 1, "{what}: {body}");
+        assert_eq!(refused[0]["name"], "alpha");
+        assert_eq!(refused[0]["kept_previous"], true);
+        refused_for(
+            refused[0]["reason"].as_str().unwrap(),
+            "[[operators]] `thief` has the token of a platform credential",
+            &tokens,
+        );
+        let (status, body) = get(&app, "/admin/whoami", &taken).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert_eq!(body["scope"]["platform"], true, "{what}: {body}");
+        let (status, body) = get(&app, "/t/alpha/admin/whoami", &tenant_op("alpha", "admin")).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        std::fs::write(f.tenant_file("alpha"), alpha_before).unwrap();
+    }
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+}
+
+/// An operators reload that gives a platform credential the token of a tenant's operator is
+/// applied: the token is the platform's from then on, the tenant's operator is dropped (it no
+/// longer reaches its tenant), the tenant's other operators and `[admin] token` keep working,
+/// and the next tenants reload refuses the tenant's files, which keep what they had.
+#[tokio::test]
+async fn an_operators_reload_that_takes_a_tenant_operators_token_drops_the_tenant_operator() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ops = fixture_operators();
+    let path = operators_file(dir.path(), &ops);
+    let (app, state) = f.server_with_config_file(&path);
+    tenant(&state, "alpha").await;
+    let taken = tenant_op("alpha", "admin");
+    let (status, body) = get(&app, "/t/alpha/admin/audit", &taken).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    ops.push(("taker", taken.clone(), "viewer"));
+    operators_file(dir.path(), &ops);
+    let (status, body) = post(&app, "/admin/operators/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/admin/whoami", &taken).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "taker");
+    assert_eq!(body["scope"], json!({"platform": true, "tenant": null}));
+    let (status, body) = get(&app, "/t/alpha/admin/audit", &taken).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown");
+    let (status, body) = get(
+        &app,
+        "/t/alpha/admin/audit",
+        &tenant_op("alpha", "operator"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/admin/audit", &legacy()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refused = &body["changes"]["refused"];
+    assert_eq!(refused[0]["name"], "alpha", "{body}");
+    assert_eq!(refused[0]["kept_previous"], true);
+    refused_for(
+        refused[0]["reason"].as_str().unwrap(),
+        "[[operators]] `admin-op` has the token of a platform credential",
+        std::slice::from_ref(&taken),
+    );
+    // The platform's credential stays the platform's.
+    let (status, body) = get(&app, "/admin/whoami", &taken).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "taker");
+}
+
+/// An operator of the default tenant (`tenant = "default"`) administers the default tenant's
+/// own routes, the agents reload included, but none of the platform's material: not the
+/// default chain's keys (`POST /admin/keys/reload`), not a prune of its records, not a platform
+/// route, and not another tenant. `[admin] token` keeps reaching all of them.
+#[tokio::test]
+async fn a_default_tenant_operator_reaches_the_default_tenant_but_not_the_platforms_material() {
+    let mut f = Fixture::new();
+    f.config.admin.operators.push(AdminOperator {
+        name: "home".into(),
+        token_sha256: sha256_hex(&secret("home")),
+        role: AdminRole::Admin,
+        expires_at: None,
+        scope: None,
+        tenant: Some("default".into()),
+    });
+    let (app, state) = f.server();
+    tenant(&state, "alpha").await;
+    let home = secret("home");
+    let (status, body) = get(&app, "/admin/whoami", &home).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["scope"],
+        json!({"platform": false, "tenant": "default"})
+    );
+    // Its own routes.
+    for (method, path) in [
+        ("GET", "/admin/audit"),
+        ("GET", "/admin/audit/prune/plan?through=1"),
+        ("GET", "/admin/audit/anchors"),
+        ("GET", "/admin/policies"),
+        ("POST", "/admin/policies/reload"),
+        ("POST", "/admin/agents/reload"),
+    ] {
+        let (status, body) = send(&app, method, path, Some(&home), Some(json!({}))).await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert_ne!(body["code"], "tenant_unknown", "{method} {path}");
+        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    // The platform's material and routes, and another tenant: as if they were not there.
+    let (_, unknown) = get(&app, "/t/nobody/admin/whoami", &home).await;
+    for (method, path) in [
+        ("POST", "/admin/keys/reload"),
+        ("POST", "/admin/audit/prune"),
+        ("POST", "/admin/operators/reload"),
+        ("GET", "/admin/tenants"),
+        ("POST", "/admin/tenants/alpha/access"),
+        ("GET", "/t/alpha/admin/audit"),
+        ("GET", "/t/alpha/admin/whoami"),
+        ("POST", "/t/alpha/admin/keys/reload"),
+    ] {
+        let (status, body) = send(&app, method, path, Some(&home), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert_eq!(body, unknown, "{method} {path}");
+    }
+    // `[admin] token` reaches the platform's material.
+    for (method, path) in [
+        ("POST", "/admin/keys/reload"),
+        ("POST", "/admin/audit/prune"),
+    ] {
+        let (status, body) = send(&app, method, path, Some(&legacy()), Some(json!({}))).await;
+        assert_ne!(
+            body["code"], "tenant_unknown",
+            "{method} {path}: {status} {body}"
+        );
+        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    // A tenant's operator still reaches its own keys reload under its prefix.
+    let (status, body) = post(
+        &app,
+        "/t/alpha/admin/keys/reload",
+        &tenant_op("alpha", "admin"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A grant is held by the credential and subject it was made to: neither another platform
+/// admin nor `[admin] token` rides on it.
+#[tokio::test]
+async fn a_grant_is_its_own_credentials_only() {
+    let mut f = Fixture::new();
+    f.config.admin.operators.push(AdminOperator {
+        name: "platform-admin-2".into(),
+        token_sha256: sha256_hex(&secret("second")),
+        role: AdminRole::Admin,
+        expires_at: None,
+        scope: Some("platform".into()),
+        tenant: None,
+    });
+    let (app, _state) = f.server();
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for other in [secret("second"), legacy()] {
+        let (status, body) = get(&app, "/t/beta/admin/audit", &other).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "tenant_unknown");
+    }
+    // Each gets in with an access of its own.
+    let (status, body) = access(&app, "beta", &secret("second")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &secret("second")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A tenant's grants end when a tenants reload loads it with other files, or removes it (it
+/// comes back with none), and when its policies reload replaces its spec; the grants of the
+/// other tenants stay.
+#[tokio::test]
+async fn a_grant_ends_when_its_tenant_changes_or_goes() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let token = platform_op("admin");
+    let reach = |tenant: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            get(&app, &format!("/t/{tenant}/admin/audit"), &token)
+                .await
+                .0
+        }
+    };
+    for t in ["alpha", "beta"] {
+        let (status, body) = access(&app, t, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // Beta with other files.
+    let file = f.tenant_file("beta");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("display_name = \"Beta\"\n{text}")).unwrap();
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"]["changed"], json!(["beta"]), "{body}");
+    assert_eq!(reach("beta").await, StatusCode::NOT_FOUND);
+    assert_eq!(reach("alpha").await, StatusCode::OK);
+
+    // Alpha removed, then back with the same files: no grant.
+    let away = f.tenants().join(".alpha-away");
+    std::fs::rename(f.tenants().join("alpha"), &away).unwrap();
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"]["removed"], json!(["alpha"]), "{body}");
+    std::fs::rename(&away, f.tenants().join("alpha")).unwrap();
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"]["added"], json!(["alpha"]), "{body}");
+    let (status, body) = get(&app, "/t/alpha/admin/audit", &tenant_op("alpha", "admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reach("alpha").await, StatusCode::NOT_FOUND);
+
+    // Alpha's policies reloaded with other policies, by its own admin.
+    for t in ["alpha", "beta"] {
+        let (status, body) = access(&app, t, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    std::fs::write(
+        f.tenants().join("alpha").join("policies.cedar"),
+        format!(
+            "{}\n@id(\"more\")\nforbid (principal, action, resource) when {{ false }};\n",
+            policy("alpha")
+        ),
+    )
+    .unwrap();
+    let (status, body) = post(
+        &app,
+        "/t/alpha/admin/policies/reload",
+        &tenant_op("alpha", "admin"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(reach("alpha").await, StatusCode::NOT_FOUND);
+    assert_eq!(reach("beta").await, StatusCode::OK);
+    assert_eq!(state.admin_access.len(), 1);
+}
+
+/// A platform admin's grants end when an operators reload takes away its role `admin`, even
+/// when a later reload gives it back, and when the reload removes it; another admin's grant
+/// stays.
+#[tokio::test]
+async fn a_grant_ends_when_an_operators_reload_changes_its_admin() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ops = fixture_operators();
+    ops.push(("platform-admin-2", secret("second"), "admin"));
+    let path = operators_file(dir.path(), &ops);
+    let mut config = f.config.clone();
+    config.admin.operators =
+        crate::operators::operators_from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let f = Fixture { config, ..f };
+    let (app, _state) = f.server_with_config_file(&path);
+    let reload = || {
+        let app = app.clone();
+        async move {
+            let (status, body) = post(&app, "/admin/operators/reload", &legacy(), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    for token in [platform_op("admin"), secret("second")] {
+        let (status, body) = access(&app, "beta", &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // The same operators: every grant stays.
+    reload().await;
+    for token in [platform_op("admin"), secret("second")] {
+        let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // Demoted, then admin again: its grant is gone; the other admin's stays.
+    ops[1].2 = "operator";
+    operators_file(dir.path(), &ops);
+    reload().await;
+    ops[1].2 = "admin";
+    operators_file(dir.path(), &ops);
+    reload().await;
+    let (status, body) = get(&app, "/t/beta/admin/audit", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &secret("second")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Removed, then back: no grant.
+    let second = ops.pop().unwrap();
+    operators_file(dir.path(), &ops);
+    reload().await;
+    ops.push(second);
+    operators_file(dir.path(), &ops);
+    reload().await;
+    let (status, body) = get(&app, "/t/beta/admin/audit", &secret("second")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// A grant is live in the term it was made in only: once the node served another term, it
+/// is gone, though its hour is not over.
+#[tokio::test]
+async fn a_grant_ends_with_its_term() {
+    let f = Fixture::new();
+    let (app, state) = f.led_server();
+    let token = platform_op("admin");
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    state.leadership.set_serving(None);
+    state.leadership.set_serving(Some(2));
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown");
+    // A new access in this term.
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A takeover on this node ends every grant before it does anything else, whatever its
+/// outcome.
+#[tokio::test]
+async fn a_takeover_ends_every_grant() {
+    let f = Fixture::new();
+    let (app, state) = f.led_server();
+    let token = platform_op("admin");
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(state.admin_access.len(), 1);
+    crate::takeover::install(&state);
+    state.leadership.set_serving(None);
+    state.leadership.set_serving(Some(2));
+    state.leadership.ensure_ready().await;
+    assert!(state.admin_access.is_empty());
+}
+
+/// An access whose grant is refused after both records were written (the node lost its term
+/// meanwhile) grants nothing, and a `deny` follows the `allow` in both chains.
+#[tokio::test]
+async fn an_access_whose_grant_is_refused_is_denied_in_both_chains() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    let beta = tenant(&state, "beta").await;
+    let default = tenant(&state, "default").await;
+    let tool = crate::tenancy::access::TOOL;
+    state
+        .tenancy()
+        .unwrap()
+        .fail_access_grant
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let token = platform_op("admin");
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "not_leader", "{body}");
+    for (chain, records) in [
+        ("beta", records_of(&beta, tool)),
+        ("default", records_of(&default, tool)),
+    ] {
+        let decisions: Vec<_> = records
+            .iter()
+            .map(|r| (r.decision.clone(), r.reason.as_str()))
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                (
+                    attenuo_core::Decision::Allow,
+                    crate::routes::REASON_ADMIN_ACTION
+                ),
+                (attenuo_core::Decision::Deny, "admin_action_not_audited"),
+            ],
+            "{chain}"
+        );
+    }
+    assert!(state.admin_access.is_empty());
+    let (status, _) = get(&app, "/t/beta/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The reason of an access refuses the characters that change how text reads without
+/// showing: bidirectional controls and isolates, zero-width characters, the byte order mark.
+#[test]
+fn an_access_reason_refuses_invisible_formatting() {
+    use crate::tenancy::access::reason_problem;
+    assert_eq!(
+        reason_problem("support case 12, ticket \u{e9}t\u{e9}"),
+        None
+    );
+    for c in [
+        '\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{00AD}', '\u{2060}',
+    ] {
+        assert_eq!(
+            reason_problem(&format!("case{c}12")),
+            Some("holds an invisible formatting character"),
+            "{:?}",
+            c
+        );
+    }
+    assert_eq!(reason_problem("a\u{7}b"), Some("holds a control character"));
+}
+
+/// A tenant file with more than 32 `[[operators]]` is refused, with the reason.
+#[test]
+fn a_tenant_has_at_most_32_operators() {
+    let f = Fixture::new();
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| operator_entry(&format!("op{i}"), &secret(&format!("many-{i}"))))
+            .collect::<String>()
+    };
+    f.add_tenant("gamma", &many(32));
+    f.add_tenant("delta", &many(33).replace("many-", "lots-"));
+    let state = AppState::from_config_with_tenancy_for_tests(&f.config).unwrap();
+    let others = state.tenants().others();
+    assert!(others.entries["gamma"].spec.is_some());
+    let delta = &others.entries["delta"];
+    assert!(delta.spec.is_none());
+    let reason = delta.last_error.as_deref().unwrap();
+    assert!(
+        reason.contains("[[operators]] holds 33 entries; a tenant may have at most 32"),
+        "{reason}"
+    );
 }

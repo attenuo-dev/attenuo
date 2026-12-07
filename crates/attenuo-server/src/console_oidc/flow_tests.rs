@@ -1924,6 +1924,110 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
 
 mod step_up_tests;
 
+/// The console's gate checks the admin scope with tenancy on (ADR-0039 section 4), for a
+/// bearer and for a sign-in session as the admin API's gate does: a tenant's operator reaches
+/// none of the default tenant's routes on the console and answers as for an unknown tenant;
+/// `[admin] token` reaches them; a sign-in session, which carries no scope, reaches nothing.
+#[tokio::test]
+async fn the_console_checks_the_admin_scope_with_tenancy_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let secret = format!("s{}", hex::encode(super::random32()));
+    let idp = Idp::start(clock.clone(), &secret).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = config(dir.path(), addr, &idp.issuer, &secret);
+    // One tenant, `alpha`, with one operator of role admin.
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (tenants, keys) = (root.join("tenants"), root.join("keys"));
+    std::fs::create_dir_all(tenants.join("alpha")).unwrap();
+    std::fs::create_dir(&keys).unwrap();
+    let alpha_token = format!("alpha-op-{}", hex::encode(super::random32()));
+    std::fs::write(
+        tenants
+            .join("alpha")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        format!(
+            "display_name = \"alpha\"\n[[operators]]\nname = \"ann\"\ntoken_sha256 = \"{}\"\n\
+             role = \"admin\"\n",
+            crate::operators::token_sha256_hex(&alpha_token)
+        ),
+    )
+    .unwrap();
+    let mut with = cfg.clone();
+    with.server.public_url = Some("https://attenuo.example".into());
+    with.tenancy = Some(crate::config::TenancySection {
+        enabled: true,
+        directory: Some(tenants),
+        keys_directory: Some(keys),
+        egress_allow: vec!["mcp.example.com".into()],
+        ..crate::config::TenancySection::default()
+    });
+    let state = Arc::new(
+        AppState::from_config_with_clock(&cfg, clock.clone())
+            .unwrap()
+            .with_tenancy_for_tests(&with)
+            .unwrap(),
+    );
+    let oidc = state.console_oidc().expect("sign-in is on").clone();
+    let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))
+        .await
+        .unwrap();
+    let main = spawn_router(crate::router(state.clone(), Vec::new(), &cfg))
+        .await
+        .unwrap();
+    let admin = spawn_router(crate::admin_router(state.clone()))
+        .await
+        .unwrap();
+    let h = H {
+        idp,
+        state,
+        oidc,
+        clock,
+        console,
+        main,
+        admin,
+        origin: format!("http://localhost:{}", cfg.admin_ui.listen.port()),
+        cfg,
+        dir,
+    };
+    let bearer = |path: &str, token: &str| client().get(h.url(path)).bearer_auth(token).send();
+    // `[admin] token`: the default tenant's routes, as the platform's admin.
+    let r = bearer("/admin/audit", ADMIN).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = bearer("/admin/whoami", ADMIN).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let who: Value = r.json().await.unwrap();
+    assert_eq!(who["scope"], json!({"platform": true, "tenant": "default"}));
+    // Alpha's operator: who it is, and nothing of the default tenant's.
+    let r = bearer("/admin/whoami", &alpha_token).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let who: Value = r.json().await.unwrap();
+    assert_eq!(who["scope"], json!({"platform": false, "tenant": "alpha"}));
+    for path in ["/admin/audit", "/admin/policies"] {
+        let r = bearer(path, &alpha_token).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "tenant_unknown", "{path}");
+    }
+    // A sign-in session carries no scope: with tenancy on it reaches nothing.
+    let session = h.sign_in().await;
+    // Its CSRF token, which `GET /admin/whoami` would answer were it reached.
+    let csrf = super::csrf_token_of(&super::cookie_bytes(&session).unwrap());
+    for path in ["/admin/audit", "/admin/whoami", "/admin/policies"] {
+        let r = h
+            .session_req(reqwest::Method::GET, path, &session)
+            .header(super::CSRF_HEADER, &csrf)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {v}");
+        assert_eq!(v["code"], "tenant_unknown", "{path}");
+    }
+}
+
 #[test]
 fn each_refusal_answers_its_own_code() {
     use super::Refusal;

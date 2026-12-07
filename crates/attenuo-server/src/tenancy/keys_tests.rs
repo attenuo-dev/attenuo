@@ -555,6 +555,69 @@ async fn a_tenant_keys_reload_refuses_what_the_default_one_refuses() {
     drop(pem);
 }
 
+/// A tenant's keys reload sent with `allow_drop_current` or `allow_drop_audit_key` is applied
+/// only with its record: when the tenant's chain refuses the record, the answer is
+/// `admin_action_not_audited` and the keys in force are unchanged. Without a flag, a reload
+/// whose record fails is applied as before (logged and counted).
+#[tokio::test]
+async fn a_tenant_keys_reload_with_a_drop_flag_needs_its_record() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let before = keys_of(&state, "alpha").issuer.key_id();
+    state
+        .unscoped_audit()
+        .with_connection(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER refuse_keys BEFORE INSERT ON tenant_audit \
+                 WHEN NEW.tool = 'admin.keys.reload' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    let dir = f.key_dir("alpha");
+    let next = Issuer::generate(tenant_config(&state, "alpha"));
+    std::fs::write(dir.join(SIGNING_FILE), next.private_key_pem()).unwrap();
+    let e = reload_tenant_keys(
+        &state,
+        "alpha",
+        AdminIdentity::legacy(),
+        TenantKeysReloadBody {
+            allow_drop_current: true,
+            allow_drop_audit_key: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), before);
+    // A flag that a reload with the same keys does not need still binds it to its record.
+    std::fs::write(
+        dir.join(SIGNING_FILE),
+        keys_of(&state, "alpha").issuer.private_key_pem(),
+    )
+    .unwrap();
+    let e = reload_tenant_keys(
+        &state,
+        "alpha",
+        AdminIdentity::legacy(),
+        TenantKeysReloadBody {
+            allow_drop_audit_key: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    // Without a flag: a rotation that keeps the current key among the retired ones is
+    // applied though its record fails.
+    rotate_to(&f, "alpha", &next);
+    let answer = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["signing_kid"], json!(next.key_id()));
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
+}
+
 /// A tenant that had no keys gets them from a reload that reads them, and its chain is signed
 /// again.
 #[tokio::test]
