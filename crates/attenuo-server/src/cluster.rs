@@ -1471,7 +1471,7 @@ pub(crate) async fn gate(
         let answer = scoped(scope, next.run(req)).await;
         return in_scope(scope, answer);
     }
-    let mcp = req.uri().path().starts_with("/mcp/");
+    let mcp = crate::limits::is_mcp_route(&req);
     // A new term is served only once its takeover reload is done (checked by `serving`). The
     // wait is bounded, in time and in the number of requests that wait (finding A5).
     leadership
@@ -3329,7 +3329,7 @@ mod tests {
             ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
-            ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
+            ("limits.rs", 4, "rate windows and in-flight counts, and each tenant's rate tables (made at its first request, kept for the process): a count made late refuses more, never less"),
             ("metrics.rs", 120, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),

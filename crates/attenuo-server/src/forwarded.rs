@@ -53,6 +53,11 @@ use crate::listen::ServedForwarded;
 pub(crate) const CLIENT_CERT: &str = "client-cert";
 /// The chain header (RFC 9440 §2.3).
 pub(crate) const CLIENT_CERT_CHAIN: &str = "client-cert-chain";
+/// Every request header this listener's rules read as a statement of the forwarding proxy
+/// (`[server.forwarded_client_cert]`). A tenant's upstream credential may not use one of these
+/// names (`crate::tenancy::spec`): a tenant upstream that points at one of the server's
+/// listeners must not be able to send them with a value of its choosing.
+pub(crate) const READ_HEADERS: &[&str] = &[CLIENT_CERT, CLIENT_CERT_CHAIN];
 
 /// Most DER bytes of one forwarded certificate. A client certificate is rarely over 2 KiB; a
 /// certificate with many names may be larger.

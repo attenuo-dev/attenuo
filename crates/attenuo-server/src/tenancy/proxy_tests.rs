@@ -977,3 +977,642 @@ async fn a_tenants_mcp_request_is_counted_under_the_outer_template() {
     );
     assert!(!text.contains("/t/alpha"), "{text}");
 }
+
+/// What a held upstream does with a `tools/call` before it answers it.
+type Hold = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// `fake`, with every `tools/call` held by `hold` before the fake answers it.
+async fn upstream_holding_calls(fake: &FakeMcpServer, hold: Hold) -> Spawned {
+    let router = fake.router().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let hold = Arc::clone(&hold);
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                if String::from_utf8_lossy(&bytes).contains("\"tools/call\"") {
+                    hold().await;
+                }
+                next.run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+                    .await
+            }
+        },
+    ));
+    attenuo_proxy::testing::spawn_router(router).await.unwrap()
+}
+
+/// Open a session of `token` at `path` and list its tools: the session id.
+async fn opened(app: &axum::Router, path: &str, token: &str) -> String {
+    let s = mcp(
+        app,
+        "POST",
+        path,
+        Some(token),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await
+    .session();
+    let r = mcp(
+        app,
+        "POST",
+        path,
+        Some(token),
+        Some(&s),
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    s
+}
+
+/// A tenant's MCP route has no handler deadline, as the default tenant's has none: with
+/// `request_timeout_seconds = 1`, a call the upstream answers after 2 s gets its JSON-RPC
+/// result, and the result is recorded in the tenant's audit log.
+#[tokio::test]
+async fn a_tenants_mcp_route_has_no_handler_deadline() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream_holding_calls(
+        &fake,
+        Arc::new(|| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(2)))),
+    )
+    .await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.request_timeout_seconds = 1;
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let p = "/t/alpha/mcp/github";
+    let s = opened(&app, p, &a).await;
+    let r = mcp(
+        &app,
+        "POST",
+        p,
+        Some(&a),
+        Some(&s),
+        &[],
+        Some(call("read_file")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.body["error"].is_null(), "{:?}", r.body);
+    assert!(r.body["result"].is_object(), "{:?}", r.body);
+    let results = attenuo_audit::AuditSink::range(alpha.stores.audit.as_ref(), 1, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.record.kind == attenuo_core::RecordKind::ToolResult)
+        .count();
+    assert_eq!(results, 1, "the result is recorded");
+}
+
+/// A server whose node leadership the test sets ([`crate::cluster::Leadership::manual`]),
+/// leading at first.
+fn led_server(f: &Fixture) -> (axum::Router, Arc<AppState>) {
+    let mut base = f.config.clone();
+    base.tenancy = None;
+    let state = AppState::from_config_with_leadership(
+        &base,
+        attenuo_core::clock::system_clock(),
+        crate::cluster::Leadership::manual(Some(1)),
+    )
+    .unwrap()
+    .with_tenancy_for_tests(&f.config)
+    .unwrap();
+    let state = Arc::new(state);
+    (f.router(&state), state)
+}
+
+/// Assert that `r` is the JSON-RPC `-32006` answer with `code`.
+fn assert_unavailable_rpc(r: &Mcp, code: &str, what: &str) {
+    assert_eq!(
+        r.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: {:?}",
+        r.body
+    );
+    assert_eq!(r.body["jsonrpc"], json!("2.0"), "{what}: {:?}", r.body);
+    assert_eq!(
+        r.body["error"]["code"],
+        json!(-32006),
+        "{what}: {:?}",
+        r.body
+    );
+    assert_eq!(r.code(), code, "{what}");
+}
+
+/// A node that does not lead answers a tenant's MCP route as it answers the default tenant's:
+/// `503` with the JSON-RPC `-32006` body (`not_leader`). A tenant's REST route keeps the REST
+/// shape.
+#[tokio::test]
+async fn a_node_that_does_not_lead_answers_a_tenants_mcp_route_in_json_rpc() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = led_server(&f);
+    let alpha = tenant(&state, "alpha").await;
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (d, _) = mint_root(&state, &default);
+    state.leadership.set_serving(None);
+    for (path, token) in [("/t/alpha/mcp/github", &a), ("/mcp/github", &d)] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            None,
+            &[],
+            Some(initialize()),
+        )
+        .await;
+        assert_unavailable_rpc(&r, "not_leader", path);
+    }
+    let r = send(&app, "POST", "/t/alpha/token", &[], None).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], json!("temporarily_unavailable"));
+    assert!(fake.recorded_requests().is_empty(), "nothing went upstream");
+}
+
+/// An overloaded node (`max_in_flight` requests running) answers a tenant's MCP route as it
+/// answers the default tenant's: `503` with the JSON-RPC `-32006` body (`overloaded`). A
+/// tenant's REST route keeps the REST shape. The request that held the slot is answered.
+#[tokio::test]
+async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream_holding_calls(
+        &fake,
+        Arc::new(move || {
+            let (e, r) = (Arc::clone(&e), Arc::clone(&r));
+            Box::pin(async move {
+                e.notify_one();
+                r.notified().await;
+            })
+        }),
+    )
+    .await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.max_in_flight = 1;
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (d, _) = mint_root(&state, &default);
+    let p = "/t/alpha/mcp/github";
+    let s = opened(&app, p, &a).await;
+    let held = tokio::spawn({
+        let (app, a) = (app.clone(), a.clone());
+        async move {
+            mcp(
+                &app,
+                "POST",
+                p,
+                Some(&a),
+                Some(&s),
+                &[],
+                Some(call("read_file")),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the held call reached the upstream");
+    for (path, token) in [(p, &a), ("/mcp/github", &d)] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            None,
+            &[],
+            Some(initialize()),
+        )
+        .await;
+        assert_unavailable_rpc(&r, "overloaded", path);
+    }
+    let r = send(&app, "POST", "/t/alpha/token", &[], None).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], json!("temporarily_unavailable"));
+    release.notify_one();
+    let r = held.await.unwrap();
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.body["result"].is_object(), "{:?}", r.body);
+}
+
+/// `[limits] rate_limit_max_keys` bounds each tenant's MCP table apart: `alpha` filling its
+/// table with runs is refused `table_full` for a new run, and a new run of `beta` and of the
+/// default tenant is still served. (100 is the least `rate_limit_max_keys` `[limits]` takes.)
+#[tokio::test]
+async fn a_full_mcp_rate_table_of_one_tenant_refuses_no_other_tenant() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.mcp_requests_per_minute = 5;
+    f.config.limits.rate_limit_max_keys = 100;
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let ping = || json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    for run in 0..=100 {
+        let (a, _) = mint_root(&state, &alpha);
+        let r = mcp(
+            &app,
+            "POST",
+            "/t/alpha/mcp/github",
+            Some(&a),
+            None,
+            &[],
+            Some(ping()),
+        )
+        .await;
+        if run < 100 {
+            assert_ne!(
+                r.status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "run {run}: {:?}",
+                r.body
+            );
+        } else {
+            assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", r.body);
+            assert_eq!(r.code(), "rate_limited", "{:?}", r.body);
+        }
+    }
+    let m = state.metrics.render();
+    assert!(
+        m.contains("attenuo_requests_rate_limited_total{limit=\"mcp\",cause=\"table_full\"} 1\n"),
+        "{m}"
+    );
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    for (path, token) in [("/t/beta/mcp/github", &b), ("/mcp/github", &d)] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            None,
+            &[],
+            Some(initialize()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {:?}", r.body);
+    }
+}
+
+/// GET (the listen stream) and DELETE with a session id of another tenant are unknown there:
+/// A's at B and at the default tenant, and the default tenant's at A (`404 session_unknown`),
+/// and nothing goes upstream, so neither session ends. A's and the default tenant's sessions
+/// still answer afterwards.
+#[tokio::test]
+async fn mcp_a_session_of_one_tenant_cannot_be_listened_to_or_ended_at_another() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    let sa = opened(&app, "/t/alpha/mcp/github", &a).await;
+    let sd = opened(&app, "/mcp/github", &d).await;
+    let seen = fake.recorded_requests().len();
+    for (path, token, session) in [
+        ("/t/beta/mcp/github", &b, &sa),
+        ("/mcp/github", &d, &sa),
+        ("/t/alpha/mcp/github", &a, &sd),
+    ] {
+        for method in ["GET", "DELETE"] {
+            let r = mcp(&app, method, path, Some(token), Some(session), &[], None).await;
+            assert_eq!(
+                r.status,
+                StatusCode::NOT_FOUND,
+                "{method} {path}: {:?}",
+                r.body
+            );
+            assert_eq!(r.code(), "session_unknown", "{method} {path}");
+        }
+    }
+    assert_eq!(
+        fake.recorded_requests().len(),
+        seen,
+        "nothing went upstream"
+    );
+    for (path, token, session) in [("/t/alpha/mcp/github", &a, &sa), ("/mcp/github", &d, &sd)] {
+        let r = mcp(
+            &app,
+            "POST",
+            path,
+            Some(token),
+            Some(session),
+            &[],
+            Some(tools_list()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {:?}", r.body);
+        assert!(r.body["error"].is_null(), "{path}: {:?}", r.body);
+    }
+}
+
+/// When a new state of a tenant replaces its entry in the registry (as a reload of the
+/// tenant's policy will, through `keep_built`), the old state's proxy is out of force at once:
+/// its requests are `503 tenant_changed`, and the tenant's route is served by the new state.
+#[tokio::test]
+async fn a_new_state_in_the_registry_takes_the_old_proxy_out_of_force() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let first = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &first);
+    let old = first.proxy().expect("the state has a proxy").clone();
+    let r = mcp(
+        &old,
+        "POST",
+        "/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let registry = state.tenants();
+    let (spec, keys) = registry.routable(&id).expect("alpha has routes");
+    let reloads = registry.reloads_now();
+    let weak = Arc::downgrade(&state);
+    let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
+    let second = state
+        .blocking(move |app| {
+            let built = Arc::new(crate::tenancy::runtime::build(app, &s, &k)?);
+            crate::tenancy::proxy::mount(weak, app, &built, &s)?;
+            Ok::<_, anyhow::Error>(built)
+        })
+        .await
+        .unwrap();
+    registry.keep_built(
+        "alpha",
+        spec,
+        keys,
+        Ok(Arc::clone(&second)),
+        reloads,
+        state.now(),
+    );
+
+    let r = mcp(
+        &old,
+        "POST",
+        "/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    assert_eq!(r.code(), "tenant_changed");
+    assert!(Arc::ptr_eq(&tenant(&state, "alpha").await, &second));
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+/// A request that passed authentication on a tenant's state just before the state was
+/// replaced is not decided, or forwarded, on it: `authorize_with` denies it `tenant_changed`
+/// with a deny record, and `recheck_allowed` stops an allowed call with a follow-up deny
+/// naming the allow. The result of a call already forwarded is still recorded, to the chain
+/// it was decided in.
+#[tokio::test]
+async fn a_request_past_the_in_force_check_is_not_decided_on_the_old_state() {
+    use attenuo_proxy::Authorizer as _;
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    let now = state.now();
+    let chain = alpha.keys().verifier.verify(&token, now).unwrap().chain;
+    let call = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/site"}));
+    let ctx = attenuo_proxy::CallContext::default();
+    let authorizer = |in_force: bool| {
+        crate::authz::ServerAuthorizer::new(alpha.keys.clone(), alpha.pipeline.clone()).for_tenant(
+            &alpha,
+            Arc::new(move || in_force),
+            state.limits.tables_of(alpha.id()),
+        )
+    };
+    let live = authorizer(true);
+    let allowed = live.authorize_with(&chain, &call, &ctx, now).await;
+    assert!(allowed.decision.is_allow(), "{}", allowed.reason);
+    live.recheck_allowed(&chain, &[(call.clone(), allowed.decision_id)], now)
+        .await
+        .unwrap();
+
+    let gone = authorizer(false);
+    let denied = gone.authorize_with(&chain, &call, &ctx, now).await;
+    assert!(!denied.decision.is_allow());
+    assert_eq!(denied.reason, "tenant_changed");
+    let stops = gone
+        .recheck_allowed(&chain, &[(call.clone(), allowed.decision_id)], now)
+        .await
+        .unwrap_err();
+    assert_eq!(stops.len(), 1);
+    assert!(!stops[0].decision.is_allow());
+    assert_eq!(stops[0].reason, "tenant_changed");
+    gone.record_result(
+        &chain,
+        &call,
+        allowed.decision_id,
+        &json!({"content": [{"type": "text", "text": "ok"}]}),
+        false,
+        now,
+    )
+    .await
+    .unwrap();
+
+    let records: Vec<attenuo_core::DecisionRecord> =
+        attenuo_audit::AuditSink::range(alpha.stores.audit.as_ref(), 1, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record)
+            .collect();
+    let deny = records
+        .iter()
+        .find(|r| r.id == denied.decision_id)
+        .expect("the deny is recorded");
+    assert_eq!(deny.reason, "tenant_changed");
+    let follow = records
+        .iter()
+        .find(|r| r.id == stops[0].decision_id)
+        .expect("the follow-up is recorded");
+    assert_eq!(follow.reason, "tenant_changed");
+    assert_eq!(follow.decision_id, Some(allowed.decision_id));
+    assert!(records.iter().any(|r| {
+        r.kind == attenuo_core::RecordKind::ToolResult && r.decision_id == Some(allowed.decision_id)
+    }));
+}
+
+/// A tenant upstream at a listed name that resolves to one of the server's own listeners is
+/// never sent a request (`502`, the listener sees nothing), though the name and its range are
+/// listed; the default tenant, whose upstream is the same listener, still reaches it.
+#[tokio::test]
+async fn a_tenant_upstream_that_resolves_to_an_own_listener_is_never_sent_a_request() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let counted = fake.router().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            next.run(req)
+        },
+    ));
+    let _up = attenuo_proxy::testing::spawn_router_on(listener, counted)
+        .await
+        .unwrap();
+    let resolver = Arc::new(Table(HashMap::from([(
+        "up.test".to_owned(),
+        vec![IpAddr::from([127, 0, 0, 1])],
+    )])));
+    let mut f = Fixture::new();
+    // The upstream's address is, for this server, its own main listener.
+    f.config.server.listen = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("up.test".into());
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    let url = format!("http://up.test:{port}/mcp");
+    f.edit_tenant("alpha", |t| {
+        t.replace("https://mcp.example.com/github", &url)
+    });
+    f.config.upstreams[0].url = format!("http://127.0.0.1:{port}/mcp");
+    let mut base = f.config.clone();
+    base.tenancy = None;
+    let state = AppState::from_config(&base)
+        .unwrap()
+        .with_tenancy_resolving_for_tests(&f.config, resolver)
+        .unwrap();
+    let state = Arc::new(state);
+    let app = f.router(&state);
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&a),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{:?}", r.body);
+    assert_eq!(r.code(), "upstream_unreachable", "{:?}", r.body);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the listener was sent a request"
+    );
+    let default = tenant(&state, "default").await;
+    let (d, _) = mint_root(&state, &default);
+    let r = mcp(
+        &app,
+        "POST",
+        "/mcp/github",
+        Some(&d),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// A tenant removed by a tenants reload while a request of its old state was past
+/// authentication: the `tenant_changed` deny goes to that tenant's own chain, through the
+/// handles the old state holds, with no panic and nothing written to the default chain; the
+/// stop before a forward is recorded there too.
+#[tokio::test]
+async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
+    use attenuo_proxy::Authorizer as _;
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (token, _) = mint_root(&state, &alpha);
+    let now = state.now();
+    let chain = alpha.keys().verifier.verify(&token, now).unwrap().chain;
+    let call = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "alice/site"}));
+    let ctx = attenuo_proxy::CallContext::default();
+    let authorizer =
+        crate::authz::ServerAuthorizer::new(alpha.keys.clone(), alpha.pipeline.clone()).for_tenant(
+            &alpha,
+            Arc::new(|| false),
+            state.limits.tables_of(alpha.id()),
+        );
+    let default_chain = |s: &Arc<AppState>| {
+        attenuo_audit::AuditSink::range(s.tenants().default_tenant().stores.audit.as_ref(), 1, 1000)
+            .unwrap()
+            .len()
+    };
+    std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
+    // The reload records itself in the default chain; count after it.
+    reload(&state).await;
+    let default_before = default_chain(&state);
+    let r = mcp(
+        &app,
+        "POST",
+        "/t/alpha/mcp/github",
+        Some(&token),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "the tenant is removed");
+
+    let denied = authorizer.authorize_with(&chain, &call, &ctx, now).await;
+    assert!(!denied.decision.is_allow());
+    assert_eq!(denied.reason, "tenant_changed");
+    let stops = authorizer
+        .recheck_allowed(&chain, &[(call.clone(), uuid::Uuid::new_v4())], now)
+        .await
+        .unwrap_err();
+    assert_eq!(stops[0].reason, "tenant_changed");
+    let records: Vec<attenuo_core::DecisionRecord> =
+        attenuo_audit::AuditSink::range(alpha.stores.audit.as_ref(), 1, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record)
+            .collect();
+    for id in [denied.decision_id, stops[0].decision_id] {
+        let r = records
+            .iter()
+            .find(|r| r.id == id)
+            .expect("recorded in the tenant's chain");
+        assert_eq!(r.reason, "tenant_changed");
+    }
+    assert_eq!(
+        default_chain(&state),
+        default_before,
+        "nothing in the default chain"
+    );
+}

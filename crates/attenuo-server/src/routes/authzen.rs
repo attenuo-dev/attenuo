@@ -674,7 +674,7 @@ fn search_actions(
     // candidate is evaluated. A search over it writes no record; this bounds how fast a run
     // can try arguments, and the record of each answered search shows that it did (SR-117).
     if let Some(run) = attenuo_core::chain_id_of(&a.chain) {
-        state.limits.admit_search(&run)?;
+        state.limits.admit_search(tenant.id(), &run)?;
     }
     if a.req
         .context

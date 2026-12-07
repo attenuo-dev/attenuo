@@ -953,3 +953,100 @@ async fn the_digests_name_each_loaded_tenant() {
         .last_error
         .is_some());
 }
+
+/// A tenant's upstream credential may not use a header a proxy states facts with: the
+/// forwarded client certificate headers the server reads, `Forwarded`, `X-Real-IP`, any
+/// `X-Forwarded-*` or `X-Envoy-*`, in any case. The tenant does not load. Another header name
+/// loads, and the default tenant's rule (the platform's) is unchanged.
+#[test]
+fn a_tenant_credential_header_a_proxy_states_facts_with_is_refused() {
+    let f = Fixture::new();
+    f.secret("acme", "upstream.secret", "upstream-credential-value\n");
+    let with_header = |name: &str| {
+        format!(
+            "[[upstreams]]\nname = \"g\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"header\"\nheader = \"{name}\"\n\
+             secret_path = \"upstream.secret\"\n"
+        )
+    };
+    let mut refused: Vec<&str> = crate::forwarded::READ_HEADERS.to_vec();
+    refused.extend([
+        "Client-Cert",
+        "Forwarded",
+        "X-Real-IP",
+        "X-Forwarded-For",
+        "x-forwarded-proto",
+        "X-Forwarded-Client-Cert",
+        "X-Envoy-Original-Path",
+        "x-envoy-auth-partial-body",
+    ]);
+    for name in refused {
+        f.write("acme", &with_header(name));
+        let e = f.refused("acme");
+        assert!(e.contains("cannot use the header"), "{name}: {e}");
+    }
+    for name in ["x-api-key", "X-Forwarded", "x-real-ip-not"] {
+        f.write("acme", &with_header(name));
+        f.load("acme")
+            .unwrap_or_else(|e| panic!("{name} refused: {e}"));
+    }
+    // The default tenant's credential goes through the platform's rule, which allows them.
+    for name in ["x-forwarded-for", "forwarded", "x-envoy-original-path"] {
+        attenuo_proxy::credential::credential_header(name).unwrap();
+    }
+}
+
+/// A tenant URL that names one of this server's own listeners does not load, whatever
+/// `egress_allow` lists: the main listener's address and port, a loopback name with that port,
+/// the forwarding, admin, metrics and console listeners, and any address of this host with the
+/// port of a listener bound to the unspecified address. The same address with another port,
+/// and a listener that is off, do not count.
+#[test]
+fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
+    let mut f = Fixture::new();
+    f.config.server.listen = "127.0.0.1:18080".parse().unwrap();
+    f.config.admin.listen = Some("0.0.0.0:18090".parse().unwrap());
+    f.config.metrics.enabled = true;
+    f.config.metrics.listen = "127.0.0.1:18100".parse().unwrap();
+    f.config.admin_ui.enabled = false;
+    f.config.admin_ui.listen = "127.0.0.1:18101".parse().unwrap();
+    f.config.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+        listen: "[::1]:18110".parse().unwrap(),
+        trusted_peers: vec!["127.0.0.1".into()],
+    });
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.extend([
+            "127.0.0.0/8".to_owned(),
+            "::1/128".to_owned(),
+            "0.0.0.0/32".to_owned(),
+        ]);
+    }
+    let with_url = |url: &str| format!("[[upstreams]]\nname = \"g\"\nurl = \"{url}\"\n");
+    for url in [
+        "http://127.0.0.1:18080/mcp",
+        "http://localhost:18080/mcp",
+        "http://[::ffff:127.0.0.1]:18080/mcp",
+        "http://127.0.0.1:18090/mcp",
+        "http://127.0.0.2:18090/mcp",
+        "http://0.0.0.0:18080/mcp",
+        "http://127.0.0.1:18100/mcp",
+        "http://[::1]:18110/mcp",
+        "http://localhost:18110/mcp",
+    ] {
+        f.write("acme", &with_url(url));
+        let e = f.refused("acme");
+        assert!(
+            e.contains("one of this server's own listeners"),
+            "{url}: {e}"
+        );
+    }
+    for url in [
+        "http://127.0.0.1:18081/mcp",
+        "http://127.0.0.1:18101/mcp",
+        "http://127.0.0.1:18110/mcp",
+    ] {
+        f.write("acme", &with_url(url));
+        f.load("acme")
+            .unwrap_or_else(|e| panic!("{url} refused: {e}"));
+    }
+}

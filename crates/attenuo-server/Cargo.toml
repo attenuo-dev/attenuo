@@ -52,7 +52,7 @@ futures-util = { workspace = true }
 hex = { workspace = true }
 http-body = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio", "server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client-legacy"] }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }

@@ -109,7 +109,8 @@ impl Tenancy {
         };
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
-            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
+            .with_own_listeners(egress::OwnListeners::of(config));
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
