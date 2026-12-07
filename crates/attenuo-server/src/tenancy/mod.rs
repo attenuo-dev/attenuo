@@ -420,11 +420,39 @@ impl Changes {
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count.
+///
+/// A request still in flight for such a tenant cannot make them again after this: the tables
+/// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
+/// before they keep anything new for a tenant, and this runs after the tenants in force
+/// changed.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     let others = state.tenants().others();
-    let served = |name: &str| others.entries.get(name).is_some_and(TenantEntry::enabled);
+    let served = |name: &str| serves(&others, name);
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
+}
+
+/// Whether `tenant` is the state its tenant is served from now: the default tenant always; any
+/// other while it has routes (enabled, with keys) and the state kept for its spec and keys
+/// entry in force is this one. A request that found its state before a tenants reload
+/// replaced, disabled or removed it is decided on it only while this holds.
+pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::TenantState) -> bool {
+    if tenant.id().is_default() {
+        return true;
+    }
+    let registry = app.tenants();
+    let Some((spec, keys)) = registry.routable(tenant.id()) else {
+        return false;
+    };
+    matches!(
+        registry.built(tenant.id().as_str(), &spec, &keys, app.now()),
+        Some(Some(s)) if std::ptr::eq(Arc::as_ptr(&s), tenant)
+    )
+}
+
+/// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.
+pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
+    tenants.entries.get(name).is_some_and(TenantEntry::enabled)
 }
 
 /// Refuse, in `scan`, each tenant whose `[[operators]]` hold the token of a credential of

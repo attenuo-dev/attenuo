@@ -3423,7 +3423,7 @@ mod tests {
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 45, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, and the requests that wait at the gate), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
-            ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
+            ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
@@ -3440,7 +3440,7 @@ mod tests {
             ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
-            ("limits.rs", 4, "rate windows and in-flight counts, and each tenant's rate tables (made at its first request, kept for the process): a count made late refuses more, never less"),
+            ("limits.rs", 5, "rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), and the check of the tenants served, set once at start: a count made late refuses more, never less"),
             ("metrics.rs", 120, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             (

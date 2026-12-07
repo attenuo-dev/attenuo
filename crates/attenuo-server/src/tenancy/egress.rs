@@ -94,22 +94,79 @@ impl OwnListeners {
 
     /// Whether a connection to `to` reaches one of the listeners: the same address and port;
     /// a listener on the unspecified address (`0.0.0.0` or `::`) and an address of this host
-    /// (loopback, or one a socket can be bound to here) with its port; or the unspecified
-    /// address itself with the port of any listener (a connection to it goes to this host).
+    /// (loopback, or an address of one of its interfaces, `is_this_host`) with its port; or
+    /// the unspecified address itself with the port of any listener (a connection to it goes
+    /// to this host).
     pub fn reached_by(&self, to: SocketAddr) -> bool {
+        self.reached_by_with(to, &interface_addrs)
+    }
+
+    /// [`reached_by`](Self::reached_by) with the addresses of this host's interfaces read by
+    /// `host` (tests give a list of their own).
+    fn reached_by_with(
+        &self,
+        to: SocketAddr,
+        host: &dyn Fn() -> std::io::Result<Vec<IpAddr>>,
+    ) -> bool {
         let ip = canonical_ip(to.ip());
         self.0.iter().any(|l| {
             l.port() == to.port()
                 && (l.ip() == ip
                     || ip.is_unspecified()
-                    || (l.ip().is_unspecified() && is_this_host(ip)))
+                    || (l.ip().is_unspecified() && is_this_host(ip, host)))
         })
     }
 }
 
-/// Whether `ip` is an address of this host: loopback, or one a socket can be bound to.
-fn is_this_host(ip: IpAddr) -> bool {
-    ip.is_loopback() || std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+/// The addresses of this host's interfaces, link-local ones included, read anew at each call:
+/// an address added or removed while the server runs counts from the next check on.
+fn interface_addrs() -> std::io::Result<Vec<IpAddr>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .map(|i| i.ip())
+        .collect())
+}
+
+/// Whether `ip` (canonical, [`canonical_ip`]) is an address of this host: loopback, the
+/// unspecified address, or an address of one of its interfaces as `host` reads them. It is
+/// not decided by binding a socket to `ip`: with non-local binds allowed
+/// (`net.ipv4.ip_nonlocal_bind`, `IP_FREEBIND`) a bind to any address succeeds. When the
+/// interfaces cannot be read, only loopback and the unspecified address count, and a warning
+/// is logged at most once per [`HOST_ADDRS_WARN_EVERY`].
+fn is_this_host(ip: IpAddr, host: &dyn Fn() -> std::io::Result<Vec<IpAddr>>) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match host() {
+        Ok(addrs) => addrs.into_iter().any(|a| canonical_ip(a) == ip),
+        Err(e) => {
+            warn_host_addrs_unread(&e);
+            false
+        }
+    }
+}
+
+/// The shortest time between two warnings that this host's interfaces cannot be read.
+const HOST_ADDRS_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// When that warning was last logged.
+static HOST_ADDRS_WARNED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+fn warn_host_addrs_unread(e: &std::io::Error) {
+    let now = std::time::Instant::now();
+    let mut last = HOST_ADDRS_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_some_and(|t| now.duration_since(t) < HOST_ADDRS_WARN_EVERY) {
+        return;
+    }
+    *last = Some(now);
+    tracing::warn!(
+        error = %e,
+        "this host's interface addresses cannot be read; a tenant URL is checked against a \
+         listener on the unspecified address by loopback addresses only"
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,8 +326,16 @@ fn is_host_name(name: &str) -> bool {
         })
 }
 
-/// Whether the key-fetch clients connect `name` to the loopback addresses themselves.
+/// `name` as every check compares it: one trailing dot dropped (`localhost.` is `localhost`
+/// in DNS), in lower case.
+fn normal_name(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Whether the key-fetch clients connect `name` to the loopback addresses themselves, in any
+/// case and with or without a trailing dot.
 fn is_localhost(name: &str) -> bool {
+    let name = normal_name(name);
     name == "localhost" || name.ends_with(".localhost")
 }
 
@@ -288,7 +353,7 @@ impl EgressAllow {
             own: OwnListeners::default(),
         };
         for raw in entries {
-            let entry = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            let entry = normal_name(raw.trim());
             if entry.is_empty() {
                 return Err("an entry is empty".into());
             }
@@ -322,10 +387,10 @@ impl EgressAllow {
         &self.own
     }
 
-    /// Whether the list allows the host name `name` (compared in lower case, without a
-    /// trailing dot).
+    /// Whether the list allows the host name `name` (compared in lower case, without one
+    /// trailing dot, as `is_localhost` compares it).
     pub fn allows_name(&self, name: &str) -> bool {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let name = normal_name(name);
         self.names.iter().any(|p| match p {
             NamePattern::Exact(n) => *n == name,
             NamePattern::Below(suffix) => name.len() > suffix.len() && name.ends_with(suffix),
@@ -730,6 +795,49 @@ mod tests {
         assert!(a.check_url("file:///etc/passwd").is_err());
     }
 
+    /// A loopback name with a trailing dot, or in another case, is still a loopback name: it
+    /// needs a range holding `127.0.0.1` though the list names it, and it may not reach an own
+    /// listener. The same holds for the name the resolver is asked for.
+    #[tokio::test]
+    async fn a_loopback_name_with_a_trailing_dot_or_in_capitals_is_still_loopback() {
+        let a = allow(&["localhost", "*.localhost"]);
+        for url in [
+            "http://localhost.:9000/",
+            "http://LocalHost.:9000/",
+            "http://a.localhost.:9000/",
+            "http://A.LOCALHOST:9000/",
+        ] {
+            let e = a.check_url(url).unwrap_err();
+            assert!(e.contains("loopback name"), "{url}: {e}");
+        }
+        let own = OwnListeners::new(["127.0.0.1:9000".parse().unwrap()]);
+        let a = allow(&["localhost", "127.0.0.0/8"]).with_own_listeners(own);
+        let e = a.check_url("http://localhost.:9000/").unwrap_err();
+        assert!(e.contains("own listeners"), "{e}");
+        a.check_url("http://localhost.:9001/").unwrap();
+        for name in ["localhost.", "LOCALHOST", "a.LocalHost."] {
+            assert!(is_localhost(name), "{name}");
+        }
+        assert!(!is_localhost("localhost.example"));
+        assert!(!is_localhost("notlocalhost"));
+        // The list's entries are read the same way.
+        assert!(allow(&["LocalHost."]).allows_name("localhost"));
+        assert!(allow(&["localhost"]).allows_name("LOCALHOST."));
+        // The resolver: a loopback name with a trailing dot is not reached through the public
+        // addresses a listed name may have; it needs a range, as without the dot.
+        for name in ["localhost.", "a.localhost."] {
+            assert!(
+                resolved(&["localhost", "*.localhost"], name, &["8.8.8.8"])
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+            assert!(resolved(&["127.0.0.0/8"], name, &["127.0.0.1"])
+                .await
+                .is_ok());
+        }
+    }
+
     /// A resolver that answers from a table, and counts its lookups.
     struct Table(HashMap<String, Vec<IpAddr>>, AtomicUsize);
 
@@ -999,6 +1107,76 @@ mod tests {
         let url = reqwest::Url::parse("http://other.test/").unwrap();
         assert!(e.check_target(&url).is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A listener on the unspecified address is reached through the addresses of this host's
+    /// interfaces as read at the check (here a list given by the test), never through an
+    /// address a socket can merely be bound to: this host's own address left out of the list
+    /// is not reached, though a bind to it succeeds, as a bind to any address does with
+    /// non-local binds allowed. Loopback and the unspecified address are always this host's,
+    /// also when the interfaces cannot be read; then no other address is.
+    #[test]
+    fn this_host_is_its_interface_addresses_not_what_a_bind_accepts() {
+        let own = OwnListeners::new(["0.0.0.0:443".parse().unwrap(), "[::]:8443".parse().unwrap()]);
+        let listed = || -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![
+                "203.0.113.7".parse().unwrap(),
+                "2001:db8::7".parse().unwrap(),
+                "::ffff:198.51.100.9".parse().unwrap(),
+            ])
+        };
+        let reached = |a: &str, host: &dyn Fn() -> std::io::Result<Vec<IpAddr>>| {
+            own.reached_by_with(a.parse().unwrap(), host)
+        };
+        for a in [
+            "203.0.113.7:443",
+            "[::ffff:203.0.113.7]:443",
+            "198.51.100.9:443",
+            "[2001:db8::7]:8443",
+            "127.0.0.1:443",
+            "[::1]:8443",
+            "0.0.0.0:443",
+        ] {
+            assert!(reached(a, &listed), "{a}");
+        }
+        for a in [
+            "203.0.113.8:443",
+            "8.8.8.8:443",
+            "203.0.113.7:444",
+            "[2001:db8::8]:8443",
+        ] {
+            assert!(!reached(a, &listed), "{a}");
+        }
+        // The interfaces cannot be read: loopback and the unspecified address only.
+        let unread =
+            || -> std::io::Result<Vec<IpAddr>> { Err(std::io::Error::other("no interfaces")) };
+        for a in [
+            "127.0.0.1:443",
+            "127.0.0.9:443",
+            "[::1]:8443",
+            "0.0.0.0:443",
+            "[::]:8443",
+        ] {
+            assert!(reached(a, &unread), "{a}");
+        }
+        assert!(!reached("203.0.113.7:443", &unread));
+        // An address a bind accepts is not this host's unless the list holds it. Shown with
+        // one of this host's own addresses when it has one other than loopback (a bind to it
+        // succeeds without any sysctl); every assertion above holds without it.
+        if let Some(real) = interface_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(canonical_ip)
+            .find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        {
+            std::net::UdpSocket::bind(SocketAddr::new(real, 0)).unwrap();
+            assert!(!reached(&format!("{real}:443"), &listed), "{real}");
+            assert!(
+                reached(&format!("{real}:443"), &|| Ok(vec![real])),
+                "{real}"
+            );
+            assert!(!reached(&format!("{real}:443"), &unread), "{real}");
+        }
     }
 
     /// Which connections reach a listener: its own address and port; for a listener on the

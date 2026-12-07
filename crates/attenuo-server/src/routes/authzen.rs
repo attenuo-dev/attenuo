@@ -62,6 +62,7 @@ use serde_json::{json, Map, Value};
 
 use super::extract::Body;
 use super::parse_json;
+use crate::authz::{stop_replaced, TENANT_CHANGED};
 use crate::client_cert::ClientCertificate;
 use crate::clientauth;
 use crate::error::{ApiError, REASON_INVALID_TOKEN, REASON_MISSING_TOKEN};
@@ -409,6 +410,14 @@ fn evaluate_batch(
     let last = results.len().saturating_sub(1);
     for (i, a) in kept.into_iter().filter(|(i, _)| *i < last) {
         let now = state.clock.now_utc();
+        // The tenant's state too: an entry allowed on a state that is no longer in force is
+        // answered with its stop, never `true`.
+        if !crate::tenancy::in_force(state, tenant) {
+            let stop = stop_replaced(&tenant.pipeline, &a.chain, &a.call, a.decision_id, now);
+            let r = answer(state, &a.call, stop, a.pep_authenticated);
+            results[i] = serde_json::to_value(r).map_err(ApiError::internal)?;
+            continue;
+        }
         if let Err(mut stops) =
             tenant
                 .pipeline
@@ -1449,6 +1458,16 @@ fn evaluate_kept(
         pep_by_assertion,
         raw,
     )?;
+    // A request that found its tenant's state before a tenants reload replaced, disabled or
+    // removed it is not decided on it: a deny record and `decision: false`, as the MCP proxy
+    // answers `tenant_changed`.
+    if !crate::tenancy::in_force(state, tenant) {
+        let decision_id =
+            tenant
+                .pipeline
+                .record_rejection(&chain_value, &call, TENANT_CHANGED, now);
+        return Ok((refused_answer(TENANT_CHANGED, decision_id), None));
+    }
     let approval_token = match req.context.as_ref().and_then(|c| c.get("approval_token")) {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) => Some(t.clone()),
@@ -1471,18 +1490,7 @@ fn evaluate_kept(
         let decision_id = tenant
             .pipeline
             .record_rejection(&chain_value, &call, reason, now);
-        return Ok((
-            EvaluationResponse {
-                decision: false,
-                context: Some(json!({
-                    "reason": reason,
-                    "policy_ids": [],
-                    "diagnostics": [],
-                    "decision_id": decision_id,
-                })),
-            },
-            None,
-        ));
+        return Ok((refused_answer(reason, decision_id), None));
     }
     let ctx = attenuo_proxy::CallContext {
         approval_token,
@@ -1492,7 +1500,13 @@ fn evaluate_kept(
         // PEP's body chain (ADR-0033).
         token_presented: bearer.is_some(),
     };
-    let d = tenant.pipeline.decide_with(&chain_value, &call, &ctx, now);
+    let mut d = tenant.pipeline.decide_with(&chain_value, &call, &ctx, now);
+    // The pipeline checked the leases again after its append; the tenant's state is checked
+    // again at the same point. An allow decided on a state no longer in force is stopped with
+    // a follow-up deny naming it, never answered `true`.
+    if d.is_allow() && !crate::tenancy::in_force(state, tenant) {
+        d = stop_replaced(&tenant.pipeline, &chain_value, &call, d.decision_id, now);
+    }
     let kept = d.is_allow().then(|| KeptAllow {
         chain: chain_value,
         call: call.clone(),
@@ -1500,6 +1514,20 @@ fn evaluate_kept(
         pep_authenticated,
     });
     Ok((answer(state, &call, d, pep_authenticated), kept))
+}
+
+/// `decision: false` for a call refused with `reason` before the pipeline, its deny record
+/// `decision_id`.
+fn refused_answer(reason: &str, decision_id: uuid::Uuid) -> EvaluationResponse {
+    EvaluationResponse {
+        decision: false,
+        context: Some(json!({
+            "reason": reason,
+            "policy_ids": [],
+            "diagnostics": [],
+            "decision_id": decision_id,
+        })),
+    }
 }
 
 /// The AuthZEN answer to the pipeline's decision `d` about `call`.

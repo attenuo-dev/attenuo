@@ -186,6 +186,21 @@ pub struct AdminIdentity {
     pub credential: Option<CredentialId>,
 }
 
+/// What [`AdminCredentials::platform_admin_at`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformAdmin {
+    /// Role `admin` with a platform scope, not expired.
+    Holds,
+    /// No such credential: removed, or its token or name changed.
+    Unknown,
+    /// Its `expires_at` has passed.
+    Expired,
+    /// Its scope is no longer the platform's.
+    NotPlatform,
+    /// Its role is below `admin`.
+    NotAdmin,
+}
+
 /// The SHA-256 of an admin credential's token, as an identity carries it. Its `Debug` shows
 /// no digest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -653,6 +668,37 @@ impl AdminCredentials {
                 )
                 && c.identity.subject() == subject
         })
+    }
+
+    /// How the credential `credential`, which authenticated as `subject`, stands in this set at
+    /// `now` for a platform access (`POST /admin/tenants/{tenant}/access`), checked as a
+    /// request with its token would be: unknown (removed, its token or name changed), expired,
+    /// outside the platform's scope, below role `admin`, or a platform admin.
+    pub fn platform_admin_at(
+        &self,
+        credential: &CredentialId,
+        subject: &str,
+        now: OffsetDateTime,
+    ) -> PlatformAdmin {
+        let (_, one) = matches_in(&[self], &credential.0);
+        let identity = match identity_of(one, now) {
+            Err(AuthFailure::Unknown) => return PlatformAdmin::Unknown,
+            Err(AuthFailure::Expired { .. }) => return PlatformAdmin::Expired,
+            Ok(identity) => identity,
+        };
+        if identity.subject() != subject {
+            return PlatformAdmin::Unknown;
+        }
+        if !matches!(
+            identity.scope,
+            AdminScope::Platform | AdminScope::PlatformAndDefault
+        ) {
+            return PlatformAdmin::NotPlatform;
+        }
+        if identity.role != AdminRole::Admin {
+            return PlatformAdmin::NotAdmin;
+        }
+        PlatformAdmin::Holds
     }
 
     /// The SHA-256 of `[admin] token`, when one is configured.

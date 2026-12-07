@@ -95,7 +95,7 @@ mod shared_policy;
 mod usage;
 mod windows;
 
-pub(crate) use authorizer::InForceCheck;
+pub(crate) use authorizer::{stop_replaced, InForceCheck, TENANT_CHANGED};
 pub use authorizer::{ServerAuthorizer, VERIFIED_TOKENS_CAPACITY, VERIFIED_TOKEN_MAX_BYTES};
 pub use budgets::{
     budget_json, BudgetView, CounterSource, LimitHit, StatedBudget, StatedLimit, MAX_STATED_LIMITS,

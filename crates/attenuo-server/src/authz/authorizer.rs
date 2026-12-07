@@ -226,6 +226,19 @@ pub(crate) const TENANT_CHANGED: &str = "tenant_changed";
 const STATE_REPLACED: &str =
     "the tenant's state it was decided in was replaced after that decision was recorded";
 
+/// Stop the call `call`, allowed in the decision `allow` on a tenant's state that is no longer
+/// in force: a follow-up deny record naming the allow, with the reason [`TENANT_CHANGED`].
+/// Returns the decision the call is answered with, which is never an allow.
+pub(crate) fn stop_replaced(
+    pipeline: &crate::authz::Pipeline,
+    chain: &DelegationChain,
+    call: &ToolCall,
+    allow: Uuid,
+    now: OffsetDateTime,
+) -> crate::authz::PipelineDecision {
+    pipeline.stop_one_allowed(chain, call, allow, TENANT_CHANGED, STATE_REPLACED, now)
+}
+
 /// Whether a tenant's state is still the one its routes are served from
 /// ([`ServerAuthorizer::for_tenant`]).
 pub(crate) type InForceCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -538,11 +551,11 @@ impl Authorizer for ServerAuthorizer {
                 .await;
             return AuthDecision::deny(TENANT_CHANGED, id);
         }
-        let (chain, call, ctx) = (chain.clone(), call.clone(), ctx.clone());
+        let (owned_chain, owned_call, ctx) = (chain.clone(), call.clone(), ctx.clone());
         let started = Instant::now();
         let (d, decide_time) = on_blocking_pool(&self.pipeline, move |p| {
             let t = Instant::now();
-            let d = p.decide_with(&chain, &call, &ctx, now);
+            let d = p.decide_with(&owned_chain, &owned_call, &ctx, now);
             (d, t.elapsed())
         })
         .await;
@@ -552,6 +565,19 @@ impl Authorizer for ServerAuthorizer {
             .metrics()
             .observe_stage(Stage::BlockingPool, hop);
         tracing::debug!(blocking_pool_us = micros(hop), "decision returned");
+        // The pipeline checked the leases again after its append, and the proxy relies on
+        // that (`rechecks_after_append`) to forward a lone allowed call without another check.
+        // The tenant's state is checked again at the same point: a call allowed on a state
+        // that was replaced, disabled or removed while it was decided is stopped with a
+        // follow-up deny naming its allow, as `recheck_allowed` stops it.
+        if d.decision.is_allow() && self.check_in_force().is_err() {
+            let (chain, call) = (chain.clone(), call.clone());
+            let stop = on_blocking_pool(&self.pipeline, move |p| {
+                stop_replaced(p, &chain, &call, d.decision_id, now)
+            })
+            .await;
+            return auth_decision(stop);
+        }
         auth_decision(d)
     }
 

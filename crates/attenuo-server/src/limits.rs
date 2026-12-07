@@ -88,6 +88,8 @@ pub(crate) struct Limits {
     /// tenant directories (a request reaches these tables only once its tenant was found), so
     /// the map grows with them only.
     tenant_tables: Mutex<BTreeMap<String, Arc<RateTables>>>,
+    /// Whether a tenant is served now ([`Self::watch_served`]); unset, every tenant is.
+    served: std::sync::OnceLock<crate::tenant::ServedCheck>,
     /// What each new set of tables is made with.
     rates: Rates,
     metrics: Arc<Metrics>,
@@ -176,27 +178,63 @@ impl Limits {
             }),
             default_tables: Arc::new(rates.tables()),
             tenant_tables: Mutex::new(BTreeMap::new()),
+            served: std::sync::OnceLock::new(),
             rates,
             metrics,
             full_logged: Mutex::new(None),
         }
     }
 
+    /// Ask `served` whether a tenant is served before new tables are kept for it. Set once,
+    /// when the server's state is made; a later call does nothing.
+    pub(crate) fn watch_served(&self, served: crate::tenant::ServedCheck) {
+        let _ = self.served.set(served);
+    }
+
+    /// The default tenant's rate tables.
+    pub(crate) fn default_tables(&self) -> Arc<RateTables> {
+        Arc::clone(&self.default_tables)
+    }
+
     /// The rate tables of `tenant`: the default tenant's own, or another tenant's, the same
     /// for as long as it is served.
-    pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Arc<RateTables> {
+    ///
+    /// `None` for a tenant other than the default that is not served now and has no tables
+    /// kept: a request still in flight for a tenant that a reload just removed or disabled is
+    /// refused (`404 tenant_unknown`) rather than counted in tables of its own, so it can
+    /// neither leave tables behind after the reload dropped them nor start a new count that
+    /// lets it past its limit. Asked under the lock [`retain_tenants`](Self::retain_tenants)
+    /// takes, so a sweep after the tenants changed sees every table made before it.
+    pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Option<Arc<RateTables>> {
         if tenant.is_default() {
-            return Arc::clone(&self.default_tables);
+            return Some(Arc::clone(&self.default_tables));
         }
         let mut tables = self
             .tenant_tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            tables
-                .entry(tenant.as_str().to_owned())
-                .or_insert_with(|| Arc::new(self.rates.tables())),
-        )
+        if let Some(t) = tables.get(tenant.as_str()) {
+            return Some(Arc::clone(t));
+        }
+        if !self
+            .served
+            .get()
+            .is_none_or(|served| served(tenant.as_str()))
+        {
+            return None;
+        }
+        let made = Arc::new(self.rates.tables());
+        tables.insert(tenant.as_str().to_owned(), Arc::clone(&made));
+        Some(made)
+    }
+
+    /// [`tables_of`](Self::tables_of), or the refusal of a tenant no longer served.
+    fn tables_or_refuse(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<Arc<RateTables>, ApiError> {
+        self.tables_of(tenant)
+            .ok_or_else(crate::tenancy::routes::tenant_unknown)
     }
 
     /// Drop the tables of each other tenant that `keep` does not name: a tenant removed or
@@ -255,7 +293,7 @@ impl Limits {
         tenant: &attenuo_core::TenantId,
         chain_id: &str,
     ) -> Result<(), ApiError> {
-        let tables = self.tables_of(tenant);
+        let tables = self.tables_or_refuse(tenant)?;
         let Some(limiter) = &tables.authzen_search else {
             return Ok(());
         };
@@ -296,7 +334,7 @@ impl Limits {
         if let Some(mark) = mark {
             mark.set_authenticated();
         }
-        let tables = self.tables_of(tenant);
+        let tables = self.tables_or_refuse(tenant)?;
         let Some(limiter) = &tables.token else {
             return Ok(());
         };
@@ -325,7 +363,7 @@ impl Limits {
         if let Some(mark) = mark {
             mark.set_authenticated();
         }
-        let tables = self.tables_of(tenant);
+        let tables = self.tables_or_refuse(tenant)?;
         let Some(limiter) = &tables.token else {
             return Ok(());
         };
@@ -1166,10 +1204,19 @@ mod tests {
         let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
         let beta = attenuo_core::TenantId::parse("beta").unwrap();
         let dt = attenuo_core::TenantId::default_tenant();
-        assert!(Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&alpha)));
-        assert!(!Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&beta)));
-        assert!(!Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&dt)));
-        let a = l.tables_of(&alpha);
+        assert!(Arc::ptr_eq(
+            &l.tables_of(&alpha).unwrap(),
+            &l.tables_of(&alpha).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &l.tables_of(&alpha).unwrap(),
+            &l.tables_of(&beta).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &l.tables_of(&alpha).unwrap(),
+            &l.tables_of(&dt).unwrap()
+        ));
+        let a = l.tables_of(&alpha).unwrap();
         for run in ["r1", "r2"] {
             l.admit_mcp(&a, run).unwrap();
             l.admit_search(&alpha, run).unwrap();
@@ -1179,10 +1226,56 @@ mod tests {
         assert!(l.admit_search(&alpha, "r3").is_err());
         assert!(l.admit_agent(None, &alpha, "r3").is_err());
         for t in [&beta, &dt] {
-            l.admit_mcp(&l.tables_of(t), "r3").unwrap();
+            l.admit_mcp(&l.tables_of(t).unwrap(), "r3").unwrap();
             l.admit_search(t, "r3").unwrap();
             l.admit_agent(None, t, "r3").unwrap();
         }
+    }
+
+    /// Tables are kept only for a tenant served when they are made, and none are made for a
+    /// tenant no longer served: a request still in flight for a tenant that a reload just
+    /// stopped serving is refused `404 tenant_unknown` (it is neither counted in tables of its
+    /// own nor left with tables after the reload dropped them). A tenant served keeps its own.
+    #[test]
+    fn a_tenant_no_longer_served_gets_no_tables_and_is_refused() {
+        let section = LimitsSection {
+            token_requests_per_minute: 5,
+            authzen_search_requests_per_minute: 5,
+            ..LimitsSection::default()
+        };
+        let l = Limits::new(&section, Metrics::new());
+        let served = Arc::new(Mutex::new(vec!["alpha".to_owned()]));
+        let seen = Arc::clone(&served);
+        l.watch_served(Arc::new(move |name: &str| {
+            seen.lock().unwrap().iter().any(|s| s == name)
+        }));
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let beta = attenuo_core::TenantId::parse("beta").unwrap();
+        l.admit_agent(None, &alpha, "a").unwrap();
+        assert_eq!(l.tenants_with_tables(), ["alpha"]);
+        // `alpha` removed; the reload's sweep drops its tables.
+        served.lock().unwrap().clear();
+        l.retain_tenants(&|name| served.lock().unwrap().iter().any(|s| s == name));
+        assert!(l.tenants_with_tables().is_empty());
+        // Requests that were past the tenant lookup before the reload.
+        assert!(l.tables_of(&alpha).is_none());
+        for refused in [
+            l.admit_agent(None, &alpha, "a"),
+            l.check_agent(None, &alpha, "a"),
+            l.admit_search(&alpha, "run"),
+        ] {
+            let e = refused.unwrap_err();
+            assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
+            assert_eq!(e.code, "tenant_unknown");
+        }
+        assert!(l.tenants_with_tables().is_empty());
+        // `beta` added and served.
+        served.lock().unwrap().push("beta".to_owned());
+        assert!(Arc::ptr_eq(
+            &l.tables_of(&beta).unwrap(),
+            &l.tables_of(&beta).unwrap()
+        ));
+        assert_eq!(l.tenants_with_tables(), ["beta"]);
     }
 
     /// `authzen_search_requests_per_minute` (SR-117): off by default; on, a run gets N
@@ -1199,7 +1292,7 @@ mod tests {
             s.authzen_search_requests_per_minute = 2;
             s.mcp_requests_per_minute = 2;
         });
-        let tables = l.tables_of(&dt);
+        let tables = l.tables_of(&dt).unwrap();
         // Two MCP requests of run-a spend none of its searches.
         l.admit_mcp(&tables, "run-a").unwrap();
         l.admit_mcp(&tables, "run-a").unwrap();
