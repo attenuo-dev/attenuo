@@ -1090,12 +1090,12 @@ fn every_engine_is_built_with_the_guard() {
     );
 }
 
-/// Both reloads are platform admin routes (with the other admin routes: here the main listener), mounted with tenancy on: the
-/// guard reload at `POST /admin/guard/reload`, a tenant's policy reload at
-/// `POST /admin/tenants/{tenant}/policies/reload`. No tenant admin route is mounted for it
-/// (`/t/{tenant}/admin/...` is plan PR 10's): such a path is the tenant's catch-all.
+/// The guard reload is a platform admin route (`POST /admin/guard/reload`); a tenant's policy
+/// reload is the tenant's own admin route (`POST /t/{tenant}/admin/policies/reload`), which
+/// the platform admin reaches only after `POST /admin/tenants/{tenant}/access` (ADR-0039
+/// section 4). Neither is reached with a tenant's agent token.
 #[tokio::test]
-async fn the_reloads_are_platform_admin_routes() {
+async fn the_guard_reload_is_a_platform_route_and_the_policy_reload_a_tenant_route() {
     let f = Fixture::new(Some(GUARD));
     let (app, state) = f.server();
     let token = admin_token();
@@ -1105,26 +1105,35 @@ async fn the_reloads_are_platform_admin_routes() {
         body["policy_ids"],
         json!(["platform:no-delete", "platform:no-push"])
     );
-    let (status, body) = post(
+    // The platform's token reaches no tenant before an access.
+    let (status, body) = post(&app, "/t/alpha/admin/policies/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown");
+    // The old platform path is gone.
+    let (status, _) = post(
         &app,
         "/admin/tenants/alpha/policies/reload",
         &token,
         json!({}),
     )
     .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = post(
+        &app,
+        "/admin/tenants/alpha/access",
+        &token,
+        json!({"reason": "reload alpha's policies"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(&app, "/t/alpha/admin/policies/reload", &token, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tenant"], "alpha");
     assert_eq!(body["changed"], false);
-    let (status, body) = post(
-        &app,
-        "/admin/tenants/nobody/policies/reload",
-        &token,
-        json!({}),
-    )
-    .await;
+    let (status, body) = post(&app, "/t/nobody/admin/policies/reload", &token, json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "tenant_unknown");
-    // A tenant's own token reaches no reload at a tenant path.
+    // A tenant's own agent token is no admin credential.
     let alpha = tenant(&state, "alpha").await;
     let tenant_token = mint_root(&state, &alpha);
     let (status, body) = post(
@@ -1134,9 +1143,7 @@ async fn the_reloads_are_platform_admin_routes() {
         json!({}),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, _) = post(&app, "/t/alpha/admin/policies/reload", &token, json!({})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
 
 /// A takeover re-reads the guard from this node's disk, before the tenants: a node that takes

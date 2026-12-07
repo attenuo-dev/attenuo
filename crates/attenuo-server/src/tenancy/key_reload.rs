@@ -1,5 +1,6 @@
 //! A tenant's keys reload (ADR-0039 section 3; plan PR 7): the function behind
-//! `POST /t/{tenant}/admin/keys/reload`, which plan PR 10 mounts. It reads the tenant's key
+//! `POST /t/{tenant}/admin/keys/reload`, one of the tenant's admin routes (plan PR 10,
+//! `crate::tenancy::admin_routes`). It reads the tenant's key
 //! again from where the platform keeps it ([`crate::tenancy::keys::KeySource`]), checks it as
 //! the default tenant's keys reload checks its keys, and puts it in force for that tenant
 //! alone: its issuer, verifier, JWKS and checkpoint keys, and the signer and the trusted keys
@@ -68,6 +69,30 @@ pub struct TenantKeysReloadBody {
     /// tenant's chain holds, or signs them now (`keys_reload_drops_audit_key` without it).
     #[serde(default)]
     pub allow_drop_audit_key: bool,
+}
+
+/// `POST /t/{tenant}/admin/keys/reload` (role `admin`, a tenant route, mounted only with
+/// tenancy on; ADR-0039 sections 3 and 4): [`reload_tenant_keys`] for the tenant of the
+/// request's context, which the dispatch of the tenant routes resolved from the path. The body
+/// is empty or a [`TenantKeysReloadBody`].
+///
+/// # Errors
+///
+/// 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
+pub(crate) async fn reload_own_keys(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    tenant: crate::tenant::TenantCtx,
+    axum::Extension(who): axum::Extension<AdminIdentity>,
+    crate::routes::extract::Body(body): crate::routes::extract::Body,
+) -> Result<axum::Json<Value>, ApiError> {
+    let opts: TenantKeysReloadBody = if body.is_empty() {
+        TenantKeysReloadBody::default()
+    } else {
+        crate::routes::parse_json(&body)?
+    };
+    reload_tenant_keys(&state, tenant.name(), who, opts)
+        .await
+        .map(axum::Json)
 }
 
 /// The `kid`s of the platform's keys, which no tenant may use: the default tenant's verifying

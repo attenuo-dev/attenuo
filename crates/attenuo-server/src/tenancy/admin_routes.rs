@@ -1,0 +1,123 @@
+//! The admin routes of the tenants other than the default (ADR-0039 section 4; plan PR 10).
+//!
+//! A tenant's admin routes are the default tenant's, under `/t/{tenant}/admin/`. Each outer
+//! template below goes to the dispatch of the tenant routes ([`super::routes::dispatch`]),
+//! which resolves the tenant from the path before anything else is read (`404
+//! tenant_unknown` for a segment that is no tenant served here), rewrites the path to the
+//! unprefixed one and calls the router of the tenant's admin handlers ([`handlers`]): the same
+//! handlers as the default tenant's, behind the same [`require_admin`] and response headers.
+//! The handlers reach their tenant through `TenantCtx`, which is the tenant the dispatch
+//! resolved; [`require_admin`] then checks that the credential's scope covers that tenant
+//! (`crate::operators::reaches`), and answers the same `404 tenant_unknown` when it does not.
+//!
+//! Mounted only with tenancy on, where the admin routes are: on the main listener, or on
+//! `[admin] listen` when that is set. Never on the forwarding listener.
+//!
+//! **What is mounted.** The routes that act only through the tenant's own context:
+//! `whoami`, leases, budget refunds, the audit log and its export, the policies and their dry
+//! run, approvals; and the tenant's own policy reload and keys reload, which take the tenant
+//! from the context and run the tenant's reloads
+//! ([`crate::tenancy::policy_reload::reload_tenant_policies`],
+//! [`crate::tenancy::key_reload::reload_tenant_keys`]). Not mounted: the routes that read the
+//! platform's config file (`/admin/operators/reload`, `/admin/agents/reload`), the dev root
+//! mint, the audit retention routes (a tenant has no `[audit.retention]` yet), the lint of the
+//! policy file on disk (`/admin/policies/check`, which reads the file outside the tenant's
+//! checked bytes), and every platform route. Under the prefix those paths are unknown paths.
+//! A test (`operators::tests::every_mounted_admin_route_has_an_explicit_role`) holds the outer
+//! templates and the handlers' routes to one list, each in `ROUTE_ROLES` with a scope kind
+//! that may be served under a tenant.
+//!
+//! [`require_admin`]: crate::routes::admin::require_admin
+
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::routing::{get, post};
+use axum::Router;
+
+use super::routes::{dispatch, Inner};
+use crate::state::AppState;
+
+/// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
+pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let inner = Inner::Handlers(handlers(state));
+    let to = |inner: &Inner| {
+        let inner = inner.clone();
+        move |State(state): State<Arc<AppState>>, req: Request| {
+            let inner = inner.clone();
+            async move { dispatch(state, inner, req).await }
+        }
+    };
+    Router::new()
+        .route("/t/{tenant}/admin/whoami", get(to(&inner)))
+        .route("/t/{tenant}/admin/leases/revoke", post(to(&inner)))
+        .route("/t/{tenant}/admin/leases/{lease_id}", get(to(&inner)))
+        .route(
+            "/t/{tenant}/admin/leases/{lease_id}/revoke",
+            post(to(&inner)),
+        )
+        .route("/t/{tenant}/admin/leases/{lease_id}/tree", get(to(&inner)))
+        .route("/t/{tenant}/admin/budgets/refund", post(to(&inner)))
+        .route("/t/{tenant}/admin/audit", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/verify", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/entries/{seq}", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/records/{id}", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/checkpoints", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/checkpoint", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/export", get(to(&inner)))
+        .route("/t/{tenant}/admin/audit/export/sinks", get(to(&inner)))
+        .route("/t/{tenant}/admin/policies", get(to(&inner)))
+        .route("/t/{tenant}/admin/policies/evaluate", post(to(&inner)))
+        .route("/t/{tenant}/admin/policies/reload", post(to(&inner)))
+        .route("/t/{tenant}/admin/keys/reload", post(to(&inner)))
+        .route("/t/{tenant}/admin/approvals", get(to(&inner)))
+        .route(
+            "/t/{tenant}/admin/approvals/{id}",
+            get(to(&inner)).post(to(&inner)),
+        )
+}
+
+/// The router of the tenants' admin handlers at their unprefixed paths, which [`dispatch`]
+/// calls with the tenant in the request. Any other path is `404` with an empty body.
+fn handlers(state: &Arc<AppState>) -> Router {
+    use crate::routes::{admin, approvals, policies};
+    use crate::tenancy::{key_reload, policy_reload};
+
+    Router::new()
+        .route("/admin/whoami", get(admin::whoami))
+        .route("/admin/leases/revoke", post(admin::revoke_by_selector))
+        .route("/admin/leases/{lease_id}", get(admin::lease_status))
+        .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))
+        .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))
+        .route("/admin/budgets/refund", post(admin::refund_budget))
+        .route("/admin/audit", get(admin::audit_range))
+        .route("/admin/audit/verify", get(admin::audit_verify))
+        .route("/admin/audit/entries/{seq}", get(admin::audit_entry))
+        .route("/admin/audit/records/{id}", get(admin::audit_record))
+        .route("/admin/audit/checkpoints", get(admin::audit_checkpoints))
+        .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))
+        .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
+        .route("/admin/policies", get(policies::get_policies))
+        .route(
+            "/admin/policies/evaluate",
+            post(policies::evaluate_policies),
+        )
+        .route(
+            "/admin/policies/reload",
+            post(policy_reload::reload_own_policies),
+        )
+        .route("/admin/keys/reload", post(key_reload::reload_own_keys))
+        .route("/admin/approvals", get(approvals::admin_list))
+        .route(
+            "/admin/approvals/{id}",
+            get(approvals::admin_get).post(approvals::admin_decide),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin::require_admin,
+        ))
+        // Added last, so it wraps `require_admin` and its 401/403/404 answers get the headers.
+        .route_layer(axum::middleware::from_fn(admin::admin_response_headers))
+        .with_state(state.clone())
+}

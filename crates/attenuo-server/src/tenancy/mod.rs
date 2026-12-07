@@ -17,16 +17,19 @@
 //! **Routes.** A tenant other than the default is a [`spec::TenantSpec`]: its checked config,
 //! the caps in force, its digest and whether it is enabled; and its keys (PR 7). Its routes on
 //! the main listener, under `/t/{tenant}/` (`routes`, PR 8), are served from a
-//! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). It has no
-//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), and no notifiers or
-//! export sinks (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
+//! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). Its admin
+//! routes are under `/t/{tenant}/admin/` (`admin_routes`, PR 10), for its own `[[operators]]`
+//! and for a platform admin with a grant of `POST /admin/tenants/{tenant}/access` (`access`).
+//! It has no notifiers or export sinks yet (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
 //! with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
 //! tenancy through a test-only constructor.
 
+pub(crate) mod access;
 pub(crate) mod admin;
+pub(crate) mod admin_routes;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
@@ -488,6 +491,9 @@ pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Change
 
 #[cfg(test)]
 mod registry_tests;
+
+#[cfg(test)]
+mod admin_scope_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]

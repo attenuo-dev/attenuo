@@ -1,7 +1,7 @@
 //! A tenant's policy reload (ADR-0039 section 5; plan PR 9): the function behind
-//! `POST /t/{tenant}/admin/policies/reload`, which plan PR 10 mounts with the tenant admin
-//! routes. Until then the platform admin reaches it at
-//! `POST /admin/tenants/{tenant}/policies/reload` (mounted only with tenancy on).
+//! `POST /t/{tenant}/admin/policies/reload`, one of the tenant's admin routes (plan PR 10,
+//! `crate::tenancy::admin_routes`), mounted only with tenancy on. A platform admin reaches it
+//! only with a live grant of `POST /admin/tenants/{tenant}/access`, as any tenant route.
 //!
 //! **What it reads, and from which bytes.** A tenant's state is built only from the bytes a
 //! load checked and whose digest is recorded in its spec (plan PR 8, "From the bytes the reload
@@ -122,7 +122,9 @@ fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
     }
 }
 
-fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
+/// `canonical` relative to the tenant `id`'s directory, with `/` between its parts: how an
+/// answer names a tenant's file without showing where the tenants directory is.
+pub(crate) fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) -> String {
     let root = tenancy.directory().join(id.as_str());
     canonical
         .strip_prefix(&root)
@@ -430,17 +432,21 @@ async fn refused(
     refusal
 }
 
-/// `POST /admin/tenants/{tenant}/policies/reload` (role `admin`, platform; mounted only with
-/// tenancy on): [`reload_tenant_policies`] for the tenant the path names. Plan PR 10 mounts the
-/// same function as `POST /t/{tenant}/admin/policies/reload` for the tenant's own admins.
+/// `POST /t/{tenant}/admin/policies/reload` (role `admin`, a tenant route, mounted only with
+/// tenancy on; ADR-0039 sections 4 and 5): [`reload_tenant_policies`] for the tenant of the
+/// request's context, which the dispatch of the tenant routes resolved from the path. The
+/// credential's scope was checked for that tenant before this runs: the tenant's own admins,
+/// or a platform admin with a live grant of `POST /admin/tenants/{tenant}/access`.
 ///
 /// # Errors
 ///
 /// As [`reload_tenant_policies`].
-pub(crate) async fn reload_tenant_policies_route(
+pub(crate) async fn reload_own_policies(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path(tenant): axum::extract::Path<String>,
+    tenant: crate::tenant::TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
-    reload_tenant_policies(&state, &tenant, who).await.map(Json)
+    reload_tenant_policies(&state, tenant.name(), who)
+        .await
+        .map(Json)
 }
