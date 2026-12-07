@@ -3160,7 +3160,8 @@ pub struct LimitsSection {
     /// Default 30, between 1 and 3600.
     #[serde(default = "default_request_body_timeout_seconds")]
     pub request_body_timeout_seconds: u64,
-    /// How long, in seconds, a route other than `/mcp/{server}` and `/admin/*` may take to
+    /// How long, in seconds, a route other than the proxy (`/mcp/{server}`, a tenant's
+    /// `/t/{tenant}/mcp/{server}`) and `/admin/*` may take to
     /// answer. Default 60, between 1 and 3600.
     #[serde(default = "default_request_timeout_seconds")]
     pub request_timeout_seconds: u64,

@@ -173,7 +173,41 @@ pub struct ProxyConfig {
     /// so a token bound to no resource is accepted as before, and a bound one nowhere.
     #[serde(default)]
     pub resource_binding: ResourceBinding,
+    /// The HTTP client every request to every upstream goes through, with a credential or
+    /// without, in place of the proxy's own clients. `None` (the default): the proxy's own,
+    /// which follow no redirect, and for an upstream with a credential on plain `http://` or a
+    /// loopback host use no proxy of the environment. For a caller that bounds where upstream
+    /// requests may go (the server's tenants and their `[tenancy] egress_allow`): it builds
+    /// the client so that it follows no redirect, and checks every upstream URL before it
+    /// puts the upstream in this config. Never serialized.
+    #[serde(skip)]
+    pub upstream_client: Option<UpstreamClient>,
 }
+
+/// A client for [`ProxyConfig::upstream_client`]. Two are equal only when they are the same
+/// client.
+#[derive(Debug, Clone)]
+pub struct UpstreamClient(std::sync::Arc<reqwest::Client>);
+
+impl UpstreamClient {
+    /// Wrap `client`.
+    pub fn new(client: reqwest::Client) -> Self {
+        Self(std::sync::Arc::new(client))
+    }
+
+    /// The client.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.0
+    }
+}
+
+impl PartialEq for UpstreamClient {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for UpstreamClient {}
 
 /// A [`ProxyConfig::resource_metadata`] URL that cannot be put in a `WWW-Authenticate`
 /// challenge as it is ([`ProxyConfig::with_challenges`]).
@@ -254,7 +288,14 @@ impl ProxyConfig {
             resource_metadata: BTreeMap::new(),
             offer_dpop: false,
             resource_binding: ResourceBinding::default(),
+            upstream_client: None,
         }
+    }
+
+    /// Set [`ProxyConfig::upstream_client`].
+    pub fn with_upstream_client(mut self, client: UpstreamClient) -> Self {
+        self.upstream_client = Some(client);
+        self
     }
 
     /// Set [`ProxyConfig::resource_binding`].

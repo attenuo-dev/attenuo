@@ -185,6 +185,7 @@ async fn each_step_up_route_needs_a_recent_sign_in_and_runs_after_a_step_up() {
     // The step-up: a new sign-in at the provider for this session.
     let before = h.auth_time(&session).await;
     let live = h.live().await;
+    let earliest = h.now();
     let s = h.start_step_up(&session).await;
     let q: HashMap<String, String> = reqwest::Url::parse(&s.location)
         .unwrap()
@@ -216,8 +217,13 @@ async fn each_step_up_route_needs_a_recent_sign_in_and_runs_after_a_step_up() {
         Some("")
     );
     assert_eq!(h.live().await, live, "a step-up made a session");
-    let after = h.auth_time(&session).await;
-    assert_eq!(after, json!(h.now()), "before: {before}");
+    // The provider stamps `auth_time` with its own read of the clock, which may be a second
+    // before this one: the new value lies between the start of the step-up and now.
+    let after = h.auth_time(&session).await.as_i64().unwrap();
+    assert!(
+        (earliest..=h.now()).contains(&after),
+        "after: {after}, before: {before}"
+    );
     for (path, body) in ON_THE_CONSOLE {
         let (st, v) = h.post_with(&session, path, body).await;
         assert_ran(st, &v, path);
@@ -368,6 +374,9 @@ async fn a_step_up_cannot_attach_to_another_session() {
     let bob = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
     let (a0, b0) = (h.auth_time(&alice).await, h.auth_time(&bob).await);
+    // Alice's second session has its own sign-in time: the clock runs on between the two
+    // sign-ins, and may cross a second.
+    let a2 = h.auth_time(&alice_two).await;
 
     // Bob's browser starts a step-up; the provider signs in Alice.
     h.idp.knobs(|k| k.claims = None);
@@ -407,7 +416,7 @@ async fn a_step_up_cannot_attach_to_another_session() {
     );
     assert_eq!(
         h.auth_time(&alice_two).await,
-        a0,
+        a2,
         "the other session was raised"
     );
     assert_eq!(h.auth_time(&alice).await, a0);
@@ -974,9 +983,10 @@ async fn the_gate_and_the_callback_bounds() {
         (StatusCode::BAD_REQUEST, "console_step_up_not_fresh")
     );
     assert_eq!(h.auth_time(&session).await, before);
-    // At T - 60, the leeway: accepted.
-    let t = h.now();
+    // At T - 60, the leeway: accepted. The clock is read after the start, so a second that
+    // passes between the two leaves the claim inside the leeway, never a second outside it.
     let s = h.start_step_up(&session).await;
+    let t = h.now();
     h.clock.advance(Duration::from_secs(200));
     h.idp.claims(move |c| {
         c.insert("auth_time".into(), json!(t - 60));

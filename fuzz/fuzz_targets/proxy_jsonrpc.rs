@@ -348,6 +348,8 @@ fn world() -> &'static World {
                     resource_metadata: Default::default(),
                     offer_dpop: false,
                     resource_binding: Default::default(),
+                    // The proxy's own clients, as the default tenant's proxy has.
+                    upstream_client: None,
                 };
                 attenuo_proxy::router(config, auth.clone())
             })

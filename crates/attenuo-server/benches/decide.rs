@@ -448,7 +448,11 @@ fn bench_decide(c: &mut Criterion) {
             store.leases.clone(),
             store.audit.clone(),
         ));
-        let auth = ServerAuthorizer::new(verifier.clone(), pipeline.clone());
+        let auth = ServerAuthorizer::new(
+            verifier.clone(),
+            pipeline.clone(),
+            attenuo_core::TenantId::default_tenant(),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();

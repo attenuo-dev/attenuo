@@ -53,6 +53,11 @@ use crate::listen::ServedForwarded;
 pub(crate) const CLIENT_CERT: &str = "client-cert";
 /// The chain header (RFC 9440 §2.3).
 pub(crate) const CLIENT_CERT_CHAIN: &str = "client-cert-chain";
+/// Every request header this listener's rules read as a statement of the forwarding proxy
+/// (`[server.forwarded_client_cert]`). A tenant's upstream credential may not use one of these
+/// names (`crate::tenancy::spec`): a tenant upstream that points at one of the server's
+/// listeners must not be able to send them with a value of its choosing.
+pub(crate) const READ_HEADERS: &[&str] = &[CLIENT_CERT, CLIENT_CERT_CHAIN];
 
 /// Most DER bytes of one forwarded certificate. A client certificate is rarely over 2 KiB; a
 /// certificate with many names may be larger.
@@ -717,6 +722,10 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "as /approvals/{id}, for the tenant",
     ),
     (
+        "/t/{tenant}/mcp/{server}",
+        "as /mcp/{server}, for the tenant",
+    ),
+    (
         "/t/{tenant}/.well-known/jwks.json",
         "as /.well-known/jwks.json, for the tenant",
     ),
@@ -760,6 +769,10 @@ pub(crate) const NOT_SERVED_ROUTES: &[(&str, &str)] = &[
         "/ext-authz/v1/mcp/{server}",
         "a gateway calls it directly, with the agent's request headers copied into its check; \
          on this listener a copied Client-Cert would be read as one the proxy checked",
+    ),
+    (
+        "/t/{tenant}/ext-authz/v1/mcp/{server}",
+        "as /ext-authz/v1/mcp/{server}, for the tenant",
     ),
     ("/", "the console listener's own router, not the main one"),
     ("/favicon.svg", "the console listener's own router"),

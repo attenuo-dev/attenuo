@@ -139,6 +139,11 @@ pub struct LintOptions {
     /// impossible are then dropped for policies that read either, because the cause is the
     /// missing declaration, not the policy. Other impossible policies still warn.
     pub undeclared_catalog: bool,
+    /// The policies are a tenant's with tenancy on (ADR-0039 section 5): every id a reload
+    /// would refuse there is an error, stage `ids` ([`crate::tenant_policy_id_problem`]: an id
+    /// only the platform guard may use, or one that is not printable ASCII or has a space at
+    /// either end). Off, ids are checked as an engine without tenancy checks them.
+    pub platform_ids_reserved: bool,
 }
 
 /// Whether the policy reads `context.input` or `...attributes`, whose attributes come from the
@@ -384,6 +389,13 @@ pub fn lint_with_options(policy_text: &str, schema_text: &str, options: LintOpti
     };
     report.policy_ids = policies.policies().map(|p| p.id().to_string()).collect();
     report.policy_ids.sort();
+    if options.platform_ids_reserved {
+        for (id, message) in crate::tenant_id_problems(&policies) {
+            report
+                .issues
+                .push(issue(LintSeverity::Error, "ids", Some(id), message, None));
+        }
+    }
     report
         .issues
         .extend(bare_action_issues(policy_text, options));
@@ -523,6 +535,36 @@ mod tests {
         );
         assert!(!r.has_errors(), "{:?}", r.issues);
         assert_eq!(r.warning_count(), 1, "{:?}", r.issues);
+    }
+
+    /// With tenancy on the lint refuses the ids a reload refuses there, and only then.
+    #[test]
+    fn reserved_ids_are_errors_only_for_a_tenant() {
+        let text = "@id(\"platform:x\")\npermit(principal, action == Action::\"github/read_file\", resource);\n\
+                    @id(\"\u{200b}platform:y\")\npermit(principal, action == Action::\"github/read_file\", resource);\n";
+        let open = lint(text, &schema());
+        assert!(!open.has_errors(), "{:?}", open.issues);
+        let tenant = lint_with_options(
+            text,
+            &schema(),
+            LintOptions {
+                platform_ids_reserved: true,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<_> = tenant
+            .issues
+            .iter()
+            .filter(|i| i.stage == "ids")
+            .map(|i| i.policy_id.clone().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["platform:x", "\u{200b}platform:y"],
+            "{:?}",
+            tenant.issues
+        );
+        assert_eq!(tenant.error_count(), 2, "{:?}", tenant.issues);
     }
 
     #[test]

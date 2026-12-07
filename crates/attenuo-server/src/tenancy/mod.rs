@@ -18,8 +18,9 @@
 //! the caps in force, its digest and whether it is enabled; and its keys (PR 7). Its routes on
 //! the main listener, under `/t/{tenant}/` (`routes`, PR 8), are served from a
 //! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). It has no
-//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), no notifiers or export
-//! sinks (PR 12), and no MCP proxy or gateway route (the follow-up of PR 8).
+//! policy reload or guard of its own yet (PR 9), no admin routes (PR 10), and no notifiers or
+//! export sinks (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
+//! with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
@@ -28,9 +29,12 @@
 pub(crate) mod admin;
 pub mod egress;
 pub(crate) mod files;
+pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
 pub mod paths;
+pub(crate) mod policy_reload;
+pub(crate) mod proxy;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -78,6 +82,11 @@ pub struct Tenancy {
     /// (its `allow` or a `deny`) to the tenant's chain.
     #[cfg(test)]
     pub(crate) before_tenant_record: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with the tenant's name on the blocking thread of a tenant's policy reload,
+    /// after its size check and right before it loads the tenant, so a test can change the
+    /// policy file in between.
+    #[cfg(test)]
+    pub(crate) before_policy_load: std::sync::Mutex<Option<TestHook>>,
 }
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
@@ -107,7 +116,8 @@ impl Tenancy {
         };
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
-            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
+            .with_own_listeners(egress::OwnListeners::of(config));
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
@@ -125,6 +135,8 @@ impl Tenancy {
             key_reads_total: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_tenant_record: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_policy_load: std::sync::Mutex::new(None),
         }))
     }
 
@@ -138,6 +150,16 @@ impl Tenancy {
         &self.egress
     }
 
+    /// Tests: `self`, with the egress rule resolving names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_resolver_for_tests(
+        mut self,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Self {
+        self.egress = egress::Egress::with_resolver(self.egress.allow().clone(), resolver);
+        self
+    }
+
     /// Where the tenants' keys are.
     pub fn key_source(&self) -> &keys::KeySource {
         &self.keys
@@ -146,6 +168,11 @@ impl Tenancy {
     /// The platform config the tenants are loaded against.
     pub fn platform(&self) -> &Config {
         &self.platform
+    }
+
+    /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
+    pub fn caps(&self) -> &TenantCaps {
+        &self.caps
     }
 
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
@@ -166,9 +193,8 @@ impl Tenancy {
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
     /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
     /// nothing else waits. A reload reads them with deadlines
-    /// ([`crate::tenancy::key_reload::read_keys`]). Tests: tenancy is refused at a real start
-    /// (plan PR 13 starts it).
-    #[cfg(test)]
+    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `AppState::install_tenancy`,
+    /// which a real start reaches once plan PR 13 accepts `[tenancy] enabled = true`.
     pub(crate) fn read_first_loads(
         &self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -184,19 +210,19 @@ impl Tenancy {
             .collect()
     }
 
-    /// Read every entry of the directory and load each tenant. Blocking: it reads files and
-    /// builds what the checks build.
+    /// Read every entry of the directory and load each tenant, its policies checked with
+    /// `guard` (the platform guard in force). Blocking: it reads files and builds what the
+    /// checks build.
     ///
     /// # Errors
     ///
     /// When the directory itself cannot be read: nothing is loaded.
-    pub fn scan(&self, now: OffsetDateTime) -> Result<Scan, String> {
-        let cx = spec::LoadContext {
-            platform: &self.platform,
-            egress: self.egress.allow(),
-            caps: self.caps,
-            now,
-        };
+    pub fn scan(
+        &self,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<Scan, String> {
+        let cx = self.load_context(now, guard);
         let (ids, refused) = self.entries()?;
         let mut out = Scan {
             refused,
@@ -207,6 +233,37 @@ impl Tenancy {
             out.tenants.insert(id.as_str().to_owned(), loaded);
         }
         Ok(out)
+    }
+
+    /// Load the tenant `id` from its directory, as a tenants reload loads it, its policies
+    /// checked with `guard`. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// Why the tenant is refused ([`spec::load`]).
+    pub(crate) fn load_one(
+        &self,
+        id: &TenantId,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<TenantSpec, String> {
+        spec::load(&self.directory, id, &self.load_context(now, guard))
+    }
+
+    /// What a tenant is loaded with: the platform's config, egress rule and caps, `now`, and
+    /// the platform guard `guard`.
+    pub(crate) fn load_context(
+        &self,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> spec::LoadContext<'_> {
+        spec::LoadContext {
+            platform: &self.platform,
+            egress: self.egress.allow(),
+            caps: self.caps,
+            now,
+            guard,
+        }
     }
 
     /// The digest of each tenant directory's files as they are on disk now, by name
@@ -341,6 +398,17 @@ impl Changes {
     pub fn complete(&self) -> bool {
         self.refused.is_empty()
     }
+}
+
+/// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
+/// tenants in force no longer serve (removed or disabled), after that set changed; a replay
+/// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
+/// A tenant still served keeps them, rebuilt or not, so a reload resets no count.
+pub(crate) fn forget_unserved(state: &crate::state::AppState) {
+    let others = state.tenants().others();
+    let served = |name: &str| others.entries.get(name).is_some_and(TenantEntry::enabled);
+    state.limits.retain_tenants(&served);
+    state.dpop.drop_replay_parts_except(&served, state.now());
 }
 
 /// The snapshot after `scan`, from `old`: a tenant that loaded is put in (added, changed,

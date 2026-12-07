@@ -15,8 +15,10 @@
 //! - `keys_directory` and `[tenancy.vault]` (PR 7): where each tenant's signing key is
 //!   (`crate::tenancy::keys`). The tenant's issuer URL is `[server] public_url` with
 //!   `/t/<tenant>` after it, so `public_url` is required when tenancy is on.
-//! - `guard_policies` (PR 9): parsed and checked only.
-//! - The caps of ADR-0039 section 8: parsed and checked only; PR 11 enforces them.
+//! - `guard_policies` and `guard_allow_empty` (PR 9): the platform guard, loaded with tenancy
+//!   on (`crate::tenancy::guard`).
+//! - The caps of ADR-0039 section 8: parsed and checked; `max_policy_bytes` is enforced at
+//!   every policy load and reload (PR 9), PR 11 enforces the others.
 
 use std::path::{Path, PathBuf};
 
@@ -45,9 +47,16 @@ pub struct TenancySection {
     #[serde(default)]
     pub directory: Option<PathBuf>,
     /// One Cedar file of `forbid` policies that applies to every tenant (ADR-0039 section 5).
-    /// Checked to be a readable file outside `directory`; PR 9 loads it.
+    /// Checked to be a readable file outside `directory`; loaded as the platform guard
+    /// (`crate::tenancy::guard`).
     #[serde(default)]
     pub guard_policies: Option<PathBuf>,
+    /// Start with a `guard_policies` file that holds no policy (empty, white space or comments
+    /// only). Default `false`: such a file refuses the start, since an empty or cut-off file
+    /// reads that way and would drop every platform rule. A guard reload has the same check,
+    /// waived by `{"allow_empty": true}` in its body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guard_allow_empty: bool,
     /// The directory that holds one subdirectory of signing keys per tenant, outside
     /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"):
     /// `<keys_directory>/<tenant>/signing.pem`, made at the tenant's first load when missing,
@@ -108,6 +117,7 @@ impl Default for TenancySection {
             enabled: false,
             directory: None,
             guard_policies: None,
+            guard_allow_empty: false,
             keys_directory: None,
             vault: None,
             egress_allow: Vec::new(),

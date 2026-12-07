@@ -124,6 +124,8 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `Verifier::verify` refuses a token bound to resources: use `verify_for` or the named opt-out `verify_ignoring_resources`.
 - Resource fields on `Claims`, `IssueOptions`, `IssuedToken`, `ExchangeRequest`, `ProxyConfig` and `Authenticated`, new `TokenError` and `AuthError` variants, and `TokenSection::resource_indicators`.
 - `UpstreamConfig::credential`, `ProxyConfig::credentials`, `ToolCall::upstream_credential` and `DecisionRecord::upstream_credential`.
+- `ProxyConfig::upstream_client`: set it to `None` where a `ProxyConfig` is built literally.
+- `ServerAuthorizer::new` takes the tenant's id as a third argument, and `Dpop::verify`, `check_presented`, `bind_new` and `bind_exchange` take it before `now`: pass `TenantId::default_tenant()` where there is one tenant.
 - `NameError::DotSegment`.
 - `ReplayStore::is_used` (required).
 - `Confirmation` is an enum; new certificate-binding fields and the `AuthError::CertificateBinding` variant.
@@ -150,6 +152,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditChainsIn::chain_retention` (required); `PendingRecordsIn::pending_records` and `wait_recorded` take the tenant; `CompactState::tenant_chains`; the server sink's `ReadReference::newest_in` (required); `rollback::FullCheck::new` takes the registered tenants as a sixth argument; a default-chain export that carries a tenant's checkpoint or anchor no longer verifies.
 - `AuditChainsIn` has four new required methods for the reads of a tenant's chain: `chain_entries_matching`, `chain_entry_by_record_id`, `chain_first_entry_after` and `chain_issuance_records` (each takes the tenant first; `MemoryAudit` filters its list in the process).
 - `ServerStore` also needs `ConsoleSessionStore` (console sign-ins and sessions); the `testing` feature of `attenuo-server` and `admin_ui::router_with_oidc_for_tests` are gone.
+- `Outcome::policy_source` and `DecisionRecord::policy_source` (`Option<String>`, set it to `None`) and `LintOptions::platform_ids_reserved` (`bool`, set it to `false`, or keep `..Default::default()`).
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

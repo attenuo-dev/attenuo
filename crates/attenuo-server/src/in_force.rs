@@ -4,10 +4,11 @@
 //!
 //! Anyone may read a cell. Its lock is private to this module, and the only way to write it
 //! takes a `Changing` proof, which only `Leadership::change_memory` makes (after its term
-//! check, under its lock), and the put back of a failed takeover
-//! (`Leadership::put_back_memory`). So the compiler, not a reading of the sources, holds
-//! every change of what the node enforces to the term check: a new setter that writes a cell
-//! outside `change_memory` does not build. The test that reads the sources stays as a second
+//! check, under its lock), the put back of a failed takeover
+//! (`Leadership::put_back_memory`), and `Changing::unshared`, from the only handle to a state
+//! that does not serve yet (`AppState::install_tenancy`). So the compiler, not a reading of
+//! the sources, holds every change of what the node enforces to the term check: a new setter
+//! that writes a cell outside `change_memory` does not build. The test that reads the sources stays as a second
 //! line (`every_change_of_what_the_node_enforces_checks_the_term`).
 //!
 //! The audit log's checkpoint signer and trusted keys are not in such a cell: they live in

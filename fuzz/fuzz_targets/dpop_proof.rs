@@ -210,6 +210,7 @@ fuzz_target!(|input: Input| {
         &input.method,
         &input.url,
         input.token.as_deref(),
+        &attenuo_core::TenantId::default_tenant(),
         f.now,
     );
     if first.is_ok() && input.reuse {
@@ -218,6 +219,7 @@ fuzz_target!(|input: Input| {
             &input.method,
             &input.url,
             input.token.as_deref(),
+            &attenuo_core::TenantId::default_tenant(),
             f.now,
         );
         assert!(again.is_err(), "a DPoP proof was accepted twice");

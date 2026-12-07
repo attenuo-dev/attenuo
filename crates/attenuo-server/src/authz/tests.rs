@@ -188,7 +188,11 @@ async fn verified_tokens_are_cached_but_expiry_is_rechecked() {
     let issued = issuer
         .issue_root(user, AgentId::new("planner"), caps, None, now)
         .unwrap();
-    let auth = ServerAuthorizer::new(issuer.verifier(), Arc::new(p));
+    let auth = ServerAuthorizer::new(
+        issuer.verifier(),
+        Arc::new(p),
+        attenuo_core::TenantId::default_tenant(),
+    );
 
     let first = auth.authenticate(&issued.token, now).await.unwrap();
     assert_eq!(first, issued.chain);
@@ -249,7 +253,11 @@ async fn the_verified_token_cache_follows_a_key_reload() {
         .unwrap();
     let k1_pem = k1.private_key_pem();
     let keys = SharedKeys::new(IssuerKeys::new(k1).unwrap());
-    let auth = ServerAuthorizer::new(keys.clone(), Arc::new(p));
+    let auth = ServerAuthorizer::new(
+        keys.clone(),
+        Arc::new(p),
+        attenuo_core::TenantId::default_tenant(),
+    );
     assert!(auth.authenticate(&issued.token, now).await.is_ok());
     assert!(auth.verify_inner(&issued.token, now).unwrap().1, "cached");
 
@@ -306,7 +314,11 @@ async fn oversized_tokens_are_verified_but_not_cached() {
         )
         .unwrap();
     assert!(issued.token.len() > VERIFIED_TOKEN_MAX_BYTES);
-    let auth = ServerAuthorizer::new(issuer.verifier(), Arc::new(p));
+    let auth = ServerAuthorizer::new(
+        issuer.verifier(),
+        Arc::new(p),
+        attenuo_core::TenantId::default_tenant(),
+    );
     assert_eq!(
         auth.authenticate(&issued.token, now).await.unwrap(),
         issued.chain
@@ -428,7 +440,11 @@ async fn authenticate_refuses_resource_bound_tokens() {
         ..Default::default()
     });
     let unbound = mint(&attenuo_token::IssueOptions::default());
-    let auth = ServerAuthorizer::new(issuer.verifier(), Arc::new(p));
+    let auth = ServerAuthorizer::new(
+        issuer.verifier(),
+        Arc::new(p),
+        attenuo_core::TenantId::default_tenant(),
+    );
 
     let err = auth.authenticate(&bound.token, now).await.unwrap_err();
     assert!(

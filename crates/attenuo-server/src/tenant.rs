@@ -220,6 +220,11 @@ pub struct TenantState {
     /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
     /// made with it ([`TenantState::path`]).
     route_prefix: String,
+    /// The MCP proxy of a tenant other than the default (plan PR 8): its own router, session
+    /// table and upstream clients, set once right after the state is built
+    /// (`crate::tenancy::proxy`), before any request can reach the state. Empty for the
+    /// default tenant, whose proxy is part of the main router.
+    proxy: std::sync::OnceLock<axum::Router>,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -255,6 +260,7 @@ impl TenantState {
         };
         Self {
             route_prefix,
+            proxy: std::sync::OnceLock::new(),
             id,
             stores: p.stores,
             keys: p.keys,
@@ -302,6 +308,16 @@ impl TenantState {
     /// otherwise.
     pub fn route_prefix(&self) -> &str {
         &self.route_prefix
+    }
+
+    /// The MCP proxy of this state of a tenant other than the default, once set.
+    pub(crate) fn proxy(&self) -> Option<&axum::Router> {
+        self.proxy.get()
+    }
+
+    /// Set the MCP proxy of this state; `false` when it was set already (it is kept).
+    pub(crate) fn set_proxy(&self, router: axum::Router) -> bool {
+        self.proxy.set(router).is_ok()
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so
@@ -382,9 +398,16 @@ pub struct TenantRegistry {
     /// removal, and a tenant added again under the name must still find them held. The names
     /// are the operator's tenant directories, so the map grows with them only.
     quarantines: std::sync::Mutex<BTreeMap<String, Arc<crate::authz::quarantine::Quarantine>>>,
+    /// The platform guard in force (ADR-0039 section 5; plan PR 9), `None` without
+    /// `[tenancy] guard_policies`. Every tenant's engine is built with the guard in force when
+    /// it is built ([`crate::state::PolicyBounds`]), and a state built with another guard is not
+    /// served ([`TenantRegistry::built`]): the next request builds it again with this one. The
+    /// default tenant's engine is put back with each new guard by the guard reload.
+    guard: InForce<GuardInForce>,
     /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
-    /// takeover and its put-back): a failed build is retried at the next request after one,
-    /// even when the spec and the keys entry are the same allocations as before.
+    /// takeover and its put-back) and of the guard: a failed build is retried at the next
+    /// request after one, even when the spec and the keys entry are the same allocations as
+    /// before.
     reloads: std::sync::atomic::AtomicU64,
     /// Tests: called on the blocking thread at the start of every build of a tenant's state
     /// with the tenant's name, and with `checked:<name>` once its files were read and checked.
@@ -403,6 +426,17 @@ pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) const BUILD_RETRY_FIRST: time::Duration = time::Duration::seconds(5);
 /// The longest wait before a failed build is tried again; the wait doubles up to it.
 pub(crate) const BUILD_RETRY_MAX: time::Duration = time::Duration::seconds(60);
+
+/// The platform guard in force and what it was loaded from (`[tenancy] guard_policies`).
+#[derive(Debug, Clone, Default)]
+pub struct GuardInForce {
+    /// The guard; `None` without `[tenancy] guard_policies`.
+    pub guard: Option<Arc<attenuo_policy::Guard>>,
+    /// The SHA-256 (hex) of the file text it was parsed from.
+    pub sha256: Option<String>,
+    /// When it was loaded.
+    pub loaded_at: Option<OffsetDateTime>,
+}
 
 /// A tenant's state as built for its routes, and what it was built from.
 struct BuiltTenant {
@@ -448,6 +482,7 @@ impl TenantRegistry {
             built: std::sync::Mutex::new(BTreeMap::new()),
             building: std::sync::Mutex::new(BTreeMap::new()),
             quarantines: std::sync::Mutex::new(BTreeMap::new()),
+            guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             build_hook: std::sync::Mutex::new(None),
@@ -479,11 +514,14 @@ impl TenantRegistry {
         Some((spec, keys))
     }
 
-    /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
-    /// `Some(Some(state))`; `Some(None)` when that build failed and may not be tried again yet
-    /// at `now` (its wait has not run out and nothing was reloaded since); `None` when it is to
-    /// be built. A `now` before the failure itself (the clock stepped back) ends the wait too,
-    /// so a step back of the clock never stretches it.
+    /// What was built for `name` from exactly `spec` and `keys` (the same allocations), with
+    /// the guard in force now in its engine: `Some(Some(state))`; `Some(None)` when that build
+    /// failed and may not be tried again yet at `now` (its wait has not run out and nothing was
+    /// reloaded since); `None` when it is to be built. A state whose engine holds another guard
+    /// than the one in force (a guard reload since, or a build that read the guard before the
+    /// reload swapped it) is to be built again, so a tenant never decides with a guard that is
+    /// no longer in force. A `now` before the failure itself (the clock stepped back) ends the
+    /// wait too, so a step back of the clock never stretches it.
     pub(crate) fn built(
         &self,
         name: &str,
@@ -497,7 +535,10 @@ impl TenantRegistry {
             .get(name)
             .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
         match &b.state {
-            Ok(state) => Some(Some(Arc::clone(state))),
+            Ok(state) if same_guard(&state.pipeline.policy_snapshot(), &self.guard()) => {
+                Some(Some(Arc::clone(state)))
+            }
+            Ok(_) => None,
             Err(f) if f.reloads == reloads && now < f.retry_at && now >= f.retry_at - f.wait => {
                 Some(None)
             }
@@ -644,6 +685,28 @@ impl TenantRegistry {
         out
     }
 
+    /// The platform guard in force now, `None` without one.
+    pub fn guard(&self) -> Option<Arc<attenuo_policy::Guard>> {
+        self.guard.snapshot().guard.clone()
+    }
+
+    /// The platform guard in force now, with its digest and load time.
+    pub fn guard_in_force(&self) -> Arc<GuardInForce> {
+        self.guard.snapshot()
+    }
+
+    /// Put `guard` in force; returns what it replaces. A failed build is tried again at the
+    /// next request, and every state built with the guard it replaces is built again.
+    pub(crate) fn replace_guard(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        guard: Arc<GuardInForce>,
+    ) -> Arc<GuardInForce> {
+        let old = self.guard.replace(changing, guard);
+        self.note_reload();
+        old
+    }
+
     /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
     pub(crate) fn lock_keyring(&self) -> std::sync::MutexGuard<'_, ()> {
         self.keyring_lock
@@ -721,6 +784,18 @@ impl TenantRegistry {
     ) {
         self.others.replace(changing, tenants);
         self.note_reload();
+    }
+}
+
+/// Whether `engine` holds exactly `guard` (the same allocation), or neither has one.
+pub(crate) fn same_guard(
+    engine: &attenuo_policy::PolicyEngine,
+    guard: &Option<Arc<attenuo_policy::Guard>>,
+) -> bool {
+    match (engine.guard(), guard) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
@@ -836,8 +911,9 @@ mod tests {
     /// registry: the router and shutdown, the takeover (which calls the reload handlers with
     /// the default tenant's context), the cluster digests and `GET /admin/cluster` (a platform
     /// route), the state itself, this module, the platform routes of the tenant registry
-    /// (`GET /admin/tenants`, `POST /admin/tenants/reload`), and console sign-in, whose
-    /// sessions are platform rows (`POST /admin/console/sessions/revoke`, a platform route).
+    /// (`GET /admin/tenants`, `POST /admin/tenants/reload`, the guard reload and a tenant's
+    /// policy reload), and console sign-in, whose sessions are platform rows
+    /// (`POST /admin/console/sessions/revoke`, a platform route).
     const PLATFORM_MODULES: &[&str] = &[
         "lib.rs",
         "console_oidc/mod.rs",
@@ -847,6 +923,11 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The platform guard's reload and a tenant's policy reload (plan PR 9): platform
+        // routes (`POST /admin/guard/reload`, `POST /admin/tenants/{tenant}/policies/reload`)
+        // that name the tenant they change in the registry.
+        "tenancy/guard.rs",
+        "tenancy/policy_reload.rs",
         // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
         // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
@@ -856,15 +937,52 @@ mod tests {
         "tenancy/routes_tests.rs",
     ];
 
-    /// What a handler module must not name: the registry, its default entry, or the
-    /// constructor of a context that the extractor did not make.
+    /// What a handler module must not name: the registry, its default entry, the
+    /// constructor of a context that the extractor did not make, or a tenant's rate tables by
+    /// any id but its context's (the `Limits` methods a handler calls take `tenant.id()`).
     const REGISTRY_WAYS: &[&str] = &[
         ".tenants()",
         "default_tenant",
         "TenantRegistry",
         "TenantCtx::of",
         "tenant::Tenants",
+        "tables_of(",
     ];
+
+    /// The `use` statements of `code` that give an item of this crate another name (`as`,
+    /// other than `as _`): a renamed item would not read as any of the names above.
+    fn crate_renames(code: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (at, _) in code.match_indices("use ") {
+            let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+            let lead = code[line_start..at].trim();
+            if !(lead.is_empty() || lead == "pub" || lead.starts_with("pub(")) {
+                continue;
+            }
+            let Some(len) = code[at..].find(';') else {
+                continue;
+            };
+            let stmt = &code[at..at + len];
+            let ours = [
+                "crate::",
+                "super::",
+                "self::",
+                "crate::{",
+                "use crate",
+                "use super",
+            ]
+            .iter()
+            .any(|w| stmt.contains(w));
+            let renames = stmt
+                .split(" as ")
+                .skip(1)
+                .any(|rest| !rest.trim_start().starts_with('_'));
+            if ours && renames {
+                out.push(stmt.to_owned());
+            }
+        }
+        out
+    }
 
     /// What a handler module must not name either: the unscoped stores of [`AppState`], or a
     /// scoped handle made by hand (which could bind another tenant). A handler reaches the
@@ -945,21 +1063,73 @@ mod tests {
             "{handlers:?}"
         );
         for rel in &handlers {
-            let code = code(rel);
-            for way in REGISTRY_WAYS {
-                assert!(
-                    !code.contains(way),
-                    "{rel} names `{way}`: a request handler reaches its tenant through the \
-                     `TenantCtx` extractor only"
-                );
+            let found = handler_findings(&code(rel));
+            assert!(found.is_empty(), "{rel}: {found:?}");
+        }
+    }
+
+    /// What the scan of a handler module finds in `code`: each registry or store way it names,
+    /// and each item of this crate it renames.
+    fn handler_findings(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for way in REGISTRY_WAYS {
+            if code.contains(way) {
+                found.push(format!(
+                    "names `{way}`: a request handler reaches its tenant through the `TenantCtx` \
+                     extractor only"
+                ));
             }
-            for way in UNSCOPED_WAYS {
-                assert!(
-                    !code.contains(way),
-                    "{rel} names `{way}`: a request handler reaches the stores through its \
-                     tenant's scoped handles (`TenantState::stores`) only"
-                );
+        }
+        for way in UNSCOPED_WAYS {
+            if code.contains(way) {
+                found.push(format!(
+                    "names `{way}`: a request handler reaches the stores through its tenant's \
+                     scoped handles (`TenantState::stores`) only"
+                ));
             }
+        }
+        for stmt in crate_renames(code) {
+            found.push(format!(
+                "renames an item of this crate (`{stmt}`): a request handler names what it uses \
+                 as it is, so the names above stay found"
+            ));
+        }
+        found
+    }
+
+    /// The scan finds a handler that reaches another tenant's rate tables, or that hides a
+    /// registry name behind a rename, and passes a handler that uses its context's id.
+    #[test]
+    fn the_handler_scan_sees_tables_and_renames() {
+        for seen in [
+            "let t = state.limits.tables_of(&id);",
+            "use crate::tenant::TenantCtx as C;\nlet ctx = C::of(state, id);",
+        ] {
+            assert_eq!(handler_findings(seen).len(), 1, "{seen}");
+        }
+        let passed = "state.limits.admit_search(tenant.id(), &run)?;";
+        assert!(handler_findings(passed).is_empty());
+    }
+
+    /// The rename check sees a renamed item of this crate, alone or in a group, and lets an
+    /// item of another crate and `as _` pass.
+    #[test]
+    fn the_rename_check_sees_renamed_crate_items() {
+        for seen in [
+            "use crate::tenant::TenantRegistry as R;",
+            "    use super::TenantCtx as C;",
+            "pub(crate) use crate::{limits::Limits as L, state::AppState};",
+            "use self::inner::thing as other;",
+        ] {
+            assert_eq!(crate_renames(seen).len(), 1, "{seen}");
+        }
+        for passed in [
+            "use axum::extract::path::ErrorKind as K;",
+            "use crate::tenant::TenantCtx;",
+            "use std::io::Write as _;",
+            "// a comment: use crate::x as y;",
+        ] {
+            assert!(crate_renames(passed).is_empty(), "{passed}");
         }
     }
 

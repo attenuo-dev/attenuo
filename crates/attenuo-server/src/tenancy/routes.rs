@@ -10,6 +10,8 @@
 //! | `GET /.well-known/authzen-configuration/t/{tenant}` | AuthZEN metadata |
 //! | `GET /.well-known/oauth-protected-resource/t/{tenant}` and `.../t/{tenant}/mcp/{server}` | RFC 9728 metadata |
 //! | `GET /.well-known/oauth-authorization-server/t/{tenant}` | RFC 8414 metadata |
+//! | `POST`, `GET`, `DELETE /t/{tenant}/mcp/{server}` | MCP proxy ([`crate::tenancy::proxy`]) |
+//! | `POST`, `GET`, `DELETE /t/{tenant}/ext-authz/v1/mcp/{server}` | gateway check, for its `[[ext_authz]]` entries |
 //! | `GET`, `POST /t/{tenant}` and `/t/{tenant}/{*rest}` | anything else under the prefix: `404` |
 //!
 //! They are mounted only with tenancy on: without it `/t/...` is a path like any other the
@@ -46,9 +48,11 @@
 //! or the tenants or keys were reloaded, so whatever the rate of requests a failing tenant is
 //! built at most once per wait.
 //!
-//! **Not yet routed** (plan PR 8 leaves them to its follow-up, see the plan): the MCP proxy
-//! (`/t/{tenant}/mcp/{server}`) and the gateway check (`/t/{tenant}/ext-authz/v1/mcp/{server}`)
-//! of a tenant. Those paths fall to the catch-all routes.
+//! **The MCP proxy and the gateway check** go, the same way, to the proxy router of the
+//! tenant's state ([`crate::tenancy::proxy`]): its own session table, upstreams, credentials,
+//! authorizer and egress-bound client, never the default tenant's proxy. A tenant with no
+//! `[[ext_authz]]` entry answers its gateway route `404` with an empty body, as the default
+//! tenant's path is unknown without one.
 
 use std::sync::Arc;
 
@@ -124,15 +128,24 @@ pub(crate) fn names_a_tenant(path: &str) -> bool {
 /// The routes of the tenants, for the main router (mounted only with tenancy on; see the
 /// module docs). Each goes to [`dispatch`] with the router of the tenants' handlers.
 pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    let inner = handlers(state);
-    let to = |inner: &Router| {
+    let inner = Inner::Handlers(handlers(state));
+    let to = |inner: &Inner| {
         let inner = inner.clone();
         move |State(state): State<Arc<AppState>>, req: Request| {
             let inner = inner.clone();
             async move { dispatch(state, inner, req).await }
         }
     };
+    let proxy = Inner::Proxy;
     Router::new()
+        .route(
+            "/t/{tenant}/mcp/{server}",
+            post(to(&proxy)).get(to(&proxy)).delete(to(&proxy)),
+        )
+        .route(
+            "/t/{tenant}/ext-authz/v1/mcp/{server}",
+            post(to(&proxy)).get(to(&proxy)).delete(to(&proxy)),
+        )
         .route("/t/{tenant}/token", post(to(&inner)))
         .route("/t/{tenant}/token/renew", post(to(&inner)))
         .route("/t/{tenant}/access/v1/evaluation", post(to(&inner)))
@@ -162,6 +175,15 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // The catch-all routes ([`CATCH_ALL`], [`CATCH_ALL_REST`]).
         .route("/t/{tenant}", get(to(&inner)).post(to(&inner)))
         .route("/t/{tenant}/{*rest}", get(to(&inner)).post(to(&inner)))
+}
+
+/// Where [`dispatch`] sends a tenant's request.
+#[derive(Clone)]
+pub(crate) enum Inner {
+    /// The router of the tenants' handlers ([`handlers`]).
+    Handlers(Router),
+    /// The MCP proxy of the tenant's state ([`TenantState::proxy`]).
+    Proxy,
 }
 
 /// The router of the tenants' handlers: the default tenant's handlers at their unprefixed
@@ -220,7 +242,7 @@ fn handlers(state: &Arc<AppState>) -> Router {
 /// A tenant route: resolve the tenant its path names, then serve the request with the
 /// tenant's handlers (see the module docs). `404 tenant_unknown` when the path names no tenant
 /// that has routes here, before anything of the request but its path is read.
-pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Request) -> Response {
+pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Request) -> Response {
     // Which outer route was hit: a catch-all serves nothing, whatever the inner router knows.
     let catch_all = req
         .extensions()
@@ -238,6 +260,14 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
     if catch_all {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let inner = match inner {
+        Inner::Handlers(r) => r,
+        // The proxy of this very state: set before the state was kept, so always there.
+        Inner::Proxy => match tenant.proxy() {
+            Some(r) => r.clone(),
+            None => return tenant_unknown().into_response(),
+        },
+    };
     let target = match req.uri().query() {
         Some(q) => format!("{path}?{q}"),
         None => path,
@@ -250,6 +280,12 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
     let Ok(uri) = Uri::from_parts(parts) else {
         return tenant_unknown().into_response();
     };
+    // The inner routers see the unprefixed request only, its original URI included (the
+    // proxy reads that one): every URL a handler compares with what a client signed (a DPoP
+    // proof's `htu`) is made with the tenant's prefix explicitly (`TenantState::path`, the
+    // proxy's `ServerAuthorizer::for_tenant`), never taken from the request.
+    req.extensions_mut()
+        .insert(axum::extract::OriginalUri(uri.clone()));
     *req.uri_mut() = uri;
     // The tenant's router matches the unprefixed path afresh.
     req.extensions_mut().remove::<axum::extract::MatchedPath>();
@@ -269,7 +305,23 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Router, mut req: Reque
 /// kept; this request waits on it. A request that goes away does not cancel it, and the
 /// requests that wait for the lock meanwhile find its result. A panic in the build is a
 /// failed build.
+///
+/// A state whose engine holds another guard than the one in force when it comes back (a
+/// guard reload landed during its build) is built once more; if that one is stale too, the
+/// request answers `tenant_unknown` (fail closed), and no failure is kept, so the next request
+/// builds without a wait (plan PR 9).
 pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+    for _ in 0..2 {
+        let built = resolve_once(state, id).await?;
+        if crate::tenant::same_guard(&built.pipeline.policy_snapshot(), &state.tenants().guard()) {
+            return Some(built);
+        }
+    }
+    None
+}
+
+/// One try of [`resolve`].
+async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
     let registry = state.tenants();
     let (spec, keys) = registry.routable(id)?;
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
@@ -295,6 +347,7 @@ pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<
             let _building = building;
             let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
             let tenant = name.clone();
+            let weak = Arc::downgrade(&app);
             let built = app
                 .blocking(move |a| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -306,12 +359,15 @@ pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<
                             a.tenants().run_build_hook(tenant.as_str());
                         }
                         let _ = &tenant;
-                        crate::tenancy::runtime::build(a, &s, &k)
+                        let built = Arc::new(crate::tenancy::runtime::build(a, &s, &k)?);
+                        // Its MCP proxy, before anyone can reach the state.
+                        crate::tenancy::proxy::mount(weak, a, &built, &s)?;
+                        Ok::<_, anyhow::Error>(built)
                     }))
                 })
                 .await;
             let built = match built {
-                Ok(Ok(t)) => Ok(Arc::new(t)),
+                Ok(Ok(t)) => Ok(t),
                 Ok(Err(e)) => {
                     app.metrics.tenant_build_failed();
                     tracing::warn!(

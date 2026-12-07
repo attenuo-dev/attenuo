@@ -109,7 +109,11 @@ fn bench_token_cache(c: &mut Criterion) {
         Arc::new(SqliteLeaseStore::open_in_memory().unwrap()),
         Arc::new(SqliteAudit::open_in_memory().unwrap()),
     ));
-    let auth = ServerAuthorizer::new(verifier.clone(), pipeline);
+    let auth = ServerAuthorizer::new(
+        verifier.clone(),
+        pipeline,
+        attenuo_core::TenantId::default_tenant(),
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

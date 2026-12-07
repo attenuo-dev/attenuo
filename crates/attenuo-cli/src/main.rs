@@ -847,12 +847,14 @@ async fn run(cli: Cli) -> Result<Outcome> {
             policy,
             config,
             schema_file,
+            tenancy,
             schema,
         }) => finish(
             policy_cmd::lint_with_schema(
                 &policy,
                 config.as_deref(),
                 schema_file.as_deref(),
+                tenancy,
                 schema,
                 json,
             ),
