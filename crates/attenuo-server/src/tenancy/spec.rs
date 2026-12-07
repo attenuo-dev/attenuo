@@ -240,6 +240,10 @@ pub struct LoadContext<'a> {
     pub caps: TenantCaps,
     /// The time the checks of time-bound files (CRLs) use.
     pub now: time::OffsetDateTime,
+    /// The platform guard in force (plan PR 9): the tenant's policies are checked with it, so
+    /// a tenant whose schema the guard does not validate against is refused and keeps what it
+    /// had.
+    pub guard: Option<std::sync::Arc<attenuo_policy::Guard>>,
 }
 
 /// Load the tenant `id` from its directory under `parent` (canonical).
@@ -263,7 +267,18 @@ pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tenant
 /// When `tenant.toml` or a file it names cannot be found or read through the path rule, or
 /// `tenant.toml` does not parse; the text starts with ``tenant `<name>`:``.
 pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
-    let inner = || -> Result<String, String> {
+    file_digests(parent, id).map(|files| digest(&files))
+}
+
+/// Each file of the tenant `id` as it is on disk now, read through the path rule, with its
+/// SHA-256 (hex), in the order [`digest`] takes them (`tenant.toml` first): what
+/// [`files_digest`] digests, file by file. Nothing is checked or built.
+///
+/// # Errors
+///
+/// As [`files_digest`].
+pub fn file_digests(parent: &Path, id: &TenantId) -> Result<Vec<(String, String)>, String> {
+    let inner = || -> Result<Vec<(String, String)>, String> {
         let mut dir = TenantDir::open(parent, id.clone())?;
         let (file_path, bytes, text) = read_tenant_file(&dir)?;
         let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
@@ -273,7 +288,7 @@ pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
             )
         })?;
         let written = check_paths(&mut dir, &mut file)?;
-        Ok(digest(&digest_files(&dir, &file_path, &bytes, &written)?))
+        digest_files(&dir, &file_path, &bytes, &written)
     };
     inner().map_err(|e| format!("tenant `{id}`: {e}"))
 }
@@ -349,7 +364,7 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         }
     });
     crate::tenancy::files::with_checked(std::sync::Arc::new(checked), || {
-        check_sections(cx, &file)
+        check_sections(cx, id, &caps, &file)
     })?;
     dir.recheck()?;
     Ok(TenantSpec {
@@ -763,8 +778,16 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
 }
 
 /// The platform's checks of the sections a tenant may set, on [`as_config`]. Builds what
-/// they build (the policy engine, the client lists, the registries) and drops it.
-fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String> {
+/// they build (the policy engine, the client lists, the registries) and drops it. The policy
+/// engine is built as the tenant's state builds it (plan PR 9): its policy file within the
+/// tenant's `max_policy_bytes`, no `platform:` id in its set, and the guard in force validated
+/// against its schema.
+fn check_sections(
+    cx: &LoadContext<'_>,
+    id: &TenantId,
+    caps: &TenantCaps,
+    file: &TenantFile,
+) -> Result<(), String> {
     let c = as_config(cx.platform, file);
     let run = || -> anyhow::Result<()> {
         crate::state::issuer_config(&c)?;
@@ -772,6 +795,7 @@ fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String>
         c.check_server_names()?;
         c.check_ext_authz()?;
         c.check_upstream_credentials()?;
+        check_credential_headers(&c)?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;
@@ -782,7 +806,15 @@ fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String>
             n.validate()?;
         }
         crate::audit_export::config::check(&c.audit.export)?;
-        crate::state::build_engine(&c)?;
+        crate::state::build_engine_for(
+            &c,
+            id.as_str(),
+            &crate::state::PolicyBounds {
+                max_bytes: Some(caps.max_policy_bytes),
+                guard: cx.guard.clone(),
+                reserve_platform_ids: true,
+            },
+        )?;
         crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
         if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {
@@ -795,6 +827,45 @@ fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String>
         Ok(())
     };
     run().map_err(|e| format!("{e:#}"))
+}
+
+/// Header names a tenant's upstream credential may not use, beyond those no credential may use
+/// (`attenuo_proxy::credential::RESERVED_HEADERS`, `X-Attenuo-*`): the headers a proxy in front
+/// of a server states facts with. A tenant upstream may point at a host of the platform's (one
+/// of this server's own listeners is refused by the egress rule, another service is not), and
+/// a credential header is the one header a tenant chooses the value of, so it must not be one
+/// a listener there reads as the proxy's word: the forwarded client certificate headers this
+/// server reads ([`crate::forwarded::READ_HEADERS`]), `Forwarded`, `X-Real-IP`, every
+/// `X-Forwarded-*` and every `X-Envoy-*`.
+const TENANT_HEADERS_REFUSED: &[&str] = &["forwarded", "x-real-ip"];
+/// Prefixes of the header names of [`TENANT_HEADERS_REFUSED`].
+const TENANT_HEADER_PREFIXES_REFUSED: &[&str] = &["x-forwarded-", "x-envoy-"];
+
+/// Whether a tenant's upstream credential may not use the header `name`
+/// ([`TENANT_HEADERS_REFUSED`]).
+fn refused_tenant_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    crate::forwarded::READ_HEADERS.contains(&lower.as_str())
+        || TENANT_HEADERS_REFUSED.contains(&lower.as_str())
+        || TENANT_HEADER_PREFIXES_REFUSED
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
+/// The tenant-only rule on credential header names ([`TENANT_HEADERS_REFUSED`]).
+fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
+    for u in &c.upstreams {
+        if let Some(name) = u.credential.as_ref().and_then(|cr| cr.header.as_deref()) {
+            if refused_tenant_header(name) {
+                anyhow::bail!(
+                    "[[upstreams]] {:?}: a tenant's credential cannot use the header {name:?}, \
+                     which a proxy in front of a server uses to state facts about a request",
+                    u.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The files of the tenant of `spec` for a build of its state (plan PR 8,

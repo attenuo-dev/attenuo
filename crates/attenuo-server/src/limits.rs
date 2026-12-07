@@ -14,7 +14,8 @@
 //! holds its permit until its answer starts; a streamed answer then runs without one.
 //!
 //! **Deadlines** ([`deadlines`]). Every request body must arrive within
-//! `request_body_timeout_seconds` of its headers. Every route except `/mcp/{server}` and
+//! `request_body_timeout_seconds` of its headers. Every route except the proxy
+//! (`/mcp/{server}` and a tenant's `/t/{tenant}/mcp/{server}`, [`is_mcp_route`]) and
 //! `/admin/*` must answer within `request_timeout_seconds`; the proxy has its own upstream
 //! deadlines and streams that must stay open, and an audit verify or export of a large log may
 //! take longer than any sensible default. The header-read timeout is in [`crate::listen`].
@@ -31,9 +32,11 @@
 //! new address with client credentials is let through to authenticate, and refused only if it
 //! does not ([`token_peer_limit`], SR-109). Action search has its own per-run table, apart from
 //! the MCP one ([`Limits::admit_search`]). Keys are run ids (root lease ids), agent ids and
-//! peer addresses, never a user subject.
+//! peer addresses, never a user subject. Each tenant has its own per-run and per-agent tables
+//! ([`RateTables`], [`Limits::tables_of`]), so a tenant that fills one is refused `table_full`
+//! and no other tenant is; the per-peer table is one for the whole server.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -71,19 +74,68 @@ pub(crate) struct Limits {
     in_flight: Option<Arc<tokio::sync::Semaphore>>,
     body_timeout: Duration,
     request_timeout: Duration,
-    /// `POST /token`, per authenticated agent.
-    pub(crate) token: Option<RateLimiter>,
     /// `POST /token` that authenticated no agent, per peer address (on the forwarding
-    /// listener, one key per proxy address, apart from that address's key elsewhere).
+    /// listener, one key per proxy address, apart from that address's key elsewhere). One
+    /// table for every tenant: the request has not named an agent of any tenant yet, and the
+    /// key is the address, which no tenant owns.
     pub(crate) token_peer: Option<RateLimiter>,
-    /// `/mcp/{server}`, per run.
-    pub(crate) mcp: Option<RateLimiter>,
-    /// `POST /access/v1/search/action`, per run; a table of its own, so searches and MCP
-    /// requests do not use up each other's minute.
-    pub(crate) authzen_search: Option<RateLimiter>,
+    /// The per-run and per-agent tables of the default tenant.
+    default_tables: Arc<RateTables>,
+    /// The same tables for each other tenant, by name, made at its first request and kept for
+    /// as long as the tenant is served (a rebuild of the tenant's state does not reset a
+    /// count; a tenants reload that removes or disables it drops them). One tenant that fills
+    /// its tables is refused `table_full`; the others are not. The names are the operator's
+    /// tenant directories (a request reaches these tables only once its tenant was found), so
+    /// the map grows with them only.
+    tenant_tables: Mutex<BTreeMap<String, Arc<RateTables>>>,
+    /// What each new set of tables is made with.
+    rates: Rates,
     metrics: Arc<Metrics>,
     /// When a full table was last logged, so a flood of new callers logs once in a while.
     full_logged: Mutex<Option<Instant>>,
+}
+
+impl std::fmt::Debug for RateTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateTables")
+            .field("token", &self.token.is_some())
+            .field("mcp", &self.mcp.is_some())
+            .field("authzen_search", &self.authzen_search.is_some())
+            .finish()
+    }
+}
+
+/// The settings each [`RateTables`] is made with.
+#[derive(Debug, Clone, Copy)]
+struct Rates {
+    token: u64,
+    mcp: u64,
+    authzen_search: u64,
+    max_keys: usize,
+}
+
+impl Rates {
+    fn tables(self) -> RateTables {
+        let limiter = |per_minute: u64| {
+            (per_minute > 0).then(|| RateLimiter::new(per_minute, RATE_WINDOW, self.max_keys))
+        };
+        RateTables {
+            token: limiter(self.token),
+            mcp: limiter(self.mcp),
+            authzen_search: limiter(self.authzen_search),
+        }
+    }
+}
+
+/// The rate tables of one tenant, each bounded by `rate_limit_max_keys` on its own.
+pub(crate) struct RateTables {
+    /// `POST /token`, per authenticated agent.
+    token: Option<RateLimiter>,
+    /// `/mcp/{server}`, per run.
+    mcp: Option<RateLimiter>,
+    /// `POST /access/v1/search/action`, per run; a table of its own, so searches and MCP
+    /// requests do not use up each other's minute.
+    authzen_search: Option<RateLimiter>,
 }
 
 impl std::fmt::Debug for Limits {
@@ -101,8 +153,11 @@ impl Limits {
     pub(crate) fn new(section: &LimitsSection, metrics: Arc<Metrics>) -> Self {
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let max_keys = to_usize(section.rate_limit_max_keys);
-        let limiter = |per_minute: u64| {
-            (per_minute > 0).then(|| RateLimiter::new(per_minute, RATE_WINDOW, max_keys))
+        let rates = Rates {
+            token: section.token_requests_per_minute,
+            mcp: section.mcp_requests_per_minute,
+            authzen_search: section.authzen_search_requests_per_minute,
+            max_keys,
         };
         Self {
             in_flight: (section.max_in_flight > 0).then(|| {
@@ -112,19 +167,62 @@ impl Limits {
             }),
             body_timeout: Duration::from_secs(section.request_body_timeout_seconds),
             request_timeout: Duration::from_secs(section.request_timeout_seconds),
-            token: limiter(section.token_requests_per_minute),
-            token_peer: limiter(section.token_unauthenticated_requests_per_minute),
-            mcp: limiter(section.mcp_requests_per_minute),
-            authzen_search: limiter(section.authzen_search_requests_per_minute),
+            token_peer: (section.token_unauthenticated_requests_per_minute > 0).then(|| {
+                RateLimiter::new(
+                    section.token_unauthenticated_requests_per_minute,
+                    RATE_WINDOW,
+                    max_keys,
+                )
+            }),
+            default_tables: Arc::new(rates.tables()),
+            tenant_tables: Mutex::new(BTreeMap::new()),
+            rates,
             metrics,
             full_logged: Mutex::new(None),
         }
     }
 
-    /// Count one `/mcp/{server}` request of the run `chain_id`. `Err` carries the seconds until
-    /// the run may retry.
-    pub(crate) fn admit_mcp(&self, chain_id: &str) -> Result<(), u64> {
-        let Some(limiter) = &self.mcp else {
+    /// The rate tables of `tenant`: the default tenant's own, or another tenant's, the same
+    /// for as long as it is served.
+    pub(crate) fn tables_of(&self, tenant: &attenuo_core::TenantId) -> Arc<RateTables> {
+        if tenant.is_default() {
+            return Arc::clone(&self.default_tables);
+        }
+        let mut tables = self
+            .tenant_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            tables
+                .entry(tenant.as_str().to_owned())
+                .or_insert_with(|| Arc::new(self.rates.tables())),
+        )
+    }
+
+    /// Drop the tables of each other tenant that `keep` does not name: a tenant removed or
+    /// disabled at a tenants reload. A tenant served again later starts with new tables.
+    pub(crate) fn retain_tenants(&self, keep: &dyn Fn(&str) -> bool) {
+        self.tenant_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|name, _| keep(name));
+    }
+
+    /// The names of the other tenants that have tables.
+    #[cfg(test)]
+    pub(crate) fn tenants_with_tables(&self) -> Vec<String> {
+        self.tenant_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Count one `/mcp/{server}` request of the run `chain_id` in `tables` (its tenant's,
+    /// [`Self::tables_of`]). `Err` carries the seconds until the run may retry.
+    pub(crate) fn admit_mcp(&self, tables: &RateTables, chain_id: &str) -> Result<(), u64> {
+        let Some(limiter) = &tables.mcp else {
             return Ok(());
         };
         match limiter.admit(chain_id, Instant::now()) {
@@ -152,8 +250,13 @@ impl Limits {
     ///
     /// `429` `rate_limited` with `Retry-After` when the run is over
     /// `authzen_search_requests_per_minute`.
-    pub(crate) fn admit_search(&self, chain_id: &str) -> Result<(), ApiError> {
-        let Some(limiter) = &self.authzen_search else {
+    pub(crate) fn admit_search(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        chain_id: &str,
+    ) -> Result<(), ApiError> {
+        let tables = self.tables_of(tenant);
+        let Some(limiter) = &tables.authzen_search else {
             return Ok(());
         };
         match limiter.admit(chain_id, Instant::now()) {
@@ -193,7 +296,8 @@ impl Limits {
         if let Some(mark) = mark {
             mark.set_authenticated();
         }
-        let Some(limiter) = &self.token else {
+        let tables = self.tables_of(tenant);
+        let Some(limiter) = &tables.token else {
             return Ok(());
         };
         match limiter.admit(&agent_key(tenant, agent), Instant::now()) {
@@ -221,7 +325,8 @@ impl Limits {
         if let Some(mark) = mark {
             mark.set_authenticated();
         }
-        let Some(limiter) = &self.token else {
+        let tables = self.tables_of(tenant);
+        let Some(limiter) = &tables.token else {
             return Ok(());
         };
         match limiter.check(&agent_key(tenant, agent), Instant::now()) {
@@ -479,9 +584,20 @@ impl Table {
 // Middleware
 // ---------------------------------------------------------------------------------------------
 
-/// Is this a proxy route? Its refusals use the JSON-RPC shape.
-fn is_mcp(path: &str) -> bool {
-    path.starts_with("/mcp/")
+/// The route templates of the MCP proxy: the default tenant's and a named tenant's.
+pub(crate) const MCP_ROUTES: &[&str] = &["/mcp/{server}", "/t/{tenant}/mcp/{server}"];
+
+/// Is this a proxy route? Its refusals use the JSON-RPC shape and it has no handler deadline.
+///
+/// Decided from the route the request matched, not from a path prefix, so a tenant's
+/// `/t/{tenant}/mcp/{server}` is the proxy too, and a `/t/{tenant}/...` path that matched only
+/// the catch-all (answered `404 tenant_unknown`) is not. A request that matched no route at all
+/// falls back to the `/mcp/` prefix, as before.
+pub(crate) fn is_mcp_route(req: &Request) -> bool {
+    match req.extensions().get::<axum::extract::MatchedPath>() {
+        Some(matched) => MCP_ROUTES.contains(&matched.as_str()),
+        None => req.uri().path().starts_with("/mcp/"),
+    }
 }
 
 /// Liveness, readiness and leadership, which the in-flight cap never refuses.
@@ -527,7 +643,7 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
         limits.metrics.request_shed();
         tracing::debug!("request refused: max_in_flight requests already running");
         return unavailable(
-            is_mcp(req.uri().path()),
+            is_mcp_route(&req),
             OVERLOADED,
             "the server is handling too many requests; retry later",
         );
@@ -536,14 +652,13 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
 }
 
 /// Middleware: the request body deadline on every route, and the handler deadline on every
-/// route but `/mcp/{server}` and `/admin/*` (see the module docs).
+/// route but the proxy ([`is_mcp_route`]) and `/admin/*` (see the module docs).
 pub(crate) async fn deadlines(
     State(limits): State<Arc<Limits>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    let bounded = !is_mcp(path) && !path.starts_with("/admin/");
+    let bounded = !is_mcp_route(&req) && !req.uri().path().starts_with("/admin/");
     let (parts, body) = req.into_parts();
     let body = if body.is_end_stream() {
         body
@@ -1025,32 +1140,70 @@ mod tests {
         assert_eq!(admitted, 5);
     }
 
+    /// Each tenant has its own per-run and per-agent tables: one that fills its MCP, search
+    /// and token tables is refused `table_full`, and another tenant and the default are
+    /// admitted. A tenant's tables are the same each time they are asked for.
+    #[test]
+    fn each_tenant_has_its_own_rate_tables() {
+        // Below the floor `[limits]` accepts (100), so the section is not checked.
+        let section = LimitsSection {
+            rate_limit_max_keys: 2,
+            mcp_requests_per_minute: 5,
+            authzen_search_requests_per_minute: 5,
+            token_requests_per_minute: 5,
+            ..LimitsSection::default()
+        };
+        let l = Limits::new(&section, Metrics::new());
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let beta = attenuo_core::TenantId::parse("beta").unwrap();
+        let dt = attenuo_core::TenantId::default_tenant();
+        assert!(Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&alpha)));
+        assert!(!Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&beta)));
+        assert!(!Arc::ptr_eq(&l.tables_of(&alpha), &l.tables_of(&dt)));
+        let a = l.tables_of(&alpha);
+        for run in ["r1", "r2"] {
+            l.admit_mcp(&a, run).unwrap();
+            l.admit_search(&alpha, run).unwrap();
+            l.admit_agent(None, &alpha, run).unwrap();
+        }
+        assert!(l.admit_mcp(&a, "r3").is_err());
+        assert!(l.admit_search(&alpha, "r3").is_err());
+        assert!(l.admit_agent(None, &alpha, "r3").is_err());
+        for t in [&beta, &dt] {
+            l.admit_mcp(&l.tables_of(t), "r3").unwrap();
+            l.admit_search(t, "r3").unwrap();
+            l.admit_agent(None, t, "r3").unwrap();
+        }
+    }
+
     /// `authzen_search_requests_per_minute` (SR-117): off by default; on, a run gets N
     /// searches, the next is `429` `rate_limited` with `Retry-After`, another run is not
     /// touched, and its table is not the MCP one in either direction.
     #[test]
     fn the_search_limit_is_per_run_and_apart_from_the_mcp_limit() {
+        let dt = attenuo_core::TenantId::default_tenant();
         let (off, _) = limits(|_| {});
         for _ in 0..1_000 {
-            off.admit_search("run-a").unwrap();
+            off.admit_search(&dt, "run-a").unwrap();
         }
         let (l, metrics) = limits(|s| {
             s.authzen_search_requests_per_minute = 2;
             s.mcp_requests_per_minute = 2;
         });
+        let tables = l.tables_of(&dt);
         // Two MCP requests of run-a spend none of its searches.
-        l.admit_mcp("run-a").unwrap();
-        l.admit_mcp("run-a").unwrap();
-        l.admit_search("run-a").unwrap();
-        l.admit_search("run-a").unwrap();
-        let e = l.admit_search("run-a").unwrap_err();
+        l.admit_mcp(&tables, "run-a").unwrap();
+        l.admit_mcp(&tables, "run-a").unwrap();
+        l.admit_search(&dt, "run-a").unwrap();
+        l.admit_search(&dt, "run-a").unwrap();
+        let e = l.admit_search(&dt, "run-a").unwrap_err();
         assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(e.stable_code(), RATE_LIMITED);
-        l.admit_search("run-b").unwrap();
+        l.admit_search(&dt, "run-b").unwrap();
         // And the searches spent none of run-b's MCP requests.
-        l.admit_mcp("run-b").unwrap();
-        l.admit_mcp("run-b").unwrap();
-        assert!(l.admit_mcp("run-b").is_err());
+        l.admit_mcp(&tables, "run-b").unwrap();
+        l.admit_mcp(&tables, "run-b").unwrap();
+        assert!(l.admit_mcp(&tables, "run-b").is_err());
         let m = metrics.render();
         assert!(
             m.contains(

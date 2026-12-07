@@ -30,10 +30,25 @@ pub struct ServerAuthorizer {
     pub(super) verified: VerifiedTokens,
     dpop: Option<Arc<crate::dpop::Dpop>>,
     trace: Option<Arc<crate::telemetry::ServerTrace>>,
-    limits: Option<Arc<crate::limits::Limits>>,
+    /// The limits, with the rate tables of this authorizer's tenant they count in
+    /// ([`Self::with_limits`]). `None`: nothing is counted.
+    limits: Option<(Arc<crate::limits::Limits>, Arc<crate::limits::RateTables>)>,
+    /// The tenant this authorizer decides for: the part of the DPoP replay cache its proofs
+    /// are kept in. Given at construction, never derived from a URL.
+    tenant: attenuo_core::TenantId,
     /// The tenant, for the `[[agents]]` in force: the revocation check of a token bound to a
     /// certificate (`crate::cert_binding::check_revocation`).
-    clients: Option<Arc<crate::tenant::TenantState>>,
+    clients: Option<TenantOf>,
+    /// What the tenant's routes start with (`crate::tenant::TenantState::route_prefix`): the
+    /// path of a DPoP proof's `htu` is this and the path the proxy serves. Empty for the
+    /// default tenant.
+    route_prefix: String,
+    /// For a tenant other than the default (plan PR 8): whether the state this authorizer was
+    /// built with is still the one the tenant is served from. When it is not (a tenants reload
+    /// changed its files, its keys entry was made anew, it was disabled or removed), every
+    /// request and every lease check is refused with `503` [`TENANT_CHANGED`], so an open
+    /// stream ends at its next re-check. `None`: always in force (the default tenant).
+    in_force: Option<InForceCheck>,
     /// Whether this node leads ([`crate::cluster`]): a node that does not answers every lease
     /// check `not_leader`, so an open stream ends at its next re-check. `None` leads.
     leadership: Option<Arc<crate::cluster::Leadership>>,
@@ -42,9 +57,13 @@ pub struct ServerAuthorizer {
 impl ServerAuthorizer {
     /// An authorizer that verifies tokens with `verifier` (a [`attenuo_token::Verifier`], or
     /// the server's [`crate::issuer_keys::SharedKeys`], which a key reload swaps) and decides
-    /// with `pipeline`. DPoP is not checked until [`Self::with_dpop`], so a bound token is
-    /// refused until then.
-    pub fn new(verifier: impl Into<VerifierSource>, pipeline: Arc<Pipeline>) -> Self {
+    /// with `pipeline`, for `tenant` (the default tenant for the default proxy). DPoP is not
+    /// checked until [`Self::with_dpop`], so a bound token is refused until then.
+    pub fn new(
+        verifier: impl Into<VerifierSource>,
+        pipeline: Arc<Pipeline>,
+        tenant: attenuo_core::TenantId,
+    ) -> Self {
         Self {
             verifier: verifier.into(),
             pipeline,
@@ -52,8 +71,41 @@ impl ServerAuthorizer {
             dpop: None,
             trace: None,
             limits: None,
+            tenant,
             clients: None,
+            route_prefix: String::new(),
+            in_force: None,
             leadership: None,
+        }
+    }
+
+    /// For the state of a tenant other than the default (plan PR 8): its `[[agents]]` from
+    /// `tenant` for the revocation check, held weakly (the tenant's state holds the proxy
+    /// that holds this authorizer, so a strong one would keep every old state alive); DPoP
+    /// proofs checked against the URLs under its prefix; and every request and lease check
+    /// refused once `in_force` says the state is no longer the one the tenant is served from.
+    /// A revocation check after the state is gone fails closed.
+    pub(crate) fn for_tenant(
+        mut self,
+        tenant: &Arc<crate::tenant::TenantState>,
+        in_force: InForceCheck,
+    ) -> Self {
+        debug_assert_eq!(
+            tenant.id(),
+            &self.tenant,
+            "an authorizer for another tenant"
+        );
+        self.route_prefix = tenant.route_prefix().to_owned();
+        self.clients = Some(TenantOf::Weak(Arc::downgrade(tenant)));
+        self.in_force = Some(in_force);
+        self
+    }
+
+    /// `Err` with [`TENANT_CHANGED`] when this authorizer's tenant state is no longer in force.
+    fn check_in_force(&self) -> Result<(), AuthError> {
+        match &self.in_force {
+            Some(f) if !f() => Err(AuthError::Unavailable(TENANT_CHANGED.to_owned())),
+            _ => Ok(()),
         }
     }
 
@@ -71,14 +123,20 @@ impl ServerAuthorizer {
     /// in `tenant`'s `[[agents]]` (`crate::cert_binding::check_revocation`). Without this, the
     /// thumbprint alone decides.
     pub(crate) fn with_clients(mut self, tenant: Arc<crate::tenant::TenantState>) -> Self {
-        self.clients = Some(tenant);
+        self.clients = Some(TenantOf::Strong(tenant));
         self
     }
 
     /// Count each authenticated request against `[limits] mcp_requests_per_minute` of its run
-    /// ([`crate::limits`]). Without this nothing is counted.
-    pub(crate) fn with_limits(mut self, limits: Arc<crate::limits::Limits>) -> Self {
-        self.limits = Some(limits);
+    /// ([`crate::limits`]) in `tables`, the rate tables of this authorizer's tenant
+    /// ([`crate::limits::Limits::tables_of`]), so a tenant that fills its table refuses no
+    /// other tenant. Without this nothing is counted.
+    pub(crate) fn with_limits(
+        mut self,
+        limits: Arc<crate::limits::Limits>,
+        tables: Arc<crate::limits::RateTables>,
+    ) -> Self {
+        self.limits = Some((limits, tables));
         self
     }
 
@@ -156,6 +214,34 @@ impl ServerAuthorizer {
             },
             false,
         ))
+    }
+}
+
+/// The code of the `503` for a request or lease check made against a tenant's state that is no
+/// longer the one the tenant is served from ([`ServerAuthorizer::for_tenant`]).
+pub(crate) const TENANT_CHANGED: &str = "tenant_changed";
+
+/// What stopped an allowed call of a tenant's state that was replaced before the call was
+/// forwarded, in its follow-up record's diagnostics.
+const STATE_REPLACED: &str =
+    "the tenant's state it was decided in was replaced after that decision was recorded";
+
+/// Whether a tenant's state is still the one its routes are served from
+/// ([`ServerAuthorizer::for_tenant`]).
+pub(crate) type InForceCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The tenant of [`ServerAuthorizer::with_clients`] or [`ServerAuthorizer::for_tenant`].
+enum TenantOf {
+    Strong(Arc<crate::tenant::TenantState>),
+    Weak(std::sync::Weak<crate::tenant::TenantState>),
+}
+
+impl TenantOf {
+    fn get(&self) -> Option<Arc<crate::tenant::TenantState>> {
+        match self {
+            Self::Strong(t) => Some(Arc::clone(t)),
+            Self::Weak(t) => t.upgrade(),
+        }
     }
 }
 
@@ -287,13 +373,24 @@ impl Authorizer for ServerAuthorizer {
         req: &RequestAuth<'_>,
         now: OffsetDateTime,
     ) -> Result<Authenticated, AuthError> {
+        self.check_in_force()?;
         let v = self.verify(req.token, now)?;
         let binding = match &self.dpop {
             Some(dpop) => {
                 // An `[[ext_authz]]` entry names the gateway URL the agent's proof is for.
-                let url = req
-                    .url
-                    .map_or_else(|| dpop.expected_url(req.host, req.path), str::to_owned);
+                // Otherwise the URL the request was sent to: under a tenant's prefix, the
+                // prefix and the path the proxy serves.
+                let url = req.url.map_or_else(
+                    || {
+                        if self.route_prefix.is_empty() {
+                            dpop.expected_url(req.host, req.path)
+                        } else {
+                            let path = format!("{}{}", self.route_prefix, req.path);
+                            dpop.expected_url(req.host, &path)
+                        }
+                    },
+                    str::to_owned,
+                );
                 // A token bound to a certificate needs the request's certificate, which the
                 // proxy has from the server (`crate::cert_binding::expose_to_proxy`); the
                 // gateway route never passes one.
@@ -307,6 +404,7 @@ impl Authorizer for ServerAuthorizer {
                         cert: req.client_cert.as_ref(),
                         method: req.method,
                         url: &url,
+                        tenant: &self.tenant,
                     },
                     now,
                 )?
@@ -324,6 +422,10 @@ impl Authorizer for ServerAuthorizer {
         // of its agents' entries with CRLs. Only for such a token: nothing more for others.
         if binding.cert() {
             if let Some(tenant) = &self.clients {
+                // A tenant's state that is gone has no agents to check against: refused.
+                let tenant = tenant
+                    .get()
+                    .ok_or(crate::cert_binding::CertFailure::RevocationUnknown)?;
                 let cert = crate::cert_binding::request_certificate();
                 crate::cert_binding::check_revocation(
                     &tenant.clients,
@@ -347,9 +449,11 @@ impl Authorizer for ServerAuthorizer {
         // cache hit after the first request), before any lease lookup, decision, audit append
         // or upstream call. Counted only once the token and its DPoP proof verified, so a
         // caller without the token's key cannot use up a run's requests.
-        if let Some(limits) = &self.limits {
+        if let Some((limits, tables)) = &self.limits {
             if let Some(run) = v.claims.chain.hops.first().map(|h| h.lease.0.as_str()) {
-                limits.admit_mcp(run).map_err(AuthError::RateLimited)?;
+                limits
+                    .admit_mcp(tables, run)
+                    .map_err(AuthError::RateLimited)?;
             }
         }
         // The certificate an approval for this hop is bound to: only when the request showed it.
@@ -379,6 +483,8 @@ impl Authorizer for ServerAuthorizer {
         chain: &DelegationChain,
         now: OffsetDateTime,
     ) -> Result<(), AuthError> {
+        // A tenant's state that is no longer in force: an open stream ends here.
+        self.check_in_force()?;
         // Not served, or not the term this request or stream was admitted in.
         if self
             .leadership
@@ -424,6 +530,14 @@ impl Authorizer for ServerAuthorizer {
         ctx: &CallContext,
         now: OffsetDateTime,
     ) -> AuthDecision {
+        // A request that passed `authenticate` just before its tenant's state was replaced is
+        // not decided on the old state: it is refused with a record of the refusal.
+        if self.check_in_force().is_err() {
+            let id = self
+                .record_rejection(chain, call, TENANT_CHANGED, now)
+                .await;
+            return AuthDecision::deny(TENANT_CHANGED, id);
+        }
         let (chain, call, ctx) = (chain.clone(), call.clone(), ctx.clone());
         let started = Instant::now();
         let (d, decide_time) = on_blocking_pool(&self.pipeline, move |p| {
@@ -453,6 +567,17 @@ impl Authorizer for ServerAuthorizer {
         now: OffsetDateTime,
     ) -> Result<(), Vec<AuthDecision>> {
         let (chain, allowed) = (chain.clone(), allowed.to_vec());
+        // Calls allowed on a tenant's state that was replaced since are not forwarded: each
+        // gets a follow-up deny record naming its allow, as for a lease that is no longer
+        // live. The results of calls already forwarded are still recorded
+        // (`record_result`), to the chain they were decided in.
+        if self.check_in_force().is_err() {
+            let stops = on_blocking_pool(&self.pipeline, move |p| {
+                p.stop_all_allowed(&chain, &allowed, TENANT_CHANGED, STATE_REPLACED, now)
+            })
+            .await;
+            return Err(stops.into_iter().map(auth_decision).collect());
+        }
         on_blocking_pool(&self.pipeline, move |p| {
             p.recheck_allowed(&chain, &allowed, now)
         })

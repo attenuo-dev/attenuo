@@ -678,7 +678,7 @@ impl AppState {
             upstream_credentials,
         });
 
-        Ok(Self {
+        let state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             startup_kid,
@@ -728,7 +728,15 @@ impl AppState {
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
-        })
+        };
+        // With tenancy on, the platform's policy and the tenants, before the state serves
+        // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
+        // through it, so none starts without the guard, the reservation of its ids and the
+        // size bound. Unreachable until plan PR 13: `enabled = true` is refused above.
+        match crate::tenancy::Tenancy::from_config(config)? {
+            Some(tenancy) => state.install_tenancy(config, tenancy),
+            None => Ok(state),
+        }
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy]` (which must have
@@ -750,42 +758,105 @@ impl AppState {
 
     /// Tests: `self`, built from a config without `[tenancy]`, with `config`'s `[tenancy]`
     /// turned on (see [`AppState::from_config_with_tenancy_for_tests`]); for a node on
-    /// Postgres too.
+    /// Postgres too. The same install as a real start with tenancy on
+    /// ([`AppState::install_tenancy`]).
     ///
     /// # Errors
     ///
     /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read.
     #[cfg(test)]
     pub(crate) fn with_tenancy_for_tests(self, config: &Config) -> anyhow::Result<Self> {
-        let mut state = self;
         let tenancy = crate::tenancy::Tenancy::from_config(config)?
             .context("the test config has no [tenancy] with enabled = true")?;
-        let now = state.now();
-        let scan = tenancy.scan(now).map_err(|e| anyhow::anyhow!(e))?;
+        self.install_tenancy(config, tenancy)
+    }
+
+    /// Tests: [`AppState::with_tenancy_for_tests`], with the tenants' egress rule resolving
+    /// names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_tenancy_resolving_for_tests(
+        self,
+        config: &Config,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> anyhow::Result<Self> {
+        let tenancy = crate::tenancy::Tenancy::from_config(config)?
+            .context("the test config has no [tenancy] with enabled = true")?
+            .with_resolver_for_tests(resolver);
+        self.install_tenancy(config, tenancy)
+    }
+
+    /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
+    /// gets `[tenancy]`, at a real start ([`AppState::from_config`], once plan PR 13 accepts
+    /// `enabled = true`) and in the tests alike. In order:
+    ///
+    /// 1. the platform guard (`[tenancy] guard_policies`), read and parsed
+    ///    (`crate::tenancy::guard::load_at_start`): a file that cannot be read, is too large,
+    ///    does not parse, holds no policy without `guard_allow_empty`, or sits under the tenants
+    ///    directory refuses the start;
+    /// 2. the default tenant's engine built again with the tenancy bounds
+    ///    ([`PolicyBounds`]: `max_policy_bytes`, the guard, the reservation of the guard's ids
+    ///    and the id rule), and put in force with its digest: a guard that does not validate
+    ///    against the default's schema, or a default set that breaks a bound, refuses the start;
+    /// 3. the guard put in force in the registry;
+    /// 4. the tenants directory read, each tenant checked with that guard, and their keys.
+    ///
+    /// It takes the only handle to the state (`self` by value, never shared yet), so no
+    /// request, reload or takeover can run meanwhile: the proof its changes take is
+    /// [`crate::in_force::Changing::unshared`].
+    ///
+    /// # Errors
+    ///
+    /// As above; a tenants directory that cannot be read.
+    pub(crate) fn install_tenancy(
+        mut self,
+        config: &Config,
+        tenancy: crate::tenancy::Tenancy,
+    ) -> anyhow::Result<Self> {
+        let changing = crate::in_force::Changing::unshared(&mut self);
+        let now = self.now();
+        // The platform guard first, then the default tenant's engine with it and with every
+        // tenant's bounds, then the tenants, each checked with it.
+        let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
+        let bounds = PolicyBounds {
+            max_bytes: Some(tenancy.caps().max_policy_bytes),
+            guard: guard.guard.clone(),
+            reserve_platform_ids: true,
+        };
+        let (engine, sha256) = build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
+            .context("the default tenant's policies with tenancy on")?;
+        let default = Arc::clone(self.tenants.default_tenant());
+        default.pipeline.policy().swap(Arc::new(engine), &changing);
+        default.loaded_policies.replace(
+            &changing,
+            Arc::new(LoadedPolicies {
+                sha256,
+                loaded_at: now,
+            }),
+        );
+        self.tenants.replace_guard(&changing, Arc::new(guard));
+        let scan = tenancy
+            .scan(now, self.tenants.guard())
+            .map_err(|e| anyhow::anyhow!(e))?;
         let (tenants, changes) =
             crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
         }
         let none = crate::tenancy::keys::Keyring::new();
-        let read = tenancy.read_first_loads(&state.metrics, &none, &tenants);
+        let read = tenancy.read_first_loads(&self.metrics, &none, &tenants);
         let keyring = Arc::new(tenancy.keyring_for(
-            &crate::tenancy::key_reload::platform_kids(&state),
-            &state.metrics,
+            &crate::tenancy::key_reload::platform_kids(&self),
+            &self.metrics,
             &none,
             &tenants,
             read,
         ));
-        state
-            .tenants
-            .replace_others(&crate::in_force::Changing::for_tests(), tenants);
-        state.tenants.replace_keyring(
-            &crate::in_force::Changing::for_tests(),
-            Arc::clone(&keyring),
-        );
-        state.tenancy = Some(Arc::new(tenancy));
-        install_chain_keys(&state, &keyring, &crate::tenancy::keys::Keyring::new());
-        Ok(state)
+        self.tenants.replace_others(&changing, tenants);
+        self.tenants
+            .replace_keyring(&changing, Arc::clone(&keyring));
+        self.tenancy = Some(Arc::new(tenancy));
+        install_chain_keys(&self, &keyring, &crate::tenancy::keys::Keyring::new());
+        Ok(self)
     }
 
     /// `[tenancy]` with tenancy on, `None` otherwise (always, at a real start, until tenancy
@@ -1220,18 +1291,124 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 /// The file is read here (not by the builder) so the digest is of exactly the text the engine
 /// holds.
 pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(config, crate::tenant::DEFAULT_TENANT)
+    build_engine_for(
+        config,
+        crate::tenant::DEFAULT_TENANT,
+        &PolicyBounds::default(),
+    )
+}
+
+/// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
+/// largest policy file, the platform guard, and the reservation of the guard's policy ids.
+/// The default value, with tenancy off, puts nothing: the engine is built as before.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PolicyBounds {
+    /// The largest policy file in bytes (`[tenancy] max_policy_bytes`, as the tenant's caps
+    /// lower it), checked before the text is parsed; `None`: no bound.
+    pub(crate) max_bytes: Option<u64>,
+    /// The platform guard in force, put with the engine (validated against its schema).
+    pub(crate) guard: Option<Arc<attenuo_policy::Guard>>,
+    /// Refuse a policy id only the guard may use (`platform:`) in the tenant's set.
+    pub(crate) reserve_platform_ids: bool,
+}
+
+impl PolicyBounds {
+    /// The bounds of a tenant's engine with tenancy on: its caps' `max_policy_bytes`, the
+    /// guard of `registry` in force now, and the guard's ids reserved.
+    pub(crate) fn tenancy(max_bytes: u64, registry: &crate::tenant::TenantRegistry) -> Self {
+        Self {
+            max_bytes: Some(max_bytes),
+            guard: registry.guard(),
+            reserve_platform_ids: true,
+        }
+    }
+
+    /// The bounds of `state`'s default tenant: [`PolicyBounds::tenancy`] with the platform's
+    /// caps with tenancy on, none without.
+    pub(crate) fn of_default(state: &AppState) -> Self {
+        match state.tenancy() {
+            Some(t) => Self::tenancy(t.caps().max_policy_bytes, state.tenants()),
+            None => PolicyBounds::default(),
+        }
+    }
+
+    /// Refuse a policy text of `len` bytes above [`max_bytes`](Self::max_bytes), before it is
+    /// parsed.
+    ///
+    /// # Errors
+    ///
+    /// When it is larger; the message names the size and the bound, never the text.
+    pub(crate) fn check_size(&self, what: &str, len: u64) -> anyhow::Result<()> {
+        match self.max_bytes {
+            Some(max) if len > max => anyhow::bail!(
+                "{what} is {len} bytes, above max_policy_bytes ({max}): the policies are not \
+                 parsed"
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What [`read_policy_bounded`] read.
+#[derive(Debug)]
+pub(crate) enum BoundedRead {
+    /// The file's text, within the bound.
+    Text(String),
+    /// The file is larger than the bound: its size, or at least one byte over the bound when
+    /// it grew while it was read. Nothing of it is kept.
+    TooLarge(u64),
+}
+
+/// Read the policy file at `path` through one open handle, at most `max` bytes (plan PR 9):
+/// what the path names must be a regular file before it is opened (a FIFO or a device is
+/// refused, never opened), the open does not block, its size is checked from the open handle
+/// before anything is read, and the read stops one byte past the bound, so a file that grows
+/// meanwhile is never read whole. Blocking.
+///
+/// # Errors
+///
+/// When it cannot be opened or read, is not a regular file, or is not UTF-8.
+pub(crate) fn read_policy_bounded(path: &Path, max: u64) -> std::io::Result<BoundedRead> {
+    use std::io::Read as _;
+    let not_regular =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    // What the path names first, with nothing opened: a FIFO or a device is refused before an
+    // open could block. Then the open does not block either, and the handle is checked again.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = crate::tenancy::paths::open_nonblocking(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > max {
+        return Ok(BoundedRead::TooLarge(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Ok(BoundedRead::TooLarge(bytes.len() as u64));
+    }
+    String::from_utf8(bytes)
+        .map(BoundedRead::Text)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
 }
 
 /// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
-/// request the engine builds (ADR-0039 section 3, "Naming in Cedar").
+/// request the engine builds (ADR-0039 section 3, "Naming in Cedar"), with `bounds` (the
+/// largest policy file, the platform guard and the reservation of its ids; none with tenancy
+/// off). Every engine a tenant decides with, the default included, is built here, so each
+/// carries the guard in force when it was built.
 pub(crate) fn build_engine_for(
     config: &Config,
     tenant: &str,
+    bounds: &PolicyBounds,
 ) -> anyhow::Result<(PolicyEngine, Option<String>)> {
     let catalog = config.policy.load_catalog()?;
     let mut builder = PolicyEngineBuilder::new()
         .with_tenant(tenant)
+        .with_platform_ids_reserved(bounds.reserve_platform_ids)
         .with_catalog(catalog)
         .with_unknown_tools(config.policy.unknown_tools)
         .with_legacy_bare_actions(config.policy.legacy_bare_actions)
@@ -1267,10 +1444,12 @@ pub(crate) fn build_engine_for(
              apply to them"
         ),
     }
-    let (builder, digest) = match &config.policy.policies_path {
+    let (mut builder, digest) = match &config.policy.policies_path {
         Some(path) => {
             let text = crate::tenancy::files::read_to_string(path)
                 .with_context(|| format!("loading policies: reading {}", path.display()))?;
+            // The bound before the text is parsed.
+            bounds.check_size("[policy] policies_path", text.len() as u64)?;
             let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
             (builder.with_policies_str(&text), Some(digest))
         }
@@ -1281,6 +1460,9 @@ pub(crate) fn build_engine_for(
             (builder, None)
         }
     };
+    if let Some(guard) = &bounds.guard {
+        builder = builder.with_platform_guard(Arc::clone(guard));
+    }
     let engine = builder.build().context("loading policies")?;
     for w in engine.validation_warnings() {
         tracing::warn!(warning = %w, "policy validation warning");

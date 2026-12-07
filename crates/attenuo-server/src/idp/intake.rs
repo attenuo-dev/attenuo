@@ -299,6 +299,7 @@ pub(crate) async fn handle(
         issuing.as_ref(),
         crate::dpop::header_proof(headers)?,
         &state.dpop.expected_url_for(headers, &tenant.path("/token")),
+        tenant.id(),
         now,
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());

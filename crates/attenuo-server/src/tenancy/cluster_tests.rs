@@ -332,6 +332,84 @@ async fn a_takeover_with_other_tenant_files_is_refused() {
     );
 }
 
+/// The platform guard is a digest of its own (`guard`, plan PR 9): the leader records the
+/// SHA-256 of the guard file it enforces; a standby whose guard file differs shows the drift
+/// and its takeover is refused (`cluster_digest_mismatch`), with the guard put back. With the
+/// same file again the standby takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_with_another_guard_file_is_refused() {
+    use sha2::Digest as _;
+    let Some(db) = Db::new("a_takeover_with_another_guard_file_is_refused").await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let guard_path = db.dir.path().join("guard.cedar");
+    let a_text = "@id(\"no-push\")\nforbid (principal, action, resource) when { resource.name == \"push\" };\n";
+    let b_text = "@id(\"no-read\")\nforbid (principal, action, resource) when { resource.name == \"read_file\" };\n";
+    std::fs::write(&guard_path, a_text).unwrap();
+    let with_guard = || TenancySection {
+        vault: Some(TenancyVaultSection {
+            key_prefix: "tenant-".into(),
+            ..TenancyVaultSection::default()
+        }),
+        guard_policies: Some(guard_path.clone()),
+        ..TenancySection::default()
+    };
+    let a = db.node_in("a", with_guard()).await;
+    let b = db.node_in("b", with_guard()).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let store = Arc::clone(&db.reader);
+    let row = tokio::task::spawn_blocking(move || store.newest_in_force().unwrap())
+        .await
+        .unwrap()
+        .expect("the digests in force");
+    let in_force: Value = serde_json::from_str(&row.digests).unwrap();
+    let a_sha = hex::encode(sha2::Sha256::digest(a_text.as_bytes()));
+    assert_eq!(in_force["guard"], json!(a_sha), "{in_force}");
+
+    // The same file on the standby: no drift.
+    let report = db.report_of(&b).await;
+    assert_eq!(
+        report["files"]["digests"]["guard"],
+        json!(a_sha),
+        "{report}"
+    );
+    assert_eq!(report["drift"], json!([]), "{report}");
+
+    // The guard file changes on the standby's disk only (the leader never reloaded it).
+    std::fs::write(&guard_path, b_text).unwrap();
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!(["guard"]), "{report}");
+
+    let before = b.state().tenants().guard_in_force();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node with another guard file served"
+    );
+    assert!(
+        b.state().leadership.refused_override().is_some(),
+        "a digest refusal leaves the value that accepts these files"
+    );
+    assert!(
+        Arc::ptr_eq(&b.state().tenants().guard_in_force(), &before),
+        "the guard the takeover reloaded was not put back"
+    );
+
+    // The leader's file again: the standby takes over, with it.
+    std::fs::write(&guard_path, a_text).unwrap();
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(
+        b.state().tenants().guard_in_force().sha256.as_deref(),
+        Some(a_sha.as_str())
+    );
+}
+
 fn refuse(db: &Db, table: &str, when: &str) {
     db.admin
         .execute_batch(&format!(

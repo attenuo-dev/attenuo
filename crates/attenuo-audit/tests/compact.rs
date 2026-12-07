@@ -80,6 +80,7 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
         arguments_digest: call.arguments_digest(),
         session_id: None,
         policy_ids: Vec::new(),
+        policy_source: None,
         dpop_bound: false,
         cert_bound: false,
         decision_id: None,
@@ -659,6 +660,38 @@ fn a_dry_run_leaves_a_wal_with_frames_alone() {
     let report = compact(&copy, options()).unwrap();
     assert_eq!(report.before.entries, 30);
     assert!(bytes(&copy).1.is_none_or(|w| w.is_empty()));
+}
+
+/// A dry run, or a refusal, on a file with an empty WAL next to it (SQLite leaves one when the
+/// last connection to close was read-only, as a stopped server's can be) leaves that WAL in
+/// place, and one on a file with no WAL leaves none: neither makes nor deletes a file.
+#[test]
+fn a_dry_run_leaves_an_empty_wal_and_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer());
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    assert!(!wal.exists(), "the store deleted its WAL when it closed");
+    let was = bytes(&path);
+    compact(&path, options().dry_run(true)).unwrap();
+    assert_eq!(bytes(&path), was);
+    // The empty WAL a read-only connection leaves when it closes last.
+    let writer = Connection::open(&path).unwrap();
+    let reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM hop_limits", [], |r| r.get(0))
+        .unwrap();
+    drop(writer);
+    drop(reader);
+    let was = bytes(&path);
+    assert_eq!(was.1.as_deref(), Some(&[][..]), "an empty WAL is left");
+    compact(&path, options().dry_run(true)).unwrap();
+    assert_eq!(bytes(&path), was);
+    let (code, _) = refused(compact(&path, options().with_free_space_probe(|_| Ok(0))));
+    assert_eq!(code, "disk_space");
+    assert_eq!(bytes(&path), was);
 }
 
 // --- refusals ----------------------------------------------------------------------------------

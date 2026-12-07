@@ -1271,8 +1271,12 @@ async fn a_lease_check_refused_because_the_node_was_deposed_is_not_leader() {
         max_depth: 4,
         default_ttl: Duration::minutes(5),
     });
-    let auth =
-        ServerAuthorizer::new(issuer.verifier(), Arc::new(p)).with_leadership(leadership.clone());
+    let auth = ServerAuthorizer::new(
+        issuer.verifier(),
+        Arc::new(p),
+        attenuo_core::TenantId::default_tenant(),
+    )
+    .with_leadership(leadership.clone());
     leases.no_check.store(true, Ordering::SeqCst);
     let unavailable = auth.check_active(&root(now), now).await.unwrap_err();
     assert!(

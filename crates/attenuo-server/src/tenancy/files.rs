@@ -203,7 +203,7 @@ mod tests {
     const BUILD_MODULES: &[(&str, usize, &str)] = &[
         ("tenancy/runtime.rs", 0, ""),
         ("tenancy/spec.rs", 0, ""),
-        ("tenancy/paths.rs", 2, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves"),
+        ("tenancy/paths.rs", 3, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves; open_nonblocking: the open of a platform file (the default tenant's bounded policy read)"),
         ("tenancy/files.rs", 1, "read_to_string: the disk only when no build is on this thread"),
         ("state.rs", 3, "the platform's issuer key and previous keys at start (a tenant's keys come from its keyring), and the write of a new key file"),
         ("config.rs", 3, "the platform's config file (Config::load, load_with_env) and the archive_dir write probe"),
@@ -225,6 +225,14 @@ mod tests {
         ("discovery.rs", 0, ""),
         ("authz/pipeline.rs", 0, ""),
         ("tenant.rs", 0, ""),
+        // The MCP proxy of a tenant's state (plan PR 8), built with it.
+        ("tenancy/proxy.rs", 0, ""),
+        ("authz/authorizer.rs", 0, ""),
+        ("cert_binding.rs", 0, ""),
+        ("../../attenuo-proxy/src/proxy.rs", 0, ""),
+        ("../../attenuo-proxy/src/proxy/ext_authz.rs", 0, ""),
+        ("../../attenuo-proxy/src/config.rs", 0, ""),
+        ("../../attenuo-proxy/src/credential.rs", 0, ""),
     ];
 
     /// No module a tenant's build reaches reads a file but through the checked readers, except

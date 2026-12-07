@@ -298,6 +298,20 @@ fn outside(field: &str, path: &Path) -> String {
     )
 }
 
+/// Open `path` for reading without blocking on a FIFO or a device (`O_NONBLOCK` on Unix,
+/// which a regular file ignores), following symbolic links: for a platform file, whose path
+/// may be a link the operator made (a mounted config map, say).
+pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    options.open(path)
+}
+
 /// Open `path` for reading without following a symbolic link at its last component (and
 /// without blocking on a FIFO) on Unix; elsewhere, refuse a link found just before the open.
 pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {

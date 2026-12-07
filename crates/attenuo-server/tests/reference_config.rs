@@ -306,6 +306,7 @@ prune_password_env = "ATTENUO_STORE_PRUNE_PASSWORD"
 enabled = false
 directory = "/etc/attenuo/tenants"
 guard_policies = "/etc/attenuo/guard.cedar"
+guard_allow_empty = true
 keys_directory = "/etc/attenuo/tenant-keys"
 egress_allow = ["*.example.com", "10.20.0.0/16"]
 max_in_flight = 64

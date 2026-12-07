@@ -132,6 +132,7 @@ fn mint_root_sync(
         crate::dpop::header_proof(headers)?,
         "POST",
         &state.dpop.expected_url_for(headers, "/admin/root-token"),
+        tenant.id(),
         now,
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());

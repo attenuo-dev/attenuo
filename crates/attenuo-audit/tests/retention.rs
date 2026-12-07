@@ -79,6 +79,7 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
         arguments_digest: call.arguments_digest(),
         session_id: None,
         policy_ids: Vec::new(),
+        policy_source: None,
         dpop_bound: false,
         cert_bound: false,
         decision_id: None,

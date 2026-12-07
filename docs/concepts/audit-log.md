@@ -28,6 +28,7 @@ A record names the agent chain and the originating user separately. That is the 
 - the server and tool,
 - a digest of the arguments,
 - the session id and the ids of the policies that decided,
+- with tenancy on, on a decision the platform guard denied, `policy_source: "platform"` (see [The platform guard](../guides/writing-policies.md#the-platform-guard-tenancy)). Only the guard's evaluation sets it, so a reader tells a guard deny by this member, not by the `platform:` prefix of a policy id. Absent on every other record, so records without it keep their bytes and hashes,
 - for an allowed call that matched run limits, `budget.charged`: each counter it was charged against and what it held afterwards,
 - for a call refused with `budget_exhausted`, `budget.refused`: the limit that refused it (hop, capability, kind, argument name), its maximum, what its counter held, and what the call asked for (`requested`: 1 for a count, the amount for a `sum`, the number of new values for a `distinct`). When several limits are exhausted, it names the first in the order the server checks them: root hop first, then by capability index, then `calls`, `sum`, `calls_per`, `distinct`,
 - for a call to a destructive tool, `usage`: the run's calls, amount and whether the destination was seen before, as the policy saw them (when usage is tracked),
