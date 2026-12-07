@@ -97,6 +97,24 @@ impl<T> std::ops::Deref for Path<T> {
     }
 }
 
+/// The path parameter `key` of `params`, for a handler that a tenant route also serves (plan
+/// PR 8): that route's own `{tenant}` stays among the request's parameters, as the outer
+/// router's do under axum's `nest`, so a single-value `Path<String>` would see two and fail.
+/// A handler takes `Path<HashMap<String, String>>` and this.
+///
+/// # Errors
+///
+/// 500 `server_error` when the route has no such parameter (a handler mounted on the wrong
+/// template).
+pub fn param(
+    params: &mut std::collections::HashMap<String, String>,
+    key: &str,
+) -> Result<String, ApiError> {
+    params
+        .remove(key)
+        .ok_or_else(|| ApiError::internal(format!("the route has no path parameter `{key}`")))
+}
+
 /// The [`ApiError`] for a refused path. `only_key` is the route's parameter when it has exactly
 /// one, to name it when the rejection does not (a path deserialized into a single value).
 pub fn path_rejection(rejection: PathRejection, only_key: Option<&str>) -> ApiError {

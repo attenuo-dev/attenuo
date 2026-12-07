@@ -204,6 +204,34 @@ fn a_tenant_file_with_every_allowed_section_loads() {
     assert_ne!(f.load("acme").unwrap().digest, spec.digest);
 }
 
+/// The tenants reload checks a tenant's sections from the very bytes it digests: a file
+/// swapped on disk after it was read and digested, and before the checks, is neither checked
+/// nor digested, so no loaded tenant has a digest over bytes its checks never saw.
+#[test]
+fn a_reload_checks_the_bytes_it_digests() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let before = f.load("acme").unwrap().digest;
+    let policy = f.root("acme").join("policy.cedar");
+    let swap = policy.clone();
+    spec::AFTER_DIGEST.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(&swap, "this is not a policy").unwrap();
+        }));
+    });
+    let loaded = f.load("acme");
+    spec::AFTER_DIGEST.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        std::fs::read_to_string(&policy).unwrap(),
+        "this is not a policy"
+    );
+    // Checked and digested from the bytes read before the swap.
+    assert_eq!(loaded.unwrap().digest, before);
+    // The next reload reads the new bytes, and refuses them.
+    let e = f.refused("acme");
+    assert!(e.contains("polic"), "{e}");
+}
+
 /// A tenant file that sets a platform-only section is refused, naming the tenant, the section
 /// and the rule.
 #[test]

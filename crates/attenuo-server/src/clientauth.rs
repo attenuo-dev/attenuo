@@ -3353,18 +3353,22 @@ impl Authenticated {
     /// # Errors
     ///
     /// `429` `rate_limited`, and the DPoP refusals of [`crate::dpop::Dpop::check_header_first`].
+    /// `token_path` is the path of the tenant's token route (`/token`, or `/t/<tenant>/token`),
+    /// which the proof's `htu` must name.
     pub(crate) fn check_before_commit(
         &self,
         state: &crate::state::AppState,
         headers: &HeaderMap,
+        tenant: &attenuo_core::TenantId,
+        token_path: &str,
         mark: Option<&crate::limits::CallerMark>,
         now: OffsetDateTime,
     ) -> Result<(), ApiError> {
-        state.limits.check_agent(mark, &self.id)?;
+        state.limits.check_agent(mark, tenant, &self.id)?;
         if self.replay.is_some() {
             state.dpop.check_header_first(
                 crate::dpop::header_proof(headers)?,
-                &state.dpop.expected_url_for(headers, "/token"),
+                &state.dpop.expected_url_for(headers, token_path),
                 now,
             )?;
         }
@@ -3413,6 +3417,7 @@ impl Authenticated {
 pub(crate) fn refuse_before_commit(
     state: &crate::state::AppState,
     replay_key: Option<&str>,
+    tenant: &attenuo_core::TenantId,
     agent: &str,
     mark: Option<&crate::limits::CallerMark>,
     now: OffsetDateTime,
@@ -3425,7 +3430,7 @@ pub(crate) fn refuse_before_commit(
             Err(r) => return r.into(),
         }
     }
-    match state.limits.admit_agent(mark, agent) {
+    match state.limits.admit_agent(mark, tenant, agent) {
         Ok(()) => refused,
         Err(limited) => limited,
     }

@@ -291,6 +291,9 @@ pub struct Metrics {
     /// Tenant keys not read within their deadline at a takeover or a tenants reload (plan
     /// PR 7): that tenant has no keys until its keys reload.
     tenant_key_reads_late: AtomicU64,
+    /// Builds of a tenant's state for its routes that failed (plan PR 8): a file that no longer
+    /// loads, files that changed since the tenants reload checked them, or a panic.
+    tenant_builds_failed: AtomicU64,
     /// Reads of the declined approvals that failed, so the call was asked as before (ADR-0029).
     approvals_decline_lookup_errors: AtomicU64,
     /// Output labelling (ADR-0009): results recorded, by label (trusted, untrusted), and
@@ -447,6 +450,7 @@ impl Default for Metrics {
             approvals_reask_refused: AtomicU64::default(),
             tenant_keys_shared: AtomicU64::default(),
             tenant_key_reads_late: AtomicU64::default(),
+            tenant_builds_failed: AtomicU64::default(),
             approvals_decline_lookup_errors: AtomicU64::default(),
             results_recorded: Default::default(),
             taint_matches: Default::default(),
@@ -999,6 +1003,17 @@ impl Metrics {
     /// Count one tenant's key not read within its deadline (plan PR 7).
     pub fn tenant_key_read_late(&self) {
         self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed build of a tenant's state for its routes (plan PR 8).
+    pub fn tenant_build_failed(&self) {
+        self.tenant_builds_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Tests: how many builds of a tenant's state failed.
+    #[cfg(test)]
+    pub(crate) fn tenant_builds_failed(&self) -> u64 {
+        self.tenant_builds_failed.load(Ordering::Relaxed)
     }
 
     /// Count one failed read of a call's declined approvals: the decline block could not be
@@ -2035,6 +2050,14 @@ impl Metrics {
             "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
              Vault): the tenant has no keys and fails closed until its keys reload.",
             &self.tenant_key_reads_late,
+        );
+        simple_counter(
+            out,
+            "tenant_builds_failed_total",
+            "Builds of a tenant's state for its routes that failed: a file that no longer loads, \
+             files changed since the tenants reload checked them, or a panic. The tenant answers \
+             tenant_unknown until a retry after a short backoff, or a reload, builds it.",
+            &self.tenant_builds_failed,
         );
         simple_counter(
             out,

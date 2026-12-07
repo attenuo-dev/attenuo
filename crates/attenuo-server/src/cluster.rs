@@ -1370,6 +1370,51 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "/.well-known/oauth-authorization-server",
         "metadata of the node that issues tokens (RFC 8414)",
     ),
+    // The routes of the tenants other than the default (plan PR 8, mounted only with tenancy
+    // on): each as the default tenant's route it serves, for the same reason.
+    ("/t/{tenant}/token", "as /token"),
+    ("/t/{tenant}/token/renew", "as /token/renew"),
+    (
+        "/t/{tenant}/access/v1/evaluation",
+        "as /access/v1/evaluation",
+    ),
+    (
+        "/t/{tenant}/access/v1/evaluations",
+        "as /access/v1/evaluations",
+    ),
+    (
+        "/t/{tenant}/access/v1/search/action",
+        "as /access/v1/search/action",
+    ),
+    ("/t/{tenant}/approvals/{id}", "as /approvals/{id}"),
+    (
+        "/t/{tenant}/.well-known/jwks.json",
+        "as /.well-known/jwks.json",
+    ),
+    (
+        "/.well-known/authzen-configuration/t/{tenant}",
+        "as /.well-known/authzen-configuration",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/t/{tenant}",
+        "as /.well-known/oauth-protected-resource",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/t/{tenant}/mcp/{server}",
+        "as /.well-known/oauth-protected-resource/mcp/{server}",
+    ),
+    (
+        "/.well-known/oauth-authorization-server/t/{tenant}",
+        "as /.well-known/oauth-authorization-server",
+    ),
+    (
+        "/t/{tenant}",
+        "answers 404 only, but resolves the tenant (its state is built on the leader)",
+    ),
+    (
+        "/t/{tenant}/{*rest}",
+        "answers 404 only, but resolves the tenant (its state is built on the leader)",
+    ),
     (
         "/admin/whoami",
         "names the caller from the operators the node loaded: a standby's may still list an \
@@ -3035,6 +3080,7 @@ mod tests {
             ("listen.rs", 1, "the accept loop: each request goes through the gate"),
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
+            ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
             (
                 "console_oidc/mod.rs",
                 1,
@@ -3292,7 +3338,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
-            ("metrics.rs", 118, "metrics, read by no decision"),
+            ("metrics.rs", 120, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
@@ -3300,7 +3346,7 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 6, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
-            ("tenant.rs", 8, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), and the keyring lock (held around those changes, changes nothing)"),
+            ("tenant.rs", 16, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),

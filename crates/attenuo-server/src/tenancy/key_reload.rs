@@ -414,6 +414,9 @@ pub async fn reload_tenant_keys(
                 }
             };
             if !swapped {
+                // The same keys: a failed build of the tenant's state is still tried again at
+                // its next request, as after any reload.
+                s.tenants().note_reload();
                 return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)));
             }
             let refusal = {
@@ -443,6 +446,8 @@ pub async fn reload_tenant_keys(
                     s.leadership.change_memory(|c| match entry.shared() {
                         Some(shared) => {
                             shared.swap(new, c);
+                            // In place: no new keys entry, so say that the keys changed.
+                            s.tenants().note_reload();
                         }
                         None => {
                             let mut next = (*s.tenants().keyring()).clone();

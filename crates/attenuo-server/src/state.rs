@@ -866,8 +866,8 @@ impl AppState {
     }
 
     /// The handles of `tenant` on the stores, each bound to it ([`TenantStores`]): for the
-    /// platform code that acts for a tenant that has no [`crate::tenant::TenantState`] yet (a
-    /// tenant's keys reload, plan PR 7). A request handler takes its tenant's handles from its
+    /// platform code that acts for a tenant other than the default (a tenant's keys reload,
+    /// plan PR 7, and the build of a tenant's state for its routes, plan PR 8). A request handler takes its tenant's handles from its
     /// [`crate::tenant::TenantCtx`]; a test checks that no handler module names this.
     pub(crate) fn stores_of(&self, tenant: TenantId) -> TenantStores {
         TenantStores::new(
@@ -901,6 +901,12 @@ impl AppState {
     /// The current time by [`AppState::clock`].
     pub fn now(&self) -> OffsetDateTime {
         self.clock.now_utc()
+    }
+
+    /// Whether any tenant, the default included, holds a lease or an approval after an undo
+    /// that failed (`/readyz`: platform-wide, and it names no tenant).
+    pub(crate) fn any_undo_failed(&self, now: OffsetDateTime) -> bool {
+        self.tenants().undo_failed(now)
     }
 
     /// Run `f` on tokio's blocking pool.
@@ -1214,15 +1220,25 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 /// The file is read here (not by the builder) so the digest is of exactly the text the engine
 /// holds.
 pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+    build_engine_for(config, crate::tenant::DEFAULT_TENANT)
+}
+
+/// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
+/// request the engine builds (ADR-0039 section 3, "Naming in Cedar").
+pub(crate) fn build_engine_for(
+    config: &Config,
+    tenant: &str,
+) -> anyhow::Result<(PolicyEngine, Option<String>)> {
     let catalog = config.policy.load_catalog()?;
     let mut builder = PolicyEngineBuilder::new()
+        .with_tenant(tenant)
         .with_catalog(catalog)
         .with_unknown_tools(config.policy.unknown_tools)
         .with_legacy_bare_actions(config.policy.legacy_bare_actions)
         .with_annotation_import(config.policy.import_annotations)
         .with_track_usage(config.policy.track_usage);
     if let Some(path) = &config.policy.schema_path {
-        let base = std::fs::read_to_string(path)
+        let base = crate::tenancy::files::read_to_string(path)
             .with_context(|| format!("[policy] schema_path: reading {}", path.display()))?;
         builder = builder.with_schema_str(&base);
         tracing::info!(path = %path.display(), "custom base schema");
@@ -1253,7 +1269,7 @@ pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Opt
     }
     let (builder, digest) = match &config.policy.policies_path {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
+            let text = crate::tenancy::files::read_to_string(path)
                 .with_context(|| format!("loading policies: reading {}", path.display()))?;
             let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
             (builder.with_policies_str(&text), Some(digest))

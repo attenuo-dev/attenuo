@@ -1,0 +1,272 @@
+//! The files a tenant's state is built from, as the tenants reload checked them (plan PR 8).
+//!
+//! A tenants reload checks a tenant's files and records their digest (`TenantSpec::digest`);
+//! its state is built later, at the first request that names it. So that the build cannot
+//! serve a file overwritten in between, unchecked and unrecorded, the build reads every file
+//! once ([`crate::tenancy::spec::read_checked`]), hashes those very bytes, refuses when the
+//! digest is not the spec's, and then builds from those bytes only: [`with_checked`] puts them
+//! in place for the build's thread, and each place the build reads a tenant file (the policy,
+//! schema and catalog files, CA and CRL files, secret files, a SPIFFE bootstrap bundle) takes
+//! them through [`checked`] (or [`checked_file`], [`read_to_string`]) instead of the disk. The
+//! tenants reload checks its sections the same way, from the bytes it digests.
+//!
+//! A reader that asks here for a file that is not among them is refused. A reader that read
+//! the disk without asking here would read it unchecked: nothing at run time stops that, so a
+//! test guard (`tests::every_read_reachable_from_a_tenant_build_goes_through_the_checked_readers`)
+//! lists every direct file read in the modules a build reaches and fails on a new one.
+//!
+//! Each file's bytes are held zeroed-on-drop from the first read (`TenantDir::read_file` sizes
+//! its buffer from the open handle, so it never grows and leaves no copy behind), with the
+//! owner and mode of the handle they came from, which the secret-file check uses. What a
+//! reader takes from [`checked`] is a plain copy, as a read of the disk gave it before.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::tenancy::paths::ReadFile;
+
+/// A tenant's files by canonical path, as read once for a build.
+#[derive(Default)]
+pub(crate) struct CheckedFiles {
+    files: BTreeMap<PathBuf, ReadFile>,
+}
+
+impl CheckedFiles {
+    /// Keep `file` as the file at `canonical`.
+    pub(crate) fn insert(&mut self, canonical: PathBuf, file: ReadFile) {
+        self.files.insert(canonical, file);
+    }
+
+    /// Tests: keep `bytes`, owned by `uid` with `mode`, as the file at `canonical`.
+    #[cfg(test)]
+    pub(crate) fn insert_bytes(&mut self, canonical: PathBuf, bytes: &[u8], uid: u32, mode: u32) {
+        self.insert(
+            canonical,
+            ReadFile {
+                bytes: zeroize::Zeroizing::new(bytes.to_vec()),
+                uid,
+                mode,
+            },
+        );
+    }
+}
+
+thread_local! {
+    /// The files of the tenant whose state is being built on this thread ([`with_checked`]).
+    static CHECKED: RefCell<Option<Arc<CheckedFiles>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `files` as the only files a read on this thread may see ([`checked`]); the
+/// thread goes back to reading the disk after it, also when `f` panics.
+pub(crate) fn with_checked<R>(files: Arc<CheckedFiles>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<CheckedFiles>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CHECKED.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let previous = CHECKED.with(|c| c.borrow_mut().replace(files));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// While a tenant's state is built on this thread: the bytes of `path` as they were checked,
+/// or why it may not be read (not among the tenant's checked files, or larger than `max`).
+/// `None` otherwise: the caller reads the disk as before.
+pub(crate) fn checked(path: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
+    checked_file(path, max).map(|r| r.map(|(bytes, _, _)| bytes))
+}
+
+/// A checked file's bytes, with the owner and mode of the handle they were read from.
+pub(crate) type CheckedBytes = (Vec<u8>, u32, u32);
+
+/// [`checked`], with the owner and mode of the open handle the bytes were read from (for the
+/// secret-file check, which must judge the file that was read, not whatever is at the path
+/// now).
+pub(crate) fn checked_file(path: &Path, max: u64) -> Option<Result<CheckedBytes, String>> {
+    CHECKED.with(|c| {
+        let c = c.borrow();
+        let files = c.as_ref()?;
+        Some(match files.files.get(path) {
+            None => Err("not among the tenant's checked files".to_owned()),
+            Some(f) if f.bytes.len() as u64 > max => {
+                Err(format!("the file is larger than {} KiB", max / 1024))
+            }
+            Some(f) => Ok((f.bytes.to_vec(), f.uid, f.mode)),
+        })
+    })
+}
+
+/// [`std::fs::read_to_string`], or the checked bytes of `path` while a tenant's state is built
+/// on this thread ([`checked`]).
+///
+/// # Errors
+///
+/// As `read_to_string`, or why the checked file may not be read or is not UTF-8.
+pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
+    match checked(path, u64::MAX) {
+        None => std::fs::read_to_string(path),
+        Some(Ok(bytes)) => String::from_utf8(bytes)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text")),
+        Some(Err(why)) => Err(std::io::Error::other(why)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_reads_only_the_checked_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "on disk").unwrap();
+        let mut files = CheckedFiles::default();
+        files.insert_bytes(path.clone(), b"checked", 0, 0o100_644);
+        let files = Arc::new(files);
+        with_checked(Arc::clone(&files), || {
+            assert_eq!(read_to_string(&path).unwrap(), "checked");
+            assert!(read_to_string(&dir.path().join("other")).is_err());
+            assert!(checked(&path, 3).unwrap().is_err());
+        });
+        assert_eq!(read_to_string(&path).unwrap(), "on disk");
+        assert!(checked(&path, 100).is_none());
+    }
+
+    /// A secret file is judged by the owner and mode of the handle its checked bytes came from,
+    /// not by whatever is at its path when the build reads it: a file readable by others when
+    /// it was read stays refused after a chmod, and after its path is made a link to a file
+    /// of a strict mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_judged_by_the_file_that_was_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(parent.path()).unwrap();
+        let root = parent.join("acme");
+        std::fs::create_dir(&root).unwrap();
+        let key = root.join("upstream.secret");
+        std::fs::write(&key, "a secret value").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut dir = crate::tenancy::paths::TenantDir::open(
+            &parent,
+            attenuo_core::TenantId::parse("acme").unwrap(),
+        )
+        .unwrap();
+        let canonical = dir
+            .file("secret_path", Path::new("upstream.secret"))
+            .unwrap();
+        let read = dir.read_file(&canonical).unwrap();
+        // Read into room sized from the handle: the buffer was never grown.
+        assert_eq!(read.bytes.capacity(), "a secret value".len() + 1);
+        let mut files = CheckedFiles::default();
+        files.insert(canonical.clone(), read);
+        let files = Arc::new(files);
+        let secret = || crate::tls::read_file(&canonical, 4096, true);
+        // Read at 0644: refused.
+        with_checked(Arc::clone(&files), || assert!(secret().is_err()));
+        // Made 0600 since: still refused, the bytes are those of the 0644 file.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        with_checked(Arc::clone(&files), || {
+            let e = secret().unwrap_err();
+            assert!(
+                e.contains("mode") || e.contains("group") || e.contains("others"),
+                "{e}"
+            );
+        });
+        // Its path now a link to a strict file: still refused.
+        let strict = root.join("strict.secret");
+        std::fs::write(&strict, "another value").unwrap();
+        std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        std::os::unix::fs::symlink(&strict, &key).unwrap();
+        with_checked(Arc::clone(&files), || assert!(secret().is_err()));
+        // A file read at 0600 passes, with the bytes that were read.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::write(&key, "a secret value").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut files = CheckedFiles::default();
+        files.insert(canonical.clone(), dir.read_file(&canonical).unwrap());
+        with_checked(Arc::new(files), || {
+            assert_eq!(secret().unwrap(), b"a secret value");
+        });
+    }
+
+    /// The modules a tenant's build (and a tenants reload's checks) reach, and how many direct
+    /// file reads or opens each has outside its tests, with why each is not a tenant file read
+    /// around the checked readers. A new direct read in one of them fails here: route it
+    /// through [`checked`] (or [`checked_file`], [`read_to_string`]) and list it, or say here
+    /// why it never reads a tenant file.
+    const BUILD_MODULES: &[(&str, usize, &str)] = &[
+        ("tenancy/runtime.rs", 0, ""),
+        ("tenancy/spec.rs", 0, ""),
+        ("tenancy/paths.rs", 2, "open_no_follow: the open of TenantDir::read_file, which reads the checked bytes themselves"),
+        ("tenancy/files.rs", 1, "read_to_string: the disk only when no build is on this thread"),
+        ("state.rs", 3, "the platform's issuer key and previous keys at start (a tenant's keys come from its keyring), and the write of a new key file"),
+        ("config.rs", 3, "the platform's config file (Config::load, load_with_env) and the archive_dir write probe"),
+        ("tls.rs", 1, "open_nonblocking: read_file opens the disk only after files::checked_file found no build"),
+        ("idp/jwks.rs", 1, "read_ca_file opens the disk only after files::checked found no build"),
+        ("idp/mod.rs", 0, ""),
+        ("idp/intake.rs", 0, ""),
+        ("actor.rs", 0, ""),
+        ("clientauth.rs", 0, ""),
+        ("client_pki.rs", 0, ""),
+        ("client_crl.rs", 0, ""),
+        ("client_spiffe.rs", 0, ""),
+        (
+            "client_spiffe_endpoint.rs",
+            9,
+            "its open helpers (4), read_small and its call for the bootstrap bundle after files::checked found no build, the state file the server writes (read_state, left out of the digest), and the state file's write and directory sync",
+        ),
+        ("upstream_credentials.rs", 0, ""),
+        ("discovery.rs", 0, ""),
+        ("authz/pipeline.rs", 0, ""),
+        ("tenant.rs", 0, ""),
+    ];
+
+    /// No module a tenant's build reaches reads a file but through the checked readers, except
+    /// the reads [`BUILD_MODULES`] lists with their reasons.
+    #[test]
+    fn every_read_reachable_from_a_tenant_build_goes_through_the_checked_readers() {
+        const READS: [&str; 8] = [
+            "fs::read(",
+            "fs::read_to_string(",
+            "File::open(",
+            "OpenOptions::new(",
+            "tokio::fs::",
+            "read_small(",
+            "fs::read_dir(",
+            "fs::read_link(",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for (module, want, why) in BUILD_MODULES {
+            let text = std::fs::read_to_string(src.join(module))
+                .unwrap_or_else(|e| panic!("{module}: {e}"));
+            // The code before the module's tests.
+            let code = text
+                .find("\n#[cfg(test)]\nmod ")
+                .or_else(|| text.find("\n#[cfg(test)]\n#[path"))
+                .map_or(text.as_str(), |i| &text[..i]);
+            let got = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| READS.iter().any(|r| l.contains(r)))
+                .count();
+            if got != *want {
+                found.push(format!(
+                    "{module}: {got} direct reads, {want} listed ({why})"
+                ));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a direct file read changed in a module a tenant's build reaches: route it through \
+             tenancy::files or list it with its reason in BUILD_MODULES:\n  {}",
+            found.join("\n  ")
+        );
+    }
+}

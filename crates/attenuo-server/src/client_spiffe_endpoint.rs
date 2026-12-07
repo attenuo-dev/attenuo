@@ -549,8 +549,16 @@ fn bundle_roots(doc: &Value) -> Result<(Parsed, Arc<Roots>), String> {
 /// roots and the SHA-256 of the file's bytes. A symbolic link is followed: the operator's
 /// file, which a Kubernetes ConfigMap or Secret volume mounts as one.
 pub(crate) fn read_bootstrap(path: &Path) -> Result<(Arc<Roots>, String), String> {
-    let (bytes, _) = read_small(path, MAX_BUNDLE_BYTES, true)?
-        .ok_or_else(|| "cannot read the file (it does not exist)".to_owned())?;
+    // A tenant's state being built: the bytes its tenants reload checked
+    // (`crate::tenancy::files`).
+    let bytes = match crate::tenancy::files::checked(path, MAX_BUNDLE_BYTES as u64) {
+        Some(checked) => checked?,
+        None => {
+            read_small(path, MAX_BUNDLE_BYTES, true)?
+                .ok_or_else(|| "cannot read the file (it does not exist)".to_owned())?
+                .0
+        }
+    };
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "not a JSON document (a SPIFFE bundle, as `spire-server bundle show -format spiffe` prints it)".to_owned())?;
     let (_, roots) = bundle_roots(&doc)?;

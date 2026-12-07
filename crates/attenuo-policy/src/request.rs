@@ -410,6 +410,11 @@ impl PartsKey {
     }
 }
 
+/// The context member that names the attenuo tenant of the call (ADR-0039 section 3,
+/// "Naming in Cedar"): `"default"` for the default tenant. Not
+/// `originating_user.attributes.tenant`, which is the IdP's tenant claim.
+pub const ATTENUO_TENANT: &str = "attenuo_tenant";
+
 /// The parts of a Cedar request that do not change from one call to the next for the same
 /// chain and tool: the principal, action and resource, the entity store (user, agents,
 /// server, tool, actions) and the `originating_user` and `chain` context records. Only
@@ -505,6 +510,7 @@ impl RequestParts {
         attrs: &ToolAttrs,
         labels: &CallLabels,
         now: OffsetDateTime,
+        tenant: &str,
     ) -> Result<Request, TranslationError> {
         let input = input_object(&call.arguments, &attrs.inputs)?;
         let mut pairs = Vec::with_capacity(10);
@@ -514,6 +520,10 @@ impl RequestParts {
             self.originating_user.clone(),
         ));
         pairs.push(("chain".to_string(), self.chain.clone()));
+        pairs.push((
+            ATTENUO_TENANT.to_string(),
+            RestrictedExpression::new_string(tenant.to_owned()),
+        ));
         if let Some(sid) = &call.session_id {
             pairs.push((
                 "session_id".to_string(),
@@ -969,6 +979,7 @@ impl ScreenBase {
         attrs: &ToolAttrs,
         legacy_bare_actions: bool,
         with_session_id: bool,
+        tenant: &str,
     ) -> Result<(Request, Entities), TranslationError> {
         use cedar_policy::Entity;
         use std::collections::HashSet;
@@ -1025,6 +1036,10 @@ impl ScreenBase {
             self.originating_user.clone(),
         ));
         pairs.push(("chain".to_string(), self.chain.clone()));
+        pairs.push((
+            ATTENUO_TENANT.to_string(),
+            RestrictedExpression::new_string(tenant.to_owned()),
+        ));
         if with_session_id {
             pairs.push((
                 "session_id".to_string(),
@@ -1105,6 +1120,10 @@ pub(crate) fn build(
         context.insert("session_id".into(), Value::String(sid.clone()));
     }
     context.insert("now_unix".into(), json!(now.unix_timestamp()));
+    context.insert(
+        ATTENUO_TENANT.into(),
+        Value::String(attenuo_core::tenant::DEFAULT_TENANT.into()),
+    );
     context.extend(label_json(
         labels,
         attrs.untrusted_outbound(&labels.args.untrusted),
@@ -1557,8 +1576,9 @@ mod tests {
                                         .unwrap();
                                 let parts = RequestParts::build(&chain, &call, &tool_attrs, legacy)
                                     .unwrap();
-                                let request =
-                                    parts.request(&call, &tool_attrs, &labels, now).unwrap();
+                                let request = parts
+                                    .request(&call, &tool_attrs, &labels, now, "default")
+                                    .unwrap();
                                 let what = format!(
                                     "{depth} {attrs} {arguments} {session:?} {tool} {legacy}"
                                 );
@@ -1603,7 +1623,9 @@ mod tests {
             .unwrap();
         let parts = RequestParts::build(&chain, &bad_call, &attrs, false).unwrap();
         assert_eq!(
-            parts.request(&bad_call, &attrs, &labels, now).unwrap_err(),
+            parts
+                .request(&bad_call, &attrs, &labels, now, "default")
+                .unwrap_err(),
             reference
         );
     }

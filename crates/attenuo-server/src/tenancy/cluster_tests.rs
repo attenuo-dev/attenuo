@@ -725,6 +725,9 @@ async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing()
     ));
     reached.await.unwrap();
     // The term ends: the lease runs out, the other node takes it, and this node steps down.
+    // This node stays up, so its own ticks are stopped first: one between the run-out and the
+    // other node's tick would renew the lease that still names it. An explicit tick still runs.
+    a.state().leadership.pause_ticks(true);
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     let _ = a.tick().await;

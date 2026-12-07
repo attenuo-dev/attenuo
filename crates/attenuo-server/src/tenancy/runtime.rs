@@ -1,0 +1,179 @@
+//! The state a tenant other than the default serves its routes from (plan PR 8): a
+//! [`TenantState`] built from its loaded [`TenantSpec`] and its keys entry
+//! ([`TenantKeys`]), the way the default tenant's is built from the top-level config.
+//!
+//! **What a tenant's state holds, and from where.** Everything comes from the tenant's own
+//! `tenant.toml` (with the platform's settings for what a tenant may not set), its own keys and
+//! its own store handles; nothing is taken from the default tenant but the platform's subject
+//! digest and log ([`crate::authz::Pipeline::with_subjects_of`]):
+//!
+//! - the issuer, verifier, approval-token signer and JWKS: its keys entry (plan PR 7), the same
+//!   [`crate::issuer_keys::SharedKeys`], so a keys reload of the tenant reaches the routes at
+//!   once;
+//! - its `[[agents]]`, `[[peps]]`, `[[idps]]` (with its issuer URL as the ID-JAG audience),
+//!   `[[actor_trust]]` and `[[root_grants]]`; a client assertion's audience is its issuer URL;
+//! - a policy engine built from its own `[policy]`, whose `context.attenuo_tenant` is its name.
+//!   It is built once, with the state, and is not reloaded on its own: per-tenant policy reload
+//!   and the platform guard come with plan PR 9. A tenant with no `policies_path` denies every
+//!   call, as the default tenant does;
+//! - its discovery documents and RFC 8707 canonical URLs under `/t/<name>`
+//!   ([`crate::discovery::Discovery::for_tenant`]);
+//! - its `[issuer]` lifetimes and `[approvals]` settings;
+//! - no notifier and no export sink (plan PR 12);
+//! - its handles on the stores ([`AppState::stores_of`]).
+//!
+//! **Egress.** Every HTTP client the build makes (the key fetches of its IdPs, agents, PEPs and
+//! actor trust, and its SPIFFE bundle fetches) is made under the platform's `[tenancy]
+//! egress_allow` ([`crate::idp::jwks::with_egress`]), and every URL such a client fetches,
+//! one learnt from a discovery document included, is checked against it first.
+//!
+//! **From which bytes.** Every file of the tenant is read once, through the path rule, and
+//! the digest of those bytes must be the spec's (`crate::tenancy::spec::read_checked`): the
+//! build then reads those bytes only (`crate::tenancy::files`), so a file changed after the
+//! tenants reload checked it is never served. Changed files fail the build until a tenants
+//! reload checks them.
+//!
+//! **Holds.** The pipeline takes the tenant's holds from the registry
+//! (`crate::tenant::TenantRegistry::quarantine_of`), which keeps them for the process's
+//! lifetime, so a rebuild never lets a held lease or approval through.
+//!
+//! **When it is built.** At the first request that names the tenant, and again at the first
+//! request after its spec or its keys entry changed (`crate::tenant::TenantRegistry::built`),
+//! in a task of its own that one request starts and every request waits on
+//! (`crate::tenancy::routes`). A build that fails (a file that no longer loads or changed, a
+//! panic) leaves the tenant without routes: it answers `404 tenant_unknown`, the failure is
+//! logged and counted (`tenant_builds_failed_total`), and the build is tried again after 5 s,
+//! doubling to 60 s, or at the first request after a tenants or keys reload.
+
+use std::sync::Arc;
+
+use crate::config::Config;
+use crate::state::AppState;
+use crate::tenancy::keys::TenantKeys;
+use crate::tenancy::spec::TenantSpec;
+use crate::tenant::{TenantParts, TenantState};
+
+/// The platform config with the tenant's sections in place and the tenant's issuer URL as
+/// `[issuer] issuer` and `audience`: what the tenant's state is built from.
+///
+/// # Errors
+///
+/// When the platform has no `[server] public_url` (refused when tenancy is on).
+pub(crate) fn tenant_config(platform: &Config, spec: &TenantSpec) -> anyhow::Result<Config> {
+    let public = platform
+        .server
+        .public_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("[tenancy] needs [server] public_url"))?;
+    let url = crate::tenancy::keys::issuer_url(public, &spec.id);
+    let mut c = crate::tenancy::spec::as_config(platform, &spec.file);
+    c.issuer.issuer.clone_from(&url);
+    c.issuer.audience = url;
+    Ok(c)
+}
+
+/// Build the state of the tenant of `spec` with its keys entry `keys`. Blocking: it reads the
+/// tenant's files and builds its engine and client lists.
+///
+/// # Errors
+///
+/// When the tenant has no keys, or a part of its file no longer builds.
+pub(crate) fn build(
+    state: &AppState,
+    spec: &TenantSpec,
+    keys: &TenantKeys,
+) -> anyhow::Result<TenantState> {
+    let tenancy = state
+        .tenancy()
+        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
+    // Every file once, as the tenants reload checked it, and nothing else from the disk.
+    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)
+        .map_err(anyhow::Error::msg)?;
+    #[cfg(test)]
+    state
+        .tenants()
+        .run_build_hook(&format!("checked:{}", spec.id.as_str()));
+    crate::tenancy::files::with_checked(Arc::new(files), || build_checked(state, spec, keys))
+}
+
+/// [`build`], with the tenant's checked files in place (`crate::tenancy::files`).
+fn build_checked(
+    state: &AppState,
+    spec: &TenantSpec,
+    keys: &TenantKeys,
+) -> anyhow::Result<TenantState> {
+    let tenancy = state
+        .tenancy()
+        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
+    let shared = keys
+        .shared()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the tenant has no keys"))?;
+    let c = tenant_config(tenancy.platform(), spec)?;
+    let name = spec.id.as_str();
+    let now = state.now();
+
+    let (engine, policies_sha256) = crate::state::build_engine_for(&c, name)?;
+    let loaded_policies = crate::in_force::InForce::new(Arc::new(crate::state::LoadedPolicies {
+        sha256: policies_sha256,
+        loaded_at: now,
+    }));
+    let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
+
+    // Every client of the tenant is made under the egress rule.
+    let egress = tenancy.egress().clone();
+    let (idps, actor_trust, client_rules, clients) =
+        crate::idp::jwks::with_egress(&egress, || -> anyhow::Result<_> {
+            let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+            let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+            let client_rules = crate::clientauth::ClientRules::from_config(&c)
+                .with_metrics(state.metrics.clone())
+                .with_clock(state.clock.clone());
+            let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
+            Ok((idps, actor_trust, client_rules, clients))
+        })?;
+    clients.set_aside_stale_states();
+
+    let stores = state.stores_of(spec.id.clone());
+    let default = state.tenants().default_tenant();
+    let pipeline = crate::authz::Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
+        .with_recorded(stores.recorded.clone())
+        .with_tenant(spec.id.clone())
+        .with_nul_free_rejections(state.leadership.has_lease())
+        .with_metrics(state.metrics.clone())
+        .with_approval_ttl(c.approvals.ttl())
+        .with_decline_block(c.approvals.decline_block())
+        .with_approval_verifier(shared.clone())
+        .with_decide_wait(state.append_timeout)
+        // The tenant's holds outlive this state: a rebuild keeps them in force.
+        .with_quarantine(state.tenants().quarantine_of(name, state.append_timeout))
+        .with_subjects_of(&default.pipeline);
+
+    let prefix = format!("/t/{name}");
+    let oauth_discovery = crate::discovery::Discovery::for_tenant(&c, &prefix).map(Arc::new);
+    let resource_indicators =
+        crate::resources::ResourceIndicators::from_config(&c, oauth_discovery.as_deref())?;
+    // The secret files only, inside the tenant's directory: no variable of the platform.
+    let upstream_credentials = crate::upstream_credentials::resolve(&c, |_| None)?;
+
+    Ok(TenantState::new(TenantParts {
+        stores,
+        keys: shared,
+        pipeline: Arc::new(pipeline),
+        policies_path: c.policy.policies_path.clone(),
+        loaded_policies,
+        client_rules,
+        root_grants: c.root_grants.clone(),
+        idps,
+        clients: crate::clientauth::SharedClients::new(clients),
+        actor_trust,
+        oauth_discovery,
+        resource_indicators,
+        lease_interval: crate::state::lease_interval(&c)?,
+        audit_export: None,
+        approvals_client_id: c.approvals.client_id.clone(),
+        approval_notifier: None,
+        lease_notifier: None,
+        upstream_credentials,
+    }))
+}

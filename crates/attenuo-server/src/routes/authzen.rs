@@ -1178,7 +1178,7 @@ fn bearer_auth(
             dpop_scheme: crate::cert_binding::dpop_scheme(headers),
             cert: cert.map(ClientCertificate::sha256),
             method: "POST",
-            url: &state.dpop.expected_url_for(headers, path),
+            url: &state.dpop.expected_url_for(headers, &tenant.path(path)),
         },
         now,
     )?;

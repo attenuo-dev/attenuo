@@ -88,8 +88,9 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use attenuo_audit::{AuditStore, RecordedChangesIn, ServerStore, TenantScoped};
 use attenuo_core::TenantId;
@@ -214,6 +215,11 @@ pub struct TenantState {
     /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
     /// value. A new secret takes a restart.
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
+    /// What the tenant's routes start with: empty for the default tenant, whose routes have no
+    /// prefix, and `/t/<name>` for any other (ADR-0039 section 3). Every URL a handler
+    /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
+    /// made with it ([`TenantState::path`]).
+    route_prefix: String,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -241,8 +247,15 @@ pub(crate) struct TenantParts {
 impl TenantState {
     /// A tenant from its parts, named as its store handles are, with fresh reload locks.
     pub(crate) fn new(p: TenantParts) -> Self {
+        let id = p.stores.leases.tenant().clone();
+        let route_prefix = if id.is_default() {
+            String::new()
+        } else {
+            format!("/t/{id}")
+        };
         Self {
-            id: p.stores.leases.tenant().clone(),
+            route_prefix,
+            id,
             stores: p.stores,
             keys: p.keys,
             keys_reload: Arc::new(tokio::sync::Mutex::new(())),
@@ -275,6 +288,20 @@ impl TenantState {
     /// The tenant.
     pub fn id(&self) -> &TenantId {
         &self.id
+    }
+
+    /// The path of the tenant's route `path` (which starts with `/`): `path` itself for the
+    /// default tenant, `/t/<name>` and `path` for any other. A handler names its own route
+    /// through it wherever the path is compared with what a client signed (the `htu` of a
+    /// DPoP proof), so a proof made for one tenant's URL is refused at another's.
+    pub fn path(&self, path: &str) -> String {
+        format!("{}{path}", self.route_prefix)
+    }
+
+    /// What the tenant's routes start with: empty for the default tenant, `/t/<name>`
+    /// otherwise.
+    pub fn route_prefix(&self) -> &str {
+        &self.route_prefix
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so
@@ -337,6 +364,64 @@ pub struct TenantRegistry {
     /// signer write lock and takes no lock of the server's, so a swap committed under 5 may
     /// take it.
     keyring_lock: std::sync::Mutex<()>,
+    /// The state of each tenant other than the default as built for its routes (plan PR 8),
+    /// with the spec and the keys entry it was built from. A request uses an entry only while
+    /// both are still the ones in force ([`TenantRegistry::built`]), so a tenants reload that
+    /// changes a tenant's files, or a keys entry made anew (a first key, a takeover's
+    /// re-read), makes the next request build the tenant again; a keys reload of a tenant
+    /// that has keys swaps them in place, in the same [`SharedKeys`] the state holds.
+    built: std::sync::Mutex<BTreeMap<String, BuiltTenant>>,
+    /// One lock per tenant name, held while that tenant's state is built, so two first
+    /// requests build it once and a slow build of one tenant holds up no other.
+    building: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The holds of each tenant other than the default (`authz::quarantine`): one per tenant
+    /// name, handed to every pipeline built for that name, so a rebuild of its state (a
+    /// tenants reload, a keys entry made anew) keeps every lease and approval it holds
+    /// refused, and two states of one tenant live at once share one set of holds. Kept for as
+    /// long as the process runs, also once the tenant is removed: its store rows outlive the
+    /// removal, and a tenant added again under the name must still find them held. The names
+    /// are the operator's tenant directories, so the map grows with them only.
+    quarantines: std::sync::Mutex<BTreeMap<String, Arc<crate::authz::quarantine::Quarantine>>>,
+    /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
+    /// takeover and its put-back): a failed build is retried at the next request after one,
+    /// even when the spec and the keys entry are the same allocations as before.
+    reloads: std::sync::atomic::AtomicU64,
+    /// Tests: called on the blocking thread at the start of every build of a tenant's state
+    /// with the tenant's name, and with `checked:<name>` once its files were read and checked.
+    #[cfg(test)]
+    pub(crate) build_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: how many builds of a tenant's state started.
+    #[cfg(test)]
+    pub(crate) builds: std::sync::atomic::AtomicUsize,
+}
+
+/// Tests: the hook of [`TenantRegistry::build_hook`].
+#[cfg(test)]
+pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The first wait before a failed build of a tenant's state is tried again.
+pub(crate) const BUILD_RETRY_FIRST: time::Duration = time::Duration::seconds(5);
+/// The longest wait before a failed build is tried again; the wait doubles up to it.
+pub(crate) const BUILD_RETRY_MAX: time::Duration = time::Duration::seconds(60);
+
+/// A tenant's state as built for its routes, and what it was built from.
+struct BuiltTenant {
+    spec: Arc<crate::tenancy::spec::TenantSpec>,
+    keys: Arc<crate::tenancy::keys::TenantKeys>,
+    /// The state, or why there is none: the build failed, and is tried again only once its
+    /// wait has run out or the tenants or keys were reloaded since.
+    state: Result<Arc<TenantState>, FailedBuild>,
+}
+
+/// A failed build of a tenant's state.
+#[derive(Clone, Copy)]
+struct FailedBuild {
+    /// Not tried again before this (on the server's clock).
+    retry_at: time::OffsetDateTime,
+    /// The wait that set `retry_at`: the next failure of the same build waits twice as long.
+    wait: time::Duration,
+    /// [`TenantRegistry::reloads`] when it failed.
+    reloads: u64,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -360,7 +445,203 @@ impl TenantRegistry {
             others: InForce::new(Arc::new(Tenants::default())),
             keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
             keyring_lock: std::sync::Mutex::new(()),
+            built: std::sync::Mutex::new(BTreeMap::new()),
+            building: std::sync::Mutex::new(BTreeMap::new()),
+            quarantines: std::sync::Mutex::new(BTreeMap::new()),
+            reloads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            build_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// What the routes of the tenant `id` (not the default) are served from, when it has
+    /// routes: its spec, loaded and enabled, and its keys entry, with keys. `None` for a
+    /// tenant that is not registered, never loaded, disabled, or has no keys: each of them
+    /// answers `404 tenant_unknown`, the same answer (ADR-0039 section 3). A lookup only.
+    pub(crate) fn routable(
+        &self,
+        id: &TenantId,
+    ) -> Option<(
+        Arc<crate::tenancy::spec::TenantSpec>,
+        Arc<crate::tenancy::keys::TenantKeys>,
+    )> {
+        let others = self.others.snapshot();
+        let spec = others
+            .entries
+            .get(id.as_str())?
+            .spec
+            .clone()
+            .filter(|s| s.enabled)?;
+        let keys = self.keyring.snapshot().get(id.as_str()).cloned()?;
+        keys.shared()?;
+        Some((spec, keys))
+    }
+
+    /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
+    /// `Some(Some(state))`; `Some(None)` when that build failed and may not be tried again yet
+    /// at `now` (its wait has not run out and nothing was reloaded since); `None` when it is to
+    /// be built. A `now` before the failure itself (the clock stepped back) ends the wait too,
+    /// so a step back of the clock never stretches it.
+    pub(crate) fn built(
+        &self,
+        name: &str,
+        spec: &Arc<crate::tenancy::spec::TenantSpec>,
+        keys: &Arc<crate::tenancy::keys::TenantKeys>,
+        now: time::OffsetDateTime,
+    ) -> Option<Option<Arc<TenantState>>> {
+        let reloads = self.reloads.load(std::sync::atomic::Ordering::Acquire);
+        let built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = built
+            .get(name)
+            .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
+        match &b.state {
+            Ok(state) => Some(Some(Arc::clone(state))),
+            Err(f) if f.reloads == reloads && now < f.retry_at && now >= f.retry_at - f.wait => {
+                Some(None)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Keep what was built for `name` from `spec` and `keys` (`Err(())` for a failed build) in
+    /// place of what was built for it before; the states of tenants no longer registered are
+    /// dropped. A failed build waits [`BUILD_RETRY_FIRST`] before it is tried again, twice as
+    /// long after each failure of the same build in a row, at most [`BUILD_RETRY_MAX`].
+    /// `reloads` is [`TenantRegistry::reloads_now`] as the build began: a failure is stamped
+    /// with it, so a reload made while the build ran lets the next request build again.
+    pub(crate) fn keep_built(
+        &self,
+        name: &str,
+        spec: Arc<crate::tenancy::spec::TenantSpec>,
+        keys: Arc<crate::tenancy::keys::TenantKeys>,
+        state: Result<Arc<TenantState>, ()>,
+        reloads: u64,
+        now: time::OffsetDateTime,
+    ) {
+        let others = self.others.snapshot();
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        built.retain(|n, _| others.entries.contains_key(n));
+        let state = state.map_err(|()| {
+            let wait = built
+                .get(name)
+                .filter(|b| Arc::ptr_eq(&b.spec, &spec) && Arc::ptr_eq(&b.keys, &keys))
+                .and_then(|b| b.state.as_ref().err())
+                .filter(|f| f.reloads == reloads)
+                .map_or(BUILD_RETRY_FIRST, |f: &FailedBuild| {
+                    f.wait.saturating_mul(2).min(BUILD_RETRY_MAX)
+                });
+            FailedBuild {
+                retry_at: now + wait,
+                wait,
+                reloads,
+            }
+        });
+        built.insert(name.to_owned(), BuiltTenant { spec, keys, state });
+        drop(built);
+        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        building.retain(|n, _| n == name || others.entries.contains_key(n));
+    }
+
+    /// How many reloads of the tenants or their keys there have been
+    /// ([`TenantRegistry::reloads`]): read as a build begins, and given to
+    /// [`TenantRegistry::keep_built`].
+    pub(crate) fn reloads_now(&self) -> u64 {
+        self.reloads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.
+    #[cfg(test)]
+    pub(crate) fn run_build_hook(&self, at: &str) {
+        let hook = self
+            .build_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
+    }
+
+    /// Note a change of the tenants or of their keys: a failed build is tried again at the
+    /// next request ([`TenantRegistry::reloads`]).
+    pub(crate) fn note_reload(&self) {
+        self.reloads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The holds of the tenant `name` (not the default): the same for as long as the process
+    /// runs ([`TenantRegistry::quarantines`]).
+    pub(crate) fn quarantine_of(
+        &self,
+        name: &str,
+        decide_wait: std::time::Duration,
+    ) -> Arc<crate::authz::quarantine::Quarantine> {
+        let mut q = self
+            .quarantines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            q.entry(name.to_owned()).or_insert_with(|| {
+                Arc::new(crate::authz::quarantine::Quarantine::new(decide_wait))
+            }),
+        )
+    }
+
+    /// Whether any tenant, the default included, holds a lease or an approval after an undo
+    /// that failed (`/readyz`, which names no tenant).
+    pub(crate) fn undo_failed(&self, now: time::OffsetDateTime) -> bool {
+        if self.default.pipeline.quarantine().undo_failed(now) {
+            return true;
+        }
+        let q = self
+            .quarantines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.values().any(|q| q.undo_failed(now))
+    }
+
+    /// The lock held while the state of `name` is built.
+    pub(crate) fn build_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(building.entry(name.to_owned()).or_default())
+    }
+
+    /// Tests: the names something was built for or is being built for.
+    #[cfg(test)]
+    pub(crate) fn built_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        out.extend(
+            self.building
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The default tenant and every tenant registered now, enabled or not: the tenants whose
+    /// rows the maintenance passes prune, each in passes of its own.
+    pub fn ids(&self) -> Vec<TenantId> {
+        let mut out = vec![self.default.id().clone()];
+        out.extend(
+            self.others
+                .snapshot()
+                .entries
+                .keys()
+                .filter_map(|n| TenantId::parse(n).ok()),
+        );
+        out
     }
 
     /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
@@ -397,7 +678,9 @@ impl TenantRegistry {
         changing: &crate::in_force::Changing<'_>,
         keyring: Arc<crate::tenancy::keys::Keyring>,
     ) -> Arc<crate::tenancy::keys::Keyring> {
-        self.keyring.replace(changing, keyring)
+        let old = self.keyring.replace(changing, keyring);
+        self.note_reload();
+        old
     }
 
     /// The default tenant, which every registry holds. For platform jobs (the takeover, the
@@ -425,7 +708,9 @@ impl TenantRegistry {
         changing: &crate::in_force::Changing<'_>,
         tenants: Tenants,
     ) -> Arc<Tenants> {
-        self.others.replace(changing, Arc::new(tenants))
+        let old = self.others.replace(changing, Arc::new(tenants));
+        self.note_reload();
+        old
     }
 
     /// Put back `tenants`, a snapshot [`others`](Self::others) gave (a failed takeover).
@@ -435,15 +720,24 @@ impl TenantRegistry {
         tenants: Arc<Tenants>,
     ) {
         self.others.replace(changing, tenants);
+        self.note_reload();
     }
 }
 
 /// The tenant of a request: the only way a request handler reaches tenant state.
 ///
-/// An axum extractor over the server's [`AppState`]. Today it always resolves to the default
-/// tenant and never refuses; PR 8 of the plan resolves it from the `/t/{tenant}` prefix.
+/// An axum extractor over the server's [`AppState`]. On a tenant route (`/t/{tenant}/...` and
+/// the discovery paths with the tenant after `/.well-known/...`, plan PR 8) it is the tenant
+/// the route's dispatcher resolved from the path and put in the request
+/// (`crate::tenancy::routes`); everywhere else it is the default tenant. A request whose path
+/// names a tenant but that did not come through the dispatcher is refused with
+/// `404 tenant_unknown`, never served as the default tenant.
 #[derive(Clone)]
 pub struct TenantCtx(Arc<TenantState>);
+
+/// The tenant the dispatcher of the tenant routes resolved, in the request's extensions.
+#[derive(Clone)]
+pub(crate) struct RoutedTenant(pub(crate) Arc<TenantState>);
 
 impl TenantCtx {
     /// The context of `tenant`, for platform code that calls a handler itself (the takeover).
@@ -477,12 +771,22 @@ impl std::ops::Deref for TenantCtx {
 }
 
 impl FromRequestParts<Arc<AppState>> for TenantCtx {
-    type Rejection = std::convert::Infallible;
+    type Rejection = crate::error::ApiError;
 
     async fn from_request_parts(
-        _parts: &mut Parts,
+        parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
+            return Ok(Self(Arc::clone(tenant)));
+        }
+        let path = parts
+            .extensions
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |u| u.0.path());
+        if crate::tenancy::routes::names_a_tenant(path) {
+            return Err(crate::tenancy::routes::tenant_unknown());
+        }
         Ok(Self(Arc::clone(state.tenants().default_tenant())))
     }
 }
@@ -543,6 +847,13 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
+        // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
+        // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
+        "tenancy/routes.rs",
+        "tenancy/runtime.rs",
+        // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
+        "tenancy/routes_tests.rs",
     ];
 
     /// What a handler module must not name: the registry, its default entry, or the

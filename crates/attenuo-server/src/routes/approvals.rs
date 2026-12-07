@@ -37,6 +37,7 @@
 //! section 10) the approval is deleted all the same, and the answer is 500 with code
 //! `audit_outcome_unknown`: a grant record with no grant behind it lets nothing through.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use attenuo_audit::{
@@ -55,7 +56,7 @@ use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::extract::{Body, Path, Query};
+use super::extract::{param, Body, Path, Query};
 use super::page;
 use super::{bearer_of, commit_recorded, parse_json};
 use crate::authz::quarantine::{retry_undo, UndoKind};
@@ -498,10 +499,11 @@ async fn verify_user(
 pub async fn user_decide(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
+    let id = param(&mut params, "id")?;
     let body: DecideBody = parse_json(&body)?;
     let grant = body.grant()?;
     let token = required_bearer(&headers)?.to_owned();
@@ -551,10 +553,11 @@ pub async fn user_decide(
 pub async fn user_get(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
 ) -> Result<Json<Value>, ApiError> {
+    let id = param(&mut params, "id")?;
     let token = required_bearer(&headers)?.to_owned();
     let now = state.now();
     let id2 = id.clone();
@@ -579,7 +582,7 @@ pub async fn user_get(
                 method: "GET",
                 url: &state
                     .dpop
-                    .expected_url_for(&headers, &format!("/approvals/{id}")),
+                    .expected_url_for(&headers, &tenant.path(&format!("/approvals/{id}"))),
             },
             now,
         )?;

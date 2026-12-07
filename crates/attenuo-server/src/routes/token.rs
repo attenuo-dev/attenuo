@@ -471,7 +471,14 @@ fn exchange_sync(
             crate::cert_binding::issuing_cert(state.cert_bound_tokens, Some(&client)).cloned();
         // The rate limit and a DPoP proof that will be refused come first, so that a request
         // the client is told to send again does not use its assertion up (SR-108, SR-111).
-        client.check_before_commit(state, headers, mark, now)?;
+        client.check_before_commit(
+            state,
+            headers,
+            tenant.id(),
+            &tenant.path("/token"),
+            mark,
+            now,
+        )?;
         // So do the refusals of a certificate-bound subject token, which the client can
         // correct (`crate::cert_binding::check_exchange_of_cert_bound`). A subject token that
         // does not verify is refused below, in its usual place.
@@ -503,6 +510,7 @@ fn exchange_sync(
                     return Err(clientauth::refuse_before_commit(
                         state,
                         client.replay_key(),
+                        tenant.id(),
                         client.id(),
                         mark,
                         now,
@@ -534,7 +542,7 @@ fn exchange_sync(
     // the early certificate-binding check refused was counted there and does not get here,
     // so each request is counted once.
     if let Some(agent) = &caller {
-        state.limits.admit_agent(mark, agent)?;
+        state.limits.admit_agent(mark, tenant.id(), agent)?;
     }
     if req.requested.is_empty() {
         return Err(ApiError::bad_request(
@@ -571,7 +579,7 @@ fn exchange_sync(
             subject_proof: subject_proof.as_deref(),
             issuing: issuing.as_ref(),
             cert: cert.map(ClientCertificate::sha256),
-            url: &state.dpop.expected_url_for(headers, "/token"),
+            url: &state.dpop.expected_url_for(headers, &tenant.path("/token")),
         },
         now,
     )?;
