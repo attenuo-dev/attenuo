@@ -268,6 +268,39 @@ pub(crate) fn entry_client_and_ca_digest(
     Ok((client, Some(hex::encode(Sha256::digest(&pem)))))
 }
 
+thread_local! {
+    /// The egress rule of the tenant whose clients are being made on this thread
+    /// ([`with_egress`]); `None` for the platform's.
+    static BUILD_EGRESS: std::cell::RefCell<Option<crate::tenancy::egress::Egress>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every key-fetch client it makes on this thread ([`fetch_client`],
+/// [`fetch_client_only`], [`fetch_client_with_tls`]) made under `egress`
+/// ([`crate::tenancy::egress::Egress::apply`]: names resolved through the allow list, no
+/// redirect, no proxy), and every key cache it makes ([`JwksCache`]) checking each URL against
+/// it before the fetch ([`crate::tenancy::egress::Egress::check_target`]): so a tenant's IdPs,
+/// agents, PEPs, actor trust and SPIFFE bundle sources reach only what `[tenancy]
+/// egress_allow` allows (ADR-0039 section 2, "Egress"; plan PR 8). What `f` made keeps the
+/// rule after it returns; the thread goes back to the rule it had.
+pub(crate) fn with_egress<R>(egress: &crate::tenancy::egress::Egress, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<crate::tenancy::egress::Egress>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            BUILD_EGRESS.with(|e| *e.borrow_mut() = previous);
+        }
+    }
+    let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.clone()));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The egress rule clients made on this thread now are made under ([`with_egress`]).
+fn build_egress() -> Option<crate::tenancy::egress::Egress> {
+    BUILD_EGRESS.with(|e| e.borrow().clone())
+}
+
 #[cfg(test)]
 thread_local! {
     /// For a test on this thread: CA certificates that [`fetch_client_builder`] trusts as it
@@ -289,8 +322,13 @@ fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     ];
     let b = reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs("localhost", &loopback);
+        .redirect(reqwest::redirect::Policy::none());
+    // A tenant's client resolves every name through the egress rule, `localhost` included
+    // (which then needs a listed range); the platform's connects `localhost` to loopback.
+    let b = match build_egress() {
+        Some(egress) => egress.apply(b),
+        None => b.resolve_to_addrs("localhost", &loopback),
+    };
     #[cfg(test)]
     let b = STAND_IN_WEB_ROOTS.with(|r| {
         r.borrow()
@@ -441,6 +479,9 @@ struct Inner<K> {
     state: StdMutex<CacheState<K>>,
     /// Bumped each time a fetch ends, so that callers waiting for it wake up.
     done: watch::Sender<u64>,
+    /// `[tenancy] egress_allow`, for a cache made for a tenant ([`with_egress`]): every URL is
+    /// checked against it before it is fetched. `None` for the platform's caches.
+    egress: Option<crate::tenancy::egress::Egress>,
     #[cfg(test)]
     fake: Option<FakeFetch<K>>,
 }
@@ -525,6 +566,7 @@ impl<K: Clone + Send + Sync + 'static> JwksCache<K> {
                     task: None,
                 }),
                 done: watch::channel(0).0,
+                egress: build_egress(),
                 #[cfg(test)]
                 fake: None,
             }),
@@ -766,6 +808,16 @@ impl<K> Inner<K> {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, JwksError> {
+        if let Some(egress) = &self.egress {
+            // A tenant's cache: every URL it fetches, a discovered `jwks_uri` included, is
+            // checked against `[tenancy] egress_allow` before the request is made.
+            let parsed = reqwest::Url::parse(url).map_err(|e| {
+                JwksError::Unavailable(format!("{}: not a URL ({e})", url_for_log(url)))
+            })?;
+            egress
+                .check_target(&parsed)
+                .map_err(|e| JwksError::Unavailable(format!("{}: {e}", url_for_log(url))))?;
+        }
         fetch_json(&self.client, url, MAX_JWKS_BYTES)
             .await
             .map_err(JwksError::Unavailable)
@@ -1051,6 +1103,54 @@ mod tests {
             url,
             Duration::from_secs(300),
         )
+    }
+
+    /// A key cache made for a tenant (plan PR 8, [`with_egress`]) fetches only what `[tenancy]
+    /// egress_allow` allows: a URL with a literal address outside it is refused before any
+    /// request (no resolver sees it), and so is a `jwks_uri` learnt from a discovery document.
+    /// The platform's caches, and the thread after the scope, are not limited.
+    #[tokio::test]
+    async fn a_tenants_key_cache_fetches_only_what_egress_allows() {
+        use crate::tenancy::egress::{Egress, EgressAllow};
+        let base = key_server().await;
+        let only = |entries: &[&str]| {
+            Egress::new(
+                EgressAllow::parse(&entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>())
+                    .unwrap(),
+            )
+        };
+        let elsewhere = only(&["idp.example"]);
+        let refused = with_egress(&elsewhere, || cache("i", Some(format!("{base}/jwks"))));
+        let Err(JwksError::Unavailable(msg)) =
+            refused.key_for(Some("a"), Algorithm::EdDSA).bounded().await
+        else {
+            panic!("a URL outside egress_allow must not be fetched");
+        };
+        assert!(!msg.contains("idp.example"), "{msg}");
+        // Loopback allowed: the direct URL is fetched, the discovered off-list `jwks_uri` is not.
+        let loopback = only(&["127.0.0.1/32"]);
+        let direct = with_egress(&loopback, || cache("i", Some(format!("{base}/jwks"))));
+        direct
+            .key_for(Some("a"), Algorithm::EdDSA)
+            .bounded()
+            .await
+            .unwrap();
+        let discovered = with_egress(&loopback, || cache(&base, None));
+        let Err(JwksError::Unavailable(msg)) = discovered
+            .key_for(Some("a"), Algorithm::EdDSA)
+            .bounded()
+            .await
+        else {
+            panic!("a discovered jwks_uri outside egress_allow must not be fetched");
+        };
+        assert!(msg.contains("keys.example"), "{msg}");
+        // After the scope, and for the platform: not limited.
+        assert!(build_egress().is_none());
+        cache("i", Some(format!("{base}/jwks")))
+            .key_for(Some("a"), Algorithm::EdDSA)
+            .bounded()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

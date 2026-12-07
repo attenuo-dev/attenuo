@@ -103,7 +103,9 @@ fn renew_sync(
             dpop_scheme: crate::cert_binding::dpop_scheme(headers),
             cert: cert.map(ClientCertificate::sha256),
             method: "POST",
-            url: &state.dpop.expected_url_for(headers, "/token/renew"),
+            url: &state
+                .dpop
+                .expected_url_for(headers, &tenant.path("/token/renew")),
         },
         now,
     )?;

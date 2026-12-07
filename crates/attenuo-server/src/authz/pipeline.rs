@@ -405,6 +405,15 @@ impl Pipeline {
         self
     }
 
+    /// The subject digest and the subject log of `other` (the default tenant's pipeline): both
+    /// are the platform's, keyed by the start-up key, so every tenant's decisions name a user
+    /// the same way in the platform's logs and spans (ADR-0039 section 3).
+    pub(crate) fn with_subjects_of(mut self, other: &Pipeline) -> Self {
+        self.subject_digest.clone_from(&other.subject_digest);
+        self.subject_log = other.subject_log.clone();
+        self
+    }
+
     /// How long a pending approval stays usable (`[approvals] ttl_seconds`, default 120 s).
     pub fn with_approval_ttl(mut self, ttl: time::Duration) -> Self {
         self.approval_ttl = ttl;

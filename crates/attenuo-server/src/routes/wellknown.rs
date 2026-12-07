@@ -34,7 +34,8 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> (axum::http::StatusC
 }
 
 /// `GET /.well-known/jwks.json`: the issuer's Ed25519 public key, so other verifiers can check
-/// attenuo tokens without sharing a PEM out of band.
+/// attenuo tokens without sharing a PEM out of band. At `/t/{tenant}/.well-known/jwks.json`,
+/// that tenant's keys only (plan PR 7, PR 8).
 pub async fn jwks(tenant: TenantCtx) -> Json<Value> {
     Json(tenant.keys().jwks.clone())
 }
@@ -56,9 +57,13 @@ pub async fn jwks(tenant: TenantCtx) -> Json<Value> {
 /// document (SR-19).
 pub async fn authzen_configuration(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let base = base_url(&state, &headers)?;
+    // A tenant other than the default is a PDP of its own at `<public_url>/t/<tenant>`, its
+    // metadata at `/.well-known/authzen-configuration/t/<tenant>` (plan PR 8): every URL in it
+    // is under its prefix, none the default tenant's or another's.
+    let base = format!("{}{}", base_url(&state, &headers)?, tenant.route_prefix());
     Ok(Json(json!({
         "policy_decision_point": base,
         "access_evaluation_endpoint": format!("{base}/access/v1/evaluation"),

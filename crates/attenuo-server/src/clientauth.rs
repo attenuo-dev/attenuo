@@ -3353,10 +3353,13 @@ impl Authenticated {
     /// # Errors
     ///
     /// `429` `rate_limited`, and the DPoP refusals of [`crate::dpop::Dpop::check_header_first`].
+    /// `token_path` is the path of the tenant's token route (`/token`, or `/t/<tenant>/token`),
+    /// which the proof's `htu` must name.
     pub(crate) fn check_before_commit(
         &self,
         state: &crate::state::AppState,
         headers: &HeaderMap,
+        token_path: &str,
         mark: Option<&crate::limits::CallerMark>,
         now: OffsetDateTime,
     ) -> Result<(), ApiError> {
@@ -3364,7 +3367,7 @@ impl Authenticated {
         if self.replay.is_some() {
             state.dpop.check_header_first(
                 crate::dpop::header_proof(headers)?,
-                &state.dpop.expected_url_for(headers, "/token"),
+                &state.dpop.expected_url_for(headers, token_path),
                 now,
             )?;
         }

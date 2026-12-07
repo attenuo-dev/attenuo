@@ -719,7 +719,7 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
 
 /// The platform config with the tenant's sections in place: what the platform's own checks
 /// of those sections run on.
-fn as_config(platform: &Config, file: &TenantFile) -> Config {
+pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     let mut c = platform.clone();
     c.policy = file.policy.clone();
     c.idps = file.idps.clone();

@@ -274,7 +274,7 @@ pub(crate) async fn handle(
         return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
     }
     if let Some(client) = client {
-        client.check_before_commit(state, headers, mark, now)?;
+        client.check_before_commit(state, headers, &tenant.path("/token"), mark, now)?;
         state
             .blocking(move |s| client.commit(&s.replay, now))
             .await?;
@@ -289,7 +289,7 @@ pub(crate) async fn handle(
         &state.dpop,
         issuing.as_ref(),
         crate::dpop::header_proof(headers)?,
-        &state.dpop.expected_url_for(headers, "/token"),
+        &state.dpop.expected_url_for(headers, &tenant.path("/token")),
         now,
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());

@@ -866,8 +866,8 @@ impl AppState {
     }
 
     /// The handles of `tenant` on the stores, each bound to it ([`TenantStores`]): for the
-    /// platform code that acts for a tenant that has no [`crate::tenant::TenantState`] yet (a
-    /// tenant's keys reload, plan PR 7). A request handler takes its tenant's handles from its
+    /// platform code that acts for a tenant other than the default (a tenant's keys reload,
+    /// plan PR 7, and the build of a tenant's state for its routes, plan PR 8). A request handler takes its tenant's handles from its
     /// [`crate::tenant::TenantCtx`]; a test checks that no handler module names this.
     pub(crate) fn stores_of(&self, tenant: TenantId) -> TenantStores {
         TenantStores::new(
@@ -1214,8 +1214,18 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 /// The file is read here (not by the builder) so the digest is of exactly the text the engine
 /// holds.
 pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+    build_engine_for(config, crate::tenant::DEFAULT_TENANT)
+}
+
+/// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
+/// request the engine builds (ADR-0039 section 3, "Naming in Cedar").
+pub(crate) fn build_engine_for(
+    config: &Config,
+    tenant: &str,
+) -> anyhow::Result<(PolicyEngine, Option<String>)> {
     let catalog = config.policy.load_catalog()?;
     let mut builder = PolicyEngineBuilder::new()
+        .with_tenant(tenant)
         .with_catalog(catalog)
         .with_unknown_tools(config.policy.unknown_tools)
         .with_legacy_bare_actions(config.policy.legacy_bare_actions)

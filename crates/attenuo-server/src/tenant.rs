@@ -88,8 +88,9 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use attenuo_audit::{AuditStore, RecordedChangesIn, ServerStore, TenantScoped};
 use attenuo_core::TenantId;
@@ -214,6 +215,11 @@ pub struct TenantState {
     /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
     /// value. A new secret takes a restart.
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
+    /// What the tenant's routes start with: empty for the default tenant, whose routes have no
+    /// prefix, and `/t/<name>` for any other (ADR-0039 section 3). Every URL a handler
+    /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
+    /// made with it ([`TenantState::path`]).
+    route_prefix: String,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -241,8 +247,15 @@ pub(crate) struct TenantParts {
 impl TenantState {
     /// A tenant from its parts, named as its store handles are, with fresh reload locks.
     pub(crate) fn new(p: TenantParts) -> Self {
+        let id = p.stores.leases.tenant().clone();
+        let route_prefix = if id.is_default() {
+            String::new()
+        } else {
+            format!("/t/{id}")
+        };
         Self {
-            id: p.stores.leases.tenant().clone(),
+            route_prefix,
+            id,
             stores: p.stores,
             keys: p.keys,
             keys_reload: Arc::new(tokio::sync::Mutex::new(())),
@@ -275,6 +288,20 @@ impl TenantState {
     /// The tenant.
     pub fn id(&self) -> &TenantId {
         &self.id
+    }
+
+    /// The path of the tenant's route `path` (which starts with `/`): `path` itself for the
+    /// default tenant, `/t/<name>` and `path` for any other. A handler names its own route
+    /// through it wherever the path is compared with what a client signed (the `htu` of a
+    /// DPoP proof), so a proof made for one tenant's URL is refused at another's.
+    pub fn path(&self, path: &str) -> String {
+        format!("{}{path}", self.route_prefix)
+    }
+
+    /// What the tenant's routes start with: empty for the default tenant, `/t/<name>`
+    /// otherwise.
+    pub fn route_prefix(&self) -> &str {
+        &self.route_prefix
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so
@@ -337,6 +364,25 @@ pub struct TenantRegistry {
     /// signer write lock and takes no lock of the server's, so a swap committed under 5 may
     /// take it.
     keyring_lock: std::sync::Mutex<()>,
+    /// The state of each tenant other than the default as built for its routes (plan PR 8),
+    /// with the spec and the keys entry it was built from. A request uses an entry only while
+    /// both are still the ones in force ([`TenantRegistry::built`]), so a tenants reload that
+    /// changes a tenant's files, or a keys entry made anew (a first key, a takeover's
+    /// re-read), makes the next request build the tenant again; a keys reload of a tenant
+    /// that has keys swaps them in place, in the same [`SharedKeys`] the state holds.
+    built: std::sync::Mutex<BTreeMap<String, BuiltTenant>>,
+    /// One lock per tenant name, held while that tenant's state is built, so two first
+    /// requests build it once and a slow build of one tenant holds up no other.
+    building: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// A tenant's state as built for its routes, and what it was built from.
+struct BuiltTenant {
+    spec: Arc<crate::tenancy::spec::TenantSpec>,
+    keys: Arc<crate::tenancy::keys::TenantKeys>,
+    /// The state, or `None` when the build failed: the tenant then has no routes until its
+    /// spec or keys change, and a request does not try the build again.
+    state: Option<Arc<TenantState>>,
 }
 
 impl std::fmt::Debug for TenantRegistry {
@@ -360,7 +406,109 @@ impl TenantRegistry {
             others: InForce::new(Arc::new(Tenants::default())),
             keyring: InForce::new(Arc::new(crate::tenancy::keys::Keyring::new())),
             keyring_lock: std::sync::Mutex::new(()),
+            built: std::sync::Mutex::new(BTreeMap::new()),
+            building: std::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// What the routes of the tenant `id` (not the default) are served from, when it has
+    /// routes: its spec, loaded and enabled, and its keys entry, with keys. `None` for a
+    /// tenant that is not registered, never loaded, disabled, or has no keys: each of them
+    /// answers `404 tenant_unknown`, the same answer (ADR-0039 section 3). A lookup only.
+    pub(crate) fn routable(
+        &self,
+        id: &TenantId,
+    ) -> Option<(
+        Arc<crate::tenancy::spec::TenantSpec>,
+        Arc<crate::tenancy::keys::TenantKeys>,
+    )> {
+        let others = self.others.snapshot();
+        let spec = others
+            .entries
+            .get(id.as_str())?
+            .spec
+            .clone()
+            .filter(|s| s.enabled)?;
+        let keys = self.keyring.snapshot().get(id.as_str()).cloned()?;
+        keys.shared()?;
+        Some((spec, keys))
+    }
+
+    /// What was built for `name` from exactly `spec` and `keys` (the same allocations):
+    /// `Some(Some(state))`, `Some(None)` when that build failed, `None` when nothing was built
+    /// from them.
+    pub(crate) fn built(
+        &self,
+        name: &str,
+        spec: &Arc<crate::tenancy::spec::TenantSpec>,
+        keys: &Arc<crate::tenancy::keys::TenantKeys>,
+    ) -> Option<Option<Arc<TenantState>>> {
+        let built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        built
+            .get(name)
+            .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))
+            .map(|b| b.state.clone())
+    }
+
+    /// Keep what was built for `name` from `spec` and `keys` (`None` for a failed build) in
+    /// place of what was built for it before; the states of tenants no longer registered are
+    /// dropped.
+    pub(crate) fn keep_built(
+        &self,
+        name: &str,
+        spec: Arc<crate::tenancy::spec::TenantSpec>,
+        keys: Arc<crate::tenancy::keys::TenantKeys>,
+        state: Option<Arc<TenantState>>,
+    ) {
+        let others = self.others.snapshot();
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        built.retain(|n, _| others.entries.contains_key(n));
+        built.insert(name.to_owned(), BuiltTenant { spec, keys, state });
+        drop(built);
+        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        building.retain(|n, _| n == name || others.entries.contains_key(n));
+    }
+
+    /// The lock held while the state of `name` is built.
+    pub(crate) fn build_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(building.entry(name.to_owned()).or_default())
+    }
+
+    /// Tests: the names something was built for or is being built for.
+    #[cfg(test)]
+    pub(crate) fn built_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        out.extend(
+            self.building
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The default tenant and every tenant registered now, enabled or not: the tenants whose
+    /// rows the maintenance passes prune, each in passes of its own.
+    pub fn ids(&self) -> Vec<TenantId> {
+        let mut out = vec![self.default.id().clone()];
+        out.extend(
+            self.others
+                .snapshot()
+                .entries
+                .keys()
+                .filter_map(|n| TenantId::parse(n).ok()),
+        );
+        out
     }
 
     /// Take the keyring lock (see the field's docs). Blocking: taken on the blocking pool.
@@ -440,10 +588,18 @@ impl TenantRegistry {
 
 /// The tenant of a request: the only way a request handler reaches tenant state.
 ///
-/// An axum extractor over the server's [`AppState`]. Today it always resolves to the default
-/// tenant and never refuses; PR 8 of the plan resolves it from the `/t/{tenant}` prefix.
+/// An axum extractor over the server's [`AppState`]. On a tenant route (`/t/{tenant}/...` and
+/// the discovery paths with the tenant after `/.well-known/...`, plan PR 8) it is the tenant
+/// the route's dispatcher resolved from the path and put in the request
+/// (`crate::tenancy::routes`); everywhere else it is the default tenant. A request whose path
+/// names a tenant but that did not come through the dispatcher is refused with
+/// `404 tenant_unknown`, never served as the default tenant.
 #[derive(Clone)]
 pub struct TenantCtx(Arc<TenantState>);
+
+/// The tenant the dispatcher of the tenant routes resolved, in the request's extensions.
+#[derive(Clone)]
+pub(crate) struct RoutedTenant(pub(crate) Arc<TenantState>);
 
 impl TenantCtx {
     /// The context of `tenant`, for platform code that calls a handler itself (the takeover).
@@ -477,12 +633,22 @@ impl std::ops::Deref for TenantCtx {
 }
 
 impl FromRequestParts<Arc<AppState>> for TenantCtx {
-    type Rejection = std::convert::Infallible;
+    type Rejection = crate::error::ApiError;
 
     async fn from_request_parts(
-        _parts: &mut Parts,
+        parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
+            return Ok(Self(Arc::clone(tenant)));
+        }
+        let path = parts
+            .extensions
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |u| u.0.path());
+        if crate::tenancy::routes::names_a_tenant(path) {
+            return Err(crate::tenancy::routes::tenant_unknown());
+        }
         Ok(Self(Arc::clone(state.tenants().default_tenant())))
     }
 }
@@ -541,6 +707,13 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
+        // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
+        // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
+        "tenancy/routes.rs",
+        "tenancy/runtime.rs",
+        // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
+        "tenancy/routes_tests.rs",
     ];
 
     /// What a handler module must not name: the registry, its default entry, or the
