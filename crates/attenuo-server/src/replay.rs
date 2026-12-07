@@ -39,7 +39,8 @@
 //! replay, a full store, a fault, a panic), so the count never stays held and never goes below
 //! zero. It falls as the markers expire. A tenant removed or disabled keeps its count until its
 //! markers have expired, so a tenant served again within that time cannot record a second
-//! share; then its count is dropped. The default tenant has no share: it draws on the whole
+//! share; then its count is dropped. A request still in flight for a tenant no longer served
+//! adds nothing to that count. The default tenant has no share: it draws on the whole
 //! capacity as before.
 //!
 //! The count is per process, and starts empty: the markers a tenant recorded before a restart
@@ -241,7 +242,10 @@ impl ReplayCache {
         }
         let mut shares = self.lock_shares();
         Self::drop_spent(&mut shares, now);
-        let Some(share) = shares.get_mut(tenant.as_str()) else {
+        // A tenant no longer served (a request still in flight when a reload removed or
+        // disabled it) adds nothing to its kept count, so the count never outlives its
+        // markers.
+        let Some(share) = shares.get_mut(tenant.as_str()).filter(|s| s.served) else {
             return Ok(None);
         };
         share.expire(now);
@@ -593,6 +597,10 @@ mod tests {
         c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
         c.serve_shares(&[], at(1_000));
         assert_eq!(c.share_held("alpha", at(1_000)), Some(1), "kept while live");
+        // A request still in flight for alpha after it was removed: nothing is added to
+        // the kept count, so it does not outlive the markers it had.
+        c.use_once(&a, "late", 1_500, at(1_000)).unwrap();
+        assert_eq!(c.share_held("alpha", at(1_000)), Some(1));
         c.serve_shares(&[("alpha".into(), 1)], at(1_050));
         assert_eq!(
             c.use_once(&a, "a2", 1_200, at(1_050)),
