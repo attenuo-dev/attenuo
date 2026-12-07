@@ -12,13 +12,17 @@
 //! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
 //!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
 //!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
-//! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's.
+//! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's;
+//! - `[[operators]]`, the tenant's own admin operators (ADR-0039 section 4): `name`,
+//!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
+//!   this tenant only. `scope` and `tenant` are refused: a tenant file cannot define a
+//!   platform operator, an operator of another tenant, or widen its own scope.
 //!
 //! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
 //! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
 //! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
-//! so is any unknown key. `[[operators]]`, `[[console_roles]]` and `[audit.retention]` are in
-//! the ADR's list but are refused until the PRs that define them (PR 10, PR 14, PR 5).
+//! so is any unknown key. `[[console_roles]]` and `[audit.retention]` are in the ADR's list
+//! but are refused until the PRs that define them (PR 14, PR 5).
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
@@ -69,6 +73,7 @@ pub const ALLOWED: &[&str] = &[
     "leases",
     "audit",
     "limits",
+    "operators",
 ];
 
 /// Sections of the platform config a `tenant.toml` may not set.
@@ -89,13 +94,10 @@ pub const PLATFORM_ONLY: &[&str] = &[
 ];
 
 /// Sections ADR-0039 lists for a `tenant.toml` that no PR has defined yet, with the PR.
-const LATER: &[(&str, &str)] = &[
-    ("operators", "[[operators]] (tenant operators, plan PR 10)"),
-    (
-        "console_roles",
-        "[[console_roles]] (console SSO, plan PR 14)",
-    ),
-];
+const LATER: &[(&str, &str)] = &[(
+    "console_roles",
+    "[[console_roles]] (console SSO, plan PR 14)",
+)];
 
 /// `[issuer]` of a tenant: lifetimes only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +211,11 @@ pub struct TenantFile {
     /// `[limits]`.
     #[serde(default)]
     pub limits: TenantLimits,
+    /// `[[operators]]`: the tenant's own admin operators, in its scope only (ADR-0039
+    /// section 4). Checked by [`crate::operators::AdminCredentials::of_tenant`]; `scope` and
+    /// `tenant` are refused before that ([`check_keys`]).
+    #[serde(default)]
+    pub operators: Vec<crate::config::AdminOperator>,
 }
 
 /// A loaded, validated tenant: what the registry holds for a tenant other than the default
@@ -228,6 +235,10 @@ pub struct TenantSpec {
     /// Each file the digest covers, relative to the tenant directory, `tenant.toml` first,
     /// with the SHA-256 (hex) of its content.
     pub files: Vec<(String, String)>,
+    /// The credentials of its `[[operators]]`, each in this tenant's scope
+    /// ([`crate::operators::AdminCredentials::of_tenant`]). The admin routes authenticate them
+    /// while the tenant is enabled.
+    pub operators: std::sync::Arc<crate::operators::AdminCredentials>,
 }
 
 /// What [`load`] needs from the platform.
@@ -366,6 +377,8 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
     crate::tenancy::files::with_checked(std::sync::Arc::new(checked), || {
         check_sections(cx, id, &caps, &file)
     })?;
+    let operators = crate::operators::AdminCredentials::of_tenant(id, &file.operators)
+        .map_err(|e| format!("{e:#}"))?;
     dir.recheck()?;
     Ok(TenantSpec {
         id: id.clone(),
@@ -374,6 +387,7 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         files,
         file,
         caps,
+        operators: std::sync::Arc::new(operators),
     })
 }
 
@@ -422,6 +436,17 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                          (default_ttl_seconds, lease_interval_seconds)"
                     ));
                 }
+            }
+        }
+    }
+    for (i, op) in array_tables(table.get("operators")).enumerate() {
+        for key in ["scope", "tenant"] {
+            if op.contains_key(key) {
+                return Err(format!(
+                    "[[operators]] entry {i}: {key} is refused: a tenant's operators act in \
+                     that tenant only; a {TENANT_FILE} cannot define a platform operator or an \
+                     operator of another tenant (ADR-0039 section 4)"
+                ));
             }
         }
     }
