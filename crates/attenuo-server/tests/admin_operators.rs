@@ -42,6 +42,8 @@ fn config(dir: &Path, operators: bool) -> Config {
                 token_sha256: token_sha256_hex(token),
                 role: *role,
                 expires_at: None,
+                scope: None,
+                tenant: None,
             })
             .collect();
     }
@@ -88,7 +90,7 @@ async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
     let mut creds: Vec<(&str, AdminRole)> = OPERATORS.iter().map(|(_, t, r)| (*t, *r)).collect();
     creds.push((LEGACY, AdminRole::Admin));
     let mut checked = 0;
-    for (method, template, needed) in ROUTE_ROLES {
+    for (method, template, needed, _) in ROUTE_ROLES {
         if !mounted(method, template) {
             continue;
         }
@@ -151,7 +153,9 @@ async fn every_route_answers_each_role_as_the_table_says_main_listener() {
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants/reload"),
         ("POST", "/admin/guard/reload"),
-        ("POST", "/admin/tenants/alpha/policies/reload"),
+        ("POST", "/admin/tenants/alpha/access"),
+        ("POST", "/t/alpha/admin/policies/reload"),
+        ("GET", "/t/alpha/admin/whoami"),
     ] {
         for token in [None, Some(LEGACY)] {
             let (status, body) = send(&client, &server.url(""), method, path, token).await;
@@ -503,6 +507,8 @@ async fn an_operator_token_stops_working_at_its_expiry() {
         token_sha256: token_sha256_hex("temp-token"),
         role: AdminRole::Operator,
         expires_at: Some(expires),
+        scope: None,
+        tenant: None,
     });
     let (router, _state) = attenuo_server::build_with_clock(&cfg, clock.clone()).unwrap();
     let server = spawn_router(router).await.unwrap();

@@ -90,6 +90,8 @@ impl Harness {
                 token_sha256: attenuo_server::operators::token_sha256_hex(token),
                 role: attenuo_server::operators::AdminRole::Viewer,
                 expires_at,
+                scope: None,
+                tenant: None,
             },
         )
         .collect();

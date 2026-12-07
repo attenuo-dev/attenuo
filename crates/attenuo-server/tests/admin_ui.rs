@@ -1007,6 +1007,8 @@ fn auto_prune_config(dir: &std::path::Path, allow_write: bool, archive: bool) ->
         token_sha256: token_sha256_hex(token),
         role,
         expires_at: None,
+        scope: None,
+        tenant: None,
     })
     .collect();
     cfg.admin_ui.enabled = true;

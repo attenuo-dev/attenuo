@@ -30,7 +30,7 @@ use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTIO
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
-use crate::operators::{required_role, AdminIdentity, AuthFailure};
+use crate::operators::{reaches, required_role, route_scope, AdminIdentity, AuthFailure};
 use crate::state::AppState;
 use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
@@ -57,6 +57,12 @@ pub const DEFAULT_AUDIT_PAGE: usize = 100;
 /// - A bearer that matches an operator whose `expires_at` has passed: the same 401, with the
 ///   code `admin_credential_expired`. The expiry is checked only after the comparison with
 ///   every credential.
+/// - With tenancy on, a credential whose scope does not cover the route (ADR-0039 section 4,
+///   [`crate::operators::reaches`]): a tenant's operator on another tenant's path, on the
+///   default tenant's or on a platform route; a platform operator on a tenant's route without
+///   a live grant of `POST /admin/tenants/{tenant}/access`; a credential with no scope
+///   anywhere. The answer is the fixed `404 tenant_unknown` of a tenant that does not exist,
+///   before the role is looked at, so it says nothing of the tenant or the role.
 /// - A role below [`required_role`] of the matched route (a route with no entry in
 ///   [`crate::operators::ROUTE_ROLES`] needs `admin`): 403 `admin_role_insufficient`, naming
 ///   the role needed.
@@ -76,11 +82,48 @@ pub async fn require_admin(
         Ok(identity) => identity,
         Err(resp) => return *resp,
     };
+    if let Err(resp) = check_scope(&state, &identity, &req) {
+        return *resp;
+    }
     if let Err(resp) = check_role(&identity, &req) {
         return *resp;
     }
     req.extensions_mut().insert(identity);
     next.run(req).await
+}
+
+/// The scope half of [`require_admin`] (ADR-0039 section 4): `404 tenant_unknown` when
+/// `identity`'s scope does not cover the route `req` matched and the tenant of its path (the
+/// tenant the dispatch of a `/t/{tenant}/admin/` route resolved, the default tenant without a
+/// prefix). Nothing with tenancy off. A route with no entry in
+/// [`crate::operators::ROUTE_ROLES`] is a platform route (fail closed).
+pub(crate) fn check_scope(
+    state: &AppState,
+    identity: &AdminIdentity,
+    req: &Request,
+) -> Result<(), Box<Response>> {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let kind = route_scope(req.method(), route);
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let now = state.now();
+    let granted =
+        |subject: &str, t: &attenuo_core::TenantId| state.admin_access.live(subject, t, now);
+    if reaches(
+        identity,
+        kind,
+        &tenant,
+        prefixed,
+        state.tenancy().is_some(),
+        granted,
+    ) {
+        return Ok(());
+    }
+    Err(Box::new(
+        crate::tenancy::routes::tenant_unknown().into_response(),
+    ))
 }
 
 /// The bearer half of [`require_admin`]: the identity of the admin credential whose token
@@ -91,7 +134,7 @@ pub(crate) fn authenticate_bearer(
     headers: &axum::http::HeaderMap,
 ) -> Result<AdminIdentity, Box<Response>> {
     // One snapshot per request: a reload that swaps the set meanwhile does not affect it.
-    let creds = state.admin_credentials.snapshot();
+    let creds = state.admin_credentials_now();
     if creds.is_empty() {
         return Err(Box::new(
             ApiError::new(
@@ -161,13 +204,19 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// `GET /admin/whoami`: the name, role and expiry of the credential that sent the request,
 /// `{"name": ..., "role": "viewer" | "operator" | "admin", "expires_at": <RFC 3339> | null}`.
 /// The operator of `[admin] token` is `{"name": "admin", "role": "admin", "expires_at":
-/// null}`. Reads nothing else and records nothing.
+/// null}`. With tenancy on (ADR-0039 section 4) it adds `scope: {platform, tenant}`: whether
+/// the credential covers the platform, and the tenant it covers (`null` for none); with tenancy
+/// off the answer is as before. Reads nothing else and records nothing.
 pub async fn whoami(Extension(who): Extension<AdminIdentity>) -> Json<Value> {
     let expires_at = who
         .expires_at
         .and_then(|t| t.format(&Rfc3339).ok())
         .map_or(Value::Null, Value::String);
-    Json(json!({ "name": who.name, "role": who.role, "expires_at": expires_at }))
+    let mut body = json!({ "name": who.name, "role": who.role, "expires_at": expires_at });
+    if let Some((platform, tenant)) = who.scope.shown() {
+        body["scope"] = json!({ "platform": platform, "tenant": tenant });
+    }
+    Json(body)
 }
 
 /// Body of `POST /admin/leases/{lease_id}/revoke`; an empty body is allowed.

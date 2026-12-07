@@ -113,8 +113,8 @@ use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::Metrics;
-use crate::operators::{AdminIdentity, AdminRole, SsoOperator, MAX_OPERATOR_NAME};
-use crate::routes::admin::{authenticate_bearer, check_role, constant_time_eq};
+use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
+use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constant_time_eq};
 use crate::routes::extract::Query;
 use crate::state::AppState;
 use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, StepUp};
@@ -174,15 +174,16 @@ pub const REVOCATIONS_PER_MINUTE: u64 = 6;
 const REVOCATION_CALLERS: usize = 1024;
 
 /// The routes a console session may use only after a recent sign-in at the provider (see the
-/// module docs), by method and route template: the reloads of policy, the platform guard, one
-/// tenant's policies, operators, agents, keys, TLS and tenants; budget refunds; the audit prune;
+/// module docs), by method and route template: the reloads of policy, the platform guard,
+/// operators, agents, keys, TLS and tenants; a platform admin's access to a tenant; budget
+/// refunds; the audit prune;
 /// revocation of leases by selector (not its `?preview=true` dry run); the dev root mint; and
 /// the revocation of console sessions. Revoking one lease and declining an approval are not
 /// here: they are routine and defensive (ADR-0039 section 9). Granting an approval needs a
 /// recent sign-in, but its route is in [`STEP_UP_EXEMPT`]: the gate runs before the body is
 /// read, so the handler applies the rule to a grant ([`require_recent_for`]). Some of these are not mounted on
-/// the console listener today (tenants reload, guard reload, a tenant's policy reload, the
-/// audit prune, the root mint); they are
+/// the console listener today (tenants reload, guard reload, a platform admin's access, the
+/// tenants' admin routes, the audit prune, the root mint); they are
 /// listed so that the rule holds if the console mounts them later. A route under the tenant
 /// prefix `/t/{tenant}` is matched without the prefix.
 pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
@@ -193,7 +194,7 @@ pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/tls/reload"),
     ("POST", "/admin/tenants/reload"),
     ("POST", "/admin/guard/reload"),
-    ("POST", "/admin/tenants/{tenant}/policies/reload"),
+    ("POST", "/admin/tenants/{tenant}/access"),
     ("POST", "/admin/budgets/refund"),
     ("POST", "/admin/audit/prune"),
     ("POST", "/admin/leases/revoke"),
@@ -882,6 +883,10 @@ fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
         .unwrap_or_else(|| clean(sub))
 }
 
+/// The identity of a console session. Its scope is [`AdminScope::Unscoped`]: with tenancy on
+/// a console session reaches no admin route until its role mappings carry scopes (the console
+/// SSO part of ADR-0039 section 9 that the tenant views build), never the platform's by
+/// default.
 fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
     AdminIdentity {
         name: if s.display.is_empty() {
@@ -890,6 +895,7 @@ fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
             s.display.clone()
         },
         role,
+        scope: AdminScope::Unscoped,
         expires_at: time::OffsetDateTime::from_unix_timestamp(s.expires_at).ok(),
         sso: Some(Arc::new(SsoOperator {
             issuer: s.issuer.clone(),
@@ -1178,6 +1184,7 @@ async fn finish_login(
     let operator = AdminIdentity {
         name: display.clone(),
         role: AdminRole::Viewer,
+        scope: AdminScope::Unscoped,
         expires_at: None,
         sso: Some(Arc::new(SsoOperator {
             issuer: verified.issuer.clone(),
@@ -1668,6 +1675,9 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
             Ok(i) => i,
             Err(resp) => return *resp,
         };
+        if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
+            return *resp;
+        }
         if let Err(resp) = check_role(&identity, &req) {
             return *resp;
         }
@@ -1700,6 +1710,9 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         Err(resp) => return *resp,
     };
     let identity = identity_of(&session, role);
+    if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
+        return *resp;
+    }
     if let Err(resp) = check_role(&identity, &req) {
         return *resp;
     }

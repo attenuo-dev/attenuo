@@ -150,6 +150,8 @@ fn base_config(dir: &Path, header_read_timeout: u64) -> Config {
         token_sha256: sha256_hex(VIEWER),
         role: AdminRole::Viewer,
         expires_at: None,
+        scope: None,
+        tenant: None,
     }];
     cfg.limits.header_read_timeout_seconds = header_read_timeout;
     cfg

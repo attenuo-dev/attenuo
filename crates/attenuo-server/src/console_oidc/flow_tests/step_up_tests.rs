@@ -644,7 +644,7 @@ fn the_step_up_list() {
         assert_eq!(*m, "POST", "{p}");
         let role = ROUTE_ROLES
             .iter()
-            .find(|(m2, p2, _)| m2 == m && p2 == p)
+            .find(|(m2, p2, _, _)| m2 == m && p2 == p)
             .unwrap_or_else(|| panic!("{p} is not in ROUTE_ROLES"))
             .2;
         assert!(role > AdminRole::Viewer, "{p}");
@@ -868,6 +868,15 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
         &[include_str!("../../admin_ui.rs"), include_str!("../mod.rs")],
         true,
     );
+    // The tenants' admin routes (plan PR 10): every write mounted under `/t/{tenant}/admin/`
+    // is on one of the lists by its unprefixed template, and the gate treats the prefixed
+    // template as it treats that one.
+    let tenant_mounted = mounted_routes(&[include_str!("../../tenancy/admin_routes.rs")], false);
+    let tenant_writes: Vec<&(String, String)> = tenant_mounted
+        .iter()
+        .filter(|(m, p)| m != "GET" && p.starts_with(crate::operators::TENANT_ADMIN_PREFIX))
+        .collect();
+    assert!(tenant_writes.len() >= 6, "{tenant_writes:?}");
     let listed = |m: &str, p: &str| STEP_UP_ROUTES.iter().any(|(m2, p2)| *m2 == m && *p2 == p);
     let exempt = |m: &str, p: &str| {
         STEP_UP_EXEMPT
@@ -883,7 +892,7 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
             "{m} {p} is mounted on the console but neither in STEP_UP_ROUTES nor in STEP_UP_EXEMPT"
         );
     }
-    for (m, p, role) in ROUTE_ROLES {
+    for (m, p, role, _) in ROUTE_ROLES {
         if *role > AdminRole::Viewer {
             assert!(
                 listed(m, p) || exempt(m, p),
@@ -891,11 +900,25 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
             );
         }
     }
+    for (m, outer) in &tenant_writes {
+        let p = outer.strip_prefix("/t/{tenant}").unwrap();
+        assert!(
+            listed(m, p) || exempt(m, p),
+            "{m} {outer} is mounted for the tenants but {p} is neither in STEP_UP_ROUTES nor in \
+             STEP_UP_EXEMPT"
+        );
+        let method = Method::from_bytes(m.as_bytes()).unwrap();
+        assert_eq!(
+            is_step_up_route(&method, Some(outer), None),
+            listed(m, p),
+            "{m} {outer}"
+        );
+    }
     for (m, p, reason) in STEP_UP_EXEMPT {
         assert!(!listed(m, p), "{m} {p} is on both lists");
         assert!(!reason.trim().is_empty(), "{m} {p} has no reason");
         assert!(
-            ROUTE_ROLES.iter().any(|(m2, p2, _)| m2 == m && p2 == p)
+            ROUTE_ROLES.iter().any(|(m2, p2, _, _)| m2 == m && p2 == p)
                 || console.iter().any(|(m2, p2)| m2 == m && p2 == p),
             "{m} {p} is exempt but no such route exists"
         );

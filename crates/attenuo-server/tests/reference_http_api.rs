@@ -306,7 +306,7 @@ fn admin_routes_are_route_roles() {
         .collect();
     let roles: BTreeSet<(String, String)> = ROUTE_ROLES
         .iter()
-        .map(|(m, p, _)| (m.to_string(), p.to_string()))
+        .map(|(m, p, _, _)| (m.to_string(), p.to_string()))
         .collect();
     assert_eq!(found, roles);
 }

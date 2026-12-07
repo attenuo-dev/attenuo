@@ -21,10 +21,20 @@
 //!
 //! Plain SHA-256 is enough here because the tokens are not passwords: the CLI generates them
 //! from 32 random bytes, so there is nothing for a slow hash to protect against guessing.
+//!
+//! **Scopes (ADR-0039 section 4).** With tenancy off there is one scope: every credential
+//! reaches every route its role allows, as ADR-0016 says ([`AdminScope::Unscoped`]). With
+//! tenancy on, every credential has a scope: the platform, one tenant, or both the platform and
+//! the default tenant for `[admin] token`; and every route of [`ROUTE_ROLES`] has a
+//! [`ScopeKind`]. [`reaches`] decides whether a credential's scope covers the route and the
+//! tenant of its path. A credential with no scope reaches nothing with tenancy on: it is never
+//! read as the platform's. A platform admin reaches a tenant's routes only through a live
+//! grant of `POST /admin/tenants/{tenant}/access` ([`AccessGrants`]), for one hour.
 
 use std::fmt;
 use std::sync::Arc;
 
+use attenuo_core::TenantId;
 use axum::http::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,6 +97,66 @@ impl fmt::Display for AdminRole {
     }
 }
 
+/// What an admin route acts on: its entry in [`ROUTE_ROLES`] says (ADR-0039 section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// The tenant of the path: the default tenant without a prefix, and the tenant the path
+    /// names under `/t/{tenant}/admin/`. A credential reaches it when its scope covers that
+    /// tenant.
+    Tenant,
+    /// The platform: the tenants, the guard, TLS, the cluster, the platform's operators and
+    /// console sessions. Never mounted under a tenant's prefix.
+    Platform,
+    /// `GET /admin/whoami`, which reads nothing but the caller's own credential: without a
+    /// prefix every credential reaches it; under a tenant's prefix it is a [`Tenant`] route.
+    ///
+    /// [`Tenant`]: ScopeKind::Tenant
+    Caller,
+}
+
+impl ScopeKind {
+    /// `tenant`, `platform` or `caller`, as the docs name them.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScopeKind::Tenant => "tenant",
+            ScopeKind::Platform => "platform",
+            ScopeKind::Caller => "caller",
+        }
+    }
+}
+
+/// Where an admin credential may act (ADR-0039 section 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminScope {
+    /// Tenancy is off: every admin route its role allows, as ADR-0016. With tenancy on it
+    /// reaches no route at all ([`reaches`]): a credential without a scope is never read as the
+    /// platform's.
+    Unscoped,
+    /// `[admin] token` with tenancy on, the break-glass credential: the platform's routes and
+    /// the default tenant's.
+    PlatformAndDefault,
+    /// The platform's routes. A tenant's routes, the default tenant's included, only with a
+    /// live grant of `POST /admin/tenants/{tenant}/access`.
+    Platform,
+    /// One tenant's routes: the default tenant's without a prefix, or another tenant's under
+    /// `/t/{tenant}/admin/`.
+    Tenant(TenantId),
+}
+
+impl AdminScope {
+    /// The scope as `GET /admin/whoami` shows it with tenancy on: whether it covers the
+    /// platform, and the tenant it covers, if one. `None` for [`AdminScope::Unscoped`], which
+    /// shows nothing (the answer with tenancy off is as before).
+    pub fn shown(&self) -> Option<(bool, Option<&str>)> {
+        match self {
+            AdminScope::Unscoped => None,
+            AdminScope::PlatformAndDefault => Some((true, Some(crate::tenant::DEFAULT_TENANT))),
+            AdminScope::Platform => Some((true, None)),
+            AdminScope::Tenant(t) => Some((false, Some(t.as_str()))),
+        }
+    }
+}
+
 /// Who sent an admin request: put into the request's extensions by
 /// [`crate::routes::admin::require_admin`] once the bearer matched a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +165,8 @@ pub struct AdminIdentity {
     pub name: String,
     /// The operator's role.
     pub role: AdminRole,
+    /// Where the operator may act ([`AdminScope`]); [`AdminScope::Unscoped`] with tenancy off.
+    pub scope: AdminScope,
     /// When the credential stops authenticating (`expires_at` of its entry); `None` for one
     /// that does not expire, `[admin] token` included.
     pub expires_at: Option<OffsetDateTime>,
@@ -132,13 +204,23 @@ impl SsoOperator {
 }
 
 impl AdminIdentity {
-    /// The identity of `[admin] token`.
+    /// The identity of `[admin] token` with tenancy off.
     pub fn legacy() -> Self {
         Self {
             name: LEGACY_OPERATOR.to_string(),
             role: AdminRole::Admin,
+            scope: AdminScope::Unscoped,
             expires_at: None,
             sso: None,
+        }
+    }
+
+    /// The identity of `[admin] token` with tenancy on: the platform's admin and the default
+    /// tenant's (ADR-0039 section 4).
+    pub fn legacy_with_tenancy() -> Self {
+        Self {
+            scope: AdminScope::PlatformAndDefault,
+            ..Self::legacy()
         }
     }
 
@@ -148,12 +230,20 @@ impl AdminIdentity {
     /// `urn:attenuo:admin:oidc:<digest>` for a console sign-in ([`SsoOperator::digest`]). All
     /// are under the reserved `urn:attenuo:` prefix, which no user can have (SR-34). An
     /// operator name cannot hold `:`, so no named operator has an SSO operator's subject.
+    /// An operator of a tenant other than the default (the `[[operators]]` of its
+    /// `tenant.toml`) is `urn:attenuo:admin:t:<tenant>:<name>` (ADR-0039 section 4): neither a
+    /// tenant name nor an operator name holds `:`, so it is never another operator's subject.
     pub fn subject(&self) -> String {
         if let Some(sso) = &self.sso {
             return format!(
                 "{ADMIN_SUBJECT}:oidc:{}",
                 SsoOperator::digest(&sso.issuer, &sso.sub)
             );
+        }
+        if let AdminScope::Tenant(t) = &self.scope {
+            if !t.is_default() {
+                return format!("{ADMIN_SUBJECT}:t:{t}:{}", self.name);
+            }
         }
         if self.name == LEGACY_OPERATOR {
             ADMIN_SUBJECT.to_string()
@@ -218,19 +308,70 @@ pub fn parse_token_sha256(s: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// The scope of an `[[admin.operators]]` entry (ADR-0039 section 4). Its `scope` may only be
+/// `"platform"` and its `tenant` only `"default"` (the operators of other tenants are in their
+/// own `tenant.toml`), and not both. With tenancy off that is all, and the scope is
+/// [`AdminScope::Unscoped`], as before. With tenancy on an entry that sets neither is refused,
+/// so nobody keeps platform rights by accident.
+///
+/// # Errors
+///
+/// When the entry breaks one of those rules; the message names the entry and the rule.
+pub fn scope_of(op: &AdminOperator, tenancy: bool) -> Result<AdminScope, String> {
+    let name = &op.name;
+    if let Some(scope) = &op.scope {
+        if scope != "platform" {
+            return Err(format!(
+                "[[admin.operators]] `{name}`: scope may only be \"platform\""
+            ));
+        }
+    }
+    if let Some(tenant) = &op.tenant {
+        if tenant != crate::tenant::DEFAULT_TENANT {
+            return Err(format!(
+                "[[admin.operators]] `{name}`: tenant may only be \"default\" here; the \
+                 operators of any other tenant are the [[operators]] of its own tenant.toml"
+            ));
+        }
+    }
+    let scope = match (&op.scope, &op.tenant) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "[[admin.operators]] `{name}`: set scope or tenant, not both"
+            ));
+        }
+        (Some(_), None) => AdminScope::Platform,
+        (None, Some(_)) => AdminScope::Tenant(TenantId::default_tenant()),
+        (None, None) if tenancy => {
+            return Err(format!(
+                "[[admin.operators]] `{name}` has no scope: with tenancy on every entry must say \
+                 scope = \"platform\" or tenant = \"default\" (ADR-0039 section 4)"
+            ));
+        }
+        (None, None) => AdminScope::Unscoped,
+    };
+    Ok(if tenancy { scope } else { AdminScope::Unscoped })
+}
+
 /// Check a list of `[[admin.operators]]` entries (ADR-0016), at startup and on a reload:
 /// every name passes [`check_operator_name`] and is unique, every `token_sha256` is 64
-/// lowercase hex characters, no two operators share a digest, and no operator's digest is
-/// `legacy`, the SHA-256 of the `[admin] token` in force.
+/// lowercase hex characters, no two operators share a digest, no operator's digest is
+/// `legacy`, the SHA-256 of the `[admin] token` in force, and every entry has a scope
+/// [`scope_of`] accepts (`tenancy`: whether tenancy is on).
 ///
 /// # Errors
 ///
 /// On the first entry that breaks one of those rules; the message names the entry, never a
 /// digest or a token.
-pub fn check_operators(ops: &[AdminOperator], legacy: Option<[u8; 32]>) -> anyhow::Result<()> {
+pub fn check_operators(
+    ops: &[AdminOperator],
+    legacy: Option<[u8; 32]>,
+    tenancy: bool,
+) -> anyhow::Result<()> {
     let mut seen: Vec<(&str, [u8; 32])> = Vec::with_capacity(ops.len());
     for op in ops {
         check_operator_name(&op.name).map_err(|e| anyhow::anyhow!("[[admin.operators]]: {e}"))?;
+        scope_of(op, tenancy).map_err(|e| anyhow::anyhow!(e))?;
         let digest = parse_token_sha256(&op.token_sha256)
             .map_err(|e| anyhow::anyhow!("[[admin.operators]] `{}`: {e}", op.name))?;
         if seen.iter().any(|(name, _)| *name == op.name) {
@@ -312,6 +453,9 @@ pub enum AuthFailure {
 #[derive(Default, Clone)]
 pub struct AdminCredentials {
     creds: Vec<Credential>,
+    /// Whether tenancy is on: every credential then has a scope ([`scope_of`]), and a reload
+    /// keeps the rule.
+    tenancy: bool,
 }
 
 impl fmt::Debug for AdminCredentials {
@@ -348,25 +492,104 @@ impl AdminCredentials {
     /// When an operator's `token_sha256` does not parse. The other rules are checked by
     /// [`crate::config::Config::check_admin_operators`].
     pub fn from_config(admin: &crate::config::AdminSection) -> anyhow::Result<Self> {
+        Self::build(admin, false)
+    }
+
+    /// [`AdminCredentials::from_config`] with tenancy on (ADR-0039 section 4): `[admin] token`
+    /// is the platform's admin and the default tenant's, and every `[[admin.operators]]` entry
+    /// must have a scope ([`scope_of`]). The one place tenancy turns on
+    /// (`AppState::install_tenancy`) builds the set this way.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_operators`] with tenancy on: an entry without a scope is refused.
+    pub fn with_tenancy(admin: &crate::config::AdminSection) -> anyhow::Result<Self> {
+        check_operators(
+            &admin.operators,
+            admin.token.as_deref().map(token_sha256),
+            true,
+        )?;
+        Self::build(admin, true)
+    }
+
+    fn build(admin: &crate::config::AdminSection, tenancy: bool) -> anyhow::Result<Self> {
         let mut creds = Vec::with_capacity(admin.operators.len() + 1);
         if let Some(token) = admin.token.as_deref() {
             creds.push(Credential {
-                identity: AdminIdentity::legacy(),
+                identity: if tenancy {
+                    AdminIdentity::legacy_with_tenancy()
+                } else {
+                    AdminIdentity::legacy()
+                },
                 sha256: token_sha256(token),
             });
         }
-        Self::push_operators(&mut creds, &admin.operators)?;
-        Ok(Self { creds })
+        Self::push_operators(&mut creds, &admin.operators, tenancy)?;
+        Ok(Self { creds, tenancy })
     }
 
-    fn push_operators(creds: &mut Vec<Credential>, ops: &[AdminOperator]) -> anyhow::Result<()> {
-        for op in ops {
+    /// The operators of the tenant `tenant`, from the `[[operators]]` of its `tenant.toml`
+    /// (ADR-0039 section 4): each in the scope of that tenant only, whatever the entry says
+    /// (the tenant file's checks refuse `scope` and `tenant` keys before this), with the
+    /// subject `urn:attenuo:admin:t:<tenant>:<name>`. Checked as `[[admin.operators]]` are:
+    /// names, digests, no name or digest used twice. Never the default tenant, whose operators
+    /// are the platform config's.
+    ///
+    /// # Errors
+    ///
+    /// On the first entry that breaks a rule, or for the default tenant.
+    pub fn of_tenant(tenant: &TenantId, ops: &[AdminOperator]) -> anyhow::Result<Self> {
+        if tenant.is_default() {
+            anyhow::bail!("the default tenant's operators are the platform config's");
+        }
+        let plain: Vec<AdminOperator> = ops
+            .iter()
+            .map(|op| AdminOperator {
+                scope: None,
+                tenant: None,
+                ..op.clone()
+            })
+            .collect();
+        check_operators(&plain, None, false).map_err(|e| {
+            anyhow::anyhow!(e
+                .to_string()
+                .replace("[[admin.operators]]", "[[operators]]"))
+        })?;
+        let mut creds = Vec::with_capacity(ops.len());
+        for op in &plain {
             let sha256 = parse_token_sha256(&op.token_sha256)
-                .map_err(|e| anyhow::anyhow!("[[admin.operators]] `{}`: {e}", op.name))?;
+                .map_err(|e| anyhow::anyhow!("[[operators]] `{}`: {e}", op.name))?;
             creds.push(Credential {
                 identity: AdminIdentity {
                     name: op.name.clone(),
                     role: op.role,
+                    scope: AdminScope::Tenant(tenant.clone()),
+                    expires_at: op.expires_at,
+                    sso: None,
+                },
+                sha256,
+            });
+        }
+        Ok(Self {
+            creds,
+            tenancy: true,
+        })
+    }
+
+    fn push_operators(
+        creds: &mut Vec<Credential>,
+        ops: &[AdminOperator],
+        tenancy: bool,
+    ) -> anyhow::Result<()> {
+        for op in ops {
+            let sha256 = parse_token_sha256(&op.token_sha256)
+                .map_err(|e| anyhow::anyhow!("[[admin.operators]] `{}`: {e}", op.name))?;
+            let scope = scope_of(op, tenancy).map_err(|e| anyhow::anyhow!(e))?;
+            creds.push(Credential {
+                identity: AdminIdentity {
+                    name: op.name.clone(),
+                    role: op.role,
+                    scope,
                     expires_at: op.expires_at,
                     sso: None,
                 },
@@ -394,7 +617,7 @@ impl AdminCredentials {
             .creds
             .iter()
             .map(|c| {
-                format!(
+                let row = format!(
                     "{}\t{}\t{}\t{}",
                     c.identity.name,
                     c.identity.role.as_str(),
@@ -403,7 +626,15 @@ impl AdminCredentials {
                         .expires_at
                         .map(|t| t.unix_timestamp().to_string())
                         .unwrap_or_default()
-                )
+                );
+                // The scope only when there is one (tenancy on), so that a set with tenancy off
+                // keeps the digest it had before scopes existed.
+                match c.identity.scope.shown() {
+                    None => row,
+                    Some((platform, tenant)) => {
+                        format!("{row}\t{platform}\t{}", tenant.unwrap_or_default())
+                    }
+                }
             })
             .collect();
         rows.sort();
@@ -419,15 +650,18 @@ impl AdminCredentials {
     /// As [`check_operators`].
     pub fn with_operators(&self, ops: &[AdminOperator]) -> anyhow::Result<Self> {
         let legacy = self.legacy_sha256();
-        check_operators(ops, legacy)?;
+        check_operators(ops, legacy, self.tenancy)?;
         let mut creds: Vec<Credential> = self
             .creds
             .iter()
             .filter(|c| c.identity.name == LEGACY_OPERATOR)
             .cloned()
             .collect();
-        Self::push_operators(&mut creds, ops)?;
-        Ok(Self { creds })
+        Self::push_operators(&mut creds, ops, self.tenancy)?;
+        Ok(Self {
+            creds,
+            tenancy: self.tenancy,
+        })
     }
 
     /// No credential is configured: the admin API answers 403 `admin_disabled`.
@@ -488,6 +722,7 @@ impl AdminCredentials {
                 None => out.added.push(n.identity.name.clone()),
                 Some(o) => {
                     if o.identity.role != n.identity.role
+                        || o.identity.scope != n.identity.scope
                         || o.identity.expires_at != n.identity.expires_at
                         || !ct_eq32(&o.sha256, &n.sha256)
                     {
@@ -532,6 +767,7 @@ impl AdminCredentials {
                     o.identity.name == n.identity.name
                         && ct_eq32(&o.sha256, &n.sha256)
                         && n.identity.role <= o.identity.role
+                        && n.identity.scope == o.identity.scope
                         && match (o.identity.expires_at, n.identity.expires_at) {
                             (_, None) => o.identity.expires_at.is_none(),
                             (None, Some(_)) => true,
@@ -558,24 +794,90 @@ impl AdminCredentials {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<AdminIdentity, AuthFailure> {
-        let presented = token_sha256(token);
-        // 1 + the index of the match, 0 for none, selected without a branch on the result.
-        let mut found = 0usize;
-        for (i, c) in self.creds.iter().enumerate() {
+        authenticate_among(&[self], token, now)
+    }
+
+    /// Whether `tenancy` was on when the set was built.
+    pub fn tenancy(&self) -> bool {
+        self.tenancy
+    }
+}
+
+/// [`AdminCredentials::authenticate`] over several sets at once: the platform's and each
+/// tenant's (ADR-0039 section 4). The token is hashed once and compared with every credential
+/// of every set in constant time, without stopping at a match. A token that matches more than
+/// one credential (two sets that hold one digest; each set alone refuses that) matches none:
+/// it is [`AuthFailure::Unknown`], never one of them picked by order.
+///
+/// # Errors
+///
+/// As [`AdminCredentials::authenticate`].
+pub fn authenticate_among(
+    sets: &[&AdminCredentials],
+    token: &str,
+    now: OffsetDateTime,
+) -> Result<AdminIdentity, AuthFailure> {
+    let presented = token_sha256(token);
+    // 1 + the index of the match across all sets, 0 for none, and the number of matches,
+    // selected without a branch on the result.
+    let mut found = 0usize;
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    for set in sets {
+        for c in &set.creds {
             let hit = usize::from(ct_eq32(&presented, &c.sha256));
             found |= hit.wrapping_neg() & (i + 1);
+            hits += hit;
+            i += 1;
         }
-        let identity = found
-            .checked_sub(1)
-            .and_then(|i| self.creds.get(i))
-            .map(|c| c.identity.clone())
-            .ok_or(AuthFailure::Unknown)?;
-        match identity.expires_at {
-            Some(at) if at <= now => Err(AuthFailure::Expired {
-                name: identity.name,
-            }),
-            _ => Ok(identity),
-        }
+    }
+    if hits != 1 {
+        return Err(AuthFailure::Unknown);
+    }
+    let identity = found
+        .checked_sub(1)
+        .and_then(|i| sets.iter().flat_map(|s| s.creds.iter()).nth(i))
+        .map(|c| c.identity.clone())
+        .ok_or(AuthFailure::Unknown)?;
+    match identity.expires_at {
+        Some(at) if at <= now => Err(AuthFailure::Expired {
+            name: identity.name,
+        }),
+        _ => Ok(identity),
+    }
+}
+
+/// The admin credentials of one request (ADR-0039 section 4): the platform config's set and
+/// the `[[operators]]` of every enabled tenant, each as it was when the request arrived
+/// (`AppState::admin_credentials_now`).
+#[derive(Debug, Clone)]
+pub struct CredentialsNow {
+    /// `[admin] token` and `[[admin.operators]]`.
+    pub platform: Arc<AdminCredentials>,
+    /// Each enabled tenant's `[[operators]]` (none with tenancy off).
+    pub tenants: Vec<Arc<AdminCredentials>>,
+}
+
+impl CredentialsNow {
+    /// No credential at all: the admin API answers 403 `admin_disabled`.
+    pub fn is_empty(&self) -> bool {
+        self.platform.is_empty() && self.tenants.iter().all(|t| t.is_empty())
+    }
+
+    /// [`authenticate_among`] over every set.
+    ///
+    /// # Errors
+    ///
+    /// As [`authenticate_among`].
+    pub fn authenticate(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<AdminIdentity, AuthFailure> {
+        let mut sets: Vec<&AdminCredentials> = Vec::with_capacity(1 + self.tenants.len());
+        sets.push(&self.platform);
+        sets.extend(self.tenants.iter().map(AsRef::as_ref));
+        authenticate_among(&sets, token, now)
     }
 }
 
@@ -621,10 +923,11 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The least role each admin route needs, by method and route template (the path as
-/// registered with axum, `{param}` included). The one place this is decided: a route that is
-/// not listed here needs [`AdminRole::Admin`] ([`required_role`]), and a test checks that
-/// every admin route the server mounts is listed.
+/// The least role each admin route needs, and what it acts on ([`ScopeKind`]), by method and
+/// route template (the path as registered with axum, `{param}` included). The one place this
+/// is decided: a route that is not listed here needs [`AdminRole::Admin`] in the platform's
+/// scope ([`required_role`], [`route_scope`]), and a test checks that every admin route the
+/// server mounts is listed, with a scope kind that fits where it is mounted.
 ///
 /// - viewer: reads, including `GET /admin/audit/checkpoint` (it signs a checkpoint of the
 ///   head when it has none, which records no new fact) and the `POST /admin/policies/evaluate`
@@ -636,71 +939,355 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   prune and the anchors, `GET /admin/cluster`, which a standby serves with the
 ///   operators it loaded, so it asks for the highest role, the tenant registry's platform
 ///   routes `GET /admin/tenants`, `POST /admin/tenants/reload`,
-///   `POST /admin/tenants/{tenant}/policies/reload` and `POST /admin/guard/reload`, mounted
-///   only with tenancy on, and `POST /admin/console/sessions/revoke`, which ends every
-///   console session of an account, a platform route of ADR-0039).
-pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
-    ("GET", "/admin/whoami", AdminRole::Viewer),
-    ("GET", "/admin/leases/{lease_id}", AdminRole::Viewer),
-    ("GET", "/admin/leases/{lease_id}/tree", AdminRole::Viewer),
-    ("GET", "/admin/audit", AdminRole::Viewer),
-    ("GET", "/admin/audit/verify", AdminRole::Viewer),
-    ("GET", "/admin/audit/entries/{seq}", AdminRole::Viewer),
-    ("GET", "/admin/audit/records/{id}", AdminRole::Viewer),
-    ("GET", "/admin/audit/checkpoints", AdminRole::Viewer),
-    ("GET", "/admin/audit/checkpoint", AdminRole::Viewer),
-    ("GET", "/admin/audit/export", AdminRole::Viewer),
-    ("GET", "/admin/audit/export/sinks", AdminRole::Viewer),
-    ("GET", "/admin/policies", AdminRole::Viewer),
-    ("GET", "/admin/policies/check", AdminRole::Viewer),
-    ("POST", "/admin/policies/evaluate", AdminRole::Viewer),
-    ("GET", "/admin/approvals", AdminRole::Viewer),
-    ("GET", "/admin/approvals/{id}", AdminRole::Viewer),
+///   `POST /admin/tenants/{tenant}/access` and `POST /admin/guard/reload`, mounted only with
+///   tenancy on, and `POST /admin/console/sessions/revoke`, which ends every console session
+///   of an account, a platform route of ADR-0039).
+///
+/// The scope kinds (ADR-0039 section 4): the platform's routes are the tenant registry's, the
+/// guard reload, TLS reload, the cluster view, console session revocation, and the reload of
+/// `[[admin.operators]]` (the platform config's operators); `GET /admin/whoami` names its
+/// caller ([`ScopeKind::Caller`]); every other route acts on the tenant of its path. With
+/// tenancy off the kinds change nothing.
+pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
+    ("GET", "/admin/whoami", AdminRole::Viewer, ScopeKind::Caller),
+    (
+        "GET",
+        "/admin/leases/{lease_id}",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/leases/{lease_id}/tree",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    ("GET", "/admin/audit", AdminRole::Viewer, ScopeKind::Tenant),
+    (
+        "GET",
+        "/admin/audit/verify",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/entries/{seq}",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/records/{id}",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/checkpoints",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/checkpoint",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/export",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/export/sinks",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/policies",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/policies/check",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/policies/evaluate",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/approvals",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/approvals/{id}",
+        AdminRole::Viewer,
+        ScopeKind::Tenant,
+    ),
     (
         "POST",
         "/admin/leases/{lease_id}/revoke",
         AdminRole::Operator,
+        ScopeKind::Tenant,
     ),
-    ("POST", "/admin/leases/revoke", AdminRole::Operator),
-    ("POST", "/admin/approvals/{id}", AdminRole::Operator),
-    ("POST", "/admin/budgets/refund", AdminRole::Admin),
-    ("POST", "/admin/policies/reload", AdminRole::Admin),
-    ("POST", "/admin/operators/reload", AdminRole::Admin),
-    ("POST", "/admin/agents/reload", AdminRole::Admin),
-    ("POST", "/admin/keys/reload", AdminRole::Admin),
-    ("POST", "/admin/tls/reload", AdminRole::Admin),
-    ("GET", "/admin/cluster", AdminRole::Admin),
-    ("GET", "/admin/tenants", AdminRole::Admin),
-    ("POST", "/admin/tenants/reload", AdminRole::Admin),
     (
         "POST",
-        "/admin/tenants/{tenant}/policies/reload",
-        AdminRole::Admin,
+        "/admin/leases/revoke",
+        AdminRole::Operator,
+        ScopeKind::Tenant,
     ),
-    ("POST", "/admin/guard/reload", AdminRole::Admin),
-    ("POST", "/admin/console/sessions/revoke", AdminRole::Admin),
-    ("POST", "/admin/root-token", AdminRole::Admin),
-    ("GET", "/admin/audit/prune/plan", AdminRole::Admin),
-    ("POST", "/admin/audit/prune", AdminRole::Admin),
-    ("GET", "/admin/audit/anchors", AdminRole::Admin),
+    (
+        "POST",
+        "/admin/approvals/{id}",
+        AdminRole::Operator,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/budgets/refund",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/policies/reload",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/operators/reload",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/agents/reload",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/keys/reload",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/tls/reload",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/cluster",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/tenants",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/tenants/reload",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/tenants/{tenant}/access",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/guard/reload",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/console/sessions/revoke",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/root-token",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/prune/plan",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/audit/prune",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "GET",
+        "/admin/audit/anchors",
+        AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
 ];
 
-/// The least role a request needs: its entry in [`ROUTE_ROLES`], or [`AdminRole::Admin`] when
-/// there is none or the route template is unknown (fail closed). `HEAD` is looked up as `GET`,
-/// as axum serves it.
-pub fn required_role(method: &Method, route: Option<&str>) -> AdminRole {
+/// The entry of [`ROUTE_ROLES`] for a request's method and route template. `HEAD` is looked up
+/// as `GET`, as axum serves it.
+fn route_entry(method: &Method, route: Option<&str>) -> Option<(AdminRole, ScopeKind)> {
     let method = if method == Method::HEAD {
         "GET"
     } else {
         method.as_str()
     };
-    route
-        .and_then(|route| {
-            ROUTE_ROLES
-                .iter()
-                .find(|(m, p, _)| *m == method && *p == route)
-        })
-        .map_or(AdminRole::Admin, |(_, _, role)| *role)
+    route.and_then(|route| {
+        ROUTE_ROLES
+            .iter()
+            .find(|(m, p, _, _)| *m == method && *p == route)
+            .map(|(_, _, role, kind)| (*role, *kind))
+    })
+}
+
+/// The least role a request needs: its entry in [`ROUTE_ROLES`], or [`AdminRole::Admin`] when
+/// there is none or the route template is unknown (fail closed). `HEAD` is looked up as `GET`,
+/// as axum serves it.
+pub fn required_role(method: &Method, route: Option<&str>) -> AdminRole {
+    route_entry(method, route).map_or(AdminRole::Admin, |(role, _)| role)
+}
+
+/// What a request's route acts on: its entry in [`ROUTE_ROLES`], or [`ScopeKind::Platform`]
+/// when there is none or the route template is unknown (fail closed: such a route needs the
+/// highest role in the platform's scope, ADR-0039 section 4).
+pub fn route_scope(method: &Method, route: Option<&str>) -> ScopeKind {
+    route_entry(method, route).map_or(ScopeKind::Platform, |(_, kind)| kind)
+}
+
+/// Whether a credential reaches a route (ADR-0039 section 4), before its role is checked.
+///
+/// - Tenancy off (`tenancy` false): always, as ADR-0016.
+/// - A route under a tenant's prefix (`path_tenant` is that tenant, `prefixed` true): a
+///   [`ScopeKind::Platform`] route is never served there; any other needs a scope that
+///   covers that tenant.
+/// - A [`ScopeKind::Tenant`] route without a prefix acts on the default tenant: the scope must
+///   cover it.
+/// - A [`ScopeKind::Platform`] route: the platform's scope (`[admin] token` or
+///   `scope = "platform"`).
+/// - [`ScopeKind::Caller`] without a prefix: every credential with a scope.
+///
+/// A scope covers a tenant when it is that tenant's, when it is `[admin] token`'s and the
+/// tenant is the default, or when it is the platform's, the credential's role is `admin` and
+/// `granted(subject, tenant)` says a grant of `POST /admin/tenants/{tenant}/access` is live
+/// for it. [`AdminScope::Unscoped`] with tenancy on reaches nothing.
+pub fn reaches(
+    identity: &AdminIdentity,
+    kind: ScopeKind,
+    path_tenant: &TenantId,
+    prefixed: bool,
+    tenancy: bool,
+    granted: impl Fn(&str, &TenantId) -> bool,
+) -> bool {
+    if !tenancy {
+        return true;
+    }
+    let covers_tenant = |t: &TenantId| match &identity.scope {
+        AdminScope::Unscoped => false,
+        AdminScope::Tenant(own) => own == t,
+        AdminScope::PlatformAndDefault if t.is_default() => true,
+        AdminScope::PlatformAndDefault | AdminScope::Platform => {
+            identity.role == AdminRole::Admin && granted(&identity.subject(), t)
+        }
+    };
+    let covers_platform = matches!(
+        identity.scope,
+        AdminScope::Platform | AdminScope::PlatformAndDefault
+    );
+    match (kind, prefixed) {
+        (ScopeKind::Platform, true) => false,
+        (ScopeKind::Platform, false) => covers_platform,
+        (ScopeKind::Tenant | ScopeKind::Caller, true) | (ScopeKind::Tenant, false) => {
+            covers_tenant(path_tenant)
+        }
+        (ScopeKind::Caller, false) => !matches!(identity.scope, AdminScope::Unscoped),
+    }
+}
+
+/// How long a grant of `POST /admin/tenants/{tenant}/access` lasts (ADR-0039 section 1: at
+/// most one hour).
+pub const ACCESS_LIFETIME: time::Duration = time::Duration::hours(1);
+
+/// The live grants of `POST /admin/tenants/{tenant}/access`: which platform admin (by subject)
+/// may act as the admin of which tenant, until when (ADR-0039 sections 1 and 4). Kept in the
+/// memory of the node that granted it, which is the leader: a restart ends every grant, and a
+/// node that did not grant it (a standby, or the leader after a takeover) knows none (fail
+/// closed).
+#[derive(Debug, Default)]
+pub struct AccessGrants {
+    grants: std::sync::Mutex<std::collections::HashMap<(String, String), OffsetDateTime>>,
+}
+
+impl AccessGrants {
+    /// Let `subject` act as `tenant`'s admin until `until`, replacing an earlier grant of the
+    /// pair. Grants that have ended by `now` are dropped first, so the map holds live grants
+    /// only.
+    pub fn grant(
+        &self,
+        subject: &str,
+        tenant: &TenantId,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) {
+        let mut g = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|_, end| now < *end);
+        g.insert((subject.to_owned(), tenant.as_str().to_owned()), until);
+    }
+
+    /// Whether `subject` holds a grant for `tenant` that is live at `now`.
+    pub fn live(&self, subject: &str, tenant: &TenantId, now: OffsetDateTime) -> bool {
+        let g = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.get(&(subject.to_owned(), tenant.as_str().to_owned()))
+            .is_some_and(|end| now < *end)
+    }
+
+    /// The end of `subject`'s live grant for `tenant` at `now`, if one.
+    pub fn until(
+        &self,
+        subject: &str,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        let g = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.get(&(subject.to_owned(), tenant.as_str().to_owned()))
+            .copied()
+            .filter(|end| now < *end)
+    }
 }
 
 /// The routers merged into a scanned one from code the scans do not read, each with why it
@@ -765,8 +1352,13 @@ fn merge_is_followed(arg: &str, src: &str, sources: &[&str]) -> bool {
     false
 }
 
-/// Every route call with a literal `/admin/...` path in `sources` (the text of Rust files), as
-/// (method, path) pairs; with `with_ui`, the console's own `/admin/ui...` routes too. The route
+/// The template prefix of the admin routes of a tenant other than the default (ADR-0039
+/// section 4): the tenant's admin routes are the default tenant's under it.
+pub const TENANT_ADMIN_PREFIX: &str = "/t/{tenant}/admin/";
+
+/// Every route call with a literal `/admin/...` or `/t/{tenant}/admin/...` path in `sources`
+/// (the text of Rust files), as (method, path) pairs; with `with_ui`, the console's own
+/// `/admin/ui...` routes too. The route
 /// scans of the tests read the routes this way, so a route mounted anywhere is seen. What the
 /// scan cannot read makes it panic rather than miss a route: a route whose path is not a
 /// string literal (but `UI_PREFIX`, the console page's `GET`), a route service, a nested
@@ -820,7 +1412,8 @@ pub(crate) fn mounted_routes(sources: &[&str], with_ui: bool) -> Vec<(String, St
                     .expect("a route path literal is closed");
                 (&after_quote[..end], &after_quote[end + 1..])
             };
-            if !path.starts_with("/admin/") || (!with_ui && path.starts_with("/admin/ui")) {
+            let admin = path.starts_with("/admin/") || path.starts_with(TENANT_ADMIN_PREFIX);
+            if !admin || (!with_ui && path.starts_with("/admin/ui")) {
                 continue;
             }
             // The method router: up to the parenthesis that closes the route call.
@@ -861,6 +1454,8 @@ mod tests {
             token_sha256: token_sha256_hex(token),
             role,
             expires_at: None,
+            scope: None,
+            tenant: None,
         }
     }
 
@@ -1233,6 +1828,7 @@ mod tests {
         let alice = AdminIdentity {
             name: "alice".into(),
             role: AdminRole::Viewer,
+            scope: AdminScope::Unscoped,
             expires_at: None,
             sso: None,
         };
@@ -1245,6 +1841,7 @@ mod tests {
         let sso = |issuer: &str, sub: &str| AdminIdentity {
             name: "Alice".into(),
             role: AdminRole::Viewer,
+            scope: AdminScope::Unscoped,
             expires_at: None,
             sso: Some(Arc::new(SsoOperator {
                 issuer: issuer.into(),
@@ -1326,18 +1923,19 @@ mod tests {
 
     #[test]
     fn the_route_table_has_no_duplicates() {
-        for (i, (m, p, _)) in ROUTE_ROLES.iter().enumerate() {
+        for (i, (m, p, _, _)) in ROUTE_ROLES.iter().enumerate() {
             assert!(
                 !ROUTE_ROLES[..i]
                     .iter()
-                    .any(|(m2, p2, _)| m == m2 && p == p2),
+                    .any(|(m2, p2, _, _)| m == m2 && p == p2),
                 "{m} {p} listed twice"
             );
         }
     }
 
     /// Every `.route("/admin/...", <method router>)` in the files that mount admin routes,
-    /// as (method, path) pairs. The console's own asset routes (`/admin/ui...`) sit outside
+    /// and every `.route("/t/{tenant}/admin/...", ...)` of the tenants' admin routes, as
+    /// (method, path) pairs. The console's own asset routes (`/admin/ui...`) sit outside
     /// `require_admin` and are left out.
     fn mounted_admin_routes() -> Vec<(String, String)> {
         super::mounted_routes(
@@ -1345,30 +1943,313 @@ mod tests {
                 include_str!("lib.rs"),
                 include_str!("admin_ui.rs"),
                 include_str!("console_oidc/mod.rs"),
+                include_str!("tenancy/admin_routes.rs"),
             ],
             false,
         )
     }
 
+    /// The entry of `method` and `path` in [`ROUTE_ROLES`].
+    fn entry(
+        method: &str,
+        path: &str,
+    ) -> Option<&'static (&'static str, &'static str, AdminRole, ScopeKind)> {
+        ROUTE_ROLES
+            .iter()
+            .find(|(m, p, _, _)| *m == method && *p == path)
+    }
+
     /// Fail closed is the fallback, not the plan: every admin route the server mounts has
-    /// its own entry in [`ROUTE_ROLES`], and every entry is mounted somewhere.
+    /// its own entry in [`ROUTE_ROLES`], and every entry is mounted somewhere. Each route
+    /// mounted under a tenant's prefix (`/t/{tenant}/admin/...`) is mounted as the route
+    /// without the prefix, both in the outer template and in the tenant's handlers
+    /// (`/admin/...` in `tenancy/admin_routes.rs`), and its entry's scope kind is one that may
+    /// be served under a tenant: never [`ScopeKind::Platform`] (ADR-0039 section 4).
     #[test]
     fn every_mounted_admin_route_has_an_explicit_role() {
         let mounted = mounted_admin_routes();
         // A sanity floor, so a parser that finds nothing cannot pass.
         assert!(mounted.len() >= ROUTE_ROLES.len(), "{mounted:?}");
+        let inner = super::mounted_routes(&[include_str!("tenancy/admin_routes.rs")], false);
+        let (outer, inner): (Vec<_>, Vec<_>) = inner
+            .into_iter()
+            .partition(|(_, p)| p.starts_with(TENANT_ADMIN_PREFIX));
+        assert!(
+            outer.len() > 10 && outer.len() == inner.len(),
+            "{outer:?} {inner:?}"
+        );
         for (method, path) in &mounted {
+            let unprefixed = path
+                .strip_prefix("/t/{tenant}")
+                .map_or(path.as_str(), |rest| rest);
+            let found = entry(method, unprefixed);
             assert!(
-                ROUTE_ROLES.iter().any(|(m, p, _)| m == method && p == path),
+                found.is_some(),
                 "{method} {path} is mounted but has no entry in ROUTE_ROLES"
             );
+            if path.starts_with(TENANT_ADMIN_PREFIX) {
+                let (_, _, _, kind) = found.unwrap();
+                assert_ne!(
+                    *kind,
+                    ScopeKind::Platform,
+                    "{method} {path}: a platform route is mounted under a tenant's prefix"
+                );
+                assert!(
+                    inner.iter().any(|(m, p)| m == method && p == unprefixed),
+                    "{method} {path} has no handler route {unprefixed} for the tenants"
+                );
+            }
         }
-        for (m, p, _) in ROUTE_ROLES {
+        for (m, p) in &inner {
+            let outer_path = format!("/t/{{tenant}}{p}");
+            assert!(
+                outer.iter().any(|(m2, p2)| m2 == m && *p2 == outer_path),
+                "{m} {p} is a tenant handler route with no outer template {outer_path}"
+            );
+            let (_, _, _, kind) = entry(m, p).expect("listed");
+            assert_ne!(*kind, ScopeKind::Platform, "{m} {p}");
+        }
+        for (m, p, _, _) in ROUTE_ROLES {
             assert!(
                 mounted.iter().any(|(m2, p2)| m == m2 && p == p2),
                 "{m} {p} is in ROUTE_ROLES but not mounted"
             );
         }
+        // The platform's routes of ADR-0039 section 4 are platform routes, and nothing else
+        // is but the platform config's operators reload.
+        let platform: Vec<&str> = ROUTE_ROLES
+            .iter()
+            .filter(|(_, _, _, k)| *k == ScopeKind::Platform)
+            .map(|(_, p, _, _)| *p)
+            .collect();
+        assert_eq!(
+            platform,
+            [
+                "/admin/operators/reload",
+                "/admin/tls/reload",
+                "/admin/cluster",
+                "/admin/tenants",
+                "/admin/tenants/reload",
+                "/admin/tenants/{tenant}/access",
+                "/admin/guard/reload",
+                "/admin/console/sessions/revoke",
+            ]
+        );
+    }
+
+    fn who(scope: AdminScope, role: AdminRole) -> AdminIdentity {
+        AdminIdentity {
+            name: "op".into(),
+            role,
+            scope,
+            expires_at: None,
+            sso: None,
+        }
+    }
+
+    /// [`reaches`] for every scope, kind and path (ADR-0039 section 4): a tenant's credential
+    /// reaches its own tenant only; the platform's reaches the platform, and a tenant only
+    /// with a live grant and the role `admin`; `[admin] token` the platform and the default;
+    /// a credential with no scope reaches nothing with tenancy on and everything with it off;
+    /// no platform route is served under a tenant's prefix.
+    #[test]
+    fn a_scope_reaches_its_own_routes_only() {
+        let alpha = TenantId::parse("alpha").unwrap();
+        let beta = TenantId::parse("beta").unwrap();
+        let default = TenantId::default_tenant();
+        let none = |_: &str, _: &TenantId| false;
+        let to_alpha = |_: &str, t: &TenantId| t.as_str() == "alpha";
+        let a = who(AdminScope::Tenant(alpha.clone()), AdminRole::Admin);
+        let plat = who(AdminScope::Platform, AdminRole::Admin);
+        let plat_viewer = who(AdminScope::Platform, AdminRole::Viewer);
+        let legacy = AdminIdentity::legacy_with_tenancy();
+        let unscoped = who(AdminScope::Unscoped, AdminRole::Admin);
+        let r = |w: &AdminIdentity, k, t: &TenantId, pre, g: &dyn Fn(&str, &TenantId) -> bool| {
+            reaches(w, k, t, pre, true, g)
+        };
+        // A tenant's credential.
+        assert!(r(&a, ScopeKind::Tenant, &alpha, true, &none));
+        assert!(r(&a, ScopeKind::Caller, &alpha, true, &none));
+        assert!(r(&a, ScopeKind::Caller, &default, false, &none));
+        assert!(!r(&a, ScopeKind::Tenant, &beta, true, &none));
+        assert!(!r(&a, ScopeKind::Caller, &beta, true, &none));
+        assert!(!r(&a, ScopeKind::Tenant, &default, false, &none));
+        assert!(!r(&a, ScopeKind::Platform, &default, false, &none));
+        // The platform's: no tenant without a grant, a tenant with one, as admin only.
+        assert!(r(&plat, ScopeKind::Platform, &default, false, &none));
+        assert!(!r(&plat, ScopeKind::Tenant, &default, false, &none));
+        assert!(!r(&plat, ScopeKind::Tenant, &alpha, true, &none));
+        assert!(r(&plat, ScopeKind::Tenant, &alpha, true, &to_alpha));
+        assert!(!r(&plat, ScopeKind::Tenant, &beta, true, &to_alpha));
+        assert!(!r(&plat_viewer, ScopeKind::Tenant, &alpha, true, &to_alpha));
+        assert!(!r(&plat_viewer, ScopeKind::Tenant, &default, false, &none));
+        // No platform route under a prefix, whoever asks.
+        for w in [&a, &plat, &legacy, &unscoped] {
+            assert!(!r(w, ScopeKind::Platform, &alpha, true, &to_alpha));
+        }
+        // `[admin] token`: the platform and the default, a tenant with a grant.
+        assert!(r(&legacy, ScopeKind::Platform, &default, false, &none));
+        assert!(r(&legacy, ScopeKind::Tenant, &default, false, &none));
+        assert!(!r(&legacy, ScopeKind::Tenant, &alpha, true, &none));
+        assert!(r(&legacy, ScopeKind::Tenant, &alpha, true, &to_alpha));
+        // No scope: nothing with tenancy on, never the platform's.
+        for (k, t, pre) in [
+            (ScopeKind::Platform, &default, false),
+            (ScopeKind::Tenant, &default, false),
+            (ScopeKind::Caller, &default, false),
+            (ScopeKind::Tenant, &alpha, true),
+        ] {
+            assert!(!r(&unscoped, k, t, pre, &to_alpha), "{k:?} {t}");
+            // Tenancy off: everything, as ADR-0016.
+            assert!(reaches(&unscoped, k, t, pre, false, none));
+        }
+        // An unlisted route is a platform route.
+        assert_eq!(
+            route_scope(&Method::GET, Some("/admin/something-new")),
+            ScopeKind::Platform
+        );
+        assert_eq!(route_scope(&Method::GET, None), ScopeKind::Platform);
+        assert_eq!(
+            route_scope(&Method::HEAD, Some("/admin/audit")),
+            ScopeKind::Tenant
+        );
+    }
+
+    /// An entry without a scope is refused with tenancy on and is unscoped with it off; a
+    /// scope or tenant other than the two values, or both, is refused either way.
+    #[test]
+    fn an_operator_without_a_scope_is_refused_with_tenancy_on() {
+        let base = op("alice", "alice-token", AdminRole::Admin);
+        let with = |scope: Option<&str>, tenant: Option<&str>| AdminOperator {
+            scope: scope.map(Into::into),
+            tenant: tenant.map(Into::into),
+            ..base.clone()
+        };
+        let err = scope_of(&base, true).unwrap_err();
+        assert!(err.contains("has no scope"), "{err}");
+        assert_eq!(scope_of(&base, false).unwrap(), AdminScope::Unscoped);
+        assert_eq!(
+            scope_of(&with(Some("platform"), None), true).unwrap(),
+            AdminScope::Platform
+        );
+        assert_eq!(
+            scope_of(&with(None, Some("default")), true).unwrap(),
+            AdminScope::Tenant(TenantId::default_tenant())
+        );
+        assert_eq!(
+            scope_of(&with(Some("platform"), None), false).unwrap(),
+            AdminScope::Unscoped
+        );
+        for (scope, tenant) in [
+            (Some("Platform"), None),
+            (Some("tenant"), None),
+            (None, Some("alpha")),
+            (None, Some("platform")),
+            (Some("platform"), Some("default")),
+        ] {
+            for tenancy in [true, false] {
+                assert!(
+                    scope_of(&with(scope, tenant), tenancy).is_err(),
+                    "{scope:?} {tenant:?}"
+                );
+            }
+        }
+        // The set with tenancy on refuses the entry; with it off it is built as before.
+        let admin = crate::config::AdminSection {
+            token: Some("legacy-token".into()),
+            operators: vec![base.clone()],
+            ..crate::config::AdminSection::default()
+        };
+        let err = AdminCredentials::with_tenancy(&admin)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no scope"), "{err}");
+        let off = AdminCredentials::from_config(&admin).unwrap();
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(
+            off.authenticate("alice-token", now).unwrap().scope,
+            AdminScope::Unscoped
+        );
+        // A reload keeps the rule of the set it replaces.
+        let on = AdminCredentials::with_tenancy(&crate::config::AdminSection {
+            operators: vec![with(Some("platform"), None)],
+            ..admin.clone()
+        })
+        .unwrap();
+        assert!(on.with_operators(&[base]).is_err());
+        assert_eq!(
+            on.authenticate("legacy-token", now).unwrap(),
+            AdminIdentity::legacy_with_tenancy()
+        );
+    }
+
+    /// A tenant's operators: their scope is the tenant's, their subject names it, and a token
+    /// that two sets both hold authenticates as nobody.
+    #[test]
+    fn a_tenants_operators_are_its_own_and_a_shared_digest_is_nobody() {
+        let alpha = TenantId::parse("alpha").unwrap();
+        let ops = AdminCredentials::of_tenant(
+            &alpha,
+            &[
+                op("ann", "ann-token", AdminRole::Admin),
+                op("dup", "dup-token", AdminRole::Viewer),
+            ],
+        )
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let ann = ops.authenticate("ann-token", now).unwrap();
+        assert_eq!(ann.scope, AdminScope::Tenant(alpha.clone()));
+        assert_eq!(ann.subject(), "urn:attenuo:admin:t:alpha:ann");
+        assert!(crate::routes::is_reserved_subject(&ann.subject()));
+        let platform = AdminCredentials::with_tenancy(&crate::config::AdminSection {
+            operators: vec![AdminOperator {
+                scope: Some("platform".into()),
+                ..op("pat", "dup-token", AdminRole::Admin)
+            }],
+            ..crate::config::AdminSection::default()
+        })
+        .unwrap();
+        assert_eq!(
+            authenticate_among(&[&platform, &ops], "ann-token", now).unwrap(),
+            ann
+        );
+        assert_eq!(
+            authenticate_among(&[&platform, &ops], "dup-token", now),
+            Err(AuthFailure::Unknown)
+        );
+        assert!(AdminCredentials::of_tenant(&TenantId::default_tenant(), &[]).is_err());
+        let err = AdminCredentials::of_tenant(
+            &alpha,
+            &[
+                op("x", "a", AdminRole::Viewer),
+                op("x", "b", AdminRole::Viewer),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("[[operators]]") && err.contains("used twice"),
+            "{err}"
+        );
+    }
+
+    /// A grant is live until its end, for its subject and tenant only.
+    #[test]
+    fn an_access_grant_ends_at_its_time() {
+        let grants = AccessGrants::default();
+        let alpha = TenantId::parse("alpha").unwrap();
+        let beta = TenantId::parse("beta").unwrap();
+        let t0 = at("2026-12-01T10:00:00Z");
+        grants.grant("urn:attenuo:admin:pat", &alpha, t0 + ACCESS_LIFETIME, t0);
+        assert!(grants.live("urn:attenuo:admin:pat", &alpha, t0));
+        assert!(grants.live(
+            "urn:attenuo:admin:pat",
+            &alpha,
+            t0 + ACCESS_LIFETIME - time::Duration::seconds(1)
+        ));
+        assert!(!grants.live("urn:attenuo:admin:pat", &alpha, t0 + ACCESS_LIFETIME));
+        assert!(!grants.live("urn:attenuo:admin:pat", &beta, t0));
+        assert!(!grants.live("urn:attenuo:admin:other", &alpha, t0));
     }
 
     /// The route scan (review round 2, item 2) reads the console page's `UI_PREFIX` route and

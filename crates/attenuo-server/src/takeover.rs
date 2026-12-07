@@ -170,6 +170,8 @@ pub(crate) fn who() -> AdminIdentity {
     AdminIdentity {
         name: TAKEOVER_OPERATOR.to_owned(),
         role: AdminRole::Admin,
+        // Never checked: the takeover calls the reload handlers itself, past `require_admin`.
+        scope: crate::operators::AdminScope::Unscoped,
         expires_at: None,
         sso: None,
     }
