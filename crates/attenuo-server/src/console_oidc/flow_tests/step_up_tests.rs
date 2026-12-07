@@ -973,9 +973,12 @@ async fn the_gate_and_the_callback_bounds() {
             assert_step_up_required(StatusCode::UNAUTHORIZED, &v, "auth_time_too_old", "ahead");
         }
     }
-    h.idp.claims(|c| {
-        let iat = c["iat"].as_i64().unwrap();
-        c.insert("auth_time".into(), json!(iat + 60));
+    // 60 seconds ahead of a time read before the sign-in: the callback reads its clock before
+    // it redeems the code, and the provider stamps `iat` after, so a claim made from `iat`
+    // could be 61 seconds ahead of the callback's clock when a second passes between the two.
+    let base = h.now();
+    h.idp.claims(move |c| {
+        c.insert("auth_time".into(), json!(base + 60));
     });
     let within = h.sign_in().await;
     let (st, v) = h.post_with(&within, "/admin/keys/reload", "{}").await;
