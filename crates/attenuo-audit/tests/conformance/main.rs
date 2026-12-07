@@ -275,6 +275,18 @@ macro_rules! with_cases {
             console_two_callbacks_with_one_state_have_one_winner => cases::console::two_callbacks_with_one_state_have_one_winner, [];
             console_parallel_creates_keep_the_caps => cases::console::parallel_creates_keep_the_account_cap, [];
             console_a_touch_racing_a_delete_leaves_no_session => cases::console::a_touch_racing_a_delete_leaves_no_session, [];
+            // Step-up and session revocation (multi-tenancy plan PR 15).
+            console_a_step_up_raises_only_its_own_accounts_session => cases::console::a_step_up_raises_only_its_own_accounts_session, [];
+            console_revoking_an_account_ends_all_its_sessions_and_only_them => cases::console::revoking_an_account_ends_all_its_sessions_and_only_them, [];
+            console_a_step_up_racing_a_revocation_leaves_no_session => cases::console::a_step_up_racing_a_revocation_leaves_no_session, [];
+            // A step-up takes the role of its ID token; a revocation cancels the sign-ins in
+            // progress, so a callback held back from before it makes no session.
+            console_a_step_up_takes_the_new_claims_and_no_role_ends_the_session => cases::console::a_step_up_takes_the_new_claims_and_no_role_ends_the_session, [];
+            console_a_callback_finishes_only_with_its_taken_sign_in => cases::console::a_callback_finishes_only_with_its_taken_sign_in, [];
+            console_a_callback_racing_a_revocation_leaves_no_session => cases::console::a_callback_racing_a_revocation_leaves_no_session, [];
+            console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
+            console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
+            console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

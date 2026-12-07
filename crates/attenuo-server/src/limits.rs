@@ -364,7 +364,7 @@ fn retry_seconds(d: Duration) -> u64 {
 }
 
 /// The `429` of a rate-limited REST request.
-fn rate_limited(detail: &str, retry: u64) -> ApiError {
+pub(crate) fn rate_limited(detail: &str, retry: u64) -> ApiError {
     ApiError::new(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED, detail)
         .with_description(RATE_LIMITED)
         .with_retry_after(retry)
@@ -390,6 +390,17 @@ pub(crate) enum Verdict {
 impl Verdict {
     fn first(&self) -> bool {
         matches!(self, Verdict::Limited { first: true, .. })
+    }
+}
+
+/// The whole seconds to wait of a refusal, or `None` for [`Verdict::Admit`]: for a limiter
+/// used outside [`Limits`], which counts no metric.
+pub(crate) fn refused_after(v: Verdict) -> Option<u64> {
+    match v {
+        Verdict::Admit => None,
+        Verdict::Limited { retry_after, .. } | Verdict::Full { retry_after } => {
+            Some(retry_seconds(retry_after))
+        }
     }
 }
 
@@ -1513,6 +1524,37 @@ mod tests {
         assert_eq!(peer_key(Some(v4)), "192.0.2.7");
         assert_eq!(peer_key(Some(mapped)), "192.0.2.7");
         assert_eq!(peer_key(None), "unknown");
+    }
+
+    /// The address key of a console sign-in is `peer_key`, so it can never be the marker of a
+    /// taken sign-in (`attenuo_audit::TAKEN_CLIENT`, which the stores also refuse in a put):
+    /// every key is an address in hex or decimal digits, `.`, `:` and `/`, or `unknown`.
+    #[test]
+    fn a_peer_key_is_never_the_taken_sign_in_marker() {
+        let peers: Vec<Option<SocketAddr>> = [
+            "192.0.2.7:1",
+            "0.0.0.0:0",
+            "255.255.255.255:65535",
+            "[::]:1",
+            "[::1]:1",
+            "[::ffff:192.0.2.7]:1",
+            "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:1",
+            "[2001:db8:1:2::1]:443",
+        ]
+        .iter()
+        .map(|s| Some(s.parse().unwrap()))
+        .chain([None])
+        .collect();
+        for p in peers {
+            let k = peer_key(p);
+            assert_ne!(k, attenuo_audit::TAKEN_CLIENT, "{p:?}");
+            assert!(
+                k == "unknown"
+                    || k.chars()
+                        .all(|c| c.is_ascii_hexdigit() || ".:/".contains(c)),
+                "{p:?}: {k}"
+            );
+        }
     }
 
     /// A body error from the deadline is recognised through the wrappers axum puts round it.

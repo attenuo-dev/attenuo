@@ -9,7 +9,10 @@
 // The provider's display name, CONSOLE_SMOKE_SSO_NAME, holds markup that the page must show
 // as text. The steps share one page, in order: Sign in, the role in the header, a write with
 // the CSRF header, a page on another origin of the same host that cannot write (the preflight
-// blocks the CSRF header; a request without it is refused by the Origin check), a reload that
+// blocks the CSRF header; a request without it is refused by the Origin check), a step-up (an
+// old sign-in, a reload sent back to the provider and retried once), the kept action's rules
+// (one retry, only after a step-up, only a fresh POST to an admin route), an approval grant
+// with an old sign-in (sent back to the provider and retried once, as the reload), a reload that
 // keeps the session, a session the server no longer knows (the page goes back to Sign in),
 // Sign out through the provider's sign-out page, and the token form as break-glass.
 'use strict';
@@ -18,6 +21,7 @@ const http = require('node:http');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Console } = require('./lib/browser.cjs');
+const { env, populateRoles } = require('./lib/populate.cjs');
 
 function need(k) {
   const v = process.env[k];
@@ -30,6 +34,9 @@ const OFF_UI = need('CONSOLE_SMOKE_SSO_OFF_UI');
 const NAME = need('CONSOLE_SMOKE_SSO_NAME');
 const ADMIN_TOKEN = need('CONSOLE_SMOKE_ADMIN_TOKEN');
 const PLAIN_UI = need('CONSOLE_SMOKE_UI');
+const IDP = need('CONSOLE_SMOKE_SSO_IDP');
+// The sign-in server's main listener, where the CLI makes a call the policy holds.
+const SSO_SERVER = need('CONSOLE_SMOKE_SSO_SERVER');
 const SHOTS = process.env.CONSOLE_SMOKE_SHOTS;
 const SESSION = '__Host-attenuo-session';
 const RELOAD = '/admin/operators/reload';
@@ -81,6 +88,14 @@ async function bothThemes(p, name) {
     assert.ok(overflow <= 0, `${name}, ${theme} theme: the page scrolls sideways by ${overflow}px`);
     if (SHOTS) await p.screenshot(SHOTS, `${name}-${theme}`);
   }
+}
+
+/** How old the fake provider says its next ordinary sign-ins are (`auth_time`), in seconds. */
+async function setAuthAge(seconds) {
+  const resp = await fetch(`${IDP}/control/auth-age`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seconds }),
+  });
+  assert.equal(resp.status, 200, 'the provider did not take the sign-in age');
 }
 
 async function signIn(p) {
@@ -173,6 +188,154 @@ test('a write with the session: the operators reload carries the CSRF header, Or
   const [last] = (await admin(`/admin/audit?tool=admin.operators.reload&order=desc&limit=1`)).entries;
   assert.equal(last.record.decision, 'allow');
   assert.match(last.record.originating_subject, /^urn:attenuo:admin:oidc:/);
+});
+
+test('step-up: a reload with an old sign-in goes back to the provider and is retried once', async () => {
+  await setAuthAge(3600);
+  try {
+    // Sign out and in again: the provider now says this sign-in is an hour old.
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const who = await c.page.evaluate(async () => (await (await fetch('/admin/whoami', { credentials: 'same-origin' })).json()).sso);
+    assert.ok(Date.now() / 1000 - who.auth_time > 3000, `the sign-in is not old: ${who.auth_time}`);
+    const before = await reloads();
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    const requests = recordAdminRequests(c.page);
+    await c.go('#/reload');
+    const panel = c.page.locator('#reload-operators');
+    await panel.waitFor();
+    await panel.getByRole('button', { name: 'Reload operators…' }).click();
+    const dialog = c.page.locator('dialog[open]');
+    await dialog.locator('h2').waitFor();
+    await dialog.getByRole('button', { name: 'Reload', exact: true }).click();
+    // 401 step_up_required, the provider with prompt=login and max_age=0, back to the page,
+    // and the reload sent once more.
+    await c.page.locator('#status', { hasText: 'Signed in again. POST /admin/operators/reload was done.' }).waitFor();
+    c.page.off('request', onRequest);
+    assert.equal(authorize.length, 1, 'the provider was not asked for exactly one new sign-in');
+    assert.equal(authorize[0].searchParams.get('prompt'), 'login');
+    assert.equal(authorize[0].searchParams.get('max_age'), '0');
+    const posts = requests.filter((r) => r.method === 'POST' && r.path === RELOAD);
+    assert.equal(posts.length, 2, 'the reload was not sent, refused, then retried once');
+    for (const r of posts) assert.ok(r.headers['x-attenuo-csrf'], 'a reload without X-Attenuo-CSRF');
+    assert.equal(await reloads(), before + 1, 'the retried reload left no record');
+    const url = new URL(c.page.url());
+    assert.equal(url.pathname, '/admin/ui/');
+    assert.equal(url.search, '', 'the step-up marker stayed in the address');
+    assert.equal(url.hash, '#/reload', 'the page did not come back to the reload page');
+    assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · admin`);
+    // The kept action is gone from sessionStorage, and the session's sign-in is recent.
+    assert.deepEqual(await c.page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+    const after = await c.page.evaluate(async () => (await (await fetch('/admin/whoami', { credentials: 'same-origin' })).json()).sso);
+    assert.ok(Date.now() / 1000 - after.auth_time < 120, `the step-up did not raise auth_time: ${after.auth_time}`);
+    const [up] = (await admin('/admin/audit?tool=admin.console.step_up&order=desc&limit=1')).entries;
+    assert.equal(up.record.decision, 'allow');
+    assert.match(up.record.originating_subject, /^urn:attenuo:admin:oidc:/);
+  } finally {
+    await setAuthAge(0);
+  }
+});
+
+test('step-up: a kept action is retried once, only back from a step-up, only fresh and only a POST to an admin route', async () => {
+  const KEY = 'attenuo-console-step-up';
+  await setAuthAge(3600);
+  try {
+    // An hour-old sign-in, so the reload is refused with step_up_required whenever it is sent.
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const posts = [];
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.origin === new URL(UI).origin && r.method() !== 'GET') posts.push(`${r.method()} ${u.pathname}`);
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    // Plant `entry` as the kept action, load the page at `query`, and wait until it is in the
+    // console (the retry, if any, comes before that). What the page sent, and what was left.
+    const load = async (entry, query) => {
+      posts.length = 0;
+      await c.page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [KEY, JSON.stringify(entry)]);
+      // Through a blank page, so that the same address loads the page again (sessionStorage
+      // belongs to the tab and stays).
+      await c.page.goto('about:blank');
+      await c.page.goto(`${UI}/admin/ui/${query}#/reload`);
+      await c.page.locator('#nav:not([hidden])').waitFor();
+      await c.page.locator('#reload-operators').waitFor();
+      const left = await c.page.evaluate(() => sessionStorage.length);
+      return { sent: posts.slice(), left };
+    };
+    const fresh = (over = {}) => ({ method: 'POST', path: RELOAD, body: {}, hash: '#/reload', at: Date.now(), ...over });
+    try {
+      // Back from a step-up and refused again: sent once, shown, and no second step-up.
+      let r = await load(fresh(), '?step_up=done');
+      await c.page.locator('#status', { hasText: 'Signed in again, but POST /admin/operators/reload failed' }).waitFor();
+      assert.deepEqual(r.sent, [`POST ${RELOAD}`], 'the kept action was not sent exactly once');
+      assert.equal(authorize.length, 0, 'a refused retry started another step-up');
+      assert.equal(r.left, 0);
+      assert.equal(new URL(c.page.url()).search, '');
+      // Not back from a step-up: the kept action is dropped, not sent.
+      r = await load(fresh(), '');
+      assert.deepEqual(r.sent, [], 'a kept action was sent without ?step_up=done');
+      assert.equal(r.left, 0, 'a kept action stayed in sessionStorage');
+      // Back from a step-up, but the kept action is not one to send: each is dropped.
+      for (const [what, entry] of [
+        ['older than 10 minutes', fresh({ at: Date.now() - 11 * 60 * 1000 })],
+        ['stamped in the future', fresh({ at: Date.now() + 60 * 1000 })],
+        ['not a POST', fresh({ method: 'DELETE' })],
+        ['a sign-in route', fresh({ path: '/admin/ui/logout' })],
+        ['not an admin route', fresh({ path: '/healthz' })],
+      ]) {
+        r = await load(entry, '?step_up=done');
+        assert.deepEqual(r.sent, [], `a kept action ${what} was sent`);
+        assert.equal(r.left, 0, `a kept action ${what} stayed in sessionStorage`);
+      }
+      assert.equal(authorize.length, 0);
+      assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · admin`, 'the session ended');
+    } finally {
+      c.page.off('request', onRequest);
+    }
+  } finally {
+    await setAuthAge(0);
+  }
+});
+
+test('step-up: an approval grant with an old sign-in goes back to the provider and is granted once', async () => {
+  const { pendingApproval } = populateRoles({ ...env(), server: SSO_SERVER });
+  const path = `/admin/approvals/${pendingApproval}`;
+  await setAuthAge(3600);
+  try {
+    await c.page.locator('#lock').click();
+    await c.page.locator('#sign-in').waitFor();
+    await signIn(c);
+    const authorize = [];
+    const onRequest = (r) => {
+      const u = new URL(r.url());
+      if (u.pathname === '/authorize') authorize.push(u);
+    };
+    c.page.on('request', onRequest);
+    const requests = recordAdminRequests(c.page);
+    await c.go(`#/approval/${pendingApproval}`);
+    await c.page.locator('#approval-title').waitFor();
+    await c.page.getByRole('button', { name: 'Grant', exact: true }).click();
+    // 401 step_up_required for the grant, the provider, back to the page, the grant once more.
+    await c.page.locator('#status', { hasText: `Signed in again. POST ${path} was done.` }).waitFor();
+    c.page.off('request', onRequest);
+    assert.equal(authorize.length, 1, 'the provider was not asked for exactly one new sign-in');
+    const posts = requests.filter((r) => r.method === 'POST' && r.path === path);
+    assert.equal(posts.length, 2, 'the grant was not sent, refused, then retried once');
+    assert.equal((await admin(path)).state, 'granted');
+    assert.equal(new URL(c.page.url()).hash, `#/approval/${pendingApproval}`);
+  } finally {
+    await setAuthAge(0);
+  }
 });
 
 test('a page on another origin of the same host cannot write with the session', async () => {

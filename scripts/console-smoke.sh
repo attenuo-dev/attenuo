@@ -19,7 +19,8 @@
 # login message. Two more servers have console sign-in on (`[admin_ui.oidc]`), each started
 # from its config file like the others, with a fake identity provider of its own
 # (examples/console_sso.rs). One allows the token form as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
-# a page on another origin cannot write, and signs out. All servers are stopped on exit, pass
+# a page on another origin cannot write, steps up once (the provider is told to make its
+# sign-ins old, so a reload needs a step-up), and signs out. All servers are stopped on exit, pass
 # or fail.
 #
 # Needs Node 20 or later and Playwright with its Chromium: `npm ci` in tests/console, then
@@ -331,8 +332,10 @@ CONSOLE_SMOKE_EXPIRING_TOKEN="$EXPIRING_TOKEN" \
 CONSOLE_SMOKE_EXPIRING_AT="$EXPIRING_AT" \
 CONSOLE_SMOKE_EXPIRED_TOKEN="$EXPIRED_TOKEN" \
 CONSOLE_SMOKE_SSO_UI="http://localhost:$SSO_UI_PORT" \
+CONSOLE_SMOKE_SSO_SERVER="http://127.0.0.1:$SSO_MAIN_PORT" \
 CONSOLE_SMOKE_SSO_OFF_UI="http://localhost:$SSO_OFF_UI_PORT" \
 CONSOLE_SMOKE_SSO_NAME="$SSO_NAME" \
+CONSOLE_SMOKE_SSO_IDP="http://127.0.0.1:$SSO_IDP_PORT" \
   node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs" \
     "$ROOT/tests/console/signin.test.cjs"
 echo "console browser smoke test passed in $(( $(date +%s) - start ))s; screenshots in $SHOTS" >&2

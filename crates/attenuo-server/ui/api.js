@@ -8,6 +8,13 @@
 // module-scoped variable as well, learnt from `GET /admin/whoami`. Every request is
 // same-origin (the console listener serves both the page and the API), so the browser never
 // sends either anywhere else.
+//
+// Step-up (cookie mode only): an action the server keeps for a recent sign-in answers
+// 401 `step_up_required`. api() then asks `POST /admin/ui/step-up` for the provider's URL,
+// keeps the action (method, path and JSON body, never a credential) in sessionStorage for the
+// round trip, and sends the browser to the provider. Back on the page with `?step_up=done`,
+// app.js takes the action out of sessionStorage and sends it once more, once; a second
+// `step_up_required` is shown, not followed.
 'use strict';
 
 import { h, replace } from './dom.js';
@@ -23,6 +30,12 @@ let onUnauthorized = () => {};
 /** Where the browser starts a sign-in, and where a session ends. */
 export const LOGIN_PATH = '/admin/ui/login';
 const LOGOUT_PATH = '/admin/ui/logout';
+/** Where the page starts a step-up (the server's `step_up.start`, which the page never takes from an answer). */
+const STEP_UP_PATH = '/admin/ui/step-up';
+/** The sessionStorage key of the action a step-up will retry. */
+const STEP_UP_KEY = 'attenuo-console-step-up';
+/** How long a kept action stays retryable: a sign-in must complete within 10 minutes. */
+const STEP_UP_TTL_MS = 10 * 60 * 1000;
 
 /**
  * Console sign-in, from the `<meta name="attenuo-console-sign-in">` the server puts in the
@@ -206,6 +219,15 @@ export async function api(path, opts = {}) {
     showError(err.message);
     throw err;
   }
+  if (resp.status === 401 && !opts.loginCheck && csrf !== null && token === null) {
+    // A step-up action with a sign-in that is not recent enough: not a logout.
+    const err = await errorFrom(resp.clone());
+    if (err.code === 'step_up_required') {
+      if (opts.stepUp !== false) await beginStepUp({ method, path, body: opts.body ?? {} });
+      if (!(opts.quiet || []).includes(401)) showError(`${path}: ${err.message} (${err.status} ${err.code})`);
+      throw err;
+    }
+  }
   if (resp.status === 401 && !opts.loginCheck) {
     const text = refusedText();
     forgetToken();
@@ -218,6 +240,74 @@ export async function api(path, opts = {}) {
     throw err;
   }
   return resp.json();
+}
+
+/**
+ * Cookie mode: start a step-up for `action` ({method, path, body}): `POST /admin/ui/step-up`
+ * with the CSRF rules answers the provider's URL; the action is kept in sessionStorage and the
+ * browser goes to the provider, which sends it back to `/admin/ui/?step_up=done`. Does not
+ * return when it navigates; returns after showing an error when the step-up cannot start.
+ */
+async function beginStepUp(action) {
+  let url = null;
+  try {
+    const resp = await fetch(STEP_UP_PATH, {
+      method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: '{}',
+      cache: 'no-store', credentials: 'same-origin',
+    });
+    if (resp.ok) {
+      const body = await resp.json();
+      url = body && typeof body.authorization_url === 'string' ? body.authorization_url : null;
+    }
+  } catch {
+    url = null;
+  }
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') url = null;
+  } catch {
+    url = null;
+  }
+  if (url === null) {
+    showError('This action needs a recent sign-in, and the step-up could not be started. Sign out and sign in again.');
+    return;
+  }
+  try {
+    sessionStorage.setItem(STEP_UP_KEY, JSON.stringify({
+      method: action.method, path: action.path, body: action.body, hash: location.hash, at: Date.now(),
+    }));
+  } catch {
+    // No storage: the step-up still happens, the action is not retried.
+  }
+  showNotice('This action needs a recent sign-in. Sending you to the identity provider…');
+  location.assign(url);
+  await new Promise(() => {});
+}
+
+/**
+ * The action a step-up kept, taken out of sessionStorage (it is removed whatever is found):
+ * `{method, path, body, hash}`, or null when there is none, it is older than 10 minutes, or it
+ * is not a POST to an admin route.
+ */
+export function takeStepUpAction() {
+  let raw = null;
+  try {
+    raw = sessionStorage.getItem(STEP_UP_KEY);
+    sessionStorage.removeItem(STEP_UP_KEY);
+  } catch {
+    return null;
+  }
+  let a;
+  try {
+    a = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!a || typeof a !== 'object' || a.method !== 'POST' || typeof a.path !== 'string'
+    || !a.path.startsWith('/admin/') || a.path.startsWith('/admin/ui/')
+    || typeof a.at !== 'number' || Date.now() - a.at > STEP_UP_TTL_MS || Date.now() < a.at) return null;
+  const hash = typeof a.hash === 'string' && a.hash.startsWith('#/') ? a.hash : '#/audit';
+  return { method: 'POST', path: a.path, body: a.body ?? {}, hash };
 }
 
 /**
