@@ -48,6 +48,12 @@ pub struct AppState {
     /// `[audit] append_timeout_seconds`: how long an append waits in the writer's queue, and
     /// how long an admin revocation whose record is pending waits for it to be chained.
     pub append_timeout: std::time::Duration,
+    /// `[audit] append_queue_max`: the whole the tenants' shares of the audit writer are taken
+    /// from.
+    pub(crate) append_queue_max: usize,
+    /// Held by each change of the tenants' shares ([`AppState::serve_tenant_shares`]), so
+    /// that two changes never interleave and the last one applies the tenants in force last.
+    pub(crate) shares_lock: std::sync::Mutex<()>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -697,6 +703,8 @@ impl AppState {
                 config.audit.checkpoint_interval_seconds,
             ),
             append_timeout: config.audit.append_limits()?.1,
+            append_queue_max: config.audit.append_limits()?.0,
+            shares_lock: std::sync::Mutex::new(()),
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -1006,9 +1014,11 @@ impl AppState {
     /// the size of the rate tables ([`crate::limits::Limits::serve_shares`]), the share of
     /// replay markers ([`crate::replay::ReplayCache::serve_shares`]), the share of the audit
     /// writer (`attenuo_audit::ChainShares`) and the tenant's metric series. A tenant not
-    /// served loses them (its replay count once its markers expire). Called with every change
-    /// of the tenants in force, never by a request, so a share exists only for a tenant the
-    /// registry serves.
+    /// served loses them (its replay count once its markers expire; a share still held by
+    /// requests in flight once they give it back). Called with every change of the tenants in
+    /// force, never by a request, so a share exists only for a tenant the registry serves, and
+    /// only from [`crate::tenancy::forget_unserved`], under [`AppState::shares_lock`], with
+    /// the tenants in force read under that lock.
     pub(crate) fn serve_tenant_shares(&self, others: &crate::tenancy::Tenants) {
         let served: Vec<(TenantId, crate::config::TenantCaps)> = others
             .entries
@@ -1031,9 +1041,49 @@ impl AppState {
             .collect();
         self.replay.serve_shares(&replay, self.now());
         let writer = self.audit.chain_shares();
+        let writer_total = to_usize(crate::config::tenants_total(self.append_queue_max as u64));
+        writer.set_tenants_total(writer_total);
         writer.retain(&|t| served.iter().any(|(id, _)| id == t));
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
+        }
+        // Each share is at most what the tenants may hold together, but their sum may be
+        // more: the tenants then still leave the reserve to the default tenant and the
+        // platform, but one tenant at its share can leave another less than its own.
+        let sum = |f: fn(&crate::config::TenantCaps) -> u64| -> u64 {
+            served
+                .iter()
+                .map(|(_, c)| f(c))
+                .fold(0u64, u64::saturating_add)
+        };
+        for (pool, shares, together) in [
+            (
+                "max_in_flight",
+                sum(|c| c.max_in_flight),
+                self.limits.tenants_in_flight_total() as u64,
+            ),
+            (
+                "replay_capacity",
+                sum(|c| c.replay_capacity),
+                self.replay.tenants_total() as u64,
+            ),
+            (
+                "audit_queue_max",
+                sum(|c| c.audit_queue_max),
+                writer_total as u64,
+            ),
+        ] {
+            if shares > together {
+                tracing::warn!(
+                    pool,
+                    shares,
+                    together,
+                    tenants = served.len(),
+                    "the served tenants' shares add up to more than the tenants may hold \
+                     together: the default tenant and the platform keep their reserve, but \
+                     tenants at their shares can still crowd each other"
+                );
+            }
         }
         let series: Vec<(String, Option<Arc<attenuo_audit::ChainShare>>)> = served
             .iter()

@@ -426,6 +426,13 @@ impl Changes {
 /// before they keep anything new for a tenant, and this runs after the tenants in force
 /// changed.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
+    // One change at a time, each with the tenants in force when it holds the lock: the
+    // tenants in force only move forward, so whichever change runs last applies the newest
+    // of them, and an older one can never be applied after it.
+    let _one_at_a_time = state
+        .shares_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let others = state.tenants().others();
     let served = |name: &str| serves(&others, name);
     state.limits.retain_tenants(&served);

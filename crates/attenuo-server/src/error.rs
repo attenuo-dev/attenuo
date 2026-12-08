@@ -393,10 +393,11 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 )
                 .with_code("audit_single_writer_latched")
             }
-            // A tenant at its share of the audit writer: an overload, answered as the in-flight
-            // cap answers, naming no tenant and no count. Only a tenant's chain other than the
-            // default has a share, so with tenancy off nothing reaches this arm.
-            E::Overloaded(why) if why == attenuo_audit::SHARE_FULL => ApiError::new(
+            // A tenant at its share of the audit writer or of the store's connections: an
+            // overload, answered as the in-flight cap answers, naming no tenant and no count.
+            // Only a tenant other than the default has such a share, so with tenancy off
+            // nothing reaches this arm.
+            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
                 crate::limits::OVERLOADED_DETAIL,
@@ -953,6 +954,9 @@ mod tests {
         assert_eq!(share.detail, crate::limits::OVERLOADED_DETAIL);
         let resp = share.into_response();
         assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+        let conns = ApiError::from(E::Overloaded(attenuo_audit::CONNECTIONS_FULL));
+        assert_eq!(conns.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(conns.stable_code(), crate::limits::OVERLOADED);
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
