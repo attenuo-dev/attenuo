@@ -176,9 +176,12 @@ fn one_held_batch(
             Some(t) => appender.chain_append(t, record(n), PLAIN).unwrap(),
             None => appender.append(record(n)).unwrap(),
         }));
-        // One at a time, so that A's two records queue in order.
-        let queued = i + 2;
-        while log.pending_appends() < 1 + queued {
+        // One at a time, so that A's two records queue in order; each waited for until its
+        // job is in the writer's channel (the first record's job is the first sent). An
+        // append counts itself pending, and queued, before it sends its job, so a wait on
+        // those counts could open the gate with the last job not yet sent: the writer's batch
+        // would then miss it.
+        while gate.sent() < i + 2 {
             std::thread::yield_now();
         }
     }
@@ -447,7 +450,9 @@ fn a_flood_of_one_tenant_leaves_another_a_place_in_the_writer() {
         let b = b.clone();
         std::thread::spawn(move || log.chain_append(&b, record(100), PLAIN))
     };
-    while log.pending_appends() < 2 + 5 && !quiet.is_finished() {
+    // Every job in the writer's channel (the first record's, A's four and B's), not only
+    // counted as pending: see `one_held_batch`.
+    while gate.sent() < 1 + 4 + 1 && !quiet.is_finished() {
         std::thread::yield_now();
     }
     probe.lock().unwrap().clear();
