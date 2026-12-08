@@ -2678,7 +2678,11 @@ mod tests {
         );
         assert_eq!(conns.jobs.waits(BackgroundJob::Delivery), 1);
         assert_eq!(conns.jobs.refusals(BackgroundJob::Delivery), 1);
-        assert_eq!(conns.jobs.waits(BackgroundJob::Signer), 1, "the second signer waited");
+        assert_eq!(
+            conns.jobs.waits(BackgroundJob::Signer),
+            1,
+            "the second signer waited"
+        );
         held.pop();
         let delivery = conns.take_job(BackgroundJob::Delivery).unwrap();
         assert!(

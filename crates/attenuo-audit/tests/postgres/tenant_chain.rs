@@ -1032,15 +1032,17 @@ fn a_tenant_at_its_bound_waits_for_its_markers_and_leaves_its_jobs_a_connection(
 /// the default tenant a connection, on a small pool and on the default pool of 16: the
 /// tenants' calls (replay markers here, each waiting on a lock of the markers' table with a
 /// connection) take at most what the tenants and the jobs may hold together, the pool less
-/// one, and the rest are refused (`CONNECTIONS_FULL`).
+/// one (without jobs, the tenants' total), and the rest are refused (`CONNECTIONS_FULL`).
 #[test]
 fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection() {
     use attenuo_audit::ReplayStore;
     let Some(schema) = ready("two_tenants_flooding_beside_every_job_leave_the_default") else {
         return;
     };
-    // (pool, the job connections that fit, the tenants' calls that get a connection).
-    for (pool, jobs, tenants) in [(4, 2, 1), (16, 2, 13)] {
+    // (pool, whether the jobs run, the job connections that fit, the tenants' calls that get a
+    // connection). Without jobs, the tenants together hold at most their total (14 of 16).
+    for (pool, run_jobs, jobs, tenants) in [(4, true, 2, 1), (16, true, 2, 13), (16, false, 0, 14)]
+    {
         let mut config = schema.config.clone();
         config.pool_size = pool;
         config.checkout_timeout = std::time::Duration::from_secs(2);
@@ -1051,7 +1053,11 @@ fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection()
             .unwrap()
             .with_drain_interval(std::time::Duration::from_secs(3600));
         let store = log.store();
-        let held_jobs = store.hold_job_connections();
+        let held_jobs = if run_jobs {
+            store.hold_job_connections()
+        } else {
+            Vec::new()
+        };
         assert_eq!(held_jobs.len(), jobs, "pool {pool}: the jobs that fit");
         // The connections the flood opens may take a while: the lock stays held meanwhile.
         let gate =
@@ -1065,7 +1071,9 @@ fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection()
             );
             let calls: Vec<_> = ["a-flood", "b-flood"]
                 .into_iter()
-                .flat_map(|name| (0..pool).map(move |i| (t(name), format!("{name}-{pool}-{i}"))))
+                .flat_map(|name| {
+                    (0..pool).map(move |i| (t(name), format!("{name}-{pool}-{jobs}-{i}")))
+                })
                 .map(|(tenant, key)| {
                     scope.spawn(move || {
                         store.use_all_once_for(
@@ -1193,9 +1201,55 @@ fn a_slack_append_needs_no_place_of_its_tenant() {
             ..PLAIN
         };
         assert_eq!(log.chain_append(&a, record(2), slack).unwrap().seq, 2);
+        // A change unit of A takes A's place like any call made for a request.
+        let unit = attenuo_audit::RecordedChangesIn::begin_change(&log, &a);
+        let chained = unit.chain(vec![record(3)], PLAIN);
+        assert!(
+            matches!(&chained, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL),
+            "{chained:?}"
+        );
+        drop(unit);
         held.finish();
         marking.join().unwrap().unwrap();
     });
+}
+
+/// A change unit holds a place among its tenant's connections from its first write to its
+/// end: with a bound of one connection (a pool of 2), A's other calls are refused while A's
+/// unit is open, and go through once it ends.
+#[test]
+fn a_change_unit_holds_its_tenants_place() {
+    use attenuo_audit::{RecordedChangesIn, ReplayStore};
+    let Some(schema) = ready("a_change_unit_holds_its_tenants_place") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 2;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-unit-place");
+    let store = log.store();
+    let unit = RecordedChangesIn::begin_change(&log, &a);
+    let issued = attenuo_audit::IssuedLease::new(
+        attenuo_core::LeaseId::new("lease-1"),
+        None,
+        crate::audit::now(),
+        "b",
+        "https://idp.example",
+        "alice",
+    );
+    unit.register_issued(&issued).unwrap();
+    let marked = store.use_all_once_for(&a, &[("k1", 1_800_000_060)], 1_800_000_000, 100);
+    assert!(
+        matches!(&marked, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL),
+        "{marked:?}"
+    );
+    unit.commit().map_err(|f| f.error).unwrap();
+    store
+        .use_all_once_for(&a, &[("k2", 1_800_000_060)], 1_800_000_000, 100)
+        .expect("the place came back");
 }
 
 /// A unit's commit whose outcome is open is looked up under the place the unit holds, never
@@ -1225,6 +1279,51 @@ fn an_open_commit_is_looked_up_under_the_place_held() {
         "{err:?}"
     );
     assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 2);
+}
+
+/// A change unit gives its chain's turn back as soon as its transaction ends: while its commit
+/// still looks up an outcome left open, the next append of the chain goes ahead.
+#[test]
+fn a_unit_gives_its_turn_back_when_its_transaction_ends() {
+    use attenuo_audit::RecordedChangesIn;
+    let Some(schema) = ready("a_unit_gives_its_turn_back_when_its_transaction_ends") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.lock_timeout = std::time::Duration::from_secs(2);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-gives");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (in_lookup, wait_lookup) = std::sync::mpsc::channel::<()>();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    log.fail_next_commit(attenuo_audit::postgres::CommitFault::ErrorAfterCommit, true);
+    log.before_next_lookup(move || {
+        in_lookup.send(()).unwrap();
+        let _ = wait_go.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    std::thread::scope(|scope| {
+        let unit = {
+            let (log, a) = (&log, a.clone());
+            scope.spawn(move || {
+                let unit = RecordedChangesIn::begin_change(log, &a);
+                unit.chain(vec![record(1)], PLAIN)?;
+                unit.commit().map_err(|f| f.error)
+            })
+        };
+        wait_lookup
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the unit's commit looks up its outcome");
+        let next = log.chain_append(&a, record(2), PLAIN);
+        go.send(()).unwrap();
+        assert_eq!(next.unwrap().seq, 3, "the turn was given back");
+        let done = unit.join().unwrap();
+        assert!(
+            matches!(done, Err(AuditError::OutcomeUnknown { found: true })),
+            "{done:?}"
+        );
+    });
 }
 
 /// A tenant's flood of change units (an issuance, a renewal or an approval writes its lease
