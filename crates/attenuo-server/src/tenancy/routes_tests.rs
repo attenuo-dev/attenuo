@@ -2209,3 +2209,153 @@ async fn every_file_a_build_reads_is_the_checked_one() {
 
 #[path = "proxy_tests.rs"]
 mod proxy_tests;
+
+/// A tenant at its `max_live_leases` is refused alone: its next token is `429`
+/// `tenant_quota_exceeded`, with nothing written; `beta` and the default tenant still get
+/// theirs. A revocation (with the leases under it) frees places at once.
+#[tokio::test]
+async fn a_tenant_at_its_live_lease_quota_is_refused_alone() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| format!("{t}[limits]\nmax_live_leases = 3\n"));
+    let (app, state) = f.server();
+    let exchange = |name: &'static str, root: String| {
+        let path = if name == "default" {
+            "/token".to_owned()
+        } else {
+            format!("/t/{name}/token")
+        };
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                &path,
+                &[],
+                Some(exchange_body(&root, &secret(name, "coder"))),
+            )
+            .await
+        }
+    };
+    let alpha = tenant(&state, "alpha").await;
+    // A root and its exchange: two live leases; a second root: three.
+    let (first, first_lease) = mint_root(&state, &alpha);
+    let a = exchange("alpha", first).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    let (second, _) = mint_root(&state, &alpha);
+    let full = exchange("alpha", second).await;
+    assert_eq!(
+        full.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        full.json()
+    );
+    assert_eq!(
+        full.code(),
+        crate::error::TENANT_QUOTA_EXCEEDED,
+        "{:?}",
+        full.json()
+    );
+    for name in ["beta", "default"] {
+        let t = tenant(&state, name).await;
+        for _ in 0..2 {
+            let a = exchange(name, mint_root(&state, &t).0).await;
+            assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+        }
+    }
+    // The first run revoked: its two leases free their places.
+    let now = state.now();
+    assert_eq!(
+        attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &first_lease, "r", now)
+            .unwrap(),
+        2
+    );
+    let (third, _) = mint_root(&state, &alpha);
+    let a = exchange("alpha", third).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+}
+
+/// A tenant at its `max_pending_approvals`: a call that would open one more is denied
+/// `approval_required` with no approval and the diagnostic `tenant_quota_exceeded`; the same
+/// call again joins its approval; a decision frees the place.
+#[tokio::test]
+async fn a_tenant_at_its_approval_quota_opens_no_new_approval() {
+    let mut f = Fixture::new();
+    f.config.authzen.diagnostics = crate::config::AuthzenDiagnostics::Always;
+    f.edit_tenant("alpha", |t| {
+        format!("{t}[limits]\nmax_pending_approvals = 1\n")
+    });
+    f.edit_tenant("beta", |t| {
+        format!("{t}[limits]\nmax_pending_approvals = 1\n")
+    });
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (asker, _) = mint_root(&state, &alpha);
+    let (other, _) = mint_root(&state, &alpha);
+    let first = decide(&app, "alpha", &asker, "delete_repo").await;
+    let id = first["context"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an approval: {first}"))
+        .to_owned();
+    let again = decide(&app, "alpha", &asker, "delete_repo").await;
+    assert_eq!(again["context"]["approval_id"].as_str(), Some(id.as_str()));
+    let refused = decide(&app, "alpha", &other, "delete_repo").await;
+    assert_eq!(refused["decision"], false, "{refused}");
+    assert_eq!(
+        refused["context"]["reason"], "approval_required",
+        "{refused}"
+    );
+    assert!(refused["context"].get("approval_id").is_none(), "{refused}");
+    assert_eq!(
+        refused["context"]["diagnostics"],
+        json!([crate::authz::DIAG_TENANT_QUOTA_EXCEEDED]),
+        "{refused}"
+    );
+    // A decision frees the place: the refused call now opens its approval.
+    let approver = attenuo_audit::Approver {
+        subject: "alice".into(),
+        method: attenuo_audit::ApprovalMethod::IdToken,
+    };
+    attenuo_audit::ApprovalStore::decide_approval(
+        &*alpha.stores.leases,
+        &id,
+        false,
+        &approver,
+        state.now(),
+    )
+    .unwrap();
+    let now_open = decide(&app, "alpha", &other, "delete_repo").await;
+    assert!(
+        now_open["context"]["approval_id"].as_str().is_some(),
+        "{now_open}"
+    );
+}
+
+/// Each tenant's count of replay markers is restored when the server starts again on the same
+/// file: the markers its exchanges recorded and that have not expired, and none of another
+/// tenant's.
+#[tokio::test]
+async fn a_restart_restores_each_tenants_replay_count() {
+    let mut f = Fixture::new();
+    let file = f._tmp.path().join("attenuo.sqlite");
+    f.config.audit.sqlite_path = file.display().to_string();
+    {
+        let (app, state) = f.server();
+        let alpha = tenant(&state, "alpha").await;
+        for _ in 0..2 {
+            let root = mint_root(&state, &alpha).0;
+            let a = send(
+                &app,
+                "POST",
+                "/t/alpha/token",
+                &[],
+                Some(exchange_body(&root, &secret("alpha", "coder"))),
+            )
+            .await;
+            assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+        }
+        assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    }
+    let (_app, state) = f.server();
+    assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    assert_eq!(state.replay.share_held("beta", state.now()), Some(0));
+}

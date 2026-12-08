@@ -19,8 +19,9 @@
 //!   on (`crate::tenancy::guard`).
 //! - The caps of ADR-0039 section 8: `max_policy_bytes` is enforced at every policy load and
 //!   reload (PR 9); `max_in_flight`, `rate_limit_max_keys`, `replay_capacity` and
-//!   `audit_queue_max` by each tenant's shares (PR 11, `AppState::serve_tenant_shares`).
-//!   `max_live_leases` and `max_pending_approvals` are parsed and checked only.
+//!   `audit_queue_max` by each tenant's shares (PR 11, `AppState::serve_tenant_shares`);
+//!   `max_live_leases` and `max_pending_approvals` by the store, in the transaction of each
+//!   write that adds one (`attenuo_audit::TenantQuotas`, set by `serve_tenant_shares`).
 
 use std::path::{Path, PathBuf};
 
@@ -98,11 +99,12 @@ pub struct TenancySection {
     /// tenants may use together ([`tenants_total`]).
     #[serde(default)]
     pub audit_queue_max: Option<u64>,
-    /// Live leases one tenant may hold. Default: no cap. Checked only; not enforced yet.
+    /// Live leases one tenant may hold. Default: no cap. Enforced by the store
+    /// (`attenuo_audit::TenantQuotas`).
     #[serde(default)]
     pub max_live_leases: Option<u64>,
-    /// Pending approvals one tenant may hold. Default: no cap. Checked only; not enforced
-    /// yet.
+    /// Pending approvals one tenant may hold. Default: no cap. Enforced by the store
+    /// (`attenuo_audit::TenantQuotas`).
     #[serde(default)]
     pub max_pending_approvals: Option<u64>,
     /// Largest policy file of one tenant, in bytes. Default 1 MiB, at most 64 MiB. Checked

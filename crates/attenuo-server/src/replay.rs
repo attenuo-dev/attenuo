@@ -47,12 +47,12 @@
 //! still in flight for a tenant no longer served adds nothing to that count. The default
 //! tenant has no share: it draws on the whole capacity as before.
 //!
-//! The count is per process, and starts empty: `used_credentials` does not record the tenant
-//! of a marker, so the markers a tenant recorded before a restart count against the whole
-//! capacity only, until they expire, and after a restart a tenant can record up to its share
-//! again on top of them. The tenants' total still holds, so the reserve is kept for new
-//! markers, but not for the old ones. Counting them would need a tenant column, which this
-//! release does not have.
+//! The count is per process, and is read again from the store when the process starts and
+//! when it takes over as leader, before it serves a request of the tenant
+//! ([`ReplayCache::seed_from_store`]): `used_credentials` keeps the tenant whose request
+//! recorded each marker (schema 16), so the markers a tenant recorded before a restart or a
+//! takeover still count against its share, until they expire. A marker recorded before schema
+//! 16 is the default tenant's, which has no share.
 //!
 //! DPoP proofs have their own cache in memory (`crate::dpop`), not this one: see there.
 
@@ -511,6 +511,54 @@ impl ReplayCache {
                 }
                 ReplayRefusal::Unavailable
             })
+    }
+
+    /// Count each tenant's share again from the store: the live markers its requests
+    /// recorded (`ReplayStore::live_markers_of`, the `tenant` of `used_credentials`, schema
+    /// 16), in place of what this process counted. For the moments no request of a tenant
+    /// runs: the start, once the tenants are served (`AppState::install_tenancy`), and a
+    /// takeover, before the node serves its term. So after a restart or a takeover a tenant's
+    /// markers recorded before still count against its share, until they expire. The store is
+    /// read with no lock of the shares held; each count read replaces the count of its share.
+    ///
+    /// # Errors
+    ///
+    /// The first share the store could not be read for (the others are still counted), with
+    /// the store's error: on Postgres, a node that does not lead.
+    pub(crate) fn seed_from_store(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<(), attenuo_audit::AuditError> {
+        let at = now.unix_timestamp();
+        let names: Vec<String> = self.lock_shares().keys().cloned().collect();
+        let mut first_error = None;
+        let mut read = Vec::with_capacity(names.len());
+        for name in names {
+            let Ok(id) = TenantId::parse(&name) else {
+                continue;
+            };
+            match self.store.live_markers_of(&id, at) {
+                Ok(markers) => read.push((name, markers)),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let mut shares = self.lock_shares();
+        for (name, markers) in read {
+            if let Some(share) = shares.get_mut(&name) {
+                share.by_expiry = BTreeMap::new();
+                share.held = 0;
+                for (exp, n) in markers.into_iter().filter(|(exp, _)| *exp > at) {
+                    *share.by_expiry.entry(exp).or_insert(0) += n;
+                    share.held = share.held.saturating_add(n);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// How many markers the store holds (live, or expired and not yet deleted); 0 when it

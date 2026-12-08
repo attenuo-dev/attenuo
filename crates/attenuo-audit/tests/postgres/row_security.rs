@@ -273,8 +273,64 @@ fn every_tenant_table_is_checked() {
     want.extend(CHAIN_TABLES);
     // Schema 15: the pending records, which go to their own tenant's chain.
     want.push("audit_pending");
+    // Schema 16: the tenant that recorded each single-use marker, a label for its count and
+    // no filter: the markers are one set for the whole store, so the table has no
+    // row-level security (`the_replay_markers_are_one_set_for_every_tenant`).
+    want.push("used_credentials");
     want.sort_unstable();
     assert_eq!(found, want.join(","));
+}
+
+/// The single-use markers are one set for every tenant (ADR-0039 section 7): the table has
+/// no row-level security, so a tenant's transaction meets the live marker another tenant's
+/// request recorded under the same key, and the runtime role reads every marker whatever
+/// tenant it set. Each marker keeps the tenant that recorded it.
+#[test]
+fn the_replay_markers_are_one_set_for_every_tenant() {
+    use attenuo_audit::{ReplayOutcome, ReplayStore};
+    let Some(schema) = ready("the_replay_markers_are_one_set_for_every_tenant") else {
+        return;
+    };
+    let store = &schema.admin;
+    let security = schema
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_i64(
+                "SELECT count(*) FROM pg_class WHERE oid = 'used_credentials'::regclass \
+                 AND (relrowsecurity OR relforcerowsecurity)",
+            )
+        })
+        .unwrap();
+    assert_eq!(security, 0, "no row-level security on the markers");
+    let (aa, bb) = (
+        TenantId::parse("aa").unwrap(),
+        TenantId::parse("bb").unwrap(),
+    );
+    assert_eq!(
+        store
+            .use_all_once_for(&aa, &[("shared-key", 2_000_000_000)], 1_800_000_000, 100)
+            .unwrap(),
+        ReplayOutcome::Recorded
+    );
+    assert_eq!(
+        store
+            .use_all_once_for(&bb, &[("shared-key", 2_000_000_000)], 1_800_000_000, 100)
+            .unwrap(),
+        ReplayOutcome::Replayed,
+        "used once anywhere"
+    );
+    for who in [As::Tenant("bb"), As::Platform, As::Reset] {
+        assert_eq!(
+            count(store, who, "SELECT count(*) FROM used_credentials"),
+            1,
+            "{who:?}"
+        );
+    }
+    let tenant = schema
+        .admin
+        .with_raw_tx(|tx| tx.value_text("SELECT tenant FROM used_credentials"))
+        .unwrap();
+    assert_eq!(tenant, "aa");
 }
 
 /// The heart of R2, on every tenant table: raw SQL as the runtime role, whose `WHERE` names

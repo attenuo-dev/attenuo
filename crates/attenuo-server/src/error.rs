@@ -280,6 +280,7 @@ impl IntoResponse for ApiError {
 /// | `LeaseRevoked` | 409 | `lease_revoked` |
 /// | `ChargeRefunded` | 409 | `already_refunded` |
 /// | `TooManyPendingApprovals` | 429 | `too_many_pending_approvals` |
+/// | `TenantQuotaExceeded` | 429 | `tenant_quota_exceeded`, naming the cap, not the tenant |
 /// | `PruneRefused` | 409, or 410 for `audit_pruned` | the guard's code (`prune_too_recent`, ...) |
 /// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
@@ -331,6 +332,17 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_pending_approvals",
                 format!("the run already has {max} pending approvals"),
+            ),
+            // A tenant at its quota of live leases or pending approvals (ADR-0039 section 8):
+            // only a tenant other than the default has one, so with tenancy off nothing
+            // reaches this arm. The answer names the cap, which is the caller's own tenant's.
+            E::TenantQuotaExceeded { quota, max, .. } => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                TENANT_QUOTA_EXCEEDED,
+                format!(
+                    "the tenant already holds {max} {} ({quota}); nothing was written",
+                    quota.counted()
+                ),
             ),
             E::PruneRefused { guard, detail } => {
                 use attenuo_audit::PruneGuard as G;
@@ -473,6 +485,11 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
 /// `code` of an answer refused because the external signer that holds the issuer key
 /// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
+
+/// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
+/// section 8): the `error` of the answer, and the diagnostic of a gated call that got no
+/// approval for it.
+pub const TENANT_QUOTA_EXCEEDED: &str = "tenant_quota_exceeded";
 
 /// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`]: the external signer gave no
 /// usable signature. The cause (its category and Vault's words, never a credential) is
@@ -940,6 +957,11 @@ mod tests {
             E::HeldByOtherTenant("l1".into()),
             E::ChainNotServed("a prune of the chain of tenant `acme`".into()),
             E::KeyOfAnotherChain("the key `k` is a key of the store's own chain".into()),
+            E::TenantQuotaExceeded {
+                tenant: "acme".into(),
+                quota: attenuo_audit::QuotaKind::LiveLeases,
+                max: 3,
+            },
         ]
     }
 
@@ -1025,6 +1047,8 @@ mod tests {
                 // A 500 with no detail: the server refuses such a key first
                 // (`tenant_key_shared`), so reaching the store with one is a fault.
                 E::KeyOfAnotherChain(_) => (35, true),
+                // A 429 naming the cap: a tenant at its quota.
+                E::TenantQuotaExceeded { .. } => (36, false),
             }
         }
         let all = one_of_each_audit_error();
@@ -1179,6 +1203,16 @@ mod tests {
                 Some("the run already has 32 pending approvals"),
             ),
             (
+                E::TenantQuotaExceeded {
+                    tenant: "acme".into(),
+                    quota: attenuo_audit::QuotaKind::PendingApprovals,
+                    max: 5,
+                },
+                S::TOO_MANY_REQUESTS,
+                "tenant_quota_exceeded",
+                Some("the tenant already holds 5 pending approvals (max_pending_approvals); nothing was written"),
+            ),
+            (
                 E::from(rusqlite::Error::QueryReturnedNoRows),
                 S::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1263,7 +1297,7 @@ mod tests {
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 22);
+        assert_eq!(cases.len(), 23);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

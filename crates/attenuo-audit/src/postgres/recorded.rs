@@ -592,6 +592,10 @@ impl Writer for PgUnit<'_> {
             None => Err(AuditError::Storage("a read ran twice".into())),
         })
     }
+
+    fn quotas(&self) -> &crate::TenantQuotas {
+        &self.store().quotas
+    }
 }
 
 impl ChangeUnit for PgUnit<'_> {

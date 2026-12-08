@@ -832,3 +832,53 @@ async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing()
     assert!(b.eventually_serving().await.is_some());
     assert_eq!(head(&b).await, before, "a record was written");
 }
+
+/// A takeover counts each tenant's replay markers again from the store: the markers the old
+/// leader recorded for `acme`, which the standby never saw, count against `acme`'s share on the
+/// new leader once it serves, and none against `beta`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_counts_each_tenants_replay_markers_again() {
+    let Some(db) = Db::new("a_takeover_counts_each_tenants_replay_markers_again").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let state = Arc::clone(a.state());
+    let now = state.now();
+    let exp = now.unix_timestamp() + 600;
+    let marker = |n: u32| format!("takeover-marker-{n}");
+    // Recorded as a request of the leader's term records them.
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(move |s| {
+                    s.replay
+                        .use_all_once(&acme, &[(&marker(1), exp), (&marker(2), exp)], now)
+                })
+                .await
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.state().replay.share_held("acme", now), Some(2));
+    assert_eq!(
+        b.state().replay.share_held("acme", now),
+        Some(0),
+        "the standby saw none of them"
+    );
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    let now = b.state().now();
+    assert_eq!(b.state().replay.share_held("acme", now), Some(2));
+    assert_eq!(b.state().replay.share_held("beta", now), Some(0));
+}

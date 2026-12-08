@@ -153,6 +153,26 @@ fn pending_of_run(
     Ok(n)
 }
 
+/// How many approvals of tenant `t` hold a place in its quota of pending approvals at `now`
+/// (`rules::holds_a_place`: pending, unexpired, and its hop's lease known and not revoked), read
+/// through `approvals_tenant_state_idx` (schema 16), the expiry compared as
+/// [`super::leases::live_leases`] compares it.
+fn pending_of_tenant(tx: &mut Tx<'_>, t: &str, now: OffsetDateTime) -> Result<u64, AuditError> {
+    let (floor, next) = crate::quota::second_bounds(now);
+    let row = tx.query_one(
+        "SELECT count(*) FILTER (WHERE a.expires_at COLLATE \"C\" >= $3 \
+         AND right(a.expires_at, 1) = 'Z'), \
+         coalesce(array_agg(a.expires_at) FILTER (WHERE a.expires_at COLLATE \"C\" < $3 \
+         OR right(a.expires_at, 1) <> 'Z'), '{}') \
+         FROM approvals a JOIN leases l ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.tenant = $1 AND a.state = 'pending' AND l.revoked_at IS NULL \
+         AND ((a.expires_at COLLATE \"C\" >= $2 AND right(a.expires_at, 1) = 'Z') \
+         OR right(a.expires_at, 1) <> 'Z')",
+        &[&t, &floor, &next],
+    )?;
+    super::leases::count_after(&row, now)
+}
+
 /// Mark `a` consumed by `decision_id` if it is still granted.
 fn consume(
     tx: &mut Tx<'_>,
@@ -339,7 +359,12 @@ pub(super) fn create_on(
 ) -> Result<(Approval, bool), AuditError> {
     let t = tenant.as_str();
     let now = approval.created_at;
+    let cap = w.quotas().cap(tenant, crate::QuotaKind::PendingApprovals);
     w.run(tenant, |tx| {
+        // The tenant's quota: its lock before every other lock (`leases::lock_quota`).
+        if cap.is_some() {
+            super::leases::lock_quota(tx, t, crate::QuotaKind::PendingApprovals)?;
+        }
         lock_roots(tx, t, &[&approval.lease])?;
         let lease_expiry = rules::live_lease(
             &approval.lease,
@@ -361,6 +386,14 @@ pub(super) fn create_on(
         }
         let pending = pending_of_run(tx, t, &approval.chain_id, now)?;
         rules::below_pending_cap(&approval.chain_id, pending)?;
+        if cap.is_some() {
+            crate::quota::within(
+                t,
+                crate::QuotaKind::PendingApprovals,
+                cap,
+                pending_of_tenant(tx, t, now)?.saturating_add(1),
+            )?;
+        }
         let mut stored = approval.clone();
         stored.state = ApprovalState::Pending;
         stored.approver = None;

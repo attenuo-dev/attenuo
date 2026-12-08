@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 15;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 16;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -517,6 +517,36 @@ const V15: &str = concat!(
     pending_tenant_tables!(row_security)
 );
 
+/// Version 16: each tenant's quotas (ADR-0039 section 8), as SQLite's version 16 has them.
+///
+/// `leases_tenant_expiry_idx` on `leases (tenant, expires_at COLLATE "C")` counts a tenant's
+/// live leases and `approvals_tenant_state_idx` on `approvals (tenant, state)` its pending
+/// approvals (`crate::quota`). The expiry is RFC 3339 text: the index orders it byte by byte
+/// (`COLLATE "C"`), whatever the database's collation, so that a range of it is a range of
+/// times (`quota::second_bounds`). Text sorts as time only between times written in UTC
+/// (`Z`): `leases_tenant_offset_idx` holds, for each tenant, the leases whose expiry was written
+/// with another offset, which the count reads and compares one by one (none, for a lease the
+/// server issued). Each index reads its table once; no row is rewritten.
+///
+/// `used_credentials` gets `tenant TEXT NOT NULL DEFAULT 'default'`, the tenant whose request
+/// recorded each marker, and `used_credentials_tenant_idx` on `(tenant, expires_at)`, so that
+/// a tenant's live markers can be counted again after a restart or a takeover. A constant
+/// default does not rewrite the table; every marker there is the default tenant's (no server
+/// so far starts with `[tenancy] enabled = true`). The key stays global: a
+/// credential is used once anywhere (ADR-0039 section 7). So the table gets no row-level
+/// security: every tenant's request must meet every other tenant's live marker of the same
+/// key, overwrite an expired one, prune expired ones and count the whole table against the
+/// store's capacity. The column is a label for the count, never a filter of the decision.
+///
+/// Catalogue changes and indexes only: no statement reads or writes a tenant's rows, so the
+/// step needs no `attenuo.tenant` setting (row-level security does not hold an index build).
+const V16: &str =
+    "CREATE INDEX leases_tenant_expiry_idx ON leases (tenant, expires_at COLLATE \"C\");
+CREATE INDEX leases_tenant_offset_idx ON leases (tenant) WHERE right(expires_at, 1) <> 'Z';
+CREATE INDEX approvals_tenant_state_idx ON approvals (tenant, state);
+ALTER TABLE used_credentials ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX used_credentials_tenant_idx ON used_credentials (tenant, expires_at);";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -658,6 +688,21 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       default chain); the default chain unchanged",
         compatible_from: 15,
         sql: V15,
+    },
+    Migration {
+        version: 16,
+        description: "each tenant's quotas (ADR-0039 section 8): the indexes \
+                      `leases_tenant_expiry_idx` on `leases (tenant, expires_at)` (the expiry \
+                      ordered byte by byte), `leases_tenant_offset_idx` on the leases whose \
+                      expiry is not written in UTC, and `approvals_tenant_state_idx` on `approvals \
+                      (tenant, state)`, which count a tenant's live leases and pending \
+                      approvals, and a `tenant` column (text, not null, default 'default') on \
+                      `used_credentials`, the tenant whose request recorded each single-use \
+                      credential marker, with `used_credentials_tenant_idx` on `(tenant, \
+                      expires_at)`; every existing marker is the default tenant's; the key \
+                      stays global and the table has no row-level security; no row is rewritten",
+        compatible_from: 16,
+        sql: V16,
     },
 ];
 

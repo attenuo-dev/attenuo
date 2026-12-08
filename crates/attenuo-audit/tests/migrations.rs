@@ -731,6 +731,7 @@ fn a_version_1_file_keeps_its_approvals_in_order() {
             indexes,
             [
                 ("approvals_call_idx".to_string(), false),
+                ("approvals_tenant_state_idx".to_string(), false),
                 ("sqlite_autoindex_approvals_1".to_string(), true)
             ]
         );
@@ -2036,7 +2037,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2156,7 +2157,8 @@ fn a_version_11_file_gains_the_console_tables() {
 /// which on SQLite changes nothing but `user_version` (version 13 is row-level security on
 /// Postgres), then to 14, which adds the four empty tenant chain tables and their triggers and
 /// nothing else, then to 15, which changes only their triggers and adds an index on one of
-/// them: every other table, index and row is as it was.
+/// them, then to 16, which adds the quota indexes (their names hold `tenant_`) and a column
+/// with a default: every other table, index and row is as it was.
 #[test]
 fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let dir = tempfile::tempdir().unwrap();
@@ -2178,8 +2180,8 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 15);
-    assert_eq!(store.schema().version, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
+    assert_eq!(store.schema().version, 16);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
@@ -2207,7 +2209,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     }
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 15);
+    assert_eq!(user_version(&path), 16);
     let log = SqliteAudit::open(&path).unwrap();
     assert!(log.verify_chain().unwrap().ok);
 }
@@ -2301,6 +2303,77 @@ fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
     );
 }
 
+/// A version 15 file (the current schema taken back before migration 16) is migrated to 16,
+/// which adds the quota indexes and the `tenant` of `used_credentials`: every row is kept, each
+/// single-use marker written before is the default tenant's (none is rewritten), the indexes
+/// are there, and the store answers as before.
+#[test]
+fn migration_16_keeps_every_row() {
+    use attenuo_audit::ReplayStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v15.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let now = t0().unix_timestamp();
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        store
+            .use_all_once(&[("marker-a", now + 60), ("marker-b", now + 120)], now, 100)
+            .unwrap();
+        tenant_answers(&store)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_quotas_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+    }
+    let rows = dump(&path);
+    assert_eq!(rows["used_credentials"].0, ["key", "expires_at"]);
+    assert_eq!(rows["used_credentials"].1.len(), 2);
+    let objects_before = objects(&path);
+    let head_before = head(&path);
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, Some(15));
+    let objects_after = objects(&path);
+    assert_eq!(objects_after, current_objects());
+    let added: Vec<String> = objects_after
+        .iter()
+        .filter(|o| !objects_before.contains(o))
+        .cloned()
+        .collect();
+    for index in [
+        "leases_tenant_expiry_idx",
+        "leases_tenant_offset_idx",
+        "approvals_tenant_state_idx",
+        "used_credentials_tenant_idx",
+    ] {
+        assert!(
+            added.iter().any(|o| o.contains(index)),
+            "{index}: {added:?}"
+        );
+    }
+    assert_eq!(added.len(), 4, "{added:?}");
+    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    let after = dump(&path);
+    // Every old row kept; the added `tenant` of a marker is the text `default`.
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after["used_credentials"].0, ["key", "expires_at", "tenant"]);
+    assert_eq!(after.len(), rows.len());
+    assert_eq!(tenant_answers(&store), answers);
+    let default = attenuo_core::TenantId::default_tenant();
+    let mut live = store.live_markers_of(&default, now).unwrap();
+    live.sort_unstable();
+    assert_eq!(live, [(now + 60, 1), (now + 120, 1)]);
+    assert!(store
+        .live_markers_of(&attenuo_core::TenantId::parse("tenant-b").unwrap(), now)
+        .unwrap()
+        .is_empty());
+    assert_eq!(head(&path), head_before);
+    assert_eq!(user_version(&path), 16);
+}
+
 /// Frames the WAL holds now, read on another connection.
 fn wal_frames(path: &Path) -> i64 {
     let conn = Connection::open(path).unwrap();
@@ -2337,7 +2410,7 @@ fn v10_file_with(path: &Path, n: usize) {
 }
 
 /// ADR-0039 fact 1, on SQLite: migration 11 adds the column without rewriting a table. The
-/// WAL frames the open writes (the migration and nothing else: the store is otherwise idle)
+/// WAL frames the migrations up to version 15 write (and nothing else)
 /// are the same for a file with twenty times the rows in the big tables; a migration that
 /// wrote every row would write frames in proportion. `lease_sessions` (rebuilt for its new
 /// key) and the span index (its index made again) are kept the same size in both files: those
@@ -2349,10 +2422,13 @@ fn migration_11_rewrites_no_big_table() {
         let path = dir.path().join(format!("rows-{n}.sqlite"));
         v10_file_with(&path, n);
         let size = std::fs::metadata(&path).unwrap().len();
-        let store = SqliteLeaseStore::open(&path).unwrap();
-        assert_eq!(store.schema().migrated_from, Some(10));
+        // Up to version 15: migration 16 builds indexes on the big tables, which writes pages
+        // in proportion to their rows by design (`migration_16_keeps_every_row`).
+        let mut conn = Connection::open(&path).unwrap();
+        let state = attenuo_audit::sqlite::migrate_to_for_tests(&mut conn, 15).unwrap();
+        assert_eq!((state.version, state.migrated_from), (15, Some(10)));
         let frames = wal_frames(&path);
-        drop(store);
+        drop(conn);
         (size, frames)
     };
     let (small_size, small) = frames(500);

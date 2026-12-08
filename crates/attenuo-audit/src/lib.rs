@@ -47,6 +47,7 @@ pub mod pending;
 pub mod postgres;
 mod prune;
 pub mod query;
+pub mod quota;
 pub mod replay;
 pub mod scoped;
 pub mod shipped;
@@ -117,6 +118,7 @@ pub use prune::{
     PrunePlan, PruneStep, SinkProgress, StoredAnchor,
 };
 pub use query::{EntryFilter, Order};
+pub use quota::{QuotaKind, TenantQuota, TenantQuotas};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use scoped::TenantScoped;
 pub use shipped::{

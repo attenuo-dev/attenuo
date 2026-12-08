@@ -894,6 +894,15 @@ impl AppState {
         install_chain_keys(&self, &keyring, &crate::tenancy::keys::Keyring::new());
         // Each served tenant's shares of the limits (plan PR 11), before any request.
         crate::tenancy::forget_unserved(&self);
+        // Each share of replay markers counts the live markers its tenant recorded before
+        // this start. A node that does not lead cannot read them (Postgres): its takeover
+        // counts them before it serves.
+        if let Err(e) = self.replay.seed_from_store(now) {
+            tracing::info!(
+                error = %e,
+                "the tenants' replay markers were not counted at start; a takeover counts them"
+            );
+        }
         Ok(self)
     }
 
@@ -1075,6 +1084,21 @@ impl AppState {
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
         }
+        // The quotas of live leases and pending approvals, which the store checks in the
+        // transaction of each write that adds one (`attenuo_audit::TenantQuotas`). A tenant
+        // served before its own are set gets the platform's caps, never none.
+        let quota = |c: &crate::config::TenantCaps| {
+            attenuo_audit::TenantQuota::new(c.max_live_leases, c.max_pending_approvals)
+        };
+        let quotas: Vec<(TenantId, attenuo_audit::TenantQuota)> = served
+            .iter()
+            .map(|(id, caps)| (id.clone(), quota(caps)))
+            .collect();
+        let platform = self
+            .tenancy
+            .as_ref()
+            .map_or_else(attenuo_audit::TenantQuota::none, |t| quota(t.caps()));
+        attenuo_audit::LeaseRegistryIn::tenant_quotas(&*self.leases).serve(&quotas, platform);
         // Shares set by hand may add up to more than a total: the tenants then still leave
         // the reserve to the default tenant and the platform, but one tenant at its share can
         // leave another less than its own. Said once when that starts and once when it ends.
@@ -2340,6 +2364,9 @@ fn open_postgres(
     let cluster = cluster.with_lease_store(&leases);
     let mut audit = PostgresAudit::open(pg, &fence)
         .context("opening the Postgres audit log")?
+        // The units of an issuance, a renewal or an approval write with the lease store's
+        // quotas, which the server sets (ADR-0039 section 8).
+        .with_tenant_quotas(attenuo_audit::LeaseRegistryIn::tenant_quotas(&leases).clone())
         // Every handle on one database gets every key, retired ones too (plan PR 6, note 14).
         .with_trusted_keys(checkpoint_keys)
         .with_checkpointing(signer, cfg.checkpoint_every)

@@ -26,6 +26,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use attenuo_core::TenantId;
+
 use crate::error::AuditError;
 #[cfg(doc)]
 use crate::{MemoryLeaseStore, SqliteLeaseStore};
@@ -89,9 +91,11 @@ pub trait ReplayStore: Send + Sync {
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError>;
 
     /// [`use_all_once`](Self::use_all_once) on behalf of `tenant`'s request. The markers
-    /// are the same for every tenant (a credential is used once anywhere); a store that bounds
-    /// what one tenant holds of it (the connections of the Postgres store) counts the call
-    /// against `tenant`. By default, `use_all_once`.
+    /// are the same for every tenant (a credential is used once anywhere); each marker
+    /// written keeps `tenant` beside it (schema 16), which
+    /// [`live_markers_of`](Self::live_markers_of) reads back, and a store that bounds what one
+    /// tenant holds of it (the connections of the Postgres store) counts the call against
+    /// `tenant`. By default, `use_all_once`.
     ///
     /// # Errors
     ///
@@ -106,6 +110,27 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<ReplayOutcome, AuditError> {
         let _ = tenant;
         self.use_all_once(keys, now, capacity)
+    }
+
+    /// The live markers `tenant`'s requests recorded ([`use_all_once_for`](Self::use_all_once_for)),
+    /// as `(expiry, how many)` with each expiry after `now` once, in no set order: what a
+    /// process counts of the tenant's share after a restart or a takeover. A store that keeps
+    /// no tenant with its markers answers none. By default, none.
+    ///
+    /// The markers are the same for every tenant; this reads which tenant recorded each one.
+    /// A marker [`use_all_once`](Self::use_all_once) recorded is the default tenant's.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ReplayStore`]); a store that reads only while it leads (Postgres)
+    /// also answers its refusal on a node that does not.
+    fn live_markers_of(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        now: i64,
+    ) -> Result<Vec<(i64, usize)>, AuditError> {
+        let _ = (tenant, now);
+        Ok(Vec::new())
     }
 
     /// [`is_used`](Self::is_used) on behalf of `tenant`'s request, counted as
@@ -142,13 +167,14 @@ pub(crate) fn prune_batch(keys: usize) -> usize {
 /// The in-memory markers of [`MemoryLeaseStore`].
 #[derive(Debug, Default)]
 pub(crate) struct MemoryReplay {
-    /// Key to expiry (Unix seconds).
-    entries: Mutex<HashMap<String, i64>>,
+    /// Key to expiry (Unix seconds) and the tenant whose request recorded it.
+    entries: Mutex<HashMap<String, (i64, TenantId)>>,
 }
 
 impl MemoryReplay {
     pub(crate) fn use_all_once(
         &self,
+        tenant: &TenantId,
         keys: &[(&str, i64)],
         now: i64,
         capacity: usize,
@@ -159,24 +185,24 @@ impl MemoryReplay {
         let mut entries = self.entries.lock()?;
         if keys
             .iter()
-            .any(|(key, _)| entries.get(*key).is_some_and(|&exp| exp > now))
+            .any(|(key, _)| entries.get(*key).is_some_and(|(exp, _)| *exp > now))
         {
             return Ok(ReplayOutcome::Replayed);
         }
-        let new = |entries: &HashMap<String, i64>| {
+        let new = |entries: &HashMap<String, (i64, TenantId)>| {
             keys.iter()
                 .filter(|(k, _)| !entries.contains_key(*k))
                 .count()
         };
         let capacity = capacity.max(1);
         if entries.len() + new(&entries) > capacity {
-            entries.retain(|_, exp| *exp > now);
+            entries.retain(|_, (exp, _)| *exp > now);
             if entries.len() + new(&entries) > capacity {
                 return Ok(ReplayOutcome::Full);
             }
         }
         for (key, expires_at) in keys {
-            entries.insert((*key).to_owned(), *expires_at);
+            entries.insert((*key).to_owned(), (*expires_at, tenant.clone()));
         }
         Ok(ReplayOutcome::Recorded)
     }
@@ -190,6 +216,20 @@ impl MemoryReplay {
             .entries
             .lock()?
             .get(key)
-            .is_some_and(|&expires_at| expires_at > now))
+            .is_some_and(|(expires_at, _)| *expires_at > now))
+    }
+
+    pub(crate) fn live_of(
+        &self,
+        tenant: &TenantId,
+        now: i64,
+    ) -> Result<Vec<(i64, usize)>, AuditError> {
+        let mut by_expiry: std::collections::BTreeMap<i64, usize> = Default::default();
+        for (exp, t) in self.entries.lock()?.values() {
+            if t == tenant && *exp > now {
+                *by_expiry.entry(*exp).or_default() += 1;
+            }
+        }
+        Ok(by_expiry.into_iter().collect())
     }
 }

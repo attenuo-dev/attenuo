@@ -1068,6 +1068,9 @@ pub(crate) trait Writer {
         tenant: &TenantId,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError>;
+
+    /// The quotas the writes are held to ([`crate::quota`]).
+    fn quotas(&self) -> &crate::TenantQuotas;
 }
 
 impl Writer for PostgresLeaseStore {
@@ -1085,6 +1088,10 @@ impl Writer for PostgresLeaseStore {
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         self.tenant_fenced_snapshot(tenant, f)
+    }
+
+    fn quotas(&self) -> &crate::TenantQuotas {
+        &self.quotas
     }
 }
 
@@ -1314,6 +1321,10 @@ pub struct PostgresLeaseStore {
     /// (`None` for a prune's handle, which does not read them): an import that replaced them
     /// later is found by [`check_budget_keys`](Self::check_budget_keys).
     budget_keys: Option<String>,
+    /// Each tenant's quotas ([`crate::quota`]): the lease store's own, and on the audit log's
+    /// handle those of the lease store the server gives it
+    /// ([`PostgresAudit::with_tenant_quotas`]).
+    quotas: crate::TenantQuotas,
     /// Tests: how many write transactions passed the fence, and how many attempts ran.
     #[cfg(any(test, feature = "testing"))]
     counters: TestCounters,
@@ -1587,6 +1598,7 @@ impl PostgresLeaseStore {
             run_state_cursor: Mutex::default(),
             fence: fence.clone(),
             budget_keys: None,
+            quotas: crate::TenantQuotas::new(),
             #[cfg(any(test, feature = "testing"))]
             counters: TestCounters::default(),
         };
@@ -1630,6 +1642,12 @@ impl PostgresLeaseStore {
             Some(job) => self.tenant_conns.take_job(job).map(Some),
             None => self.tenant_conns.take(tenant).map(Some),
         }
+    }
+
+    /// Hold the writes to `quotas` ([`crate::quota`]), a handle on another store's: the
+    /// audit log's change units write with the lease store's quotas.
+    pub(crate) fn share_quotas(&mut self, quotas: crate::TenantQuotas) {
+        self.quotas = quotas;
     }
 
     /// Count the waits and refusals of background work for its connections in `jobs` (the

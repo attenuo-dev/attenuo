@@ -420,7 +420,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "used_credentials",
-        columns: &[("key", Blob), ("expires_at", Int)],
+        columns: &[("key", Blob), ("expires_at", Int), ("tenant", Text)],
         sqlite_order: "key",
         pg_order: "key",
         overriding: false,

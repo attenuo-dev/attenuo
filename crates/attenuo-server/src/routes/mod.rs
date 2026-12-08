@@ -164,7 +164,9 @@ pub(crate) fn register_issued(
         chain.originating_user.subject.clone(),
     )
     .with_resources(verified.claims.resources.clone())
-    .with_cnf(verified.claims.cnf.clone());
+    .with_cnf(verified.claims.cnf.clone())
+    // The `now` the tenant's live leases are counted at against its quota.
+    .with_issued_at(now);
     // The store refuses a parent revoked since the caller's chain check (or any lease above
     // it): the same answer as that check gives, so the race changes nothing a client sees.
     unit.register_issued(&issued).map_err(|e| match e {

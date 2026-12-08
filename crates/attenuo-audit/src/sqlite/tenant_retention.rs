@@ -142,7 +142,7 @@ impl PruneTx for TenantTx<'_> {
             .prepare_cached(
                 "SELECT MIN((SELECT a.seq FROM tenant_audit a \
                  WHERE a.tenant = ?1 AND a.chain_id = l.id ORDER BY a.seq LIMIT 1)) \
-                 FROM leases l WHERE l.tenant = ?1 AND l.parent IS NULL",
+                 FROM leases l WHERE +l.tenant = ?1 AND l.parent IS NULL",
             )?
             .query_row([self.tenant.as_str()], |r| r.get(0))?;
         Ok(min.map(u64_of))

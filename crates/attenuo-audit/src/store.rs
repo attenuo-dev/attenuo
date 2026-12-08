@@ -168,7 +168,10 @@ pub trait LeaseRegistry: Send + Sync {
     /// tree that [`prune_leases`](StoreRetention::prune_leases) has started deleting;
     /// [`AuditError::BindingConflict`] when the lease is already known with anything different
     /// (parent, expiry, binding, resources, `cnf` or originating user, or no records at all); [`AuditError::Storage`]
-    /// when the `cnf` thumbprint is not a SHA-256; or a store fault (see [`LeaseStore`]).
+    /// when the `cnf` thumbprint is not a SHA-256; [`AuditError::TenantQuotaExceeded`] when
+    /// the tenant holds its quota of live leases at [`IssuedLease::issued_at`]
+    /// ([`crate::quota`]; never for the same issue again); or a store fault (see
+    /// [`LeaseStore`]).
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError>;
 
     /// Revoke `lease` and every lease descended from it. Returns how many leases changed from
@@ -190,7 +193,10 @@ pub trait LeaseRegistry: Send + Sync {
     ///
     /// [`AuditError::UnknownLease`] when the store has no row for `lease` or its tree is being
     /// deleted by [`prune_leases`](StoreRetention::prune_leases),
-    /// [`AuditError::LeaseRevoked`] when it is revoked, or a store fault (see [`LeaseStore`]).
+    /// [`AuditError::LeaseRevoked`] when it is revoked, [`AuditError::TenantQuotaExceeded`]
+    /// when the lease is not live at `now`, `new_expires_at` is after `now`, and the tenant
+    /// holds its quota of live leases ([`crate::quota`]: the renewal would make one more), or
+    /// a store fault (see [`LeaseStore`]).
     fn renew(
         &self,
         lease: &LeaseId,
@@ -532,8 +538,10 @@ pub trait ApprovalStore: Send + Sync {
     ///
     /// [`AuditError::UnknownLease`] when `approval.lease` is unknown, [`AuditError::LeaseRevoked`]
     /// when it is revoked, [`AuditError::ApprovalExpired`] when it has expired,
-    /// [`AuditError::TooManyPendingApprovals`] when the run is at the cap, or a store fault (see
-    /// [`LeaseStore`]).
+    /// [`AuditError::TooManyPendingApprovals`] when the run is at the cap,
+    /// [`AuditError::TenantQuotaExceeded`] when the tenant holds its quota of pending
+    /// approvals ([`crate::quota`]; never for a call that joins its pending approval), or a
+    /// store fault (see [`LeaseStore`]).
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError>;
 
     /// One approval by id, or `None`.
@@ -1239,6 +1247,18 @@ pub trait LeaseRegistryIn: Send + Sync {
         leases: &[&LeaseId],
         now: OffsetDateTime,
     ) -> Result<LeaseStatus, AuditError>;
+
+    /// Each tenant's quotas of live leases and pending approvals ([`crate::quota`]), which
+    /// the store checks in [`register_issued`](Self::register_issued), in
+    /// [`renew`](Self::renew) of a lease that is not live, and in
+    /// [`ApprovalStoreIn::create_approval`], in the transaction (or under the lock) of the
+    /// write: one more past a cap is refused with [`AuditError::TenantQuotaExceeded`] and
+    /// nothing is written. The platform sets them; a tenant's scoped handle cannot reach
+    /// them.
+    ///
+    /// Required, with no default: a store that kept no quotas would let every tenant past
+    /// its caps without a word.
+    fn tenant_quotas(&self) -> &crate::TenantQuotas;
 }
 
 /// [`RunState`] as a store implements it: every method takes the tenant first and acts within

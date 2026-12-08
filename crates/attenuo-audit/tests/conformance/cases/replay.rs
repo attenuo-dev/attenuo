@@ -184,3 +184,62 @@ pub fn a_tenants_calls_share_the_markers(f: &dyn Factory) {
     );
     assert!(s.is_used_for(&a, "t2", NOW).unwrap(), "{name}");
 }
+
+/// Each marker keeps the tenant whose request recorded it (schema 16), which
+/// `live_markers_of` reads back: the live markers of one tenant, by expiry, and none of
+/// another's or of an expired one. A marker `use_all_once` recorded is the default tenant's;
+/// an expired marker overwritten for another tenant is that tenant's.
+pub fn each_tenant_reads_back_its_live_markers(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let s = &*db.raw;
+    let a = attenuo_core::TenantId::parse("tenant-a").unwrap();
+    let c = attenuo_core::TenantId::parse("tenant-c").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    let sorted = |mut v: Vec<(i64, usize)>| {
+        v.sort_unstable();
+        v
+    };
+    s.use_all_once_for(&a, &[("m1", NOW + 60), ("m2", NOW + 60)], NOW, CAP)
+        .unwrap();
+    s.use_all_once_for(&a, &[("m3", NOW + 120)], NOW, CAP)
+        .unwrap();
+    s.use_all_once_for(&a, &[("m-old", NOW + 5)], NOW, CAP)
+        .unwrap();
+    s.use_all_once(&[("m4", NOW + 60)], NOW, CAP).unwrap();
+    let at = NOW + 10;
+    assert_eq!(
+        sorted(s.live_markers_of(&a, at).unwrap()),
+        [(NOW + 60, 2), (NOW + 120, 1)],
+        "{name}"
+    );
+    assert_eq!(
+        s.live_markers_of(&default, at).unwrap(),
+        [(NOW + 60, 1)],
+        "{name}"
+    );
+    assert!(s.live_markers_of(&c, at).unwrap().is_empty(), "{name}");
+    // The expired marker, recorded again for another tenant, is that tenant's.
+    assert_eq!(
+        s.use_all_once_for(&c, &[("m-old", NOW + 300)], at, CAP)
+            .unwrap(),
+        ReplayOutcome::Recorded,
+        "{name}"
+    );
+    assert_eq!(
+        s.live_markers_of(&c, at).unwrap(),
+        [(NOW + 300, 1)],
+        "{name}"
+    );
+    assert_eq!(
+        sorted(s.live_markers_of(&a, at).unwrap()),
+        [(NOW + 60, 2), (NOW + 120, 1)],
+        "{name}"
+    );
+    // At the expiry, a marker is no longer live.
+    assert_eq!(
+        s.live_markers_of(&a, NOW + 60).unwrap(),
+        [(NOW + 120, 1)],
+        "{name}"
+    );
+}
