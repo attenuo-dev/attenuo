@@ -82,6 +82,8 @@ struct UnitState<'a> {
     /// The connection of the open transaction; `None` before the first write and after a
     /// first write that was rolled back.
     conn: Option<Pooled<'a, Connector>>,
+    /// The tenant's place among the store's connections, held with `conn`.
+    slot: Option<super::ConnSlot<'a>>,
     deadline: Option<Deadline>,
     /// The epoch the fence checked.
     epoch: Option<i64>,
@@ -267,12 +269,13 @@ impl<'a> PgUnit<'a> {
             return Ok(());
         }
         let store = self.store();
-        let mut conn = store.pool.get()?;
-        let deadline = Deadline::after(store.io_timeout());
         let scope = match &self.tenant {
             Some(t) => super::Scope::Tenant(t),
             None => super::Scope::None,
         };
+        let slot = store.tenant_slot(scope)?;
+        let mut conn = store.pool.get()?;
+        let deadline = Deadline::after(store.io_timeout());
         let mut tx = store.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED", scope)?;
         if let Err(e) = store.fence(&mut tx, true) {
             let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
@@ -283,6 +286,7 @@ impl<'a> PgUnit<'a> {
         tx.open = false;
         drop(tx);
         st.conn = Some(conn);
+        st.slot = slot;
         st.deadline = Some(deadline);
         st.epoch = epoch;
         st.steps = 0;
@@ -351,6 +355,7 @@ impl<'a> PgUnit<'a> {
             }
         }
         st.steps = 0;
+        st.slot = None;
     }
 
     /// Undo a write that failed or answered a refusal: back to its savepoint, or, for the
@@ -792,6 +797,7 @@ impl ChangeUnit for PgUnit<'_> {
         let sent = self.on_tx(st, |tx| inner.send_commit(tx, fault));
         st.gate = None;
         let conn = st.conn.take();
+        let _slot = st.slot.take();
         let chained = st.chained.take();
         let error = match sent {
             Ok(Ok(())) => {

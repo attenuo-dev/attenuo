@@ -831,8 +831,8 @@ pub fn a_tenants_reads_start_at_its_anchor(f: &dyn Factory) {
 /// Each tenant's share of the writer (`attenuo_audit::chain_share`, plan PR 11): a chain whose
 /// share is held up to its cap refuses the next append at once (`Overloaded`), before it
 /// writes anything; another tenant's chain, the default chain and a revocation of the same
-/// chain are written meanwhile. A share given back admits again, and a dropped share no
-/// longer limits its chain.
+/// chain are written meanwhile. A share given back admits again; a share whose tenant is no
+/// longer served is kept while it is held, and once dropped no longer limits its chain.
 pub fn a_chain_at_its_share_refuses_alone(f: &dyn Factory) {
     let db = f.open();
     let log = &*db.raw_log;
@@ -841,7 +841,13 @@ pub fn a_chain_at_its_share_refuses_alone(f: &dyn Factory) {
     log.chain_shares().set(&a, 1);
     log.chain_shares().set(&b, 1);
     let share = log.chain_shares().get(&a).unwrap();
-    let held = share.try_hold().unwrap();
+    let hold_a = || {
+        log.chain_shares()
+            .hold(&attenuo_audit::ChainRef::of(&a), false)
+            .unwrap()
+            .unwrap()
+    };
+    let held = hold_a();
     let refused = log.chain_append(&a, record(0), PLAIN);
     assert!(
         matches!(refused, Err(AuditError::Overloaded(m)) if m == attenuo_audit::SHARE_FULL),
@@ -859,7 +865,15 @@ pub fn a_chain_at_its_share_refuses_alone(f: &dyn Factory) {
     drop(held);
     assert_eq!(share.held(), 0, "{name}: every append gave its place back");
     log.chain_append(&a, record(4), PLAIN).unwrap();
-    let _again = share.try_hold().unwrap();
+    let again = hold_a();
+    // A tenant no longer served keeps its share while it is held, and stays held to it.
+    log.chain_shares().retain(&|t| t != &a);
+    assert!(
+        log.chain_shares().get(&a).is_some(),
+        "{name}: kept while held"
+    );
+    assert!(log.chain_append(&a, record(5), PLAIN).is_err(), "{name}");
+    drop(again);
     log.chain_shares().retain(&|t| t != &a);
     assert!(log.chain_shares().get(&a).is_none(), "{name}");
     log.chain_append(&a, record(5), PLAIN).unwrap();

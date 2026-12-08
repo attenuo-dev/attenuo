@@ -1072,9 +1072,85 @@ impl Writer for PostgresLeaseStore {
     }
 }
 
+/// The connections of the pool that the tenants other than the default hold (ADR-0039
+/// section 8). Each tenant may hold at most half the pool (at least 1), and all of them
+/// together at most the pool less one eighth of it (at least 1), so one tenant's flood leaves
+/// connections to the others, and all tenants' floods leave some to the default tenant and the
+/// platform's own work. A place is taken before a connection of the pool and refused at once
+/// when the bound is reached ([`crate::chain_share::CONNECTIONS_FULL`]), so a refused call
+/// holds nothing and waits for nothing; it is given back by a guard ([`ConnSlot`]) on every
+/// path. With a pool of one connection no room is kept.
+#[derive(Debug)]
+pub(crate) struct TenantConns {
+    /// The bound of one tenant.
+    each: usize,
+    /// The bound of all tenants together.
+    together: usize,
+    /// What each tenant holds, and the sum.
+    held: Mutex<(HashMap<String, usize>, usize)>,
+}
+
+impl TenantConns {
+    fn for_pool(pool_size: usize) -> Self {
+        let pool = pool_size.max(1);
+        let together = pool.saturating_sub((pool / 8).max(1)).max(1);
+        let each = (pool / 2).max(1).min(together);
+        Self {
+            each,
+            together,
+            held: Mutex::new((HashMap::new(), 0)),
+        }
+    }
+
+    fn take(&self, tenant: &TenantId) -> Result<ConnSlot<'_>, AuditError> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (by_tenant, sum) = &mut *held;
+        let mine = by_tenant.get(tenant.as_str()).copied().unwrap_or(0);
+        if mine >= self.each || *sum >= self.together {
+            return Err(AuditError::Overloaded(crate::chain_share::CONNECTIONS_FULL));
+        }
+        *by_tenant.entry(tenant.as_str().to_owned()).or_insert(0) += 1;
+        *sum += 1;
+        Ok(ConnSlot {
+            conns: self,
+            tenant: tenant.as_str().to_owned(),
+        })
+    }
+}
+
+/// One place among a tenant's connections ([`TenantConns`]), given back when dropped.
+pub(crate) struct ConnSlot<'a> {
+    conns: &'a TenantConns,
+    tenant: String,
+}
+
+impl Drop for ConnSlot<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .conns
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (by_tenant, sum) = &mut *held;
+        if let Some(n) = by_tenant.get_mut(&self.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                by_tenant.remove(&self.tenant);
+            }
+            *sum -= 1;
+        }
+    }
+}
+
 /// The lease store on Postgres (see the module docs).
 pub struct PostgresLeaseStore {
     pool: Pool<Connector>,
+    /// The connections each tenant other than the default holds, bounded so that no tenant,
+    /// and not all of them together, can hold the whole pool ([`TenantConns`]).
+    tenant_conns: TenantConns,
     schema: String,
     value_key: ValueKey,
     span_key: SpanKey,
@@ -1358,6 +1434,7 @@ impl PostgresLeaseStore {
             span_key: SpanKey::new(&key("span_key")?),
             user_key: UserKey::new(&key("user_key")?),
             schema: config.schema.clone(),
+            tenant_conns: TenantConns::for_pool(config.pool_size),
             pool,
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
@@ -1372,6 +1449,27 @@ impl PostgresLeaseStore {
 
     fn io_timeout(&self) -> Duration {
         self.pool.manager().config.io_timeout
+    }
+
+    /// A place among the connections of `scope`'s tenant, taken before a connection of the
+    /// pool: `None` for the default tenant and the scopes of no tenant, which the bound does
+    /// not limit.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Overloaded`] ([`crate::chain_share::CONNECTIONS_FULL`]) at once when the
+    /// tenant, or all tenants together, hold their bound: the call does not wait.
+    pub(crate) fn tenant_slot(&self, scope: Scope<'_>) -> Result<Option<ConnSlot<'_>>, AuditError> {
+        match scope {
+            Scope::Tenant(t) if !t.is_default() => self.tenant_conns.take(t).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The bound of connections one tenant other than the default may hold at once, and of
+    /// all of them together.
+    pub fn tenant_connection_bounds(&self) -> (usize, usize) {
+        (self.tenant_conns.each, self.tenant_conns.together)
     }
 
     /// `BEGIN` with the transaction's timeouts and the row-level security settings of `scope`,
@@ -1545,6 +1643,7 @@ impl PostgresLeaseStore {
         scope: Scope<'_>,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
     ) -> Result<R, AuditError> {
+        let _slot = self.tenant_slot(scope)?;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1677,6 +1776,7 @@ impl PostgresLeaseStore {
         scope: Scope<'_>,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
+        let _slot = self.tenant_slot(scope)?;
         let mut conn = self.pool.get()?;
         let deadline = Deadline::after(self.io_timeout());
         let mut tx = self.begin(
@@ -2321,6 +2421,36 @@ pub(crate) fn pooler_sign(e: &AuditError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the default pool of 16, one tenant holds at most 8 connections and all tenants
+    /// together 14, so two tenants at their bound still leave 2 to the default tenant; a place
+    /// refused holds nothing, and every place comes back when its guard goes.
+    #[test]
+    fn tenants_hold_at_most_their_bound_of_connections() {
+        let conns = TenantConns::for_pool(16);
+        assert_eq!((conns.each, conns.together), (8, 14));
+        let (a, b) = (
+            TenantId::parse("alpha").unwrap(),
+            TenantId::parse("beta").unwrap(),
+        );
+        let refused = |r: Result<ConnSlot<'_>, AuditError>| matches!(r, Err(AuditError::Overloaded(why)) if why == crate::chain_share::CONNECTIONS_FULL);
+        let mut held: Vec<_> = (0..8).map(|_| conns.take(&a).unwrap()).collect();
+        assert!(refused(conns.take(&a)), "one tenant at its bound");
+        held.extend((0..6).map(|_| conns.take(&b).unwrap()));
+        assert!(
+            refused(conns.take(&b)),
+            "all tenants at their bound together"
+        );
+        held.pop();
+        assert!(conns.take(&b).is_ok());
+        drop(held);
+        assert_eq!(conns.held.lock().unwrap().1, 0);
+        // A pool of one keeps no room; a pool of two lets each tenant hold one.
+        let one = TenantConns::for_pool(1);
+        assert_eq!((one.each, one.together), (1, 1));
+        let two = TenantConns::for_pool(2);
+        assert_eq!((two.each, two.together), (1, 1));
+    }
 
     #[test]
     fn schema_names_are_plain_identifiers() {

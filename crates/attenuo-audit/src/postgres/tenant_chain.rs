@@ -349,6 +349,18 @@ impl Inner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = &inner.store;
+        // The tenant's place among the store's connections first (`TenantConns`): a chain
+        // whose appends wait on its head hold at most the tenant's bound of the pool. A
+        // slack batch (a revocation, a narrowing reload) takes none, as it takes no share of
+        // the writer: it waits for a connection like any platform call.
+        let _slot = if slack {
+            None
+        } else {
+            match store.tenant_slot(crate::postgres::Scope::Tenant(tenant)) {
+                Ok(s) => s,
+                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
+            }
+        };
         let mut conn = match store.pool.get() {
             Ok(c) => c,
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
@@ -952,11 +964,11 @@ impl AuditChainsIn for PostgresAudit {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
         self.ensure_threads();
-        // The tenant's share of the writer, then the chain's turn at a connection: the
-        // appends of one chain wait here, holding no connection, so that one tenant's flood
-        // leaves the pool to the others (`crate::chain_share`). A revocation takes neither.
-        let held = self.inner.shares.hold(&chain, opts.slack)?;
-        let _turn = held.as_ref().map(|h| h.share().turn());
+        // The tenant's share of the writer (`crate::chain_share`); a revocation takes none.
+        // Its connection is then bounded by the tenant's place among the store's connections
+        // (`commit_tenant`), so the appends of one chain that wait on its head hold at most
+        // that bound of the pool.
+        let _held = self.inner.shares.hold(&chain, opts.slack)?;
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],

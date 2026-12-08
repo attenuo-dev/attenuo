@@ -3058,6 +3058,12 @@ impl SqliteAudit {
         self.inner.activity.pending.load(Ordering::Acquire)
     }
 
+    /// Appends in the writer's queue, not yet taken into a batch (tests).
+    #[cfg(test)]
+    pub(super) fn queued_appends(&self) -> usize {
+        self.inner.queued.load(Ordering::Acquire)
+    }
+
     /// [`AuditSink::append`] and [`AuditSink::append_synced`], on `chain`.
     pub(super) fn append_with(
         &self,

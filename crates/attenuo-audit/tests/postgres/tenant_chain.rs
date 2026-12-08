@@ -724,16 +724,18 @@ fn a_keyless_chain_does_not_make_the_signer_failing() {
 
 /// Plan PR 11 on Postgres ("A floods the writer: B's appends finish within one round"): A's
 /// head row is locked from outside, and more of A's appends than the pool has connections
-/// wait for it. They wait for the chain's turn in the process, holding no connection, so B's
-/// append takes a free one and is written at once. Without the turn, A's appends would hold
-/// every connection and B would wait for one until its checkout timed out.
+/// wait for it. With a pool of 4, a tenant may hold 2 connections: two of A's appends hold one
+/// each and wait for A's head, the others are refused at once (`CONNECTIONS_FULL`) holding
+/// nothing, and B's append and an append of the default chain take free connections and are
+/// written at once. Without the bound, A's appends would hold every connection and B would wait
+/// for one until its checkout timed out.
 #[test]
 fn a_flood_of_one_chain_leaves_the_pool_to_another() {
     let Some(schema) = ready("a_flood_of_one_chain_leaves_the_pool_to_another") else {
         return;
     };
     let mut config = schema.config.clone();
-    config.pool_size = 3;
+    config.pool_size = 4;
     config.checkout_timeout = std::time::Duration::from_secs(3);
     config.lock_timeout = std::time::Duration::from_secs(60);
     config.statement_timeout = std::time::Duration::from_secs(60);
@@ -760,22 +762,97 @@ fn a_flood_of_one_chain_leaves_the_pool_to_another() {
                 scope.spawn(move || log.chain_append(&a, record(n), PLAIN))
             })
             .collect();
+        // Two wait for A's head, each with a connection; the other four were refused.
         assert!(
-            crate::wait_blocked(&watcher, held.pid, 1, || appends
-                .iter()
-                .any(|h| h.is_finished())),
-            "an append of A waits for A's head"
+            crate::wait_blocked(&watcher, held.pid, 2, || false),
+            "two appends of A wait for A's head"
         );
-        crate::eventually(|| share.held() == flood || appends.iter().any(|h| h.is_finished()));
-        assert_eq!(share.held(), flood, "every append of A holds its share");
+        assert!(crate::eventually(|| share.held() == 2));
         let quiet = log.chain_append(&b, record(100), PLAIN);
         assert_eq!(quiet.expect("B's append is written while A's wait").seq, 1);
+        log.append(record(200))
+            .expect("the default chain's append is written while A's wait");
         held.finish();
-        for h in appends {
+        let outcomes: Vec<_> = appends.into_iter().map(|h| h.join().unwrap()).collect();
+        let refused = outcomes
+            .iter()
+            .filter(|r| {
+                matches!(r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL)
+            })
+            .count();
+        assert_eq!(refused, flood - 2, "{outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 2);
+    });
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 3);
+    assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
+/// A tenant's flood of change units (an issuance, a renewal or an approval writes its lease
+/// change and its record in one) holds at most the tenant's bound of the pool: with a pool of
+/// 4, two of A's units wait on A's head with a connection each, a third is refused at once
+/// (`CONNECTIONS_FULL`), and a unit of B and one of the default tenant still get a connection
+/// and commit. Once A's head is free both of A's units commit, and every place is given back.
+#[test]
+fn a_flood_of_one_tenants_units_leaves_the_pool_to_another() {
+    use attenuo_audit::RecordedChangesIn;
+    let Some(schema) = ready("a_flood_of_one_tenants_units_leaves_the_pool_to_another") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 4;
+    config.checkout_timeout = std::time::Duration::from_secs(3);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let (a, b) = (t("a-units"), t("b-units"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let unit_of = |tenant: &TenantId, n: usize| -> Result<(), AuditError> {
+        let unit = RecordedChangesIn::begin_change(&log, tenant);
+        unit.chain(vec![record(n)], PLAIN)?;
+        unit.commit().map_err(|f| f.error)
+    };
+    let (gate, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-units' FOR UPDATE".into(),
+            false,
+        );
+        let waiting: Vec<_> = (1..=2)
+            .map(|n| {
+                let (a, unit_of) = (a.clone(), &unit_of);
+                scope.spawn(move || unit_of(&a, n))
+            })
+            .collect();
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 2, || waiting
+                .iter()
+                .any(|h| h.is_finished())),
+            "two units of A wait for A's head"
+        );
+        let third = unit_of(&a, 3);
+        assert!(
+            matches!(third, Err(AuditError::Overloaded(why)) if why == attenuo_audit::CONNECTIONS_FULL),
+            "{third:?}"
+        );
+        unit_of(&b, 100).expect("B's unit commits while A's wait");
+        let unit = attenuo_audit::RecordedChanges::begin_change(&log);
+        unit.chain(vec![record(200)], PLAIN).unwrap();
+        unit.commit()
+            .map_err(|f| f.error)
+            .expect("the default tenant's unit commits while A's wait");
+        held.finish();
+        for h in waiting {
             h.join().unwrap().unwrap();
         }
     });
-    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 1 + flood as u64);
-    assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 3);
     assert!(log.chain_verify(&a).unwrap().ok);
+    // Every place was given back: A may hold two connections again.
+    unit_of(&a, 4).unwrap();
 }

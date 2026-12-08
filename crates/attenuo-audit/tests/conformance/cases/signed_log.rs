@@ -67,6 +67,10 @@ fn is_signer_error<T: std::fmt::Debug>(r: &Result<T, AuditError>) -> bool {
     matches!(r, Err(AuditError::Signer(_)))
 }
 
+fn is_tenant_share_error<T: std::fmt::Debug>(r: &Result<T, AuditError>) -> bool {
+    matches!(r, Err(AuditError::Overloaded(why)) if attenuo_audit::is_tenant_share(why))
+}
+
 /// Long after every record: nothing is too recent.
 pub(crate) fn now() -> OffsetDateTime {
     t0() + Duration::days(200)
@@ -268,9 +272,20 @@ pub fn a_batch_at_an_unsignable_boundary(f: &dyn Factory) {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    // An ordinary record is refused: by the signer, or, on a store that bounds a tenant's
+    // connections, for want of a place before it reaches the chain. A slack record takes no
+    // tenant share, so it is never refused for one.
     for (slack_record, r) in &results {
-        if !slack_record {
-            assert!(is_signer_error(r), "an ordinary record was written: {r:?}");
+        if *slack_record {
+            assert!(
+                !is_tenant_share_error(r),
+                "a slack record was held to a share: {r:?}"
+            );
+        } else {
+            assert!(
+                is_signer_error(r) || is_tenant_share_error(r),
+                "an ordinary record was written: {r:?}"
+            );
         }
     }
     let mut written: Vec<u64> = results

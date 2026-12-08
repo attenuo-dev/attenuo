@@ -474,3 +474,73 @@ fn a_flood_of_one_tenant_leaves_another_a_place_in_the_writer() {
     );
     assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
 }
+
+/// Two tenants at their shares together (ADR-0039 section 8; the room kept for the default
+/// chain): with a queue of 8, the tenants may hold 7 places together, so when A holds its
+/// share of 4 and B fills the rest (3), B's next append is refused at once, and an append of
+/// the default chain still finds a place in the queue. Without the total, A and B at their
+/// shares of 4 each fill the queue and the default chain's append is refused.
+#[test]
+fn two_tenants_at_their_shares_leave_the_default_chain_a_place() {
+    let gate = Arc::new(TakeGate::default());
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_append_limits(8, std::time::Duration::from_secs(60))
+            .with_take_gate(Arc::clone(&gate)),
+    );
+    log.never_inline();
+    let (a, b) = (t("a-noisy"), t("b-noisy"));
+    log.chain_shares().set(&a, 4);
+    log.chain_shares().set(&b, 4);
+    log.chain_shares().set_tenants_total(7);
+    let first = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || log.append(record(0)).unwrap())
+    };
+    gate.wait_taken();
+    let mut queued = Vec::new();
+    let mut refused = Vec::new();
+    for (tenant, n) in [(&a, 5), (&b, 5)] {
+        for i in 0..n {
+            let appender = Arc::clone(&log);
+            let tenant = tenant.clone();
+            let before = log.pending_appends();
+            let h =
+                std::thread::spawn(move || appender.chain_append(&tenant, record(10 + i), PLAIN));
+            while log.pending_appends() == before && !h.is_finished() {
+                std::thread::yield_now();
+            }
+            if h.is_finished() {
+                refused.push(h.join().unwrap());
+            } else {
+                queued.push(h);
+            }
+        }
+    }
+    assert_eq!(queued.len(), 7, "A's 4 and B's 3");
+    assert_eq!(refused.len(), 3, "A's fifth, B's fourth and fifth");
+    assert!(refused
+        .iter()
+        .all(|r| matches!(r, Err(AuditError::Overloaded(crate::SHARE_FULL)))));
+    assert_eq!(log.chain_shares().tenants_held(), 7);
+    let default = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || log.append(record(100)))
+    };
+    // The default chain's append is in the queue (the eighth place) or was refused.
+    while log.queued_appends() < 8 && !default.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(!default.is_finished(), "the default chain's append queued");
+    gate.release();
+    first.join().unwrap();
+    default
+        .join()
+        .unwrap()
+        .expect("the default chain's append finds a place");
+    for h in queued {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(log.chain_shares().tenants_held(), 0);
+}
