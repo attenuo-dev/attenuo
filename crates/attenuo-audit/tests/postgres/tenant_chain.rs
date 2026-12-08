@@ -721,3 +721,681 @@ fn a_keyless_chain_does_not_make_the_signer_failing() {
         "a keyless chain is no failure of the signer"
     );
 }
+
+/// A flood of one chain's appends holds one connection of the pool: one append at a time
+/// takes the chain's turn, a place among its tenant's connections and a connection, and waits
+/// on the chain's head; the others wait for the turn holding neither. So with a pool of 4,
+/// B's append and the default tenant's are written while A's head is held, and once it is
+/// free every one of A's appends is written, in turn.
+#[test]
+fn a_flood_of_one_chain_leaves_the_pool_to_another() {
+    let Some(schema) = ready("a_flood_of_one_chain_leaves_the_pool_to_another") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 4;
+    config.checkout_timeout = std::time::Duration::from_secs(3);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let (a, b) = (t("a-flood"), t("b-quiet"));
+    log.chain_shares().set(&a, 16);
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (gate, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    let flood = 6;
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-flood' FOR UPDATE".into(),
+            false,
+        );
+        let share = log.chain_shares().get(&a).unwrap();
+        let appends: Vec<_> = (1..=flood)
+            .map(|n| {
+                let (log, a) = (&log, a.clone());
+                scope.spawn(move || log.chain_append(&a, record(n), PLAIN))
+            })
+            .collect();
+        // One waits for A's head with a connection; the rest wait for the turn without one.
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || appends
+                .iter()
+                .any(|h| h.is_finished())),
+            "one append of A waits for A's head"
+        );
+        assert!(crate::eventually(|| share.held() == flood));
+        let quiet = log.chain_append(&b, record(100), PLAIN);
+        assert_eq!(quiet.expect("B's append is written while A's wait").seq, 1);
+        log.append(record(200))
+            .expect("the default chain's append is written while A's wait");
+        held.finish();
+        for h in appends {
+            h.join()
+                .unwrap()
+                .expect("each of A's appends is written in its turn");
+        }
+    });
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 1 + flood as u64);
+    assert_eq!(log.chain_shares().get(&a).unwrap().held(), 0);
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
+/// Twenty appends of one healthy tenant at once, with a pool of 16 (a bound of 8 for the
+/// tenant), are all written: they wait for the chain's turn, they are not refused.
+#[test]
+fn many_appends_of_one_tenant_at_once_all_go_through() {
+    let Some(schema) = ready("many_appends_of_one_tenant_at_once_all_go_through") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 16;
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-busy");
+    log.chain_shares().set(&a, 64);
+    let n = 20;
+    let barrier = std::sync::Barrier::new(n);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (log, a, barrier) = (&log, a.clone(), &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    log.chain_append(&a, record(i), PLAIN)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in &outcomes {
+        assert!(r.is_ok(), "{outcomes:?}");
+    }
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, n as u64);
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
+/// An append that holds the chain's turn and stalls on the chain's head (held elsewhere)
+/// past the lock timeout fails with `Overloaded` (the head's `55P03`), and the appends that
+/// wait for the turn fail with `Overloaded` at their deadline too: none hangs.
+#[test]
+fn a_stalled_turn_makes_its_waiters_fail_busy() {
+    let Some(schema) = ready("a_stalled_turn_makes_its_waiters_fail_busy") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 8;
+    config.lock_timeout = std::time::Duration::from_millis(300);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-stall");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let gate = schema.open(|_| {});
+    let started = std::time::Instant::now();
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-stall' FOR UPDATE".into(),
+            false,
+        );
+        let handles: Vec<_> = (1..=4)
+            .map(|n| {
+                let (log, a) = (&log, a.clone());
+                scope.spawn(move || log.chain_append(&a, record(n), PLAIN))
+            })
+            .collect();
+        let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        held.finish();
+        out
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "bounded: {:?}",
+        started.elapsed()
+    );
+    for r in &outcomes {
+        assert!(
+            matches!(r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CHAIN_BUSY),
+            "{outcomes:?}"
+        );
+    }
+    // Nothing is left held: the chain takes appends again.
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 2);
+}
+
+/// Two tenants flooding at once hold at most the tenants' total of the pool together: with a
+/// pool of 4 (2 for a tenant, 3 for the tenants together), two calls of A and one of B wait
+/// with a connection each (replay markers, on a lock of the markers' table: calls that take a
+/// place and no turn), the rest of both tenants' calls are refused (`CONNECTIONS_FULL`), and
+/// the default tenant's unit still gets the last connection and commits.
+#[test]
+fn two_tenants_flooding_leave_the_default_tenant_a_connection() {
+    use attenuo_audit::ReplayStore;
+    let Some(schema) = ready("two_tenants_flooding_leave_the_default_tenant_a_connection") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 4;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let store = log.store();
+    let (gate, watcher) = (
+        // Held while the calls open their connections.
+        schema.open(|c| c.idle_in_transaction_timeout = std::time::Duration::from_secs(60)),
+        schema.open(|_| {}),
+    );
+    let mark = |tenant: &str, i: usize| {
+        let key = format!("{tenant}-{i}");
+        store.use_all_once_for(&t(tenant), &[(&key, 1_800_000_060)], 1_800_000_000, 1000)
+    };
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "LOCK TABLE used_credentials IN ACCESS EXCLUSIVE MODE".into(),
+            false,
+        );
+        let mut waiting: Vec<_> = (0..2)
+            .map(|i| {
+                let mark = &mark;
+                scope.spawn(move || mark("a-two", i))
+            })
+            .collect();
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 2, || waiting
+                .iter()
+                .any(|h| h.is_finished())),
+            "two calls of A wait on the table"
+        );
+        let third = mark("a-two", 2);
+        assert!(
+            matches!(third, Err(AuditError::Overloaded(why)) if why == attenuo_audit::CONNECTIONS_FULL),
+            "A at its bound: {third:?}"
+        );
+        waiting.push({
+            let mark = &mark;
+            scope.spawn(move || mark("b-two", 0))
+        });
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 3, || waiting
+                .iter()
+                .any(|h| h.is_finished())),
+            "a call of B waits on the table"
+        );
+        let second = mark("b-two", 1);
+        assert!(
+            matches!(second, Err(AuditError::Overloaded(why)) if why == attenuo_audit::CONNECTIONS_FULL),
+            "the tenants together hold their total: {second:?}"
+        );
+        let unit = attenuo_audit::RecordedChanges::begin_change(&log);
+        unit.chain(vec![record(200)], PLAIN).unwrap();
+        unit.commit()
+            .map_err(|f| f.error)
+            .expect("the default tenant's unit gets the connection left");
+        held.finish();
+        for h in waiting {
+            h.join().unwrap().unwrap();
+        }
+    });
+}
+
+/// A tenant at its bound of connections: its replay markers and an admin retention call made
+/// for it (a request's thread) wait for a place among its connections like its other calls
+/// and are refused (`CONNECTIONS_FULL`); they never use a background job's connection. The
+/// background work on its chain (the signer, a delivery the sink records) runs on its kind's
+/// own connection, and the default tenant's markers are not held back. With a pool of 3 (one
+/// connection for a tenant), one append of A waits on A's head holding A's place.
+#[test]
+fn a_tenant_at_its_bound_waits_for_its_markers_and_leaves_its_jobs_a_connection() {
+    use attenuo_audit::ReplayStore;
+    let Some(schema) = ready("a_tenant_at_its_bound_waits_for_its_markers_and_leaves_its_jobs")
+    else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 3;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-bound");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let store = log.store();
+    assert_eq!(store.tenant_connection_bounds(), (1, 2));
+    let now = 1_800_000_000;
+    fn full<T>(r: &Result<T, AuditError>) -> bool {
+        matches!(r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL)
+    }
+    let (gate, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-bound' FOR UPDATE".into(),
+            false,
+        );
+        let waiting = {
+            let (log, a) = (&log, a.clone());
+            scope.spawn(move || log.chain_append(&a, record(1), PLAIN))
+        };
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || waiting.is_finished()),
+            "an append of A waits for A's head"
+        );
+        let marked = store.use_all_once_for(&a, &[("a-key", now + 60)], now, 100);
+        assert!(full(&marked), "A's markers wait for A's place: {marked:?}");
+        let read = store.is_used_for(&a, "a-key", now);
+        assert!(full(&read), "A's marker reads wait for A's place: {read:?}");
+        let admin = log.chain_retention(&a).unwrap().newest_anchor();
+        assert!(
+            full(&admin),
+            "an admin retention call for A takes A's place, not a job's connection: {admin:?}"
+        );
+        assert_eq!(
+            store
+                .use_all_once_for(
+                    &TenantId::default_tenant(),
+                    &[("d-key", now + 60)],
+                    now,
+                    100
+                )
+                .unwrap(),
+            attenuo_audit::ReplayOutcome::Recorded,
+            "the default tenant takes no tenant's place"
+        );
+        attenuo_audit::BackgroundJob::Delivery
+            .run(|| log.chain_retention(&a).unwrap().newest_anchor())
+            .expect("the sink's record for A runs on the delivery connection");
+        attenuo_audit::FenceScope::Background
+            .run(|| log.chain_head(&a))
+            .expect("the signer's read of A runs on the signer's connection");
+        held.finish();
+        assert_eq!(waiting.join().unwrap().unwrap().seq, 2);
+    });
+}
+
+/// Two tenants flooding while every kind of background job holds its connection still leave
+/// the default tenant a connection, on a small pool and on the default pool of 16: the
+/// tenants' calls (replay markers here, each waiting on a lock of the markers' table with a
+/// connection) take at most what the tenants and the jobs may hold together, the pool less
+/// one (without jobs, the tenants' total), and the rest are refused (`CONNECTIONS_FULL`).
+#[test]
+fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection() {
+    use attenuo_audit::ReplayStore;
+    let Some(schema) = ready("two_tenants_flooding_beside_every_job_leave_the_default") else {
+        return;
+    };
+    // (pool, whether the jobs run, the job connections that fit, the tenants' calls that get a
+    // connection). Without jobs, the tenants together hold at most their total (14 of 16).
+    for (pool, run_jobs, jobs, tenants) in [(4, true, 2, 1), (16, true, 2, 13), (16, false, 0, 14)]
+    {
+        let mut config = schema.config.clone();
+        config.pool_size = pool;
+        config.checkout_timeout = std::time::Duration::from_secs(2);
+        config.lock_timeout = std::time::Duration::from_secs(60);
+        config.statement_timeout = std::time::Duration::from_secs(60);
+        config.io_timeout = std::time::Duration::from_secs(60);
+        let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+            .unwrap()
+            .with_drain_interval(std::time::Duration::from_secs(3600));
+        let store = log.store();
+        let held_jobs = if run_jobs {
+            store.hold_job_connections()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(held_jobs.len(), jobs, "pool {pool}: the jobs that fit");
+        // The connections the flood opens may take a while: the lock stays held meanwhile.
+        let gate =
+            schema.open(|c| c.idle_in_transaction_timeout = std::time::Duration::from_secs(60));
+        std::thread::scope(|scope| {
+            let held = crate::hold(
+                scope,
+                &gate,
+                "LOCK TABLE used_credentials IN ACCESS EXCLUSIVE MODE".into(),
+                false,
+            );
+            let calls: Vec<_> = ["a-flood", "b-flood"]
+                .into_iter()
+                .flat_map(|name| {
+                    (0..pool).map(move |i| (t(name), format!("{name}-{pool}-{jobs}-{i}")))
+                })
+                .map(|(tenant, key)| {
+                    scope.spawn(move || {
+                        store.use_all_once_for(
+                            &tenant,
+                            &[(&key, 1_800_000_060)],
+                            1_800_000_000,
+                            1000,
+                        )
+                    })
+                })
+                .collect();
+            // The calls past the bound are refused within the short wait; then every call
+            // left holds a place and a connection, waiting on the table (none can finish while
+            // it is locked).
+            let refused = calls.len() - tenants;
+            assert!(
+                crate::eventually(|| calls.iter().filter(|h| h.is_finished()).count() >= refused),
+                "pool {pool}: the calls past the bound are answered"
+            );
+            assert_eq!(
+                calls.iter().filter(|h| h.is_finished()).count(),
+                refused,
+                "pool {pool}: {tenants} calls hold a connection"
+            );
+            log.append(record(500))
+                .expect("the default tenant gets the connection left");
+            held.finish();
+            let outcomes: Vec<_> = calls.into_iter().map(|h| h.join().unwrap()).collect();
+            let ok = outcomes.iter().filter(|r| r.is_ok()).count();
+            let full = outcomes
+                .iter()
+                .filter(|r| matches!(r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL))
+                .count();
+            assert_eq!((ok, full), (tenants, refused), "pool {pool}: {outcomes:?}");
+        });
+        drop(held_jobs);
+    }
+}
+
+/// A lock timeout on the fence's epoch row (a takeover holding it) is a fault of the store,
+/// not a busy chain: the append fails with the database's error, never with `CHAIN_BUSY`,
+/// while a lock timeout on the chain's head is `CHAIN_BUSY`
+/// (`a_stalled_turn_makes_its_waiters_fail_busy`).
+#[test]
+fn a_fence_lock_timeout_is_not_a_busy_chain() {
+    let Some(schema) = ready("a_fence_lock_timeout_is_not_a_busy_chain") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.lock_timeout = std::time::Duration::from_millis(300);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-fence");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let gate = schema.open(|_| {});
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE".into(),
+            false,
+        );
+        let r = log.chain_append(&a, record(1), PLAIN);
+        assert!(
+            matches!(&r, Err(e) if !matches!(e, AuditError::Overloaded(_))),
+            "{r:?}"
+        );
+        held.finish();
+    });
+    assert_eq!(log.chain_append(&a, record(2), PLAIN).unwrap().seq, 2);
+}
+
+/// A slack batch (a revocation, a narrowing reload) takes neither the chain's turn nor a
+/// place among the tenant's connections: with the tenant's one place held by a call waiting
+/// on a lock (a pool of 2), its slack append still commits, while an ordinary append waits for the
+/// place and is refused.
+#[test]
+fn a_slack_append_needs_no_place_of_its_tenant() {
+    use attenuo_audit::ReplayStore;
+    let Some(schema) = ready("a_slack_append_needs_no_place_of_its_tenant") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 2;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-slack");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (gate, watcher) = (
+        // Held while the calls open their connections.
+        schema.open(|c| c.idle_in_transaction_timeout = std::time::Duration::from_secs(60)),
+        schema.open(|_| {}),
+    );
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "LOCK TABLE used_credentials IN ACCESS EXCLUSIVE MODE".into(),
+            false,
+        );
+        // A's markers wait on the table, on A's one place.
+        let marking = {
+            let (store, a) = (log.store(), a.clone());
+            scope.spawn(move || {
+                store.use_all_once_for(&a, &[("k", 1_800_000_060)], 1_800_000_000, 100)
+            })
+        };
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || marking.is_finished()),
+            "A's markers wait on the table"
+        );
+        let plain = log.chain_append(&a, record(1), PLAIN);
+        assert!(
+            matches!(plain, Err(AuditError::Overloaded(why)) if why == attenuo_audit::CONNECTIONS_FULL),
+            "{plain:?}"
+        );
+        let slack = ChainOptions {
+            slack: true,
+            ..PLAIN
+        };
+        assert_eq!(log.chain_append(&a, record(2), slack).unwrap().seq, 2);
+        // A change unit of A takes A's place like any call made for a request.
+        let unit = attenuo_audit::RecordedChangesIn::begin_change(&log, &a);
+        let chained = unit.chain(vec![record(3)], PLAIN);
+        assert!(
+            matches!(&chained, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL),
+            "{chained:?}"
+        );
+        drop(unit);
+        held.finish();
+        marking.join().unwrap().unwrap();
+    });
+}
+
+/// A change unit holds a place among its tenant's connections from its first write to its
+/// end: with a bound of one connection (a pool of 2), A's other calls are refused while A's
+/// unit is open, and go through once it ends.
+#[test]
+fn a_change_unit_holds_its_tenants_place() {
+    use attenuo_audit::{RecordedChangesIn, ReplayStore};
+    let Some(schema) = ready("a_change_unit_holds_its_tenants_place") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 2;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-unit-place");
+    let store = log.store();
+    let unit = RecordedChangesIn::begin_change(&log, &a);
+    let issued = attenuo_audit::IssuedLease::new(
+        attenuo_core::LeaseId::new("lease-1"),
+        None,
+        crate::audit::now(),
+        "b",
+        "https://idp.example",
+        "alice",
+    );
+    unit.register_issued(&issued).unwrap();
+    let marked = store.use_all_once_for(&a, &[("k1", 1_800_000_060)], 1_800_000_000, 100);
+    assert!(
+        matches!(&marked, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CONNECTIONS_FULL),
+        "{marked:?}"
+    );
+    unit.commit().map_err(|f| f.error).unwrap();
+    store
+        .use_all_once_for(&a, &[("k2", 1_800_000_060)], 1_800_000_000, 100)
+        .expect("the place came back");
+}
+
+/// A unit's commit whose outcome is open is looked up under the place the unit holds, never
+/// a second one: with a bound of one connection for the tenant (a pool of 2), the lookup still
+/// runs and finds the record (`found: true`), rather than being refused and leaving the outcome
+/// unknown.
+#[test]
+fn an_open_commit_is_looked_up_under_the_place_held() {
+    use attenuo_audit::RecordedChangesIn;
+    let Some(schema) = ready("an_open_commit_is_looked_up_under_the_place_held") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 2;
+    config.checkout_timeout = std::time::Duration::from_secs(2);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-open");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.fail_next_commit(attenuo_audit::postgres::CommitFault::ErrorAfterCommit, true);
+    let unit = RecordedChangesIn::begin_change(&log, &a);
+    unit.chain(vec![record(1)], PLAIN).unwrap();
+    let err = unit.commit().map_err(|f| f.error).unwrap_err();
+    assert!(
+        matches!(err, AuditError::OutcomeUnknown { found: true }),
+        "{err:?}"
+    );
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 2);
+}
+
+/// A change unit gives its chain's turn back as soon as its transaction ends: while its commit
+/// still looks up an outcome left open, the next append of the chain goes ahead.
+#[test]
+fn a_unit_gives_its_turn_back_when_its_transaction_ends() {
+    use attenuo_audit::RecordedChangesIn;
+    let Some(schema) = ready("a_unit_gives_its_turn_back_when_its_transaction_ends") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.lock_timeout = std::time::Duration::from_secs(2);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-gives");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (in_lookup, wait_lookup) = std::sync::mpsc::channel::<()>();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    log.fail_next_commit(attenuo_audit::postgres::CommitFault::ErrorAfterCommit, true);
+    log.before_next_lookup(move || {
+        in_lookup.send(()).unwrap();
+        let _ = wait_go.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    std::thread::scope(|scope| {
+        let unit = {
+            let (log, a) = (&log, a.clone());
+            scope.spawn(move || {
+                let unit = RecordedChangesIn::begin_change(log, &a);
+                unit.chain(vec![record(1)], PLAIN)?;
+                unit.commit().map_err(|f| f.error)
+            })
+        };
+        wait_lookup
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the unit's commit looks up its outcome");
+        let next = log.chain_append(&a, record(2), PLAIN);
+        go.send(()).unwrap();
+        assert_eq!(next.unwrap().seq, 3, "the turn was given back");
+        let done = unit.join().unwrap();
+        assert!(
+            matches!(done, Err(AuditError::OutcomeUnknown { found: true })),
+            "{done:?}"
+        );
+    });
+}
+
+/// A tenant's flood of change units (an issuance, a renewal or an approval writes its lease
+/// change and its record in one) holds one connection of the pool: each unit takes the chain's
+/// turn before its place and connection, so with a pool of 4 one of A's units waits on A's
+/// head with a connection, the two others wait for the turn holding none, and a unit of B and
+/// one of the default tenant still commit. Once A's head is free all of A's units commit in
+/// turn, and every place is given back.
+#[test]
+fn a_flood_of_one_tenants_units_leaves_the_pool_to_another() {
+    use attenuo_audit::RecordedChangesIn;
+    let Some(schema) = ready("a_flood_of_one_tenants_units_leaves_the_pool_to_another") else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 4;
+    config.checkout_timeout = std::time::Duration::from_secs(3);
+    config.lock_timeout = std::time::Duration::from_secs(60);
+    config.statement_timeout = std::time::Duration::from_secs(60);
+    config.io_timeout = std::time::Duration::from_secs(60);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let (a, b) = (t("a-units"), t("b-units"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let unit_of = |tenant: &TenantId, n: usize| -> Result<(), AuditError> {
+        let unit = RecordedChangesIn::begin_change(&log, tenant);
+        unit.chain(vec![record(n)], PLAIN)?;
+        unit.commit().map_err(|f| f.error)
+    };
+    let (gate, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-units' FOR UPDATE".into(),
+            false,
+        );
+        let waiting: Vec<_> = (1..=3)
+            .map(|n| {
+                let (a, unit_of) = (a.clone(), &unit_of);
+                scope.spawn(move || unit_of(&a, n))
+            })
+            .collect();
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || waiting
+                .iter()
+                .any(|h| h.is_finished())),
+            "one unit of A waits for A's head"
+        );
+        assert!(
+            crate::eventually(|| log.chain_turn_waiters(&a) == 2),
+            "the two others wait for the chain's turn"
+        );
+        unit_of(&b, 100).expect("B's unit commits while A's wait");
+        let unit = attenuo_audit::RecordedChanges::begin_change(&log);
+        unit.chain(vec![record(200)], PLAIN).unwrap();
+        unit.commit()
+            .map_err(|f| f.error)
+            .expect("the default tenant's unit commits while A's wait");
+        assert_eq!(
+            watcher.blocked_by(held.pid).unwrap(),
+            1,
+            "A's flood holds one connection"
+        );
+        held.finish();
+        for h in waiting {
+            h.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 4);
+    assert!(log.chain_verify(&a).unwrap().ok);
+    // Every place and the turn were given back.
+    unit_of(&a, 4).unwrap();
+}

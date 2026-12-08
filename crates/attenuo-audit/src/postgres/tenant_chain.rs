@@ -344,11 +344,34 @@ impl Inner {
     ) -> Committed {
         let inner = self;
         let chain_trust = inner.trust_of(tenant);
+        let store = &inner.store;
+        // The chain's turn first (as a change unit takes it), then the prune gate, then the
+        // tenant's place among the store's connections (`TenantConns`), then a connection:
+        // one append or unit of a chain at a time holds a place and a connection and waits on
+        // the chain's head; the others wait for the turn holding none of them, at most the
+        // store's lock timeout. A slack batch (a revocation, a narrowing reload) takes no turn
+        // and no place, as it takes no share of the writer: it waits for a connection like
+        // any platform call.
+        let turn = if slack {
+            None
+        } else {
+            match inner.turns.take(tenant.as_str(), store.lock_timeout()) {
+                Ok(t) => Some(t),
+                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
+            }
+        };
         let _gate = inner
             .gate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store = &inner.store;
+        let (_turn, slot) = if slack {
+            (None, None)
+        } else {
+            match store.tenant_slot(crate::postgres::Scope::Tenant(tenant)) {
+                Ok(s) => (turn, s),
+                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
+            }
+        };
         let mut conn = match store.pool.get() {
             Ok(c) => c,
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
@@ -370,6 +393,12 @@ impl Inner {
                 let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
                     CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
                 };
+                // The lock of the chain's head not granted in time (held by another node, or
+                // by a slack batch) is the chain being busy: `Overloaded`, a 503. Any other
+                // lock timeout (the fence's epoch row, during a takeover) stays a store fault.
+                let busy = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                    not(super::busy_if_lock_timeout(e), r)
+                };
                 store
                     .fence(&mut tx, true)
                     .and_then(|_| tx.batch("SET LOCAL synchronous_commit = on"))
@@ -382,7 +411,7 @@ impl Inner {
                         &mut records,
                     ));
                 };
-                let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
+                let head = ctx.head_link().map_err(|e| busy(e, &mut records))?;
                 inner
                     .signer
                     .check_head_chain(tenant, (head.0, &head.1))
@@ -448,7 +477,8 @@ impl Inner {
             .cloned()
             .into_iter()
             .collect();
-        let found = self.lookup_tenant(tenant, &last);
+        // Under the place this append holds (its connection is dropped): never a second one.
+        let found = self.lookup_tenant(tenant, &last, slot.as_ref());
         let mut outcome = chain_engine::settle_commit(&last, left_open, found);
         if appended.entries.is_empty() {
             if let chain_engine::Outcome::Committed { ours } = &mut outcome {
@@ -538,6 +568,7 @@ impl Inner {
         &self,
         tenant: &TenantId,
         entries: &[AuditEntry],
+        held: Option<&super::ConnSlot<'_>>,
     ) -> Result<Option<(u64, String)>, AuditError> {
         let Some(first) = entries.first() else {
             return Ok(None);
@@ -545,7 +576,7 @@ impl Inner {
         let id = first.record.id.to_string();
         let seq = big(first.seq, "seq")?;
         let t = tenant.as_str();
-        self.store.tenant_snapshot(tenant, |tx| {
+        self.store.tenant_snapshot_under(tenant, held, |tx| {
             tx.query_opt(
                 "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = $1 AND record_id = $2 \
                  ORDER BY seq = $3 DESC, seq LIMIT 1",
@@ -952,6 +983,11 @@ impl AuditChainsIn for PostgresAudit {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
         self.ensure_threads();
+        // The tenant's share of the writer (`crate::chain_share`); a revocation takes none.
+        // Its connection is then bounded by the tenant's place among the store's connections
+        // (`commit_tenant`), so the appends of one chain that wait on its head hold at most
+        // that bound of the pool.
+        let _held = self.inner.shares.hold(&chain, opts.slack)?;
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],
@@ -961,6 +997,10 @@ impl AuditChainsIn for PostgresAudit {
         );
         out.pop()
             .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()))
+    }
+
+    fn chain_shares(&self) -> &crate::chain_share::ChainShares {
+        &self.inner.shares
     }
 
     fn chain_head(&self, tenant: &TenantId) -> Result<Option<AuditEntry>, AuditError> {

@@ -585,6 +585,12 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
             limits.max_policy_bytes,
             platform.max_policy_bytes,
         )?,
+        // A share the tenant lowers is set, as one `[tenancy]` sets for every tenant.
+        explicit: crate::config::ExplicitShares {
+            max_in_flight: platform.explicit.max_in_flight || limits.max_in_flight.is_some(),
+            replay_capacity: platform.explicit.replay_capacity || limits.replay_capacity.is_some(),
+            audit_queue_max: platform.explicit.audit_queue_max || limits.audit_queue_max.is_some(),
+        },
     })
 }
 

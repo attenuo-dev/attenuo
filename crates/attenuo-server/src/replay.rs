@@ -29,11 +29,38 @@
 //! be replayed. Filling it takes [`DEFAULT_REPLAY_CAPACITY`] live credentials from
 //! authenticated agents.
 //!
+//! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). The key of a
+//! marker is global: a credential is used once anywhere. With tenancy on, each tenant other
+//! than the default also has a share of the capacity (`[tenancy] replay_capacity`): the live
+//! markers it recorded are counted here, in memory, and one more that would take it past its
+//! share (by default an even part of the tenants' total, `TenantCaps::in_force`), or take
+//! the tenants together past what they may use together
+//! ([`crate::config::tenants_total`]: the capacity less a reserve of one eighth), is refused
+//! `replay_cache_full` before the store is written, so the reserve stays for the default
+//! tenant however many tenants are at their shares. Before that refusal the store is asked,
+//! read only, whether the credential is already recorded: a replay at a full share is still
+//! answered as a replay. A place is taken before the store's write and given back by a guard
+//! when the write does not record it (a replay, a full store, a fault, a panic), so the count
+//! never stays held and never goes below zero. It falls as the markers expire. A tenant
+//! removed or disabled keeps its count until its markers have expired, so a tenant served
+//! again within that time cannot record a second share; then its count is dropped. A request
+//! still in flight for a tenant no longer served adds nothing to that count. The default
+//! tenant has no share: it draws on the whole capacity as before.
+//!
+//! The count is per process, and starts empty: `used_credentials` does not record the tenant
+//! of a marker, so the markers a tenant recorded before a restart count against the whole
+//! capacity only, until they expire, and after a restart a tenant can record up to its share
+//! again on top of them. The tenants' total still holds, so the reserve is kept for new
+//! markers, but not for the old ones. Counting them would need a tenant column, which this
+//! release does not have.
+//!
 //! DPoP proofs have their own cache in memory (`crate::dpop`), not this one: see there.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use attenuo_audit::{ReplayOutcome, ReplayStore};
+use attenuo_core::TenantId;
 use axum::http::StatusCode;
 use time::OffsetDateTime;
 
@@ -85,14 +112,294 @@ impl From<ReplayRefusal> for ApiError {
 pub struct ReplayCache {
     store: Arc<dyn ReplayStore>,
     capacity: usize,
+    /// The live markers all tenants other than the default may hold together
+    /// ([`crate::config::tenants_total`] of the capacity), so tenants at their shares leave
+    /// the rest to the default tenant.
+    tenants_total: usize,
+    /// The share of each tenant other than the default, by name (see the module docs): the
+    /// tenants served now, and those no longer served whose markers have not all expired.
+    shares: Mutex<BTreeMap<String, Share>>,
+    /// Where a refusal for a share is counted.
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+    /// Whether a tenant is served now ([`ReplayCache::watch_served`]): a served tenant whose
+    /// share is not set yet gets one of a default size. Unset, none is made.
+    served: std::sync::OnceLock<crate::tenant::ServedCheck>,
+    /// The cap of the share a served tenant with none gets ([`ReplayCache::set_default_share`]);
+    /// 0 until the platform sets it.
+    default_share: std::sync::atomic::AtomicUsize,
+}
+
+/// One tenant's share of the markers.
+#[derive(Debug)]
+struct Share {
+    /// The most live markers the tenant may hold.
+    cap: usize,
+    /// Whether the tenant is served now; a share no longer served is dropped once empty.
+    served: bool,
+    /// The live markers it holds (and places taken for writes in progress), by expiry.
+    by_expiry: BTreeMap<i64, usize>,
+    /// The sum of `by_expiry`.
+    held: usize,
+}
+
+impl Share {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            served: true,
+            by_expiry: BTreeMap::new(),
+            held: 0,
+        }
+    }
+
+    /// Forget the markers that expired at or before `now`: the store would let their keys be
+    /// used again.
+    fn expire(&mut self, now: i64) {
+        let live = self.by_expiry.split_off(&now.saturating_add(1));
+        let gone: usize = self.by_expiry.values().sum();
+        self.by_expiry = live;
+        self.held = self.held.saturating_sub(gone);
+    }
+
+    /// Give back one place taken for a marker expiring at `exp`, if it is still counted.
+    fn give_back(&mut self, exp: i64) {
+        if let Some(n) = self.by_expiry.get_mut(&exp) {
+            *n -= 1;
+            self.held -= 1;
+            if *n == 0 {
+                self.by_expiry.remove(&exp);
+            }
+        }
+    }
+}
+
+/// The places a write took in a tenant's share; given back when dropped unless the write
+/// recorded its markers.
+struct Taken<'a> {
+    cache: &'a ReplayCache,
+    tenant: &'a str,
+    expiries: Vec<i64>,
+    recorded: bool,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if self.recorded {
+            return;
+        }
+        let mut shares = self.cache.lock_shares();
+        // A share dropped meanwhile has nothing to give back to.
+        if let Some(share) = shares.get_mut(self.tenant) {
+            for exp in &self.expiries {
+                share.give_back(*exp);
+            }
+        }
+    }
+}
+
+/// Whether `e` is a tenant's share of the store refusing a call (a flood of that tenant),
+/// not a fault of the store.
+fn is_share_refusal(e: &attenuo_audit::AuditError) -> bool {
+    matches!(e, attenuo_audit::AuditError::Overloaded(why) if attenuo_audit::is_tenant_share(why))
 }
 
 impl ReplayCache {
     pub fn new(store: Arc<dyn ReplayStore>, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             store,
-            capacity: capacity.max(1),
+            capacity,
+            tenants_total: usize::try_from(crate::config::tenants_total(capacity as u64))
+                .unwrap_or(usize::MAX),
+            shares: Mutex::new(BTreeMap::new()),
+            metrics: None,
+            served: std::sync::OnceLock::new(),
+            default_share: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Set the cap of the share a tenant served before its own share is set gets: the default
+    /// share in force for one more tenant than those served now
+    /// ([`crate::config::TenantCaps::in_force`]).
+    pub(crate) fn set_default_share(&self, cap: u64) {
+        self.default_share.store(
+            usize::try_from(cap).unwrap_or(usize::MAX).max(1),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Ask `served` whether a tenant is served, so one served before its share was set (a
+    /// tenants reload between its swap and its call to `serve_shares`) is held to a default
+    /// share, never to none. Set once, when the server's state is made.
+    pub(crate) fn watch_served(&self, served: crate::tenant::ServedCheck) {
+        let _ = self.served.set(served);
+    }
+
+    /// Tests: the cap of the share a tenant served before its own share is set gets.
+    #[cfg(test)]
+    pub(crate) fn default_share(&self) -> usize {
+        self.default_share
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Count the refusals for a tenant's share in `metrics`.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn lock_shares(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Share>> {
+        self.shares.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put in force the shares of `served`, each tenant other than the default the registry
+    /// serves now with its `replay_capacity`: a tenant served before keeps its count with the
+    /// new cap. A tenant no longer served keeps its share, not served, until its markers have
+    /// expired at `now` or later (see the module docs); one with none left is dropped. Never
+    /// called by a request.
+    pub(crate) fn serve_shares(&self, served: &[(String, usize)], now: OffsetDateTime) {
+        let now = now.unix_timestamp();
+        let mut shares = self.lock_shares();
+        for share in shares.values_mut() {
+            share.served = false;
+        }
+        for (name, cap) in served {
+            let share = shares
+                .entry(name.clone())
+                .or_insert_with(|| Share::new(*cap));
+            share.cap = (*cap).max(1);
+            share.served = true;
+        }
+        Self::drop_spent(&mut shares, now);
+    }
+
+    /// Drop each share no longer served whose markers have all expired at `now`.
+    fn drop_spent(shares: &mut BTreeMap<String, Share>, now: i64) {
+        shares.retain(|_, s| {
+            if !s.served {
+                s.expire(now);
+            }
+            s.served || s.held > 0
+        });
+    }
+
+    /// Take places in `tenant`'s share for `keys` at `now`, when the tenant has a share.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayRefusal::Full`] when the tenant's share, or the tenants' total, has no room
+    /// for `keys`; [`ReplayRefusal::Replayed`] instead when one of `keys` is already used, so
+    /// a replay is answered as a replay whatever the share holds (a read of the store, made
+    /// only then); [`ReplayRefusal::Unavailable`] when that read fails.
+    fn take<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        keys: &[(&str, i64)],
+        now: i64,
+    ) -> Result<Option<Taken<'a>>, ReplayRefusal> {
+        if tenant.is_default() {
+            return Ok(None);
+        }
+        let mut shares = self.lock_shares();
+        Self::drop_spent(&mut shares, now);
+        let served_now = || {
+            self.served
+                .get()
+                .is_some_and(|served| served(tenant.as_str()))
+        };
+        match shares.get_mut(tenant.as_str()) {
+            // A tenant removed while requests still ran and served again before its share is
+            // set: the share kept, with its count and its cap, is its share again.
+            Some(share) if !share.served && served_now() => share.served = true,
+            Some(_) => {}
+            None if served_now() => {
+                let cap = match self
+                    .default_share
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    0 => {
+                        let others = shares.values().filter(|s| s.served).count();
+                        let total = self.tenants_total as u64;
+                        usize::try_from(crate::config::share_part(false, total, total, others + 1))
+                            .unwrap_or(usize::MAX)
+                    }
+                    cap => cap,
+                };
+                shares.insert(tenant.as_str().to_owned(), Share::new(cap));
+            }
+            None => {}
+        }
+        if !shares.get(tenant.as_str()).is_some_and(|s| s.served) {
+            // A tenant no longer served (a request still in flight when a reload removed or
+            // disabled it) adds nothing to its kept count, so the count never outlives its
+            // markers.
+            return Ok(None);
+        }
+        let mut together = 0usize;
+        for share in shares.values_mut() {
+            share.expire(now);
+            together = together.saturating_add(share.held);
+        }
+        let share = shares
+            .get_mut(tenant.as_str())
+            .expect("checked above under the same lock");
+        let own_full = share.held.saturating_add(keys.len()) > share.cap;
+        let total_full = together.saturating_add(keys.len()) > self.tenants_total;
+        if own_full || total_full {
+            let cap = share.cap;
+            drop(shares);
+            // A credential used before is a replay, whatever the share holds.
+            for (key, _) in keys {
+                let at =
+                    OffsetDateTime::from_unix_timestamp(now).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                if self.is_used(tenant, key, at)? {
+                    return Err(ReplayRefusal::Replayed);
+                }
+            }
+            tracing::warn!(
+                tenant = %tenant,
+                share = cap,
+                tenants_total = self.tenants_total,
+                own_share_full = own_full,
+                "the tenant holds its share of replay markers, or the tenants together hold \
+                 theirs; refusing its credential"
+            );
+            if let Some(m) = &self.metrics {
+                m.tenant_replay_full(tenant.as_str());
+            }
+            return Err(ReplayRefusal::Full);
+        }
+        let expiries: Vec<i64> = keys.iter().map(|(_, exp)| *exp).collect();
+        for exp in &expiries {
+            *share.by_expiry.entry(*exp).or_insert(0) += 1;
+            share.held += 1;
+        }
+        Ok(Some(Taken {
+            cache: self,
+            tenant: tenant.as_str(),
+            expiries,
+            recorded: false,
+        }))
+    }
+
+    /// The live markers counted in `tenant`'s share at `now`; `None` when it has none.
+    #[cfg(test)]
+    pub(crate) fn share_held(&self, tenant: &str, now: OffsetDateTime) -> Option<usize> {
+        let mut shares = self.lock_shares();
+        let share = shares.get_mut(tenant)?;
+        share.expire(now.unix_timestamp());
+        Some(share.held)
+    }
+
+    /// The live markers all tenants other than the default may hold together.
+    pub(crate) fn tenants_total(&self) -> usize {
+        self.tenants_total
+    }
+
+    /// The tenants that have a share.
+    #[cfg(test)]
+    pub(crate) fn tenants_with_shares(&self) -> Vec<String> {
+        self.lock_shares().keys().cloned().collect()
     }
 
     /// Record `key` as used until `expires_at`. Fails if it was already used and has not
@@ -106,27 +413,47 @@ impl ReplayCache {
     /// [`ReplayRefusal::Replayed`], and `?` sends any other as its [`ApiError`].
     pub fn use_once(
         &self,
+        tenant: &TenantId,
         key: &str,
         expires_at: i64,
         now: OffsetDateTime,
     ) -> Result<(), ReplayRefusal> {
-        self.use_all_once(&[(key, expires_at)], now)
+        self.use_all_once(tenant, &[(key, expires_at)], now)
     }
 
     /// [`ReplayCache::use_once`] for several keys at once: either every key is recorded, or
     /// none is (so a request refused for one credential does not use up the others).
+    /// `tenant` is the tenant of the request, as the server resolved it: a tenant other than
+    /// the default is held to its share first (see the module docs).
     ///
     /// # Errors
     ///
-    /// As [`ReplayCache::use_once`].
+    /// As [`ReplayCache::use_once`]; [`ReplayRefusal::Full`] too when `tenant` holds its
+    /// share.
     pub fn use_all_once(
         &self,
+        tenant: &TenantId,
+        keys: &[(&str, i64)],
+        now: OffsetDateTime,
+    ) -> Result<(), ReplayRefusal> {
+        let mut taken = self.take(tenant, keys, now.unix_timestamp())?;
+        let out = self.record(tenant, keys, now);
+        if let (Ok(()), Some(t)) = (&out, taken.as_mut()) {
+            t.recorded = true;
+        }
+        out
+    }
+
+    /// The store's write of `keys`.
+    fn record(
+        &self,
+        tenant: &TenantId,
         keys: &[(&str, i64)],
         now: OffsetDateTime,
     ) -> Result<(), ReplayRefusal> {
         match self
             .store
-            .use_all_once(keys, now.unix_timestamp(), self.capacity)
+            .use_all_once_for(tenant, keys, now.unix_timestamp(), self.capacity)
         {
             Ok(ReplayOutcome::Recorded) => Ok(()),
             Ok(ReplayOutcome::Replayed) => Err(ReplayRefusal::Replayed),
@@ -136,6 +463,16 @@ impl ReplayCache {
                     "replay cache full of live entries; refusing issuance"
                 );
                 Err(ReplayRefusal::Full)
+            }
+            Err(e) if is_share_refusal(&e) => {
+                // A tenant at its share of the store's connections: counted, and logged at the
+                // level of the other share refusals, so a flood does not fill the error log.
+                tracing::debug!(
+                    tenant = %tenant,
+                    error = %e,
+                    "single-use credential refused: the tenant's share of the store is in use"
+                );
+                Err(ReplayRefusal::Unavailable)
             }
             Err(e) => {
                 tracing::error!(
@@ -153,11 +490,27 @@ impl ReplayCache {
     /// # Errors
     ///
     /// [`ReplayRefusal::Unavailable`] when the store cannot be read (logged): fail closed.
-    pub fn is_used(&self, key: &str, now: OffsetDateTime) -> Result<bool, ReplayRefusal> {
-        self.store.is_used(key, now.unix_timestamp()).map_err(|e| {
-            tracing::error!(error = %e, "could not read the single-use credential markers");
-            ReplayRefusal::Unavailable
-        })
+    pub fn is_used(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, ReplayRefusal> {
+        self.store
+            .is_used_for(tenant, key, now.unix_timestamp())
+            .map_err(|e| {
+                if is_share_refusal(&e) {
+                    tracing::debug!(
+                        tenant = %tenant,
+                        error = %e,
+                        "single-use credential markers not read: the tenant's share of the \
+                         store is in use"
+                    );
+                } else {
+                    tracing::error!(error = %e, "could not read the single-use credential markers");
+                }
+                ReplayRefusal::Unavailable
+            })
     }
 
     /// How many markers the store holds (live, or expired and not yet deleted); 0 when it
@@ -177,6 +530,10 @@ mod tests {
 
     use super::*;
 
+    fn dt() -> TenantId {
+        TenantId::default_tenant()
+    }
+
     fn caches(capacity: usize) -> Vec<ReplayCache> {
         vec![
             ReplayCache::new(Arc::new(MemoryLeaseStore::new()), capacity),
@@ -191,12 +548,15 @@ mod tests {
     fn second_use_is_refused_until_expiry() {
         for c in caches(10) {
             let t = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-            c.use_once("a", 1_100, t).unwrap();
-            assert_eq!(c.use_once("a", 1_100, t), Err(ReplayRefusal::Replayed));
-            c.use_once("b", 1_100, t).unwrap();
+            c.use_once(&dt(), "a", 1_100, t).unwrap();
+            assert_eq!(
+                c.use_once(&dt(), "a", 1_100, t),
+                Err(ReplayRefusal::Replayed)
+            );
+            c.use_once(&dt(), "b", 1_100, t).unwrap();
             // Once the credential has expired it cannot be accepted anyway, so the key is free.
             let later = OffsetDateTime::from_unix_timestamp(1_100).unwrap();
-            c.use_once("a", 1_200, later).unwrap();
+            c.use_once(&dt(), "a", 1_200, later).unwrap();
         }
     }
 
@@ -204,14 +564,17 @@ mod tests {
     fn full_cache_drops_expired_entries_then_fails_closed() {
         for c in caches(2) {
             let t = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-            c.use_once("a", 1_010, t).unwrap();
-            c.use_once("b", 1_100, t).unwrap();
-            assert_eq!(c.use_once("c", 1_100, t), Err(ReplayRefusal::Full));
+            c.use_once(&dt(), "a", 1_010, t).unwrap();
+            c.use_once(&dt(), "b", 1_100, t).unwrap();
+            assert_eq!(c.use_once(&dt(), "c", 1_100, t), Err(ReplayRefusal::Full));
             // `a` expires; its slot is reused.
             let later = OffsetDateTime::from_unix_timestamp(1_050).unwrap();
-            c.use_once("c", 1_100, later).unwrap();
+            c.use_once(&dt(), "c", 1_100, later).unwrap();
             assert_eq!(c.len(), 2);
-            assert_eq!(c.use_once("b", 1_100, later), Err(ReplayRefusal::Replayed));
+            assert_eq!(
+                c.use_once(&dt(), "b", 1_100, later),
+                Err(ReplayRefusal::Replayed)
+            );
         }
     }
 
@@ -219,26 +582,26 @@ mod tests {
     fn several_keys_are_used_together_or_not_at_all() {
         for c in caches(3) {
             let t = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-            c.use_once("used", 1_100, t).unwrap();
+            c.use_once(&dt(), "used", 1_100, t).unwrap();
             // One key replayed: the other is not recorded.
             assert_eq!(
-                c.use_all_once(&[("fresh", 1_100), ("used", 1_100)], t),
+                c.use_all_once(&dt(), &[("fresh", 1_100), ("used", 1_100)], t),
                 Err(ReplayRefusal::Replayed)
             );
             assert_eq!(c.len(), 1);
             // The same key twice in one call is a replay.
             assert_eq!(
-                c.use_all_once(&[("dup", 1_100), ("dup", 1_100)], t),
+                c.use_all_once(&dt(), &[("dup", 1_100), ("dup", 1_100)], t),
                 Err(ReplayRefusal::Replayed)
             );
             // Two keys that do not both fit: neither is recorded.
-            c.use_once("b", 1_100, t).unwrap();
+            c.use_once(&dt(), "b", 1_100, t).unwrap();
             assert_eq!(
-                c.use_all_once(&[("x", 1_100), ("y", 1_100)], t),
+                c.use_all_once(&dt(), &[("x", 1_100), ("y", 1_100)], t),
                 Err(ReplayRefusal::Full)
             );
             assert_eq!(c.len(), 2);
-            c.use_all_once(&[("x", 1_100)], t).unwrap();
+            c.use_all_once(&dt(), &[("x", 1_100)], t).unwrap();
             assert_eq!(c.len(), 3);
         }
     }
@@ -249,9 +612,9 @@ mod tests {
     fn refusals_are_pinned() {
         for c in caches(1) {
             let t = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-            c.use_once("a", 1_100, t).unwrap();
+            c.use_once(&dt(), "a", 1_100, t).unwrap();
             assert_eq!(
-                ApiError::from(c.use_once("a", 1_100, t).unwrap_err()),
+                ApiError::from(c.use_once(&dt(), "a", 1_100, t).unwrap_err()),
                 ApiError {
                     status: StatusCode::BAD_REQUEST,
                     code: "invalid_grant".into(),
@@ -264,7 +627,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                ApiError::from(c.use_once("b", 1_100, t).unwrap_err()),
+                ApiError::from(c.use_once(&dt(), "b", 1_100, t).unwrap_err()),
                 ApiError {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     code: "temporarily_unavailable".into(),
@@ -289,10 +652,229 @@ mod tests {
             .unwrap();
         let c = ReplayCache::new(store, 10);
         let t = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-        let e = ApiError::from(c.use_once("a", 1_100, t).unwrap_err());
+        let e = ApiError::from(c.use_once(&dt(), "a", 1_100, t).unwrap_err());
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(e.code, "temporarily_unavailable");
         assert_eq!(e.description, Some("replay_store_unavailable"));
         e.debug_check();
+    }
+
+    fn tenant(name: &str) -> TenantId {
+        TenantId::parse(name).unwrap()
+    }
+
+    fn at(unix: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(unix).unwrap()
+    }
+
+    /// Plan PR 11 ("A fills its replay capacity: B's intake works"): a tenant that holds its
+    /// share is refused `replay_cache_full` alone; another tenant and the default record
+    /// theirs. Once A's markers expire, A records again.
+    #[test]
+    fn a_tenant_at_its_share_is_refused_alone() {
+        for c in caches(10) {
+            let (a, b) = (tenant("alpha"), tenant("beta"));
+            c.serve_shares(&[("alpha".into(), 2), ("beta".into(), 2)], at(1_000));
+            c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
+            c.use_once(&a, "a2", 1_200, at(1_000)).unwrap();
+            assert_eq!(
+                c.use_once(&a, "a3", 1_200, at(1_000)),
+                Err(ReplayRefusal::Full)
+            );
+            assert_eq!(c.len(), 2, "the refusal wrote nothing");
+            c.use_once(&b, "b1", 1_100, at(1_000)).unwrap();
+            c.use_once(&dt(), "d1", 1_100, at(1_000)).unwrap();
+            // Two keys that do not both fit in A's share: neither is recorded.
+            assert_eq!(c.share_held("alpha", at(1_100)), Some(1));
+            assert_eq!(
+                c.use_all_once(&a, &[("a4", 1_300), ("a5", 1_300)], at(1_100)),
+                Err(ReplayRefusal::Full)
+            );
+            c.use_once(&a, "a4", 1_300, at(1_100)).unwrap();
+            assert_eq!(c.share_held("alpha", at(1_100)), Some(2));
+        }
+    }
+
+    /// Two tenants at their shares together are held to the tenants' total (the capacity
+    /// less one eighth), so the default tenant still records its credentials.
+    #[test]
+    fn two_tenants_at_their_shares_leave_the_default_tenant_room() {
+        for c in caches(16) {
+            let (a, b) = (tenant("alpha"), tenant("beta"));
+            c.serve_shares(&[("alpha".into(), 8), ("beta".into(), 8)], at(1_000));
+            for i in 0..8 {
+                c.use_once(&a, &format!("a{i}"), 1_100, at(1_000)).unwrap();
+            }
+            for i in 0..6 {
+                c.use_once(&b, &format!("b{i}"), 1_100, at(1_000)).unwrap();
+            }
+            assert_eq!(
+                c.use_once(&b, "b6", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full),
+                "the tenants hold 14 of 16 together"
+            );
+            c.use_once(&dt(), "d1", 1_100, at(1_000)).unwrap();
+            c.use_once(&dt(), "d2", 1_100, at(1_000)).unwrap();
+        }
+    }
+
+    /// A credential used before is answered as a replay also when its tenant is at its share
+    /// (or the tenants at their total): the refusal for the share does not hide it.
+    #[test]
+    fn a_replay_at_the_share_is_answered_as_a_replay() {
+        for c in caches(10) {
+            let a = tenant("alpha");
+            c.serve_shares(&[("alpha".into(), 1)], at(1_000));
+            c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
+            assert_eq!(
+                c.use_once(&a, "a1", 1_100, at(1_000)),
+                Err(ReplayRefusal::Replayed)
+            );
+            assert_eq!(
+                c.use_all_once(&a, &[("fresh", 1_100), ("a1", 1_100)], at(1_000)),
+                Err(ReplayRefusal::Replayed)
+            );
+            assert_eq!(
+                c.use_once(&a, "a2", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full)
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(1));
+        }
+    }
+
+    /// A tenant served before its share was set (a tenants reload between its swap and its
+    /// call to `serve_shares`) is held to a share of a default size, an even part of the
+    /// tenants' total, never to none; a tenant not served gets none made.
+    #[test]
+    fn a_tenant_served_before_its_share_gets_a_default_one() {
+        for c in caches(16) {
+            c.watch_served(Arc::new(|name: &str| name == "alpha"));
+            let (a, b) = (tenant("alpha"), tenant("beta"));
+            // The tenants' total of 16 is 14, and alpha is the only tenant: a share of 14.
+            for i in 0..14 {
+                c.use_once(&a, &format!("a{i}"), 1_100, at(1_000)).unwrap();
+            }
+            assert_eq!(
+                c.use_once(&a, "a14", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full)
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(14));
+            c.use_once(&b, "b", 1_100, at(1_000)).unwrap();
+            assert_eq!(c.share_held("beta", at(1_000)), None);
+        }
+    }
+
+    /// A tenant removed while its markers still count, and served again before its share is
+    /// set, is held to the share it kept (its count and its cap), not left to the store's
+    /// capacity alone; a tenant with no share gets the default the platform set.
+    #[test]
+    fn a_tenant_served_again_before_its_share_is_set_keeps_its_share() {
+        for c in caches(100) {
+            let a = tenant("alpha");
+            c.serve_shares(&[("alpha".into(), 2)], at(1_000));
+            c.use_once(&a, "a0", 1_100, at(1_000)).unwrap();
+            c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
+            // Removed: the share is kept, not served, while its markers live.
+            c.serve_shares(&[], at(1_000));
+            c.watch_served(Arc::new(|name: &str| name == "alpha" || name == "beta"));
+            assert_eq!(
+                c.use_once(&a, "a2", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full),
+                "served again: held to the share it kept"
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(2));
+            c.set_default_share(3);
+            let b = tenant("beta");
+            for i in 0..3 {
+                c.use_once(&b, &format!("b{i}"), 1_100, at(1_000)).unwrap();
+            }
+            assert_eq!(
+                c.use_once(&b, "b3", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full),
+                "the default the platform set"
+            );
+        }
+    }
+
+    /// A write the store does not record (a replay, a full store) gives its place back; so
+    /// does a write that panics. The count never goes below zero.
+    #[test]
+    fn a_write_that_records_nothing_gives_its_place_back() {
+        for c in caches(2) {
+            let a = tenant("alpha");
+            c.serve_shares(&[("alpha".into(), 5)], at(1_000));
+            c.use_once(&a, "x", 1_100, at(1_000)).unwrap();
+            assert_eq!(
+                c.use_once(&a, "x", 1_100, at(1_000)),
+                Err(ReplayRefusal::Replayed)
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(1));
+            // The whole capacity is used: the store refuses, and A's place comes back.
+            c.use_once(&dt(), "d", 1_100, at(1_000)).unwrap();
+            assert_eq!(
+                c.use_once(&a, "y", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full)
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(1));
+            assert_eq!(c.share_held("alpha", at(1_100)), Some(0));
+        }
+        let c = ReplayCache::new(Arc::new(Panicking), 10);
+        let a = tenant("alpha");
+        c.serve_shares(&[("alpha".into(), 1)], at(1_000));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.use_once(&a, "p", 1_100, at(1_000))
+        }));
+        assert!(r.is_err());
+        assert_eq!(c.share_held("alpha", at(1_000)), Some(0));
+    }
+
+    /// A share is made by the tenants reload only: a request naming a tenant with no share
+    /// makes none. A tenant no longer served keeps its count until its markers expire (so one
+    /// served again at once is still held to it), and is dropped after.
+    #[test]
+    fn shares_follow_the_tenants_served_and_outlive_their_markers_only() {
+        let c = caches(10).remove(0);
+        let (a, ghost) = (tenant("alpha"), tenant("ghost"));
+        c.use_once(&ghost, "g", 1_100, at(1_000)).unwrap();
+        assert_eq!(c.share_held("ghost", at(1_000)), None);
+        c.serve_shares(&[("alpha".into(), 1)], at(1_000));
+        c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
+        c.serve_shares(&[], at(1_000));
+        assert_eq!(c.share_held("alpha", at(1_000)), Some(1), "kept while live");
+        // A request still in flight for alpha after it was removed: nothing is added to
+        // the kept count, so it does not outlive the markers it had.
+        c.use_once(&a, "late", 1_500, at(1_000)).unwrap();
+        assert_eq!(c.share_held("alpha", at(1_000)), Some(1));
+        c.serve_shares(&[("alpha".into(), 1)], at(1_050));
+        assert_eq!(
+            c.use_once(&a, "a2", 1_200, at(1_050)),
+            Err(ReplayRefusal::Full),
+            "served again within the window: still held to its share"
+        );
+        c.serve_shares(&[], at(1_100));
+        assert_eq!(c.share_held("alpha", at(1_100)), None, "dropped once spent");
+        assert!(c.lock_shares().is_empty());
+    }
+
+    /// A store whose write panics.
+    struct Panicking;
+
+    impl ReplayStore for Panicking {
+        fn use_all_once(
+            &self,
+            _: &[(&str, i64)],
+            _: i64,
+            _: usize,
+        ) -> Result<ReplayOutcome, attenuo_audit::AuditError> {
+            panic!("a store that panics");
+        }
+
+        fn replay_markers(&self) -> Result<usize, attenuo_audit::AuditError> {
+            Ok(0)
+        }
+
+        fn is_used(&self, _: &str, _: i64) -> Result<bool, attenuo_audit::AuditError> {
+            Ok(false)
+        }
     }
 }

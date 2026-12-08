@@ -530,7 +530,8 @@ pub async fn user_decide(
     let a = state
         .blocking(move |s| {
             // Used once, like an intake credential: a token the agent saw cannot approve.
-            s.replay.use_once(&replay_key, replay_until, now)?;
+            s.replay
+                .use_once(deciding.id(), &replay_key, replay_until, now)?;
             decide(s, &deciding, &id, grant, approver, now)
         })
         .await?;

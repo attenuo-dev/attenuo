@@ -769,6 +769,8 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ReplayStore", "use_all_once", Write),
         ("ReplayStore", "replay_markers", Read),
         ("ReplayStore", "is_used", Read),
+        ("ReplayStore", "use_all_once_for", Write),
+        ("ReplayStore", "is_used_for", Read),
         ("ConsoleSessionStore", "console_put_login", Write),
         ("ConsoleSessionStore", "console_take_login", Write),
         ("ConsoleSessionStore", "console_create_session", Write),
@@ -1237,6 +1239,10 @@ fn call(
         ("ReplayStore", "use_all_once") => unit(s.use_all_once(&[("k", 10)], 1, 100)),
         ("ReplayStore", "replay_markers") => unit(s.replay_markers()),
         ("ReplayStore", "is_used") => unit(s.is_used("k", 1)),
+        ("ReplayStore", "use_all_once_for") => {
+            unit(s.use_all_once_for(&TenantId::default_tenant(), &[("k", 10)], 1, 100))
+        }
+        ("ReplayStore", "is_used_for") => unit(s.is_used_for(&TenantId::default_tenant(), "k", 1)),
         ("ConsoleSessionStore", "console_put_login") => {
             unit(s.console_put_login(&console_login(), &CONSOLE_LIMITS, 1))
         }

@@ -393,6 +393,17 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 )
                 .with_code("audit_single_writer_latched")
             }
+            // A tenant at its share of the audit writer or of the store's connections: an
+            // overload, answered as the in-flight cap answers, naming no tenant and no count.
+            // Only a tenant other than the default has such a share, so with tenancy off
+            // nothing reaches this arm.
+            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                crate::limits::OVERLOADED_DETAIL,
+            )
+            .with_description(crate::limits::OVERLOADED)
+            .with_retry_after(1),
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -930,6 +941,24 @@ mod tests {
             E::ChainNotServed("a prune of the chain of tenant `acme`".into()),
             E::KeyOfAnotherChain("the key `k` is a key of the store's own chain".into()),
         ]
+    }
+
+    /// A tenant at its share of the audit writer is answered `503` `overloaded` with
+    /// `Retry-After`, as the in-flight cap answers; the writer's own full queue stays a `500`.
+    #[test]
+    fn a_full_writer_share_is_an_overload_and_a_full_queue_a_fault() {
+        use attenuo_audit::AuditError as E;
+        let share = ApiError::from(E::Overloaded(attenuo_audit::SHARE_FULL));
+        assert_eq!(share.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(share.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(share.detail, crate::limits::OVERLOADED_DETAIL);
+        let resp = share.into_response();
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+        let conns = ApiError::from(E::Overloaded(attenuo_audit::CONNECTIONS_FULL));
+        assert_eq!(conns.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(conns.stable_code(), crate::limits::OVERLOADED);
+        let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
+        assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// Only a store fault answers 500: every domain refusal of the lease store has a 4xx, so a

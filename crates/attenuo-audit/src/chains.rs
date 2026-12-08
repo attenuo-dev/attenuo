@@ -48,6 +48,10 @@ pub trait AuditChainsIn: Send + Sync {
         opts: ChainOptions,
     ) -> Result<AuditEntry, AuditError>;
 
+    /// Each tenant's share of the writer ([`crate::chain_share`]): the caps the platform sets,
+    /// which [`chain_append`](Self::chain_append) holds each append of a chain to.
+    fn chain_shares(&self) -> &crate::chain_share::ChainShares;
+
     /// The newest entry of the chain of `tenant`, `None` for a chain never written.
     ///
     /// # Errors

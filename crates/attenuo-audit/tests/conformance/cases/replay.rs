@@ -153,3 +153,34 @@ pub fn full_is_refused(f: &dyn Factory) {
         "{name}"
     );
 }
+
+/// The calls made on behalf of a tenant's request mark the same keys as the plain ones, for
+/// every tenant: a key used by one tenant is used for all, and the default tenant too.
+pub fn a_tenants_calls_share_the_markers(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let s = &*db.raw;
+    let exp = NOW + 60;
+    let a = attenuo_core::TenantId::parse("tenant-a").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    assert!(!s.is_used_for(&a, "t1", NOW).unwrap(), "{name}");
+    assert_eq!(
+        s.use_all_once_for(&a, &[("t1", exp)], NOW, CAP).unwrap(),
+        ReplayOutcome::Recorded,
+        "{name}"
+    );
+    assert!(s.is_used("t1", NOW).unwrap(), "{name}");
+    assert!(s.is_used_for(&default, "t1", NOW).unwrap(), "{name}");
+    assert_eq!(
+        s.use_all_once_for(&default, &[("t1", exp)], NOW, CAP)
+            .unwrap(),
+        ReplayOutcome::Replayed,
+        "{name}: used once anywhere"
+    );
+    assert_eq!(
+        s.use_all_once(&[("t2", exp)], NOW, CAP).unwrap(),
+        ReplayOutcome::Recorded,
+        "{name}"
+    );
+    assert!(s.is_used_for(&a, "t2", NOW).unwrap(), "{name}");
+}

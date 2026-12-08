@@ -87,6 +87,43 @@ pub trait ReplayStore: Send + Sync {
     ///
     /// A store fault (see [`ReplayStore`]).
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError>;
+
+    /// [`use_all_once`](Self::use_all_once) on behalf of `tenant`'s request. The markers
+    /// are the same for every tenant (a credential is used once anywhere); a store that bounds
+    /// what one tenant holds of it (the connections of the Postgres store) counts the call
+    /// against `tenant`. By default, `use_all_once`.
+    ///
+    /// # Errors
+    ///
+    /// As [`use_all_once`](Self::use_all_once); a store with a bound may also answer
+    /// [`AuditError::Overloaded`].
+    fn use_all_once_for(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<ReplayOutcome, AuditError> {
+        let _ = tenant;
+        self.use_all_once(keys, now, capacity)
+    }
+
+    /// [`is_used`](Self::is_used) on behalf of `tenant`'s request, counted as
+    /// [`use_all_once_for`](Self::use_all_once_for) is. By default, `is_used`.
+    ///
+    /// # Errors
+    ///
+    /// As [`is_used`](Self::is_used); a store with a bound may also answer
+    /// [`AuditError::Overloaded`].
+    fn is_used_for(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        key: &str,
+        now: i64,
+    ) -> Result<bool, AuditError> {
+        let _ = tenant;
+        self.is_used(key, now)
+    }
 }
 
 /// Whether some key appears twice in `keys`: the same credential twice in one request is a

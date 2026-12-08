@@ -483,6 +483,8 @@ pub(super) struct Inner {
     append_timeout: Duration,
     /// Appends shed so far.
     shed: ShedCounters,
+    /// Each tenant's share of the writer (`crate::chain_share`).
+    pub(super) shares: crate::chain_share::ChainShares,
     /// The single-writer latch ([`SqliteAudit::with_single_writer`], `single_writer.rs`).
     pub(super) single: super::single_writer::SingleWriter,
     /// Tests: every commit and the `synchronous` level it ran at, in one log with the hook.
@@ -2013,6 +2015,7 @@ impl SqliteAudit {
                 queued: std::sync::atomic::AtomicUsize::new(0),
                 append_timeout: DEFAULT_APPEND_TIMEOUT,
                 shed: ShedCounters::default(),
+                shares: crate::chain_share::ChainShares::default(),
                 single: super::single_writer::SingleWriter::default(),
                 #[cfg(test)]
                 probe: None,
@@ -3055,6 +3058,12 @@ impl SqliteAudit {
         self.inner.activity.pending.load(Ordering::Acquire)
     }
 
+    /// Appends in the writer's queue, not yet taken into a batch (tests).
+    #[cfg(test)]
+    pub(super) fn queued_appends(&self) -> usize {
+        self.inner.queued.load(Ordering::Acquire)
+    }
+
     /// [`AuditSink::append`] and [`AuditSink::append_synced`], on `chain`.
     pub(super) fn append_with(
         &self,
@@ -3077,6 +3086,9 @@ impl SqliteAudit {
                 .pop()
                 .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
         }
+        // A tenant's chain at its share of the writer is refused here, before it queues or
+        // takes the connection (`crate::chain_share`); the place is given back on return.
+        let _share = self.inner.shares.hold(chain, slack)?;
         let activity = &self.inner.activity;
         // Nothing queued for the writer and the connection free: commit on this thread and
         // skip the hand-off. Anything else (a batch in progress, appends waiting, a reader

@@ -3,8 +3,9 @@
 //!
 //! The series are read from a fresh [`attenuo_server::metrics::Metrics`]'s text and from the
 //! `audit_wal_*` series, which appear only when the WAL checkpointer runs, and
-//! `console_token_logins_total`, which appears only with console sign-in (the page says so in
-//! prose). A row is a table line whose first cell is a backticked name.
+//! `console_token_logins_total`, which appears only with console sign-in, and the `tenant_*`
+//! series, which appear only with tenancy on (the page says so in prose). A row is a table
+//! line whose first cell is a backticked name.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,6 +21,15 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("audit_wal_frames", "gauge"),
     ("audit_wal_last_complete_timestamp_seconds", "gauge"),
     ("console_token_logins_total", "counter"),
+    ("tenant_requests_shed_total", "counter"),
+    ("tenant_requests_rate_limited_total", "counter"),
+    ("tenant_replay_refused_total", "counter"),
+    ("tenant_audit_share_refused_total", "counter"),
+    ("tenant_audit_share_held", "gauge"),
+    ("tenant_shares_oversubscribed", "gauge"),
+    ("tenant_job_connection_waits_total", "counter"),
+    ("tenant_job_connection_refusals_total", "counter"),
+    ("tenant_decisions_total", "counter"),
 ];
 
 /// `name -> type` of the page's metrics table.

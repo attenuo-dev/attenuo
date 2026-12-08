@@ -82,6 +82,11 @@ struct UnitState<'a> {
     /// The connection of the open transaction; `None` before the first write and after a
     /// first write that was rolled back.
     conn: Option<Pooled<'a, Connector>>,
+    /// The tenant's place among the store's connections, held with `conn`.
+    slot: Option<super::ConnSlot<'a>>,
+    /// The chain's turn (`ChainTurns`), taken before the place and held with `conn`: the
+    /// units and appends of one chain hold one connection at a time.
+    turn: Option<crate::chain_share::TurnHold<'a>>,
     deadline: Option<Deadline>,
     /// The epoch the fence checked.
     epoch: Option<i64>,
@@ -267,12 +272,24 @@ impl<'a> PgUnit<'a> {
             return Ok(());
         }
         let store = self.store();
-        let mut conn = store.pool.get()?;
-        let deadline = Deadline::after(store.io_timeout());
         let scope = match &self.tenant {
             Some(t) => super::Scope::Tenant(t),
             None => super::Scope::None,
         };
+        // The chain's turn first, as an append takes it (`commit_tenant`), then the place,
+        // then the connection; the prune gate comes later, at the head's lock.
+        let turn = match &self.tenant {
+            Some(t) if !t.is_default() => Some(
+                self.audit
+                    .inner
+                    .turns
+                    .take(t.as_str(), store.lock_timeout())?,
+            ),
+            _ => None,
+        };
+        let slot = store.tenant_slot(scope)?;
+        let mut conn = store.pool.get()?;
+        let deadline = Deadline::after(store.io_timeout());
         let mut tx = store.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED", scope)?;
         if let Err(e) = store.fence(&mut tx, true) {
             let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
@@ -283,6 +300,8 @@ impl<'a> PgUnit<'a> {
         tx.open = false;
         drop(tx);
         st.conn = Some(conn);
+        st.slot = slot;
+        st.turn = turn;
         st.deadline = Some(deadline);
         st.epoch = epoch;
         st.steps = 0;
@@ -351,6 +370,8 @@ impl<'a> PgUnit<'a> {
             }
         }
         st.steps = 0;
+        st.slot = None;
+        st.turn = None;
     }
 
     /// Undo a write that failed or answered a refusal: back to its savepoint, or, for the
@@ -740,7 +761,9 @@ impl ChangeUnit for PgUnit<'_> {
             return Ok(Vec::new());
         }
         self.ensure_begun(st)?;
+        // A lock of the chain's head not granted in time is the chain being busy (503).
         self.chain_records(st, records, opts)
+            .map_err(super::busy_if_lock_timeout)
     }
 
     fn commit(self: Box<Self>) -> Result<(), ChangeFailed> {
@@ -792,6 +815,10 @@ impl ChangeUnit for PgUnit<'_> {
         let sent = self.on_tx(st, |tx| inner.send_commit(tx, fault));
         st.gate = None;
         let conn = st.conn.take();
+        // The transaction has ended: the next unit or append of the chain may go.
+        st.turn = None;
+        // Kept to the end: the lookup of an open outcome reads under it, never a second one.
+        let slot = st.slot.take();
         let chained = st.chained.take();
         let error = match sent {
             Ok(Ok(())) => {
@@ -833,7 +860,7 @@ impl ChangeUnit for PgUnit<'_> {
         #[cfg(any(test, feature = "testing"))]
         super::log::take_hook(&inner.hooks.before_lookup);
         let lookup = |last: &[AuditEntry]| match &c.tenant {
-            Some(t) => self.audit.inner.lookup_tenant(t, last),
+            Some(t) => self.audit.inner.lookup_tenant(t, last, slot.as_ref()),
             None => inner.lookup(last),
         };
         #[cfg(any(test, feature = "testing"))]

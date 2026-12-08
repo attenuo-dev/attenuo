@@ -284,8 +284,9 @@ pub(crate) async fn handle(
             mark,
             now,
         )?;
+        let id = tenant.id().clone();
         state
-            .blocking(move |s| client.commit(&s.replay, now))
+            .blocking(move |s| client.commit(&s.replay, &id, now))
             .await?;
     }
     // `[limits] token_requests_per_minute`: before the DPoP proof, the IdP credential, the
@@ -468,7 +469,7 @@ pub(crate) async fn handle(
             if let Some((key, until)) = &actor_replay {
                 keys.push((key.as_str(), *until));
             }
-            state.replay.use_all_once(&keys, now)?;
+            state.replay.use_all_once(tenant.id(), &keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();
             register_issued(

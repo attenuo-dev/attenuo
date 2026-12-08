@@ -48,6 +48,14 @@ pub struct AppState {
     /// `[audit] append_timeout_seconds`: how long an append waits in the writer's queue, and
     /// how long an admin revocation whose record is pending waits for it to be chained.
     pub append_timeout: std::time::Duration,
+    /// `[audit] append_queue_max`: the whole the tenants' shares of the audit writer are taken
+    /// from.
+    pub(crate) append_queue_max: usize,
+    /// Held by each change of the tenants' shares ([`AppState::serve_tenant_shares`]), so
+    /// that two changes never interleave and the last one applies the tenants in force last.
+    /// It holds whether each pool's shares were over its tenants' total at the last change
+    /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
+    pub(crate) shares_lock: std::sync::Mutex<[bool; 3]>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -538,7 +546,8 @@ impl AppState {
         let dpop = Arc::new(dpop);
         // Single use of credentials, in the same file as the leases it guards (`crate::replay`).
         let replay =
-            crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY);
+            crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY)
+                .with_metrics(metrics.clone());
         // The default tenant's handles on the stores: its requests, its pipeline and its
         // notifiers reach the stores only through them (ADR-0039 section 7).
         let stores = TenantStores::new(
@@ -696,6 +705,8 @@ impl AppState {
                 config.audit.checkpoint_interval_seconds,
             ),
             append_timeout: config.audit.append_limits()?.1,
+            append_queue_max: config.audit.append_limits()?.0,
+            shares_lock: std::sync::Mutex::new([false; 3]),
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -742,6 +753,7 @@ impl AppState {
         // (`crate::tenancy::forget_unserved`).
         let served = state.tenants.served_check();
         state.limits.watch_served(Arc::clone(&served));
+        state.replay.watch_served(Arc::clone(&served));
         state.dpop.watch_served(served);
         // With tenancy on, the platform's policy and the tenants, before the state serves
         // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
@@ -880,6 +892,8 @@ impl AppState {
             .replace_keyring(&changing, Arc::clone(&keyring));
         self.tenancy = Some(Arc::new(tenancy));
         install_chain_keys(&self, &keyring, &crate::tenancy::keys::Keyring::new());
+        // Each served tenant's shares of the limits (plan PR 11), before any request.
+        crate::tenancy::forget_unserved(&self);
         Ok(self)
     }
 
@@ -996,6 +1010,127 @@ impl AppState {
             Arc::clone(&self.audit),
             Arc::clone(&self.recorded),
         )
+    }
+
+    /// Put in force the shares of the tenants `others` serves (loaded and enabled), other than
+    /// the default, from their caps (ADR-0039 section 8; plan PR 11): the in-flight share and
+    /// the size of the rate tables ([`crate::limits::Limits::serve_shares`]), the share of
+    /// replay markers ([`crate::replay::ReplayCache::serve_shares`]), the share of the audit
+    /// writer (`attenuo_audit::ChainShares`) and the tenant's metric series. A tenant not
+    /// served loses them (its replay count once its markers expire; a share still held by
+    /// requests in flight once they give it back). Called with every change of the tenants in
+    /// force, never by a request, so a share exists only for a tenant the registry serves, and
+    /// only from [`crate::tenancy::forget_unserved`], under [`AppState::shares_lock`], with
+    /// the tenants in force read under that lock.
+    pub(crate) fn serve_tenant_shares(
+        &self,
+        others: &crate::tenancy::Tenants,
+        oversubscribed: &mut [bool; 3],
+    ) {
+        let configured: Vec<(TenantId, crate::config::TenantCaps)> = others
+            .entries
+            .iter()
+            .filter_map(|(name, e)| {
+                let spec = e.spec.as_ref().filter(|s| s.enabled)?;
+                let id = TenantId::parse(name).ok().filter(|id| !id.is_default())?;
+                Some((id, spec.caps))
+            })
+            .collect();
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let totals = crate::config::TenantTotals {
+            max_in_flight: self.limits.tenants_in_flight_total() as u64,
+            replay_capacity: self.replay.tenants_total() as u64,
+            audit_queue_max: crate::config::tenants_total(self.append_queue_max as u64),
+        };
+        // A share left to its default is an even part of each total, so the tenants served
+        // can all hold their default shares at once; one set by hand is kept as written.
+        let n = configured.len();
+        let served: Vec<(TenantId, crate::config::TenantCaps)> = configured
+            .iter()
+            .map(|(id, caps)| (id.clone(), caps.in_force(&totals, n)))
+            .collect();
+        let named: Vec<(String, crate::config::TenantCaps)> = served
+            .iter()
+            .map(|(id, caps)| (id.as_str().to_owned(), *caps))
+            .collect();
+        self.limits.serve_shares(&named);
+        let replay: Vec<(String, usize)> = named
+            .iter()
+            .map(|(n, caps)| (n.clone(), to_usize(caps.replay_capacity)))
+            .collect();
+        self.replay.serve_shares(&replay, self.now());
+        let writer = self.audit.chain_shares();
+        self.metrics
+            .watch_job_connections(writer.job_connections_shared());
+        writer.set_tenants_total(to_usize(totals.audit_queue_max));
+        // A tenant served before its share is set (the next change) gets the default shares
+        // in force for one more tenant, worked out as every default share is.
+        if let Some(platform) = self.tenancy.as_ref().map(|t| *t.caps()) {
+            let next = platform.in_force(&totals, n + 1);
+            self.limits.set_default_share(next.max_in_flight);
+            self.replay.set_default_share(next.replay_capacity);
+            writer.set_default_cap(to_usize(next.audit_queue_max));
+        }
+        writer.retain(&|t| served.iter().any(|(id, _)| id == t));
+        for (id, caps) in &served {
+            writer.set(id, to_usize(caps.audit_queue_max));
+        }
+        // Shares set by hand may add up to more than a total: the tenants then still leave
+        // the reserve to the default tenant and the platform, but one tenant at its share can
+        // leave another less than its own. Said once when that starts and once when it ends.
+        let sum = |f: fn(&crate::config::TenantCaps) -> u64| -> u64 {
+            served
+                .iter()
+                .map(|(_, c)| f(c))
+                .fold(0u64, u64::saturating_add)
+        };
+        let pools = [
+            (sum(|c| c.max_in_flight), totals.max_in_flight),
+            (sum(|c| c.replay_capacity), totals.replay_capacity),
+            (sum(|c| c.audit_queue_max), totals.audit_queue_max),
+        ];
+        for (i, (shares, together)) in pools.into_iter().enumerate() {
+            let pool = crate::metrics::SHARE_POOLS[i];
+            let over = shares > together;
+            if over && !oversubscribed[i] {
+                tracing::warn!(
+                    pool,
+                    shares,
+                    together,
+                    tenants = served.len(),
+                    "the served tenants' shares add up to more than the tenants may hold \
+                     together: the default tenant and the platform keep their reserve, but \
+                     tenants at their shares can now crowd each other"
+                );
+            } else if !over && oversubscribed[i] {
+                tracing::info!(
+                    pool,
+                    shares,
+                    together,
+                    tenants = served.len(),
+                    "the served tenants' shares fit within what the tenants may hold together \
+                     again"
+                );
+            }
+            oversubscribed[i] = over;
+            self.metrics.set_shares_oversubscribed(i, over);
+        }
+        let series: Vec<(String, Option<Arc<attenuo_audit::ChainShare>>)> = served
+            .iter()
+            .map(|(id, _)| (id.as_str().to_owned(), writer.get(id)))
+            .collect();
+        self.metrics.serve_tenants(&series);
+    }
+
+    /// The tenants that have a share of the audit writer.
+    #[cfg(test)]
+    pub(crate) fn tenants_with_writer_shares(&self) -> Vec<String> {
+        self.audit
+            .chain_shares()
+            .tenants()
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect()
     }
 
     /// `[admin_ui.oidc]`: console sign-in, when the section is set.
@@ -1700,7 +1835,11 @@ fn gate_checkpoint_sink(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
+        // The sink's thread is background work: on Postgres it takes the delivery job's own
+        // connection, not a place of the tenant whose anchor it marks.
+        let marked = attenuo_audit::BackgroundJob::Delivery
+            .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
+        if let Err(e) = marked {
             // Read again at the next term and shipped again; a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
@@ -1773,7 +1912,9 @@ fn record_deliveries(
                 return;
             }
         };
-        if let Err(e) = audit.record_delivery_in(&chain, kind, seq, digest) {
+        let recorded = attenuo_audit::BackgroundJob::Delivery
+            .run(|| audit.record_delivery_in(&chain, kind, seq, digest));
+        if let Err(e) = recorded {
             // Not recorded: the prune guard waits for a later delivery, and a new leader
             // ships it again; a second copy is harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
@@ -1802,7 +1943,11 @@ fn ship_unshipped_anchors(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
+        // The sink's thread is background work: on Postgres it takes the delivery job's own
+        // connection, not a place of the tenant whose anchor it marks.
+        let marked = attenuo_audit::BackgroundJob::Delivery
+            .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
+        if let Err(e) = marked {
             // The anchor is queued again at the next start; a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }

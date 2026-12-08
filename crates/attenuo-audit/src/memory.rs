@@ -27,6 +27,8 @@ pub struct MemoryAudit {
     /// The keys each tenant's chain was given (plan PR 7): kept and answered, though the
     /// memory log signs nothing.
     keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
+    /// Each tenant's share of the writer (`crate::chain_share`), held as on every store.
+    shares: crate::chain_share::ChainShares,
 }
 
 impl MemoryAudit {
@@ -108,15 +110,20 @@ impl AuditChainsIn for MemoryAudit {
         &self,
         tenant: &TenantId,
         record: DecisionRecord,
-        _opts: ChainOptions,
+        opts: ChainOptions,
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
         let record = stamped(&chain, record)?;
+        let _share = self.shares.hold(&chain, opts.slack)?;
         let mut tenants = self.tenants.lock()?;
         let entries = tenants.entry(tenant.clone()).or_default();
         let entry = AuditEntry::next_in(&chain, entries.last(), record);
         entries.push(entry.clone());
         Ok(entry)
+    }
+
+    fn chain_shares(&self) -> &crate::chain_share::ChainShares {
+        &self.shares
     }
 
     fn chain_head(&self, tenant: &TenantId) -> Result<Option<AuditEntry>, AuditError> {

@@ -521,7 +521,7 @@ fn exchange_sync(
         }
         // Past that, an assertion authenticates this one request, whatever its outcome: its
         // `jti` is recorded now (`crate::clientauth`).
-        let agent = client.commit(&state.replay, now)?;
+        let agent = client.commit(&state.replay, tenant.id(), now)?;
         if agent != req.actor.0 && mismatch.is_none() {
             mismatch = Some(clientauth::invalid_request(
                 "actor_mismatch",
@@ -760,10 +760,13 @@ fn exchange_verified(
     if let Some((key, until)) = &actor_key {
         keys.push((key.as_str(), *until));
     }
-    state.replay.use_all_once(&keys, now).map_err(|r| match r {
-        ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
-        ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
-    })?;
+    state
+        .replay
+        .use_all_once(tenant.id(), &keys, now)
+        .map_err(|r| match r {
+            ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
+            ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
+        })?;
     // The response carries no chain; read it back from the token we just minted.
     let issued = issuer_keys
         .verifier

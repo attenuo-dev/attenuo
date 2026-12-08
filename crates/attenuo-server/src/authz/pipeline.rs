@@ -541,6 +541,8 @@ impl Pipeline {
         let out = self.decide_inner(chain, call, ctx, now);
         // Counted as written; a call the re-check stops counts its follow-up record too.
         self.metrics.decision(out.decision.as_str(), &out.reason);
+        self.metrics
+            .tenant_decision(&self.tenant, out.decision.as_str());
         #[cfg(test)]
         if let Some(hook) = self
             .after_append_hook
@@ -1992,6 +1994,7 @@ impl Pipeline {
         now: OffsetDateTime,
     ) -> (Uuid, bool) {
         self.metrics.decision("deny", reason);
+        self.metrics.tenant_decision(&self.tenant, "deny");
         // The caller chose the server and tool names (an `invalid_name` refusal holds them as
         // sent); a store that cannot record U+0000 gets them without it.
         let stripped;

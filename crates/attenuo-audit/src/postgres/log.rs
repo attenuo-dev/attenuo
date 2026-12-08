@@ -284,6 +284,11 @@ pub(super) struct Inner {
     /// The id of the checkpoint sink whose deliveries are kept in `checkpoint_deliveries`
     /// (`deliveries.rs`), when there is one.
     pub(super) delivery_sink: Option<String>,
+    /// Each tenant's share of the writer (`crate::chain_share`): a tenant's appends hold a
+    /// place of it, and take a connection one at a time, on the chain's turn.
+    pub(super) shares: crate::chain_share::ChainShares,
+    /// One turn per tenant chain: one append of a chain at a time holds a connection.
+    pub(super) turns: crate::chain_share::ChainTurns,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -389,9 +394,11 @@ impl PostgresAudit {
     /// As [`PostgresLeaseStore::open`], and [`AuditError::Storage`] for a record format this
     /// build cannot read.
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
-        let store = PostgresLeaseStore::open(config, fence)?;
+        let mut store = PostgresLeaseStore::open(config, fence)?;
         let meta = store.read(format_meta)?;
         format_verdict(&meta)?;
+        let shares = crate::chain_share::ChainShares::default();
+        store.share_job_connections(shares.job_connections_shared());
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -407,6 +414,8 @@ impl PostgresAudit {
                 committed: Condvar::new(),
                 walk: super::retention::AgeWalk::default(),
                 delivery_sink: None,
+                shares,
+                turns: crate::chain_share::ChainTurns::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),
@@ -950,6 +959,13 @@ impl PostgresAudit {
             .on_pending_insert
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: how many appends and change units of `tenant`'s chain wait for its turn now.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn chain_turn_waiters(&self, tenant: &attenuo_core::TenantId) -> usize {
+        self.inner.turns.waiting(tenant.as_str())
     }
 
     /// Tests: the lease store this log writes through (same schema, same pool).

@@ -373,6 +373,10 @@ pub(crate) async fn reload_tenant_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
+                // The tenant's other files, its `[limits]` among them, are the ones in force,
+                // so its caps did not change; its entry did, and the shares are put in force
+                // from every change of the entries, as at a tenants reload.
+                crate::tenancy::forget_unserved(s);
                 crate::cluster_status::record_in_force_now(s);
             }
             Ok::<_, ApiError>(audit_id)

@@ -3391,13 +3391,16 @@ impl Authenticated {
     pub(crate) fn commit(
         self,
         replay: &ReplayCache,
+        tenant: &attenuo_core::TenantId,
         now: OffsetDateTime,
     ) -> Result<String, ApiError> {
         if let Some((key, until)) = &self.replay {
-            replay.use_once(key, *until, now).map_err(|r| match r {
-                ReplayRefusal::Replayed => ApiError::from(AssertionError::Replayed),
-                ReplayRefusal::Full | ReplayRefusal::Unavailable => ApiError::from(r),
-            })?;
+            replay
+                .use_once(tenant, key, *until, now)
+                .map_err(|r| match r {
+                    ReplayRefusal::Replayed => ApiError::from(AssertionError::Replayed),
+                    ReplayRefusal::Full | ReplayRefusal::Unavailable => ApiError::from(r),
+                })?;
         }
         Ok(self.id)
     }
@@ -3424,7 +3427,7 @@ pub(crate) fn refuse_before_commit(
     refused: ApiError,
 ) -> ApiError {
     if let Some(key) = replay_key {
-        match state.replay.is_used(key, now) {
+        match state.replay.is_used(tenant, key, now) {
             Ok(true) => return AssertionError::Replayed.into(),
             Ok(false) => {}
             Err(r) => return r.into(),
@@ -4380,6 +4383,7 @@ mod tests {
         assert_eq!(
             auth.commit(
                 &ReplayCache::new(Arc::new(MemoryLeaseStore::new()), 10),
+                &attenuo_core::TenantId::default_tenant(),
                 now()
             )
             .unwrap(),
@@ -6514,9 +6518,16 @@ mod tests {
             c.authenticate(&h, None, None, Some(a), None, now())
                 .unwrap()
         };
-        assert_eq!(auth(&a).commit(&replay, now()).unwrap(), "coder");
+        assert_eq!(
+            auth(&a)
+                .commit(&replay, &attenuo_core::TenantId::default_tenant(), now())
+                .unwrap(),
+            "coder"
+        );
         // The whole refusal, as it was when the replay was recognised by its sub-code.
-        let e = auth(&a).commit(&replay, now()).unwrap_err();
+        let e = auth(&a)
+            .commit(&replay, &attenuo_core::TenantId::default_tenant(), now())
+            .unwrap_err();
         assert_eq!(
             e,
             ApiError {
@@ -6532,7 +6543,12 @@ mod tests {
         );
         // Another jti is fine; the same jti for a PEP of the same name is another key.
         let fresh = new.sign(&patched("coder", &[("jti", "j-2".into())], &[]));
-        assert_eq!(auth(&fresh).commit(&replay, now()).unwrap(), "coder");
+        assert_eq!(
+            auth(&fresh)
+                .commit(&replay, &attenuo_core::TenantId::default_tenant(), now())
+                .unwrap(),
+            "coder"
+        );
         // A secret writes nothing.
         let s = Clients::agents(
             &[AgentConfig::with_secret_sha256("secretive", sha("s3cret"))],
@@ -6542,13 +6558,17 @@ mod tests {
         let before = replay.len();
         s.authenticate(&h, Some("secretive"), Some("s3cret"), None, None, now())
             .unwrap()
-            .commit(&replay, now())
+            .commit(&replay, &attenuo_core::TenantId::default_tenant(), now())
             .unwrap();
         assert_eq!(replay.len(), before);
         // Full: 503 replay_cache_full, as for every single-use credential.
         let full = ReplayCache::new(Arc::new(MemoryLeaseStore::new()), 1);
-        auth(&fresh).commit(&full, now()).unwrap();
-        let e = auth(&a).commit(&full, now()).unwrap_err();
+        auth(&fresh)
+            .commit(&full, &attenuo_core::TenantId::default_tenant(), now())
+            .unwrap();
+        let e = auth(&a)
+            .commit(&full, &attenuo_core::TenantId::default_tenant(), now())
+            .unwrap_err();
         assert_eq!(
             e,
             ApiError::new(
@@ -6564,7 +6584,9 @@ mod tests {
             .with_connection(|c| Ok(c.execute_batch("DROP TABLE used_credentials")?))
             .unwrap();
         let broken = ReplayCache::new(store, 10);
-        let e = auth(&a).commit(&broken, now()).unwrap_err();
+        let e = auth(&a)
+            .commit(&broken, &attenuo_core::TenantId::default_tenant(), now())
+            .unwrap_err();
         assert_eq!(
             e,
             ApiError::new(

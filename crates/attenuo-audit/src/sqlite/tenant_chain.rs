@@ -715,6 +715,10 @@ impl AuditChainsIn for SqliteAudit {
         self.append_with(&chain, record, opts.synced, opts.slack)
     }
 
+    fn chain_shares(&self) -> &crate::chain_share::ChainShares {
+        &self.inner.shares
+    }
+
     fn chain_head(&self, tenant: &TenantId) -> Result<Option<AuditEntry>, AuditError> {
         tenant_chain(tenant)?;
         let conn = self.read_conn()?;

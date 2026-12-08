@@ -1038,7 +1038,10 @@ async fn a_full_dpop_replay_part_of_one_tenant_refuses_no_other_tenant() {
 
 /// A tenants reload drops the rate tables of a tenant it disables or removes at once, and its
 /// DPoP replay part once none of its proofs is live; it keeps those of a tenant it rebuilds (a
-/// changed file) and of the default tenant.
+/// changed file) and of the default tenant. The same holds for the shares of the in-flight
+/// cap, the replay markers and the audit writer, and for the tenant's metric series: a tenant
+/// no longer served has none (the default tenant never has one). `nokey`, served throughout,
+/// keeps its own.
 #[tokio::test]
 async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer_served() {
     let fake = FakeMcpServer::new(&["read_file"]);
@@ -1085,6 +1088,20 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     }
     let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let default = attenuo_core::tenant::DEFAULT_TENANT;
+    let shares = |v: &[&str]| {
+        let want = names(v);
+        assert_eq!(state.limits.tenants_with_shares(), want, "in-flight shares");
+        assert_eq!(state.replay.tenants_with_shares(), want, "replay shares");
+        assert_eq!(state.tenants_with_writer_shares(), want, "writer shares");
+        let text = state.metrics.render();
+        let labelled: std::collections::BTreeSet<String> = text
+            .lines()
+            .filter(|l| l.starts_with("attenuo_tenant_requests_shed_total{"))
+            .map(|l| l.split('"').nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(labelled.into_iter().collect::<Vec<_>>(), want, "series");
+    };
+    shares(&["alpha", "beta", "nokey"]);
     assert_eq!(
         state.limits.tenants_with_tables(),
         names(&["alpha", "beta"])
@@ -1099,6 +1116,7 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     f.edit_tenant("beta", |t| format!("enabled = false\n{t}"));
     reload(&state).await;
     assert_eq!(state.limits.tenants_with_tables(), names(&["alpha"]));
+    shares(&["alpha", "nokey"]);
     assert_eq!(
         state.dpop.replay_parts(),
         names(&["alpha", "beta", default])
@@ -1112,6 +1130,7 @@ async fn a_tenants_reload_drops_the_tables_and_replay_parts_of_tenants_no_longer
     std::fs::remove_dir_all(f.tenant_dir("alpha")).unwrap();
     reload(&state).await;
     assert!(state.limits.tenants_with_tables().is_empty());
+    shares(&["nokey"]);
     assert_eq!(state.dpop.replay_parts(), names(&[default]));
 }
 
@@ -1608,9 +1627,10 @@ async fn a_node_that_does_not_lead_answers_a_tenants_mcp_route_in_json_rpc() {
     assert!(fake.recorded_requests().is_empty(), "nothing went upstream");
 }
 
-/// An overloaded node (`max_in_flight` requests running) answers a tenant's MCP route as it
+/// A tenant at its in-flight share (plan PR 11) answers its MCP route as an overloaded node
 /// answers the default tenant's: `503` with the JSON-RPC `-32006` body (`overloaded`). A
-/// tenant's REST route keeps the REST shape. The request that held the slot is answered.
+/// tenant's REST route keeps the REST shape. The default tenant, below the global cap, is
+/// still served. The request that held the slot is answered.
 #[tokio::test]
 async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1629,7 +1649,8 @@ async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     )
     .await;
     let mut f = fixture_at(&up.url("/mcp"));
-    f.config.limits.max_in_flight = 1;
+    f.config.limits.max_in_flight = 2;
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(1);
     let (app, state) = f.server();
     let alpha = tenant(&state, "alpha").await;
     let default = tenant(&state, "default").await;
@@ -1655,19 +1676,19 @@ async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
     tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
         .await
         .expect("the held call reached the upstream");
-    for (path, token) in [(p, &a), ("/mcp/github", &d)] {
-        let r = mcp(
-            &app,
-            "POST",
-            path,
-            Some(token),
-            None,
-            &[],
-            Some(initialize()),
-        )
-        .await;
-        assert_unavailable_rpc(&r, "overloaded", path);
-    }
+    let r = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize())).await;
+    assert_unavailable_rpc(&r, "overloaded", p);
+    let r = mcp(
+        &app,
+        "POST",
+        "/mcp/github",
+        Some(&d),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let r = send(&app, "POST", "/t/alpha/token", &[], None).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json()["error"], json!("temporarily_unavailable"));
@@ -2145,4 +2166,218 @@ async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
         default_before,
         "nothing in the default chain"
     );
+}
+
+/// Every write of the tenants in force is followed by `forget_unserved`, which reads the
+/// tenants only once it holds `shares_lock`: a call that read an older set (a takeover's
+/// put-back, or a reload) cannot apply it after a later change's call applied the newer one.
+#[tokio::test]
+async fn an_older_set_of_tenants_is_never_put_in_force_last() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
+    let beta = "beta".to_owned();
+    assert!(state.limits.tenants_with_shares().contains(&beta));
+    let mut without_beta = (*state.tenants().others()).clone();
+    assert!(without_beta.entries.remove("beta").is_some());
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let st = &*state;
+        // A call that read the tenants with beta, and waits before it applies them.
+        s.spawn(move || {
+            crate::tenancy::after_reading_tenants(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }));
+            crate::tenancy::forget_unserved(st);
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first call read the tenants");
+        // A later change that removes beta, followed by its own call.
+        s.spawn(move || {
+            st.leadership
+                .change_memory(|c| {
+                    st.tenants().replace_others(c, without_beta);
+                })
+                .unwrap();
+            crate::tenancy::forget_unserved(st);
+            done_tx.send(()).unwrap();
+        });
+        // The second call waits for the first; without the lock it would finish here. Either
+        // way the first goes on after this.
+        let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        go_tx.send(()).unwrap();
+    });
+    assert!(
+        !state.limits.tenants_with_shares().contains(&beta),
+        "the set written last is the one in force"
+    );
+    assert!(!state.tenants_with_writer_shares().contains(&beta));
+}
+
+/// Default shares are an even part of the tenants' total: the tenants served can all hold
+/// their whole share at the same time. A tenant added later makes every default share
+/// smaller in place, and the places already held count against the new sizes: nothing
+/// overshoots the tenants' total.
+#[tokio::test]
+async fn default_shares_divide_the_tenants_total_evenly() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
+    let total = state.limits.tenants_in_flight_total();
+    let all = (*state.tenants().others()).clone();
+    let names = state.limits.tenants_with_shares();
+    assert!(names.len() >= 3, "{names:?}");
+    let (added, first) = (names[0].clone(), names[1..].to_vec());
+    // Without one tenant: the others' default shares each total / n, all held at once.
+    let mut fewer = all.clone();
+    fewer.entries.remove(&added);
+    let put = |tenants: crate::tenancy::Tenants| {
+        state
+            .leadership
+            .change_memory(|c| {
+                state.tenants().replace_others(c, tenants);
+            })
+            .unwrap();
+        crate::tenancy::forget_unserved(&state);
+    };
+    put(fewer);
+    let n = first.len();
+    // A tenant served before its share is set gets the default share for one more tenant.
+    assert_eq!(state.limits.default_share(), total / (n + 1));
+    let mut held = Vec::new();
+    let mut before = Vec::new();
+    for name in &first {
+        let (size, share) = state.limits.share_size(name).unwrap();
+        assert_eq!(size, total / n, "{name}");
+        let got = state.limits.take_all_of(name);
+        assert_eq!(got.len(), size, "{name} holds its whole share at once");
+        held.push(got);
+        before.push(share);
+    }
+    // One more tenant: every default share shrinks in place; the places held stay held and
+    // count, so the tenants' total is never passed.
+    put(all);
+    for (name, share) in first.iter().zip(&before) {
+        let (size, now) = state.limits.share_size(name).unwrap();
+        assert!(Arc::ptr_eq(share, &now), "{name}: the same share, resized");
+        assert_eq!(size, total / (n + 1), "{name}");
+        assert!(
+            state.limits.take_all_of(name).is_empty(),
+            "{name}: above its new size"
+        );
+    }
+    let late = state.limits.take_all_of(&added);
+    let in_use: usize = held.iter().map(Vec::len).sum::<usize>() + late.len();
+    assert!(
+        in_use <= total,
+        "{in_use} places held, the total is {total}"
+    );
+    drop(held);
+    // Once the others gave their places back, the added tenant gets its whole share.
+    drop(late);
+    let (size, _) = state.limits.share_size(&added).unwrap();
+    assert_eq!(state.limits.take_all_of(&added).len(), size);
+}
+
+/// Shares set by hand that add up to more than the tenants' total are said once when that
+/// starts (a warning, and `tenant_shares_oversubscribed` at 1) and once when it ends (an
+/// info line, the gauge back at 0); a change that leaves it as it was says nothing.
+#[tokio::test]
+async fn over_subscribed_shares_are_said_once_when_they_start_and_end() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let total = state.limits.tenants_in_flight_total() as u64;
+    let all = (*state.tenants().others()).clone();
+    let name = state.limits.tenants_with_shares()[0].clone();
+    let mut over = all.clone();
+    let entry = over.entries.get_mut(&name).unwrap();
+    let mut spec = (**entry.spec.as_ref().unwrap()).clone();
+    spec.caps.max_in_flight = total;
+    spec.caps.explicit.max_in_flight = true;
+    entry.spec = Some(Arc::new(spec));
+    // Logged and gauged as each set of tenants is put in force.
+    let put = |tenants: &crate::tenancy::Tenants| -> (String, String) {
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        // Keeps tracing's cached interest alive whatever other tests drop (as in config.rs).
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        tracing::subscriber::with_default(sub, || {
+            state
+                .leadership
+                .change_memory(|c| {
+                    state.tenants().replace_others(c, tenants.clone());
+                })
+                .unwrap();
+            crate::tenancy::forget_unserved(&state);
+        });
+        let gauge = state
+            .metrics
+            .render()
+            .lines()
+            .find(|l| l.contains("tenant_shares_oversubscribed{pool=\"max_in_flight\"}"))
+            .unwrap_or_default()
+            .to_owned();
+        let logged = buf.0.lock().unwrap().clone();
+        (String::from_utf8(logged).unwrap(), gauge)
+    };
+    let said = |text: &str, what: &str| text.matches(what).count();
+    const MORE: &str = "add up to more than the tenants may hold together";
+    const FIT: &str = "fit within what the tenants may hold together again";
+    let (text, gauge) = put(&over);
+    assert_eq!(said(&text, MORE), 1, "{text}");
+    assert!(text.contains("WARN"), "{text}");
+    assert!(gauge.ends_with(" 1"), "{gauge}");
+    let (text, gauge) = put(&over);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 0), "{text}");
+    assert!(gauge.ends_with(" 1"), "{gauge}");
+    let (text, gauge) = put(&all);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 1), "{text}");
+    assert!(text.contains("INFO"), "{text}");
+    assert!(gauge.ends_with(" 0"), "{gauge}");
+    let (text, _) = put(&all);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 0), "{text}");
+}
+
+/// The share a tenant served before its own share is set gets is worked out as every default
+/// share is: a platform value set by hand is kept, never replaced by an even part of the
+/// total.
+#[tokio::test]
+async fn a_late_tenants_default_share_keeps_a_value_set_by_hand() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.max_in_flight = 1024;
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(1);
+    f.config.tenancy.as_mut().unwrap().replay_capacity = Some(2);
+    let (_app, state) = f.server();
+    assert_eq!(state.limits.default_share(), 1);
+    assert_eq!(state.replay.default_share(), 2);
 }
