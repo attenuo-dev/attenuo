@@ -349,15 +349,21 @@ impl Inner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = &inner.store;
-        // The tenant's place among the store's connections first (`TenantConns`): a chain
-        // whose appends wait on its head hold at most the tenant's bound of the pool. A
-        // slack batch (a revocation, a narrowing reload) takes none, as it takes no share of
-        // the writer: it waits for a connection like any platform call.
-        let _slot = if slack {
-            None
+        // The chain's turn first, then the tenant's place among the store's connections
+        // (`TenantConns`): one append of a chain at a time holds a place and a connection and
+        // waits on the chain's head; the others wait for the turn holding neither, at most
+        // the store's lock timeout. A slack batch (a revocation, a narrowing reload) takes
+        // neither, as it takes no share of the writer: it waits for a connection like any
+        // platform call.
+        let (_turn, slot) = if slack {
+            (None, None)
         } else {
+            let turn = match inner.turns.take(tenant.as_str(), store.lock_timeout()) {
+                Ok(t) => t,
+                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
+            };
             match store.tenant_slot(crate::postgres::Scope::Tenant(tenant)) {
-                Ok(s) => s,
+                Ok(s) => (Some(turn), s),
                 Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
             }
         };
@@ -379,8 +385,13 @@ impl Inner {
         let mut records = Some(records);
         let body =
             (|| -> Result<(super::pending::Drained, chain_engine::Appended), CommitFailure> {
+                // A lock not granted in time (the chain's head, held by a unit of the same
+                // tenant or another node) is the chain being busy: `Overloaded`, a 503.
                 let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
-                    CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
+                    CommitFailure::NotCommitted(
+                        super::busy_if_lock_timeout(e),
+                        r.take().unwrap_or_default(),
+                    )
                 };
                 store
                     .fence(&mut tx, true)
@@ -460,7 +471,8 @@ impl Inner {
             .cloned()
             .into_iter()
             .collect();
-        let found = self.lookup_tenant(tenant, &last);
+        // Under the place this append holds (its connection is dropped): never a second one.
+        let found = self.lookup_tenant(tenant, &last, slot.as_ref());
         let mut outcome = chain_engine::settle_commit(&last, left_open, found);
         if appended.entries.is_empty() {
             if let chain_engine::Outcome::Committed { ours } = &mut outcome {
@@ -550,6 +562,7 @@ impl Inner {
         &self,
         tenant: &TenantId,
         entries: &[AuditEntry],
+        held: Option<&super::ConnSlot<'_>>,
     ) -> Result<Option<(u64, String)>, AuditError> {
         let Some(first) = entries.first() else {
             return Ok(None);
@@ -557,7 +570,7 @@ impl Inner {
         let id = first.record.id.to_string();
         let seq = big(first.seq, "seq")?;
         let t = tenant.as_str();
-        self.store.tenant_snapshot(tenant, |tx| {
+        self.store.tenant_snapshot_under(tenant, held, |tx| {
             tx.query_opt(
                 "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = $1 AND record_id = $2 \
                  ORDER BY seq = $3 DESC, seq LIMIT 1",

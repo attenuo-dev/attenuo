@@ -21,17 +21,21 @@
 //! A revocation is never refused for its share: an append that may use the slack at the
 //! chain's bound ([`ChainOptions::slack`](crate::ChainOptions)) is let through, as the bound
 //! lets it through, so that a tenant's flood cannot hold off a revocation of its leases. Such
-//! appends are not counted either, and on Postgres take no place among the tenant's
-//! connections. They are the records of an operator's action that changed something (a lease
+//! appends are not counted either, and on Postgres take no turn and no place among the
+//! tenant's connections. They are the records of an operator's action that changed something (a lease
 //! revocation, a keys reload, a reload that only removes or narrows entries, a budget refund),
 //! sent by an admin of the platform or of that tenant; nothing an agent or an unauthenticated
 //! caller can cause uses them. Only the writer's own bounds and the in-flight caps of the admin
 //! routes that send them hold them back.
 //!
-//! On Postgres an append also takes a place among the tenant's connections
-//! (`postgres::TenantConns`), before it asks the pool for one: a chain whose appends wait on
-//! its head row hold at most that bound of the pool. A wait on the head row is bounded by the
-//! store's lock and statement timeouts.
+//! On Postgres an append then takes its chain's turn (`ChainTurns`: one append of a chain at a
+//! time, the others waiting in order up to the store's lock timeout, holding no connection),
+//! then a place among the tenant's connections (`postgres::TenantConns`, waited for up to 250
+//! ms), then a connection. So a chain's flood holds one connection, waiting on its head row,
+//! and that wait is bounded by the lock timeout too; past it the append answers
+//! [`AuditError::Overloaded`] ([`CHAIN_BUSY`]). A tenant's chain with no share yet, once the
+//! server set a default cap ([`ChainShares::set_default_cap`]), gets a share of that cap made
+//! under the lock shares are dropped under, never no limit.
 //!
 //! The share is counted by a guard ([`ShareHold`]), taken before the append and given back when
 //! the append returns, panics or is abandoned: a count is never left held, and never goes
@@ -55,11 +59,15 @@ pub const SHARE_FULL: &str = "the tenant's share of the audit writer is full";
 /// their bound of the store's connections (Postgres).
 pub const CONNECTIONS_FULL: &str = "the tenant's share of the store's connections is full";
 
+/// The answer of an append of a tenant's chain that waited too long for its turn, or for the
+/// lock of its chain's head (Postgres): the chain is busy, not broken.
+pub const CHAIN_BUSY: &str = "the tenant's audit chain is busy";
+
 /// Whether an [`AuditError::Overloaded`] reason is a tenant's share refusing it
-/// ([`SHARE_FULL`] or [`CONNECTIONS_FULL`]): an overload of one tenant, not a fault of the
-/// store.
+/// ([`SHARE_FULL`], [`CONNECTIONS_FULL`] or [`CHAIN_BUSY`]): an overload of one tenant, not a
+/// fault of the store.
 pub fn is_tenant_share(reason: &str) -> bool {
-    reason == SHARE_FULL || reason == CONNECTIONS_FULL
+    reason == SHARE_FULL || reason == CONNECTIONS_FULL || reason == CHAIN_BUSY
 }
 
 /// The shares of the chains of the tenants other than the default (see the module docs).
@@ -68,6 +76,9 @@ pub struct ChainShares {
     by_tenant: Mutex<BTreeMap<TenantId, Arc<ChainShare>>>,
     /// The places of all tenants' chains together.
     total: Arc<Places>,
+    /// The cap a tenant's chain gets when it has no share yet ([`ChainShares::set_default_cap`]);
+    /// `usize::MAX`: none, such a chain is not limited.
+    default_cap: AtomicUsize,
 }
 
 impl Default for ChainShares {
@@ -75,6 +86,7 @@ impl Default for ChainShares {
         Self {
             by_tenant: Mutex::new(BTreeMap::new()),
             total: Arc::new(Places::new(usize::MAX)),
+            default_cap: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -202,6 +214,13 @@ impl ChainShares {
         self.total.cap.store(cap.max(1), Ordering::Release);
     }
 
+    /// Set the cap a tenant's chain gets while the platform has set it none (a tenant served
+    /// a moment before its share is set): its share is made then, with this cap, not served
+    /// until [`set`](Self::set), and it takes a place of the tenants' total like any other.
+    pub fn set_default_cap(&self, cap: usize) {
+        self.default_cap.store(cap.max(1), Ordering::Release);
+    }
+
     /// The cap of all tenants' chains together.
     pub fn tenants_total(&self) -> usize {
         self.total.cap.load(Ordering::Acquire)
@@ -254,8 +273,22 @@ impl ChainShares {
         let Some(tenant) = chain.tenant() else {
             return Ok(None);
         };
-        let Some(share) = self.get(tenant) else {
-            return Ok(None);
+        // Found (or made) and taken under the lock that `retain` drops shares under, so a
+        // share is never taken from after it was dropped, and a tenant served again never
+        // gets a second share beside places still held.
+        let mut map = self.lock();
+        let share = match map.get(tenant) {
+            Some(s) => Arc::clone(s),
+            None => {
+                let cap = self.default_cap.load(Ordering::Acquire);
+                if cap == usize::MAX {
+                    return Ok(None);
+                }
+                let made = Arc::new(ChainShare::new(cap));
+                made.served.store(false, Ordering::Release);
+                map.insert(tenant.clone(), Arc::clone(&made));
+                made
+            }
         };
         // The tenant's own place first, so that a tenant at its share takes nothing of the
         // total; then the total, giving the own place back when that is full.
@@ -268,6 +301,7 @@ impl ChainShares {
             share.refused.fetch_add(1, Ordering::Relaxed);
             return Err(AuditError::Overloaded(SHARE_FULL));
         }
+        drop(map);
         Ok(Some(ShareHold {
             share,
             total: Arc::clone(&self.total),
@@ -278,6 +312,150 @@ impl ChainShares {
         self.by_tenant
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One turn per tenant chain (Postgres): at most one append of a chain at a time holds a
+/// place among its tenant's connections and a connection, and waits on its chain's head row;
+/// the others wait here, holding neither, in the order they came (each takes a ticket, and the
+/// turn passes to the oldest ticket still waiting). A wait ends at its deadline: the waiter
+/// leaves the queue, so it never holds up the ones behind it.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default)]
+pub(crate) struct ChainTurns {
+    by_chain: Mutex<BTreeMap<String, Arc<Turn>>>,
+}
+
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default)]
+struct Turn {
+    state: Mutex<TurnState>,
+    passed: std::sync::Condvar,
+}
+
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default)]
+struct TurnState {
+    next: u64,
+    queue: std::collections::VecDeque<u64>,
+    held: bool,
+    /// Holders and waiters, so the turn is dropped from the map when no one needs it.
+    users: usize,
+}
+
+/// A chain's turn, held until dropped.
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct TurnHold<'a> {
+    turns: &'a ChainTurns,
+    chain: String,
+    turn: Arc<Turn>,
+}
+
+#[cfg(feature = "postgres")]
+impl ChainTurns {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<Turn>>> {
+        self.by_chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait for the turn of `chain`, at most `wait`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Overloaded`] ([`CHAIN_BUSY`]) when the wait ends first.
+    pub(crate) fn take(
+        &self,
+        chain: &str,
+        wait: std::time::Duration,
+    ) -> Result<TurnHold<'_>, AuditError> {
+        let until = std::time::Instant::now() + wait;
+        let turn = {
+            let mut map = self.lock();
+            let turn = Arc::clone(map.entry(chain.to_owned()).or_default());
+            turn.lock().users += 1;
+            turn
+        };
+        let hold = TurnHold {
+            turns: self,
+            chain: chain.to_owned(),
+            turn: Arc::clone(&turn),
+        };
+        let mut st = turn.lock();
+        let ticket = st.next;
+        st.next += 1;
+        st.queue.push_back(ticket);
+        loop {
+            if !st.held && st.queue.front() == Some(&ticket) {
+                st.queue.pop_front();
+                st.held = true;
+                return Ok(hold);
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                st.queue.retain(|t| *t != ticket);
+                drop(st);
+                // The one behind may be first now.
+                turn.passed.notify_all();
+                // `hold` is dropped without the turn: it only gives its use back.
+                let mut hold = hold;
+                hold.leave(false);
+                return Err(AuditError::Overloaded(CHAIN_BUSY));
+            }
+            st = turn
+                .passed
+                .wait_timeout(st, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The chains with a turn in use or waited for.
+    #[cfg(test)]
+    pub(crate) fn chains(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Turn {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl TurnHold<'_> {
+    /// Give the turn back (when `held`) and this use of it; drop the turn from the map when
+    /// no one uses it.
+    fn leave(&mut self, held: bool) {
+        let mut map = self.turns.lock();
+        let mut st = self.turn.lock();
+        if held {
+            st.held = false;
+        }
+        st.users -= 1;
+        let unused = st.users == 0;
+        drop(st);
+        if unused {
+            map.remove(&self.chain);
+        }
+        drop(map);
+        self.turn.passed.notify_all();
+        // Marks this hold as left, so its drop does nothing more.
+        self.chain.clear();
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for TurnHold<'_> {
+    fn drop(&mut self) {
+        if !self.chain.is_empty() {
+            self.leave(true);
+        }
     }
 }
 
@@ -397,10 +575,96 @@ mod tests {
         assert!(shares.hold(&ChainRef::of(&a), false).unwrap().is_some());
     }
 
+    /// A tenant's chain with no share yet (served a moment before the server set its share)
+    /// gets one of the default cap, not served, and takes a place of the tenants' total: it
+    /// is never unlimited. It is dropped like any share no longer served once not held.
+    #[test]
+    fn a_chain_with_no_share_yet_gets_the_default_cap() {
+        let shares = ChainShares::default();
+        let a = TenantId::parse("alpha").unwrap();
+        let chain = ChainRef::of(&a);
+        assert!(
+            shares.hold(&chain, false).unwrap().is_none(),
+            "no default: unlimited"
+        );
+        shares.set_tenants_total(3);
+        shares.set_default_cap(2);
+        let one = shares.hold(&chain, false).unwrap().unwrap();
+        let two = shares.hold(&chain, false).unwrap().unwrap();
+        assert!(matches!(
+            shares.hold(&chain, false),
+            Err(AuditError::Overloaded(SHARE_FULL))
+        ));
+        assert_eq!(shares.tenants_held(), 2);
+        assert!(shares.tenants().is_empty(), "made, not served");
+        // Set while held: the same share, served, with its count.
+        shares.set(&a, 4);
+        assert_eq!(shares.get(&a).unwrap().held(), 2);
+        drop((one, two));
+        shares.retain(&|_| false);
+        assert!(shares.get(&a).is_none());
+    }
+
     #[test]
     fn the_default_tenant_has_no_share() {
         let shares = ChainShares::default();
         shares.set(&TenantId::default_tenant(), 1);
         assert!(shares.tenants().is_empty());
+    }
+
+    /// A chain's turn: one holder at a time, the waiters served in the order they came; a
+    /// waiter whose deadline passes leaves the queue (it holds up no one) and is answered
+    /// `CHAIN_BUSY`; another chain's turn is never held up by it.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_chains_turn_is_fair_and_bounded() {
+        use std::time::Duration;
+        let turns = ChainTurns::default();
+        let first = turns.take("alpha", Duration::from_secs(5)).unwrap();
+        // Another chain is not held up.
+        drop(turns.take("beta", Duration::from_millis(1)).unwrap());
+        // A waiter past its deadline is refused, and leaves nothing behind.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            turns.take("alpha", Duration::from_millis(30)),
+            Err(AuditError::Overloaded(CHAIN_BUSY))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Waiters in order: each takes a ticket before the next starts.
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let (turns, order) = (&turns, &order);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            for i in 0..3 {
+                let ready_tx = ready_tx.clone();
+                s.spawn(move || {
+                    let t = turns.take("alpha", Duration::from_secs(10));
+                    ready_tx.send(()).unwrap();
+                    order.lock().unwrap().push(i);
+                    drop(t.unwrap());
+                });
+                // Wait until this waiter is queued: its ticket is the last one.
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let queued = {
+                        let map = turns.lock();
+                        let turn = map.get("alpha").unwrap();
+                        let st = turn.lock();
+                        st.queue.len()
+                    };
+                    if queued == i + 1 {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < until, "waiter {i} never queued");
+                    std::thread::yield_now();
+                }
+            }
+            drop(first);
+            for _ in 0..3 {
+                ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
+        assert_eq!(turns.chains(), 0, "no turn is kept once nobody uses it");
     }
 }

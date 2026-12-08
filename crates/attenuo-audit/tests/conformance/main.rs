@@ -191,6 +191,7 @@ macro_rules! with_cases {
             replay_first_use_then_refused_until_expiry => cases::replay::first_use_then_refused_until_expiry, [];
             replay_duplicates_and_all_or_none => cases::replay::duplicates_and_all_or_none, [];
             replay_full_is_refused => cases::replay::full_is_refused, [];
+            replay_a_tenants_calls_share_the_markers => cases::replay::a_tenants_calls_share_the_markers, [];
             // Item 8. Outbox.
             outbox_insert_once_per_event_id => cases::outbox::insert_once_per_event_id, [Outbox];
             outbox_open_rows_in_order => cases::outbox::open_rows_in_order, [Outbox];

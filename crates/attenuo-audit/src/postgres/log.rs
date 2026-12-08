@@ -287,6 +287,8 @@ pub(super) struct Inner {
     /// Each tenant's share of the writer (`crate::chain_share`): a tenant's appends hold a
     /// place of it, and take a connection one at a time, on the chain's turn.
     pub(super) shares: crate::chain_share::ChainShares,
+    /// One turn per tenant chain: one append of a chain at a time holds a connection.
+    pub(super) turns: crate::chain_share::ChainTurns,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -411,6 +413,7 @@ impl PostgresAudit {
                 walk: super::retention::AgeWalk::default(),
                 delivery_sink: None,
                 shares: crate::chain_share::ChainShares::default(),
+                turns: crate::chain_share::ChainTurns::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),

@@ -100,6 +100,30 @@ impl ReplayStore for PostgresLeaseStore {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    /// Under a place among `tenant`'s connections (`TenantConns`), as every call made on
+    /// behalf of a tenant's request.
+    fn use_all_once_for(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<ReplayOutcome, AuditError> {
+        let _slot = self.slot_of(tenant)?;
+        self.use_all_once(keys, now, capacity)
+    }
+
+    /// Under a place among `tenant`'s connections, as [`use_all_once_for`](Self::use_all_once_for).
+    fn is_used_for(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        key: &str,
+        now: i64,
+    ) -> Result<bool, AuditError> {
+        let _slot = self.slot_of(tenant)?;
+        self.is_used(key, now)
+    }
+
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {
         let key = digest(key);
         self.fenced_snapshot(|tx| {

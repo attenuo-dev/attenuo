@@ -991,6 +991,21 @@ pub(crate) fn retryable(e: &AuditError) -> bool {
     })
 }
 
+/// `e`, or [`AuditError::Overloaded`] ([`crate::chain_share::CHAIN_BUSY`]) when it is a lock
+/// that was not granted within `lock_timeout` (`55P03`): a busy row, not a fault of the store.
+pub(crate) fn busy_if_lock_timeout(e: AuditError) -> AuditError {
+    let AuditError::Database(db) = &e else {
+        return e;
+    };
+    if db
+        .downcast_ref::<ServerError>()
+        .is_some_and(|s| s.code() == SqlState::LOCK_NOT_AVAILABLE.code())
+    {
+        return AuditError::Overloaded(crate::chain_share::CHAIN_BUSY);
+    }
+    e
+}
+
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
 /// attempt.
 fn jitter(attempt: u32) -> Duration {
@@ -1076,72 +1091,202 @@ impl Writer for PostgresLeaseStore {
 /// section 8). Each tenant may hold at most half the pool (at least 1), and all of them
 /// together at most the pool less one eighth of it (at least 1), so one tenant's flood leaves
 /// connections to the others, and all tenants' floods leave some to the default tenant and the
-/// platform's own work. A place is taken before a connection of the pool and refused at once
-/// when the bound is reached ([`crate::chain_share::CONNECTIONS_FULL`]), so a refused call
-/// holds nothing and waits for nothing; it is given back by a guard ([`ConnSlot`]) on every
-/// path. With a pool of one connection no room is kept.
+/// platform's own work. A place is taken before a connection of the pool. A call that finds
+/// the bound reached waits for a place a short while ([`TenantConns::wait`]: 250 ms, or the
+/// pool's checkout timeout when that is shorter), holding no connection, then is refused
+/// ([`crate::chain_share::CONNECTIONS_FULL`]). A place is given back by a guard ([`ConnSlot`])
+/// on every path. With a pool of one connection no room is kept.
+///
+/// Background work of a tenant (its checkpoint signing and drain, its prune, the record of a
+/// delivery: [`Job`]) does not take the tenant's places: each kind of job has one connection
+/// of its own, for every tenant in turn, outside the tenants' total, and waits for it up to the
+/// checkout timeout. So request traffic cannot starve a tenant's background work, and that
+/// work takes at most one connection per kind from the room kept for the default tenant and
+/// the platform.
 #[derive(Debug)]
 pub(crate) struct TenantConns {
     /// The bound of one tenant.
     each: usize,
     /// The bound of all tenants together.
     together: usize,
-    /// What each tenant holds, and the sum.
-    held: Mutex<(HashMap<String, usize>, usize)>,
+    /// How long a call waits for a place.
+    wait: Duration,
+    /// How long a job waits for its connection.
+    job_wait: Duration,
+    /// What each tenant holds, the sum, and the jobs running.
+    held: Mutex<ConnsHeld>,
+    /// Signalled when a place is given back.
+    freed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ConnsHeld {
+    by_tenant: HashMap<String, usize>,
+    sum: usize,
+    jobs: std::collections::HashSet<Job>,
+}
+
+/// A kind of background work on tenant chains, with one connection of its own (see
+/// [`TenantConns`]). Set for the current thread by [`Job::enter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Job {
+    /// The checkpoint signer and the drain of pending records (the store's own threads).
+    Signer,
+    /// A tenant chain's prune and the anchors it writes.
+    Prune,
+    /// The record of a delivery to the audit sink.
+    Delivery,
+}
+
+thread_local! {
+    static JOB: std::cell::Cell<Option<Job>> = const { std::cell::Cell::new(None) };
+}
+
+impl Job {
+    /// Mark this thread as running this kind of job until the guard is dropped (the kind
+    /// before comes back then, also when the thread unwinds).
+    pub(crate) fn enter(self) -> JobGuard {
+        JobGuard(JOB.with(|j| j.replace(Some(self))))
+    }
+
+    /// The job of this thread: the one [`Job::enter`] set, or [`Job::Signer`] on the store's own
+    /// threads ([`FenceScope::Background`]).
+    fn current() -> Option<Self> {
+        JOB.with(std::cell::Cell::get).or_else(|| {
+            (FenceScope::current() == Some(FenceScope::Background)).then_some(Self::Signer)
+        })
+    }
+}
+
+/// The job of a thread, until dropped ([`Job::enter`]).
+pub(crate) struct JobGuard(Option<Job>);
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        JOB.with(|j| j.set(self.0));
+    }
 }
 
 impl TenantConns {
-    fn for_pool(pool_size: usize) -> Self {
+    fn for_pool(pool_size: usize, checkout_timeout: Duration) -> Self {
         let pool = pool_size.max(1);
         let together = pool.saturating_sub((pool / 8).max(1)).max(1);
         let each = (pool / 2).max(1).min(together);
         Self {
             each,
             together,
-            held: Mutex::new((HashMap::new(), 0)),
+            wait: checkout_timeout.min(Duration::from_millis(250)),
+            job_wait: checkout_timeout,
+            held: Mutex::new(ConnsHeld::default()),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ConnsHeld> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until `free` says a place is free, at most `wait`.
+    fn wait_for<'a>(
+        &'a self,
+        mut held: std::sync::MutexGuard<'a, ConnsHeld>,
+        wait: Duration,
+        free: impl Fn(&ConnsHeld) -> bool,
+    ) -> Option<std::sync::MutexGuard<'a, ConnsHeld>> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if free(&held) {
+                return Some(held);
+            }
+            let left = until.checked_duration_since(std::time::Instant::now())?;
+            if left.is_zero() {
+                return None;
+            }
+            held = self
+                .freed
+                .wait_timeout(held, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
     }
 
     fn take(&self, tenant: &TenantId) -> Result<ConnSlot<'_>, AuditError> {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (by_tenant, sum) = &mut *held;
-        let mine = by_tenant.get(tenant.as_str()).copied().unwrap_or(0);
-        if mine >= self.each || *sum >= self.together {
+        let (each, together) = (self.each, self.together);
+        let Some(mut held) = self.wait_for(self.lock(), self.wait, |h| {
+            h.by_tenant.get(tenant.as_str()).copied().unwrap_or(0) < each && h.sum < together
+        }) else {
             return Err(AuditError::Overloaded(crate::chain_share::CONNECTIONS_FULL));
-        }
-        *by_tenant.entry(tenant.as_str().to_owned()).or_insert(0) += 1;
-        *sum += 1;
+        };
+        *held
+            .by_tenant
+            .entry(tenant.as_str().to_owned())
+            .or_insert(0) += 1;
+        held.sum += 1;
         Ok(ConnSlot {
             conns: self,
-            tenant: tenant.as_str().to_owned(),
+            holder: Holder::Tenant(tenant.as_str().to_owned()),
+        })
+    }
+
+    fn take_job(&self, job: Job) -> Result<ConnSlot<'_>, AuditError> {
+        let Some(mut held) = self.wait_for(self.lock(), self.job_wait, |h| !h.jobs.contains(&job))
+        else {
+            return Err(AuditError::Overloaded(crate::chain_share::CONNECTIONS_FULL));
+        };
+        held.jobs.insert(job);
+        Ok(ConnSlot {
+            conns: self,
+            holder: Holder::Job(job),
         })
     }
 }
 
-/// One place among a tenant's connections ([`TenantConns`]), given back when dropped.
+#[derive(Debug)]
+enum Holder {
+    Tenant(String),
+    Job(Job),
+}
+
+/// One place among a tenant's connections, or a job's connection ([`TenantConns`]), given
+/// back when dropped.
+#[derive(Debug)]
 pub(crate) struct ConnSlot<'a> {
     conns: &'a TenantConns,
-    tenant: String,
+    holder: Holder,
+}
+
+impl ConnSlot<'_> {
+    /// Whether a call for `tenant` may use this place: it is `tenant`'s, or a job's (a job
+    /// works for one tenant at a time).
+    pub(crate) fn covers(&self, tenant: &TenantId) -> bool {
+        match &self.holder {
+            Holder::Tenant(t) => t == tenant.as_str(),
+            Holder::Job(_) => true,
+        }
+    }
 }
 
 impl Drop for ConnSlot<'_> {
     fn drop(&mut self) {
-        let mut held = self
-            .conns
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (by_tenant, sum) = &mut *held;
-        if let Some(n) = by_tenant.get_mut(&self.tenant) {
-            *n -= 1;
-            if *n == 0 {
-                by_tenant.remove(&self.tenant);
+        let mut held = self.conns.lock();
+        match &self.holder {
+            Holder::Tenant(t) => {
+                if let Some(n) = held.by_tenant.get_mut(t) {
+                    *n -= 1;
+                    if *n == 0 {
+                        held.by_tenant.remove(t);
+                    }
+                    held.sum -= 1;
+                }
             }
-            *sum -= 1;
+            Holder::Job(j) => {
+                held.jobs.remove(j);
+            }
         }
+        drop(held);
+        self.conns.freed.notify_all();
     }
 }
 
@@ -1434,7 +1579,7 @@ impl PostgresLeaseStore {
             span_key: SpanKey::new(&key("span_key")?),
             user_key: UserKey::new(&key("user_key")?),
             schema: config.schema.clone(),
-            tenant_conns: TenantConns::for_pool(config.pool_size),
+            tenant_conns: TenantConns::for_pool(config.pool_size, config.checkout_timeout),
             pool,
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
@@ -1451,18 +1596,37 @@ impl PostgresLeaseStore {
         self.pool.manager().config.io_timeout
     }
 
+    /// `lock_timeout` of every transaction.
+    pub(crate) fn lock_timeout(&self) -> Duration {
+        self.pool.manager().config.lock_timeout
+    }
+
     /// A place among the connections of `scope`'s tenant, taken before a connection of the
     /// pool: `None` for the default tenant and the scopes of no tenant, which the bound does
-    /// not limit.
+    /// not limit. On a thread that runs a background [`Job`], that job's own connection
+    /// instead.
     ///
     /// # Errors
     ///
-    /// [`AuditError::Overloaded`] ([`crate::chain_share::CONNECTIONS_FULL`]) at once when the
-    /// tenant, or all tenants together, hold their bound: the call does not wait.
+    /// [`AuditError::Overloaded`] ([`crate::chain_share::CONNECTIONS_FULL`]) when the
+    /// tenant, or all tenants together, hold their bound for longer than the short wait of
+    /// [`TenantConns`], or a job's connection stays taken past the checkout timeout.
     pub(crate) fn tenant_slot(&self, scope: Scope<'_>) -> Result<Option<ConnSlot<'_>>, AuditError> {
         match scope {
-            Scope::Tenant(t) if !t.is_default() => self.tenant_conns.take(t).map(Some),
+            Scope::Tenant(t) => self.slot_of(t),
             _ => Ok(None),
+        }
+    }
+
+    /// [`tenant_slot`](Self::tenant_slot) for a call made on behalf of `tenant` whose rows
+    /// are not the tenant's own (its replay markers).
+    pub(crate) fn slot_of(&self, tenant: &TenantId) -> Result<Option<ConnSlot<'_>>, AuditError> {
+        if tenant.is_default() {
+            return Ok(None);
+        }
+        match Job::current() {
+            Some(job) => self.tenant_conns.take_job(job).map(Some),
+            None => self.tenant_conns.take(tenant).map(Some),
         }
     }
 
@@ -1777,6 +1941,31 @@ impl PostgresLeaseStore {
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         let _slot = self.tenant_slot(scope)?;
+        self.snapshot_in(scope, f)
+    }
+
+    /// [`tenant_snapshot`](Self::tenant_snapshot) under `held`, a place of `tenant` the caller
+    /// already holds and whose connection it dropped (the lookup after a commit whose outcome
+    /// is open): no second place is taken, so a tenant at its bound can still settle it.
+    pub(crate) fn tenant_snapshot_under<R>(
+        &self,
+        tenant: &TenantId,
+        held: Option<&ConnSlot<'_>>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        match held {
+            Some(slot) if slot.covers(tenant) => self.snapshot_in(Scope::Tenant(tenant), f),
+            _ => self.scoped_snapshot(Scope::Tenant(tenant), f),
+        }
+    }
+
+    /// The snapshot of [`scoped_snapshot`](Self::scoped_snapshot), with the place (if any)
+    /// held by the caller.
+    fn snapshot_in<R>(
+        &self,
+        scope: Scope<'_>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
         let mut conn = self.pool.get()?;
         let deadline = Deadline::after(self.io_timeout());
         let mut tx = self.begin(
@@ -2427,8 +2616,17 @@ mod tests {
     /// refused holds nothing, and every place comes back when its guard goes.
     #[test]
     fn tenants_hold_at_most_their_bound_of_connections() {
-        let conns = TenantConns::for_pool(16);
+        let wait = Duration::from_millis(20);
+        let conns = TenantConns::for_pool(16, wait);
         assert_eq!((conns.each, conns.together), (8, 14));
+        assert_eq!(
+            conns.wait, wait,
+            "the shorter of 250 ms and the checkout timeout"
+        );
+        assert_eq!(
+            TenantConns::for_pool(16, Duration::from_secs(5)).wait,
+            Duration::from_millis(250)
+        );
         let (a, b) = (
             TenantId::parse("alpha").unwrap(),
             TenantId::parse("beta").unwrap(),
@@ -2441,15 +2639,48 @@ mod tests {
             refused(conns.take(&b)),
             "all tenants at their bound together"
         );
+        // Jobs take no tenant's place: one connection per kind, outside the tenants' total.
+        let prune = conns.take_job(Job::Prune).unwrap();
+        let signer = conns.take_job(Job::Signer).unwrap();
+        assert!(
+            refused(conns.take_job(Job::Prune)),
+            "one connection per kind"
+        );
+        drop((prune, signer));
         held.pop();
         assert!(conns.take(&b).is_ok());
         drop(held);
-        assert_eq!(conns.held.lock().unwrap().1, 0);
+        let left = conns.lock();
+        assert_eq!((left.sum, left.by_tenant.len(), left.jobs.len()), (0, 0, 0));
+        drop(left);
         // A pool of one keeps no room; a pool of two lets each tenant hold one.
-        let one = TenantConns::for_pool(1);
+        let one = TenantConns::for_pool(1, wait);
         assert_eq!((one.each, one.together), (1, 1));
-        let two = TenantConns::for_pool(2);
+        let two = TenantConns::for_pool(2, wait);
         assert_eq!((two.each, two.together), (1, 1));
+    }
+
+    /// A call that finds its tenant at the bound waits for a place given back, holding no
+    /// connection, rather than being refused at once.
+    #[test]
+    fn a_call_at_the_bound_waits_for_a_place() {
+        let conns = std::sync::Arc::new(TenantConns::for_pool(2, Duration::from_secs(5)));
+        let a = TenantId::parse("alpha").unwrap();
+        let first = conns.take(&a).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (conns, a) = (&conns, &a);
+            s.spawn(move || {
+                let got = conns.take(a).map(|_| ());
+                tx.send(got).unwrap();
+            });
+            // Not answered while the place is held (the waiter is inside its wait).
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(first);
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("answered once the place came back")
+                .expect("and given the place");
+        });
     }
 
     #[test]
@@ -2661,6 +2892,18 @@ mod tests {
             assert_eq!(retryable(&e), retry, "{code}");
         }
         assert!(pool::breaks(&tokio_postgres::Error::__private_api_timeout()));
+    }
+
+    /// A lock not granted within `lock_timeout` is the chain being busy; other errors stay.
+    #[test]
+    fn a_lock_timeout_is_a_busy_chain() {
+        let busy = busy_if_lock_timeout(db_error(ServerError::for_tests("ERROR", "55P03", "m")));
+        assert!(matches!(
+            busy,
+            AuditError::Overloaded(why) if crate::is_tenant_share(why)
+        ));
+        let other = busy_if_lock_timeout(db_error(ServerError::for_tests("ERROR", "57014", "m")));
+        assert!(matches!(other, AuditError::Database(_)));
     }
 
     /// A password file or client key that others may read is refused; one only its owner

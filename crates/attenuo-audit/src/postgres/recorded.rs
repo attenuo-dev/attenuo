@@ -745,7 +745,9 @@ impl ChangeUnit for PgUnit<'_> {
             return Ok(Vec::new());
         }
         self.ensure_begun(st)?;
+        // A lock of the chain's head not granted in time is the chain being busy (503).
         self.chain_records(st, records, opts)
+            .map_err(super::busy_if_lock_timeout)
     }
 
     fn commit(self: Box<Self>) -> Result<(), ChangeFailed> {
@@ -797,7 +799,8 @@ impl ChangeUnit for PgUnit<'_> {
         let sent = self.on_tx(st, |tx| inner.send_commit(tx, fault));
         st.gate = None;
         let conn = st.conn.take();
-        let _slot = st.slot.take();
+        // Kept to the end: the lookup of an open outcome reads under it, never a second one.
+        let slot = st.slot.take();
         let chained = st.chained.take();
         let error = match sent {
             Ok(Ok(())) => {
@@ -839,7 +842,7 @@ impl ChangeUnit for PgUnit<'_> {
         #[cfg(any(test, feature = "testing"))]
         super::log::take_hook(&inner.hooks.before_lookup);
         let lookup = |last: &[AuditEntry]| match &c.tenant {
-            Some(t) => self.audit.inner.lookup_tenant(t, last),
+            Some(t) => self.audit.inner.lookup_tenant(t, last, slot.as_ref()),
             None => inner.lookup(last),
         };
         #[cfg(any(test, feature = "testing"))]
