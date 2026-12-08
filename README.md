@@ -7,6 +7,12 @@
 [![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange.svg)](docs/spec/rfc-0001-attenuo.md)
 <!-- TODO once published: crates.io and docs.rs badges for attenuo-core -->
 
+**Website:** [attenuo.dev](https://attenuo.dev). Join the waitlist there to get one email when a release ships.
+
+**Your AI agent holds one token that can do everything. attenuo gives each agent, and each sub-agent, only what its task needs, and checks every tool call against it.**
+
+In a test with a local open model, 207 of 936 injected attacks worked when the agent ran alone, and 25 worked behind attenuo. That is one model and one run per case, and the agent also finished fewer tasks behind attenuo (324 instead of 384). [All numbers and their limits](docs/numbers.md).
+
 When you give an AI agent access to your GitHub, your mail or your bank, it usually gets one broad token, and every tool call it makes after that is allowed. If a poisoned issue or web page talks the agent into something, nothing stands between the instruction and your data. attenuo is a self-hosted server and proxy for that gap. A user's login becomes a token for an agent, and the agent can hand a narrower token to each sub-agent it uses. Every tool call goes through attenuo, which checks it against what was delegated and against a Cedar policy that sees the call's arguments. You can revoke a running session, and every decision is written to a hash-chained audit log. It works with any OIDC identity provider and is written in Rust, with Python and TypeScript SDKs.
 
 **Status: pre-alpha.** The design is in [RFC-0001](docs/spec/rfc-0001-attenuo.md) and is still open for comment. Nothing here is ready for production use and formats will change before 1.0. See [Status](#status) for what has and has not been tested.
