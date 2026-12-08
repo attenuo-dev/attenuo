@@ -21,7 +21,6 @@ use attenuo_audit::{
 use crate::audit::issuer;
 use crate::cluster::Bare;
 use crate::common::record;
-use crate::wait_blocked;
 
 /// How the proxy treats the bytes of every connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,13 +218,29 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         std::thread::spawn(move || scope.run(|| log.append(rec)))
     };
     held.recv().unwrap();
-    let pid = i32::try_from(db.value(&format!(
-        "SELECT coalesce(max(pid), 0)::bigint FROM pg_locks \
-         WHERE relation = '{}.cluster_epoch'::regclass AND granted AND pid <> pg_backend_pid()",
-        db.config.schema
-    )))
-    .unwrap();
-    assert!(pid > 0, "the cut-off append holds no lock on the epoch row");
+    // Every backend of the cut-off node that holds the epoch's lock: besides the append,
+    // another of its connections may be in a transaction when the proxy holds, and a takeover
+    // waits for each share holder of the epoch row in turn, so it may be seen waiting on
+    // either.
+    let holders: Vec<i32> = db
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT coalesce(string_agg(DISTINCT pid::text, ','), '') FROM pg_locks \
+                 WHERE relation = '{}.cluster_epoch'::regclass AND granted \
+                 AND pid <> pg_backend_pid()",
+                db.config.schema
+            ))
+        })
+        .unwrap()
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert!(
+        !holders.is_empty(),
+        "the cut-off append holds no lock on the epoch row"
+    );
 
     // Node `b` (not behind the proxy) takes over: it waits for the cut-off transaction.
     db.run_out();
@@ -244,7 +259,7 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         }
     });
     assert!(
-        wait_blocked(&watcher, pid, 1, || other.is_finished()),
+        wait_blocked_by_any(&watcher, &holders, || other.is_finished()),
         "the takeover did not wait for the cut-off transaction"
     );
     let (_b, epoch) = other.join().unwrap();
@@ -289,4 +304,20 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         db.value("SELECT max(seq) FROM audit"),
         db.value("SELECT seq FROM audit_head")
     );
+}
+
+/// [`crate::wait_blocked`] for a backend blocked by any of `pids`.
+fn wait_blocked_by_any(
+    watcher: &attenuo_audit::PostgresLeaseStore,
+    pids: &[i32],
+    done: impl Fn() -> bool,
+) -> bool {
+    let mut blocked = false;
+    crate::eventually(|| {
+        blocked = pids
+            .iter()
+            .any(|pid| watcher.blocked_by(*pid).unwrap() >= 1);
+        blocked || done()
+    });
+    blocked
 }
