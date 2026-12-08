@@ -767,14 +767,6 @@ fn exchange_verified(
     // together, so a request refused as a replay of one does not use up the other (SR-44), as
     // at hop 0. If this refuses, the token just minted is dropped before its lease is
     // registered, so it could not be used anyway.
-    // A tenant at its quota of live leases is refused before its credentials are spent: the
-    // count in the lease's transaction below still decides, and a request that loses the race
-    // for the last place to another is refused there, with its credentials spent.
-    tenant
-        .stores
-        .leases
-        .check_quota(attenuo_audit::QuotaKind::LiveLeases, now)
-        .map_err(quota_failure)?;
     let exchange_key = format!("exchange\n{}\n{}", parent.claims.jti, req.actor.0);
     let actor_key =
         actor.map(|(verified, token)| (verified.replay_key(token), verified.replay_until()));
@@ -782,13 +774,31 @@ fn exchange_verified(
     if let Some((key, until)) = &actor_key {
         keys.push((key.as_str(), *until));
     }
+    let replay_failure = |r: ReplayRefusal| match r {
+        ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
+        ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
+    };
+    // A tenant at its quota of live leases is refused before its credentials are spent: the
+    // count in the lease's transaction below still decides, and a request that loses the race
+    // for the last place to another is refused there, with its credentials spent. A replay is
+    // answered as a replay whatever the quota holds: the keys are read (not recorded) first.
+    if let Err(e) = tenant
+        .stores
+        .leases
+        .check_quota(attenuo_audit::QuotaKind::LiveLeases, now)
+    {
+        if matches!(e, attenuo_audit::AuditError::TenantQuotaExceeded { .. }) {
+            state
+                .replay
+                .refuse_used(tenant.id(), &keys, now)
+                .map_err(replay_failure)?;
+        }
+        return Err(quota_failure(e));
+    }
     state
         .replay
         .use_all_once(tenant.id(), &keys, now)
-        .map_err(|r| match r {
-            ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
-            ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
-        })?;
+        .map_err(replay_failure)?;
     #[cfg(test)]
     after_spent(parent.chain.hops.last().map_or("", |h| h.lease.0.as_str()));
     // The response carries no chain; read it back from the token we just minted.

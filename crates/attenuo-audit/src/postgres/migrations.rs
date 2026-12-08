@@ -938,8 +938,11 @@ pub(crate) fn migrate_to(
         ms(step_bound)
     );
     if conn.server_version >= 170_000 {
+        // Off first: a timer a role or database default armed as the transaction began is
+        // not raised by setting a larger value, only stopped by 0 (as `import` does); then
+        // the step's own bound. Not testable on a server before 17, which has no such timer.
         bounds.push_str(&format!(
-            " SET LOCAL transaction_timeout = {};",
+            " SET LOCAL transaction_timeout = 0; SET LOCAL transaction_timeout = {};",
             ms(step_bound)
         ));
     }

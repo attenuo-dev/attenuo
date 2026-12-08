@@ -1013,6 +1013,24 @@ pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
     e
 }
 
+/// `e`, or [`AuditError::Overloaded`] with `why` when it ended a statement that does nothing
+/// but wait for one lock: the lock not granted within `lock_timeout` (`55P03`), or the
+/// statement's `statement_timeout` (`57014`) reached first. The two are 5 s each by default,
+/// and the statement's timer starts first, so with the defaults a wait usually ends as
+/// `57014`. Only for such a statement: elsewhere `57014` is a slow statement, a fault.
+pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
+    let AuditError::Database(db) = &e else {
+        return e;
+    };
+    if db.downcast_ref::<ServerError>().is_some_and(|s| {
+        s.code() == SqlState::LOCK_NOT_AVAILABLE.code()
+            || s.code() == SqlState::QUERY_CANCELED.code()
+    }) {
+        return AuditError::Overloaded(why);
+    }
+    e
+}
+
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
 /// attempt.
 fn jitter(attempt: u32) -> Duration {

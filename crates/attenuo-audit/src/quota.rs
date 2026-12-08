@@ -191,7 +191,10 @@ pub(crate) fn within(
 /// byte) is after `now`; one below `floor` is before it; one in between is in the second of
 /// `now` and is compared with `now` itself. So a count of the times after `now` reads through
 /// an index on the text and parses only the times of one second. A time written with another
-/// offset does not sort as time and is always compared with `now` itself.
+/// offset does not sort as time and is always compared with `now` itself. A `Z` time written
+/// with a lowercase `t` (RFC 3339 allows it; the server never writes one) sorts after every
+/// `T` of its day, so it is counted as live until its day ends: an over-count, on the safe
+/// side.
 pub(crate) fn second_bounds(now: OffsetDateTime) -> (String, String) {
     let whole = |t: OffsetDateTime| {
         let t = t.to_offset(time::UtcOffset::UTC);

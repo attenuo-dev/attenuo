@@ -2242,7 +2242,7 @@ async fn a_tenant_at_its_live_lease_quota_is_refused_alone() {
     let alpha = tenant(&state, "alpha").await;
     // A root and its exchange: two live leases; a second root: three.
     let (first, first_lease) = mint_root(&state, &alpha);
-    let a = exchange("alpha", first).await;
+    let a = exchange("alpha", first.clone()).await;
     assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
     let (second, _) = mint_root(&state, &alpha);
     let full = exchange("alpha", second.clone()).await;
@@ -2269,6 +2269,28 @@ async fn a_tenant_at_its_live_lease_quota_is_refused_alone() {
     assert_eq!(denied.len(), 1, "{denied:?}");
     assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
     assert_eq!(denied[0].reason, crate::error::REASON_TENANT_QUOTA_EXCEEDED);
+    // A replay at the full quota is answered and recorded as a replay, not as the quota.
+    let replay = exchange("alpha", first).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay.json()
+    );
+    assert_eq!(replay.code(), "replayed", "{:?}", replay.json());
+    let decision = replay.json()["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a decision id: {:?}", replay.json()))
+        .to_owned();
+    let replayed: Vec<_> = records_of(&alpha, "token.exchange")
+        .into_iter()
+        .filter(|r| r.id.to_string() == decision)
+        .collect();
+    assert_eq!(replayed.len(), 1, "{replayed:?}");
+    assert_eq!(
+        replayed[0].reason,
+        crate::routes::token::REASON_EXCHANGE_REPLAYED
+    );
     for name in ["beta", "default"] {
         let t = tenant(&state, name).await;
         for _ in 0..2 {
@@ -2289,7 +2311,8 @@ async fn a_tenant_at_its_live_lease_quota_is_refused_alone() {
 
 /// A tenant at its `max_live_leases` is refused an IdP credential (`429
 /// tenant_quota_exceeded`) before the credential is spent: once a place is free, the same ID
-/// token gets its root token, where a spent one would be `replayed`.
+/// token gets its root token, where a spent one would be `replayed`; at the full quota again,
+/// the same ID token is answered as the replay it is.
 #[tokio::test]
 async fn an_idp_credential_refused_by_the_quota_is_not_spent() {
     let key = attenuo_token::dpop::DpopKey::generate().unwrap();
@@ -2350,8 +2373,17 @@ async fn an_idp_credential_refused_by_the_quota_is_not_spent() {
     );
     assert_eq!(full.code(), crate::error::TENANT_QUOTA_EXCEEDED);
     attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &held, "r", state.now()).unwrap();
-    let a = send(&app, "POST", "/t/alpha/token", &[], Some(body)).await;
+    let a = send(&app, "POST", "/t/alpha/token", &[], Some(body.clone())).await;
     assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    // The quota is full again: the same ID token sent once more is a replay, not the quota.
+    let replay = send(&app, "POST", "/t/alpha/token", &[], Some(body)).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay.json()
+    );
+    assert_eq!(replay.code(), "replayed", "{:?}", replay.json());
 }
 
 /// An exchange that passed the check of the quota and spent its credentials, then lost the

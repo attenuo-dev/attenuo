@@ -141,10 +141,15 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
                  VALUES ($1, 0, $2, $3) ON CONFLICT (tenant) DO NOTHING",
                 &[&t, &genesis, &epoch],
             )?;
-            let row = self.tx.query_one(
-                "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1 FOR UPDATE",
-                &[&t],
-            )?;
+            // A wait for the head that ends at `lock_timeout` or, first with the defaults,
+            // at `statement_timeout` is the chain being busy (503), not a fault.
+            let row = self
+                .tx
+                .query_one(
+                    "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1 FOR UPDATE",
+                    &[&t],
+                )
+                .map_err(|e| super::busy_on_wait(e, crate::chain_share::CHAIN_BUSY))?;
             return Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?));
         }
         match self.tx.query_opt(

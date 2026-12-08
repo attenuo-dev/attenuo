@@ -390,6 +390,46 @@ fn a_write_that_waits_too_long_for_the_quota_lock_is_busy() {
     ApprovalStoreIn::create_approval(&store, &aa, &approval(1, "aa-run-0", "aa-hop")).unwrap();
 }
 
+/// With the default timeouts (`lock_timeout` and `statement_timeout` both 5 s), a write that
+/// waits for the tenant's quota lock ends at the statement's timeout as often as at the
+/// lock's: either way it is `QUOTA_BUSY` (a 503), and writes nothing.
+#[test]
+fn a_wait_for_the_quota_lock_with_the_default_timeouts_is_busy() {
+    let Some(base) = base("a_wait_for_the_quota_lock_with_the_default_timeouts_is_busy") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let defaults = attenuo_audit::PostgresConfig::new("");
+    let store = schema.open(|c| {
+        c.lock_timeout = defaults.lock_timeout;
+        c.statement_timeout = defaults.statement_timeout;
+        c.io_timeout = defaults.io_timeout;
+    });
+    let aa = tenant("aa");
+    LeaseRegistryIn::tenant_quotas(&store).serve(
+        &[(aa.clone(), TenantQuota::new(Some(10), None))],
+        TenantQuota::none(),
+    );
+    let key =
+        PostgresLeaseStore::lock_key(&schema.config.schema, "tenant_quota", &["aa", "leases"]);
+    let gate = schema.open(|c| c.idle_in_transaction_timeout = std::time::Duration::from_secs(60));
+    std::thread::scope(|scope| {
+        let held = hold(
+            scope,
+            &gate,
+            format!("SELECT pg_advisory_xact_lock({key})"),
+            false,
+        );
+        let got = LeaseRegistryIn::register_issued(&store, &aa, &issued("aa-new"));
+        assert!(
+            matches!(&got, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::QUOTA_BUSY),
+            "{got:?}"
+        );
+        held.finish();
+    });
+    LeaseRegistryIn::register_issued(&store, &aa, &issued("aa-new")).unwrap();
+}
+
 /// Each migration step runs under bounds of its own, not the session's: a config whose
 /// `statement_timeout` is one millisecond still builds the indexes of migration 16 on a
 /// populated schema. A lock another session holds on a table the step changes (a node of the

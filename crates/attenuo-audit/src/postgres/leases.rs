@@ -605,7 +605,8 @@ pub(crate) fn subject_lock<'a>(t: &'a str, subject: &'a str) -> (&'static str, V
 /// renewal, a new approval) makes it first, which `PgUnit` checks in debug builds. It is in the
 /// database, so it
 /// holds across every path (a change unit or a write of its own) and every node. Taken only
-/// for a tenant with a cap of `kind`. A wait past `lock_timeout` is
+/// for a tenant with a cap of `kind`. A wait past `lock_timeout`, or past `statement_timeout`
+/// when that ends it first (as it does with the defaults, both 5 s), is
 /// [`AuditError::Overloaded`] ([`crate::chain_share::QUOTA_BUSY`]): the tenant's writes are
 /// busy, nothing was written, and the caller may try again.
 pub(super) fn lock_quota(
@@ -614,7 +615,7 @@ pub(super) fn lock_quota(
     kind: crate::QuotaKind,
 ) -> Result<(), AuditError> {
     tx.lock_keys([("tenant_quota", vec![t, kind.lock_part()])])
-        .map_err(|e| super::busy_as(e, crate::chain_share::QUOTA_BUSY))
+        .map_err(|e| super::busy_on_wait(e, crate::chain_share::QUOTA_BUSY))
 }
 
 /// How many live leases tenant `t` holds at `now` (not revoked, expiry after `now`), read

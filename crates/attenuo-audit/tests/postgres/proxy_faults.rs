@@ -222,27 +222,24 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
     // another of its connections may be in a transaction when the proxy holds, and a takeover
     // waits for each share holder of the epoch row in turn, so it may be seen waiting on
     // either.
-    let holders: Vec<i32> = db
-        .admin
-        .with_raw_tx(|tx| {
-            tx.value_text(&format!(
-                "SELECT coalesce(string_agg(DISTINCT pid::text, ','), '') FROM pg_locks \
-                 WHERE relation = '{}.cluster_epoch'::regclass AND granted \
-                 AND pid <> pg_backend_pid()",
-                db.config.schema
-            ))
-        })
-        .unwrap()
-        .split(',')
-        .filter(|p| !p.is_empty())
-        .map(|p| p.parse().unwrap())
-        .collect();
+    let holders = pids_of(
+        &db.admin,
+        &format!(
+            "SELECT DISTINCT pid FROM pg_locks \
+             WHERE relation = '{}.cluster_epoch'::regclass AND granted \
+             AND pid <> pg_backend_pid()",
+            db.config.schema
+        ),
+    );
     assert!(
         !holders.is_empty(),
         "the cut-off append holds no lock on the epoch row"
     );
 
-    // Node `b` (not behind the proxy) takes over: it waits for the cut-off transaction.
+    // Node `b` (not behind the proxy) takes over: it waits for the cut-off transaction. Its
+    // connection is the one backend made after this list (node `a`'s, behind the held proxy,
+    // run nothing), so a backend of `a` waiting on the append is never taken for it.
+    let before = pids_of(&watcher, "SELECT pid FROM pg_stat_activity");
     db.run_out();
     let started = Instant::now();
     let other = std::thread::spawn({
@@ -259,7 +256,7 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         }
     });
     assert!(
-        wait_blocked_by_any(&watcher, &holders, || other.is_finished()),
+        wait_blocked_by_any(&watcher, &holders, &before, || other.is_finished()),
         "the takeover did not wait for the cut-off transaction"
     );
     let (_b, epoch) = other.join().unwrap();
@@ -306,17 +303,49 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
     );
 }
 
-/// [`crate::wait_blocked`] for a backend blocked by any of `pids`.
+/// The pids `sql` lists (one `pid` column), read on `store`.
+fn pids_of(store: &attenuo_audit::PostgresLeaseStore, sql: &str) -> Vec<i32> {
+    store
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT coalesce(string_agg(pid::text, ','), '') FROM ({sql}) p"
+            ))
+        })
+        .unwrap()
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap())
+        .collect()
+}
+
+/// [`crate::wait_blocked`] for a backend not in `before` (made since) that waits, directly or
+/// through other waiters, for a lock one of `holders` holds; or `done` says the waiter finished
+/// first. True when it waits.
 fn wait_blocked_by_any(
     watcher: &attenuo_audit::PostgresLeaseStore,
-    pids: &[i32],
+    holders: &[i32],
+    before: &[i32],
     done: impl Fn() -> bool,
 ) -> bool {
+    let list = |pids: &[i32]| {
+        pids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let sql = format!(
+        "WITH RECURSIVE w (pid) AS ( \
+             SELECT a.pid FROM pg_stat_activity a \
+             WHERE pg_blocking_pids(a.pid) && '{{{}}}'::int[] \
+           UNION \
+             SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY (pg_blocking_pids(a.pid)) \
+         ) SELECT count(*) FROM w WHERE NOT (pid = ANY ('{{{}}}'::int[]))",
+        list(holders),
+        list(before)
+    );
     let mut blocked = false;
     crate::eventually(|| {
-        blocked = pids
-            .iter()
-            .any(|pid| watcher.blocked_by(*pid).unwrap() >= 1);
+        blocked = watcher.with_raw_tx(|tx| tx.value_i64(&sql)).unwrap() >= 1;
         blocked || done()
     });
     blocked
