@@ -68,6 +68,7 @@ impl QuotaKind {
 
     /// The part of the advisory lock key that serializes the writes counted against this
     /// quota (Postgres).
+    #[cfg(feature = "postgres")]
     pub(crate) fn lock_part(self) -> &'static str {
         match self {
             Self::LiveLeases => "leases",
