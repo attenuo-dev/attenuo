@@ -2134,6 +2134,25 @@ mod tests {
         drop((held, again, more));
         assert_eq!(p.in_use(), 0);
         assert_eq!(p.semaphore.available_permits(), 5);
+        // A tenants change that lowers a served tenant's cap resizes its share, not a new one
+        // beside the permits its requests hold.
+        let l = Limits::new(&LimitsSection::default(), Metrics::new());
+        l.serve_shares(&[("alpha".to_owned(), caps(4, 10))]);
+        let share = l.share_of("alpha").unwrap();
+        let held: Vec<_> = (0..4)
+            .map(|_| share.in_flight.try_take().unwrap())
+            .collect();
+        l.serve_shares(&[("alpha".to_owned(), caps(2, 10))]);
+        let now = l.share_of("alpha").unwrap();
+        assert!(Arc::ptr_eq(&share, &now));
+        assert!(
+            now.in_flight.try_take().is_none(),
+            "four held, the number is two"
+        );
+        drop(held);
+        let two: Vec<_> = (0..2).map(|_| now.in_flight.try_take().unwrap()).collect();
+        assert!(now.in_flight.try_take().is_none());
+        drop(two);
     }
 
     /// A tenant's rate tables track the keys of its own `rate_limit_max_keys`, also when the
