@@ -15,9 +15,10 @@
 //!   tenant's chain ([`AuditChainsIn`]), the timer's checkpoints, settling, the checkpoint
 //!   reads, the filtered and indexed reads, prunes, anchors and exports included
 //!   ([`AuditChainsIn::chain_retention`], [`AuditChainsIn::chain_entries_matching`] and the
-//!   rest), and refuses with [`AuditError::ChainNotServed`] what a tenant's chain does not
-//!   serve yet: the export cursors (plan PR 12), and the key changes of the store's signer,
-//!   which is the platform's and signs every chain (plan PR 7). Each is listed at its method.
+//!   rest), the export cursors of its own sinks ([`AuditChainsIn::chain_export_cursors`],
+//!   plan PR 12), and refuses with [`AuditError::ChainNotServed`] what a tenant's chain does
+//!   not serve: the key changes of the store's signer, which is the platform's and signs every
+//!   chain (plan PR 7). Each is listed at its method.
 //!   It never answers one of those from the default chain;
 //! - [`RecordedChanges`], with the [`ChangeUnit`]s it begins and its [`PendingRecords`]: the
 //!   writes of a change and its records are a tenant's writes too.
@@ -35,9 +36,10 @@
 //! holder of a scoped handle cannot call them through it, and cannot get the store back: the
 //! handle has no accessor for it.
 //!
-//! [`NoticeOutbox`] still reaches the store as it is: the outbox gets its tenant in plan
-//! PR 12. A pending record names its tenant (schema 15 on Postgres) and is drained into that
-//! tenant's chain. Every method is forwarded, the provided ones too, so that a store that
+//! [`NoticeOutbox`] reaches the store's [`NoticeOutboxIn`] with the handle's tenant (schema 17,
+//! plan PR 12): a tenant's notifier reads, settles and prunes its own rows only. A pending
+//! record names its tenant (schema 15 on Postgres) and is drained into that tenant's chain.
+//! Every method is forwarded, the provided ones too, so that a store that
 //! overrides one keeps its own answer (`tests::every_trait_method_is_forwarded`).
 
 use std::collections::BTreeMap;
@@ -56,7 +58,7 @@ use crate::audit_store::AuditStore;
 use crate::audit_store::TenantAuditStore;
 use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention, SignerSwap, StorageFlush};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
-use crate::chains::{not_served, AuditChainsIn};
+use crate::chains::AuditChainsIn;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
@@ -79,7 +81,7 @@ use crate::sqlite::{
 };
 use crate::store::{
     ApprovalStore, ApprovalStoreIn, LeaseRegistry, LeaseRegistryIn, LeaseTree, LeaseTreeIn,
-    NoticeOutbox, RunLimits, RunLimitsIn, RunState, RunStateIn,
+    NoticeOutbox, NoticeOutboxIn, RunLimits, RunLimitsIn, RunState, RunStateIn,
 };
 #[cfg(doc)]
 use crate::store::{StoreRetention, TenantLeaseStore, TenantServerStore};
@@ -122,15 +124,6 @@ impl<S: ?Sized> TenantScoped<S> {
     /// ([`AuditChainsIn`]), not the store's log.
     fn other_chain(&self) -> Option<&TenantId> {
         (!self.tenant.is_default()).then_some(&self.tenant)
-    }
-
-    /// `Ok` for the default tenant; for another, the refusal of `what`, which its chain does
-    /// not serve yet.
-    fn default_only(&self, what: &str) -> Result<(), AuditError> {
-        match self.other_chain() {
-            None => Ok(()),
-            Some(t) => Err(not_served(t, what)),
-        }
     }
 }
 
@@ -535,13 +528,13 @@ impl<S: LeaseTreeIn + ?Sized> LeaseTree for TenantScoped<S> {
     }
 }
 
-impl<S: NoticeOutbox + ?Sized> NoticeOutbox for TenantScoped<S> {
+impl<S: NoticeOutboxIn + ?Sized> NoticeOutbox for TenantScoped<S> {
     fn outbox_insert(
         &self,
         n: NewNotice<'_>,
         now: OffsetDateTime,
     ) -> Result<Option<i64>, AuditError> {
-        self.inner.outbox_insert(n, now)
+        self.inner.outbox_insert(&self.tenant, n, now)
     }
 
     fn outbox_open_between_of(
@@ -552,19 +545,19 @@ impl<S: NoticeOutbox + ?Sized> NoticeOutbox for TenantScoped<S> {
         limit: usize,
     ) -> Result<Vec<OutboxNotice>, AuditError> {
         self.inner
-            .outbox_open_between_of(prefix, after, through, limit)
+            .outbox_open_between_of(&self.tenant, prefix, after, through, limit)
     }
 
     fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
-        self.inner.outbox_last_open_id_of(prefix)
+        self.inner.outbox_last_open_id_of(&self.tenant, prefix)
     }
 
     fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
-        self.inner.outbox_open_count_of(prefix)
+        self.inner.outbox_open_count_of(&self.tenant, prefix)
     }
 
     fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
-        self.inner.outbox_delivered(id, now)
+        self.inner.outbox_delivered(&self.tenant, id, now)
     }
 
     fn outbox_given_up(
@@ -573,15 +566,15 @@ impl<S: NoticeOutbox + ?Sized> NoticeOutbox for TenantScoped<S> {
         attempts: u32,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
-        self.inner.outbox_given_up(id, attempts, now)
+        self.inner.outbox_given_up(&self.tenant, id, attempts, now)
     }
 
     fn outbox_retry(&self, id: i64, attempts: u32, next: OffsetDateTime) -> Result<(), AuditError> {
-        self.inner.outbox_retry(id, attempts, next)
+        self.inner.outbox_retry(&self.tenant, id, attempts, next)
     }
 
     fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
-        self.inner.outbox_prune_of(prefix, before)
+        self.inner.outbox_prune_of(&self.tenant, prefix, before)
     }
 }
 
@@ -991,39 +984,44 @@ impl<S: AuditRetention + AuditChainsIn + ?Sized> AuditRetention for TenantScoped
     }
 }
 
-impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
+/// For a tenant other than the default: the cursors of its own sinks over its own chain
+/// ([`AuditChainsIn::chain_export_cursors`], plan PR 12).
+macro_rules! export_cursors {
+    ($s:ident, $m:ident($($a:expr),*)) => {
+        match $s.other_chain() {
+            None => $s.inner.$m($($a),*),
+            Some(t) => $s.inner.chain_export_cursors(t)?.$m($($a),*),
+        }
+    };
+}
+
+impl<S: AuditExportCursors + AuditChainsIn + ?Sized> AuditExportCursors for TenantScoped<S> {
     fn export_register(
         &self,
         sinks: &[ExportSinkSpec],
         now: OffsetDateTime,
     ) -> Result<Vec<ExportCursor>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_register(sinks, now)
+        export_cursors!(self, export_register(sinks, now))
     }
 
     fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_cursor(name)
+        export_cursors!(self, export_cursor(name))
     }
 
     fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_cursors()
+        export_cursors!(self, export_cursors())
     }
 
     fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_mark_inflight(name, through)
+        export_cursors!(self, export_mark_inflight(name, through))
     }
 
     fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_blind_key(name)
+        export_cursors!(self, export_blind_key(name))
     }
 
     fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_prune_hold()
+        export_cursors!(self, export_prune_hold())
     }
 
     fn export_commit(
@@ -1032,8 +1030,7 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
         p: &ExportProgress,
         now: OffsetDateTime,
     ) -> Result<ExportCursor, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_commit(name, p, now)
+        export_cursors!(self, export_commit(name, p, now))
     }
 
     fn export_skip_pruned(
@@ -1041,13 +1038,11 @@ impl<S: AuditExportCursors + ?Sized> AuditExportCursors for TenantScoped<S> {
         name: &str,
         now: OffsetDateTime,
     ) -> Result<Option<(u64, u64)>, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_skip_pruned(name, now)
+        export_cursors!(self, export_skip_pruned(name, now))
     }
 
     fn export_head(&self) -> Result<u64, AuditError> {
-        self.default_only("audit export")?;
-        self.inner.export_head()
+        export_cursors!(self, export_head())
     }
 }
 

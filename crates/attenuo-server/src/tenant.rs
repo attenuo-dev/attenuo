@@ -206,14 +206,17 @@ pub struct TenantState {
     /// `[issuer] lease_interval_seconds`: lifetime of a lease after issuance or renewal.
     pub lease_interval: Duration,
     /// `[[audit.export]]`: the sinks that stream records to a SIEM (ADR-0036); `None` when
-    /// none is configured.
-    pub audit_export: Option<crate::audit_export::AuditExport>,
+    /// none is configured. A tenant other than the default shares its sinks with the
+    /// registry, which starts and stops them with its file (`tenancy::workers`).
+    pub audit_export: Option<Arc<crate::audit_export::AuditExport>>,
     /// `[approvals] client_id`: the `aud` of approval ID tokens, when set.
     pub approvals_client_id: Option<String>,
-    /// `[approvals.notify]`: the approval notifier; `None` when unset.
-    pub approval_notifier: Option<crate::notify::ApprovalNotifier>,
-    /// `[leases.notify]`: the revocation notifier; `None` when unset.
-    pub lease_notifier: Option<crate::notify::LeaseNotifier>,
+    /// `[approvals.notify]`: the approval notifier; `None` when unset. Shared with the
+    /// registry for a tenant other than the default, as `audit_export`.
+    pub approval_notifier: Option<Arc<crate::notify::ApprovalNotifier>>,
+    /// `[leases.notify]`: the revocation notifier; `None` when unset. Shared with the registry
+    /// for a tenant other than the default, as `audit_export`.
+    pub lease_notifier: Option<Arc<crate::notify::LeaseNotifier>>,
     /// `[upstreams.credential]`: the secret of each upstream that has one, read once at
     /// start ([`crate::upstream_credentials::resolve`], ADR-0030). The proxy adds it to the
     /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
@@ -247,10 +250,10 @@ pub(crate) struct TenantParts {
     pub(crate) oauth_discovery: Option<Arc<crate::discovery::Discovery>>,
     pub(crate) resource_indicators: crate::resources::ResourceIndicators,
     pub(crate) lease_interval: Duration,
-    pub(crate) audit_export: Option<crate::audit_export::AuditExport>,
+    pub(crate) audit_export: Option<Arc<crate::audit_export::AuditExport>>,
     pub(crate) approvals_client_id: Option<String>,
-    pub(crate) approval_notifier: Option<crate::notify::ApprovalNotifier>,
-    pub(crate) lease_notifier: Option<crate::notify::LeaseNotifier>,
+    pub(crate) approval_notifier: Option<Arc<crate::notify::ApprovalNotifier>>,
+    pub(crate) lease_notifier: Option<Arc<crate::notify::LeaseNotifier>>,
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
 }
 
@@ -415,6 +418,11 @@ pub struct TenantRegistry {
     /// served ([`TenantRegistry::built`]): the next request builds it again with this one. The
     /// default tenant's engine is put back with each new guard by the guard reload.
     guard: InForce<GuardInForce>,
+    /// The notifiers and export sinks of each tenant other than the default that runs any, by
+    /// name (`tenancy::workers`): started, changed and stopped with the tenants in
+    /// force, under the lock of `crate::tenancy::forget_unserved`. A state is built with the
+    /// ones in force, and one built with others is built again ([`TenantRegistry::built`]).
+    workers: std::sync::Mutex<BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>,
     /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
     /// takeover and its put-back) and of the guard: a failed build is retried at the next
     /// request after one, even when the spec and the keys entry are the same allocations as
@@ -493,6 +501,7 @@ impl TenantRegistry {
             built: std::sync::Mutex::new(BTreeMap::new()),
             building: std::sync::Mutex::new(BTreeMap::new()),
             quarantines: std::sync::Mutex::new(BTreeMap::new()),
+            workers: std::sync::Mutex::new(BTreeMap::new()),
             guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -531,8 +540,11 @@ impl TenantRegistry {
     /// reloaded since); `None` when it is to be built. A state whose engine holds another guard
     /// than the one in force (a guard reload since, or a build that read the guard before the
     /// reload swapped it) is to be built again, so a tenant never decides with a guard that is
-    /// no longer in force. A `now` before the failure itself (the clock stepped back) ends the
-    /// wait too, so a step back of the clock never stretches it.
+    /// no longer in force. So is a state built with other notifiers or export sinks than the
+    /// ones that run for the tenant now ([`crate::tenancy::workers::same_workers`]), so that its
+    /// routes store their notices through the ones that run. A `now` before the failure itself
+    /// (the clock stepped back) ends the wait too, so a step back of the clock never stretches
+    /// it.
     pub(crate) fn built(
         &self,
         name: &str,
@@ -546,7 +558,10 @@ impl TenantRegistry {
             .get(name)
             .filter(|b| Arc::ptr_eq(&b.spec, spec) && Arc::ptr_eq(&b.keys, keys))?;
         match &b.state {
-            Ok(state) if same_guard(&state.pipeline.policy_snapshot(), &self.guard()) => {
+            Ok(state)
+                if same_guard(&state.pipeline.policy_snapshot(), &self.guard())
+                    && crate::tenancy::workers::same_workers(state, self.workers_of(name)) =>
+            {
                 Some(Some(Arc::clone(state)))
             }
             Ok(_) => None,
@@ -594,6 +609,33 @@ impl TenantRegistry {
         drop(built);
         let mut building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
         building.retain(|n, _| n == name || others.entries.contains_key(n));
+    }
+
+    /// The notifiers and export sinks of the tenant `name` in force now, `None` when it runs
+    /// none.
+    pub(crate) fn workers_of(
+        &self,
+        name: &str,
+    ) -> Option<Arc<crate::tenancy::workers::TenantWorkers>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    /// The map of every tenant's notifiers and export sinks, for
+    /// [`crate::tenancy::workers::reconcile`], which holds it while it starts and stops them.
+    pub(crate) fn workers_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>
+    {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every tenant's notifiers and export sinks running now, for the shutdown.
+    pub(crate) fn all_workers(&self) -> Vec<Arc<crate::tenancy::workers::TenantWorkers>> {
+        self.workers_lock().values().cloned().collect()
     }
 
     /// How many reloads of the tenants or their keys there have been

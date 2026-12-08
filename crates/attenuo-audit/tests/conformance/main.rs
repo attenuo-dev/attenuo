@@ -198,6 +198,7 @@ macro_rules! with_cases {
             outbox_open_rows_in_order => cases::outbox::open_rows_in_order, [Outbox];
             outbox_settle_once => cases::outbox::settle_once, [Outbox];
             outbox_prune_by_age_per_namespace => cases::outbox::prune_by_age_per_namespace, [Outbox];
+            outbox_two_tenants_keep_their_notices => cases::outbox::two_tenants_keep_their_notices, [Outbox];
             // Item 9. The audit log.
             audit_empty_log => cases::audit_chain::empty_log_verifies_and_checkpoints_at_genesis, [];
             audit_append_and_read_back => cases::audit_chain::append_links_entries_and_verifies, [];
@@ -233,6 +234,7 @@ macro_rules! with_cases {
             chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
+            chains_a_tenants_export_cursors_are_its_own => cases::chains::a_tenants_export_cursors_are_its_own, [SignedLog];
             // The keys of the tenants' chains (multi-tenancy plan PR 7).
             chain_keys_are_kept_per_chain => cases::chain_keys::chain_keys_are_kept_per_chain, [];
             chain_keys_a_chain_given_its_own_key_is_signed_by_it_alone => cases::chain_keys::a_chain_given_its_own_key_is_signed_by_it_alone, [SignedLog];

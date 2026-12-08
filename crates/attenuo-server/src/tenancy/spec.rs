@@ -29,7 +29,8 @@
 //! `[approvals.notify]` and `[leases.notify]` `secret_env` and `headers`) is refused: the
 //! variables are the platform's, and a tenant naming `ATTENUO_ADMIN_TOKEN` as its upstream's
 //! credential would send it to a host of its choice. The `*_path` keys, inside the tenant's
-//! directory, are the way. A notifier of a tenant has no secret source yet: PR 12 gives it one.
+//! directory, are the way: a tenant's notifier signs with the secret in its `secret_path`
+//! file, which it must set (`crate::tenancy::workers`).
 //!
 //! **Loading.** The file is read through its checked path; every path it names passes the
 //! path rule ([`crate::tenancy::paths`]) and is replaced by its canonical path; every URL
@@ -521,12 +522,24 @@ fn refuse_env_notify(section: &str, notify: Option<&toml::Value>) -> Result<(), 
         if notify.contains_key(key) {
             return Err(format!(
                 "{section} {key} is refused: it names environment variables, which are the \
-                 platform's; a tenant notifier's secret source comes with the per-tenant \
-                 notifiers (plan PR 12)"
+                 platform's; a tenant's notifier signs with the secret in its secret_path file, \
+                 in the tenant's directory"
             ));
         }
     }
     Ok(())
+}
+
+/// The signing secret of a tenant's notifier `section`: its `secret_path`, which a tenant's
+/// file must set, read and checked as the notifier reads it.
+fn tenant_notify_secret(section: &str, path: Option<&Path>) -> anyhow::Result<()> {
+    let path = path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{section} needs secret_path: a tenant's notifier signs with the secret in a file \
+             of the tenant's directory"
+        )
+    })?;
+    crate::tenancy::workers::notify_secret(section, path).map(drop)
 }
 
 /// The platform's caps lowered by the file's `[limits]`.
@@ -687,6 +700,20 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             ));
         }
     }
+    for (section, notify) in [
+        (
+            "[approvals.notify]",
+            file.approvals.notify.as_mut().map(|n| &mut n.secret_path),
+        ),
+        (
+            "[leases.notify]",
+            file.leases.notify.as_mut().map(|n| &mut n.secret_path),
+        ),
+    ] {
+        if let Some(v) = notify.and_then(Option::as_mut) {
+            out.push((format!("{section} secret_path"), v, Use::Read));
+        }
+    }
     for s in &mut file.audit.export {
         let name = s.name.clone();
         for (key, v) in [
@@ -830,11 +857,15 @@ fn check_sections(
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;
+        // A tenant's notifier signs with the secret of its own file: required, and read now
+        // (from the bytes the digest covers), so one too short is refused at load.
         if let Some(n) = &c.approvals.notify {
             n.validate()?;
+            tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         if let Some(n) = &c.leases.notify {
             n.validate()?;
+            tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         crate::audit_export::config::check(&c.audit.export)?;
         crate::state::build_engine_for(

@@ -32,10 +32,10 @@
 //!
 //! The default tenant is not subject to any of this: its config is the platform's.
 //!
-//! **Where it is used.** No client of a tenant other than the default is built yet: those
-//! tenants are not routed until PR 8 of the multi-tenancy plan, and their notifiers and export
-//! sinks start in PR 12. Those PRs build every tenant client from [`Egress::apply`] and call
-//! [`Egress::check_target`] before each request.
+//! **Where it is used.** Every client of a tenant other than the default is built from
+//! [`Egress::apply`] and calls [`Egress::check_target`] before each request: the key fetches
+//! and upstreams of its state (PR 8 of the multi-tenancy plan), and its notifiers and export
+//! sinks (PR 12, `crate::tenancy::workers`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

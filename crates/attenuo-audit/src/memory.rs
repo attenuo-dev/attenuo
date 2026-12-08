@@ -237,6 +237,14 @@ impl AuditChainsIn for MemoryAudit {
         Err(crate::chains::not_served(tenant, "audit retention"))
     }
 
+    fn chain_export_cursors<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn crate::audit_store::AuditExportCursors + 'a>, AuditError> {
+        tenant_chain(tenant)?;
+        Err(crate::chains::not_served(tenant, "audit export"))
+    }
+
     fn chain_set_signer(
         &self,
         tenant: &TenantId,

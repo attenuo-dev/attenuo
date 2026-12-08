@@ -503,7 +503,8 @@ impl PostgresAudit {
     /// [`rollback_view`](Self::rollback_view) of the chain `chain`: for a tenant's chain, its
     /// head, its row and checkpoint at `reference_seq`, its newest anchor that verifies and
     /// the newest verified delivery of its checkpoints, read in one snapshot of that tenant.
-    /// No export cursor follows a tenant's chain (plan PR 12).
+    /// The export cursors of the tenant's own sinks (`tenant_export_cursors`, plan PR 12) are
+    /// not part of the view.
     ///
     /// # Errors
     ///

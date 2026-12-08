@@ -2842,7 +2842,7 @@ pub async fn audit_export_sinks(
     let live = tenant
         .audit_export
         .as_ref()
-        .map(crate::audit_export::AuditExport::status)
+        .map(|e| e.status())
         .unwrap_or_default();
     let sinks: Vec<Value> = live
         .iter()

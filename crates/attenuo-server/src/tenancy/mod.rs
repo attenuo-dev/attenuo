@@ -20,8 +20,8 @@
 //! [`crate::tenant::TenantState`] built from both at its first request (`runtime`). Its admin
 //! routes are under `/t/{tenant}/admin/` (`admin_routes`, PR 10), for its own `[[operators]]`
 //! and for a platform admin with a grant of `POST /admin/tenants/{tenant}/access` (`access`).
-//! It has no notifiers or export sinks yet (PR 12). Its MCP proxy and gateway route are a proxy router of its own, built
-//! with its state (`proxy`).
+//! Its notifiers and export sinks run from its file, for it alone (`workers`). Its MCP proxy
+//! and gateway route are a proxy router of its own, built with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
 //! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
@@ -41,6 +41,7 @@ pub(crate) mod proxy;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
+pub(crate) mod workers;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -419,7 +420,8 @@ impl Changes {
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
-/// A tenant still served keeps them, rebuilt or not, so a reload resets no count.
+/// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
+/// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]).
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
 /// and the cache ask [`crate::tenant::TenantRegistry::served_check`] under their own lock
@@ -446,6 +448,8 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
+    // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
+    workers::reconcile(state, &others);
 }
 
 #[cfg(test)]

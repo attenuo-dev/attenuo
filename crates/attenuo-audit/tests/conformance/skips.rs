@@ -8,9 +8,9 @@
 //! leaves out.
 //!
 //! [`TENANT_REFUSED`]: the cases whose second-tenant run (`factory::OtherTenant`) is refused,
-//! because they use what a tenant's own audit chain does not serve yet: a change of the
-//! store's signer or trusted keys (multi-tenancy plan PR 7) and the export cursors (plan PR
-//! 12). Such a case still runs there, and must fail on that refusal
+//! because they use what a tenant's own audit chain does not serve. None is left: a tenant's
+//! chain serves its own signer and trusted keys (multi-tenancy plan PR 7) and its own export
+//! cursors (plan PR 12). A case listed there would still run, and must fail on that refusal
 //! (`AuditError::ChainNotServed`) and nothing else (`main.rs`), so the list stays exact.
 
 use crate::factory::{Cap, Factory, Memory, Sqlite, SqliteMemory, POSTGRES_CAPS};
@@ -85,6 +85,11 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "memory",
         case: "outbox_prune_by_age_per_namespace",
+        reason: NO_OUTBOX,
+    },
+    Skip {
+        backend: "memory",
+        case: "outbox_two_tenants_keep_their_notices",
         reason: NO_OUTBOX,
     },
     Skip {
@@ -210,6 +215,11 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "memory",
         case: "chains_a_tenants_export_never_yields_another_tenants_row",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chains_a_tenants_export_cursors_are_its_own",
         reason: NO_SIGNED_LOG,
     },
     Skip {
@@ -383,39 +393,9 @@ pub struct TenantRefused {
     pub reason: &'static str,
 }
 
-const SQL: &[&str] = &["sqlite", "sqlite-memory", "postgres"];
-const SQL_TWO_HANDLES: &[&str] = &["sqlite", "postgres"];
-
-const EXPORT: &str = "the export cursors of a tenant's chain (an export sink per tenant is \
-                      plan PR 12; part 5c serves a tenant's export through its chain retention)";
-/// Every case whose second-tenant run is refused, and where.
-pub const TENANT_REFUSED: &[TenantRefused] = &[
-    TenantRefused {
-        backends: SQL,
-        case: "audit_export_cursor_register",
-        reason: EXPORT,
-    },
-    TenantRefused {
-        backends: SQL,
-        case: "audit_export_cursor_commit_moves_forward_only",
-        reason: EXPORT,
-    },
-    TenantRefused {
-        backends: SQL,
-        case: "audit_export_cursor_prune_hold_and_drops",
-        reason: EXPORT,
-    },
-    TenantRefused {
-        backends: SQL,
-        case: "audit_export_cursor_an_inactive_sink_finds_its_gap",
-        reason: EXPORT,
-    },
-    TenantRefused {
-        backends: SQL_TWO_HANDLES,
-        case: "audit_export_cursor_a_second_handle_sees_it",
-        reason: EXPORT,
-    },
-];
+/// Every case whose second-tenant run is refused, and where: none since each tenant's chain
+/// serves its own export cursors (plan PR 12).
+pub const TENANT_REFUSED: &[TenantRefused] = &[];
 
 /// Why the second-tenant run of `case` on `backend` is refused, if it is.
 pub fn tenant_reason(backend: &str, case: &str) -> Option<&'static str> {
@@ -447,7 +427,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 45),
+            ("memory", 47),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -455,7 +435,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 60);
+    assert_eq!(SKIPS.len(), 62);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends
@@ -477,7 +457,7 @@ fn tenant_refusals_per_backend() {
             count("sqlite-memory"),
             count("postgres")
         ],
-        [0, 5, 4, 5]
+        [0, 0, 0, 0]
     );
     let caps = |b: &str| -> &'static [Cap] {
         match b {

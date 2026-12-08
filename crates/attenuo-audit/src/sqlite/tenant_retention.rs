@@ -12,8 +12,8 @@
 //!   binds the tenant: a prune of one tenant reads, writes and deletes that tenant's rows only;
 //! - the live-run guard reads the tenant's own root leases and the first record of each of its
 //!   runs in its own chain (`tenant_audit_chain_id_idx`, migration 15);
-//! - `[[audit.export]]` cursors follow the default chain only (a tenant's export sinks are plan
-//!   PR 12), so no cursor holds a tenant's prune back and none records a drop;
+//! - the tenant's own `[[audit.export]]` cursors (`tenant_export_cursors`, plan PR 12) hold
+//!   its prune back and record its drops; the default chain's cursors are not read;
 //! - the single-writer latch and the signer's hand-off are told of the tenant's head.
 //!
 //! The deletes run as the default chain's do ([`AuditRetention::prune_step`]), in short
@@ -148,19 +148,25 @@ impl PruneTx for TenantTx<'_> {
         Ok(min.map(u64_of))
     }
 
-    /// No `[[audit.export]]` cursor follows a tenant's chain (plan PR 12).
-    fn export_prune_bound(&mut self, _head: u64) -> Result<Option<(u64, String)>, AuditError> {
-        Ok(None)
+    /// The tenant's own `[[audit.export]]` sinks (plan PR 12), never the default chain's.
+    fn export_prune_bound(&mut self, head: u64) -> Result<Option<(u64, String)>, AuditError> {
+        super::tenant_export_cursor::prune_bound(self.conn, self.tenant, head)
     }
 
-    /// No cursor follows a tenant's chain, so no drop is recorded (plan PR 12).
+    /// The tenant's own active sinks below the boundary are moved and count the drop.
     fn record_prune_drops(
         &mut self,
-        _through: u64,
-        _through_hash: &str,
-        _now: OffsetDateTime,
+        through: u64,
+        through_hash: &str,
+        now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        Ok(())
+        super::tenant_export_cursor::record_prune_drops(
+            self.conn,
+            self.tenant,
+            through,
+            through_hash,
+            now,
+        )
     }
 
     /// An anchor that is not a version 2 anchor of this chain's tenant is refused before

@@ -82,7 +82,9 @@ pub fn is_tenant_share(reason: &str) -> bool {
 
 /// A kind of background work on tenant chains that has one store connection of its own
 /// (Postgres), outside every tenant's bound: the checkpoint signer with the drain of pending
-/// records (the store's own threads), and the record of what the audit sink delivered.
+/// records (the store's own threads), the record of what the audit sink delivered, a tenant's
+/// notifiers (their outbox reads and writes) and a tenant's export sinks (their reads of the
+/// chain and their cursors).
 ///
 /// The kind belongs to the thread doing the work, not to the store method it calls: a call
 /// made for a tenant's request takes that tenant's place, whatever it calls. The server marks
@@ -93,6 +95,12 @@ pub enum BackgroundJob {
     Signer,
     /// The record of a delivery to the audit sink, and of an anchor it shipped.
     Delivery,
+    /// A tenant's `[approvals.notify]` and `[leases.notify]`: the delivery thread's settling
+    /// of each notice and the backlog it reads, and the expiry and prune loop.
+    Notify,
+    /// A tenant's `[[audit.export]]` sinks: each step's reads of the chain and its cursor
+    /// writes.
+    Export,
 }
 
 thread_local! {
@@ -101,13 +109,15 @@ thread_local! {
 
 impl BackgroundJob {
     /// Every kind, in the order of [`JobConnections`].
-    pub const ALL: [Self; 2] = [Self::Signer, Self::Delivery];
+    pub const ALL: [Self; 4] = [Self::Signer, Self::Delivery, Self::Notify, Self::Export];
 
     /// The kind's name, as the `job` label of a metric names it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Signer => "signer",
             Self::Delivery => "delivery",
+            Self::Notify => "notify",
+            Self::Export => "export",
         }
     }
 
@@ -115,6 +125,8 @@ impl BackgroundJob {
         match self {
             Self::Signer => 0,
             Self::Delivery => 1,
+            Self::Notify => 2,
+            Self::Export => 3,
         }
     }
 
@@ -142,8 +154,8 @@ impl BackgroundJob {
 /// (Postgres), by kind ([`BackgroundJob`]).
 #[derive(Debug, Default)]
 pub struct JobConnections {
-    waits: [AtomicU64; 2],
-    refusals: [AtomicU64; 2],
+    waits: [AtomicU64; 4],
+    refusals: [AtomicU64; 4],
 }
 
 impl JobConnections {

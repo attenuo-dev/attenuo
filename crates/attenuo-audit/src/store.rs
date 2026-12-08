@@ -1785,6 +1785,115 @@ pub trait NoticeOutbox: Send + Sync {
     fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError>;
 }
 
+/// [`NoticeOutbox`] as a store implements it: every method takes the tenant whose notifier's
+/// rows it reads or writes (schema 17, plan PR 12). A row belongs to one tenant: a call reads,
+/// settles and prunes only the rows of its tenant, and a row of another tenant is answered as
+/// one that does not exist (a settle of it is `Ok(false)`). `event_id` stays unique in the
+/// whole table. A request never holds one: it holds a [`TenantScoped`](crate::TenantScoped)
+/// handle, whose [`NoticeOutbox`] passes its tenant to every call.
+///
+/// # Errors
+///
+/// As [`NoticeOutbox`].
+pub trait NoticeOutboxIn: Send + Sync {
+    /// [`NoticeOutbox::outbox_insert`] for `tenant`: the row is stored as the tenant's.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_insert`].
+    fn outbox_insert(
+        &self,
+        tenant: &TenantId,
+        n: NewNotice<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<i64>, AuditError>;
+
+    /// [`NoticeOutbox::outbox_open_between_of`] over `tenant`'s rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_open_between_of`].
+    fn outbox_open_between_of(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        after: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboxNotice>, AuditError>;
+
+    /// [`NoticeOutbox::outbox_last_open_id_of`] over `tenant`'s rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_last_open_id_of`].
+    fn outbox_last_open_id_of(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+    ) -> Result<Option<i64>, AuditError>;
+
+    /// [`NoticeOutbox::outbox_open_count_of`] over `tenant`'s rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_open_count_of`].
+    fn outbox_open_count_of(&self, tenant: &TenantId, prefix: &str) -> Result<u64, AuditError>;
+
+    /// [`NoticeOutbox::outbox_delivered`] of `tenant`'s row `id`; `false` for a row of another
+    /// tenant.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_delivered`].
+    fn outbox_delivered(
+        &self,
+        tenant: &TenantId,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// [`NoticeOutbox::outbox_given_up`] of `tenant`'s row `id`; `false` for a row of another
+    /// tenant.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_given_up`].
+    fn outbox_given_up(
+        &self,
+        tenant: &TenantId,
+        id: i64,
+        attempts: u32,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// [`NoticeOutbox::outbox_retry`] of `tenant`'s row `id`; a row of another tenant is left
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_retry`].
+    fn outbox_retry(
+        &self,
+        tenant: &TenantId,
+        id: i64,
+        attempts: u32,
+        next: OffsetDateTime,
+    ) -> Result<(), AuditError>;
+
+    /// [`NoticeOutbox::outbox_prune_of`] over `tenant`'s rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`NoticeOutbox::outbox_prune_of`].
+    fn outbox_prune_of(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        before: OffsetDateTime,
+    ) -> Result<u64, AuditError>;
+}
+
 /// The server's liveness marker, `dpop_max_iat`: the largest DPoP proof `iat` the running
 /// server may accept before it moves the marker further. The next server on the same store
 /// reads it before it writes its own, and so knows which proofs the previous process could
@@ -1832,7 +1941,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`] and [`ConsoleSessionStore`] together (and `Debug`, which the
+/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`] and [`ConsoleSessionStore`] together (and `Debug`, which the
 /// server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
@@ -1840,7 +1949,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + ConsoleSessionStore + Debug
+    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutboxIn + NodeMarker + ConsoleSessionStore + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -1855,7 +1964,7 @@ where
     T: LeaseStore
         + ReplayStore
         + LeaseTreeIn
-        + NoticeOutbox
+        + NoticeOutboxIn
         + NodeMarker
         + ConsoleSessionStore
         + Debug
@@ -2299,6 +2408,67 @@ mod default_tenant {
             max_nodes: usize,
         ) -> Result<Option<LeaseSubtree>, AuditError> {
             <S as LeaseTreeIn>::subtree(self, &default(), lease, max_nodes)
+        }
+    }
+
+    impl<S: NoticeOutboxIn + ?Sized> NoticeOutbox for S {
+        fn outbox_insert(
+            &self,
+            n: NewNotice<'_>,
+            now: OffsetDateTime,
+        ) -> Result<Option<i64>, AuditError> {
+            <S as NoticeOutboxIn>::outbox_insert(self, &default(), n, now)
+        }
+
+        fn outbox_open_between_of(
+            &self,
+            prefix: &str,
+            after: i64,
+            through: i64,
+            limit: usize,
+        ) -> Result<Vec<OutboxNotice>, AuditError> {
+            <S as NoticeOutboxIn>::outbox_open_between_of(
+                self,
+                &default(),
+                prefix,
+                after,
+                through,
+                limit,
+            )
+        }
+
+        fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
+            <S as NoticeOutboxIn>::outbox_last_open_id_of(self, &default(), prefix)
+        }
+
+        fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
+            <S as NoticeOutboxIn>::outbox_open_count_of(self, &default(), prefix)
+        }
+
+        fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
+            <S as NoticeOutboxIn>::outbox_delivered(self, &default(), id, now)
+        }
+
+        fn outbox_given_up(
+            &self,
+            id: i64,
+            attempts: u32,
+            now: OffsetDateTime,
+        ) -> Result<bool, AuditError> {
+            <S as NoticeOutboxIn>::outbox_given_up(self, &default(), id, attempts, now)
+        }
+
+        fn outbox_retry(
+            &self,
+            id: i64,
+            attempts: u32,
+            next: OffsetDateTime,
+        ) -> Result<(), AuditError> {
+            <S as NoticeOutboxIn>::outbox_retry(self, &default(), id, attempts, next)
+        }
+
+        fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
+            <S as NoticeOutboxIn>::outbox_prune_of(self, &default(), prefix, before)
         }
     }
 }

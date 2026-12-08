@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
-use crate::audit_store::AuditRetention;
+use crate::audit_store::{AuditExportCursors, AuditRetention};
 use crate::chain::ChainRef;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
@@ -219,6 +219,22 @@ pub trait AuditChainsIn: Send + Sync {
         &'a self,
         tenant: &TenantId,
     ) -> Result<Box<dyn AuditRetention + 'a>, AuditError>;
+
+    /// The `[[audit.export]]` cursors of the chain of `tenant` (plan PR 12): a view that
+    /// answers every method of [`AuditExportCursors`] for that tenant's sinks and that chain
+    /// alone, as the store answers them for the default chain's sinks. Its rows are keyed by
+    /// the tenant and the sink's name (`tenant_export_cursors`), so two tenants, and a tenant
+    /// and the platform, may name a sink alike. Its head, floor and records are the chain's;
+    /// a prune of the chain is held back by, and moves, the tenant's active cursors only.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for the default tenant (its cursors are the store's
+    /// own), and on a store that keeps no export cursors (the memory store).
+    fn chain_export_cursors<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn AuditExportCursors + 'a>, AuditError>;
 
     /// Sign the checkpoints and anchors of the chain of `tenant` with `signer` from now on, and
     /// with no other key (plan PR 7, [`crate::chain_keys`]): `Some` puts the chain under its

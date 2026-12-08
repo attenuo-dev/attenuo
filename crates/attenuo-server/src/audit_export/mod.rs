@@ -47,10 +47,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditEntry, AuditExportCursors, AuditStore, ExportCursor, ExportProgress, ExportSinkSpec,
-    ExportStart,
+    AuditEntry, AuditExportCursors, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart,
+    TenantAuditStore,
 };
-use attenuo_core::{Clock, RecordKind};
+use attenuo_core::{Clock, RecordKind, TenantId};
 use serde::Serialize;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -80,6 +80,9 @@ struct PreparedSink {
 /// starts.
 pub struct Prepared {
     sinks: Vec<PreparedSink>,
+    /// The tenant whose chain the sinks follow: `None` for the platform's (the default
+    /// chain), whose series carry no `tenant` label and whose threads are the platform's.
+    tenant: Option<TenantId>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -127,6 +130,34 @@ impl Prepared {
     pub fn from_config(
         sinks: &[ExportSinkConfig],
         env: impl Fn(&str) -> Option<OsString>,
+    ) -> anyhow::Result<Self> {
+        Self::prepare(sinks, env, None, None)
+    }
+
+    /// The sinks of the tenant `tenant` (not the default), from its `tenant.toml`: as
+    /// [`from_config`](Self::from_config), with no environment variable read (a tenant's file
+    /// may not name one; its secrets are `*_path` files in its directory, read through the
+    /// files its tenants reload checked), and every client built under `egress` and each
+    /// request's URL checked against it ([`crate::tenancy::egress::Egress`]). Its cursors are
+    /// its chain's, its series carry its `tenant` label, and its threads run as background
+    /// work of the tenant's chain ([`attenuo_audit::BackgroundJob::Export`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`from_config`](Self::from_config).
+    pub fn for_tenant(
+        sinks: &[ExportSinkConfig],
+        tenant: TenantId,
+        egress: crate::tenancy::egress::Egress,
+    ) -> anyhow::Result<Self> {
+        Self::prepare(sinks, |_| None, Some(tenant), Some(egress))
+    }
+
+    fn prepare(
+        sinks: &[ExportSinkConfig],
+        env: impl Fn(&str) -> Option<OsString>,
+        tenant: Option<TenantId>,
+        egress: Option<crate::tenancy::egress::Egress>,
     ) -> anyhow::Result<Self> {
         config::check(sinks)?;
         let mut out = Vec::new();
@@ -195,6 +226,7 @@ impl Prepared {
                 roots,
                 identity_pem,
                 timeout: Duration::from_secs(cfg.timeout_seconds),
+                egress: egress.clone(),
             })?;
             out.push(PreparedSink {
                 kinds: cfg.kinds.as_ref().map(|k| k.iter().copied().collect()),
@@ -215,7 +247,7 @@ impl Prepared {
                 blind: None,
             });
         }
-        Ok(Self { sinks: out })
+        Ok(Self { sinks: out, tenant })
     }
 
     /// Register the sinks' cursors in `audit` (and mark every other row inactive), and start
@@ -232,7 +264,7 @@ impl Prepared {
     /// The cursors cannot be registered, or a thread cannot be started.
     pub fn start(
         self,
-        audit: &Arc<dyn AuditStore>,
+        audit: &Arc<dyn TenantAuditStore>,
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
@@ -260,6 +292,7 @@ impl Prepared {
                 handles.push(SinkHandle::spawn(
                     s,
                     Arc::downgrade(audit),
+                    self.tenant.clone(),
                     metrics.clone(),
                     clock.clone(),
                     None,
@@ -298,6 +331,7 @@ impl Prepared {
             handles.push(SinkHandle::spawn(
                 s,
                 Arc::downgrade(audit),
+                self.tenant.clone(),
                 metrics.clone(),
                 clock.clone(),
                 cursor,
@@ -388,6 +422,9 @@ struct Shared {
     wake: tokio::sync::Notify,
     status: Mutex<SinkStatus>,
     degraded_lag: u64,
+    /// Tests: the kind of background work the sink's thread ran as.
+    #[cfg(test)]
+    job: std::sync::OnceLock<Option<attenuo_audit::BackgroundJob>>,
 }
 
 impl Shared {
@@ -507,16 +544,27 @@ fn note_cursor(name: &str, counters: &ExportCounters, cursor: &ExportCursor) -> 
 }
 
 impl SinkHandle {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         s: PreparedSink,
-        audit: Weak<dyn AuditStore>,
+        audit: Weak<dyn TenantAuditStore>,
+        tenant: Option<TenantId>,
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
         cursor: Option<ExportCursor>,
         gated: Gated,
     ) -> anyhow::Result<Self> {
         let name = s.cfg.name.clone();
-        let counters = metrics.audit_export_sink(&name);
+        let counters = match &tenant {
+            None => metrics.audit_export_sink(&name),
+            Some(t) => metrics.tenant_export_sink(t.as_str(), &name),
+        };
+        // A tenant's sink reaches its chain as background work of its own kind (one
+        // connection of the pool for every tenant's sinks in turn), never through a place of
+        // the tenant's requests.
+        let job = tenant
+            .as_ref()
+            .map(|_| attenuo_audit::BackgroundJob::Export);
         let possible = cursor
             .as_ref()
             .and_then(|c| note_cursor(&name, &counters, c));
@@ -525,6 +573,8 @@ impl SinkHandle {
             flush_until: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             degraded_lag: s.cfg.degraded_lag_seconds,
+            #[cfg(test)]
+            job: std::sync::OnceLock::new(),
             status: Mutex::new(SinkStatus {
                 name: name.clone(),
                 format: s.cfg.format.as_str(),
@@ -552,37 +602,49 @@ impl SinkHandle {
             jitter: Jitter::new(),
             gated,
         };
+        let thread_name = match &tenant {
+            None => format!("audit-export-{name}"),
+            Some(t) => format!("export-{t}-{name}"),
+        };
         std::thread::Builder::new()
-            .name(format!("audit-export-{name}"))
+            .name(thread_name)
             .spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => {
-                        // The server's own thread: gated, each step reads the log and moves
-                        // its cursor in the term it began in (`Worker::run`).
-                        let run = std::panic::AssertUnwindSafe(|| rt.block_on(worker.run()));
-                        if std::panic::catch_unwind(run).is_err() {
-                            tracing::error!(
-                                sink = %watch.snapshot().name,
-                                "[[audit.export]]: the sink stopped on an internal error; \
-                                 nothing more is sent until the server is restarted, which \
-                                 resumes from the cursor"
-                            );
-                            watch.update(|s| {
-                                s.state = SinkState::Failed;
-                                s.last_error = Some(
-                                    "the sink stopped on an internal error; restart the server"
-                                        .into(),
+                let body = move || {
+                    #[cfg(test)]
+                    let _ = watch.job.set(attenuo_audit::BackgroundJob::current());
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            // The server's own thread: gated, each step reads the log and moves
+                            // its cursor in the term it began in (`Worker::run`).
+                            let run = std::panic::AssertUnwindSafe(|| rt.block_on(worker.run()));
+                            if std::panic::catch_unwind(run).is_err() {
+                                tracing::error!(
+                                    sink = %watch.snapshot().name,
+                                    "[[audit.export]]: the sink stopped on an internal error; \
+                                     nothing more is sent until the server is restarted, which \
+                                     resumes from the cursor"
                                 );
-                            });
+                                watch.update(|s| {
+                                    s.state = SinkState::Failed;
+                                    s.last_error = Some(
+                                        "the sink stopped on an internal error; restart the server"
+                                            .into(),
+                                    );
+                                });
+                            }
                         }
+                        Err(e) => tracing::error!(
+                            error = %e,
+                            "[[audit.export]]: the sink's runtime could not start"
+                        ),
                     }
-                    Err(e) => tracing::error!(
-                        error = %e,
-                        "[[audit.export]]: the sink's runtime could not start"
-                    ),
+                };
+                match job {
+                    Some(job) => job.run(body),
+                    None => body(),
                 }
                 let _ = tx.send(());
             })?;
@@ -609,6 +671,17 @@ pub struct AuditExport {
     sinks: Vec<SinkHandle>,
 }
 
+impl AuditExport {
+    /// Tests: the kind of background work each sink's thread ran as, once it started.
+    #[cfg(test)]
+    pub(crate) fn jobs(&self) -> Vec<Option<Option<attenuo_audit::BackgroundJob>>> {
+        self.sinks
+            .iter()
+            .map(|s| s.shared.job.get().copied())
+            .collect()
+    }
+}
+
 impl std::fmt::Debug for AuditExport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditExport")
@@ -630,6 +703,16 @@ impl AuditExport {
     fn prune_held(&self, name: &str, at: String) {
         if let Some(s) = self.sinks.iter().find(|s| s.name == name) {
             s.shared.update(|st| st.prune_held_at = Some(at));
+        }
+    }
+
+    /// Stop every sink at once, waiting for nothing (a tenant served no more, or whose sinks
+    /// changed): each cursor stays where it is, and the request in flight is cut. The threads
+    /// end on their own.
+    pub fn stop_now(&self) {
+        let now = Instant::now();
+        for s in &self.sinks {
+            s.stop(now);
         }
     }
 
@@ -691,7 +774,7 @@ enum Delivery {
 
 struct Worker {
     sink: PreparedSink,
-    audit: Weak<dyn AuditStore>,
+    audit: Weak<dyn TenantAuditStore>,
     counters: Arc<ExportCounters>,
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,
@@ -1097,11 +1180,12 @@ pub fn note_prune_held(state: &crate::AppState, tenant: &crate::tenant::TenantSt
     let Ok(Some((_, name))) = tenant.stores.audit.export_prune_hold() else {
         return;
     };
-    state
-        .metrics
-        .audit_export_sink(&name)
-        .prune_holds
-        .fetch_add(1, Ordering::Relaxed);
+    let counters = if tenant.id().is_default() {
+        state.metrics.audit_export_sink(&name)
+    } else {
+        state.metrics.tenant_export_sink(tenant.name(), &name)
+    };
+    counters.prune_holds.fetch_add(1, Ordering::Relaxed);
     let at = state
         .now()
         .format(&time::format_description::well_known::Rfc3339)
@@ -1368,6 +1452,7 @@ mod tests {
             flush_until: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             degraded_lag: 300,
+            job: std::sync::OnceLock::new(),
             status: Mutex::new(SinkStatus {
                 name: "s".into(),
                 format: "webhook",

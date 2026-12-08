@@ -22,7 +22,9 @@
 //! - its discovery documents and RFC 8707 canonical URLs under `/t/<name>`
 //!   ([`crate::discovery::Discovery::for_tenant`]);
 //! - its `[issuer]` lifetimes and `[approvals]` settings;
-//! - no notifier and no export sink (plan PR 12);
+//! - its notifiers and export sinks, the ones the registry runs for it now
+//!   (`crate::tenancy::workers`): a state built with others is built again, so its routes
+//!   store their notices through the ones that run;
 //! - its handles on the stores ([`AppState::stores_of`]).
 //!
 //! **Egress.** Every HTTP client the build makes (the key fetches of its IdPs, agents, PEPs and
@@ -146,18 +148,26 @@ fn build_checked(
 
     let stores = state.stores_of(spec.id.clone());
     let default = state.tenants().default_tenant();
-    let pipeline = crate::authz::Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
-        .with_recorded(stores.recorded.clone())
-        .with_tenant(spec.id.clone())
-        .with_nul_free_rejections(state.leadership.has_lease())
-        .with_metrics(state.metrics.clone())
-        .with_approval_ttl(c.approvals.ttl())
-        .with_decline_block(c.approvals.decline_block())
-        .with_approval_verifier(shared.clone())
-        .with_decide_wait(state.append_timeout)
-        // The tenant's holds outlive this state: a rebuild keeps them in force.
-        .with_quarantine(state.tenants().quarantine_of(name, state.append_timeout))
-        .with_subjects_of(&default.pipeline);
+    let workers = state.tenants().workers_of(name);
+    let approval_notifier = workers
+        .as_deref()
+        .and_then(crate::tenancy::workers::TenantWorkers::approval_notifier);
+    let mut pipeline =
+        crate::authz::Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
+            .with_recorded(stores.recorded.clone())
+            .with_tenant(spec.id.clone())
+            .with_nul_free_rejections(state.leadership.has_lease())
+            .with_metrics(state.metrics.clone())
+            .with_approval_ttl(c.approvals.ttl())
+            .with_decline_block(c.approvals.decline_block())
+            .with_approval_verifier(shared.clone())
+            .with_decide_wait(state.append_timeout)
+            // The tenant's holds outlive this state: a rebuild keeps them in force.
+            .with_quarantine(state.tenants().quarantine_of(name, state.append_timeout))
+            .with_subjects_of(&default.pipeline);
+    if let Some(n) = &approval_notifier {
+        pipeline = pipeline.with_approval_notifier(n.handle());
+    }
 
     let prefix = format!("/t/{name}");
     let oauth_discovery = crate::discovery::Discovery::for_tenant(&c, &prefix).map(Arc::new);
@@ -185,10 +195,14 @@ fn build_checked(
         oauth_discovery,
         resource_indicators,
         lease_interval: crate::state::lease_interval(&c)?,
-        audit_export: None,
+        audit_export: workers
+            .as_deref()
+            .and_then(crate::tenancy::workers::TenantWorkers::audit_export),
         approvals_client_id: c.approvals.client_id.clone(),
-        approval_notifier: None,
-        lease_notifier: None,
+        approval_notifier,
+        lease_notifier: workers
+            .as_deref()
+            .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
     }))
 }

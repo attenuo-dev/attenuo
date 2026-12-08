@@ -1877,6 +1877,12 @@ pub struct NotifySection<K: NotifyTarget = ForApprovals> {
     /// (`[approvals.notify]`) or [`LEASE_NOTIFY_SECRET_ENV`] (`[leases.notify]`).
     #[serde(default = "default_notify_secret_env::<K>")]
     pub secret_env: String,
+    /// The file holding the HMAC signing secret, in a tenant's directory: the secret source of
+    /// a tenant's notifier, which may not name the platform's environment (`secret_env` and
+    /// `headers` are refused in a `tenant.toml`). Required there. Refused in the platform's
+    /// own config, whose notifiers read `secret_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_path: Option<std::path::PathBuf>,
     /// Per-request timeout in seconds. Default 5.
     #[serde(default = "default_notify_timeout_seconds")]
     pub timeout_seconds: u64,
@@ -1951,6 +1957,7 @@ impl<K: NotifyTarget> NotifySection<K> {
             url: url.into(),
             headers: BTreeMap::new(),
             secret_env: default_notify_secret_env::<K>(),
+            secret_path: None,
             timeout_seconds: default_notify_timeout_seconds(),
             queue_capacity: default_notify_queue_capacity(),
             max_attempts: default_notify_max_attempts(),

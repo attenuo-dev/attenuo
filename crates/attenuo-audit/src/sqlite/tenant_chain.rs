@@ -236,13 +236,15 @@ END;
 CREATE INDEX tenant_audit_chain_id_idx ON tenant_audit (tenant, chain_id, seq);
 "#;
 
-/// The names of migration 14's tables, which `attenuo store import` reads.
+/// The names of migration 14's tables, and of the tenants' export cursors (migration 17),
+/// which `attenuo store import` reads.
 #[cfg(feature = "postgres")]
 pub(crate) const TENANT_CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
     "tenant_checkpoints",
     "tenant_audit_anchors",
+    "tenant_export_cursors",
 ];
 
 /// The entry columns of [`ENTRY_COLUMNS`], read from `tenant_audit`.
@@ -978,6 +980,18 @@ impl AuditChainsIn for SqliteAudit {
     ) -> Result<Box<dyn crate::audit_store::AuditRetention + 'a>, AuditError> {
         let chain = tenant_chain(tenant)?;
         Ok(Box::new(super::tenant_retention::TenantRetention {
+            audit: self,
+            chain,
+            tenant: tenant.clone(),
+        }))
+    }
+
+    fn chain_export_cursors<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn crate::audit_store::AuditExportCursors + 'a>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        Ok(Box::new(super::tenant_export_cursor::TenantExportCursors {
             audit: self,
             chain,
             tenant: tenant.clone(),

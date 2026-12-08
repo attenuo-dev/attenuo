@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 16;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 17;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -558,6 +558,69 @@ CREATE INDEX approvals_tenant_pending_offset_idx ON approvals (tenant)
 ALTER TABLE used_credentials ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
 CREATE INDEX used_credentials_tenant_idx ON used_credentials (tenant, expires_at);";
 
+/// Version 17: each tenant's notifiers and export sinks (ADR-0039 sections 6 and 7; plan PR 12),
+/// as SQLite's version 17 has them.
+///
+/// `notice_outbox` gets `tenant TEXT NOT NULL DEFAULT 'default'`, the tenant whose notifier
+/// stored each notice, and row-level security as the other tenant tables: a tenant's notifier
+/// reads, settles and prunes its own notices only, also after a restart or a takeover. A
+/// constant default does not rewrite the table, and every notice there reads as the default
+/// tenant's, which it is (no server so far starts with `[tenancy] enabled = true`). `event_id`
+/// stays unique in the whole table.
+///
+/// `tenant_export_cursors` holds the cursors of the `[[audit.export]]` sinks of the tenants'
+/// chains, keyed by `(tenant, name)`, with the columns of `audit_export_cursors`, row-level
+/// security, and the twin of that table's guard (`tenant_export_cursor_guard`): a cursor moves
+/// forward only, never past its own tenant's head, and keeps its tenant, name, creation time
+/// and blind key. It starts empty; the default chain's cursors stay in `audit_export_cursors`.
+///
+/// The platform scope is set first (the rule of version 13); no statement reads or writes a
+/// row.
+const V17: &str = concat!(
+    "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+ALTER TABLE notice_outbox ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+CREATE TABLE tenant_export_cursors (
+    tenant            TEXT    NOT NULL,
+    name              TEXT    NOT NULL,
+    delivered_seq     BIGINT  NOT NULL CHECK (delivered_seq >= 0),
+    delivered_hash    TEXT    NULL,
+    last_sent_seq     BIGINT  NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+    inflight_through  BIGINT  NULL,
+    pending_dropped   BIGINT  NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+    dropped_total     BIGINT  NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+    last_drop_from    BIGINT  NULL,
+    last_drop_through BIGINT  NULL,
+    last_drop_at      TEXT    NULL,
+    max_lag_records   BIGINT  NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+    active            BOOLEAN NOT NULL DEFAULT true,
+    delivered_at      TEXT    NULL,
+    created_at        TEXT    NOT NULL,
+    blind_key         BYTEA   NOT NULL CHECK (length(blind_key) = 32),
+    PRIMARY KEY (tenant, name)
+);
+CREATE FUNCTION tenant_export_cursor_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h BIGINT;
+BEGIN
+    SELECT seq INTO h FROM {schema}.tenant_audit_heads WHERE tenant = NEW.tenant;
+    IF NEW.delivered_seq > coalesce(h, 0) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor is not moved past the head';
+    END IF;
+    IF TG_OP = 'UPDATE' AND (NEW.delivered_seq < OLD.delivered_seq
+        OR NEW.tenant IS DISTINCT FROM OLD.tenant
+        OR NEW.name IS DISTINCT FROM OLD.name OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.blind_key IS DISTINCT FROM OLD.blind_key) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor only moves forward';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_export_cursors
+    FOR EACH ROW EXECUTE FUNCTION tenant_export_cursor_guard();
+",
+    notify_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -716,6 +779,20 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       rewritten",
         compatible_from: 16,
         sql: V16,
+    },
+    Migration {
+        version: 17,
+        description: "each tenant's notifiers and export sinks (ADR-0039 sections 6 and 7): a \
+                      `tenant` column (text, not null, default 'default') on `notice_outbox`, \
+                      the tenant whose notifier stores each notice, every existing notice the \
+                      default tenant's, with row-level security; and `tenant_export_cursors`, \
+                      the cursors of the `[[audit.export]]` sinks of the tenants' chains, keyed \
+                      by tenant and sink name, empty, with row-level security and the guard of \
+                      `audit_export_cursors` held to the tenant's own head; no row is rewritten",
+        // A build of version 16 reads `notice_outbox` with no tenant setting, which row-level
+        // security now answers with no row: it must not run on this schema.
+        compatible_from: 17,
+        sql: V17,
     },
 ];
 
@@ -1090,6 +1167,12 @@ const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
     ("checkpoint_deliveries_no_truncate", "checkpoint_deliveries", "audit_refuse"),
 ];
 
+/// The triggers of version 17: the guard of the tenants' export cursors.
+#[rustfmt::skip]
+const NOTIFY_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("tenant_export_cursors_guard", "tenant_export_cursors", "tenant_export_cursor_guard"),
+];
+
 /// The triggers of the tenants' audit chains (schema 14, `tenant_chains.sql`), as
 /// [`AUDIT_TRIGGERS`]: each a namesake of a version 5 trigger of the default chain, made from
 /// the same template for the tenant tables.
@@ -1143,7 +1226,8 @@ const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
 ];
 
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
-/// with their prune guards from version 15 on.
+/// with their prune guards from version 15 on, and the guard of the tenants' export cursors
+/// from version 17 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -1151,17 +1235,21 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
         14 => all.extend_from_slice(TENANT_CHAIN_TRIGGERS_14),
         _ => all.extend_from_slice(TENANT_CHAIN_TRIGGERS),
     }
+    if version >= 17 {
+        all.extend_from_slice(NOTIFY_TRIGGERS);
+    }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
-/// version 15.
+/// version 15, the notices and the tenants' export cursors from version 17.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
         13 => super::LEASE_TENANT_TABLES.to_vec(),
         14 => super::TENANT_TABLES_14.to_vec(),
+        15 | 16 => super::TENANT_TABLES_15.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -1507,6 +1595,21 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  REVOKE DELETE, TRUNCATE ON tenant_audit_heads FROM attenuo_runtime;",
             )?;
         }
+        // The tenants' export cursors (version 17), as `audit_export_cursors`: inserted and
+        // moved, never deleted.
+        let cursors: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.tenant_export_cursors') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if cursors {
+            tx.batch(
+                "GRANT SELECT, INSERT, UPDATE ON tenant_export_cursors TO attenuo_runtime;
+                 REVOKE DELETE, TRUNCATE ON tenant_export_cursors FROM attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -1780,6 +1883,7 @@ mod tests {
         let mut all: Vec<&str> = super::super::LEASE_TENANT_TABLES.to_vec();
         all.extend(super::super::CHAIN_TENANT_TABLES);
         all.extend(super::super::PENDING_TENANT_TABLES);
+        all.extend(super::super::NOTIFY_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
@@ -1819,7 +1923,7 @@ mod tests {
         assert!(!V15.contains("CREATE TABLE"));
         assert!(!V15.contains("ALTER COLUMN"));
         assert_eq!(tenant_tables_at(14), super::super::TENANT_TABLES_14);
-        assert_eq!(tenant_tables_at(15), super::super::TENANT_TABLES);
+        assert_eq!(tenant_tables_at(15), super::super::TENANT_TABLES_15);
         // Three refusals of version 14 become five guards (an anchor's insert, update and
         // delete are now three triggers, as for the default chain).
         assert_eq!(expected_triggers(14).len() + 2, expected_triggers(15).len());

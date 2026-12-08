@@ -267,6 +267,13 @@ pub struct Metrics {
     lease_notify: NotifyCounters,
     /// `[[audit.export]]`: one set of series per sink, by name, in configuration order.
     audit_export: Mutex<Vec<(String, Arc<ExportCounters>)>>,
+    /// The notifiers of the tenants other than the default, by tenant name: the approval
+    /// notifier's counters and the revocation notifier's. Shown with a `tenant` label in the
+    /// families of `[approvals.notify]` and `[leases.notify]`.
+    tenant_notify: Mutex<BTreeMap<String, [Arc<NotifyCounters>; 2]>>,
+    /// The export sinks of the tenants other than the default, by tenant name and sink name.
+    /// Shown with a `tenant` label in the families of `[[audit.export]]`.
+    tenant_export: Mutex<BTreeMap<(String, String), Arc<ExportCounters>>>,
     /// Time to decide one tool call.
     authorize: Histogram,
     /// Time for one audit append, lock wait and commit included.
@@ -449,6 +456,8 @@ impl Default for Metrics {
             approval_notify: NotifyCounters::default(),
             lease_notify: NotifyCounters::default(),
             audit_export: Mutex::new(Vec::new()),
+            tenant_notify: Mutex::new(BTreeMap::new()),
+            tenant_export: Mutex::new(BTreeMap::new()),
             authorize: Histogram::new(&BUCKETS),
             audit_append: Histogram::new(&BUCKETS),
             stages: std::array::from_fn(|_| Histogram::new(&STAGE_BUCKETS)),
@@ -817,12 +826,12 @@ impl Metrics {
         for (name, help, read) in [
             (
                 "tenant_job_connection_waits_total",
-                "Times background work on tenant chains (job: signer, delivery) found no store connection of its kind free at once and waited for one (Postgres). Rising: the jobs fall behind the tenants' calls.",
+                "Times background work on tenant chains (job: signer, delivery, notify, export) found no store connection of its kind free at once and waited for one (Postgres). Rising: the jobs fall behind the tenants' calls.",
                 attenuo_audit::JobConnections::waits as fn(&attenuo_audit::JobConnections, attenuo_audit::BackgroundJob) -> u64,
             ),
             (
                 "tenant_job_connection_refusals_total",
-                "Times background work on tenant chains (job: signer, delivery) waited the checkout timeout for its store connection and was refused (Postgres); the work runs again at its next pass.",
+                "Times background work on tenant chains (job: signer, delivery, notify, export) waited the checkout timeout for its store connection and was refused (Postgres); the work runs again at its next pass.",
                 attenuo_audit::JobConnections::refusals,
             ),
         ] {
@@ -1344,6 +1353,48 @@ impl Metrics {
         c
     }
 
+    /// The counters of the notifiers of the tenant `tenant` (not the default): the approval
+    /// notifier's, then the revocation notifier's, registered on first use and kept while a
+    /// notifier of the tenant runs. Tenant names are operator configuration (the tenants
+    /// directory), so the `tenant` label has a fixed set of values.
+    pub fn tenant_notify(&self, tenant: &str) -> [Arc<NotifyCounters>; 2] {
+        self.tenant_notify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tenant.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// The series of the export sink `name` of the tenant `tenant` (not the default),
+    /// registered on first use.
+    pub fn tenant_export_sink(&self, tenant: &str, name: &str) -> Arc<ExportCounters> {
+        self.tenant_export
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((tenant.to_owned(), name.to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    /// Drop the series of the tenant `tenant`'s notifiers, or of its export sinks, once
+    /// none of them runs (the tenant was removed or disabled, or its file no longer names
+    /// them): the series of a tenant served no more are not kept.
+    pub(crate) fn forget_tenant_workers(&self, tenant: &str, notify: bool, export: bool) {
+        if notify {
+            self.tenant_notify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(tenant);
+        }
+        if export {
+            self.tenant_export
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(t, _), _| t != tenant);
+        }
+    }
+
     fn render_audit_export(&self, out: &mut String) {
         type Pick = fn(&ExportCounters) -> &AtomicU64;
         let series: [(&str, &str, &str, Pick); 7] = [
@@ -1401,6 +1452,11 @@ impl Metrics {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default();
+        let tenants = self
+            .tenant_export
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
         for (name, kind, help, pick) in series {
             header_lines(out, name, help, kind);
             for (sink, c) in &sinks {
@@ -1408,6 +1464,15 @@ impl Metrics {
                     out,
                     "{PREFIX}_{name}{{sink=\"{}\"}} {}",
                     escape(sink),
+                    pick(c).load(Ordering::Relaxed)
+                );
+            }
+            for ((tenant, sink), c) in &tenants {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_{name}{{sink=\"{}\",{}}} {}",
+                    escape(sink),
+                    tenant_label(tenant),
                     pick(c).load(Ordering::Relaxed)
                 );
             }
@@ -1744,8 +1809,20 @@ impl Metrics {
             &self.audit_sink_oldest_unix,
         );
         self.render_audit_export(&mut out);
+        let tenant_notify = self
+            .tenant_notify
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        let of = |i: usize| -> Vec<(String, Arc<NotifyCounters>)> {
+            tenant_notify
+                .iter()
+                .map(|(t, c)| (t.clone(), Arc::clone(&c[i])))
+                .collect()
+        };
         self.approval_notify.render(
             &mut out,
+            &of(0),
             "approval_notify",
             [
                 "Approval notifications delivered by [approvals.notify].",
@@ -1758,6 +1835,7 @@ impl Metrics {
         );
         self.lease_notify.render(
             &mut out,
+            &of(1),
             "lease_notify",
             [
                 "Revocation notices delivered by [leases.notify].",
@@ -2527,21 +2605,37 @@ impl NotifyCounters {
     }
 
     /// `<name>_delivered_total`, `_failures_total`, `_dropped_total`, `_queue_depth` and
-    /// `_outbox_rows`, with these help lines in that order.
-    fn render(&self, out: &mut String, name: &str, help: [&str; 5]) {
-        let series = [
-            ("delivered_total", &self.delivered),
-            ("failures_total", &self.failures),
-            ("dropped_total", &self.dropped),
-            ("queue_depth", &self.queue_depth),
-            ("outbox_rows", &self.outbox_rows),
+    /// `_outbox_rows`, with these help lines in that order: the platform's sample with no
+    /// label, then one sample per tenant of `tenants` with its `tenant` label.
+    fn render(
+        &self,
+        out: &mut String,
+        tenants: &[(String, Arc<NotifyCounters>)],
+        name: &str,
+        help: [&str; 5],
+    ) {
+        type Pick = fn(&NotifyCounters) -> &AtomicU64;
+        let series: [(&str, Pick); 5] = [
+            ("delivered_total", |c| &c.delivered),
+            ("failures_total", |c| &c.failures),
+            ("dropped_total", |c| &c.dropped),
+            ("queue_depth", |c| &c.queue_depth),
+            ("outbox_rows", |c| &c.outbox_rows),
         ];
-        for (i, ((suffix, value), help)) in series.into_iter().zip(help).enumerate() {
+        for (i, ((suffix, pick), help)) in series.into_iter().zip(help).enumerate() {
             let full = format!("{name}_{suffix}");
             if i < 3 {
-                simple_counter(out, &full, help, value);
+                simple_counter(out, &full, help, pick(self));
             } else {
-                simple_gauge(out, &full, help, value);
+                simple_gauge(out, &full, help, pick(self));
+            }
+            for (tenant, c) in tenants {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_{full}{{{}}} {}",
+                    tenant_label(tenant),
+                    pick(c).load(Ordering::Relaxed)
+                );
             }
         }
     }

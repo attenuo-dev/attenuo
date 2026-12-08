@@ -879,3 +879,172 @@ pub fn a_chain_at_its_share_refuses_alone(f: &dyn Factory) {
     log.chain_append(&a, record(5), PLAIN).unwrap();
     assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 3, "{name}");
 }
+
+/// Each tenant's `[[audit.export]]` cursors are its own (plan PR 12): the same sink name on
+/// two tenants and the default chain is three rows, each placed at its own chain's head or
+/// floor, moved, held and kept active on its own; a commit is held to its own chain's head;
+/// and the default tenant's cursors are not a tenant chain's. Run on Postgres as the test
+/// login (a superuser, which row-level security does not hold), so a statement that forgot
+/// its tenant shows here.
+pub fn a_tenants_export_cursors_are_its_own(f: &dyn Factory) {
+    use attenuo_audit::{ExportProgress, ExportSinkSpec, ExportStart};
+    let (_switch, _issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let name = f.name();
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    for i in 0..3 {
+        log.chain_append(&b, record(i), PLAIN).unwrap();
+    }
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    let spec = |start| ExportSinkSpec {
+        name: "siem".into(),
+        max_lag_records: None,
+        start,
+    };
+    let ca = log.chain_export_cursors(&a).unwrap();
+    let cb = log.chain_export_cursors(&b).unwrap();
+    assert!(
+        matches!(
+            log.chain_export_cursors(&TenantId::default_tenant()),
+            Err(AuditError::ChainNotServed(_))
+        ),
+        "{name}: the default chain's cursors are the log's own"
+    );
+    let ra = ca
+        .export_register(&[spec(ExportStart::Beginning)], now())
+        .unwrap();
+    let rb = cb
+        .export_register(&[spec(ExportStart::Now)], now())
+        .unwrap();
+    let rd = log
+        .export_register(&[spec(ExportStart::Now)], now())
+        .unwrap();
+    assert_eq!(
+        (ra.len(), ra[0].delivered_seq),
+        (1, 0),
+        "{name}: A from its beginning"
+    );
+    assert_eq!(
+        (rb.len(), rb[0].delivered_seq),
+        (1, 3),
+        "{name}: B at its own head"
+    );
+    assert_eq!(
+        (rd.len(), rd[0].delivered_seq),
+        (1, 4),
+        "{name}: the default chain at its own head"
+    );
+    assert_eq!(
+        rb[0].delivered_hash,
+        Some(log.chain_head(&b).unwrap().unwrap().entry_hash),
+        "{name}"
+    );
+    assert_eq!(
+        (
+            ca.export_head().unwrap(),
+            cb.export_head().unwrap(),
+            log.export_head().unwrap()
+        ),
+        (6, 3, 4),
+        "{name}"
+    );
+    let keys = [
+        ca.export_blind_key("siem").unwrap().unwrap(),
+        cb.export_blind_key("siem").unwrap().unwrap(),
+        log.export_blind_key("siem").unwrap().unwrap(),
+    ];
+    assert!(
+        keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2],
+        "{name}"
+    );
+
+    // A's commit moves A's row only, and is held to A's head, not B's or the default's.
+    let hash_a = |seq: u64| log.chain_range(&a, seq, 1).unwrap()[0].entry_hash.clone();
+    let p = ExportProgress {
+        after: 0,
+        through: 5,
+        through_hash: hash_a(5),
+        last_sent: Some(5),
+    };
+    ca.export_mark_inflight("siem", 5).unwrap();
+    assert_eq!(
+        ca.export_cursor("siem").unwrap().unwrap().inflight_through,
+        Some(5),
+        "{name}"
+    );
+    assert_eq!(
+        cb.export_cursor("siem").unwrap().unwrap().inflight_through,
+        None,
+        "{name}"
+    );
+    assert_eq!(
+        ca.export_commit("siem", &p, now()).unwrap().delivered_seq,
+        5
+    );
+    assert_eq!(
+        cb.export_cursor("siem").unwrap().unwrap().delivered_seq,
+        3,
+        "{name}"
+    );
+    assert_eq!(
+        log.export_cursor("siem").unwrap().unwrap().delivered_seq,
+        4,
+        "{name}"
+    );
+    let past = ExportProgress {
+        after: 3,
+        through: 5,
+        through_hash: hash_a(5),
+        last_sent: Some(5),
+    };
+    assert!(
+        cb.export_commit("siem", &past, now()).is_err(),
+        "{name}: past B's head"
+    );
+    assert_eq!(
+        cb.export_cursor("siem").unwrap().unwrap().delivered_seq,
+        3,
+        "{name}"
+    );
+
+    // A registers no sink: A's row goes inactive, B's and the default's stay active, and only
+    // the active ones hold a prune back.
+    assert!(ca
+        .export_register(&[], now())
+        .unwrap()
+        .iter()
+        .all(|c| !c.active));
+    assert_eq!(ca.export_prune_hold().unwrap(), None, "{name}");
+    assert_eq!(
+        cb.export_prune_hold().unwrap(),
+        Some((3, "siem".into())),
+        "{name}"
+    );
+    assert!(cb.export_cursor("siem").unwrap().unwrap().active, "{name}");
+    assert!(log.export_cursor("siem").unwrap().unwrap().active, "{name}");
+    assert_eq!(
+        ca.export_cursors().unwrap().len()
+            + cb.export_cursors().unwrap().len()
+            + log.export_cursors().unwrap().len(),
+        3,
+        "{name}"
+    );
+    // Nothing pruned on any chain: no sink skips a gap.
+    assert_eq!(
+        ca.export_skip_pruned("siem", now()).unwrap(),
+        None,
+        "{name}"
+    );
+    assert_eq!(
+        cb.export_skip_pruned("siem", now()).unwrap(),
+        None,
+        "{name}"
+    );
+    // A sink one tenant never registered is not another's.
+    assert_eq!(ca.export_cursor("other").unwrap(), None, "{name}");
+}

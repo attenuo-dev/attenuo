@@ -42,12 +42,13 @@ use super::schema::{
     META_SCHEMA,
 };
 use super::tenant_chain::{TENANT_CHAIN_SCHEMA, TENANT_PRUNE_SCHEMA};
+use super::tenant_export_cursor::TENANT_EXPORT_CURSOR_SCHEMA;
 use crate::error::AuditError;
 use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -195,6 +196,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       `(tenant, expires_at)`; every existing marker is the default tenant's; no \
                       row is rewritten",
         apply: v16_tenant_quotas,
+    },
+    Migration {
+        version: 17,
+        description: "each tenant's notifiers and export sinks (ADR-0039 sections 6 and 7): a \
+                      `tenant` column (text, not null, default 'default') on `notice_outbox`, \
+                      the tenant whose notifier stores each notice, every existing notice the \
+                      default tenant's; and `tenant_export_cursors`, the cursors of the \
+                      `[[audit.export]]` sinks of the tenants' chains, keyed by tenant and \
+                      sink name, empty; no row is rewritten",
+        apply: v17_tenant_notify,
     },
 ];
 
@@ -613,14 +624,51 @@ fn v16_tenant_quotas(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 17: each tenant's notifiers and export sinks (plan PR 12).
+///
+/// `notice_outbox` gets `tenant TEXT NOT NULL DEFAULT 'default'`: the tenant whose notifier
+/// stored each notice, so that each tenant's notifier reads, settles and prunes its own rows
+/// only, also after a restart ([`crate::NoticeOutboxIn`]). Every existing notice reads as the
+/// default tenant's without being written, which is what it is: a store at version 16 was
+/// written with tenancy off. `event_id` stays unique in the whole table.
+///
+/// `tenant_export_cursors` holds the cursors of the `[[audit.export]]` sinks a tenant's file
+/// names, keyed by `(tenant, name)`, with the columns of `audit_export_cursors`; it starts
+/// empty. The default chain's cursors stay in `audit_export_cursors`, unchanged.
+fn v17_tenant_notify(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(
+        "ALTER TABLE notice_outbox ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';",
+    )?;
+    conn.execute_batch(TENANT_EXPORT_CURSOR_SCHEMA)?;
+    Ok(())
+}
+
+/// The SQL of [`undo_tenant_notify_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenant_notify {
+    () => {
+        "DROP TABLE tenant_export_cursors; ALTER TABLE notice_outbox DROP COLUMN tenant; "
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 16, before
+/// migration 17 (`tenant_export_cursors` dropped, and the `tenant` column of
+/// `notice_outbox`), so that a test can make a file of version 16 from a new one. The other
+/// `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_notify_sql() -> &'static str {
+    undo_tenant_notify!()
+}
+
 /// The SQL of [`undo_tenant_quotas_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_tenant_quotas {
     () => {
-        "DROP INDEX leases_tenant_expiry_idx; DROP INDEX leases_tenant_offset_idx; \
+        concat!(undo_tenant_notify!(), "DROP INDEX leases_tenant_expiry_idx; DROP INDEX leases_tenant_offset_idx; \
          DROP INDEX approvals_tenant_pending_idx; \
          DROP INDEX approvals_tenant_pending_offset_idx; DROP INDEX used_credentials_tenant_idx; \
-         ALTER TABLE used_credentials DROP COLUMN tenant; "
+         ALTER TABLE used_credentials DROP COLUMN tenant; ")
     };
 }
 
@@ -644,7 +692,8 @@ pub fn migrate_to_for_tests(
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 15, before
-/// migration 16 (its four indexes dropped, and the `tenant` column of `used_credentials`),
+/// migration 16 (after [`undo_tenant_notify_sql`]: its four indexes dropped, and the `tenant`
+/// column of `used_credentials`),
 /// so that a test can make a file of version 15 from a new one. The other `undo_` SQL of this
 /// module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
@@ -760,6 +809,11 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // Migration 17's table and column, where the copy has them.
+    conn.execute_batch("DROP TABLE IF EXISTS tenant_export_cursors;")?;
+    if has("notice_outbox")? {
+        conn.execute_batch("ALTER TABLE notice_outbox DROP COLUMN tenant;")?;
+    }
     // Migration 16's indexes and column, where the copy has them.
     conn.execute_batch(
         "DROP INDEX IF EXISTS leases_tenant_expiry_idx; \

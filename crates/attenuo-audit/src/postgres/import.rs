@@ -438,6 +438,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("next_attempt_at", OptInt),
             ("delivered_at", OptInt),
             ("given_up_at", OptInt),
+            ("tenant", Text),
         ],
         sqlite_order: "id",
         pg_order: "id",
@@ -486,14 +487,16 @@ const POSTGRES_ONLY: &[&str] = &[
     "tenant_audit_heads",
 ];
 
-/// The tables of the tenants' audit chains that both stores have (schema 14). The import
-/// copies none of them: a source file that holds a row of one is refused (`tenant_chains`),
-/// and the target must hold none, as every other table.
+/// The tables of the tenants' audit chains that both stores have (schema 14), and the
+/// cursors of their export sinks (schema 17). The import copies none of them: a source file
+/// that holds a row of one is refused (`tenant_chains`), and the target must hold none, as
+/// every other table.
 pub(crate) const CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
     "tenant_checkpoints",
     "tenant_audit_anchors",
+    "tenant_export_cursors",
 ];
 
 /// The tables both stores have that the import leaves empty on purpose, with no row copied:
@@ -877,7 +880,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_heads) THEN 'tenant_audit_heads' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_checkpoints) THEN 'tenant_checkpoints' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the

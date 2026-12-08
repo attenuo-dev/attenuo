@@ -1520,6 +1520,13 @@ pub async fn run(
             }));
         }
     }
+    // The notifiers and export sinks of the tenants other than the default, by the same
+    // deadline.
+    for workers in state.tenants().all_workers() {
+        stopping.push(tokio::task::spawn_blocking(move || {
+            workers.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+        }));
+    }
     for task in stopping {
         let _ = task.await;
     }

@@ -473,7 +473,12 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
         );
         add(
             &["SELECT", "INSERT", "UPDATE"],
-            &["audit_meta", "audit_export_cursors", "tenant_audit_heads"],
+            &[
+                "audit_meta",
+                "audit_export_cursors",
+                "tenant_audit_heads",
+                "tenant_export_cursors",
+            ],
         );
         add(
             &["SELECT", "INSERT"],

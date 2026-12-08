@@ -2038,7 +2038,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 16);
+    assert_eq!(SCHEMA_VERSION, 17);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2112,8 +2112,9 @@ fn a_version_11_file_gains_the_console_tables() {
     assert_rows_kept(&rows, &after);
     assert_eq!(
         after.len(),
-        rows.len() + 6,
-        "only the two console tables and the four tenant chain tables are new"
+        rows.len() + 7,
+        "only the two console tables, the four tenant chain tables and the tenants' export \
+         cursors are new"
     );
     for table in [
         "console_logins",
@@ -2181,8 +2182,8 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 16);
-    assert_eq!(store.schema().version, 16);
+    assert_eq!(SCHEMA_VERSION, 17);
+    assert_eq!(store.schema().version, 17);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
@@ -2199,18 +2200,19 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 4);
+    assert_eq!(after.len(), rows.len() + 5);
     for table in [
         "chain_meta",
         "tenant_audit",
         "tenant_checkpoints",
         "tenant_audit_anchors",
+        "tenant_export_cursors",
     ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 16);
+    assert_eq!(user_version(&path), 17);
     let log = SqliteAudit::open(&path).unwrap();
     assert!(log.verify_chain().unwrap().ok);
 }
@@ -2288,7 +2290,9 @@ fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
     assert!(changed.iter().all(|o| o.contains("tenant_")), "{changed:?}");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len());
+    // Migration 17's table of the tenants' export cursors is new, and empty.
+    assert_eq!(after.len(), rows.len() + 1);
+    assert!(after["tenant_export_cursors"].1.is_empty());
     assert_eq!(after["tenant_audit"].1.len(), 3);
     assert_eq!(head(&path), head_before);
     assert!(log.chain_verify(&tenant).unwrap().ok);
@@ -2411,13 +2415,15 @@ fn migration_16_keeps_every_row() {
             "{index}: {master:?}"
         );
     }
-    assert_eq!(added.len(), 5, "{added:?}");
+    // With migration 17's table of the tenants' export cursors.
+    assert!(added.contains(&"table tenant_export_cursors".to_owned()));
+    assert_eq!(added.len(), 6, "{added:?}");
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
     let after = dump(&path);
     // Every old row kept; the added `tenant` of a marker is the text `default`.
     assert_rows_kept(&rows, &after);
     assert_eq!(after["used_credentials"].0, ["key", "expires_at", "tenant"]);
-    assert_eq!(after.len(), rows.len());
+    assert_eq!(after.len(), rows.len() + 1);
     assert_eq!(tenant_answers(&store), answers);
     let default = attenuo_core::TenantId::default_tenant();
     let mut live = store.live_markers_of(&default, now).unwrap();
@@ -2428,7 +2434,7 @@ fn migration_16_keeps_every_row() {
         .unwrap()
         .is_empty());
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 16);
+    assert_eq!(user_version(&path), 17);
     // The counts read the rows written before: two live leases and two pending approvals of
     // `team-a` (the expired, the revoked and the expired approval hold no place).
     let team = attenuo_core::TenantId::parse("team-a").unwrap();
@@ -2529,6 +2535,177 @@ fn migration_16_writes_only_what_its_indexes_hold() {
         big <= small + 4,
         "the frames written stay flat as rows outside the indexes grow: {small} for 500, \
          {big} for 10000"
+    );
+}
+
+/// Open notices of the default tenant, as `(event_id, kind, attempts)`, oldest first.
+fn open_notices(
+    store: &SqliteLeaseStore,
+    tenant: &attenuo_core::TenantId,
+) -> Vec<(String, String, u32)> {
+    let mut out = Vec::new();
+    for prefix in ["approval.", "lease."] {
+        out.extend(
+            attenuo_audit::NoticeOutboxIn::outbox_open_between_of(
+                store,
+                tenant,
+                prefix,
+                0,
+                i64::MAX,
+                100,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.event_id, n.kind, n.attempts)),
+        );
+    }
+    out
+}
+
+/// A version 16 file (the default tenant's notices in the outbox, open, retried and
+/// delivered, and an export cursor of the default chain) gains the `tenant` column of
+/// `notice_outbox` and the empty `tenant_export_cursors`: every row is kept, each notice reads
+/// as the default tenant's and is delivered as before, no other tenant sees one, and the
+/// default chain's cursor is where it was.
+#[test]
+fn migration_17_keeps_every_notice_as_the_default_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v16.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 6);
+    {
+        let log = SqliteAudit::open(&path).unwrap();
+        let spec = attenuo_audit::ExportSinkSpec {
+            name: "siem".into(),
+            max_lag_records: None,
+            start: attenuo_audit::ExportStart::Beginning,
+        };
+        log.export_register(&[spec], t0()).unwrap();
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        for (i, kind) in ["approval.pending", "approval.decided", "lease.revoked"]
+            .into_iter()
+            .enumerate()
+        {
+            let event = format!("event-{i}");
+            let row = store
+                .outbox_insert(
+                    NewNotice {
+                        event_id: &event,
+                        kind,
+                        approval_id: &format!("about-{i}"),
+                        body: b"{}",
+                    },
+                    t0(),
+                )
+                .unwrap()
+                .unwrap();
+            match i {
+                1 => store.outbox_retry(row, 2, t0()).unwrap(),
+                2 => assert!(store.outbox_delivered(row, t0()).unwrap()),
+                _ => {}
+            }
+        }
+    }
+    let default = attenuo_core::TenantId::default_tenant();
+    let notices_before = open_notices(&SqliteLeaseStore::open(&path).unwrap(), &default);
+    assert_eq!(notices_before.len(), 2);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_notify_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 16).unwrap();
+    }
+    let rows = dump(&path);
+    assert!(!rows.contains_key("tenant_export_cursors"));
+    assert!(!rows["notice_outbox"].0.contains(&"tenant".to_owned()));
+    assert_eq!(rows["notice_outbox"].1.len(), 3);
+    let objects_before = objects(&path);
+    let head_before = head(&path);
+
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, Some(16));
+    assert_eq!(user_version(&path), 17);
+    let objects_after = objects(&path);
+    assert_eq!(objects_after, current_objects());
+    let added: Vec<&String> = objects_after
+        .iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    assert_eq!(added, ["table tenant_export_cursors"]);
+    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    let after = dump(&path);
+    // Every old row kept, the added `tenant` of each notice the text `default`.
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + 1);
+    assert!(after["tenant_export_cursors"].1.is_empty());
+    assert_eq!(head(&path), head_before);
+    let c = log.export_cursor("siem").unwrap().unwrap();
+    assert_eq!((c.delivered_seq, c.active), (0, true));
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(open_notices(&store, &default), notices_before);
+    let other = attenuo_core::TenantId::parse("team-a").unwrap();
+    assert!(open_notices(&store, &other).is_empty());
+    assert_eq!(
+        attenuo_audit::NoticeOutboxIn::outbox_open_count_of(&store, &other, "approval.").unwrap(),
+        0
+    );
+    // A new notice of the default tenant takes the next row after the old ones.
+    let row = store
+        .outbox_insert(
+            NewNotice {
+                event_id: "event-new",
+                kind: "approval.expired",
+                approval_id: "about-new",
+                body: b"{}",
+            },
+            t0(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(row > 3);
+}
+
+/// Migration 17 rewrites no row of the outbox: adding a column with a constant default writes
+/// the schema only, so a file with twenty times the notices has the step write the same WAL
+/// frames.
+#[test]
+fn migration_17_rewrites_no_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = |n: usize| {
+        let path = dir.path().join(format!("v16-{n}.sqlite"));
+        drop(SqliteLeaseStore::open(&path).unwrap());
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_notify_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 16).unwrap();
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n})
+             INSERT INTO notice_outbox (event_id, kind, approval_id, body, created_at)
+                 SELECT 'event-' || i, 'approval.pending', 'about-' || i,
+                 zeroblob(200), 0 FROM k;"
+        ))
+        .unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let state = attenuo_audit::sqlite::migrate_to_for_tests(&mut conn, 17).unwrap();
+        assert_eq!((state.version, state.migrated_from), (17, Some(16)));
+        let frames = wal_frames(&path);
+        drop(conn);
+        (size, frames)
+    };
+    let (small_size, small) = frames(500);
+    let (big_size, big) = frames(10_000);
+    assert!(
+        big_size > 5 * small_size,
+        "the big file holds far more pages: {small_size} and {big_size} bytes"
+    );
+    assert!(small > 0, "the migration writes the schema change");
+    assert!(
+        big <= small + 4,
+        "the frames written stay flat as the notices grow: {small} for 500, {big} for 10000"
     );
 }
 

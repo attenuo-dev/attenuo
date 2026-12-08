@@ -66,7 +66,7 @@ use async_trait::async_trait;
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, TenantServerStore,
 };
-use attenuo_core::{Clock, LeaseId};
+use attenuo_core::{Clock, LeaseId, TenantId};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -76,9 +76,10 @@ use crate::config::{
 };
 use crate::metrics::{Metrics, NotifyCounters};
 use crate::sink::{
-    Backoff, Deliver, Queue, QueueHandle, QueueItem, QueueRole, Settle, Settled, SinkLimits,
-    SinkStatus,
+    Backoff, Deliver, Queue, QueueHandle, QueueItem, QueueOwner, QueueRole, Settle, Settled,
+    SinkLimits, SinkStatus,
 };
+use crate::tenancy::egress::Egress;
 
 /// The signature header: `t=<unix seconds>,v1=<hex HMAC-SHA-256 of "<t>.<body>">`.
 pub const SIGNATURE_HEADER: &str = "x-attenuo-signature";
@@ -243,12 +244,25 @@ impl NoticeKind {
 /// one notice per revocation request. Either way this names the notice, and it is the same on
 /// every attempt and after a restart.
 pub fn event_id_for(kind: NoticeKind, id: &str) -> String {
+    event_id_in(None, kind, id)
+}
+
+/// [`event_id_for`] of a notice of the tenant `tenant`: for a tenant other than the default,
+/// its name is hashed in too, so two tenants' notices never share an `event_id` (which is
+/// unique in the whole outbox table) whatever their ids; for the default tenant (`None` or
+/// the default) it is [`event_id_for`], as before tenants.
+pub fn event_id_in(tenant: Option<&TenantId>, kind: NoticeKind, id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(match kind.stream() {
         NoticeStream::Approvals => b"attenuo approval notice\0".as_slice(),
         NoticeStream::Leases => b"attenuo lease notice\0".as_slice(),
     });
+    if let Some(t) = tenant.filter(|t| !t.is_default()) {
+        h.update(b"tenant\0");
+        h.update(t.as_str().as_bytes());
+        h.update(b"\0");
+    }
     h.update(kind.as_str().as_bytes());
     h.update(b"\0");
     h.update(id.as_bytes());
@@ -280,7 +294,12 @@ pub struct Notice {
 impl Notice {
     /// The notice of `kind` for approval `a`, its body built and fixed now; not yet stored.
     pub fn new(kind: NoticeKind, a: &Approval) -> Self {
-        let event_id = event_id_for(kind, &a.id);
+        Self::new_in(None, kind, a)
+    }
+
+    /// [`new`](Self::new) for a notice of the tenant `tenant` ([`event_id_in`]).
+    pub fn new_in(tenant: Option<&TenantId>, kind: NoticeKind, a: &Approval) -> Self {
+        let event_id = event_id_in(tenant, kind, &a.id);
         let body = serde_json::to_vec(&notice_json(kind, &event_id, a)).unwrap_or_default();
         Self {
             kind,
@@ -295,8 +314,14 @@ impl Notice {
     /// The `lease.revoked` notice of revocation `r`, its body built and fixed now; not yet
     /// stored.
     pub fn lease_revoked(r: &LeaseRevocation) -> Self {
+        Self::lease_revoked_in(None, r)
+    }
+
+    /// [`lease_revoked`](Self::lease_revoked) for a notice of the tenant `tenant`
+    /// ([`event_id_in`]).
+    pub fn lease_revoked_in(tenant: Option<&TenantId>, r: &LeaseRevocation) -> Self {
         let kind = NoticeKind::LeaseRevoked;
-        let event_id = event_id_for(kind, &r.event_key());
+        let event_id = event_id_in(tenant, kind, &r.event_key());
         let body = serde_json::to_vec(&lease_notice_json(&event_id, r)).unwrap_or_default();
         Self {
             kind,
@@ -344,6 +369,8 @@ pub struct OutboxSettle {
     stream: NoticeStream,
     store: Arc<dyn TenantServerStore>,
     metrics: Arc<Metrics>,
+    /// A tenant's notifier's own counters ([`NotifierOwner`]); `None` for the platform's.
+    own: Option<Arc<NotifyCounters>>,
     backlog: Arc<Backlog>,
     clock: Arc<dyn Clock>,
 }
@@ -394,6 +421,12 @@ impl Backlog {
 }
 
 impl OutboxSettle {
+    fn counters(&self) -> &NotifyCounters {
+        self.own
+            .as_deref()
+            .unwrap_or_else(|| self.stream.counters(&self.metrics))
+    }
+
     /// The next open rows of the backlog, oldest first, at most `room`. A row of a type this
     /// version does not know is skipped. A read that finds nothing ends the backlog; one that
     /// fails ends it too, logged, and the rows left stay open for the next restart.
@@ -452,7 +485,7 @@ impl Settle<Notice> for OutboxSettle {
                 .map(|()| false),
         };
         match closed {
-            Ok(true) => self.stream.counters(&self.metrics).outbox_closed(),
+            Ok(true) => self.counters().outbox_closed(),
             Ok(false) => {}
             Err(e) => tracing::warn!(
                 notice = %n.log_id(),
@@ -479,7 +512,7 @@ impl Settle<Notice> for OutboxSettle {
         let section = self.stream.section();
         match self.store.outbox_open_count_of(self.stream.kind_prefix()) {
             Ok(n) => {
-                self.stream.counters(&self.metrics).outbox_rows(n);
+                self.counters().outbox_rows(n);
                 if n > 0 {
                     tracing::info!(
                         notices = n,
@@ -508,6 +541,8 @@ struct Emitter {
     backlog: Arc<Backlog>,
     /// Delivered per term ([`Backlog`], "Terms").
     gated: bool,
+    /// Whose notifier it is ([`NotifierOwner`]).
+    owner: NotifierOwner,
 }
 
 impl Emitter {
@@ -591,7 +626,65 @@ impl Emitter {
     }
 
     fn counters(&self) -> &NotifyCounters {
-        self.stream.counters(&self.metrics)
+        self.owner
+            .counters
+            .as_deref()
+            .unwrap_or_else(|| self.stream.counters(&self.metrics))
+    }
+
+    /// The notice of `kind` for `a`, with the `event_id` of this notifier's tenant.
+    fn notice(&self, kind: NoticeKind, a: &Approval) -> Notice {
+        Notice::new_in(self.owner.tenant.as_ref(), kind, a)
+    }
+
+    /// Run `f` as this notifier's background work: a tenant's as
+    /// [`attenuo_audit::BackgroundJob::Notify`], so its store calls take that kind's
+    /// connection and never a place of the tenant's requests; the platform's as it is.
+    fn as_job<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self.owner.job() {
+            Some(job) => job.run(f),
+            None => f(),
+        }
+    }
+}
+
+/// Whose notifier it is: the platform's (the default tenant's, [`NotifierOwner::default`]),
+/// or a tenant's, which counts in its own series (`tenant` label), derives its notices'
+/// `event_id` with its name ([`event_id_in`]), and runs its threads' store work as background
+/// work of its own kind ([`attenuo_audit::BackgroundJob::Notify`]).
+#[derive(Debug, Clone, Default)]
+pub struct NotifierOwner {
+    /// The tenant; `None` for the platform's notifier.
+    pub tenant: Option<TenantId>,
+    /// The tenant's counters of this notifier; `None` for the platform's.
+    pub counters: Option<Arc<NotifyCounters>>,
+}
+
+impl NotifierOwner {
+    fn job(&self) -> Option<attenuo_audit::BackgroundJob> {
+        self.tenant
+            .as_ref()
+            .map(|_| attenuo_audit::BackgroundJob::Notify)
+    }
+}
+
+/// What a tenant's notifier is started with besides its section: its owner, its signing
+/// secret (read from the tenant's `secret_path`, through the files its tenants reload
+/// checked), and the egress rule its client is built under.
+pub struct TenantNotifier {
+    /// The tenant and its counters.
+    pub owner: NotifierOwner,
+    /// The signing secret, at least `NOTIFY_SECRET_MIN_LEN` bytes.
+    pub secret: zeroize::Zeroizing<Vec<u8>>,
+    /// `[tenancy] egress_allow`, with the server's own listeners refused.
+    pub egress: Egress,
+}
+
+impl std::fmt::Debug for TenantNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantNotifier")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
     }
 }
 
@@ -872,6 +965,9 @@ pub struct WebhookNotify {
     host: String,
     headers: reqwest::header::HeaderMap,
     secret: Vec<u8>,
+    /// A tenant's notifier: the egress rule its client was built under, and that each
+    /// request's URL is checked against first.
+    egress: Option<Egress>,
 }
 
 impl std::fmt::Debug for WebhookNotify {
@@ -935,6 +1031,39 @@ impl WebhookNotify {
             host,
             headers: map,
             secret,
+            egress: None,
+        })
+    }
+
+    /// A tenant's webhook (no extra header: a tenant's file names none): as
+    /// [`new_for`](Self::new_for), with the client built under `egress`
+    /// ([`Egress::apply`]: its resolver, no redirect, no proxy, and no connection to one of
+    /// the server's own listeners), and each request's URL checked first
+    /// ([`Egress::check_target`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`new_for`](Self::new_for).
+    pub fn for_tenant(
+        stream: NoticeStream,
+        url: &str,
+        secret: Vec<u8>,
+        timeout: Duration,
+        egress: Egress,
+    ) -> anyhow::Result<Self> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| anyhow::anyhow!("{} url does not parse", stream.section()))?;
+        let host = parsed.host_str().unwrap_or_default().to_string();
+        let client = egress
+            .apply(reqwest::Client::builder().timeout(timeout))
+            .build()?;
+        Ok(Self {
+            client,
+            url: url.to_string(),
+            host,
+            headers: reqwest::header::HeaderMap::new(),
+            secret,
+            egress: Some(egress),
         })
     }
 }
@@ -964,6 +1093,12 @@ fn unix_now() -> u64 {
 #[async_trait]
 impl Deliver<Notice> for WebhookNotify {
     async fn deliver(&self, n: &Notice) -> Result<(), String> {
+        if let Some(e) = &self.egress {
+            let url = reqwest::Url::parse(&self.url)
+                .map_err(|_| format!("the url of {} does not parse", self.host))?;
+            e.check_target(&url)
+                .map_err(|why| format!("refused by [tenancy] egress_allow: {why}"))?;
+        }
         let sig = signature(&self.secret, unix_now(), &n.body);
         let resp = self
             .client
@@ -1003,6 +1138,12 @@ fn webhook_from_config<K: NotifyTarget>(
 ) -> anyhow::Result<(WebhookNotify, SinkLimits)> {
     cfg.validate()?;
     let section = stream.section();
+    if cfg.secret_path.is_some() {
+        anyhow::bail!(
+            "{section} secret_path is for a tenant's file; the platform's notifier reads its \
+             signing secret from the environment variable secret_env names"
+        );
+    }
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let secret = env(&cfg.secret_env).ok_or_else(|| {
         anyhow::anyhow!(
@@ -1040,15 +1181,50 @@ fn webhook_from_config<K: NotifyTarget>(
              unencrypted"
         );
     }
-    let limits = SinkLimits {
+    Ok((deliver, limits_of(cfg)))
+}
+
+/// The queue limits `cfg` sets.
+fn limits_of<K: NotifyTarget>(cfg: &NotifySection<K>) -> SinkLimits {
+    SinkLimits {
         capacity: cfg.queue_capacity,
         max_lag: Duration::from_secs(cfg.max_lag_seconds),
         backoff: Backoff {
             initial: Duration::from_millis(cfg.initial_backoff_ms),
             max: Duration::from_secs(cfg.max_backoff_seconds),
         },
-    };
-    Ok((deliver, limits))
+    }
+}
+
+/// The deliverer and queue limits of a tenant's notifier `stream`: `cfg` from its file,
+/// checked again, with the secret and egress rule of `t`. Nothing of the platform's
+/// environment is read.
+///
+/// # Errors
+///
+/// When `cfg` does not validate, names environment variables (`headers`), or the secret is
+/// shorter than `NOTIFY_SECRET_MIN_LEN` bytes, or as [`WebhookNotify::for_tenant`].
+fn webhook_for_tenant<K: NotifyTarget>(
+    stream: NoticeStream,
+    cfg: &NotifySection<K>,
+    t: &TenantNotifier,
+) -> anyhow::Result<(WebhookNotify, SinkLimits)> {
+    cfg.validate()?;
+    let section = stream.section();
+    if !cfg.headers.is_empty() {
+        anyhow::bail!("{section} headers names environment variables, which are the platform's");
+    }
+    if t.secret.len() < NOTIFY_SECRET_MIN_LEN {
+        anyhow::bail!("{section} the signing secret is shorter than {NOTIFY_SECRET_MIN_LEN} bytes");
+    }
+    let deliver = WebhookNotify::for_tenant(
+        stream,
+        &cfg.url,
+        t.secret.to_vec(),
+        Duration::from_secs(cfg.timeout_seconds),
+        t.egress.clone(),
+    )?;
+    Ok((deliver, limits_of(cfg)))
 }
 
 /// One notifier's delivery: its queue, with the outbox hook, and the emitter that stores and
@@ -1070,26 +1246,38 @@ impl Channel {
         store: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<&crate::cluster::Workers>,
+        owner: NotifierOwner,
     ) -> anyhow::Result<Self> {
+        let job = owner.job();
+        let as_job = |f: &dyn Fn() -> Backlog| match job {
+            Some(job) => job.run(f),
+            None => f(),
+        };
         // Gated, nothing is read now (the node may not lead): each term reads the outbox when
         // it begins (`OutboxSettle::begin_term`).
         let backlog = Arc::new(match gate {
             Some(_) => Backlog::default(),
-            None => backlog_at_start(stream, &*store),
+            None => as_job(&|| backlog_at_start(stream, &*store)),
         });
         let settle = OutboxSettle {
             stream,
             store: store.clone(),
             metrics: metrics.clone(),
+            own: owner.counters.clone(),
             backlog: backlog.clone(),
             clock: clock.clone(),
         };
-        let queue = Queue::start_with(
+        let queue = Queue::start_owned(
             deliver,
             limits,
             stream.role(max_attempts),
             metrics.clone(),
             Some(Box::new(settle)),
+            QueueOwner {
+                counters: owner.counters.clone(),
+                job,
+                quiet: false,
+            },
         )?;
         if let Some(g) = gate {
             queue.gate(g.clone());
@@ -1102,9 +1290,10 @@ impl Channel {
             clock,
             backlog,
             gated: gate.is_some(),
+            owner,
         };
         if gate.is_none() {
-            count_open(&emit);
+            emit.as_job(|| count_open(&emit));
         }
         Ok(Self { queue, emit })
     }
@@ -1245,7 +1434,7 @@ impl NotifierHandle {
     /// `a` was just stored as pending: store and queue `approval.pending`, and watch for its
     /// expiry. Writes one outbox row; never waits on the receiver.
     pub fn pending(&self, a: &Approval) {
-        self.emit.emit(Notice::new(NoticeKind::Pending, a));
+        self.emit.emit(self.emit.notice(NoticeKind::Pending, a));
         if !self.watch.add(&a.id, self.watch.due_at(a.expires_at)) {
             self.emit.counters().dropped();
             tracing::warn!(
@@ -1260,7 +1449,7 @@ impl NotifierHandle {
     /// `a` was just granted or declined: store and queue `approval.decided`.
     pub fn decided(&self, a: &Approval) {
         self.watch.remove(&a.id);
-        self.emit.emit(Notice::new(NoticeKind::Decided, a));
+        self.emit.emit(self.emit.notice(NoticeKind::Decided, a));
     }
 }
 
@@ -1306,6 +1495,45 @@ impl ApprovalNotifier {
         Ok(n)
     }
 
+    /// The approval notifier of a tenant other than the default, from its file's section:
+    /// its secret and egress rule from `t` ([`TenantNotifier`]), its notices read from and
+    /// stored in `leases`, the tenant's handle on the lease store, so it reads, settles and
+    /// prunes the tenant's rows only, after a restart or a takeover too.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start), but nothing of the environment is read.
+    pub fn start_for_tenant(
+        cfg: &NotifySection<ForApprovals>,
+        t: TenantNotifier,
+        metrics: Arc<Metrics>,
+        leases: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
+    ) -> anyhow::Result<Self> {
+        let (deliver, limits) = webhook_for_tenant(NoticeStream::Approvals, cfg, &t)?;
+        let host = deliver.host.clone();
+        let tenant = t
+            .owner
+            .tenant
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let n = Self::with_deliver_owned(
+            Box::new(deliver),
+            limits,
+            cfg.max_attempts,
+            Duration::from_secs(cfg.outbox_retention_seconds),
+            metrics,
+            leases,
+            clock,
+            gate,
+            t.owner,
+        )?;
+        tracing::info!(tenant = %tenant, host = %host, capacity = cfg.queue_capacity, "[approvals.notify] a tenant's notifier notifies a webhook of approvals");
+        Ok(n)
+    }
+
     /// Start with any deliverer (tests). Hands the delivery thread the outbox rows still open
     /// and watches the approvals still pending (see the module docs), then returns. With a
     /// `gate`, nothing is read now: each term the node leads reads them when it begins, and
@@ -1325,6 +1553,36 @@ impl ApprovalNotifier {
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
+        Self::with_deliver_owned(
+            deliver,
+            limits,
+            max_attempts,
+            outbox_retention,
+            metrics,
+            store,
+            clock,
+            gate,
+            NotifierOwner::default(),
+        )
+    }
+
+    /// [`with_deliver`](Self::with_deliver) for the notifier of `owner` ([`NotifierOwner`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_deliver`](Self::with_deliver).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_deliver_owned(
+        deliver: Box<dyn Deliver<Notice>>,
+        limits: SinkLimits,
+        max_attempts: u32,
+        outbox_retention: Duration,
+        metrics: Arc<Metrics>,
+        store: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
+        owner: NotifierOwner,
+    ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
             NoticeStream::Approvals,
             deliver,
@@ -1334,10 +1592,11 @@ impl ApprovalNotifier {
             store,
             clock.clone(),
             gate.as_ref(),
+            owner,
         )?;
         let watch = Arc::new(Watch::new(clock));
         if gate.is_none() {
-            watch_pending(&emit, &watch, outbox_retention);
+            emit.as_job(|| watch_pending(&emit, &watch, outbox_retention));
         }
         let (w, e) = (watch.clone(), emit.clone());
         let watcher = std::thread::Builder::new()
@@ -1345,17 +1604,19 @@ impl ApprovalNotifier {
             // The server's own thread: gated, each step runs in the term it began in, and a
             // new term reads the pending approvals again (`maintain`).
             .spawn(move || {
-                maintain(
-                    &w,
-                    &e,
-                    outbox_retention,
-                    gate.as_ref(),
-                    |w, e| {
-                        w.clear();
-                        watch_pending(e, w, outbox_retention);
-                    },
-                    expire_if_pending,
-                );
+                e.as_job(|| {
+                    maintain(
+                        &w,
+                        &e,
+                        outbox_retention,
+                        gate.as_ref(),
+                        |w, e| {
+                            w.clear();
+                            watch_pending(e, w, outbox_retention);
+                        },
+                        expire_if_pending,
+                    );
+                });
             })?;
         Ok(Self {
             queue,
@@ -1385,6 +1646,20 @@ impl ApprovalNotifier {
             let _ = t.join();
         }
         self.queue.shutdown(grace);
+    }
+
+    /// Stop at once, waiting for nothing (a tenant served no more, or whose section
+    /// changed): what is queued stays open in the outbox, and is delivered by the next
+    /// notifier of the tenant that runs. The threads end on their own.
+    pub fn stop_now(&self) {
+        self.watch.stop();
+        self.queue.stop_now();
+    }
+
+    /// Tests: whether the delivery thread has ended (after a stop).
+    #[cfg(test)]
+    pub(crate) fn delivery_ended(&self) -> bool {
+        self.queue.thread_ended()
     }
 
     /// Have the expiry watcher read its clock again now. For tests that move a
@@ -1449,6 +1724,43 @@ impl LeaseNotifier {
         Ok(n)
     }
 
+    /// The revocation notifier of a tenant other than the default, as
+    /// [`ApprovalNotifier::start_for_tenant`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalNotifier::start_for_tenant`], the messages naming `[leases.notify]`.
+    pub fn start_for_tenant(
+        cfg: &LeaseNotifySection,
+        t: TenantNotifier,
+        metrics: Arc<Metrics>,
+        leases: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
+    ) -> anyhow::Result<Self> {
+        let (deliver, limits) = webhook_for_tenant(NoticeStream::Leases, cfg, &t)?;
+        let host = deliver.host.clone();
+        let tenant = t
+            .owner
+            .tenant
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let n = Self::with_deliver_owned(
+            Box::new(deliver),
+            limits,
+            cfg.max_attempts,
+            Duration::from_secs(cfg.outbox_retention_seconds),
+            metrics,
+            leases,
+            clock,
+            gate,
+            t.owner,
+        )?;
+        tracing::info!(tenant = %tenant, host = %host, capacity = cfg.queue_capacity, "[leases.notify] a tenant's notifier notifies a webhook of lease revocations");
+        Ok(n)
+    }
+
     /// Start with any deliverer (tests). Hands the delivery thread the outbox rows of this
     /// notifier still open, then returns; with a `gate`, as
     /// [`ApprovalNotifier::with_deliver`].
@@ -1467,6 +1779,36 @@ impl LeaseNotifier {
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
+        Self::with_deliver_owned(
+            deliver,
+            limits,
+            max_attempts,
+            outbox_retention,
+            metrics,
+            store,
+            clock,
+            gate,
+            NotifierOwner::default(),
+        )
+    }
+
+    /// [`with_deliver`](Self::with_deliver) for the notifier of `owner` ([`NotifierOwner`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_deliver`](Self::with_deliver).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_deliver_owned(
+        deliver: Box<dyn Deliver<Notice>>,
+        limits: SinkLimits,
+        max_attempts: u32,
+        outbox_retention: Duration,
+        metrics: Arc<Metrics>,
+        store: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
+        owner: NotifierOwner,
+    ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
             NoticeStream::Leases,
             deliver,
@@ -1476,6 +1818,7 @@ impl LeaseNotifier {
             store,
             clock.clone(),
             gate.as_ref(),
+            owner,
         )?;
         let watch = Arc::new(Watch::new(clock));
         let (w, e) = (watch.clone(), emit.clone());
@@ -1483,14 +1826,16 @@ impl LeaseNotifier {
             .name("attenuo-lease-notify-prune".into())
             // As the approval watcher: gated, each step in the term it began in.
             .spawn(move || {
-                maintain(
-                    &w,
-                    &e,
-                    outbox_retention,
-                    gate.as_ref(),
-                    |_, _| {},
-                    |_, _, _| {},
-                );
+                e.as_job(|| {
+                    maintain(
+                        &w,
+                        &e,
+                        outbox_retention,
+                        gate.as_ref(),
+                        |_, _| {},
+                        |_, _, _| {},
+                    );
+                });
             })?;
         Ok(Self {
             queue,
@@ -1507,12 +1852,21 @@ impl LeaseNotifier {
         if r.revoked == 0 {
             return;
         }
-        self.emit.emit(Notice::lease_revoked(r));
+        self.emit
+            .emit(Notice::lease_revoked_in(self.emit.owner.tenant.as_ref(), r));
     }
 
     /// Queue depth, lag and failures of delivery, which `/readyz` reports.
     pub fn status(&self) -> SinkStatus {
         self.queue.status()
+    }
+
+    /// Stop at once, waiting for nothing (a tenant served no more, or whose section
+    /// changed): what is queued stays open in the outbox, and is delivered by the next
+    /// notifier of the tenant that runs. The threads end on their own.
+    pub fn stop_now(&self) {
+        self.watch.stop();
+        self.queue.stop_now();
     }
 
     /// Stop pruning, then deliver what is queued until `grace` has passed. Blocks.
@@ -1673,7 +2027,7 @@ fn expire_if_pending(watch: &Watch, emit: &Emitter, id: String) {
     match leases.approval(&id) {
         Ok(Some(a)) if a.state == ApprovalState::Pending => {
             if a.is_expired(clock.now_utc()) {
-                emit.emit(Notice::new(NoticeKind::Expired, &a));
+                emit.emit(emit.notice(NoticeKind::Expired, &a));
             } else {
                 // The clocks disagree by a little: look again.
                 watch.add(
@@ -2699,5 +3053,112 @@ mod tests {
         an.shutdown(Duration::from_secs(5));
         assert_eq!(*approvals_got.got.lock().unwrap(), approval_events);
         assert_eq!(store.outbox_open_count().unwrap(), 0);
+    }
+
+    /// A tenant's notices carry event ids of their own: the same approval gives another id in
+    /// each tenant, and the platform's ids are as they were (the default tenant's are the
+    /// platform's).
+    #[test]
+    fn a_tenants_event_ids_are_its_own() {
+        let a = approval(ApprovalState::Pending);
+        let alpha = TenantId::parse("alpha").unwrap();
+        let beta = TenantId::parse("beta").unwrap();
+        let platform = Notice::new(NoticeKind::Pending, &a).event_id;
+        assert_eq!(platform, event_id_for(NoticeKind::Pending, &a.id));
+        assert_eq!(
+            Notice::new_in(Some(&TenantId::default_tenant()), NoticeKind::Pending, &a).event_id,
+            platform
+        );
+        let of_alpha = Notice::new_in(Some(&alpha), NoticeKind::Pending, &a).event_id;
+        let of_beta = Notice::new_in(Some(&beta), NoticeKind::Pending, &a).event_id;
+        assert_ne!(of_alpha, platform);
+        assert_ne!(of_alpha, of_beta);
+        assert_eq!(
+            of_alpha,
+            event_id_in(Some(&alpha), NoticeKind::Pending, &a.id)
+        );
+    }
+
+    /// Records the background work its deliveries run as.
+    struct JobRecorder(Arc<Mutex<Vec<Option<attenuo_audit::BackgroundJob>>>>);
+
+    #[async_trait]
+    impl Deliver<Notice> for JobRecorder {
+        async fn deliver(&self, _: &Notice) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(attenuo_audit::BackgroundJob::current());
+            Ok(())
+        }
+    }
+
+    /// A tenant's notifier delivers and settles on its thread as notify work, never as a
+    /// request; the platform's runs as it always did, as no background work.
+    #[test]
+    fn a_tenants_notifier_thread_runs_as_notify_work() {
+        for (owner, want) in [
+            (
+                NotifierOwner {
+                    tenant: Some(TenantId::parse("alpha").unwrap()),
+                    counters: Some(Arc::default()),
+                },
+                Some(attenuo_audit::BackgroundJob::Notify),
+            ),
+            (NotifierOwner::default(), None),
+        ] {
+            let (store, events) = store_with_open_rows(2);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let limits = SinkLimits {
+                capacity: 8,
+                max_lag: Duration::from_secs(3600),
+                backoff: Backoff {
+                    initial: Duration::from_millis(1),
+                    max: Duration::from_millis(5),
+                },
+            };
+            let n = ApprovalNotifier::with_deliver_owned(
+                Box::new(JobRecorder(seen.clone())),
+                limits,
+                3,
+                Duration::from_secs(3600),
+                Metrics::new(),
+                store.clone(),
+                attenuo_core::clock::system_clock(),
+                None,
+                owner,
+            )
+            .unwrap();
+            wait_until(|| seen.lock().unwrap().len() >= events.len());
+            n.shutdown(Duration::from_secs(5));
+            assert!(seen.lock().unwrap().iter().all(|j| *j == want), "{want:?}");
+        }
+    }
+
+    /// A tenant's webhook checks each request's URL against `[tenancy] egress_allow` before it
+    /// sends: a literal address outside every range is refused, and its listener is never
+    /// connected to, though the client could reach it.
+    #[tokio::test]
+    async fn a_tenant_webhook_sends_nothing_where_egress_does_not_allow() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
+        let w = WebhookNotify::for_tenant(
+            NoticeStream::Approvals,
+            &format!("http://{addr}/hook"),
+            vec![b's'; NOTIFY_SECRET_MIN_LEN],
+            Duration::from_secs(5),
+            Egress::new(allow),
+        )
+        .unwrap();
+        let notice = Notice::new(NoticeKind::Pending, &approval(ApprovalState::Pending));
+        let why = w.deliver(&notice).await.unwrap_err();
+        assert!(why.contains("egress_allow"), "{why}");
+        assert_eq!(
+            listener.accept().map(drop).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the listener was connected to"
+        );
     }
 }
