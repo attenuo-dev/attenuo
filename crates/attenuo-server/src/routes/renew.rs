@@ -22,7 +22,9 @@
 //! [`crate::authz::Pipeline::record_rejection`]: one `deny` record of kind `decision` against
 //! the token's chain, server `attenuo`, tool `lease.renew` (the tool of a successful renewal,
 //! so `--tool lease.renew` finds both), and a reason from [`RENEW_REFUSAL_REASONS`]:
-//! `lease_revoked`, `lease_expired` (an ancestor's) or `lease_unknown`. The arguments digest
+//! `lease_revoked`, `lease_expired` (an ancestor's), `lease_unknown`, or
+//! `tenant_quota_exceeded` (a renewal that would make a lapsed lease live again while the
+//! tenant holds its quota of live leases, answered `429`). The arguments digest
 //! covers `{lease, ancestor, dpop_bound}`, `ancestor` saying whether an ancestor lease or the
 //! token's own lease refused. The 400 carries the record id in `X-Attenuo-Decision-Id` and
 //! `decision_id`, and the record is counted in `decisions_total{decision="deny",reason}`. Not
@@ -140,14 +142,17 @@ fn renew_sync(
     }
 }
 
-/// Every reason code a refused renewal can be audited with. All are lease reasons: once the
-/// token verified, the only refusals the caller causes are a lease (its own, or an ancestor's)
-/// that is revoked or unknown, or an ancestor that has expired; the token's own lease may have
-/// lapsed, which is what renewal repairs. So there is no `renew_*` code.
-pub const RENEW_REFUSAL_REASONS: [&str; 3] = [
+/// Every reason code a refused renewal can be audited with: the lease reasons, and the
+/// tenant's quota. Once the token verified, the refusals the caller causes are a lease (its
+/// own, or an ancestor's) that is revoked or unknown, an ancestor that has expired, and a
+/// renewal that would make the token's lapsed lease live again while the tenant holds its
+/// quota of live leases (`tenant_quota_exceeded`); the token's own lease may have lapsed, which
+/// is what renewal repairs. So there is no `renew_*` code.
+pub const RENEW_REFUSAL_REASONS: [&str; 4] = [
     REASON_LEASE_REVOKED,
     REASON_LEASE_EXPIRED,
     REASON_LEASE_UNKNOWN,
+    crate::error::REASON_TENANT_QUOTA_EXCEEDED,
 ];
 
 /// The audit `tool` of a renewal, successful or refused.
@@ -284,6 +289,11 @@ fn renew_verified(
         return Err(match e {
             AuditError::LeaseRevoked(_) => own_lease_refused(REASON_LEASE_REVOKED),
             AuditError::UnknownLease(_) => own_lease_refused(REASON_LEASE_UNKNOWN),
+            e @ AuditError::TenantQuotaExceeded { .. } => Failure::Refused {
+                reason: crate::error::REASON_TENANT_QUOTA_EXCEEDED,
+                ancestor: false,
+                error: e.into(),
+            },
             other => other.into(),
         });
     }
@@ -850,10 +860,13 @@ mod tests {
 
     #[test]
     fn renew_refusal_reasons_are_the_lease_reasons() {
-        // The metric label set stays fixed: every reason is a known lease code, none is
-        // `lease_error` (a store fault is a 500, not a refusal).
+        // The metric label set stays fixed: every reason is a known lease code or the
+        // tenant's quota, none is `lease_error` (a store fault is a 500, not a refusal).
         for r in RENEW_REFUSAL_REASONS {
-            assert!(r.starts_with("lease_"), "{r}");
+            assert!(
+                r.starts_with("lease_") || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED,
+                "{r}"
+            );
             assert_ne!(r, crate::authz::REASON_LEASE_ERROR);
         }
         assert_eq!(RENEW_TOOL, "lease.renew");

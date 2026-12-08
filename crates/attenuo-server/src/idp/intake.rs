@@ -469,6 +469,12 @@ pub(crate) async fn handle(
             if let Some((key, until)) = &actor_replay {
                 keys.push((key.as_str(), *until));
             }
+            // A tenant at its quota of live leases is refused (`429`) before the credential
+            // is spent; the count in the lease's transaction below still decides.
+            tenant
+                .stores
+                .leases
+                .check_quota(attenuo_audit::QuotaKind::LiveLeases, now)?;
             state.replay.use_all_once(tenant.id(), &keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();

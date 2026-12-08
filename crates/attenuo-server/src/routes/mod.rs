@@ -89,6 +89,10 @@ pub(crate) enum IssueError {
     /// check: [`cannot_delegate`]'s answer for a revoked chain, which a token exchange records
     /// as a refusal like the chain check's.
     AncestorRevoked(ApiError),
+    /// The tenant already holds as many live leases as its quota (`429
+    /// tenant_quota_exceeded`): the caller's doing, which a token exchange records as a
+    /// refusal (`tenant_quota_exceeded`), and nothing was written.
+    QuotaExceeded(ApiError),
     /// Anything else, a server fault.
     Other(ApiError),
 }
@@ -102,7 +106,7 @@ impl IssueError {
             IssueError::AncestorRevoked(_) => {
                 ApiError::internal("a root lease was refused for a revoked ancestor")
             }
-            IssueError::Other(e) => e,
+            IssueError::QuotaExceeded(e) | IssueError::Other(e) => e,
         }
     }
 }
@@ -175,6 +179,9 @@ pub(crate) fn register_issued(
                 crate::authz::REASON_LEASE_REVOKED,
                 &[format!("revoked leases: {id}")],
             ))
+        }
+        e @ attenuo_audit::AuditError::TenantQuotaExceeded { .. } => {
+            IssueError::QuotaExceeded(e.into())
         }
         e => e.into(),
     })?;

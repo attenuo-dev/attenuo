@@ -491,6 +491,11 @@ pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 /// approval for it.
 pub const TENANT_QUOTA_EXCEEDED: &str = "tenant_quota_exceeded";
 
+/// Audit `reason` of a token exchange or a renewal refused because the tenant holds its quota
+/// of live leases ([`TENANT_QUOTA_EXCEEDED`], the same text): a `deny` record against the
+/// presented chain, as the other refusals of the exchange and the renewal.
+pub const REASON_TENANT_QUOTA_EXCEEDED: &str = TENANT_QUOTA_EXCEEDED;
+
 /// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`]: the external signer gave no
 /// usable signature. The cause (its category and Vault's words, never a credential) is
 /// logged; the body says only that signing failed and to retry.
@@ -965,8 +970,9 @@ mod tests {
         ]
     }
 
-    /// A tenant at its share of the audit writer is answered `503` `overloaded` with
-    /// `Retry-After`, as the in-flight cap answers; the writer's own full queue stays a `500`.
+    /// A tenant at its share of the audit writer (or of the store's connections, or whose
+    /// quota's lock was busy) is answered `503` `overloaded` with `Retry-After`, as the
+    /// in-flight cap answers; the writer's own full queue stays a `500`.
     #[test]
     fn a_full_writer_share_is_an_overload_and_a_full_queue_a_fault() {
         use attenuo_audit::AuditError as E;
@@ -979,6 +985,10 @@ mod tests {
         let conns = ApiError::from(E::Overloaded(attenuo_audit::CONNECTIONS_FULL));
         assert_eq!(conns.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(conns.stable_code(), crate::limits::OVERLOADED);
+        // A write that waited too long for the lock of its tenant's quota (Postgres).
+        let quota = ApiError::from(E::Overloaded(attenuo_audit::QUOTA_BUSY));
+        assert_eq!(quota.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(quota.stable_code(), crate::limits::OVERLOADED);
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
