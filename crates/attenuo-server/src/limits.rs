@@ -560,6 +560,10 @@ impl Limits {
         } else {
             &share.in_flight
         };
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_TAKE.with(std::cell::Cell::take) {
+            hook(self);
+        }
         let Some(own) = permits.try_take() else {
             return ShareTake::Refused(segment.to_owned(), false);
         };
@@ -1429,6 +1433,12 @@ pub(crate) async fn token_peer_limit(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Tests: run once on this thread between looking up a share and taking its places.
+    static BEFORE_TAKE: std::cell::Cell<Option<fn(&Limits)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2211,12 +2221,41 @@ mod tests {
         assert!(l.take_all_of("beta").is_empty());
         assert!(!l.has_share("/t/beta/token"));
         drop(held);
+        // The name as sent picks the share: the same name encoded takes none of it.
+        assert!(l.take_all_of("%61lpha").is_empty());
         // Its caps once set resize the same share.
         let (_, made) = l.share_size("alpha").unwrap();
         l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
         let (size, now) = l.share_size("alpha").unwrap();
         assert!(Arc::ptr_eq(&made, &now));
         assert_eq!(size, 3);
+    }
+
+    /// A share is taken under the lock it is dropped under: a change of the tenants that would
+    /// drop it (it is idle, and no longer served) waits until the place is taken, and then
+    /// keeps it, so no place is ever held in a share no longer counted.
+    #[test]
+    fn a_share_is_taken_under_the_lock_it_is_dropped_under() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
+        // The drop runs between looking up the share and taking it whenever the lock is free
+        // there; it never is.
+        BEFORE_TAKE.with(|h| {
+            h.set(Some(|l: &Limits| {
+                let free = l.shares.try_lock().is_ok();
+                if free {
+                    l.serve_shares(&[]);
+                }
+            }));
+        });
+        let held = l.take_all_of("alpha");
+        assert_eq!(held.len(), 3, "the share was not dropped under the take");
+        let kept = || l.shares.lock().unwrap().contains_key("alpha");
+        l.serve_shares(&[]);
+        assert!(kept(), "kept, no longer served, while its places are held");
+        drop(held);
+        l.serve_shares(&[]);
+        assert!(!kept());
     }
 
     /// A smaller share takes effect without letting old and new add up: the permits held

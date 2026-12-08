@@ -2286,3 +2286,80 @@ async fn default_shares_divide_the_tenants_total_evenly() {
     let (size, _) = state.limits.share_size(&added).unwrap();
     assert_eq!(state.limits.take_all_of(&added).len(), size);
 }
+
+/// Shares set by hand that add up to more than the tenants' total are said once when that
+/// starts (a warning, and `tenant_shares_oversubscribed` at 1) and once when it ends (an
+/// info line, the gauge back at 0); a change that leaves it as it was says nothing.
+#[tokio::test]
+async fn over_subscribed_shares_are_said_once_when_they_start_and_end() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let (_app, state) = f.server();
+    let total = state.limits.tenants_in_flight_total() as u64;
+    let all = (*state.tenants().others()).clone();
+    let name = state.limits.tenants_with_shares()[0].clone();
+    let mut over = all.clone();
+    let entry = over.entries.get_mut(&name).unwrap();
+    let mut spec = (**entry.spec.as_ref().unwrap()).clone();
+    spec.caps.max_in_flight = total;
+    spec.caps.explicit.max_in_flight = true;
+    entry.spec = Some(Arc::new(spec));
+    // Logged and gauged as each set of tenants is put in force.
+    let put = |tenants: &crate::tenancy::Tenants| -> (String, String) {
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        // Keeps tracing's cached interest alive whatever other tests drop (as in config.rs).
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        tracing::subscriber::with_default(sub, || {
+            state
+                .leadership
+                .change_memory(|c| {
+                    state.tenants().replace_others(c, tenants.clone());
+                })
+                .unwrap();
+            crate::tenancy::forget_unserved(&state);
+        });
+        let gauge = state
+            .metrics
+            .render()
+            .lines()
+            .find(|l| l.contains("tenant_shares_oversubscribed{pool=\"max_in_flight\"}"))
+            .unwrap_or_default()
+            .to_owned();
+        let logged = buf.0.lock().unwrap().clone();
+        (String::from_utf8(logged).unwrap(), gauge)
+    };
+    let said = |text: &str, what: &str| text.matches(what).count();
+    const MORE: &str = "add up to more than the tenants may hold together";
+    const FIT: &str = "fit within what the tenants may hold together again";
+    let (text, gauge) = put(&over);
+    assert_eq!(said(&text, MORE), 1, "{text}");
+    assert!(text.contains("WARN"), "{text}");
+    assert!(gauge.ends_with(" 1"), "{gauge}");
+    let (text, gauge) = put(&over);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 0), "{text}");
+    assert!(gauge.ends_with(" 1"), "{gauge}");
+    let (text, gauge) = put(&all);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 1), "{text}");
+    assert!(text.contains("INFO"), "{text}");
+    assert!(gauge.ends_with(" 0"), "{gauge}");
+    let (text, _) = put(&all);
+    assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 0), "{text}");
+}
