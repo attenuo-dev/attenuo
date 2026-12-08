@@ -4,7 +4,7 @@
 //! (`GET /admin/policies`, `/check`, `POST /admin/policies/evaluate`) are in
 //! [`super::policies`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use attenuo_audit::{
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::extract::{Body, Path, Query};
+use super::extract::{param, Body, Path, Query};
 use super::page;
 use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
@@ -271,9 +271,10 @@ pub async fn revoke_lease(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
-    Path(lease_id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
+    let lease_id = param(&mut params, "lease_id")?;
     let body: RevokeBody = if body.is_empty() {
         RevokeBody::default()
     } else {
@@ -902,8 +903,9 @@ pub const CHARGE_PRUNED: &str = "charge_pruned";
 pub async fn lease_status(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(lease_id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let lease_id = param(&mut params, "lease_id")?;
     let lease = LeaseId::new(lease_id);
     tenant
         .blocking(&state, move |state, tenant| {
@@ -974,9 +976,10 @@ pub struct TreeQuery {
 pub async fn lease_tree(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(lease_id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
     Query(q): Query<TreeQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let lease_id = param(&mut params, "lease_id")?;
     let max_nodes = q
         .max_nodes
         .unwrap_or(DEFAULT_TREE_NODES)
@@ -1654,8 +1657,14 @@ fn entry_view(
 pub async fn audit_entry(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(seq): Path<u64>,
+    Path(mut params): Path<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let seq: u64 = param(&mut params, "seq")?.parse().map_err(|_| {
+        ApiError::bad_request(
+            "invalid_request",
+            "the path parameter `seq` is not a valid u64",
+        )
+    })?;
     tenant
         .blocking(&state, move |s, tenant| {
             let Some(entry) = tenant.stores.audit.entry_at(seq)? else {
@@ -1690,8 +1699,9 @@ pub async fn audit_entry(
 pub async fn audit_record(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let id = param(&mut params, "id")?;
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError::bad_request("invalid_request", "the record id must be a UUID"))?;
     tenant

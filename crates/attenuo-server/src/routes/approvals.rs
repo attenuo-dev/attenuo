@@ -656,9 +656,10 @@ pub async fn admin_decide(
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     console: Option<Extension<crate::console_oidc::ConsoleAuth>>,
-    Path(id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
+    let id = param(&mut params, "id")?;
     let body: DecideBody = parse_json(&body)?;
     let grant = body.grant()?;
     if grant {
@@ -690,8 +691,9 @@ pub async fn admin_decide(
 pub async fn admin_get(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(id): Path<String>,
+    Path(mut params): Path<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let id = param(&mut params, "id")?;
     let now = state.now();
     state
         .blocking(move |_| {

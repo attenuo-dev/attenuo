@@ -666,8 +666,8 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
     - A request that still holds a tenant's state from before its notifier was changed or stopped can store one more notice. It stays open, and is delivered at the next restart or term, or when the tenant is served again, not by the notifier that runs meanwhile on SQLite (that one read the outbox at its start).
     - A lane of the checkpoint sink runs until the sink stops, also after its tenant is removed: one idle thread for each tenant chain that had an item since start.
     - Over `https://` the TLS handshake runs before the own-listener check sees the peer (as for every tenant client since PR 8): a server listener may get a TLS hello, never a request.
-    - The tenant admin routes with a path parameter (`/t/{tenant}/admin/leases/{lease_id}`, its `/revoke` and `/tree`, `/audit/entries/{seq}`, `/audit/records/{id}`, `/approvals/{id}`) answer `500`: the dispatch leaves the outer route's parameters in the request, and those handlers read one parameter (a fault from PR 10, not fixed here; the tests revoke by selector).
-  - **Still owed.** Per-tenant `/readyz` checks of the notifiers and sinks; the fix of the tenant admin routes with a path parameter.
+  - **Fixed after.** The tenant admin routes with a path parameter (`/t/{tenant}/admin/leases/{lease_id}`, its `/revoke` and `/tree`, `/audit/entries/{seq}`, `/audit/records/{id}`, `/approvals/{id}`, a fault from PR 10) answered `500`: the dispatch leaves the outer route's `{tenant}` in the request, and those handlers read a single parameter. Each now reads its parameter by name (`extract::param`), as `user_decide` did; `admin_scope_tests::a_tenants_admin_routes_with_a_path_parameter_answer_as_the_platforms` covers each route at a tenant's path and at the default tenant's.
+  - **Still owed.** Per-tenant `/readyz` checks of the notifiers and sinks.
 
 ### PR 13. Turn tenancy on: `store enable-tenancy`, `tenant import`, and config accepted
 
