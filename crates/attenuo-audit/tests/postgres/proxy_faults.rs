@@ -21,7 +21,6 @@ use attenuo_audit::{
 use crate::audit::issuer;
 use crate::cluster::Bare;
 use crate::common::record;
-use crate::wait_blocked;
 
 /// How the proxy treats the bytes of every connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,15 +218,28 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         std::thread::spawn(move || scope.run(|| log.append(rec)))
     };
     held.recv().unwrap();
-    let pid = i32::try_from(db.value(&format!(
-        "SELECT coalesce(max(pid), 0)::bigint FROM pg_locks \
-         WHERE relation = '{}.cluster_epoch'::regclass AND granted AND pid <> pg_backend_pid()",
-        db.config.schema
-    )))
-    .unwrap();
-    assert!(pid > 0, "the cut-off append holds no lock on the epoch row");
+    // Every backend of the cut-off node that holds the epoch's lock: besides the append,
+    // another of its connections may be in a transaction when the proxy holds, and a takeover
+    // waits for each share holder of the epoch row in turn, so it may be seen waiting on
+    // either.
+    let holders = pids_of(
+        &db.admin,
+        &format!(
+            "SELECT DISTINCT pid FROM pg_locks \
+             WHERE relation = '{}.cluster_epoch'::regclass AND granted \
+             AND pid <> pg_backend_pid()",
+            db.config.schema
+        ),
+    );
+    assert!(
+        !holders.is_empty(),
+        "the cut-off append holds no lock on the epoch row"
+    );
 
-    // Node `b` (not behind the proxy) takes over: it waits for the cut-off transaction.
+    // Node `b` (not behind the proxy) takes over: it waits for the cut-off transaction. Its
+    // connection is the one backend made after this list (node `a`'s, behind the held proxy,
+    // run nothing), so a backend of `a` waiting on the append is never taken for it.
+    let before = pids_of(&watcher, "SELECT pid FROM pg_stat_activity");
     db.run_out();
     let started = Instant::now();
     let other = std::thread::spawn({
@@ -244,7 +256,7 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         }
     });
     assert!(
-        wait_blocked(&watcher, pid, 1, || other.is_finished()),
+        wait_blocked_by_any(&watcher, &holders, &before, || other.is_finished()),
         "the takeover did not wait for the cut-off transaction"
     );
     let (_b, epoch) = other.join().unwrap();
@@ -289,4 +301,52 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
         db.value("SELECT max(seq) FROM audit"),
         db.value("SELECT seq FROM audit_head")
     );
+}
+
+/// The pids `sql` lists (one `pid` column), read on `store`.
+fn pids_of(store: &attenuo_audit::PostgresLeaseStore, sql: &str) -> Vec<i32> {
+    store
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT coalesce(string_agg(pid::text, ','), '') FROM ({sql}) p"
+            ))
+        })
+        .unwrap()
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap())
+        .collect()
+}
+
+/// [`crate::wait_blocked`] for a backend not in `before` (made since) that waits, directly or
+/// through other waiters, for a lock one of `holders` holds; or `done` says the waiter finished
+/// first. True when it waits.
+fn wait_blocked_by_any(
+    watcher: &attenuo_audit::PostgresLeaseStore,
+    holders: &[i32],
+    before: &[i32],
+    done: impl Fn() -> bool,
+) -> bool {
+    let list = |pids: &[i32]| {
+        pids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let sql = format!(
+        "WITH RECURSIVE w (pid) AS ( \
+             SELECT a.pid FROM pg_stat_activity a \
+             WHERE pg_blocking_pids(a.pid) && '{{{}}}'::int[] \
+           UNION \
+             SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY (pg_blocking_pids(a.pid)) \
+         ) SELECT count(*) FROM w WHERE NOT (pid = ANY ('{{{}}}'::int[]))",
+        list(holders),
+        list(before)
+    );
+    let mut blocked = false;
+    crate::eventually(|| {
+        blocked = watcher.with_raw_tx(|tx| tx.value_i64(&sql)).unwrap() >= 1;
+        blocked || done()
+    });
+    blocked
 }

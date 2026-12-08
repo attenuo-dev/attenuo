@@ -1000,8 +1000,12 @@ mod pg {
                 PostgresLeaseStore::open(&schema.runtime, &schema.fence)
                     .expect("open the Postgres store"),
             );
+            // The log's units write with the lease store's quotas, as the server opens them.
             let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
-                .expect("open the Postgres audit log");
+                .expect("open the Postgres audit log")
+                .with_tenant_quotas(
+                    attenuo_audit::LeaseRegistryIn::tenant_quotas(&*leases).clone(),
+                );
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);
             }

@@ -2722,6 +2722,7 @@ fn store_source() -> String {
         include_str!("leases.rs"),
         include_str!("budgets.rs"),
         include_str!("approvals.rs"),
+        include_str!("tenant_retention.rs"),
     ] {
         let mut rest = src;
         while let Some(at) = rest.find("\\\n") {
@@ -2793,7 +2794,7 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             "prune walk: leases",
             "SELECT l.rowid, l.id, (l.parent IS NULL OR NOT EXISTS (SELECT 1 FROM leases p \
              WHERE p.id = l.parent AND p.tenant = l.tenant)), l.parent, l.expires_at, \
-             l.revoked_at FROM leases l WHERE l.rowid > ?1 AND l.tenant = ?3 \
+             l.revoked_at FROM leases l WHERE l.rowid > ?1 AND +l.tenant = ?3 \
              ORDER BY l.rowid LIMIT ?2",
             &[
                 "SEARCH l USING INTEGER PRIMARY KEY (rowid>?)",
@@ -2802,9 +2803,62 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             ],
         ),
         (
+            "tenant quota: live leases surely after now",
+            "SELECT count(*) FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
+             AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL",
+            &[
+                "SEARCH leases USING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>?)",
+            ],
+        ),
+        (
+            "tenant quota: live leases of the second of now, and not in UTC",
+            "SELECT expires_at FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
+             AND expires_at < ?3 AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL \
+             UNION ALL SELECT expires_at FROM leases WHERE tenant = ?1 \
+             AND substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL",
+            &[
+                "COMPOUND QUERY",
+                "LEFT-MOST SUBQUERY",
+                "SEARCH leases USING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>? AND expires_at<?)",
+                "UNION ALL",
+                "SEARCH leases USING INDEX leases_tenant_offset_idx (tenant=?)",
+            ],
+        ),
+        (
+            "tenant quota: pending approvals surely after now",
+            "SELECT count(*) FROM approvals a JOIN leases l \
+             ON l.id = a.lease AND l.tenant = a.tenant \
+             WHERE a.tenant = ?1 AND a.state = 'pending' AND a.expires_at >= ?2 \
+             AND substr(a.expires_at, -1) = 'Z' AND l.revoked_at IS NULL",
+            &[
+                "SEARCH a USING INDEX approvals_tenant_pending_idx (tenant=? AND expires_at>?)",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+            ],
+        ),
+        (
+            "tenant quota: pending approvals of the second of now, and not in UTC",
+            "SELECT a.expires_at FROM approvals a JOIN leases l \
+         ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.tenant = ?1 AND a.state = 'pending' AND a.expires_at >= ?2 \
+         AND a.expires_at < ?3 AND substr(a.expires_at, -1) = 'Z' AND l.revoked_at IS NULL \
+         UNION ALL SELECT a.expires_at FROM approvals a JOIN leases l \
+         ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.tenant = ?1 AND a.state = 'pending' AND substr(a.expires_at, -1) <> 'Z' \
+         AND l.revoked_at IS NULL",
+            &[
+                "COMPOUND QUERY",
+                "LEFT-MOST SUBQUERY",
+                "SEARCH a USING INDEX approvals_tenant_pending_idx (tenant=? AND expires_at>? AND expires_at<?)",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+                "UNION ALL",
+                "SEARCH a USING INDEX approvals_tenant_pending_offset_idx (tenant=?)",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+            ],
+        ),
+        (
             "prune walk: a lease's children",
             "SELECT l.id, l.expires_at, l.revoked_at, EXISTS (SELECT 1 FROM leases c \
-             WHERE c.parent = l.id AND c.tenant = l.tenant) FROM leases l \
+             WHERE c.parent = l.id AND +c.tenant = l.tenant) FROM leases l \
              INDEXED BY leases_parent_idx WHERE l.parent = ?1 AND l.tenant = ?4 \
              AND l.rowid > coalesce((SELECT rowid FROM leases WHERE id = ?2 AND tenant = ?4), 0) \
              ORDER BY l.rowid",
@@ -2847,10 +2901,38 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             ],
         ),
         (
+            "pending approvals of one run (the per-run cap), by the run",
+            "SELECT a.expires_at FROM approvals a JOIN leases l \
+         ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.chain_id = ?1 AND +a.tenant = ?2 AND a.state = 'pending' AND l.revoked_at IS NULL",
+            &[
+                "SEARCH a USING INDEX approvals_call_idx (chain_id=?)",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+            ],
+        ),
+        (
+            "approvals listing: a page down from a position",
+            "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
+             WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
+             AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4",
+            &["SEARCH approvals USING INTEGER PRIMARY KEY (rowid<?)"],
+        ),
+        (
+            "tenant retention: the first record of a live run, by the root leases",
+            "SELECT MIN((SELECT a.seq FROM tenant_audit a \
+                 WHERE a.tenant = ?1 AND a.chain_id = l.id ORDER BY a.seq LIMIT 1)) \
+                 FROM leases l WHERE +l.tenant = ?1 AND l.parent IS NULL",
+            &[
+                "SEARCH l USING INDEX leases_parent_idx (parent=?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH a USING COVERING INDEX tenant_audit_chain_id_idx (tenant=? AND chain_id=?)",
+            ],
+        ),
+        (
             "prune walk: approvals",
             "SELECT a.rowid, a.created_at, a.decided_at, a.expires_at, EXISTS (SELECT 1 \
              FROM leases l WHERE l.tenant = a.tenant AND (l.id = a.lease OR l.id = a.chain_id)) \
-             FROM approvals a WHERE a.rowid > ?1 AND a.tenant = ?3 ORDER BY a.rowid LIMIT ?2",
+             FROM approvals a WHERE a.rowid > ?1 AND +a.tenant = ?3 ORDER BY a.rowid LIMIT ?2",
             &[
                 "SEARCH a USING INTEGER PRIMARY KEY (rowid>?)",
                 "CORRELATED SCALAR SUBQUERY 1",
@@ -2875,17 +2957,100 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
     }
     // The subtree walk of a revocation (`subtree_ids!`, built with `concat!`): the root by its
     // id, then each level by `leases_parent_idx`.
-    let subtree = "SELECT id FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (\
+    let subtree = "SELECT id FROM leases WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (\
          WITH RECURSIVE sub(id) AS ( SELECT id FROM leases WHERE id = ?1 AND tenant = ?2 UNION \
-         SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = ?2 ) \
+         SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND +l.tenant = ?2 ) \
          SELECT id FROM sub)";
     for piece in [
-        "SELECT id FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (",
+        "SELECT id FROM leases WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
         "SELECT id FROM leases WHERE id = ?1 AND tenant = ?2 ",
-        "SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = ?2 ",
+        "SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND +l.tenant = ?2 ",
     ] {
         assert!(source.contains(piece), "not in the store's source: {piece}");
     }
+    // The statements around the subtree walk (a revocation, its count and its rows): each
+    // finds the walk's ids by the key of `id`, never by an index of the tenant.
+    let walk = "SEARCH l USING INDEX leases_parent_idx (parent=?)";
+    let by_id = "SEARCH leases USING INDEX sqlite_autoindex_leases_1 (id=?)";
+    let around: [(&str, &str); 3] = [
+        (
+            "UPDATE leases SET revoked_at = ?3, revoke_reason = ?4 \
+             WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
+            "",
+        ),
+        (
+            "SELECT COUNT(*) FROM leases WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
+            "",
+        ),
+        (
+            "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
+             WHERE +tenant = ?2 AND id IN (",
+            "LIMIT ?3",
+        ),
+    ];
+    for (outer, limit) in around {
+        assert!(source.contains(outer), "not in the store's source: {outer}");
+        let sql = format!(
+            "{outer}WITH RECURSIVE sub(id) AS ( SELECT id FROM leases WHERE id = ?1 \
+             AND tenant = ?2 UNION SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id \
+             AND +l.tenant = ?2 {limit}) SELECT id FROM sub)"
+        );
+        let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
+        assert_eq!(
+            got,
+            [
+                by_id,
+                "LIST SUBQUERY 3",
+                "MATERIALIZE sub",
+                "SETUP",
+                by_id,
+                "RECURSIVE STEP",
+                "SCAN sub",
+                walk,
+                "SCAN sub"
+            ],
+            "{outer}"
+        );
+    }
+    // A list of ids, however long (`parents` reads 200 at a time, `rows_in` 64): by the key
+    // of `id`. An index that starts with the tenant and holds every lease would take a long
+    // list (64 ids or more); those of schema 16 are partial, so none can.
+    for (outer, sizes) in [
+        (
+            "SELECT id, parent FROM leases WHERE tenant = ?1 AND id IN (",
+            &[1_usize, 64, 200][..],
+        ),
+        (
+            "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
+             WHERE tenant = ?1 AND id IN (",
+            &[1, 64][..],
+        ),
+    ] {
+        assert!(source.contains(outer), "not in the store's source: {outer}");
+        for &n in sizes {
+            let sql = format!("{outer}{})", vec!["?"; n].join(","));
+            let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
+            assert_eq!(got, [by_id], "{outer} {n} ids");
+        }
+    }
+    // The admin's page of pending approvals reads the tenant's pending rows (the partial
+    // index of schema 16) and sorts them, rather than every approval of the store.
+    let pending =
+        "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
+             ORDER BY rowid LIMIT ?1";
+    assert!(
+        source.contains(pending),
+        "not in the store's source: {pending}"
+    );
+    let pending = pending.replace("{APPROVAL_COLUMNS}", super::approvals::APPROVAL_COLUMNS);
+    let got = store.with_connection(|c| Ok(plan_of(c, &pending))).unwrap();
+    assert_eq!(
+        got,
+        [
+            "SEARCH approvals USING INDEX approvals_tenant_pending_idx (tenant=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ]
+    );
     let got = store.with_connection(|c| Ok(plan_of(c, subtree))).unwrap();
     assert!(
         got.contains(&"SEARCH l USING INDEX leases_parent_idx (parent=?)".to_string())

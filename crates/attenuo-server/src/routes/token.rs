@@ -74,8 +74,9 @@
 //! [`EXCHANGE_REFUSAL_REASONS`] (`exchange_widening`, `exchange_too_deep`,
 //! `exchange_actor_not_permitted`, `exchange_actor_mismatch`, `exchange_duplicate_actor`,
 //! `exchange_reserved_agent`, `exchange_no_lifetime_left`, `exchange_replayed`,
-//! `exchange_invalid_capability`, `exchange_refused`, or the lease reason of a parent that
-//! cannot delegate). The 400 carries the record id in `X-Attenuo-Decision-Id` and
+//! `exchange_invalid_capability`, `exchange_refused`, the lease reason of a parent that
+//! cannot delegate, or `tenant_quota_exceeded` for a tenant at its quota of live leases). The
+//! 400 (429 for the quota) carries the record id in `X-Attenuo-Decision-Id` and
 //! `decision_id`. An authenticated agent naming another agent as `actor` is therefore refused
 //! only after the subject token verified. Not recorded: malformed requests, failed client or
 //! actor-token authentication, and subject tokens or DPoP proofs that do not verify (a log line
@@ -300,9 +301,10 @@ pub const REASON_EXCHANGE_INVALID_CAPABILITY: &str = "exchange_invalid_capabilit
 /// Audit `reason`: any other refusal of the minting step that the request caused.
 pub const REASON_EXCHANGE_REFUSED: &str = "exchange_refused";
 
-/// Every reason code a refused exchange can be audited with: the `exchange_*` codes above and
-/// the lease reasons of a parent that cannot delegate.
-pub const EXCHANGE_REFUSAL_REASONS: [&str; 13] = [
+/// Every reason code a refused exchange can be audited with: the `exchange_*` codes above,
+/// the lease reasons of a parent that cannot delegate, and `tenant_quota_exceeded` for a
+/// tenant at its quota of live leases.
+pub const EXCHANGE_REFUSAL_REASONS: [&str; 14] = [
     REASON_EXCHANGE_WIDENING,
     REASON_EXCHANGE_TOO_DEEP,
     REASON_EXCHANGE_ACTOR_NOT_PERMITTED,
@@ -316,6 +318,7 @@ pub const EXCHANGE_REFUSAL_REASONS: [&str; 13] = [
     crate::authz::REASON_LEASE_REVOKED,
     crate::authz::REASON_LEASE_EXPIRED,
     crate::authz::REASON_LEASE_UNKNOWN,
+    crate::error::REASON_TENANT_QUOTA_EXCEEDED,
 ];
 
 /// `code` of a request that asks for no capability (as at hop-0 intake).
@@ -341,6 +344,17 @@ enum Failure {
 impl From<ApiError> for Failure {
     fn from(e: ApiError) -> Self {
         Failure::Other(e)
+    }
+}
+
+/// A failure of the check of the tenant's quota before an exchange spends its credentials: a
+/// refusal when the tenant is at its quota, a server fault otherwise.
+fn quota_failure(e: attenuo_audit::AuditError) -> Failure {
+    match e {
+        e @ attenuo_audit::AuditError::TenantQuotaExceeded { .. } => {
+            Failure::Refused(crate::error::REASON_TENANT_QUOTA_EXCEEDED, e.into())
+        }
+        e => Failure::Other(e.into()),
     }
 }
 
@@ -760,13 +774,33 @@ fn exchange_verified(
     if let Some((key, until)) = &actor_key {
         keys.push((key.as_str(), *until));
     }
+    let replay_failure = |r: ReplayRefusal| match r {
+        ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
+        ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
+    };
+    // A tenant at its quota of live leases is refused before its credentials are spent: the
+    // count in the lease's transaction below still decides, and a request that loses the race
+    // for the last place to another is refused there, with its credentials spent. A replay is
+    // answered as a replay whatever the quota holds: the keys are read (not recorded) first.
+    if let Err(e) = tenant
+        .stores
+        .leases
+        .check_quota(attenuo_audit::QuotaKind::LiveLeases, now)
+    {
+        if matches!(e, attenuo_audit::AuditError::TenantQuotaExceeded { .. }) {
+            state
+                .replay
+                .refuse_used(tenant.id(), &keys, now)
+                .map_err(replay_failure)?;
+        }
+        return Err(quota_failure(e));
+    }
     state
         .replay
         .use_all_once(tenant.id(), &keys, now)
-        .map_err(|r| match r {
-            ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
-            ReplayRefusal::Full | ReplayRefusal::Unavailable => Failure::Other(r.into()),
-        })?;
+        .map_err(replay_failure)?;
+    #[cfg(test)]
+    after_spent(parent.chain.hops.last().map_or("", |h| h.lease.0.as_str()));
     // The response carries no chain; read it back from the token we just minted.
     let issued = issuer_keys
         .verifier
@@ -794,6 +828,9 @@ fn exchange_verified(
     )
     .map_err(|e| match e {
         IssueError::AncestorRevoked(e) => Failure::Refused(crate::authz::REASON_LEASE_REVOKED, e),
+        IssueError::QuotaExceeded(e) => {
+            Failure::Refused(crate::error::REASON_TENANT_QUOTA_EXCEEDED, e)
+        }
         IssueError::Other(e) => Failure::Other(e),
     })?;
 
@@ -1045,6 +1082,28 @@ fn form_to_json(body: &Bytes) -> Result<Value, RequestError> {
     Ok(Value::Object(obj))
 }
 
+/// A hook run once.
+#[cfg(test)]
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Tests: hooks an exchange runs, by the lease of its parent's last hop, once its credentials
+/// are spent and before its lease is written: what another request may do in between.
+#[cfg(test)]
+pub(crate) static AFTER_SPENT: std::sync::Mutex<Vec<(String, Hook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn after_spent(parent: &str) {
+    let hook = {
+        let mut hooks = AFTER_SPENT.lock().unwrap();
+        let i = hooks.iter().position(|(p, _)| p == parent);
+        i.map(|i| hooks.remove(i).1)
+    };
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,7 +1226,12 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for r in EXCHANGE_REFUSAL_REASONS {
             assert!(seen.insert(r), "{r} listed twice");
-            assert!(r.starts_with("exchange_") || r.starts_with("lease_"), "{r}");
+            assert!(
+                r.starts_with("exchange_")
+                    || r.starts_with("lease_")
+                    || r == crate::error::REASON_TENANT_QUOTA_EXCEEDED,
+                "{r}"
+            );
         }
     }
 

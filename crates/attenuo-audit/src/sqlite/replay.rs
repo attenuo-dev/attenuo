@@ -1,5 +1,6 @@
 //! The `used_credentials` table: [`ReplayStore`] for [`SqliteLeaseStore`] (schema version 3).
 
+use attenuo_core::TenantId;
 use rusqlite::{params, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
@@ -15,11 +16,12 @@ pub(super) const REPLAY_SCHEMA: &str = "CREATE TABLE used_credentials (
 ) WITHOUT ROWID;
 CREATE INDEX used_credentials_expiry_idx ON used_credentials(expires_at);";
 
-/// Insert the marker, or overwrite an expired one; a live marker is left alone and the
-/// statement changes no row, which is the refusal.
-const USE: &str = "INSERT INTO used_credentials (key, expires_at) VALUES (?1, ?2) \
-    ON CONFLICT (key) DO UPDATE SET expires_at = excluded.expires_at \
-    WHERE used_credentials.expires_at <= ?3";
+/// Insert the marker with the tenant whose request recorded it (schema 16), or overwrite an
+/// expired one (its tenant too); a live marker is left alone and the statement changes no row,
+/// which is the refusal.
+const USE: &str = "INSERT INTO used_credentials (key, expires_at, tenant) VALUES (?1, ?2, ?4) \
+    ON CONFLICT (key) DO UPDATE SET expires_at = excluded.expires_at, \
+    tenant = excluded.tenant WHERE used_credentials.expires_at <= ?3";
 
 /// Delete up to `?2` markers that expired at or before `?1`, oldest first, through the index.
 const PRUNE: &str = "DELETE FROM used_credentials WHERE key IN \
@@ -43,6 +45,17 @@ impl ReplayStore for SqliteLeaseStore {
         now: i64,
         capacity: usize,
     ) -> Result<ReplayOutcome, AuditError> {
+        self.use_all_once_for(&TenantId::default_tenant(), keys, now, capacity)
+    }
+
+    /// As [`use_all_once`](ReplayStore::use_all_once), each marker written with `tenant`.
+    fn use_all_once_for(
+        &self,
+        tenant: &TenantId,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<ReplayOutcome, AuditError> {
         if has_duplicate(keys) {
             return Ok(ReplayOutcome::Replayed);
         }
@@ -52,7 +65,13 @@ impl ReplayStore for SqliteLeaseStore {
         {
             let mut insert = tx.prepare_cached(USE)?;
             for (key, expires_at) in keys {
-                if insert.execute(params![digest(key).as_slice(), expires_at, now])? == 0 {
+                if insert.execute(params![
+                    digest(key).as_slice(),
+                    expires_at,
+                    now,
+                    tenant.as_str()
+                ])? == 0
+                {
                     // Dropping `tx` rolls back the keys inserted before this one.
                     return Ok(ReplayOutcome::Replayed);
                 }
@@ -73,6 +92,28 @@ impl ReplayStore for SqliteLeaseStore {
         let conn = self.conn.lock()?;
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM used_credentials", [], |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Through `used_credentials_tenant_idx` (schema 16).
+    fn live_markers_of(
+        &self,
+        tenant: &TenantId,
+        now: i64,
+    ) -> Result<Vec<(i64, usize)>, AuditError> {
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT expires_at, count(*) FROM used_credentials \
+             WHERE tenant = ?1 AND expires_at > ?2 GROUP BY expires_at",
+        )?;
+        let rows = stmt.query_map(params![tenant.as_str(), now], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (exp, n) = row?;
+            out.push((exp, usize::try_from(n).unwrap_or(0)));
+        }
+        Ok(out)
     }
 
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {

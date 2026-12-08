@@ -441,6 +441,16 @@ impl PostgresAudit {
         self
     }
 
+    /// Hold the writes of this log's change units (an issuance, a renewal, an approval) to
+    /// `quotas`, the tenants' quotas of the lease store the server holds
+    /// ([`LeaseRegistryIn::tenant_quotas`](crate::LeaseRegistryIn::tenant_quotas)), so that
+    /// what the platform sets there holds for both ([`crate::quota`]). Without it the units
+    /// hold to the quotas of the log's own handle, which nothing sets.
+    pub fn with_tenant_quotas(mut self, quotas: crate::TenantQuotas) -> Self {
+        self.inner_mut().store.share_quotas(quotas);
+        self
+    }
+
     /// Trust the checkpoints and anchors signed by `keys` too (the server's JWKS, with the
     /// keys a rotation retired), besides those this handle signs with. A checkpoint or an
     /// anchor whose key the handle does not trust counts as unsigned (`trust.rs`).

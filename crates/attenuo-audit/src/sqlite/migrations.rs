@@ -47,7 +47,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -179,6 +179,22 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       shipped_at), and an index of `tenant_audit` by tenant, run and seq; no \
                       row is read or written",
         apply: v15_tenant_prune,
+    },
+    Migration {
+        version: 16,
+        description: "each tenant's quotas (ADR-0039 section 8): the partial indexes \
+                      `leases_tenant_expiry_idx` on `leases (tenant, expires_at)` and \
+                      `leases_tenant_offset_idx` on `leases (tenant)` for the expiries not \
+                      written in UTC, both of the leases not revoked, and \
+                      `approvals_tenant_pending_idx` on `approvals (tenant, expires_at)` and \
+                      `approvals_tenant_pending_offset_idx` on `approvals (tenant)` likewise, \
+                      both of the pending approvals, which count a tenant's live leases and \
+                      pending approvals; and a `tenant` column (text, not null, default \
+                      'default') on `used_credentials`, the tenant whose request recorded each \
+                      single-use credential marker, with `used_credentials_tenant_idx` on \
+                      `(tenant, expires_at)`; every existing marker is the default tenant's; no \
+                      row is rewritten",
+        apply: v16_tenant_quotas,
     },
 ];
 
@@ -560,13 +576,92 @@ fn v15_tenant_prune(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// The statements of migration 16 ([`v16_tenant_quotas`]).
+pub(super) const TENANT_QUOTA_SCHEMA: &str =
+    "CREATE INDEX leases_tenant_expiry_idx ON leases(tenant, expires_at) WHERE revoked_at IS NULL;
+     CREATE INDEX leases_tenant_offset_idx ON leases(tenant) \
+         WHERE substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL;
+     CREATE INDEX approvals_tenant_pending_idx ON approvals(tenant, expires_at) \
+         WHERE state = 'pending';
+     CREATE INDEX approvals_tenant_pending_offset_idx ON approvals(tenant) \
+         WHERE state = 'pending' AND substr(expires_at, -1) <> 'Z';
+     ALTER TABLE used_credentials ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
+     CREATE INDEX used_credentials_tenant_idx ON used_credentials(tenant, expires_at);";
+
+/// Migration 16: each tenant's quotas (ADR-0039 section 8).
+///
+/// Four partial indexes count what a tenant holds against its quotas ([`crate::quota`]): its live leases
+/// through `leases (tenant, expires_at)` of the leases not revoked, and its pending approvals
+/// through `approvals (tenant, expires_at)` of the approvals still pending (an approval stays
+/// `pending` once it has expired, until its lease is pruned). A count reads the range from the
+/// second of `now` on, so it reads no revoked lease, no expired lease and no expired approval;
+/// a pending approval whose lease was revoked is read (and not counted) until it expires. An expiry is text, which sorts as time only between times written in UTC (`Z`):
+/// `leases_tenant_offset_idx` and `approvals_tenant_pending_offset_idx` hold, for each tenant,
+/// those whose expiry was written with another offset, which the count reads and compares one
+/// by one (none, for a lease or an approval the server wrote). Each index is built from the
+/// table once; no row is rewritten.
+///
+/// `used_credentials` gets `tenant TEXT NOT NULL DEFAULT 'default'`: the tenant whose request
+/// recorded a single-use credential marker, so that each tenant's count of live markers can be
+/// read back after a restart. The key stays global (a credential is used once anywhere,
+/// ADR-0039 section 7). Every existing marker reads as the default tenant's without being
+/// written, which is what it is: a store at version 15 was written with tenancy off (a server
+/// refuses `[tenancy] enabled = true`). `used_credentials_tenant_idx` on `(tenant,
+/// expires_at)` reads one tenant's live markers.
+fn v16_tenant_quotas(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(TENANT_QUOTA_SCHEMA)?;
+    Ok(())
+}
+
+/// The SQL of [`undo_tenant_quotas_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenant_quotas {
+    () => {
+        "DROP INDEX leases_tenant_expiry_idx; DROP INDEX leases_tenant_offset_idx; \
+         DROP INDEX approvals_tenant_pending_idx; \
+         DROP INDEX approvals_tenant_pending_offset_idx; DROP INDEX used_credentials_tenant_idx; \
+         ALTER TABLE used_credentials DROP COLUMN tenant; "
+    };
+}
+
+/// Tests only (`testing` feature): run the migrations of `conn`'s file up to `version` and no
+/// further, so that a test can measure some steps apart from the later ones.
+///
+/// # Errors
+///
+/// As [`migrate`], and [`AuditError::Storage`] for a `version` that is not one of the list.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn migrate_to_for_tests(
+    conn: &mut Connection,
+    version: u32,
+) -> Result<SchemaState, AuditError> {
+    let upto = MIGRATIONS
+        .iter()
+        .position(|m| m.version == version)
+        .ok_or_else(|| AuditError::Storage(format!("no schema migration to version {version}")))?;
+    run(conn, &MIGRATIONS[..=upto])
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 15, before
+/// migration 16 (its four indexes dropped, and the `tenant` column of `used_credentials`),
+/// so that a test can make a file of version 15 from a new one. The other `undo_` SQL of this
+/// module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenant_quotas_sql() -> &'static str {
+    undo_tenant_quotas!()
+}
+
 /// Tests only (`testing` feature): SQL that takes a current file back to version 14, before
 /// migration 15 (the guards of migration 14 put back, the index dropped), so that a test can
 /// make a file of version 14 from a new one.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_prune_sql() -> &'static str {
-    "DROP INDEX tenant_audit_chain_id_idx;
+    concat!(
+        undo_tenant_quotas!(),
+        "DROP INDEX tenant_audit_chain_id_idx;
      DROP TRIGGER tenant_audit_delete;
      DROP TRIGGER tenant_checkpoints_delete;
      DROP TRIGGER tenant_audit_anchors_insert;
@@ -583,14 +678,18 @@ pub fn undo_tenant_prune_sql() -> &'static str {
      CREATE TRIGGER tenant_audit_anchors_no_update BEFORE UPDATE ON tenant_audit_anchors BEGIN
          SELECT RAISE(ABORT, 'attenuo: UPDATE on tenant_audit_anchors is refused');
      END;"
+    )
 }
 
 /// The SQL of [`undo_tenant_chains_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_tenant_chains {
     () => {
-        "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
+        concat!(
+            undo_tenant_quotas!(),
+            "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
          DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; "
+        )
     };
 }
 
@@ -654,10 +753,6 @@ pub fn undo_tenant_column_sql() -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(concat!(
-        undo_tenant_chains!(),
-        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;"
-    ))?;
     let has = |table: &str| -> rusqlite::Result<bool> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",
@@ -665,6 +760,22 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // Migration 16's indexes and column, where the copy has them.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS leases_tenant_expiry_idx; \
+         DROP INDEX IF EXISTS leases_tenant_offset_idx; \
+         DROP INDEX IF EXISTS approvals_tenant_pending_idx; \
+         DROP INDEX IF EXISTS approvals_tenant_pending_offset_idx; \
+         DROP INDEX IF EXISTS used_credentials_tenant_idx;",
+    )?;
+    if has("used_credentials")? {
+        conn.execute_batch("ALTER TABLE used_credentials DROP COLUMN tenant;")?;
+    }
+    conn.execute_batch(concat!(
+        "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
+         DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; ",
+        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;"
+    ))?;
     // The index of migration 11 holds the column, so it goes first and comes back after.
     conn.execute_batch("DROP INDEX IF EXISTS run_spans_seq_idx;")?;
     for t in TENANT_TABLES {

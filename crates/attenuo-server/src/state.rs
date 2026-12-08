@@ -894,6 +894,11 @@ impl AppState {
         install_chain_keys(&self, &keyring, &crate::tenancy::keys::Keyring::new());
         // Each served tenant's shares of the limits (plan PR 11), before any request.
         crate::tenancy::forget_unserved(&self);
+        // Each share of replay markers counts the live markers its tenant recorded before
+        // this start. A node that does not lead cannot read them (Postgres): its takeover
+        // counts them before it serves. Any other failure fails the start, as a failed read of
+        // the store at start does.
+        seeded_at_start(self.replay.seed_from_store(now))?;
         Ok(self)
     }
 
@@ -1075,6 +1080,21 @@ impl AppState {
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
         }
+        // The quotas of live leases and pending approvals, which the store checks in the
+        // transaction of each write that adds one (`attenuo_audit::TenantQuotas`). A tenant
+        // served before its own are set gets the platform's caps, never none.
+        let quota = |c: &crate::config::TenantCaps| {
+            attenuo_audit::TenantQuota::new(c.max_live_leases, c.max_pending_approvals)
+        };
+        let quotas: Vec<(TenantId, attenuo_audit::TenantQuota)> = served
+            .iter()
+            .map(|(id, caps)| (id.clone(), quota(caps)))
+            .collect();
+        let platform = self
+            .tenancy
+            .as_ref()
+            .map_or_else(attenuo_audit::TenantQuota::none, |t| quota(t.caps()));
+        attenuo_audit::LeaseRegistryIn::tenant_quotas(&*self.leases).serve(&quotas, platform);
         // Shares set by hand may add up to more than a total: the tenants then still leave
         // the reserve to the default tenant and the platform, but one tenant at its share can
         // leave another less than its own. Said once when that starts and once when it ends.
@@ -1211,6 +1231,27 @@ pub struct LoadedPolicies {
     pub sha256: Option<String>,
     /// When that text was loaded: server start, or the last successful reload.
     pub loaded_at: OffsetDateTime,
+}
+
+/// The start's answer to `seeded`, the count of each tenant's replay markers from the store
+/// ([`crate::replay::ReplayCache::seed_from_store`]): a node that does not lead (Postgres)
+/// cannot read them, and counts them at its takeover, before it serves; any other failure
+/// fails the start.
+pub(crate) fn seeded_at_start(seeded: Result<(), attenuo_audit::AuditError>) -> anyhow::Result<()> {
+    match seeded {
+        Ok(()) => Ok(()),
+        Err(
+            e @ (attenuo_audit::AuditError::NotLeader { .. }
+            | attenuo_audit::AuditError::LeaderFenced { .. }),
+        ) => {
+            tracing::info!(
+                error = %e,
+                "the tenants' replay markers were not counted at start; a takeover counts them"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(e).context("counting the tenants' replay markers at start")),
+    }
 }
 
 pub(crate) fn lease_interval(config: &Config) -> anyhow::Result<Duration> {
@@ -2340,6 +2381,9 @@ fn open_postgres(
     let cluster = cluster.with_lease_store(&leases);
     let mut audit = PostgresAudit::open(pg, &fence)
         .context("opening the Postgres audit log")?
+        // The units of an issuance, a renewal or an approval write with the lease store's
+        // quotas, which the server sets (ADR-0039 section 8).
+        .with_tenant_quotas(attenuo_audit::LeaseRegistryIn::tenant_quotas(&leases).clone())
         // Every handle on one database gets every key, retired ones too (plan PR 6, note 14).
         .with_trusted_keys(checkpoint_keys)
         .with_checkpointing(signer, cfg.checkpoint_every)
@@ -2527,6 +2571,21 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that cannot count the tenants' replay markers fails, unless it does not lead
+    /// (Postgres), when its takeover counts them before it serves.
+    #[test]
+    fn a_start_fails_when_it_cannot_count_the_replay_markers_unless_it_does_not_lead() {
+        use attenuo_audit::AuditError as E;
+        assert!(super::seeded_at_start(Ok(())).is_ok());
+        assert!(super::seeded_at_start(Err(E::NotLeader { epoch: Some(2) })).is_ok());
+        assert!(super::seeded_at_start(Err(E::LeaderFenced { epoch: None })).is_ok());
+        let failed = super::seeded_at_start(Err(E::Storage("unreadable".into())));
+        assert!(
+            format!("{:#}", failed.unwrap_err()).contains("unreadable"),
+            "the store's error is kept"
+        );
+    }
 
     /// `replication = "storage"` and `"async_accepted"` rest on what attenuo cannot check:
     /// both are logged at warn at start; `"synchronous"` at info.

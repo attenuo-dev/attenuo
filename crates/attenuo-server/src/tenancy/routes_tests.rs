@@ -2209,3 +2209,386 @@ async fn every_file_a_build_reads_is_the_checked_one() {
 
 #[path = "proxy_tests.rs"]
 mod proxy_tests;
+
+/// A tenant at its `max_live_leases` is refused alone: its next token is `429`
+/// `tenant_quota_exceeded`, with nothing written, and the refused exchange is a `deny`
+/// record of its chain (reason `tenant_quota_exceeded`) whose id the answer carries; `beta`
+/// and the default tenant still get theirs. The exchange was refused before its parent's
+/// delegation to the actor was spent: once a revocation (with the leases under it) frees
+/// places, the same subject token and actor get their token.
+#[tokio::test]
+async fn a_tenant_at_its_live_lease_quota_is_refused_alone() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| format!("{t}[limits]\nmax_live_leases = 3\n"));
+    let (app, state) = f.server();
+    let exchange = |name: &'static str, root: String| {
+        let path = if name == "default" {
+            "/token".to_owned()
+        } else {
+            format!("/t/{name}/token")
+        };
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                &path,
+                &[],
+                Some(exchange_body(&root, &secret(name, "coder"))),
+            )
+            .await
+        }
+    };
+    let alpha = tenant(&state, "alpha").await;
+    // A root and its exchange: two live leases; a second root: three.
+    let (first, first_lease) = mint_root(&state, &alpha);
+    let a = exchange("alpha", first.clone()).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    let (second, _) = mint_root(&state, &alpha);
+    let full = exchange("alpha", second.clone()).await;
+    assert_eq!(
+        full.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        full.json()
+    );
+    assert_eq!(
+        full.code(),
+        crate::error::TENANT_QUOTA_EXCEEDED,
+        "{:?}",
+        full.json()
+    );
+    let decision = full.json()["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a decision id: {:?}", full.json()))
+        .to_owned();
+    let denied: Vec<_> = records_of(&alpha, "token.exchange")
+        .into_iter()
+        .filter(|r| r.id.to_string() == decision)
+        .collect();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(denied[0].reason, crate::error::REASON_TENANT_QUOTA_EXCEEDED);
+    // A replay at the full quota is answered and recorded as a replay, not as the quota.
+    let replay = exchange("alpha", first).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay.json()
+    );
+    assert_eq!(replay.code(), "replayed", "{:?}", replay.json());
+    let decision = replay.json()["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a decision id: {:?}", replay.json()))
+        .to_owned();
+    let replayed: Vec<_> = records_of(&alpha, "token.exchange")
+        .into_iter()
+        .filter(|r| r.id.to_string() == decision)
+        .collect();
+    assert_eq!(replayed.len(), 1, "{replayed:?}");
+    assert_eq!(
+        replayed[0].reason,
+        crate::routes::token::REASON_EXCHANGE_REPLAYED
+    );
+    for name in ["beta", "default"] {
+        let t = tenant(&state, name).await;
+        for _ in 0..2 {
+            let a = exchange(name, mint_root(&state, &t).0).await;
+            assert_eq!(a.status, StatusCode::OK, "{name}: {:?}", a.json());
+        }
+    }
+    // The first run revoked: its two leases free their places.
+    let now = state.now();
+    assert_eq!(
+        attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &first_lease, "r", now)
+            .unwrap(),
+        2
+    );
+    let a = exchange("alpha", second).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+}
+
+/// A tenant at its `max_live_leases` is refused an IdP credential (`429
+/// tenant_quota_exceeded`) before the credential is spent: once a place is free, the same ID
+/// token gets its root token, where a spent one would be `replayed`; at the full quota again,
+/// the same ID token is answered as the replay it is.
+#[tokio::test]
+async fn an_idp_credential_refused_by_the_quota_is_not_spent() {
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let mut jwk = key.public_jwk().clone();
+    jwk["kid"] = json!("k1");
+    let keys = json!({ "keys": [jwk] });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let doc = json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")});
+    let idp = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let doc = doc.clone();
+                async move { axum::Json(doc) }
+            }),
+        )
+        .route(
+            "/jwks",
+            axum::routing::get(move || {
+                let keys = keys.clone();
+                async move { axum::Json(keys) }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, idp).await });
+
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    f.edit_tenant("alpha", |t| {
+        let t = t.replace(
+            "[[idps]]\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n",
+            &format!("[[idps]]\nissuer = \"{issuer}\"\nallowed_algs = [\"EdDSA\", \"ES256\"]\n"),
+        );
+        format!(
+            "{t}[[root_grants]]\nissuer = \"{issuer}\"\nagent = \"coder\"\n\
+             capabilities = [\"github:*\"]\n[limits]\nmax_live_leases = 1\n"
+        )
+    });
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (_, held) = mint_root(&state, &alpha);
+    let now = state.now().unix_timestamp();
+    let id_token = key.sign_jws(
+        &json!({"alg": key.alg(), "typ": "JWT", "kid": "k1"}),
+        &json!({"iss": issuer, "sub": "alice", "aud": "coder", "jti": "id-1",
+                "iat": now, "exp": now + 300}),
+    );
+    let mut body = exchange_body(&id_token, &secret("alpha", "coder"));
+    body["subject_token_type"] = json!("urn:ietf:params:oauth:token-type:id_token");
+    let full = send(&app, "POST", "/t/alpha/token", &[], Some(body.clone())).await;
+    assert_eq!(
+        full.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        full.json()
+    );
+    assert_eq!(full.code(), crate::error::TENANT_QUOTA_EXCEEDED);
+    attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &held, "r", state.now()).unwrap();
+    let a = send(&app, "POST", "/t/alpha/token", &[], Some(body.clone())).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    // The quota is full again: the same ID token sent once more is a replay, not the quota.
+    let replay = send(&app, "POST", "/t/alpha/token", &[], Some(body)).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay.json()
+    );
+    assert_eq!(replay.code(), "replayed", "{:?}", replay.json());
+}
+
+/// An exchange that passed the check of the quota and spent its credentials, then lost the
+/// last place to another issuance before its lease was written, is refused by the count in
+/// the lease's transaction: `429 tenant_quota_exceeded`, a `deny` record of the tenant's chain
+/// (reason `tenant_quota_exceeded`) whose id the answer carries, and nothing written. Its
+/// credentials stay spent (the known limit of this race): the same exchange later is a
+/// replay.
+#[tokio::test]
+async fn an_exchange_that_loses_the_last_place_is_refused_and_audited() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| format!("{t}[limits]\nmax_live_leases = 2\n"));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (root, root_lease) = mint_root(&state, &alpha);
+    let (s, t) = (Arc::clone(&state), Arc::clone(&alpha));
+    let taken = Arc::new(std::sync::Mutex::new(None));
+    let lease = Arc::clone(&taken);
+    crate::routes::token::AFTER_SPENT.lock().unwrap().push((
+        root_lease.0.clone(),
+        Box::new(move || {
+            *lease.lock().unwrap() = Some(mint_root(&s, &t).1);
+        }),
+    ));
+    let exchange = || {
+        let app = app.clone();
+        let body = exchange_body(&root, &secret("alpha", "coder"));
+        async move { send(&app, "POST", "/t/alpha/token", &[], Some(body)).await }
+    };
+    let lost = exchange().await;
+    assert_eq!(
+        lost.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        lost.json()
+    );
+    assert_eq!(lost.code(), crate::error::TENANT_QUOTA_EXCEEDED);
+    let decision = lost.json()["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a decision id: {:?}", lost.json()))
+        .to_owned();
+    let denied: Vec<_> = records_of(&alpha, "token.exchange")
+        .into_iter()
+        .filter(|r| r.id.to_string() == decision)
+        .collect();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].reason, crate::error::REASON_TENANT_QUOTA_EXCEEDED);
+    let other = taken.lock().unwrap().take().expect("the hook ran");
+    attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &other, "r", state.now()).unwrap();
+    let again = exchange().await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{:?}", again.json());
+    assert_eq!(again.code(), "replayed", "{:?}", again.json());
+}
+
+/// The records of `t`'s own chain for `tool`.
+fn records_of(t: &TenantState, tool: &str) -> Vec<attenuo_core::DecisionRecord> {
+    attenuo_audit::AuditSink::range(t.stores.audit.as_ref(), 1, 10_000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record)
+        .filter(|r| r.tool == tool)
+        .collect()
+}
+
+/// A renewal that would make a tenant's lapsed lease live again while the tenant holds its
+/// `max_live_leases` is `429 tenant_quota_exceeded`, a `deny` record of its chain (tool
+/// `lease.renew`, reason `tenant_quota_exceeded`) whose id the answer carries, and changes
+/// nothing; once a place is free, the same renewal goes through.
+#[tokio::test]
+async fn a_renewal_past_the_live_lease_quota_is_refused_and_audited() {
+    let f = Fixture::new();
+    f.edit_tenant("alpha", |t| {
+        format!("{t}[issuer]\nlease_interval_seconds = 60\n[limits]\nmax_live_leases = 1\n")
+    });
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
+    let alpha = tenant(&state, "alpha").await;
+    let (lapsed, lapsed_lease) = mint_root(&state, &alpha);
+    clock.advance(std::time::Duration::from_secs(120));
+    let (_, live_lease) = mint_root(&state, &alpha);
+    let renew = || {
+        let app = app.clone();
+        let token = lapsed.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/t/alpha/token/renew",
+                &[("authorization", &bearer(&token))],
+                None,
+            )
+            .await
+        }
+    };
+    let refused = renew().await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.code(), crate::error::TENANT_QUOTA_EXCEEDED);
+    let decision = refused.json()["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a decision id: {:?}", refused.json()))
+        .to_owned();
+    let denied: Vec<_> = records_of(&alpha, "lease.renew")
+        .into_iter()
+        .filter(|r| r.id.to_string() == decision)
+        .collect();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(denied[0].reason, crate::error::REASON_TENANT_QUOTA_EXCEEDED);
+    let now = state.now();
+    assert!(
+        !attenuo_audit::LeaseRegistry::is_active(&*alpha.stores.leases, &lapsed_lease, now)
+            .unwrap()
+    );
+    attenuo_audit::LeaseRegistry::revoke(&*alpha.stores.leases, &live_lease, "r", now).unwrap();
+    let a = renew().await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+}
+
+/// A tenant at its `max_pending_approvals`: a call that would open one more is denied
+/// `approval_required` with no approval and the diagnostic `tenant_quota_exceeded`; the same
+/// call again joins its approval; a decision frees the place.
+#[tokio::test]
+async fn a_tenant_at_its_approval_quota_opens_no_new_approval() {
+    let mut f = Fixture::new();
+    f.config.authzen.diagnostics = crate::config::AuthzenDiagnostics::Always;
+    f.edit_tenant("alpha", |t| {
+        format!("{t}[limits]\nmax_pending_approvals = 1\n")
+    });
+    f.edit_tenant("beta", |t| {
+        format!("{t}[limits]\nmax_pending_approvals = 1\n")
+    });
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (asker, _) = mint_root(&state, &alpha);
+    let (other, _) = mint_root(&state, &alpha);
+    let first = decide(&app, "alpha", &asker, "delete_repo").await;
+    let id = first["context"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an approval: {first}"))
+        .to_owned();
+    let again = decide(&app, "alpha", &asker, "delete_repo").await;
+    assert_eq!(again["context"]["approval_id"].as_str(), Some(id.as_str()));
+    let refused = decide(&app, "alpha", &other, "delete_repo").await;
+    assert_eq!(refused["decision"], false, "{refused}");
+    assert_eq!(
+        refused["context"]["reason"], "approval_required",
+        "{refused}"
+    );
+    assert!(refused["context"].get("approval_id").is_none(), "{refused}");
+    assert_eq!(
+        refused["context"]["diagnostics"],
+        json!([crate::authz::DIAG_TENANT_QUOTA_EXCEEDED]),
+        "{refused}"
+    );
+    // A decision frees the place: the refused call now opens its approval.
+    let approver = attenuo_audit::Approver {
+        subject: "alice".into(),
+        method: attenuo_audit::ApprovalMethod::IdToken,
+    };
+    attenuo_audit::ApprovalStore::decide_approval(
+        &*alpha.stores.leases,
+        &id,
+        false,
+        &approver,
+        state.now(),
+    )
+    .unwrap();
+    let now_open = decide(&app, "alpha", &other, "delete_repo").await;
+    assert!(
+        now_open["context"]["approval_id"].as_str().is_some(),
+        "{now_open}"
+    );
+}
+
+/// Each tenant's count of replay markers is restored when the server starts again on the same
+/// file: the markers its exchanges recorded and that have not expired, and none of another
+/// tenant's.
+#[tokio::test]
+async fn a_restart_restores_each_tenants_replay_count() {
+    let mut f = Fixture::new();
+    let file = f._tmp.path().join("attenuo.sqlite");
+    f.config.audit.sqlite_path = file.display().to_string();
+    {
+        let (app, state) = f.server();
+        let alpha = tenant(&state, "alpha").await;
+        for _ in 0..2 {
+            let root = mint_root(&state, &alpha).0;
+            let a = send(
+                &app,
+                "POST",
+                "/t/alpha/token",
+                &[],
+                Some(exchange_body(&root, &secret("alpha", "coder"))),
+            )
+            .await;
+            assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+        }
+        assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    }
+    let (_app, state) = f.server();
+    assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
+    assert_eq!(state.replay.share_held("beta", state.now()), Some(0));
+}

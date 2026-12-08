@@ -416,8 +416,18 @@ pub(crate) mod rules {
         chain_id: &LeaseId,
         now: OffsetDateTime,
     ) -> bool {
+        &a.chain_id == chain_id && holds_a_place(a, lease, now)
+    }
+
+    /// Is `a` a pending, unexpired approval whose hop's lease is known and not revoked: one
+    /// that counts towards its run's cap ([`counts_as_pending`]) and its tenant's quota of
+    /// pending approvals ([`crate::quota`])? `lease` is the store's row for `a.lease`.
+    pub(crate) fn holds_a_place(
+        a: &Approval,
+        lease: Option<&LeaseRow>,
+        now: OffsetDateTime,
+    ) -> bool {
         a.state == ApprovalState::Pending
-            && &a.chain_id == chain_id
             && !a.is_expired(now)
             && lease.is_some_and(|r| r.revoked_at.is_none())
     }

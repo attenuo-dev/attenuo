@@ -13,8 +13,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use super::approvals::{
-    approval_from_row, approval_in, approvals_for_call, pending_of_run, APPROVAL_COLUMNS,
-    APPROVAL_COLUMN_COUNT,
+    approval_from_row, approval_in, approvals_for_call, pending_of_run, pending_of_tenant,
+    APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
 };
 use super::budgets::{counter_in, prune_windows_in, refund_in, window_in};
 use super::connection::{
@@ -115,6 +115,8 @@ pub struct SqliteLeaseStore {
     /// Tests: how many `find_spans` calls ran, and how many probes they looked up in all.
     #[cfg(any(test, feature = "testing"))]
     span_lookups: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Each tenant's quotas ([`crate::quota`]).
+    quotas: crate::TenantQuotas,
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -269,6 +271,7 @@ impl SqliteLeaseStore {
             commit_hook: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             span_lookups: Default::default(),
+            quotas: crate::TenantQuotas::new(),
         })
     }
 
@@ -362,13 +365,20 @@ impl LeaseTreeIn for SqliteLeaseStore {
 /// `$limit` goes on the recursive select: `""` for the whole subtree, or a `LIMIT` that stops
 /// the recursion early. Revocation and its preview ([`SqliteLeaseStore::subtree`]) both use
 /// this, so the preview counts exactly the rows a revocation would change.
+///
+/// `+tenant` (here, in the statements around it and in the other walks by id, parent or rowid)
+/// keeps a statement on the index it was written for: SQLite has no statistics of the tables,
+/// and could otherwise take an index of schema 16 that starts with `tenant` for the equality
+/// on `tenant` alone. Those indexes are partial (the leases not revoked, the approvals
+/// pending), so only a statement with their condition can take them; the hint keeps a
+/// statement on its index if one ever has it.
 macro_rules! subtree_ids {
     ($limit:literal) => {
         concat!(
             "WITH RECURSIVE sub(id) AS ( \
                  SELECT id FROM leases WHERE id = ?1 AND tenant = ?2 \
                  UNION \
-                 SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = ?2 ",
+                 SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND +l.tenant = ?2 ",
             $limit,
             ") SELECT id FROM sub"
         )
@@ -405,7 +415,9 @@ impl PruneOps for SqlitePrune<'_> {
         limit: usize,
     ) -> Result<Vec<(i64, LeaseId, bool, LeaseRow)>, AuditError> {
         // A top is a lease with no parent, or whose parent row is gone (a store that lost
-        // rows): its run is decided there, its descendants are skipped.
+        // rows): its run is decided there, its descendants are skipped. `+l.tenant` keeps the
+        // walk on the rowid, off any index that starts with the tenant (which would sort the
+        // tenant's leases).
         type Seen = (i64, String, bool, Option<String>, String, Option<String>);
         let seen: Vec<Seen> = self
             .tx
@@ -413,7 +425,7 @@ impl PruneOps for SqlitePrune<'_> {
                 "SELECT l.rowid, l.id, (l.parent IS NULL OR NOT EXISTS \
                  (SELECT 1 FROM leases p WHERE p.id = l.parent AND p.tenant = l.tenant)), \
                  l.parent, l.expires_at, l.revoked_at FROM leases l \
-                 WHERE l.rowid > ?1 AND l.tenant = ?3 ORDER BY l.rowid LIMIT ?2",
+                 WHERE l.rowid > ?1 AND +l.tenant = ?3 ORDER BY l.rowid LIMIT ?2",
             )?
             .query_map(
                 params![
@@ -454,7 +466,7 @@ impl PruneOps for SqlitePrune<'_> {
             .tx
             .prepare_cached(
                 "SELECT l.id, l.expires_at, l.revoked_at, \
-                 EXISTS (SELECT 1 FROM leases c WHERE c.parent = l.id AND c.tenant = l.tenant) \
+                 EXISTS (SELECT 1 FROM leases c WHERE c.parent = l.id AND +c.tenant = l.tenant) \
                  FROM leases l INDEXED BY leases_parent_idx WHERE l.parent = ?1 \
                  AND l.tenant = ?4 \
                  AND l.rowid > coalesce((SELECT rowid FROM leases WHERE id = ?2 AND tenant = ?4), 0) \
@@ -634,7 +646,7 @@ fn unrevoked_subtree(
 ) -> Result<Vec<LeaseId>, AuditError> {
     let ids = conn
         .prepare_cached(concat!(
-            "SELECT id FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (",
+            "SELECT id FROM leases WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
             subtree_ids!(""),
             ")"
         ))?
@@ -705,7 +717,7 @@ fn revoke_subtree(
     let changed = tx.execute(
         concat!(
             "UPDATE leases SET revoked_at = ?3, revoke_reason = ?4 \
-             WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (",
+             WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
             subtree_ids!(""),
             ")"
         ),
@@ -758,7 +770,7 @@ fn subtree_in(
     // The same predicate as the UPDATE in `revoke_in`, counted instead of written.
     let would_revoke: i64 = tx
         .prepare_cached(concat!(
-            "SELECT COUNT(*) FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (",
+            "SELECT COUNT(*) FROM leases WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
             subtree_ids!(""),
             ")"
         ))?
@@ -770,7 +782,7 @@ fn subtree_in(
     {
         let mut stmt = tx.prepare_cached(concat!(
             "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-             WHERE tenant = ?2 AND id IN (",
+             WHERE +tenant = ?2 AND id IN (",
             subtree_ids!("LIMIT ?3"),
             ")"
         ))?;
@@ -1124,7 +1136,8 @@ const LEASES_PER_QUERY: usize = 64;
 const PARENTS_PER_QUERY: usize = 200;
 
 /// `SELECT ... WHERE tenant = ?1 AND id IN (?,...,?)` with `n` id placeholders, built once per
-/// `n`.
+/// `n`. No index of the tenant can take it: those of schema 16 are partial, and this has
+/// none of their conditions (the plan test pins it on the key of `id` for 64 ids).
 fn leases_in_sql(n: usize) -> &'static str {
     static SQL: OnceLock<Vec<String>> = OnceLock::new();
     &SQL.get_or_init(|| {
@@ -1202,6 +1215,36 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
     }
 }
 
+/// How many live leases tenant `t` holds at `now` (not revoked, expiry after `now`), read
+/// through the partial indexes of the leases not revoked (schema 16), from the second of `now`
+/// on: neither a revoked lease nor an expired one is read. An expiry written in UTC (`Z`) at or past the second after
+/// `now` is counted in SQL, through `leases_tenant_expiry_idx`; one that ends in the second of
+/// `now`, and one written with another offset (`leases_tenant_offset_idx`, whose text does not
+/// sort as time), is read and compared with `now` itself (`quota::second_bounds`).
+fn live_leases(conn: &Connection, t: &str, now: OffsetDateTime) -> Result<u64, AuditError> {
+    let (floor, next) = crate::quota::second_bounds(now);
+    let sure: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
+             AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL",
+        )?
+        .query_row(params![t, next], |r| r.get(0))?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT expires_at FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
+         AND expires_at < ?3 AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL \
+         UNION ALL SELECT expires_at FROM leases WHERE tenant = ?1 \
+         AND substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL",
+    )?;
+    let mut rows = stmt.query(params![t, floor, next])?;
+    let mut n = u64::try_from(sure).unwrap_or(0);
+    while let Some(r) = rows.next()? {
+        if parse_time(&r.get::<_, String>(0)?)? > now {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 impl LeaseRegistryIn for SqliteLeaseStore {
     fn register(
         &self,
@@ -1271,6 +1314,19 @@ impl LeaseRegistryIn for SqliteLeaseStore {
             };
         }
         register_in(&tx, t, lease, issued.parent.as_ref(), issued.expires_at)?;
+        // The tenant's quota, counted in the write's own `BEGIN IMMEDIATE` transaction, with
+        // the new lease: no other write runs between the count and the commit.
+        let now = issued.counted_at();
+        if let Some(max) = self.quotas.cap(tenant, crate::QuotaKind::LiveLeases) {
+            if issued.expires_at > now {
+                crate::quota::within(
+                    t,
+                    crate::QuotaKind::LiveLeases,
+                    Some(max),
+                    live_leases(&tx, t, now)?,
+                )?;
+            }
+        }
         #[cfg(any(test, feature = "testing"))]
         self.issue_hook.run(&())?;
         resources_in(&tx, t, lease, &issued.resources)?;
@@ -1324,7 +1380,7 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         tenant: &TenantId,
         lease: &LeaseId,
         new_expires_at: OffsetDateTime,
-        _now: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         let t = tenant.as_str();
         let _gate = self.gate.hold();
@@ -1335,12 +1391,25 @@ impl LeaseRegistryIn for SqliteLeaseStore {
             .or_default()
             .before_revival(lease)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        match get_in(&tx, t, lease)? {
+        let revived = match get_in(&tx, t, lease)? {
             None => return Err(AuditError::UnknownLease(lease.0.clone())),
             Some(row) if row.revoked_at.is_some() => {
                 return Err(AuditError::LeaseRevoked(lease.0.clone()))
             }
-            Some(_) => {}
+            Some(row) => !row.is_active(now) && new_expires_at > now,
+        };
+        // A lease made live again is one more live lease of the tenant, counted in this
+        // transaction (the lease itself is not live, so not in the count).
+        if let (true, Some(max)) = (
+            revived,
+            self.quotas.cap(tenant, crate::QuotaKind::LiveLeases),
+        ) {
+            crate::quota::within(
+                t,
+                crate::QuotaKind::LiveLeases,
+                Some(max),
+                live_leases(&tx, t, now)?.saturating_add(1),
+            )?;
         }
         tx.execute(
             "UPDATE leases SET expires_at = ?2 WHERE id = ?1 AND tenant = ?3 AND revoked_at IS NULL",
@@ -1539,6 +1608,30 @@ impl LeaseRegistryIn for SqliteLeaseStore {
                 .find(|(r, _)| *r == id.0)
                 .map(|(_, row)| row.clone()))
         })
+    }
+
+    fn tenant_quotas(&self) -> &crate::TenantQuotas {
+        &self.quotas
+    }
+
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let t = tenant.as_str();
+        let Some(cap) = self.quotas.cap(tenant, kind) else {
+            return Ok(());
+        };
+        let conn = self.conn.lock()?;
+        let held = match kind {
+            crate::QuotaKind::LiveLeases => live_leases(&conn, t, now)?,
+            crate::QuotaKind::PendingApprovals => {
+                super::approvals::pending_of_tenant(&conn, t, now)?
+            }
+        };
+        crate::quota::within(t, kind, Some(cap), held.saturating_add(1))
     }
 }
 
@@ -1857,6 +1950,15 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         }
         let pending = pending_of_run(&tx, t, &approval.chain_id, now)?;
         rules::below_pending_cap(&approval.chain_id, pending)?;
+        // The tenant's quota, counted in this `BEGIN IMMEDIATE` transaction.
+        if let Some(max) = self.quotas.cap(tenant, crate::QuotaKind::PendingApprovals) {
+            crate::quota::within(
+                t,
+                crate::QuotaKind::PendingApprovals,
+                Some(max),
+                pending_of_tenant(&tx, t, now)?.saturating_add(1),
+            )?;
+        }
         let mut stored = approval.clone();
         stored.state = ApprovalState::Pending;
         stored.approver = None;
@@ -1931,7 +2033,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
-             WHERE position < ?3 AND tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
+             WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
              AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
         ))?;
         let mut rows = stmt.query(params![
@@ -2477,7 +2579,7 @@ impl StoreRetention for SqliteLeaseStore {
                             "SELECT a.rowid, a.created_at, a.decided_at, a.expires_at, \
                              EXISTS (SELECT 1 FROM leases l WHERE l.tenant = a.tenant \
                                      AND (l.id = a.lease OR l.id = a.chain_id)) \
-                             FROM approvals a WHERE a.rowid > ?1 AND a.tenant = ?3 \
+                             FROM approvals a WHERE a.rowid > ?1 AND +a.tenant = ?3 \
                              ORDER BY a.rowid LIMIT ?2",
                         )?
                         .query_map(params![from, limit, t], |r| {

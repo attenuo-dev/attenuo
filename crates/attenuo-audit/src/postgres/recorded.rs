@@ -592,10 +592,32 @@ impl Writer for PgUnit<'_> {
             None => Err(AuditError::Storage("a read ran twice".into())),
         })
     }
+
+    fn quotas(&self) -> &crate::TenantQuotas {
+        &self.store().quotas
+    }
+}
+
+impl PgUnit<'_> {
+    /// A write checked against the tenant's quota of `kind` is the first write of its unit:
+    /// its quota lock is then the first lock after the epoch fence's share lock, before every
+    /// row and subject lock of the unit (`leases::lock_quota`), so two such writes never wait
+    /// on each other in a cycle. Every unit that makes one relies on this order; checked in
+    /// debug builds only, for a tenant with a cap of `kind` (none takes the lock otherwise).
+    fn quota_write_first(&self, kind: crate::QuotaKind) -> Result<(), AuditError> {
+        let t = self.t()?;
+        debug_assert!(
+            self.quotas().cap(t, kind).is_none() || self.st.borrow().conn.is_none(),
+            "a write counted against the {} quota must be the first write of its unit",
+            kind.key()
+        );
+        Ok(())
+    }
 }
 
 impl ChangeUnit for PgUnit<'_> {
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+        self.quota_write_first(crate::QuotaKind::LiveLeases)?;
         super::leases::register_issued_on(self, self.t()?, issued)
     }
 
@@ -609,6 +631,7 @@ impl ChangeUnit for PgUnit<'_> {
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
+        self.quota_write_first(crate::QuotaKind::LiveLeases)?;
         super::leases::renew_on(self, self.t()?, lease, new_expires_at, now)
     }
 
@@ -658,6 +681,7 @@ impl ChangeUnit for PgUnit<'_> {
     }
 
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
+        self.quota_write_first(crate::QuotaKind::PendingApprovals)?;
         super::approvals::create_on(self, self.t()?, approval)
     }
 

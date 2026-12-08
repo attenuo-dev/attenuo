@@ -571,6 +571,9 @@ pub struct IssuedLease {
     pub issuer: String,
     /// The originating user's subject, which [`LeaseSelector::Subject`] matches.
     pub subject: String,
+    /// When the lease is issued: the `now` its tenant's live leases are counted at, against
+    /// the tenant's quota ([`crate::TenantQuotas`]). `None`: the store's clock. Not stored.
+    pub issued_at: Option<OffsetDateTime>,
 }
 
 impl IssuedLease {
@@ -594,7 +597,19 @@ impl IssuedLease {
             cnf: None,
             issuer: issuer.into(),
             subject: subject.into(),
+            issued_at: None,
         }
+    }
+
+    /// When the lease is issued ([`issued_at`](Self::issued_at)).
+    pub fn with_issued_at(mut self, now: OffsetDateTime) -> Self {
+        self.issued_at = Some(now);
+        self
+    }
+
+    /// The `now` of the quota count: [`issued_at`](Self::issued_at), else the clock.
+    pub(crate) fn counted_at(&self) -> OffsetDateTime {
+        self.issued_at.unwrap_or_else(OffsetDateTime::now_utc)
     }
 
     /// The token's RFC 8707 resources.
@@ -948,6 +963,8 @@ pub struct MemoryLeaseStore {
     used_credentials: crate::replay::MemoryReplay,
     /// Console sign-ins and sessions ([`crate::console`]), platform rows.
     console: crate::console::MemoryConsole,
+    /// Each tenant's quotas ([`crate::quota`]), which every tenant's part reads.
+    quotas: crate::TenantQuotas,
 }
 
 impl MemoryLeaseStore {
@@ -977,7 +994,10 @@ impl MemoryLeaseStore {
                 slot => slot.insert(ValueKey::random()?).clone(),
             }
         };
-        let part = Arc::new(MemoryTenant::default());
+        let part = Arc::new(MemoryTenant {
+            quota: Some((tenant.clone(), self.quotas.clone())),
+            ..MemoryTenant::default()
+        });
         part.budgets.lock()?.key = Some(key);
         parts.insert(tenant.clone(), part.clone());
         Ok(part)
@@ -1081,6 +1101,9 @@ struct MemoryTenant {
     resources: Mutex<BTreeMap<LeaseId, Vec<String>>>,
     /// The `cnf` of each lease's token, `None` for a bearer token (`record_cnf`, ADR-0033).
     cnf: Mutex<BTreeMap<LeaseId, Option<attenuo_token::Confirmation>>>,
+    /// The part's tenant and the store's quotas ([`crate::quota`]); `None` for a part of no
+    /// store, which has no quota.
+    quota: Option<(TenantId, crate::TenantQuotas)>,
     /// Tests: run once by `register_issued` after the lease row is written.
     #[cfg(any(test, feature = "testing"))]
     issue_hook: IssueHook,
@@ -1515,6 +1538,11 @@ impl LeaseRegistry for MemoryTenant {
         {
             return Err(conflict());
         }
+        // The tenant's quota, counted under the rows lock the write holds.
+        let now = issued.counted_at();
+        if issued.expires_at > now {
+            self.one_more(crate::QuotaKind::LiveLeases, Self::live(&rows, now))?;
+        }
         rows.insert(
             lease.clone(),
             LeaseRow {
@@ -1586,17 +1614,23 @@ impl LeaseRegistry for MemoryTenant {
         &self,
         lease: &LeaseId,
         new_expires_at: OffsetDateTime,
-        _now: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<(), AuditError> {
         let mut rows = self.rows.lock()?;
         self.lease_prune.lock()?.before_revival(lease)?;
         let row = rows
-            .get_mut(lease)
+            .get(lease)
             .ok_or_else(|| AuditError::UnknownLease(lease.0.clone()))?;
         if row.revoked_at.is_some() {
             return Err(AuditError::LeaseRevoked(lease.0.clone()));
         }
-        row.expires_at = new_expires_at;
+        // A lease made live again is one more live lease of the tenant.
+        if !row.is_active(now) && new_expires_at > now {
+            self.one_more(crate::QuotaKind::LiveLeases, Self::live(&rows, now))?;
+        }
+        if let Some(row) = rows.get_mut(lease) {
+            row.expires_at = new_expires_at;
+        }
         Ok(())
     }
 
@@ -1865,6 +1899,27 @@ impl RunState for MemoryTenant {
     }
 }
 
+impl MemoryTenant {
+    /// Refuse one more of `kind` when the part's tenant holds `held` of them and its quota
+    /// of `kind` is `held` or less ([`crate::quota`]).
+    fn one_more(&self, kind: crate::QuotaKind, held: usize) -> Result<(), AuditError> {
+        let Some((tenant, quotas)) = &self.quota else {
+            return Ok(());
+        };
+        crate::quota::within(
+            tenant.as_str(),
+            kind,
+            quotas.cap(tenant, kind),
+            (held as u64).saturating_add(1),
+        )
+    }
+
+    /// The live leases of `rows` at `now`.
+    fn live(rows: &BTreeMap<LeaseId, LeaseRow>, now: OffsetDateTime) -> usize {
+        rows.values().filter(|r| r.is_active(now)).count()
+    }
+}
+
 impl ApprovalStore for MemoryTenant {
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
         // Lock order as in `add_label`: rows, then approvals.
@@ -1885,6 +1940,12 @@ impl ApprovalStore for MemoryTenant {
             })
             .count();
         rules::below_pending_cap(&approval.chain_id, pending)?;
+        // The tenant's quota, counted under the same locks as the write.
+        let held = approvals
+            .values()
+            .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+            .count();
+        self.one_more(crate::QuotaKind::PendingApprovals, held)?;
         let mut stored = approval.clone();
         stored.state = ApprovalState::Pending;
         stored.approver = None;
@@ -2434,6 +2495,33 @@ impl LeaseRegistryIn for MemoryLeaseStore {
     ) -> Result<LeaseStatus, AuditError> {
         LeaseRegistry::check_all(&*self.part(tenant)?, leases, now)
     }
+
+    fn tenant_quotas(&self) -> &crate::TenantQuotas {
+        &self.quotas
+    }
+
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        if self.quotas.cap(tenant, kind).is_none() {
+            return Ok(());
+        }
+        let part = self.part(tenant)?;
+        let rows = part.rows.lock()?;
+        let held = match kind {
+            crate::QuotaKind::LiveLeases => MemoryTenant::live(&rows, now),
+            crate::QuotaKind::PendingApprovals => part
+                .approvals
+                .lock()?
+                .values()
+                .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+                .count(),
+        };
+        part.one_more(kind, held)
+    }
 }
 
 impl RunStateIn for MemoryLeaseStore {
@@ -2779,7 +2867,8 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
         now: i64,
         capacity: usize,
     ) -> Result<crate::replay::ReplayOutcome, AuditError> {
-        self.used_credentials.use_all_once(keys, now, capacity)
+        self.used_credentials
+            .use_all_once(&TenantId::default_tenant(), keys, now, capacity)
     }
 
     fn replay_markers(&self) -> Result<usize, AuditError> {
@@ -2788,6 +2877,25 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
 
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {
         self.used_credentials.is_used(key, now)
+    }
+
+    fn use_all_once_for(
+        &self,
+        tenant: &TenantId,
+        keys: &[(&str, i64)],
+        now: i64,
+        capacity: usize,
+    ) -> Result<crate::replay::ReplayOutcome, AuditError> {
+        self.used_credentials
+            .use_all_once(tenant, keys, now, capacity)
+    }
+
+    fn live_markers_of(
+        &self,
+        tenant: &TenantId,
+        now: i64,
+    ) -> Result<Vec<(i64, usize)>, AuditError> {
+        self.used_credentials.live_of(tenant, now)
     }
 }
 

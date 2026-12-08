@@ -47,6 +47,7 @@ pub mod pending;
 pub mod postgres;
 mod prune;
 pub mod query;
+pub mod quota;
 pub mod replay;
 pub mod scoped;
 pub mod shipped;
@@ -67,7 +68,7 @@ pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
 pub use chain_share::{
     is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
-    CONNECTIONS_FULL, SHARE_FULL,
+    CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn};
 pub use checkpoint::{
@@ -117,6 +118,7 @@ pub use prune::{
     PrunePlan, PruneStep, SinkProgress, StoredAnchor,
 };
 pub use query::{EntryFilter, Order};
+pub use quota::{QuotaKind, TenantQuota, TenantQuotas};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use scoped::TenantScoped;
 pub use shipped::{

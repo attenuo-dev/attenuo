@@ -284,6 +284,18 @@ pub enum AuditError {
     /// (`tenant_key_shared`), so this is a fault, never an answer for a client.
     #[error("audit chain key: {0}")]
     KeyOfAnotherChain(String),
+    /// The tenant already holds its quota of live leases or of pending approvals
+    /// ([`crate::TenantQuotas`], ADR-0039 section 8): an issuance, a renewal that makes a lease
+    /// live again, or a new approval would take it past the cap. Nothing was written.
+    #[error("tenant `{tenant}` already holds its quota of {} ({quota} = {max})", quota.counted())]
+    TenantQuotaExceeded {
+        /// The tenant.
+        tenant: String,
+        /// Which quota.
+        quota: crate::QuotaKind,
+        /// The cap.
+        max: u64,
+    },
 }
 
 impl AuditError {

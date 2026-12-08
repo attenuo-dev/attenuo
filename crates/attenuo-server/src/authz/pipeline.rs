@@ -56,6 +56,11 @@ pub const REASON_LABEL_ERROR: &str = attenuo_proxy::REASON_LABEL_ERROR;
 /// [`attenuo_audit::MAX_PENDING_APPROVALS_PER_RUN`] approvals pending (SR-92): the call is
 /// denied `approval_required` with no approval to grant, as when the store fails.
 pub const DIAG_TOO_MANY_PENDING_APPROVALS: &str = "too many pending approvals for this run";
+/// The diagnostic of a gated call whose tenant already holds its quota of pending approvals
+/// (`max_pending_approvals`, ADR-0039 section 8): the call is denied `approval_required` with
+/// no approval to grant, as for [`DIAG_TOO_MANY_PENDING_APPROVALS`]. The error code
+/// `tenant_quota_exceeded` itself.
+pub const DIAG_TENANT_QUOTA_EXCEEDED: &str = crate::error::TENANT_QUOTA_EXCEEDED;
 
 /// The result of running the pipeline once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1627,6 +1632,12 @@ impl Pipeline {
             Err(e @ attenuo_audit::AuditError::TooManyPendingApprovals { .. }) => {
                 tracing::warn!(error = %e, "pending approval refused: too many for this run");
                 diagnostics.push(DIAG_TOO_MANY_PENDING_APPROVALS.to_string());
+                return None;
+            }
+            // The tenant holds its quota of pending approvals: the same answer as SR-92's.
+            Err(e @ attenuo_audit::AuditError::TenantQuotaExceeded { .. }) => {
+                tracing::warn!(error = %e, "pending approval refused: the tenant is at its quota");
+                diagnostics.push(DIAG_TENANT_QUOTA_EXCEEDED.to_string());
                 return None;
             }
             Err(e) => {

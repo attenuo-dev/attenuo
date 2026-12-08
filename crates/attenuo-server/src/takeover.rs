@@ -106,6 +106,12 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
+            // Each tenant's share of replay markers counts the live markers its requests
+            // recorded, on whichever node, before this node serves (ADR-0039 section 7).
+            if let Err(e) = seed_replay_shares(&state).await {
+                crate::cluster_status::reload_failed(&state, pair, &e).await;
+                return Err(e);
+            }
             crate::cluster_status::promote(&state, pair, rollback_check).await
         })
     }));
@@ -164,6 +170,24 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
                 );
             }
             Ok(())
+        })
+        .await
+}
+
+/// Count each tenant's share of replay markers again from the database
+/// ([`crate::replay::ReplayCache::seed_from_store`]), at the new epoch, after the tenants
+/// reload put the shares of the tenants on disk in force: the markers another node recorded
+/// for a tenant count against its share here too.
+///
+/// # Errors
+///
+/// The markers cannot be read: the takeover fails, and the node does not serve.
+async fn seed_replay_shares(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(|s| {
+            s.replay
+                .seed_from_store(s.now())
+                .map_err(|e| format!("the tenants' replay markers could not be counted: {e}"))
         })
         .await
 }

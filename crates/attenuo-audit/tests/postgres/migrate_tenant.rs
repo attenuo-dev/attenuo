@@ -321,7 +321,7 @@ fn migration_15_gives_the_pending_records_their_tenant_and_rewrites_nothing() {
             .collect()
     };
     let before = filenodes();
-    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    let done = PostgresLeaseStore::migrate_to_for_tests(&config, 15).unwrap();
     assert_eq!((done.version, done.migrated_from), (15, Some(14)));
     assert_eq!(filenodes(), before, "migration 15 rewrote a table");
     assert_eq!(
@@ -367,6 +367,8 @@ fn migration_15_gives_the_pending_records_their_tenant_and_rewrites_nothing() {
              SET session_replication_role = DEFAULT"
         ))
         .unwrap();
+    // The later steps, so that this build opens the schema.
+    PostgresLeaseStore::migrate(&config).unwrap();
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
     let log = PostgresAudit::open(&config, &fence).unwrap();
     assert_eq!(log.append(crate::common::record(9)).unwrap().seq, 1);

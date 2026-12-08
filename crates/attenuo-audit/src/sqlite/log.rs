@@ -537,6 +537,8 @@ type VerifyWalkHook = Box<dyn FnOnce() + Send>;
 pub(super) struct TakeGate {
     state: Mutex<(bool, bool)>,
     changed: std::sync::Condvar,
+    /// The jobs sent to the writer's channel so far.
+    sent: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -557,6 +559,12 @@ impl TakeGate {
         while !s.0 {
             s = self.changed.wait(s).unwrap();
         }
+    }
+
+    /// How many jobs were sent to the writer's channel: a job counted here is in the queue,
+    /// where the writer's next batch takes it.
+    pub(super) fn sent(&self) -> usize {
+        self.sent.load(Ordering::Acquire)
     }
 
     /// Let the writer commit.
@@ -697,6 +705,7 @@ impl Writer {
         // Tests: start the wait only once the writer holds the batch, so it runs out there.
         #[cfg(test)]
         if let Some(gate) = &inner.take_gate {
+            gate.sent.fetch_add(1, Ordering::AcqRel);
             gate.wait_taken();
         }
         // A writer that stopped after it took the job (it panicked) dropped the reply: the job

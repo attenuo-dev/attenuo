@@ -14,6 +14,7 @@ pub mod limits;
 pub mod node_marker;
 pub mod outbox;
 pub mod pending_records;
+pub mod quotas;
 pub mod race;
 pub mod recorded;
 pub mod replay;

@@ -1113,6 +1113,43 @@ fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection()
     }
 }
 
+/// With the default timeouts (`lock_timeout` and `statement_timeout` both 5 s), a wait for
+/// the chain's head held elsewhere ends at the statement's timeout as often as at the lock's:
+/// either way the append fails `CHAIN_BUSY` (a 503), never as a fault of the store.
+#[test]
+fn a_wait_for_the_head_with_the_default_timeouts_is_busy() {
+    let Some(schema) = ready("a_wait_for_the_head_with_the_default_timeouts_is_busy") else {
+        return;
+    };
+    let defaults = attenuo_audit::PostgresConfig::new("");
+    let mut config = schema.config.clone();
+    config.lock_timeout = defaults.lock_timeout;
+    config.statement_timeout = defaults.statement_timeout;
+    config.io_timeout = defaults.io_timeout;
+    assert_eq!(config.lock_timeout, config.statement_timeout);
+    let log = attenuo_audit::PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("a-default");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let gate = schema.open(|c| c.idle_in_transaction_timeout = std::time::Duration::from_secs(60));
+    std::thread::scope(|scope| {
+        let held = crate::hold(
+            scope,
+            &gate,
+            "SELECT 1 FROM tenant_audit_heads WHERE tenant = 'a-default' FOR UPDATE".into(),
+            false,
+        );
+        let r = log.chain_append(&a, record(1), PLAIN);
+        assert!(
+            matches!(&r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CHAIN_BUSY),
+            "{r:?}"
+        );
+        held.finish();
+    });
+    assert_eq!(log.chain_append(&a, record(2), PLAIN).unwrap().seq, 2);
+}
+
 /// A lock timeout on the fence's epoch row (a takeover holding it) is a fault of the store,
 /// not a busy chain: the append fails with the database's error, never with `CHAIN_BUSY`,
 /// while a lock timeout on the chain's head is `CHAIN_BUSY`

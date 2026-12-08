@@ -47,12 +47,15 @@
 //! still in flight for a tenant no longer served adds nothing to that count. The default
 //! tenant has no share: it draws on the whole capacity as before.
 //!
-//! The count is per process, and starts empty: `used_credentials` does not record the tenant
-//! of a marker, so the markers a tenant recorded before a restart count against the whole
-//! capacity only, until they expire, and after a restart a tenant can record up to its share
-//! again on top of them. The tenants' total still holds, so the reserve is kept for new
-//! markers, but not for the old ones. Counting them would need a tenant column, which this
-//! release does not have.
+//! The count is per process, and is read again from the store when the process starts and
+//! when it takes over as leader, before it serves a request of the tenant
+//! ([`ReplayCache::seed_from_store`]), and when a share is made later (a tenant served for the
+//! first time, or again once its count was dropped): such a share is not counted until the
+//! store has been read for it, and a request of its tenant reads the store first and is
+//! refused when it cannot (fail closed). `used_credentials` keeps the tenant whose
+//! request recorded each marker (schema 16), so the markers a tenant recorded before a
+//! restart, a takeover or a reload still count against its share, until they expire. A marker
+//! recorded before schema 16 is the default tenant's, which has no share.
 //!
 //! DPoP proofs have their own cache in memory (`crate::dpop`), not this one: see there.
 
@@ -140,6 +143,14 @@ struct Share {
     by_expiry: BTreeMap<i64, usize>,
     /// The sum of `by_expiry`.
     held: usize,
+    /// How many times the count was read again from the store ([`Share::seed`]): a place
+    /// taken before that is no longer in `by_expiry`, so its write neither gives it back nor
+    /// leaves it out (see [`Taken`]).
+    generation: u64,
+    /// Whether the count was read from the store at least once. A share made while the
+    /// server runs is not, until a request of its tenant (or a takeover) reads the store for
+    /// it: no place is taken in it before, so no request is counted from zero.
+    seeded: bool,
 }
 
 impl Share {
@@ -149,7 +160,28 @@ impl Share {
             served: true,
             by_expiry: BTreeMap::new(),
             held: 0,
+            generation: 0,
+            seeded: false,
         }
+    }
+
+    /// Count the share again from `markers`, the live markers the store holds for its tenant
+    /// (by expiry) at `now`, in place of what it counted.
+    fn seed(&mut self, markers: Vec<(i64, usize)>, now: i64) {
+        self.by_expiry = BTreeMap::new();
+        self.held = 0;
+        for (exp, n) in markers.into_iter().filter(|(exp, _)| *exp > now) {
+            *self.by_expiry.entry(exp).or_insert(0) += n;
+            self.held = self.held.saturating_add(n);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.seeded = true;
+    }
+
+    /// Count a marker expiring at `exp`.
+    fn count(&mut self, exp: i64) {
+        *self.by_expiry.entry(exp).or_insert(0) += 1;
+        self.held += 1;
     }
 
     /// Forget the markers that expired at or before `now`: the store would let their keys be
@@ -175,11 +207,34 @@ impl Share {
 
 /// The places a write took in a tenant's share; given back when dropped unless the write
 /// recorded its markers.
+///
+/// A share counted again from the store meanwhile (its `generation` moved on) no longer holds
+/// these places: a write that did not record gives nothing back, which would take a place from
+/// a marker the store holds; a write that recorded counts its markers again
+/// ([`Taken::recorded`]), which the store's read may have missed. The read may also have seen
+/// them (a write that committed just before it): then they count twice, an over-count that is
+/// refused on the side of safety and ends as they expire.
 struct Taken<'a> {
     cache: &'a ReplayCache,
     tenant: &'a str,
     expiries: Vec<i64>,
+    generation: u64,
     recorded: bool,
+}
+
+impl Taken<'_> {
+    /// The write recorded its markers: the places stay taken.
+    fn recorded(&mut self) {
+        self.recorded = true;
+        let mut shares = self.cache.lock_shares();
+        if let Some(share) = shares.get_mut(self.tenant) {
+            if share.generation != self.generation {
+                for exp in &self.expiries {
+                    share.count(*exp);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Taken<'_> {
@@ -188,10 +243,13 @@ impl Drop for Taken<'_> {
             return;
         }
         let mut shares = self.cache.lock_shares();
-        // A share dropped meanwhile has nothing to give back to.
+        // A share dropped, or counted again from the store, meanwhile has nothing of this
+        // write's to give back.
         if let Some(share) = shares.get_mut(self.tenant) {
-            for exp in &self.expiries {
-                share.give_back(*exp);
+            if share.generation == self.generation {
+                for exp in &self.expiries {
+                    share.give_back(*exp);
+                }
             }
         }
     }
@@ -258,11 +316,14 @@ impl ReplayCache {
     /// expired at `now` or later (see the module docs); one with none left is dropped. Never
     /// called by a request.
     pub(crate) fn serve_shares(&self, served: &[(String, usize)], now: OffsetDateTime) {
-        let now = now.unix_timestamp();
+        let at = now.unix_timestamp();
         let mut shares = self.lock_shares();
         for share in shares.values_mut() {
             share.served = false;
         }
+        // A tenant served for the first time since the start (added, or enabled again after
+        // its count was dropped) gets a share not yet counted: the first request of the
+        // tenant (or a takeover) reads the markers it recorded before ([`ReplayCache::take`]).
         for (name, cap) in served {
             let share = shares
                 .entry(name.clone())
@@ -270,7 +331,7 @@ impl ReplayCache {
             share.cap = (*cap).max(1);
             share.served = true;
         }
-        Self::drop_spent(&mut shares, now);
+        Self::drop_spent(&mut shares, at);
     }
 
     /// Drop each share no longer served whose markers have all expired at `now`.
@@ -300,13 +361,42 @@ impl ReplayCache {
         if tenant.is_default() {
             return Ok(None);
         }
-        let mut shares = self.lock_shares();
-        Self::drop_spent(&mut shares, now);
         let served_now = || {
             self.served
                 .get()
                 .is_some_and(|served| served(tenant.as_str()))
         };
+        // A share not yet counted (made while the server runs, or a served tenant with no
+        // share yet) is counted from the store before a place is taken in it, read with no
+        // lock of the shares held: the markers its tenant recorded before count, as they do
+        // for a share counted at start. A read that fails refuses the credential (fail
+        // closed). No place is taken in a share before it is counted, so no write of its
+        // tenant runs between the read and the count; a share counted meanwhile by another
+        // request keeps that count.
+        let mut seeded = None;
+        let mut shares = loop {
+            let shares = self.lock_shares();
+            let unseeded = match shares.get(tenant.as_str()) {
+                Some(share) => !share.seeded && (share.served || served_now()),
+                None => served_now(),
+            };
+            if !unseeded || seeded.is_some() {
+                break shares;
+            }
+            drop(shares);
+            match self.store.live_markers_of(tenant, now) {
+                Ok(markers) => seeded = Some(markers),
+                Err(e) => {
+                    tracing::error!(
+                        tenant = %tenant,
+                        error = %e,
+                        "could not read a tenant's replay markers; refusing its credential"
+                    );
+                    return Err(ReplayRefusal::Unavailable);
+                }
+            }
+        };
+        Self::drop_spent(&mut shares, now);
         match shares.get_mut(tenant.as_str()) {
             // A tenant removed while requests still ran and served again before its share is
             // set: the share kept, with its count and its cap, is its share again.
@@ -329,6 +419,15 @@ impl ReplayCache {
             }
             None => {}
         }
+        match (shares.get_mut(tenant.as_str()), seeded) {
+            (Some(share), Some(markers)) if !share.seeded => share.seed(markers, now),
+            // Served (again) only after the look above: read for it now.
+            (Some(share), None) if share.served && !share.seeded => {
+                drop(shares);
+                return self.take(tenant, keys, now);
+            }
+            _ => {}
+        }
         if !shares.get(tenant.as_str()).is_some_and(|s| s.served) {
             // A tenant no longer served (a request still in flight when a reload removed or
             // disabled it) adds nothing to its kept count, so the count never outlives its
@@ -349,13 +448,8 @@ impl ReplayCache {
             let cap = share.cap;
             drop(shares);
             // A credential used before is a replay, whatever the share holds.
-            for (key, _) in keys {
-                let at =
-                    OffsetDateTime::from_unix_timestamp(now).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-                if self.is_used(tenant, key, at)? {
-                    return Err(ReplayRefusal::Replayed);
-                }
-            }
+            let at = OffsetDateTime::from_unix_timestamp(now).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            self.refuse_used(tenant, keys, at)?;
             tracing::warn!(
                 tenant = %tenant,
                 share = cap,
@@ -371,13 +465,13 @@ impl ReplayCache {
         }
         let expiries: Vec<i64> = keys.iter().map(|(_, exp)| *exp).collect();
         for exp in &expiries {
-            *share.by_expiry.entry(*exp).or_insert(0) += 1;
-            share.held += 1;
+            share.count(*exp);
         }
         Ok(Some(Taken {
             cache: self,
             tenant: tenant.as_str(),
             expiries,
+            generation: share.generation,
             recorded: false,
         }))
     }
@@ -439,7 +533,7 @@ impl ReplayCache {
         let mut taken = self.take(tenant, keys, now.unix_timestamp())?;
         let out = self.record(tenant, keys, now);
         if let (Ok(()), Some(t)) = (&out, taken.as_mut()) {
-            t.recorded = true;
+            t.recorded();
         }
         out
     }
@@ -511,6 +605,75 @@ impl ReplayCache {
                 }
                 ReplayRefusal::Unavailable
             })
+    }
+
+    /// Refuse `keys` as a replay when one of them is used at `now`, recording nothing: for a
+    /// request refused for another reason before it records its keys (a tenant at its quota),
+    /// so that a replay is still answered as a replay. Runs a store read per key: call it on
+    /// the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayRefusal::Replayed`] for a used key; [`ReplayRefusal::Unavailable`] when the
+    /// store cannot be read.
+    pub fn refuse_used(
+        &self,
+        tenant: &TenantId,
+        keys: &[(&str, i64)],
+        now: OffsetDateTime,
+    ) -> Result<(), ReplayRefusal> {
+        for (key, _) in keys {
+            if self.is_used(tenant, key, now)? {
+                return Err(ReplayRefusal::Replayed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count each tenant's share again from the store: the live markers its requests
+    /// recorded (`ReplayStore::live_markers_of`, the `tenant` of `used_credentials`, schema
+    /// 16), in place of what this process counted. For the moments no request of a tenant
+    /// runs: the start, once the tenants are served (`AppState::install_tenancy`), and a
+    /// takeover, before the node serves its term. So after a restart or a takeover a tenant's
+    /// markers recorded before still count against its share, until they expire. The store is
+    /// read with no lock of the shares held; each count read replaces the count of its share
+    /// ([`Share::seed`]), and a write in flight meanwhile is counted as [`Taken`] says. A
+    /// share made later (a tenant served anew, or served before its share was set) is counted
+    /// from the store when it is made.
+    ///
+    /// # Errors
+    ///
+    /// The first share the store could not be read for (the others are still counted), with
+    /// the store's error: on Postgres, a node that does not lead.
+    pub(crate) fn seed_from_store(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<(), attenuo_audit::AuditError> {
+        let at = now.unix_timestamp();
+        let names: Vec<String> = self.lock_shares().keys().cloned().collect();
+        let mut first_error = None;
+        let mut read = Vec::with_capacity(names.len());
+        for name in names {
+            let Ok(id) = TenantId::parse(&name) else {
+                continue;
+            };
+            match self.store.live_markers_of(&id, at) {
+                Ok(markers) => read.push((name, markers)),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let mut shares = self.lock_shares();
+        for (name, markers) in read {
+            if let Some(share) = shares.get_mut(&name) {
+                share.seed(markers, at);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// How many markers the store holds (live, or expired and not yet deleted); 0 when it
@@ -875,6 +1038,218 @@ mod tests {
 
         fn is_used(&self, _: &str, _: i64) -> Result<bool, attenuo_audit::AuditError> {
             Ok(false)
+        }
+    }
+
+    /// The stores of [`caches`], each with three live markers `acme` recorded and one of
+    /// another tenant, at `t`, expiring at `exp`.
+    fn stores_with_markers(t: i64, exp: i64) -> Vec<Arc<dyn ReplayStore>> {
+        let stores: Vec<Arc<dyn ReplayStore>> = vec![
+            Arc::new(MemoryLeaseStore::new()),
+            Arc::new(SqliteLeaseStore::open_in_memory().unwrap()),
+        ];
+        let acme = TenantId::parse("acme").unwrap();
+        let other = TenantId::parse("other").unwrap();
+        for s in &stores {
+            s.use_all_once_for(&acme, &[("m1", exp), ("m2", exp), ("m3", exp)], t, 100)
+                .unwrap();
+            s.use_all_once_for(&other, &[("o1", exp)], t, 100).unwrap();
+        }
+        stores
+    }
+
+    /// A share made after the start counts what its tenant recorded before, from the store,
+    /// before its first place is taken: one set by a reload for a tenant served anew (held to
+    /// its share from the first request: with a share of 3, the 3 markers recorded before
+    /// leave no room), and one made for a tenant served before its share was set.
+    #[test]
+    fn a_share_made_after_the_start_counts_the_markers_recorded_before() {
+        let (t, exp) = (1_000, 2_000);
+        let now = OffsetDateTime::from_unix_timestamp(t).unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        for store in stores_with_markers(t, exp) {
+            let c = ReplayCache::new(Arc::clone(&store), 100);
+            c.serve_shares(&[("acme".into(), 10)], now);
+            c.use_all_once(&acme, &[("fresh", exp)], now).unwrap();
+            assert_eq!(c.share_held("acme", now), Some(4));
+            let c = ReplayCache::new(Arc::clone(&store), 100);
+            c.serve_shares(&[("acme".into(), 4)], now);
+            assert_eq!(
+                c.use_all_once(&acme, &[("more", exp)], now),
+                Err(ReplayRefusal::Full),
+                "counted from the store, not from zero"
+            );
+            let c = ReplayCache::new(store, 100);
+            c.watch_served(Arc::new(|_: &str| true));
+            c.use_all_once(&acme, &[("other", exp)], now).unwrap();
+            assert_eq!(c.share_held("acme", now), Some(5));
+        }
+    }
+
+    /// A store over another whose read of a tenant's markers fails while `fail` is set, and
+    /// runs `during` (once) in the middle of a read that succeeds.
+    struct Gated {
+        inner: Arc<dyn ReplayStore>,
+        fail: std::sync::atomic::AtomicBool,
+        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReplayStore for Gated {
+        fn use_all_once(
+            &self,
+            keys: &[(&str, i64)],
+            now: i64,
+            capacity: usize,
+        ) -> Result<ReplayOutcome, attenuo_audit::AuditError> {
+            self.inner.use_all_once(keys, now, capacity)
+        }
+
+        fn use_all_once_for(
+            &self,
+            tenant: &TenantId,
+            keys: &[(&str, i64)],
+            now: i64,
+            capacity: usize,
+        ) -> Result<ReplayOutcome, attenuo_audit::AuditError> {
+            self.inner.use_all_once_for(tenant, keys, now, capacity)
+        }
+
+        fn replay_markers(&self) -> Result<usize, attenuo_audit::AuditError> {
+            self.inner.replay_markers()
+        }
+
+        fn is_used(&self, key: &str, now: i64) -> Result<bool, attenuo_audit::AuditError> {
+            self.inner.is_used(key, now)
+        }
+
+        fn live_markers_of(
+            &self,
+            tenant: &TenantId,
+            now: i64,
+        ) -> Result<Vec<(i64, usize)>, attenuo_audit::AuditError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(attenuo_audit::AuditError::Storage("unreadable".into()));
+            }
+            let read = self.inner.live_markers_of(tenant, now);
+            let during = self.during.lock().unwrap().take();
+            if let Some(f) = during {
+                f();
+            }
+            read
+        }
+    }
+
+    fn gated(store: Arc<dyn ReplayStore>) -> Arc<Gated> {
+        Arc::new(Gated {
+            inner: store,
+            fail: std::sync::atomic::AtomicBool::new(false),
+            during: Mutex::new(None),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// At the start the shares are set, then counted from the store once each: setting them
+    /// reads nothing (so a node that does not lead logs nothing per tenant), and the count
+    /// reads each tenant's markers once; a request after that reads none.
+    #[test]
+    fn the_start_reads_each_share_once() {
+        let (t, exp) = (1_000, 2_000);
+        let now = OffsetDateTime::from_unix_timestamp(t).unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        for store in stores_with_markers(t, exp) {
+            let g = gated(store);
+            let c = ReplayCache::new(Arc::clone(&g) as Arc<dyn ReplayStore>, 100);
+            c.serve_shares(&[("acme".into(), 10), ("other".into(), 10)], now);
+            assert_eq!(g.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+            c.seed_from_store(now).unwrap();
+            assert_eq!(g.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+            c.use_all_once(&acme, &[("fresh", exp)], now).unwrap();
+            assert_eq!(g.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(c.share_held("acme", now), Some(4));
+        }
+    }
+
+    /// A share made while the server runs whose markers cannot be read refuses its tenant's
+    /// credentials (fail closed), never counts them from zero, and is counted once the store
+    /// answers.
+    #[test]
+    fn a_share_whose_markers_cannot_be_read_refuses_until_they_are() {
+        let (t, exp) = (1_000, 2_000);
+        let now = OffsetDateTime::from_unix_timestamp(t).unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        for store in stores_with_markers(t, exp) {
+            let g = gated(store);
+            g.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            let c = ReplayCache::new(Arc::clone(&g) as Arc<dyn ReplayStore>, 100);
+            c.serve_shares(&[("acme".into(), 10)], now);
+            assert_eq!(
+                c.use_all_once(&acme, &[("fresh", exp)], now),
+                Err(ReplayRefusal::Unavailable)
+            );
+            assert!(
+                !g.is_used("fresh", t).unwrap(),
+                "nothing recorded while the count is unknown"
+            );
+            g.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+            c.use_all_once(&acme, &[("fresh", exp)], now).unwrap();
+            assert_eq!(c.share_held("acme", now), Some(4));
+        }
+    }
+
+    /// A request of the tenant that runs while another reads a new share's markers from the
+    /// store is not lost from the count: the share is counted once, by the first read to
+    /// finish, and every place taken after that is counted on top.
+    #[test]
+    fn a_write_while_a_new_share_is_read_is_counted() {
+        let (t, exp) = (1_000, 2_000);
+        let now = OffsetDateTime::from_unix_timestamp(t).unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        for store in stores_with_markers(t, exp) {
+            let g = gated(store);
+            let c = Arc::new(ReplayCache::new(
+                Arc::clone(&g) as Arc<dyn ReplayStore>,
+                100,
+            ));
+            c.serve_shares(&[("acme".into(), 10)], now);
+            let inner = Arc::clone(&c);
+            let a = acme.clone();
+            *g.during.lock().unwrap() = Some(Box::new(move || {
+                inner.use_all_once(&a, &[("between", exp)], now).unwrap();
+            }));
+            c.use_all_once(&acme, &[("first", exp)], now).unwrap();
+            assert_eq!(
+                c.share_held("acme", now),
+                Some(5),
+                "3 before, and both requests"
+            );
+        }
+    }
+
+    /// A write in flight while its share is counted again from the store: one that records
+    /// nothing gives nothing back (its place is not in the new count), and one that records
+    /// counts its marker in the new count.
+    #[test]
+    fn a_write_in_flight_across_a_new_count_keeps_the_count_whole() {
+        let (t, exp) = (1_000, 2_000);
+        let now = OffsetDateTime::from_unix_timestamp(t).unwrap();
+        let acme = TenantId::parse("acme").unwrap();
+        for store in stores_with_markers(t, exp) {
+            let c = ReplayCache::new(Arc::clone(&store), 100);
+            c.serve_shares(&[("acme".into(), 10)], now);
+            let refused = c.take(&acme, &[("gone", exp)], t).unwrap();
+            c.seed_from_store(now).unwrap();
+            drop(refused);
+            assert_eq!(c.share_held("acme", now), Some(3), "nothing given back");
+            let mut kept = c.take(&acme, &[("kept", exp)], t).unwrap().unwrap();
+            c.seed_from_store(now).unwrap();
+            store
+                .use_all_once_for(&acme, &[("kept", exp)], t, 100)
+                .unwrap();
+            kept.recorded();
+            drop(kept);
+            assert_eq!(c.share_held("acme", now), Some(4), "the marker counted");
         }
     }
 }

@@ -192,6 +192,7 @@ macro_rules! with_cases {
             replay_duplicates_and_all_or_none => cases::replay::duplicates_and_all_or_none, [];
             replay_full_is_refused => cases::replay::full_is_refused, [];
             replay_a_tenants_calls_share_the_markers => cases::replay::a_tenants_calls_share_the_markers, [];
+            replay_each_tenant_reads_back_its_live_markers => cases::replay::each_tenant_reads_back_its_live_markers, [];
             // Item 8. Outbox.
             outbox_insert_once_per_event_id => cases::outbox::insert_once_per_event_id, [Outbox];
             outbox_open_rows_in_order => cases::outbox::open_rows_in_order, [Outbox];
@@ -267,6 +268,14 @@ macro_rules! with_cases {
             // Two tenants of one store (multi-tenancy plan PR 3): every method keeps to its
             // tenant (on Postgres: a tenant other than the default one is refused).
             tenants_each_method_keeps_to_its_tenant => cases::tenants::each_method_keeps_to_its_tenant, [];
+            // Each tenant's quotas of live leases and pending approvals (schema 16).
+            quotas_live_leases_are_counted_from_the_rows => cases::quotas::live_leases_are_counted_from_the_rows, [];
+            quotas_an_expiry_in_another_offset_is_compared_as_a_time => cases::quotas::an_expiry_in_another_offset_is_compared_as_a_time, [];
+            quotas_a_renewal_that_revives_a_lease_is_counted => cases::quotas::a_renewal_that_revives_a_lease_is_counted, [];
+            quotas_pending_approvals_are_counted_from_the_rows => cases::quotas::pending_approvals_are_counted_from_the_rows, [];
+            quotas_a_unit_keeps_the_quota => cases::quotas::a_unit_keeps_the_quota, [];
+            quotas_concurrent_writes_keep_the_cap => cases::quotas::concurrent_writes_keep_the_cap, [];
+            quotas_the_check_before_a_write_reads_the_same_count => cases::quotas::the_check_before_a_write_reads_the_same_count, [];
             // The console's sign-ins in progress and sessions (multi-tenancy plan PR 14,
             // schema 12): platform rows, the same on every tenant's run.
             console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
