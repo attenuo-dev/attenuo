@@ -2167,3 +2167,122 @@ async fn a_deny_for_a_removed_tenant_goes_to_its_own_chain() {
         "nothing in the default chain"
     );
 }
+
+/// Every write of the tenants in force is followed by `forget_unserved`, which reads the
+/// tenants only once it holds `shares_lock`: a call that read an older set (a takeover's
+/// put-back, or a reload) cannot apply it after a later change's call applied the newer one.
+#[tokio::test]
+async fn an_older_set_of_tenants_is_never_put_in_force_last() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
+    let beta = "beta".to_owned();
+    assert!(state.limits.tenants_with_shares().contains(&beta));
+    let mut without_beta = (*state.tenants().others()).clone();
+    assert!(without_beta.entries.remove("beta").is_some());
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let st = &*state;
+        // A call that read the tenants with beta, and waits before it applies them.
+        s.spawn(move || {
+            crate::tenancy::after_reading_tenants(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }));
+            crate::tenancy::forget_unserved(st);
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first call read the tenants");
+        // A later change that removes beta, followed by its own call.
+        s.spawn(move || {
+            st.leadership
+                .change_memory(|c| {
+                    st.tenants().replace_others(c, without_beta);
+                })
+                .unwrap();
+            crate::tenancy::forget_unserved(st);
+            done_tx.send(()).unwrap();
+        });
+        // The second call waits for the first; without the lock it would finish here. Either
+        // way the first goes on after this.
+        let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        go_tx.send(()).unwrap();
+    });
+    assert!(
+        !state.limits.tenants_with_shares().contains(&beta),
+        "the set written last is the one in force"
+    );
+    assert!(!state.tenants_with_writer_shares().contains(&beta));
+}
+
+/// Default shares are an even part of the tenants' total: the tenants served can all hold
+/// their whole share at the same time. A tenant added later makes every default share
+/// smaller in place, and the places already held count against the new sizes: nothing
+/// overshoots the tenants' total.
+#[tokio::test]
+async fn default_shares_divide_the_tenants_total_evenly() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let f = fixture_at(&up.url("/mcp"));
+    let clock = attenuo_core::clock::ManualClock::new();
+    let (_app, state) = f.server_on(clock as Arc<dyn attenuo_core::Clock>);
+    let total = state.limits.tenants_in_flight_total();
+    let all = (*state.tenants().others()).clone();
+    let names = state.limits.tenants_with_shares();
+    assert!(names.len() >= 3, "{names:?}");
+    let (added, first) = (names[0].clone(), names[1..].to_vec());
+    // Without one tenant: the others' default shares each total / n, all held at once.
+    let mut fewer = all.clone();
+    fewer.entries.remove(&added);
+    let put = |tenants: crate::tenancy::Tenants| {
+        state
+            .leadership
+            .change_memory(|c| {
+                state.tenants().replace_others(c, tenants);
+            })
+            .unwrap();
+        crate::tenancy::forget_unserved(&state);
+    };
+    put(fewer);
+    let n = first.len();
+    let mut held = Vec::new();
+    let mut before = Vec::new();
+    for name in &first {
+        let (size, share) = state.limits.share_size(name).unwrap();
+        assert_eq!(size, total / n, "{name}");
+        let got = state.limits.take_all_of(name);
+        assert_eq!(got.len(), size, "{name} holds its whole share at once");
+        held.push(got);
+        before.push(share);
+    }
+    // One more tenant: every default share shrinks in place; the places held stay held and
+    // count, so the tenants' total is never passed.
+    put(all);
+    for (name, share) in first.iter().zip(&before) {
+        let (size, now) = state.limits.share_size(name).unwrap();
+        assert!(Arc::ptr_eq(share, &now), "{name}: the same share, resized");
+        assert_eq!(size, total / (n + 1), "{name}");
+        assert!(
+            state.limits.take_all_of(name).is_empty(),
+            "{name}: above its new size"
+        );
+    }
+    let late = state.limits.take_all_of(&added);
+    let in_use: usize = held.iter().map(Vec::len).sum::<usize>() + late.len();
+    assert!(
+        in_use <= total,
+        "{in_use} places held, the total is {total}"
+    );
+    drop(held);
+    // Once the others gave their places back, the added tenant gets its whole share.
+    drop(late);
+    let (size, _) = state.limits.share_size(&added).unwrap();
+    assert_eq!(state.limits.take_all_of(&added).len(), size);
+}

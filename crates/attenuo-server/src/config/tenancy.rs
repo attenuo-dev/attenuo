@@ -194,6 +194,70 @@ pub struct TenantCaps {
     pub max_pending_approvals: Option<u64>,
     /// Bytes of the policy file.
     pub max_policy_bytes: u64,
+    /// Which of the three shares were set (in `[tenancy]` or the tenant's `[limits]`). A share
+    /// not set is a default: its value above is only its upper bound, and the server gives
+    /// the tenant an even part of the tenants' total ([`TenantCaps::in_force`]). Not part of
+    /// any digest: the values above are.
+    #[serde(skip)]
+    pub explicit: ExplicitShares,
+}
+
+/// Which shares of a tenant were set, rather than left to their default ([`TenantCaps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExplicitShares {
+    /// `max_in_flight`.
+    pub max_in_flight: bool,
+    /// `replay_capacity`.
+    pub replay_capacity: bool,
+    /// `audit_queue_max`.
+    pub audit_queue_max: bool,
+}
+
+/// The tenants' totals of the three shared pools: what all tenants other than the default may
+/// use together of each ([`tenants_total`] of each whole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantTotals {
+    /// Of the in-flight cap.
+    pub max_in_flight: u64,
+    /// Of the replay capacity.
+    pub replay_capacity: u64,
+    /// Of the audit writer's queue.
+    pub audit_queue_max: u64,
+}
+
+impl TenantCaps {
+    /// The caps in force for one of `served` tenants: a share that was set is kept as written;
+    /// a default one is an even part of the tenants' total, `total / served` (at least 1),
+    /// never above its upper bound. So with default shares the tenants served can all hold
+    /// their shares at once; a share set by hand can make the shares add up to more.
+    pub fn in_force(&self, totals: &TenantTotals, served: usize) -> Self {
+        let n = u64::try_from(served.max(1)).unwrap_or(u64::MAX);
+        let part = |explicit: bool, value: u64, total: u64| {
+            if explicit {
+                value
+            } else {
+                value.min((total / n).max(1))
+            }
+        };
+        Self {
+            max_in_flight: part(
+                self.explicit.max_in_flight,
+                self.max_in_flight,
+                totals.max_in_flight,
+            ),
+            replay_capacity: part(
+                self.explicit.replay_capacity,
+                self.replay_capacity,
+                totals.replay_capacity,
+            ),
+            audit_queue_max: part(
+                self.explicit.audit_queue_max,
+                self.audit_queue_max,
+                totals.audit_queue_max,
+            ),
+            ..*self
+        }
+    }
 }
 
 impl TenancySection {
@@ -222,9 +286,10 @@ impl TenancySection {
             }
             Ok(v)
         };
-        // A share of something every tenant draws from: half by default, and at most what
-        // all tenants may use together, which keeps a reserve for the default tenant and the
-        // platform's own routes (ADR-0039 section 8).
+        // A share of something every tenant draws from: at most what all tenants may use
+        // together, which keeps a reserve for the default tenant and the platform's own
+        // routes (ADR-0039 section 8). Unset, the value is the default's upper bound; the
+        // share in force is then an even part of the total (`TenantCaps::in_force`).
         let share = |key: &str, value: Option<u64>, whole: u64, default: u64, of: &str| {
             if whole < 2 {
                 anyhow::bail!(
@@ -247,7 +312,7 @@ impl TenancySection {
                 "max_in_flight",
                 self.max_in_flight,
                 in_flight_whole,
-                in_flight_whole / 2,
+                tenants_total(in_flight_whole),
                 "[limits] max_in_flight",
             )?,
             // Each tenant has rate tables of its own, so its share is a size, not a part.
@@ -262,19 +327,24 @@ impl TenancySection {
                 "replay_capacity",
                 self.replay_capacity,
                 global_replay,
-                global_replay / 2,
+                tenants_total(global_replay),
                 "the server's replay capacity",
             )?,
             audit_queue_max: share(
                 "audit_queue_max",
                 self.audit_queue_max,
                 global_queue,
-                (global_queue / 2).min(DEFAULT_TENANT_AUDIT_QUEUE),
+                DEFAULT_TENANT_AUDIT_QUEUE,
                 "[audit] append_queue_max",
             )?,
             max_live_leases: self.max_live_leases,
             max_pending_approvals: self.max_pending_approvals,
             max_policy_bytes: self.max_policy_bytes,
+            explicit: ExplicitShares {
+                max_in_flight: self.max_in_flight.is_some(),
+                replay_capacity: self.replay_capacity.is_some(),
+                audit_queue_max: self.audit_queue_max.is_some(),
+            },
         };
         for (key, v) in [
             ("max_live_leases", caps.max_live_leases),
@@ -624,7 +694,12 @@ mod tests {
         let mut platform = Config::default();
         let s = TenancySection::default();
         let caps = s.caps(&platform).unwrap();
-        assert_eq!(caps.max_in_flight, platform.limits.max_in_flight / 2);
+        // Unset, a share's value is its default's upper bound; the share in force is an even
+        // part of the tenants' total (`TenantCaps::in_force`).
+        assert_eq!(
+            caps.max_in_flight,
+            tenants_total(platform.limits.max_in_flight)
+        );
         assert_eq!(
             caps.rate_limit_max_keys,
             platform.limits.rate_limit_max_keys
@@ -632,9 +707,43 @@ mod tests {
         assert_eq!(caps.audit_queue_max, DEFAULT_TENANT_AUDIT_QUEUE);
         assert_eq!(
             caps.replay_capacity,
-            crate::replay::DEFAULT_REPLAY_CAPACITY as u64 / 2
+            tenants_total(crate::replay::DEFAULT_REPLAY_CAPACITY as u64)
         );
+        assert_eq!(caps.explicit, ExplicitShares::default());
         assert_eq!(caps.max_live_leases, None);
+        let totals = TenantTotals {
+            max_in_flight: 896,
+            replay_capacity: 87_500,
+            audit_queue_max: 896,
+        };
+        // One tenant: the whole total (the writer's at most 64); two: half each; three: a
+        // third each. So the tenants served can all hold their default shares at once.
+        for (n, in_flight, replay, audit) in [
+            (1, 896, 87_500, 64),
+            (2, 448, 43_750, 64),
+            (3, 298, 29_166, 64),
+            (20, 44, 4_375, 44),
+        ] {
+            let f = caps.in_force(&totals, n);
+            assert_eq!(
+                (f.max_in_flight, f.replay_capacity, f.audit_queue_max),
+                (in_flight, replay, audit),
+                "{n} tenants"
+            );
+            assert!(f.max_in_flight * n as u64 <= totals.max_in_flight);
+            assert!(f.replay_capacity * n as u64 <= totals.replay_capacity);
+            assert!(f.audit_queue_max * n as u64 <= totals.audit_queue_max);
+        }
+        // A share set by hand is kept as written, however many tenants are served.
+        let set = TenancySection {
+            max_in_flight: Some(600),
+            ..TenancySection::default()
+        }
+        .caps(&platform)
+        .unwrap();
+        assert!(set.explicit.max_in_flight && !set.explicit.replay_capacity);
+        assert_eq!(set.in_force(&totals, 3).max_in_flight, 600);
+        assert_eq!(set.in_force(&totals, 3).replay_capacity, 29_166);
         // A share may be at most what all tenants may use together: the whole less one eighth.
         assert_eq!(tenants_total(1024), 896);
         assert_eq!(tenants_total(8), 7);
@@ -717,7 +826,10 @@ mod tests {
         // With the global in-flight cap off, a tenant still gets a bound.
         platform.limits.max_in_flight = 0;
         let caps = TenancySection::default().caps(&platform).unwrap();
-        assert_eq!(caps.max_in_flight, super::super::MAX_LIMITS_COUNT / 2);
+        assert_eq!(
+            caps.max_in_flight,
+            tenants_total(super::super::MAX_LIMITS_COUNT)
+        );
         // A global cap of one cannot be shared.
         platform.limits.max_in_flight = 1;
         let e = TenancySection::default()

@@ -46,9 +46,16 @@
 //! tenant is; the per-peer table is one for the whole server.
 //!
 //! **Tenant shares** ([`Limits::serve_shares`]). The shares exist only for the tenants the
-//! registry serves (loaded and enabled), set from their caps at every change of the tenants,
-//! never made by a request: a request reaches a share only by the name of a served tenant, so
-//! a path names no share into being. A changed cap resizes the share in place ([`Permits`]):
+//! registry serves (loaded and enabled), set from their caps at every change of the tenants
+//! (a share left to its default is an even part of the tenants' total,
+//! `TenantCaps::in_force`): a request reaches a share only by the name of a served tenant, so
+//! a path names no share into being. A tenant served a moment before its share is set (between
+//! a reload's change and its call to set the shares) gets one of the default size, made under
+//! the same lock, never none. A share is taken from and dropped under one lock
+//! (`Limits::take_share`), so no place is ever taken from a share already dropped. The admin
+//! share is one eighth of the tenant's share, 4 to 16 ([`admin_share`]); the admin routes have
+//! no request deadline, so a long verify holds its place. A changed cap resizes the share in
+//! place ([`Permits`]):
 //! a smaller share forgets permits as they are given back, so the old and the new size never
 //! add up. A tenant removed or disabled is no longer served at once; its share is kept while
 //! a request still holds one of its permits, so serving it again at once gives it the same
@@ -177,7 +184,27 @@ pub(crate) struct TenantShare {
     served: std::sync::atomic::AtomicBool,
 }
 
+/// What [`Limits::take_share`] found for a request.
+enum ShareTake {
+    /// No share: the request takes the global cap only.
+    None,
+    /// A place of the tenant's share and one of the tenants' total, given back when dropped.
+    Held(Held, Held),
+    /// Refused: the tenant's share is in use, or (`true`) the tenants' total.
+    Refused(String, bool),
+}
+
 impl TenantShare {
+    /// A share of `max_in_flight` places for a tenant served before its caps were set.
+    fn sized(max_in_flight: usize, rate_keys: usize) -> Self {
+        Self {
+            in_flight: Arc::new(Permits::new(max_in_flight)),
+            admin: Arc::new(Permits::new(admin_share(max_in_flight as u64))),
+            rate_keys: std::sync::atomic::AtomicUsize::new(rate_keys),
+            served: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
     fn new(caps: &crate::config::TenantCaps) -> Self {
         Self {
             in_flight: Arc::new(Permits::new(to_usize(caps.max_in_flight))),
@@ -202,10 +229,10 @@ impl TenantShare {
     }
 }
 
-/// The share of a tenant's admin routes: one eighth of its in-flight share, at least 2 and at
-/// most 8.
+/// The share of a tenant's admin routes: one eighth of its in-flight share, at least 4 and at
+/// most 16. The admin routes have no request deadline, so a long verify holds its place.
 fn admin_share(max_in_flight: u64) -> usize {
-    to_usize(max_in_flight / 8).clamp(2, 8)
+    to_usize(max_in_flight / 8).clamp(4, 16)
 }
 
 /// Permits whose number can change while some are held (a tenant's share, the tenants'
@@ -252,16 +279,15 @@ impl Permits {
         size.0 = n;
     }
 
+    /// The number of permits now.
+    fn size_now(&self) -> usize {
+        self.lock().0
+    }
+
     /// The permits held now.
     fn in_use(&self) -> usize {
         let size = self.lock();
         (size.0 + size.1).saturating_sub(self.semaphore.available_permits())
-    }
-
-    /// The number of permits.
-    #[cfg(test)]
-    fn size(&self) -> usize {
-        self.lock().0
     }
 
     /// One permit, if one is free now.
@@ -493,20 +519,80 @@ impl Limits {
             .cloned()
     }
 
-    /// The tenant `path` is under and the permits of its in-flight share for that path (its
-    /// admin share for `/t/{tenant}/admin/*`, else its main share), when the path is under the
-    /// prefix of a served tenant (by the segment as sent: a name that is not a served
-    /// tenant's, encoded or not, names no share). `None` otherwise, and always with tenancy
-    /// off.
-    fn in_flight_share(&self, path: &str) -> Option<(String, Arc<Permits>)> {
-        let (segment, inner) = crate::tenancy::routes::split(path)?;
-        let share = self.share_of(segment)?;
-        let permits = if inner.starts_with("/admin/") {
-            Arc::clone(&share.admin)
-        } else {
-            Arc::clone(&share.in_flight)
+    /// The places a request on `path` takes before the global cap: with tenancy on, under a
+    /// served tenant's prefix (by the segment as sent: a name that is not a served tenant's,
+    /// encoded or not, names no share), a place of the tenant's share (its admin share for
+    /// `/t/{tenant}/admin/*`, else its main share), then one of the tenants' total.
+    ///
+    /// Found and taken under the lock [`serve_shares`](Self::serve_shares) drops shares
+    /// under, so a place is never taken from a share already dropped (a tenant served again
+    /// would then have two). A tenant served before its share was set (between a tenants
+    /// reload's swap and its call to `serve_shares`) gets one made here, of a default size
+    /// (an even part of the tenants' total), never no limit.
+    fn take_share(&self, path: &str) -> ShareTake {
+        let Some((segment, inner)) = crate::tenancy::routes::split(path) else {
+            return ShareTake::None;
         };
-        Some((segment.to_owned(), permits))
+        let mut shares = self
+            .shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let share = match shares.get(segment) {
+            Some(s) if s.served.load(Ordering::Acquire) => Arc::clone(s),
+            Some(_) => return ShareTake::None,
+            None => {
+                let served_now = self.served.get().is_some_and(|served| served(segment));
+                if !served_now {
+                    return ShareTake::None;
+                }
+                let others = shares
+                    .values()
+                    .filter(|s| s.served.load(Ordering::Acquire))
+                    .count();
+                let size = self.tenants_in_flight.size_now() / (others + 1);
+                let made = Arc::new(TenantShare::sized(size.max(1), self.rates.max_keys));
+                shares.insert(segment.to_owned(), Arc::clone(&made));
+                made
+            }
+        };
+        let permits = if inner.starts_with("/admin/") {
+            &share.admin
+        } else {
+            &share.in_flight
+        };
+        let Some(own) = permits.try_take() else {
+            return ShareTake::Refused(segment.to_owned(), false);
+        };
+        let Some(total) = self.tenants_in_flight.try_take() else {
+            return ShareTake::Refused(segment.to_owned(), true);
+        };
+        ShareTake::Held(own, total)
+    }
+
+    /// Tests: take places of `tenant`'s main share (and of the tenants' total) until one is
+    /// refused; the places stay held while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn take_all_of(&self, tenant: &str) -> Vec<(Held, Held)> {
+        let mut held = Vec::new();
+        while let ShareTake::Held(own, total) = self.take_share(&format!("/t/{tenant}/token")) {
+            held.push((own, total));
+        }
+        held
+    }
+
+    /// Tests: the size of `tenant`'s main share, and the share itself.
+    #[cfg(test)]
+    pub(crate) fn share_size(&self, tenant: &str) -> Option<(usize, Arc<TenantShare>)> {
+        let share = self.share_of(tenant)?;
+        Some((share.in_flight.size_now(), share))
+    }
+
+    /// Whether a request on `path` would take a place of a tenant's share: the share as
+    /// [`take_share`](Self::take_share) finds it, without taking or making one.
+    #[cfg(test)]
+    fn has_share(&self, path: &str) -> bool {
+        crate::tenancy::routes::split(path)
+            .is_some_and(|(segment, _)| self.share_of(segment).is_some())
     }
 
     /// The names of the served tenants that have a share.
@@ -975,29 +1061,25 @@ pub(crate) async fn shed(State(limits): State<Arc<Limits>>, req: Request, next: 
     // The tenant's share first (with tenancy on, under a served tenant's prefix), then the
     // tenants' total, so that a tenant at its share, or tenants at their total, take nothing
     // of the global cap.
-    let _share = match limits.in_flight_share(req.uri().path()) {
-        Some((tenant, share)) => {
-            let Some(own) = share.try_take() else {
-                limits.metrics.request_shed();
-                limits.metrics.tenant_request_shed(&tenant);
-                tracing::debug!(
-                    tenant,
-                    "request refused: the tenant's share of max_in_flight is running"
-                );
-                return overloaded(&req);
-            };
-            let Some(total) = limits.tenants_in_flight.try_take() else {
-                limits.metrics.request_shed();
-                limits.metrics.tenant_request_shed(&tenant);
+    let _share = match limits.take_share(req.uri().path()) {
+        ShareTake::None => None,
+        ShareTake::Held(own, total) => Some((own, total)),
+        ShareTake::Refused(tenant, total) => {
+            limits.metrics.request_shed();
+            limits.metrics.tenant_request_shed(&tenant);
+            if total {
                 tracing::debug!(
                     tenant,
                     "request refused: the tenants together hold what they may of max_in_flight"
                 );
-                return overloaded(&req);
-            };
-            Some((own, total))
+            } else {
+                tracing::debug!(
+                    tenant,
+                    "request refused: the tenant's share of max_in_flight is running"
+                );
+            }
+            return overloaded(&req);
         }
-        None => None,
     };
     let Some(permits) = &limits.in_flight else {
         return next.run(req).await;
@@ -1893,6 +1975,11 @@ mod tests {
             max_live_leases: None,
             max_pending_approvals: None,
             max_policy_bytes: 1 << 20,
+            explicit: crate::config::ExplicitShares {
+                max_in_flight: true,
+                replay_capacity: true,
+                audit_queue_max: true,
+            },
         }
     }
 
@@ -2001,12 +2088,12 @@ mod tests {
         }
         // Names that are not a served tenant's have no share (the global cap still holds).
         for path in ["/t/gamma/token", "/t/%61lpha/token"] {
-            assert!(limits.in_flight_share(path).is_none(), "{path}");
+            assert!(!limits.has_share(path), "{path}");
         }
         // Alpha is no longer served: it gives no permit, but its share is kept while held.
         limits.serve_shares(&[("beta".to_owned(), caps(2, 100))]);
         assert_eq!(limits.tenants_with_shares(), ["beta"]);
-        assert!(limits.in_flight_share("/t/alpha/token").is_none());
+        assert!(!limits.has_share("/t/alpha/token"));
         // Served again at once: the same share, still held by the requests before.
         limits.serve_shares(&[
             ("alpha".to_owned(), caps(2, 100)),
@@ -2081,16 +2168,13 @@ mod tests {
         let (limits, _) = limits(|l| l.max_in_flight = 64);
         limits.serve_shares(&[("alpha".to_owned(), caps(16, 100))]);
         let admin = Arc::clone(&limits.share_of("alpha").unwrap().admin);
-        assert_eq!(admin.size(), 2);
+        assert_eq!(admin.size_now(), 4);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let app = share_app(&limits, &gate);
-        let running = vec![
-            start(&app, "/t/alpha/admin/hold"),
-            start(&app, "/t/alpha/admin/hold"),
-        ];
+        let running: Vec<_> = (0..4).map(|_| start(&app, "/t/alpha/admin/hold")).collect();
         until(
             "alpha's admin share is in use",
-            || admin.in_use() == 2,
+            || admin.in_use() == 4,
             &running,
         )
         .await;
@@ -2102,13 +2186,37 @@ mod tests {
             send(&app, "GET", "/t/alpha/token").await.status(),
             StatusCode::OK
         );
-        gate.add_permits(2);
+        gate.add_permits(4);
         for r in running {
             assert_eq!(r.await.unwrap().status(), StatusCode::OK);
         }
-        assert_eq!(admin_share(16), 2);
-        assert_eq!(admin_share(512), 8);
-        assert_eq!(admin_share(1), 2);
+        assert_eq!(admin_share(16), 4);
+        assert_eq!(admin_share(64), 8);
+        assert_eq!(admin_share(512), 16);
+        assert_eq!(admin_share(1), 4);
+    }
+
+    /// A tenant served before its share was set (between a tenants reload's swap and its
+    /// call to `serve_shares`) takes a share of a default size and the tenants' total, never
+    /// the global cap alone; a name not served gets none.
+    #[test]
+    fn a_tenant_served_before_its_share_gets_a_default_one() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        l.watch_served(Arc::new(|name: &str| name == "alpha"));
+        assert!(!l.has_share("/t/alpha/token"));
+        let held = l.take_all_of("alpha");
+        // The tenants' total of 16 is 14, and alpha is the only tenant served.
+        assert_eq!(held.len(), 14);
+        assert_eq!(l.tenants_with_shares(), ["alpha"]);
+        assert!(l.take_all_of("beta").is_empty());
+        assert!(!l.has_share("/t/beta/token"));
+        drop(held);
+        // Its caps once set resize the same share.
+        let (_, made) = l.share_size("alpha").unwrap();
+        l.serve_shares(&[("alpha".to_owned(), caps(3, 10))]);
+        let (size, now) = l.share_size("alpha").unwrap();
+        assert!(Arc::ptr_eq(&made, &now));
+        assert_eq!(size, 3);
     }
 
     /// A smaller share takes effect without letting old and new add up: the permits held

@@ -26,6 +26,7 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("tenant_replay_refused_total", "counter"),
     ("tenant_audit_share_refused_total", "counter"),
     ("tenant_audit_share_held", "gauge"),
+    ("tenant_shares_oversubscribed", "gauge"),
     ("tenant_decisions_total", "counter"),
 ];
 

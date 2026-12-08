@@ -3427,7 +3427,7 @@ pub(crate) fn refuse_before_commit(
     refused: ApiError,
 ) -> ApiError {
     if let Some(key) = replay_key {
-        match state.replay.is_used(key, now) {
+        match state.replay.is_used(tenant, key, now) {
             Ok(true) => return AssertionError::Replayed.into(),
             Ok(false) => {}
             Err(r) => return r.into(),

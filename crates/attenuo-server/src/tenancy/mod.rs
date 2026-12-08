@@ -426,18 +426,39 @@ impl Changes {
 /// before they keep anything new for a tenant, and this runs after the tenants in force
 /// changed.
 pub(crate) fn forget_unserved(state: &crate::state::AppState) {
-    // One change at a time, each with the tenants in force when it holds the lock: the
-    // tenants in force only move forward, so whichever change runs last applies the newest
-    // of them, and an older one can never be applied after it.
-    let _one_at_a_time = state
+    // One call at a time, each reading the tenants in force only once it holds the lock.
+    // Every write of the tenants in force (a tenants reload, a tenant policy reload, the
+    // start, and a takeover's put-back, which puts an older set back) is followed by a call
+    // of this. So whichever call takes the lock last reads the tenants as they stand after
+    // every write before it, and a write after it is followed by a call that takes the lock
+    // later still: what is applied last is always the set written last, never one read before
+    // a later write.
+    let mut last_oversubscribed = state
         .shares_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let others = state.tenants().others();
+    #[cfg(test)]
+    if let Some(hook) = AFTER_READING_TENANTS.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     let served = |name: &str| serves(&others, name);
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
-    state.serve_tenant_shares(&others);
+    state.serve_tenant_shares(&others, &mut last_oversubscribed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_READING_TENANTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` in the next [`forget_unserved`] on this thread, right after it read the
+/// tenants in force.
+#[cfg(test)]
+pub(crate) fn after_reading_tenants(hook: Box<dyn FnOnce()>) {
+    AFTER_READING_TENANTS.with(|h| *h.borrow_mut() = Some(hook));
 }
 
 /// Whether `tenant` is the state its tenant is served from now: the default tenant always; any

@@ -57,6 +57,10 @@ fn kind_index(kind: LimitKind) -> usize {
 /// The `by` label values of the approval series, in index order.
 const APPROVER_KINDS: [&str; 2] = ["user", "operator"];
 
+/// The pools the tenants share, as the `pool` label of `tenant_shares_oversubscribed` names
+/// them.
+pub(crate) const SHARE_POOLS: [&str; 3] = ["max_in_flight", "replay_capacity", "audit_queue_max"];
+
 fn approver_index(by: &str) -> Option<usize> {
     APPROVER_KINDS.iter().position(|k| *k == by)
 }
@@ -337,6 +341,9 @@ pub struct Metrics {
     /// With tenancy on, the series of each tenant served now, other than the default, by name
     /// ([`Metrics::serve_tenants`]); `None` with tenancy off, when no tenant series is written.
     tenants: Mutex<Option<BTreeMap<String, Arc<TenantCounters>>>>,
+    /// 1 while the shares of the tenants served add up to more than the tenants' total of a
+    /// pool, by [`SHARE_POOLS`] index.
+    shares_oversubscribed: [AtomicU64; SHARE_POOLS.len()],
     /// `tools/list` entries the list screen hid (ADR-0011), by [`LIST_HIDE_REASONS`] index.
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
@@ -472,6 +479,7 @@ impl Default for Metrics {
             stream_end_suppressed: Default::default(),
             lease_refusal_suppressed: Mutex::default(),
             tenants: Mutex::new(None),
+            shares_oversubscribed: Default::default(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
@@ -723,6 +731,14 @@ impl Metrics {
             .cloned()
     }
 
+    /// Whether the shares of the tenants served add up to more than the tenants' total of
+    /// the pool `SHARE_POOLS[pool]`.
+    pub(crate) fn set_shares_oversubscribed(&self, pool: usize, over: bool) {
+        if let Some(g) = self.shares_oversubscribed.get(pool) {
+            g.store(u64::from(over), Ordering::Relaxed);
+        }
+    }
+
     /// Count one request of the served tenant `tenant` refused by its in-flight share.
     pub(crate) fn tenant_request_shed(&self, tenant: &str) {
         if let Some(c) = self.tenant(tenant) {
@@ -775,6 +791,19 @@ impl Metrics {
         let line = |out: &mut String, name: &str, labels: String, v: u64| {
             let _ = writeln!(out, "{PREFIX}_{name}{{{labels}}} {v}");
         };
+        header_lines(
+            out,
+            "tenant_shares_oversubscribed",
+            "1 while the shares of the tenants served add up to more than what all tenants may use together of a pool (max_in_flight, replay_capacity, audit_queue_max), 0 otherwise. Only shares set by hand can do so.",
+            "gauge",
+        );
+        for (pool, g) in SHARE_POOLS.iter().zip(&self.shares_oversubscribed) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_tenant_shares_oversubscribed{{pool=\"{pool}\"}} {}",
+                g.load(Ordering::Relaxed)
+            );
+        }
         header_lines(
             out,
             "tenant_requests_shed_total",

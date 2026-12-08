@@ -53,7 +53,9 @@ pub struct AppState {
     pub(crate) append_queue_max: usize,
     /// Held by each change of the tenants' shares ([`AppState::serve_tenant_shares`]), so
     /// that two changes never interleave and the last one applies the tenants in force last.
-    pub(crate) shares_lock: std::sync::Mutex<()>,
+    /// It holds whether each pool's shares were over its tenants' total at the last change
+    /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
+    pub(crate) shares_lock: std::sync::Mutex<[bool; 3]>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -704,7 +706,7 @@ impl AppState {
             ),
             append_timeout: config.audit.append_limits()?.1,
             append_queue_max: config.audit.append_limits()?.0,
-            shares_lock: std::sync::Mutex::new(()),
+            shares_lock: std::sync::Mutex::new([false; 3]),
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -751,6 +753,7 @@ impl AppState {
         // (`crate::tenancy::forget_unserved`).
         let served = state.tenants.served_check();
         state.limits.watch_served(Arc::clone(&served));
+        state.replay.watch_served(Arc::clone(&served));
         state.dpop.watch_served(served);
         // With tenancy on, the platform's policy and the tenants, before the state serves
         // (plan PR 9, [`AppState::install_tenancy`]): the only start with tenancy on goes
@@ -1019,8 +1022,12 @@ impl AppState {
     /// force, never by a request, so a share exists only for a tenant the registry serves, and
     /// only from [`crate::tenancy::forget_unserved`], under [`AppState::shares_lock`], with
     /// the tenants in force read under that lock.
-    pub(crate) fn serve_tenant_shares(&self, others: &crate::tenancy::Tenants) {
-        let served: Vec<(TenantId, crate::config::TenantCaps)> = others
+    pub(crate) fn serve_tenant_shares(
+        &self,
+        others: &crate::tenancy::Tenants,
+        oversubscribed: &mut [bool; 3],
+    ) {
+        let configured: Vec<(TenantId, crate::config::TenantCaps)> = others
             .entries
             .iter()
             .filter_map(|(name, e)| {
@@ -1030,6 +1037,18 @@ impl AppState {
             })
             .collect();
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let totals = crate::config::TenantTotals {
+            max_in_flight: self.limits.tenants_in_flight_total() as u64,
+            replay_capacity: self.replay.tenants_total() as u64,
+            audit_queue_max: crate::config::tenants_total(self.append_queue_max as u64),
+        };
+        // A share left to its default is an even part of each total, so the tenants served
+        // can all hold their default shares at once; one set by hand is kept as written.
+        let n = configured.len();
+        let served: Vec<(TenantId, crate::config::TenantCaps)> = configured
+            .iter()
+            .map(|(id, caps)| (id.clone(), caps.in_force(&totals, n)))
+            .collect();
         let named: Vec<(String, crate::config::TenantCaps)> = served
             .iter()
             .map(|(id, caps)| (id.as_str().to_owned(), *caps))
@@ -1041,39 +1060,34 @@ impl AppState {
             .collect();
         self.replay.serve_shares(&replay, self.now());
         let writer = self.audit.chain_shares();
-        let writer_total = to_usize(crate::config::tenants_total(self.append_queue_max as u64));
-        writer.set_tenants_total(writer_total);
+        writer.set_tenants_total(to_usize(totals.audit_queue_max));
+        // A tenant served before its share is set (the next change) gets this one.
+        writer.set_default_cap(to_usize(
+            (totals.audit_queue_max / (n as u64 + 1))
+                .clamp(1, crate::config::DEFAULT_TENANT_AUDIT_QUEUE),
+        ));
         writer.retain(&|t| served.iter().any(|(id, _)| id == t));
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
         }
-        // Each share is at most what the tenants may hold together, but their sum may be
-        // more: the tenants then still leave the reserve to the default tenant and the
-        // platform, but one tenant at its share can leave another less than its own.
+        // Shares set by hand may add up to more than a total: the tenants then still leave
+        // the reserve to the default tenant and the platform, but one tenant at its share can
+        // leave another less than its own. Said once when that starts and once when it ends.
         let sum = |f: fn(&crate::config::TenantCaps) -> u64| -> u64 {
             served
                 .iter()
                 .map(|(_, c)| f(c))
                 .fold(0u64, u64::saturating_add)
         };
-        for (pool, shares, together) in [
-            (
-                "max_in_flight",
-                sum(|c| c.max_in_flight),
-                self.limits.tenants_in_flight_total() as u64,
-            ),
-            (
-                "replay_capacity",
-                sum(|c| c.replay_capacity),
-                self.replay.tenants_total() as u64,
-            ),
-            (
-                "audit_queue_max",
-                sum(|c| c.audit_queue_max),
-                writer_total as u64,
-            ),
-        ] {
-            if shares > together {
+        let pools = [
+            (sum(|c| c.max_in_flight), totals.max_in_flight),
+            (sum(|c| c.replay_capacity), totals.replay_capacity),
+            (sum(|c| c.audit_queue_max), totals.audit_queue_max),
+        ];
+        for (i, (shares, together)) in pools.into_iter().enumerate() {
+            let pool = crate::metrics::SHARE_POOLS[i];
+            let over = shares > together;
+            if over && !oversubscribed[i] {
                 tracing::warn!(
                     pool,
                     shares,
@@ -1081,9 +1095,20 @@ impl AppState {
                     tenants = served.len(),
                     "the served tenants' shares add up to more than the tenants may hold \
                      together: the default tenant and the platform keep their reserve, but \
-                     tenants at their shares can still crowd each other"
+                     tenants at their shares can now crowd each other"
+                );
+            } else if !over && oversubscribed[i] {
+                tracing::info!(
+                    pool,
+                    shares,
+                    together,
+                    tenants = served.len(),
+                    "the served tenants' shares fit within what the tenants may hold together \
+                     again"
                 );
             }
+            oversubscribed[i] = over;
+            self.metrics.set_shares_oversubscribed(i, over);
         }
         let series: Vec<(String, Option<Arc<attenuo_audit::ChainShare>>)> = served
             .iter()
