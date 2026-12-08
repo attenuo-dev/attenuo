@@ -1,6 +1,6 @@
 # attenuo docs
 
-This folder is an Obsidian vault (open it with "Open folder as vault") and the project's public-safe knowledge base.
+This folder is an Obsidian vault (open it with "Open folder as vault") and the project's public-safe knowledge base. The project's website, with the waitlist for release news, is [attenuo.dev](https://attenuo.dev).
 
 - [guides/](guides/): getting started, deploying, integrating MCP clients, identity providers, and [writing and testing policies](guides/writing-policies.md)
 - [faq.md](faq.md): the questions people ask first
