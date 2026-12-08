@@ -154,7 +154,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `ServerStore` also needs `ConsoleSessionStore` (console sign-ins and sessions); the `testing` feature of `attenuo-server` and `admin_ui::router_with_oidc_for_tests` are gone.
 - Admin scopes: `AdminOperator::scope` and `tenant` (set them to `None`), `AdminIdentity::scope` and `AdminIdentity::credential` (set it to `None`), `ROUTE_ROLES` entries with a fourth member (`ScopeKind`), `TenantSpec::operators` and `TenantState::policies_shown`.
 - `Outcome::policy_source` and `DecisionRecord::policy_source` (`Option<String>`, set it to `None`) and `LintOptions::platform_ids_reserved` (`bool`, set it to `false`, or keep `..Default::default()`).
-- `AppState::replay`: `use_once` and `use_all_once` take the tenant first (`TenantId::default_tenant()` with tenancy off).
+- `AppState::replay`: `use_once`, `use_all_once` and `is_used` take the tenant first (`TenantId::default_tenant()` with tenancy off).
 - `AuditChainsIn::chain_shares` (required): the store's `ChainShares`, each tenant's share of the audit writer. A store you implement holds one (`ChainShares::default()`) and calls `ChainShares::hold` in `chain_append` before the append waits for anything, keeping the `ShareHold` it returns until the append is done.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
