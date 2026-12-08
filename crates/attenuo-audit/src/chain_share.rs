@@ -290,6 +290,10 @@ impl ChainShares {
                 made
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_HOLD.with(std::cell::Cell::take) {
+            hook(self);
+        }
         // The tenant's own place first, so that a tenant at its share takes nothing of the
         // total; then the total, giving the own place back when that is full.
         if !share.places.try_take() {
@@ -460,11 +464,46 @@ impl Drop for TurnHold<'_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Tests: run once on this thread between looking up a share and taking its place.
+    static BEFORE_HOLD: std::cell::Cell<Option<fn(&ChainShares)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn t(name: &str) -> TenantId {
         TenantId::parse(name).unwrap()
+    }
+
+    /// A share is taken under the lock `retain` drops shares under: a `retain` that would
+    /// drop it (idle, no longer kept) waits until the place is taken, and then keeps it, so no
+    /// place is ever held in a share no longer counted.
+    #[test]
+    fn a_share_is_held_under_the_lock_it_is_dropped_under() {
+        let shares = ChainShares::default();
+        let a = t("alpha");
+        shares.set(&a, 2);
+        // The drop runs between looking up the share and taking it whenever the lock is free
+        // there; it never is.
+        BEFORE_HOLD.with(|h| {
+            h.set(Some(|s: &ChainShares| {
+                let free = s.by_tenant.try_lock().is_ok();
+                if free {
+                    s.retain(&|_| false);
+                }
+            }));
+        });
+        let one = shares.hold(&ChainRef::of(&a), false).unwrap().unwrap();
+        shares.retain(&|_| false);
+        assert!(
+            shares.get(&a).is_some_and(|s| Arc::ptr_eq(&s, &one.share)),
+            "kept, no longer served, while its place is held"
+        );
+        drop(one);
+        shares.retain(&|_| false);
+        assert!(shares.get(&a).is_none());
     }
 
     #[test]
