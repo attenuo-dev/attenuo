@@ -28,12 +28,14 @@
 //! caller can cause uses them. Only the writer's own bounds and the in-flight caps of the admin
 //! routes that send them hold them back.
 //!
-//! On Postgres an append then takes its chain's turn (`ChainTurns`: one append of a chain at a
-//! time, the others waiting in order up to the store's lock timeout, holding no connection),
-//! then a place among the tenant's connections (`postgres::TenantConns`, waited for up to 250
-//! ms), then a connection. So a chain's flood holds one connection, waiting on its head row,
-//! and that wait is bounded by the lock timeout too; past it the append answers
-//! [`AuditError::Overloaded`] ([`CHAIN_BUSY`]). A tenant's chain with no share yet, once the
+//!On Postgres an append, and a change unit of a tenant (an issuance, a renewal, an
+//! approval: from its first write to its commit), takes its chain's turn first (`ChainTurns`:
+//! one at a time per chain, the others waiting in order up to the store's lock timeout,
+//! holding no connection), then a place among the tenant's connections
+//! (`postgres::TenantConns`, waited for up to 250 ms), then a connection. So the appends and
+//! units of one chain hold one connection at a time, which waits on the chain's head row at
+//! most the lock timeout; past it the call answers [`AuditError::Overloaded`]
+//! ([`CHAIN_BUSY`]). A tenant's chain with no share yet, once the
 //! server set a default cap ([`ChainShares::set_default_cap`]), gets a share of that cap made
 //! under the lock shares are dropped under, never no limit.
 //!
@@ -70,6 +72,94 @@ pub fn is_tenant_share(reason: &str) -> bool {
     reason == SHARE_FULL || reason == CONNECTIONS_FULL || reason == CHAIN_BUSY
 }
 
+/// A kind of background work on tenant chains that has one store connection of its own
+/// (Postgres), outside every tenant's bound: the checkpoint signer with the drain of pending
+/// records (the store's own threads), and the record of what the audit sink delivered.
+///
+/// The kind belongs to the thread doing the work, not to the store method it calls: a call
+/// made for a tenant's request takes that tenant's place, whatever it calls. The server marks
+/// its background threads with [`BackgroundJob::run`]; the store marks its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackgroundJob {
+    /// The checkpoint signer and the drain of pending records.
+    Signer,
+    /// The record of a delivery to the audit sink, and of an anchor it shipped.
+    Delivery,
+}
+
+thread_local! {
+    static JOB: std::cell::Cell<Option<BackgroundJob>> = const { std::cell::Cell::new(None) };
+}
+
+impl BackgroundJob {
+    /// Every kind, in the order of [`JobConnections`].
+    pub const ALL: [Self; 2] = [Self::Signer, Self::Delivery];
+
+    /// The kind's name, as the `job` label of a metric names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Signer => "signer",
+            Self::Delivery => "delivery",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Signer => 0,
+            Self::Delivery => 1,
+        }
+    }
+
+    /// Run `f` on this thread as this kind of background work: its store calls for a tenant
+    /// take the kind's connection, not the tenant's place. The kind before comes back after,
+    /// also when `f` unwinds.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        struct Back(Option<BackgroundJob>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                JOB.with(|j| j.set(self.0));
+            }
+        }
+        let _back = Back(JOB.with(|j| j.replace(Some(self))));
+        f()
+    }
+
+    /// The kind this thread runs as ([`BackgroundJob::run`]), if any.
+    pub fn current() -> Option<Self> {
+        JOB.with(std::cell::Cell::get)
+    }
+}
+
+/// How often background work waited for its connection, and was refused one after waiting
+/// (Postgres), by kind ([`BackgroundJob`]).
+#[derive(Debug, Default)]
+pub struct JobConnections {
+    waits: [AtomicU64; 2],
+    refusals: [AtomicU64; 2],
+}
+
+impl JobConnections {
+    /// The times `job` found no connection free at once and waited.
+    pub fn waits(&self, job: BackgroundJob) -> u64 {
+        self.waits[job.index()].load(Ordering::Relaxed)
+    }
+
+    /// The times `job` waited and was refused ([`AuditError::Overloaded`]).
+    pub fn refusals(&self, job: BackgroundJob) -> u64 {
+        self.refusals[job.index()].load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn waited(&self, job: BackgroundJob) {
+        self.waits[job.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn refused(&self, job: BackgroundJob) {
+        self.refusals[job.index()].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The shares of the chains of the tenants other than the default (see the module docs).
 #[derive(Debug)]
 pub struct ChainShares {
@@ -79,6 +169,8 @@ pub struct ChainShares {
     /// The cap a tenant's chain gets when it has no share yet ([`ChainShares::set_default_cap`]);
     /// `usize::MAX`: none, such a chain is not limited.
     default_cap: AtomicUsize,
+    /// The waits and refusals of background work for its connections (Postgres).
+    jobs: Arc<JobConnections>,
 }
 
 impl Default for ChainShares {
@@ -87,6 +179,7 @@ impl Default for ChainShares {
             by_tenant: Mutex::new(BTreeMap::new()),
             total: Arc::new(Places::new(usize::MAX)),
             default_cap: AtomicUsize::new(usize::MAX),
+            jobs: Arc::default(),
         }
     }
 }
@@ -219,6 +312,17 @@ impl ChainShares {
     /// until [`set`](Self::set), and it takes a place of the tenants' total like any other.
     pub fn set_default_cap(&self, cap: usize) {
         self.default_cap.store(cap.max(1), Ordering::Release);
+    }
+
+    /// How often background work waited for its connection, and was refused one (Postgres;
+    /// always zero on SQLite and in memory).
+    pub fn job_connections(&self) -> &JobConnections {
+        &self.jobs
+    }
+
+    /// [`job_connections`](Self::job_connections), shared.
+    pub fn job_connections_shared(&self) -> Arc<JobConnections> {
+        Arc::clone(&self.jobs)
     }
 
     /// The cap of all tenants' chains together.
@@ -419,6 +523,12 @@ impl ChainTurns {
     #[cfg(test)]
     pub(crate) fn chains(&self) -> usize {
         self.lock().len()
+    }
+
+    /// Tests: how many wait for the turn of `chain` now.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn waiting(&self, chain: &str) -> usize {
+        self.lock().get(chain).map_or(0, |t| t.lock().queue.len())
     }
 }
 

@@ -169,7 +169,6 @@ impl PgTenantRetention<'_> {
     /// As the default chain's plan, in one fenced snapshot of the tenant, over checkpoints of
     /// the chain that verify only.
     fn plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError> {
-        let _job = super::Job::Prune.enter();
         let inner = &self.audit.inner;
         // The chain's own trust (plan PR 7).
         let keys = &*inner.trust_of(&self.tenant);
@@ -322,7 +321,6 @@ impl PgTenantRetention<'_> {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        let _job = super::Job::Prune.enter();
         let audit = self.audit;
         let inner = &audit.inner;
         let chain = &self.chain;
@@ -468,7 +466,6 @@ impl AuditRetention for PgTenantRetention<'_> {
     /// The newest anchor of the chain this handle trusts: one nobody signed, or a version 1
     /// one, is passed over.
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
-        let _job = super::Job::Prune.enter();
         let inner = &self.audit.inner;
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
             trust::tenant_trusted_anchor(tx, &inner.trust_of(&self.tenant), &self.chain)
@@ -476,7 +473,6 @@ impl AuditRetention for PgTenantRetention<'_> {
     }
 
     fn anchors_before(&self, before: u64, n: usize) -> Result<Vec<StoredAnchor>, AuditError> {
-        let _job = super::Job::Prune.enter();
         if n == 0 {
             return Ok(Vec::new());
         }
@@ -495,7 +491,6 @@ impl AuditRetention for PgTenantRetention<'_> {
     /// The trusted ones only; with a delivery sink, one a verified delivery row of the chain
     /// names left the host already and is not listed.
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
-        let _job = super::Job::Prune.enter();
         let inner = &self.audit.inner;
         let sink = inner.delivery_sink.as_deref();
         let chain_trust = inner.trust_of(&self.tenant);
@@ -517,7 +512,6 @@ impl AuditRetention for PgTenantRetention<'_> {
 
     /// As the prune login when one is set: only the prune role may mark an anchor shipped.
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
-        let _job = super::Job::Prune.enter();
         let inner = &self.audit.inner;
         let through = super::big(through_seq, "seq")?;
         let at = fmt_utc(at);
@@ -649,7 +643,6 @@ impl AuditRetention for PgTenantRetention<'_> {
     }
 
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
-        let _job = super::Job::Prune.enter();
         let inner = &self.audit.inner;
         let store = inner.prune.as_ref().unwrap_or(&inner.store);
         let chain = &self.chain;

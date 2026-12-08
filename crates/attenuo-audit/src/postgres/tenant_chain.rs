@@ -344,26 +344,31 @@ impl Inner {
     ) -> Committed {
         let inner = self;
         let chain_trust = inner.trust_of(tenant);
+        let store = &inner.store;
+        // The chain's turn first (as a change unit takes it), then the prune gate, then the
+        // tenant's place among the store's connections (`TenantConns`), then a connection:
+        // one append or unit of a chain at a time holds a place and a connection and waits on
+        // the chain's head; the others wait for the turn holding none of them, at most the
+        // store's lock timeout. A slack batch (a revocation, a narrowing reload) takes no turn
+        // and no place, as it takes no share of the writer: it waits for a connection like
+        // any platform call.
+        let turn = if slack {
+            None
+        } else {
+            match inner.turns.take(tenant.as_str(), store.lock_timeout()) {
+                Ok(t) => Some(t),
+                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
+            }
+        };
         let _gate = inner
             .gate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store = &inner.store;
-        // The chain's turn first, then the tenant's place among the store's connections
-        // (`TenantConns`): one append of a chain at a time holds a place and a connection and
-        // waits on the chain's head; the others wait for the turn holding neither, at most
-        // the store's lock timeout. A slack batch (a revocation, a narrowing reload) takes
-        // neither, as it takes no share of the writer: it waits for a connection like any
-        // platform call.
         let (_turn, slot) = if slack {
             (None, None)
         } else {
-            let turn = match inner.turns.take(tenant.as_str(), store.lock_timeout()) {
-                Ok(t) => t,
-                Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
-            };
             match store.tenant_slot(crate::postgres::Scope::Tenant(tenant)) {
-                Ok(s) => (Some(turn), s),
+                Ok(s) => (turn, s),
                 Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
             }
         };
@@ -385,13 +390,14 @@ impl Inner {
         let mut records = Some(records);
         let body =
             (|| -> Result<(super::pending::Drained, chain_engine::Appended), CommitFailure> {
-                // A lock not granted in time (the chain's head, held by a unit of the same
-                // tenant or another node) is the chain being busy: `Overloaded`, a 503.
                 let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
-                    CommitFailure::NotCommitted(
-                        super::busy_if_lock_timeout(e),
-                        r.take().unwrap_or_default(),
-                    )
+                    CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
+                };
+                // The lock of the chain's head not granted in time (held by another node, or
+                // by a slack batch) is the chain being busy: `Overloaded`, a 503. Any other
+                // lock timeout (the fence's epoch row, during a takeover) stays a store fault.
+                let busy = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                    not(super::busy_if_lock_timeout(e), r)
                 };
                 store
                     .fence(&mut tx, true)
@@ -405,7 +411,7 @@ impl Inner {
                         &mut records,
                     ));
                 };
-                let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
+                let head = ctx.head_link().map_err(|e| busy(e, &mut records))?;
                 inner
                     .signer
                     .check_head_chain(tenant, (head.0, &head.1))

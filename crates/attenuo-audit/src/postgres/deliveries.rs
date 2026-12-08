@@ -463,7 +463,6 @@ impl PostgresAudit {
         seq: u64,
         digest: &str,
     ) -> Result<bool, AuditError> {
-        let _job = super::Job::Delivery.enter();
         let Some(tenant) = chain.tenant() else {
             return self.record_delivery(kind, seq, digest);
         };

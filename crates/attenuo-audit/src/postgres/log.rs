@@ -394,9 +394,11 @@ impl PostgresAudit {
     /// As [`PostgresLeaseStore::open`], and [`AuditError::Storage`] for a record format this
     /// build cannot read.
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
-        let store = PostgresLeaseStore::open(config, fence)?;
+        let mut store = PostgresLeaseStore::open(config, fence)?;
         let meta = store.read(format_meta)?;
         format_verdict(&meta)?;
+        let shares = crate::chain_share::ChainShares::default();
+        store.share_job_connections(shares.job_connections_shared());
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -412,7 +414,7 @@ impl PostgresAudit {
                 committed: Condvar::new(),
                 walk: super::retention::AgeWalk::default(),
                 delivery_sink: None,
-                shares: crate::chain_share::ChainShares::default(),
+                shares,
                 turns: crate::chain_share::ChainTurns::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
@@ -957,6 +959,13 @@ impl PostgresAudit {
             .on_pending_insert
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: how many appends and change units of `tenant`'s chain wait for its turn now.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn chain_turn_waiters(&self, tenant: &attenuo_core::TenantId) -> usize {
+        self.inner.turns.waiting(tenant.as_str())
     }
 
     /// Tests: the lease store this log writes through (same schema, same pool).
