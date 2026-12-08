@@ -344,6 +344,9 @@ pub struct Metrics {
     /// 1 while the shares of the tenants served add up to more than the tenants' total of a
     /// pool, by [`SHARE_POOLS`] index.
     shares_oversubscribed: [AtomicU64; SHARE_POOLS.len()],
+    /// The waits and refusals of background work for its store connections (Postgres), from
+    /// the audit store ([`Metrics::watch_job_connections`]).
+    job_connections: std::sync::OnceLock<Arc<attenuo_audit::JobConnections>>,
     /// `tools/list` entries the list screen hid (ADR-0011), by [`LIST_HIDE_REASONS`] index.
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
@@ -480,6 +483,7 @@ impl Default for Metrics {
             lease_refusal_suppressed: Mutex::default(),
             tenants: Mutex::new(None),
             shares_oversubscribed: Default::default(),
+            job_connections: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
@@ -739,6 +743,11 @@ impl Metrics {
         }
     }
 
+    /// Report the waits and refusals of background work for its connections from `jobs`.
+    pub(crate) fn watch_job_connections(&self, jobs: Arc<attenuo_audit::JobConnections>) {
+        let _ = self.job_connections.set(jobs);
+    }
+
     /// Count one request of the served tenant `tenant` refused by its in-flight share.
     pub(crate) fn tenant_request_shed(&self, tenant: &str) {
         if let Some(c) = self.tenant(tenant) {
@@ -803,6 +812,25 @@ impl Metrics {
                 "{PREFIX}_tenant_shares_oversubscribed{{pool=\"{pool}\"}} {}",
                 g.load(Ordering::Relaxed)
             );
+        }
+        let jobs = self.job_connections.get();
+        for (name, help, read) in [
+            (
+                "tenant_job_connection_waits_total",
+                "Times background work on tenant chains (job: signer, delivery) found no store connection of its kind free at once and waited for one (Postgres). Rising: the jobs fall behind the tenants' calls.",
+                attenuo_audit::JobConnections::waits as fn(&attenuo_audit::JobConnections, attenuo_audit::BackgroundJob) -> u64,
+            ),
+            (
+                "tenant_job_connection_refusals_total",
+                "Times background work on tenant chains (job: signer, delivery) waited the checkout timeout for its store connection and was refused (Postgres); the work runs again at its next pass.",
+                attenuo_audit::JobConnections::refusals,
+            ),
+        ] {
+            header_lines(out, name, help, "counter");
+            for job in attenuo_audit::BackgroundJob::ALL {
+                let v = jobs.map_or(0, |j| read(j, job));
+                let _ = writeln!(out, "{PREFIX}_{name}{{job=\"{}\"}} {v}", job.name());
+            }
         }
         header_lines(
             out,

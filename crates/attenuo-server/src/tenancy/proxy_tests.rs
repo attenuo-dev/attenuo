@@ -2252,6 +2252,8 @@ async fn default_shares_divide_the_tenants_total_evenly() {
     };
     put(fewer);
     let n = first.len();
+    // A tenant served before its share is set gets the default share for one more tenant.
+    assert_eq!(state.limits.default_share(), total / (n + 1));
     let mut held = Vec::new();
     let mut before = Vec::new();
     for name in &first {
@@ -2362,4 +2364,20 @@ async fn over_subscribed_shares_are_said_once_when_they_start_and_end() {
     assert!(gauge.ends_with(" 0"), "{gauge}");
     let (text, _) = put(&all);
     assert_eq!((said(&text, MORE), said(&text, FIT)), (0, 0), "{text}");
+}
+
+/// The share a tenant served before its own share is set gets is worked out as every default
+/// share is: a platform value set by hand is kept, never replaced by an even part of the
+/// total.
+#[tokio::test]
+async fn a_late_tenants_default_share_keeps_a_value_set_by_hand() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.max_in_flight = 1024;
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(1);
+    f.config.tenancy.as_mut().unwrap().replay_capacity = Some(2);
+    let (_app, state) = f.server();
+    assert_eq!(state.limits.default_share(), 1);
+    assert_eq!(state.replay.default_share(), 2);
 }

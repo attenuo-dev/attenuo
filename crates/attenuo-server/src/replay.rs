@@ -124,6 +124,9 @@ pub struct ReplayCache {
     /// Whether a tenant is served now ([`ReplayCache::watch_served`]): a served tenant whose
     /// share is not set yet gets one of a default size. Unset, none is made.
     served: std::sync::OnceLock<crate::tenant::ServedCheck>,
+    /// The cap of the share a served tenant with none gets ([`ReplayCache::set_default_share`]);
+    /// 0 until the platform sets it.
+    default_share: std::sync::atomic::AtomicUsize,
 }
 
 /// One tenant's share of the markers.
@@ -194,6 +197,12 @@ impl Drop for Taken<'_> {
     }
 }
 
+/// Whether `e` is a tenant's share of the store refusing a call (a flood of that tenant),
+/// not a fault of the store.
+fn is_share_refusal(e: &attenuo_audit::AuditError) -> bool {
+    matches!(e, attenuo_audit::AuditError::Overloaded(why) if attenuo_audit::is_tenant_share(why))
+}
+
 impl ReplayCache {
     pub fn new(store: Arc<dyn ReplayStore>, capacity: usize) -> Self {
         let capacity = capacity.max(1);
@@ -205,7 +214,18 @@ impl ReplayCache {
             shares: Mutex::new(BTreeMap::new()),
             metrics: None,
             served: std::sync::OnceLock::new(),
+            default_share: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Set the cap of the share a tenant served before its own share is set gets: the default
+    /// share in force for one more tenant than those served now
+    /// ([`crate::config::TenantCaps::in_force`]).
+    pub(crate) fn set_default_share(&self, cap: u64) {
+        self.default_share.store(
+            usize::try_from(cap).unwrap_or(usize::MAX).max(1),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Ask `served` whether a tenant is served, so one served before its share was set (a
@@ -213,6 +233,13 @@ impl ReplayCache {
     /// share, never to none. Set once, when the server's state is made.
     pub(crate) fn watch_served(&self, served: crate::tenant::ServedCheck) {
         let _ = self.served.set(served);
+    }
+
+    /// Tests: the cap of the share a tenant served before its own share is set gets.
+    #[cfg(test)]
+    pub(crate) fn default_share(&self) -> usize {
+        self.default_share
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Count the refusals for a tenant's share in `metrics`.
@@ -275,17 +302,32 @@ impl ReplayCache {
         }
         let mut shares = self.lock_shares();
         Self::drop_spent(&mut shares, now);
-        if !shares.contains_key(tenant.as_str())
-            && self
-                .served
+        let served_now = || {
+            self.served
                 .get()
                 .is_some_and(|served| served(tenant.as_str()))
-        {
-            let others = shares.values().filter(|s| s.served).count();
-            shares.insert(
-                tenant.as_str().to_owned(),
-                Share::new(self.tenants_total / (others + 1)),
-            );
+        };
+        match shares.get_mut(tenant.as_str()) {
+            // A tenant removed while requests still ran and served again before its share is
+            // set: the share kept, with its count and its cap, is its share again.
+            Some(share) if !share.served && served_now() => share.served = true,
+            Some(_) => {}
+            None if served_now() => {
+                let cap = match self
+                    .default_share
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    0 => {
+                        let others = shares.values().filter(|s| s.served).count();
+                        let total = self.tenants_total as u64;
+                        usize::try_from(crate::config::share_part(false, total, total, others + 1))
+                            .unwrap_or(usize::MAX)
+                    }
+                    cap => cap,
+                };
+                shares.insert(tenant.as_str().to_owned(), Share::new(cap));
+            }
+            None => {}
         }
         if !shares.get(tenant.as_str()).is_some_and(|s| s.served) {
             // A tenant no longer served (a request still in flight when a reload removed or
@@ -422,6 +464,16 @@ impl ReplayCache {
                 );
                 Err(ReplayRefusal::Full)
             }
+            Err(e) if is_share_refusal(&e) => {
+                // A tenant at its share of the store's connections: counted, and logged at the
+                // level of the other share refusals, so a flood does not fill the error log.
+                tracing::debug!(
+                    tenant = %tenant,
+                    error = %e,
+                    "single-use credential refused: the tenant's share of the store is in use"
+                );
+                Err(ReplayRefusal::Unavailable)
+            }
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -447,7 +499,16 @@ impl ReplayCache {
         self.store
             .is_used_for(tenant, key, now.unix_timestamp())
             .map_err(|e| {
-                tracing::error!(error = %e, "could not read the single-use credential markers");
+                if is_share_refusal(&e) {
+                    tracing::debug!(
+                        tenant = %tenant,
+                        error = %e,
+                        "single-use credential markers not read: the tenant's share of the \
+                         store is in use"
+                    );
+                } else {
+                    tracing::error!(error = %e, "could not read the single-use credential markers");
+                }
                 ReplayRefusal::Unavailable
             })
     }
@@ -700,6 +761,38 @@ mod tests {
             assert_eq!(c.share_held("alpha", at(1_000)), Some(14));
             c.use_once(&b, "b", 1_100, at(1_000)).unwrap();
             assert_eq!(c.share_held("beta", at(1_000)), None);
+        }
+    }
+
+    /// A tenant removed while its markers still count, and served again before its share is
+    /// set, is held to the share it kept (its count and its cap), not left to the store's
+    /// capacity alone; a tenant with no share gets the default the platform set.
+    #[test]
+    fn a_tenant_served_again_before_its_share_is_set_keeps_its_share() {
+        for c in caches(100) {
+            let a = tenant("alpha");
+            c.serve_shares(&[("alpha".into(), 2)], at(1_000));
+            c.use_once(&a, "a0", 1_100, at(1_000)).unwrap();
+            c.use_once(&a, "a1", 1_100, at(1_000)).unwrap();
+            // Removed: the share is kept, not served, while its markers live.
+            c.serve_shares(&[], at(1_000));
+            c.watch_served(Arc::new(|name: &str| name == "alpha" || name == "beta"));
+            assert_eq!(
+                c.use_once(&a, "a2", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full),
+                "served again: held to the share it kept"
+            );
+            assert_eq!(c.share_held("alpha", at(1_000)), Some(2));
+            c.set_default_share(3);
+            let b = tenant("beta");
+            for i in 0..3 {
+                c.use_once(&b, &format!("b{i}"), 1_100, at(1_000)).unwrap();
+            }
+            assert_eq!(
+                c.use_once(&b, "b3", 1_100, at(1_000)),
+                Err(ReplayRefusal::Full),
+                "the default the platform set"
+            );
         }
     }
 

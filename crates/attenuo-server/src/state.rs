@@ -1060,12 +1060,17 @@ impl AppState {
             .collect();
         self.replay.serve_shares(&replay, self.now());
         let writer = self.audit.chain_shares();
+        self.metrics
+            .watch_job_connections(writer.job_connections_shared());
         writer.set_tenants_total(to_usize(totals.audit_queue_max));
-        // A tenant served before its share is set (the next change) gets this one.
-        writer.set_default_cap(to_usize(
-            (totals.audit_queue_max / (n as u64 + 1))
-                .clamp(1, crate::config::DEFAULT_TENANT_AUDIT_QUEUE),
-        ));
+        // A tenant served before its share is set (the next change) gets the default shares
+        // in force for one more tenant, worked out as every default share is.
+        if let Some(platform) = self.tenancy.as_ref().map(|t| *t.caps()) {
+            let next = platform.in_force(&totals, n + 1);
+            self.limits.set_default_share(next.max_in_flight);
+            self.replay.set_default_share(next.replay_capacity);
+            writer.set_default_cap(to_usize(next.audit_queue_max));
+        }
         writer.retain(&|t| served.iter().any(|(id, _)| id == t));
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
@@ -1830,7 +1835,11 @@ fn gate_checkpoint_sink(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
+        // The sink's thread is background work: on Postgres it takes the delivery job's own
+        // connection, not a place of the tenant whose anchor it marks.
+        let marked = attenuo_audit::BackgroundJob::Delivery
+            .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
+        if let Err(e) = marked {
             // Read again at the next term and shipped again; a second copy is harmless.
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
@@ -1903,7 +1912,9 @@ fn record_deliveries(
                 return;
             }
         };
-        if let Err(e) = audit.record_delivery_in(&chain, kind, seq, digest) {
+        let recorded = attenuo_audit::BackgroundJob::Delivery
+            .run(|| audit.record_delivery_in(&chain, kind, seq, digest));
+        if let Err(e) = recorded {
             // Not recorded: the prune guard waits for a later delivery, and a new leader
             // ships it again; a second copy is harmless.
             tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
@@ -1932,7 +1943,11 @@ fn ship_unshipped_anchors(
     let weak = Arc::downgrade(audit);
     sink.on_anchor_delivered(move |a| {
         let Some(audit) = weak.upgrade() else { return };
-        if let Err(e) = mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()) {
+        // The sink's thread is background work: on Postgres it takes the delivery job's own
+        // connection, not a place of the tenant whose anchor it marks.
+        let marked = attenuo_audit::BackgroundJob::Delivery
+            .run(|| mark_anchor_shipped(audit.as_ref(), a, clock.now_utc()));
+        if let Err(e) = marked {
             // The anchor is queued again at the next start; a second copy is harmless.
             tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }

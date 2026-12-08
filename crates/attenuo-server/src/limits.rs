@@ -124,6 +124,9 @@ pub(crate) struct Limits {
     tenant_tables: Mutex<BTreeMap<String, Arc<RateTables>>>,
     /// Whether a tenant is served now ([`Self::watch_served`]); unset, every tenant is.
     served: std::sync::OnceLock<crate::tenant::ServedCheck>,
+    /// The size of the share a served tenant with none gets ([`Limits::set_default_share`]);
+    /// 0 until the platform sets it.
+    default_share: std::sync::atomic::AtomicUsize,
     /// What each new set of tables is made with.
     rates: Rates,
     /// The shares of the tenants served now, other than the default, by name
@@ -408,6 +411,7 @@ impl Limits {
             default_tables: Arc::new(rates.tables(None, max_keys)),
             tenant_tables: Mutex::new(BTreeMap::new()),
             served: std::sync::OnceLock::new(),
+            default_share: std::sync::atomic::AtomicUsize::new(0),
             rates,
             shares: Mutex::new(BTreeMap::new()),
             metrics,
@@ -419,6 +423,14 @@ impl Limits {
     /// when the server's state is made; a later call does nothing.
     pub(crate) fn watch_served(&self, served: crate::tenant::ServedCheck) {
         let _ = self.served.set(served);
+    }
+
+    /// Set the size of the share a tenant served before its own share is set gets: the
+    /// default share in force for one more tenant than those served now
+    /// ([`crate::config::TenantCaps::in_force`]).
+    pub(crate) fn set_default_share(&self, size: u64) {
+        self.default_share
+            .store(to_usize(size).max(1), Ordering::Release);
     }
 
     /// The default tenant's rate tables.
@@ -537,20 +549,32 @@ impl Limits {
             .shares
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let served_now = || self.served.get().is_some_and(|served| served(segment));
         let share = match shares.get(segment) {
             Some(s) if s.served.load(Ordering::Acquire) => Arc::clone(s),
+            // A tenant removed while requests still ran and served again before its share is
+            // set: the share kept, with its count and its size, is its share again.
+            Some(s) if served_now() => {
+                s.served.store(true, Ordering::Release);
+                Arc::clone(s)
+            }
             Some(_) => return ShareTake::None,
             None => {
-                let served_now = self.served.get().is_some_and(|served| served(segment));
-                if !served_now {
+                if !served_now() {
                     return ShareTake::None;
                 }
-                let others = shares
-                    .values()
-                    .filter(|s| s.served.load(Ordering::Acquire))
-                    .count();
-                let size = self.tenants_in_flight.size_now() / (others + 1);
-                let made = Arc::new(TenantShare::sized(size.max(1), self.rates.max_keys));
+                let size = match self.default_share.load(Ordering::Acquire) {
+                    0 => {
+                        let others = shares
+                            .values()
+                            .filter(|s| s.served.load(Ordering::Acquire))
+                            .count();
+                        let total = self.tenants_in_flight.size_now() as u64;
+                        to_usize(crate::config::share_part(false, total, total, others + 1))
+                    }
+                    size => size,
+                };
+                let made = Arc::new(TenantShare::sized(size, self.rates.max_keys));
                 shares.insert(segment.to_owned(), Arc::clone(&made));
                 made
             }
@@ -571,6 +595,12 @@ impl Limits {
             return ShareTake::Refused(segment.to_owned(), true);
         };
         ShareTake::Held(own, total)
+    }
+
+    /// Tests: the size of the share a tenant served before its own share is set gets.
+    #[cfg(test)]
+    pub(crate) fn default_share(&self) -> usize {
+        self.default_share.load(Ordering::Acquire)
     }
 
     /// Tests: take places of `tenant`'s main share (and of the tenants' total) until one is
@@ -2256,6 +2286,35 @@ mod tests {
         drop(held);
         l.serve_shares(&[]);
         assert!(!kept());
+    }
+
+    /// A tenant removed while its requests still run, and served again before its share is
+    /// set, is held to the share it kept, with its count, not left to the global cap; a
+    /// tenant with no share gets the default the platform set.
+    #[test]
+    fn a_tenant_served_again_before_its_share_is_set_keeps_its_share() {
+        let (l, _) = limits(|l| l.max_in_flight = 16);
+        l.serve_shares(&[("alpha".to_owned(), caps(2, 10))]);
+        let held = l.take_all_of("alpha");
+        assert_eq!(held.len(), 2);
+        l.serve_shares(&[]);
+        l.watch_served(Arc::new(|name: &str| name == "alpha" || name == "beta"));
+        assert!(
+            matches!(l.take_share("/t/alpha/token"), ShareTake::Refused(_, false)),
+            "served again: held to the share it kept"
+        );
+        drop(held);
+        assert_eq!(
+            l.take_all_of("alpha").len(),
+            2,
+            "the same share, with its size"
+        );
+        l.set_default_share(3);
+        assert_eq!(
+            l.take_all_of("beta").len(),
+            3,
+            "the default the platform set"
+        );
     }
 
     /// A smaller share takes effect without letting old and new add up: the permits held

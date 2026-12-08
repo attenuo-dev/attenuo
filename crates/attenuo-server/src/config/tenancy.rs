@@ -225,20 +225,25 @@ pub struct TenantTotals {
     pub audit_queue_max: u64,
 }
 
+/// One share in force for one of `served` tenants ([`TenantCaps::in_force`]): `value` as
+/// written when it was set (`explicit`), else `value` lowered to an even part of `total`,
+/// `total / served` (at least 1).
+pub fn share_part(explicit: bool, value: u64, total: u64, served: usize) -> u64 {
+    if explicit {
+        return value;
+    }
+    let n = u64::try_from(served.max(1)).unwrap_or(u64::MAX);
+    value.min((total / n).max(1))
+}
+
 impl TenantCaps {
     /// The caps in force for one of `served` tenants: a share that was set is kept as written;
     /// a default one is an even part of the tenants' total, `total / served` (at least 1),
     /// never above its upper bound. So with default shares the tenants served can all hold
     /// their shares at once; a share set by hand can make the shares add up to more.
     pub fn in_force(&self, totals: &TenantTotals, served: usize) -> Self {
-        let n = u64::try_from(served.max(1)).unwrap_or(u64::MAX);
-        let part = |explicit: bool, value: u64, total: u64| {
-            if explicit {
-                value
-            } else {
-                value.min((total / n).max(1))
-            }
-        };
+        let part =
+            |explicit: bool, value: u64, total: u64| share_part(explicit, value, total, served);
         Self {
             max_in_flight: part(
                 self.explicit.max_in_flight,
