@@ -533,5 +533,116 @@ pub fn concurrent_writes_keep_the_cap(f: &dyn Factory) {
                 "{name}: the refused issues wrote nothing: {status:?}"
             );
         }
+        // Renewals that make expired leases live again: room for CAP more.
+        let old: Vec<LeaseId> = (0..WRITERS)
+            .map(|w| id(&format!("qx-{round}-old-{w}")))
+            .collect();
+        for lease in &old {
+            ta.leases
+                .register(lease, None, now - Duration::hours(1))
+                .unwrap();
+        }
+        for db in [&a, &b] {
+            serve(
+                db,
+                &[(who.as_str(), TenantQuota::new(Some(cap + CAP), None))],
+                TenantQuota::none(),
+            );
+        }
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let renewals: Vec<Result<(), AuditError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = old
+                .iter()
+                .enumerate()
+                .map(|(w, lease)| {
+                    let (barrier, t) = (&barrier, if w % 2 == 0 { &ta } else { &tb });
+                    scope.spawn(move || {
+                        barrier.wait();
+                        t.leases.renew(lease, far, now)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let taken = renewals.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(taken as u64, CAP, "{name}: {renewals:?}");
+        for r in renewals.iter().filter(|r| r.is_err()) {
+            assert!(
+                matches!(
+                    r,
+                    Err(AuditError::TenantQuotaExceeded {
+                        quota: QuotaKind::LiveLeases,
+                        ..
+                    })
+                ),
+                "{name}: {r:?}"
+            );
+        }
+        let live = old
+            .iter()
+            .filter(|l| ta.leases.is_active(l, now).unwrap())
+            .count();
+        assert_eq!(
+            live as u64, CAP,
+            "{name}: the refused renewals changed nothing"
+        );
     }
+}
+
+/// The check before a write (`LeaseRegistryIn::check_quota`) reads the count the write takes,
+/// and writes nothing: room under the cap, the refusal at the cap (live leases and pending
+/// approvals alike), room again once a place is freed; never a refusal for a tenant with no
+/// cap, nor for the default tenant.
+pub fn the_check_before_a_write_reads_the_same_count(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    serve(
+        &db,
+        &[("quota-check", TenantQuota::new(Some(3), Some(1)))],
+        TenantQuota::none(),
+    );
+    let now = t0();
+    let far = now + Duration::days(1);
+    let who = tenant("quota-check");
+    let c = db.in_tenant("quota-check");
+    let check = |kind| LeaseRegistryIn::check_quota(&*db.raw, &who, kind, now);
+    check(QuotaKind::LiveLeases).unwrap();
+    check(QuotaKind::PendingApprovals).unwrap();
+    // The run and its hop hold two places; an issue takes the third.
+    run(&c, "qc-run", far);
+    check(QuotaKind::LiveLeases).unwrap();
+    c.leases.register_issued(&issued("qc-1", far, now)).unwrap();
+    over(
+        name,
+        check(QuotaKind::LiveLeases),
+        "quota-check",
+        QuotaKind::LiveLeases,
+        3,
+    );
+    c.leases
+        .create_approval(&approval(1, "qc-run", "c1", now))
+        .unwrap();
+    over(
+        name,
+        check(QuotaKind::PendingApprovals),
+        "quota-check",
+        QuotaKind::PendingApprovals,
+        1,
+    );
+    // Reading changed nothing: the count is what the write sees.
+    over(
+        name,
+        c.leases.register_issued(&issued("qc-2", far, now)),
+        "quota-check",
+        QuotaKind::LiveLeases,
+        3,
+    );
+    // A place freed is room again.
+    c.leases.revoke(&id("qc-1"), "r", now).unwrap();
+    check(QuotaKind::LiveLeases).unwrap();
+    // No cap, and the default tenant: no refusal, whatever they hold.
+    serve(&db, &[], TenantQuota::none());
+    check(QuotaKind::PendingApprovals).unwrap();
+    let d = TenantId::default_tenant();
+    LeaseRegistryIn::check_quota(&*db.raw, &d, QuotaKind::LiveLeases, now).unwrap();
 }

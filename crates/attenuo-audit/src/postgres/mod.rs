@@ -995,6 +995,12 @@ pub(crate) fn retryable(e: &AuditError) -> bool {
 /// `e`, or [`AuditError::Overloaded`] ([`crate::chain_share::CHAIN_BUSY`]) when it is a lock
 /// that was not granted within `lock_timeout` (`55P03`): a busy row, not a fault of the store.
 pub(crate) fn busy_if_lock_timeout(e: AuditError) -> AuditError {
+    busy_as(e, crate::chain_share::CHAIN_BUSY)
+}
+
+/// `e`, or [`AuditError::Overloaded`] with `why` when it is a lock that was not granted within
+/// `lock_timeout` (`55P03`).
+pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
     let AuditError::Database(db) = &e else {
         return e;
     };
@@ -1002,7 +1008,7 @@ pub(crate) fn busy_if_lock_timeout(e: AuditError) -> AuditError {
         .downcast_ref::<ServerError>()
         .is_some_and(|s| s.code() == SqlState::LOCK_NOT_AVAILABLE.code())
     {
-        return AuditError::Overloaded(crate::chain_share::CHAIN_BUSY);
+        return AuditError::Overloaded(why);
     }
     e
 }
@@ -1358,6 +1364,12 @@ impl std::fmt::Debug for PostgresLeaseStore {
     }
 }
 
+/// How long one step of [`PostgresLeaseStore::migrate`] may run: one hour. A step that builds
+/// an index reads its table once and holds its lock until it commits, so a large table takes a
+/// while; [`PostgresLeaseStore::migrate_with_step_timeout`] (`attenuo store migrate
+/// --step-timeout-seconds`) sets another bound.
+pub const MIGRATION_STEP_TIMEOUT: Duration = Duration::from_secs(3600);
+
 impl PostgresLeaseStore {
     /// Bring the schema of `config` to [`POSTGRES_SCHEMA_VERSION`], creating it if needed,
     /// and grant the lease-store tables to `attenuo_runtime` when that role exists. For
@@ -1369,12 +1381,28 @@ impl PostgresLeaseStore {
     /// when a newer attenuo migrated the schema; [`AuditError::Database`] when a statement
     /// fails.
     pub fn migrate(config: &PostgresConfig) -> Result<SchemaVersion, AuditError> {
+        Self::migrate_with_step_timeout(config, MIGRATION_STEP_TIMEOUT)
+    }
+
+    /// [`migrate`](Self::migrate), each step bounded by `step` instead of
+    /// [`MIGRATION_STEP_TIMEOUT`] (at least one second): the step's statements (its
+    /// `statement_timeout`, whatever the session's) and the client's deadline alike. A lock
+    /// another session holds is waited for only the config's `lock_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// As [`migrate`](Self::migrate).
+    pub fn migrate_with_step_timeout(
+        config: &PostgresConfig,
+        step: Duration,
+    ) -> Result<SchemaVersion, AuditError> {
         let connector = Connector::new(config)?;
         let mut conn = connector.connect()?;
         migrations::migrate(
             &mut conn,
             &config.schema,
-            config.io_timeout.max(Duration::from_secs(60)),
+            step.max(Duration::from_secs(1)),
+            config.lock_timeout,
         )
     }
 
@@ -1401,7 +1429,8 @@ impl PostgresLeaseStore {
         migrations::migrate_to(
             &mut conn,
             &config.schema,
-            config.io_timeout.max(Duration::from_secs(60)),
+            MIGRATION_STEP_TIMEOUT,
+            config.lock_timeout,
             version,
         )
     }
@@ -2574,6 +2603,35 @@ impl TestTx<'_, '_> {
                 .query_one("SELECT current_setting('attenuo.test_value')", &[])?,
             0,
         )
+    }
+
+    /// The plans of the two counts of a tenant's quotas (its live leases, then its pending
+    /// approvals) for `tenant` at `now`, one line per row of `EXPLAIN`, with sequential scans
+    /// off for the transaction: so each plan names the index its statement can be read
+    /// through, whatever the size of the tables.
+    ///
+    /// # Errors
+    ///
+    /// What the statements fail with.
+    pub fn quota_count_plans(
+        &mut self,
+        tenant: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<Vec<Vec<String>>, AuditError> {
+        self.0.batch("SET LOCAL enable_seqscan = off")?;
+        let (floor, next) = crate::quota::second_bounds(now);
+        let mut out = Vec::new();
+        for sql in [leases::LIVE_LEASES, approvals::PENDING_OF_TENANT] {
+            // The prepared path caches statements by a `'static` text.
+            let explain: &'static str = Box::leak(format!("EXPLAIN {sql}").into_boxed_str());
+            let rows = self.0.query(explain, &[&tenant, &floor, &next])?;
+            out.push(
+                rows.iter()
+                    .map(|r| get::<String>(r, 0))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        Ok(out)
     }
 
     /// Take the subject lock of `subject` in the transaction, as an issue of a run's root

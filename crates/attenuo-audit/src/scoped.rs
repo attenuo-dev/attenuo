@@ -152,6 +152,22 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
     }
 }
 
+impl<S: LeaseRegistryIn + ?Sized> TenantScoped<S> {
+    /// [`LeaseRegistryIn::check_quota`] for this handle's tenant: whether it has room for one
+    /// more of `kind` at `now`, by a read. Its own count only; the caps stay the platform's.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseRegistryIn::check_quota`].
+    pub fn check_quota(
+        &self,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.inner.check_quota(&self.tenant, kind, now)
+    }
+}
+
 impl<S: std::fmt::Debug + ?Sized> std::fmt::Debug for TenantScoped<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantScoped")

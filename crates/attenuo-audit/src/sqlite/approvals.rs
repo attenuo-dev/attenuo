@@ -117,10 +117,12 @@ pub(super) fn pending_of_run(
 
 /// How many approvals of tenant `t` hold a place in its quota of pending approvals at `now`
 /// (`rules::holds_a_place`: pending, unexpired, and its hop's lease known and not revoked), read
-/// through `approvals_tenant_state_idx` (schema 16). An expiry written in UTC (`Z`) at or past
-/// the second after `now` is counted in SQL; one that ends in the second of `now`, and one
-/// written with another offset (whose text does not sort as time), is read and compared with
-/// `now` itself (`quota::second_bounds`).
+/// through the partial indexes of the pending approvals (schema 16), from the second of `now`
+/// on: an expired approval, still `pending`, is not read. An expiry written in UTC (`Z`) at or
+/// past the second after `now` is counted in SQL (`approvals_tenant_pending_idx`); one that
+/// ends in the second of `now`, and one written with another offset
+/// (`approvals_tenant_pending_offset_idx`, whose text does not sort as time), is read and
+/// compared with `now` itself (`quota::second_bounds`).
 pub(super) fn pending_of_tenant(
     conn: &Connection,
     t: &str,
@@ -138,9 +140,12 @@ pub(super) fn pending_of_tenant(
     let mut stmt = conn.prepare_cached(
         "SELECT a.expires_at FROM approvals a JOIN leases l \
          ON l.id = a.lease AND l.tenant = a.tenant \
-         WHERE a.tenant = ?1 AND a.state = 'pending' AND l.revoked_at IS NULL \
-         AND ((a.expires_at >= ?2 AND a.expires_at < ?3 AND substr(a.expires_at, -1) = 'Z') \
-         OR substr(a.expires_at, -1) <> 'Z')",
+         WHERE a.tenant = ?1 AND a.state = 'pending' AND a.expires_at >= ?2 \
+         AND a.expires_at < ?3 AND substr(a.expires_at, -1) = 'Z' AND l.revoked_at IS NULL \
+         UNION ALL SELECT a.expires_at FROM approvals a JOIN leases l \
+         ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.tenant = ?1 AND a.state = 'pending' AND substr(a.expires_at, -1) <> 'Z' \
+         AND l.revoked_at IS NULL",
     )?;
     let mut rows = stmt.query(params![t, floor, next])?;
     let mut n = u64::try_from(sure).unwrap_or(0);

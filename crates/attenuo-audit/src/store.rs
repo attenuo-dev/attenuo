@@ -1259,6 +1259,23 @@ pub trait LeaseRegistryIn: Send + Sync {
     /// Required, with no default: a store that kept no quotas would let every tenant past
     /// its caps without a word.
     fn tenant_quotas(&self) -> &crate::TenantQuotas;
+
+    /// Whether `tenant` has room for one more of `kind` at `now`, by a read of its rows:
+    /// [`AuditError::TenantQuotaExceeded`] when it holds as many as its cap already. For a
+    /// caller about to spend something a refusal cannot give back (a single-use credential)
+    /// before the write: a read, not a reservation, so the count in the write's transaction
+    /// still decides. No read for a tenant with no cap of `kind` (the default tenant has
+    /// none).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::TenantQuotaExceeded`] as above, and what the read fails with.
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError>;
 }
 
 /// [`RunState`] as a store implements it: every method takes the tenant first and acts within

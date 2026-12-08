@@ -155,23 +155,33 @@ fn pending_of_run(
 
 /// How many approvals of tenant `t` hold a place in its quota of pending approvals at `now`
 /// (`rules::holds_a_place`: pending, unexpired, and its hop's lease known and not revoked), read
-/// through `approvals_tenant_state_idx` (schema 16), the expiry compared as
-/// [`super::leases::live_leases`] compares it.
-fn pending_of_tenant(tx: &mut Tx<'_>, t: &str, now: OffsetDateTime) -> Result<u64, AuditError> {
+/// through the partial indexes of the pending approvals (schema 16) from the second of `now`
+/// on, so an expired approval, still `pending`, is not read: `approvals_tenant_pending_idx` for
+/// the expiries written in UTC and `approvals_tenant_pending_offset_idx` for the others, the
+/// expiry compared as [`super::leases::live_leases`] compares it.
+pub(super) fn pending_of_tenant(
+    tx: &mut Tx<'_>,
+    t: &str,
+    now: OffsetDateTime,
+) -> Result<u64, AuditError> {
     let (floor, next) = crate::quota::second_bounds(now);
-    let row = tx.query_one(
-        "SELECT count(*) FILTER (WHERE a.expires_at COLLATE \"C\" >= $3 \
-         AND right(a.expires_at, 1) = 'Z'), \
-         coalesce(array_agg(a.expires_at) FILTER (WHERE a.expires_at COLLATE \"C\" < $3 \
-         OR right(a.expires_at, 1) <> 'Z'), '{}') \
-         FROM approvals a JOIN leases l ON l.id = a.lease AND l.tenant = a.tenant \
-         WHERE a.tenant = $1 AND a.state = 'pending' AND l.revoked_at IS NULL \
-         AND ((a.expires_at COLLATE \"C\" >= $2 AND right(a.expires_at, 1) = 'Z') \
-         OR right(a.expires_at, 1) <> 'Z')",
-        &[&t, &floor, &next],
-    )?;
+    let row = tx.query_one(PENDING_OF_TENANT, &[&t, &floor, &next])?;
     super::leases::count_after(&row, now)
 }
+
+/// The statement of [`pending_of_tenant`]: `$1` the tenant, `$2` and `$3` the bounds of
+/// `quota::second_bounds`.
+pub(crate) const PENDING_OF_TENANT: &str =
+    "SELECT count(*) FILTER (WHERE utc AND e COLLATE \"C\" >= $3), \
+     coalesce(array_agg(e) FILTER (WHERE NOT utc OR e COLLATE \"C\" < $3), '{}') \
+     FROM (SELECT a.expires_at AS e, true AS utc FROM approvals a \
+     JOIN leases l ON l.id = a.lease AND l.tenant = a.tenant \
+     WHERE a.tenant = $1 AND a.state = 'pending' AND a.expires_at COLLATE \"C\" >= $2 \
+     AND right(a.expires_at, 1) = 'Z' AND l.revoked_at IS NULL \
+     UNION ALL SELECT a.expires_at, false FROM approvals a \
+     JOIN leases l ON l.id = a.lease AND l.tenant = a.tenant \
+     WHERE a.tenant = $1 AND a.state = 'pending' AND right(a.expires_at, 1) <> 'Z' \
+     AND l.revoked_at IS NULL) x";
 
 /// Mark `a` consumed by `decision_id` if it is still granted.
 fn consume(
@@ -361,7 +371,8 @@ pub(super) fn create_on(
     let now = approval.created_at;
     let cap = w.quotas().cap(tenant, crate::QuotaKind::PendingApprovals);
     w.run(tenant, |tx| {
-        // The tenant's quota: its lock before every other lock (`leases::lock_quota`).
+        // The tenant's quota: its lock after the epoch fence's share lock and before the root
+        // row locks (`leases::lock_quota`).
         if cap.is_some() {
             super::leases::lock_quota(tx, t, crate::QuotaKind::PendingApprovals)?;
         }

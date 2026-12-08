@@ -182,14 +182,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 16,
-        description: "each tenant's quotas (ADR-0039 section 8): the indexes \
+        description: "each tenant's quotas (ADR-0039 section 8): the partial indexes \
                       `leases_tenant_expiry_idx` on `leases (tenant, expires_at)` and \
-                      `approvals_tenant_state_idx` on `approvals (tenant, state)`, which count a \
-                      tenant's live leases and pending approvals, and a `tenant` column (text, \
-                      not null, default 'default') on `used_credentials`, the tenant whose \
-                      request recorded each single-use credential marker, with \
-                      `used_credentials_tenant_idx` on `(tenant, expires_at)`; every existing \
-                      marker is the default tenant's; no row is rewritten",
+                      `leases_tenant_offset_idx` on `leases (tenant)` for the expiries not \
+                      written in UTC, both of the leases not revoked, and \
+                      `approvals_tenant_pending_idx` on `approvals (tenant, expires_at)` and \
+                      `approvals_tenant_pending_offset_idx` on `approvals (tenant)` likewise, \
+                      both of the pending approvals, which count a tenant's live leases and \
+                      pending approvals; and a `tenant` column (text, not null, default \
+                      'default') on `used_credentials`, the tenant whose request recorded each \
+                      single-use credential marker, with `used_credentials_tenant_idx` on \
+                      `(tenant, expires_at)`; every existing marker is the default tenant's; no \
+                      row is rewritten",
         apply: v16_tenant_quotas,
     },
 ];
@@ -574,20 +578,28 @@ fn v15_tenant_prune(conn: &Connection) -> Result<(), AuditError> {
 
 /// The statements of migration 16 ([`v16_tenant_quotas`]).
 pub(super) const TENANT_QUOTA_SCHEMA: &str =
-    "CREATE INDEX leases_tenant_expiry_idx ON leases(tenant, expires_at);
-     CREATE INDEX leases_tenant_offset_idx ON leases(tenant) WHERE substr(expires_at, -1) <> 'Z';
-     CREATE INDEX approvals_tenant_state_idx ON approvals(tenant, state);
+    "CREATE INDEX leases_tenant_expiry_idx ON leases(tenant, expires_at) WHERE revoked_at IS NULL;
+     CREATE INDEX leases_tenant_offset_idx ON leases(tenant) \
+         WHERE substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL;
+     CREATE INDEX approvals_tenant_pending_idx ON approvals(tenant, expires_at) \
+         WHERE state = 'pending';
+     CREATE INDEX approvals_tenant_pending_offset_idx ON approvals(tenant) \
+         WHERE state = 'pending' AND substr(expires_at, -1) <> 'Z';
      ALTER TABLE used_credentials ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
      CREATE INDEX used_credentials_tenant_idx ON used_credentials(tenant, expires_at);";
 
 /// Migration 16: each tenant's quotas (ADR-0039 section 8).
 ///
-/// Two indexes count what a tenant holds against its quotas ([`crate::quota`]): its live
-/// leases through `leases (tenant, expires_at)` and its pending approvals through `approvals
-/// (tenant, state)`. An expiry is text, which sorts as time only between times written in UTC
-/// (`Z`): `leases_tenant_offset_idx` holds, for each tenant, the leases whose expiry was
-/// written with another offset, which the count reads and compares one by one (none, for a
-/// lease the server issued). Each index is built from the table once; no row is rewritten.
+/// Four partial indexes count what a tenant holds against its quotas ([`crate::quota`]): its live leases
+/// through `leases (tenant, expires_at)` of the leases not revoked, and its pending approvals
+/// through `approvals (tenant, expires_at)` of the approvals still pending (an approval stays
+/// `pending` once it has expired, until its lease is pruned). A count reads the range from the
+/// second of `now` on, so it reads no revoked lease, no expired lease and no expired approval;
+/// a pending approval whose lease was revoked is read (and not counted) until it expires. An expiry is text, which sorts as time only between times written in UTC (`Z`):
+/// `leases_tenant_offset_idx` and `approvals_tenant_pending_offset_idx` hold, for each tenant,
+/// those whose expiry was written with another offset, which the count reads and compares one
+/// by one (none, for a lease or an approval the server wrote). Each index is built from the
+/// table once; no row is rewritten.
 ///
 /// `used_credentials` gets `tenant TEXT NOT NULL DEFAULT 'default'`: the tenant whose request
 /// recorded a single-use credential marker, so that each tenant's count of live markers can be
@@ -606,7 +618,8 @@ fn v16_tenant_quotas(conn: &Connection) -> Result<(), AuditError> {
 macro_rules! undo_tenant_quotas {
     () => {
         "DROP INDEX leases_tenant_expiry_idx; DROP INDEX leases_tenant_offset_idx; \
-         DROP INDEX approvals_tenant_state_idx; DROP INDEX used_credentials_tenant_idx; \
+         DROP INDEX approvals_tenant_pending_idx; \
+         DROP INDEX approvals_tenant_pending_offset_idx; DROP INDEX used_credentials_tenant_idx; \
          ALTER TABLE used_credentials DROP COLUMN tenant; "
     };
 }
@@ -751,7 +764,8 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DROP INDEX IF EXISTS leases_tenant_expiry_idx; \
          DROP INDEX IF EXISTS leases_tenant_offset_idx; \
-         DROP INDEX IF EXISTS approvals_tenant_state_idx; \
+         DROP INDEX IF EXISTS approvals_tenant_pending_idx; \
+         DROP INDEX IF EXISTS approvals_tenant_pending_offset_idx; \
          DROP INDEX IF EXISTS used_credentials_tenant_idx;",
     )?;
     if has("used_credentials")? {

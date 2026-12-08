@@ -2499,6 +2499,29 @@ impl LeaseRegistryIn for MemoryLeaseStore {
     fn tenant_quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
     }
+
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        if self.quotas.cap(tenant, kind).is_none() {
+            return Ok(());
+        }
+        let part = self.part(tenant)?;
+        let rows = part.rows.lock()?;
+        let held = match kind {
+            crate::QuotaKind::LiveLeases => MemoryTenant::live(&rows, now),
+            crate::QuotaKind::PendingApprovals => part
+                .approvals
+                .lock()?
+                .values()
+                .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+                .count(),
+        };
+        part.one_more(kind, held)
+    }
 }
 
 impl RunStateIn for MemoryLeaseStore {

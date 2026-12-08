@@ -275,6 +275,7 @@ macro_rules! with_cases {
             quotas_pending_approvals_are_counted_from_the_rows => cases::quotas::pending_approvals_are_counted_from_the_rows, [];
             quotas_a_unit_keeps_the_quota => cases::quotas::a_unit_keeps_the_quota, [];
             quotas_concurrent_writes_keep_the_cap => cases::quotas::concurrent_writes_keep_the_cap, [];
+            quotas_the_check_before_a_write_reads_the_same_count => cases::quotas::the_check_before_a_write_reads_the_same_count, [];
             // The console's sign-ins in progress and sessions (multi-tenancy plan PR 14,
             // schema 12): platform rows, the same on every tenant's run.
             console_logins_are_taken_once => cases::console::logins_are_taken_once, [];

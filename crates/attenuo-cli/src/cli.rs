@@ -244,6 +244,12 @@ pub(crate) enum StoreCmd {
     Migrate {
         #[command(flatten)]
         pg: PostgresArgs,
+        /// The longest one step may run, in seconds: its statements and the wait for its
+        /// answer. A step that builds an index reads its table once, so a large table takes a
+        /// while. A lock another session holds is waited for only a few seconds, whatever this
+        /// says: stop the servers first.
+        #[arg(long, value_name = "SECONDS", default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=604_800))]
+        step_timeout_seconds: u64,
     },
     /// Copy a stopped server's SQLite file into an empty Postgres schema.
     ///

@@ -595,43 +595,56 @@ pub(crate) fn subject_lock<'a>(t: &'a str, subject: &'a str) -> (&'static str, V
 /// Take the lock that orders the writes counted against tenant `t`'s quota of `kind`
 /// ([`crate::quota`]): a transaction-scoped advisory lock, held to the commit or the roll back.
 /// A write that may add one more (an issuance, a renewal that makes a lease live again, a new
-/// approval) takes it before any other lock and before it counts, so of two writes at the cap
-/// the second counts only once the first has committed or rolled back (each statement of a
-/// `READ COMMITTED` transaction sees every commit before it). It is in the database, so it
+/// approval) takes it before it counts, so of two writes at the cap the second counts only once
+/// the first has committed or rolled back (each statement of a `READ COMMITTED` transaction sees
+/// every commit before it). The order of the locks of such a write: the epoch fence's share lock
+/// on `cluster_epoch`, which the transaction takes as it begins, then this lock, then the
+/// subject lock and the row locks. The fence's share lock never waits on a quota holder (only a
+/// takeover takes it exclusively), so the order holds as long as the quota-checked write is
+/// the first write of its transaction: every change unit that makes one (an issuance, a
+/// renewal, a new approval) makes it first, which `PgUnit` checks in debug builds. It is in the
+/// database, so it
 /// holds across every path (a change unit or a write of its own) and every node. Taken only
-/// for a tenant with a cap of `kind`.
+/// for a tenant with a cap of `kind`. A wait past `lock_timeout` is
+/// [`AuditError::Overloaded`] ([`crate::chain_share::QUOTA_BUSY`]): the tenant's writes are
+/// busy, nothing was written, and the caller may try again.
 pub(super) fn lock_quota(
     tx: &mut Tx<'_>,
     t: &str,
     kind: crate::QuotaKind,
 ) -> Result<(), AuditError> {
     tx.lock_keys([("tenant_quota", vec![t, kind.lock_part()])])
+        .map_err(|e| super::busy_as(e, crate::chain_share::QUOTA_BUSY))
 }
 
 /// How many live leases tenant `t` holds at `now` (not revoked, expiry after `now`), read
-/// through the indexes of schema 16. An expiry written in UTC (`Z`) at or past the second after
-/// `now` is counted in SQL, through `leases_tenant_expiry_idx`; one that ends in the second of
-/// `now`, and one written with another offset (`leases_tenant_offset_idx`, whose text does not
-/// sort as time), is compared with `now` here (`quota::second_bounds`). The expiry is compared
-/// byte by byte (`COLLATE "C"`, as the index orders it).
+/// through the partial indexes of the leases not revoked (schema 16), from the second of `now`
+/// on: neither a revoked lease nor an expired one is read. The first arm reads the expiries
+/// written in UTC (`Z`) from the second of `now` on, through `leases_tenant_expiry_idx`: those
+/// at or past the second after `now` are counted in SQL, those of the second of `now` are
+/// compared with `now` here (`quota::second_bounds`). The second arm reads those written with
+/// another offset (`leases_tenant_offset_idx`, whose text does not sort as time), each compared
+/// here. The expiry is compared byte by byte (`COLLATE "C"`, as the index orders it).
 pub(super) fn live_leases(
     tx: &mut Tx<'_>,
     t: &str,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let (floor, next) = crate::quota::second_bounds(now);
-    let row = tx.query_one(
-        "SELECT count(*) FILTER (WHERE expires_at COLLATE \"C\" >= $3 \
-         AND right(expires_at, 1) = 'Z'), \
-         coalesce(array_agg(expires_at) FILTER (WHERE expires_at COLLATE \"C\" < $3 \
-         OR right(expires_at, 1) <> 'Z'), '{}') \
-         FROM leases WHERE tenant = $1 AND revoked_at IS NULL \
-         AND ((expires_at COLLATE \"C\" >= $2 AND right(expires_at, 1) = 'Z') \
-         OR right(expires_at, 1) <> 'Z')",
-        &[&t, &floor, &next],
-    )?;
+    let row = tx.query_one(LIVE_LEASES, &[&t, &floor, &next])?;
     count_after(&row, now)
 }
+
+/// The statement of [`live_leases`]: `$1` the tenant, `$2` and `$3` the bounds of
+/// `quota::second_bounds`.
+pub(crate) const LIVE_LEASES: &str =
+    "SELECT count(*) FILTER (WHERE utc AND e COLLATE \"C\" >= $3), \
+     coalesce(array_agg(e) FILTER (WHERE NOT utc OR e COLLATE \"C\" < $3), '{}') \
+     FROM (SELECT expires_at AS e, true AS utc FROM leases \
+     WHERE tenant = $1 AND revoked_at IS NULL AND expires_at COLLATE \"C\" >= $2 \
+     AND right(expires_at, 1) = 'Z' \
+     UNION ALL SELECT expires_at, false FROM leases \
+     WHERE tenant = $1 AND revoked_at IS NULL AND right(expires_at, 1) <> 'Z') x";
 
 /// A count row of [`live_leases`] (and of the approvals' count): the times surely after `now`,
 /// and those of the second of `now`, each compared with it.
@@ -662,7 +675,8 @@ fn issue_in(
     let lease = &issued.lease;
     let parent = issued.parent.as_ref();
     let parent_id = parent.map(|p| p.0.as_str());
-    // The tenant's quota: its lock before every other lock of the issue (`lock_quota`).
+    // The tenant's quota: its lock after the epoch fence's share lock and before the subject
+    // and row locks of the issue (`lock_quota`).
     if cap.is_some() {
         lock_quota(tx, t, crate::QuotaKind::LiveLeases)?;
     }
@@ -765,6 +779,23 @@ impl LeaseRegistryIn for PostgresLeaseStore {
 
     fn tenant_quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
+    }
+
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let t = tenant.as_str();
+        let Some(cap) = self.quotas.cap(tenant, kind) else {
+            return Ok(());
+        };
+        let held = self.tenant_fenced_snapshot(tenant, |tx| match kind {
+            crate::QuotaKind::LiveLeases => live_leases(tx, t, now),
+            crate::QuotaKind::PendingApprovals => super::approvals::pending_of_tenant(tx, t, now),
+        })?;
+        crate::quota::within(t, kind, Some(cap), held.saturating_add(1))
     }
 
     fn revoke(
@@ -1185,8 +1216,8 @@ pub(super) fn renew_on(
     let expires = fmt_time(new_expires_at)?;
     let cap = w.quotas().cap(tenant, crate::QuotaKind::LiveLeases);
     w.run(tenant, |tx| {
-        // The tenant's quota: its lock before every other lock (`lock_quota`), as an issue
-        // takes it, so the two never wait on each other in a cycle.
+        // The tenant's quota: its lock before the lease's row lock (`lock_quota`), as an issue
+        // takes it before its own, so the two never wait on each other in a cycle.
         if cap.is_some() {
             lock_quota(tx, t, crate::QuotaKind::LiveLeases)?;
         }

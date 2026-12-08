@@ -58,7 +58,14 @@ mod imp {
 
     pub(super) fn run(cmd: StoreCmd, json: bool) -> Result<Outcome> {
         match cmd {
-            StoreCmd::Migrate { pg } => migrate(&config(&pg), json),
+            StoreCmd::Migrate {
+                pg,
+                step_timeout_seconds,
+            } => migrate(
+                &config(&pg),
+                std::time::Duration::from_secs(step_timeout_seconds),
+                json,
+            ),
             StoreCmd::Import {
                 pg,
                 from,
@@ -104,8 +111,8 @@ mod imp {
         Ok(CheckpointKeys::from_jwks(&jwks)?)
     }
 
-    fn migrate(c: &PostgresConfig, json: bool) -> Result<Outcome> {
-        let v = PostgresLeaseStore::migrate(c)
+    fn migrate(c: &PostgresConfig, step: std::time::Duration, json: bool) -> Result<Outcome> {
+        let v = PostgresLeaseStore::migrate_with_step_timeout(c, step)
             .with_context(|| format!("migrating the Postgres schema {}", c.schema))?;
         if json {
             print_json(&json!({

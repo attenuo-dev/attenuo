@@ -65,11 +65,19 @@ pub const CONNECTIONS_FULL: &str = "the tenant's share of the store's connection
 /// lock of its chain's head (Postgres): the chain is busy, not broken.
 pub const CHAIN_BUSY: &str = "the tenant's audit chain is busy";
 
+/// The answer of a write counted against a tenant's quota that waited too long for the lock
+/// that orders such writes (Postgres, [`crate::quota`]): the tenant's writes are busy, not
+/// broken, and nothing was written.
+pub const QUOTA_BUSY: &str = "the tenant's quota is busy";
+
 /// Whether an [`AuditError::Overloaded`] reason is a tenant's share refusing it
-/// ([`SHARE_FULL`], [`CONNECTIONS_FULL`] or [`CHAIN_BUSY`]): an overload of one tenant, not a
-/// fault of the store.
+/// ([`SHARE_FULL`], [`CONNECTIONS_FULL`], [`CHAIN_BUSY`] or [`QUOTA_BUSY`]): an overload of
+/// one tenant, not a fault of the store.
 pub fn is_tenant_share(reason: &str) -> bool {
-    reason == SHARE_FULL || reason == CONNECTIONS_FULL || reason == CHAIN_BUSY
+    reason == SHARE_FULL
+        || reason == CONNECTIONS_FULL
+        || reason == CHAIN_BUSY
+        || reason == QUOTA_BUSY
 }
 
 /// A kind of background work on tenant chains that has one store connection of its own

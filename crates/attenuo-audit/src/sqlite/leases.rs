@@ -368,8 +368,10 @@ impl LeaseTreeIn for SqliteLeaseStore {
 ///
 /// `+tenant` (here, in the statements around it and in the other walks by id, parent or rowid)
 /// keeps a statement on the index it was written for: SQLite has no statistics of the tables,
-/// and would otherwise take `leases_tenant_expiry_idx` (schema 16), which holds every lease of
-/// the tenant, for the equality on `tenant` alone.
+/// and could otherwise take an index of schema 16 that starts with `tenant` for the equality
+/// on `tenant` alone. Those indexes are partial (the leases not revoked, the approvals
+/// pending), so only a statement with their condition can take them; the hint keeps a
+/// statement on its index if one ever has it.
 macro_rules! subtree_ids {
     ($limit:literal) => {
         concat!(
@@ -414,8 +416,8 @@ impl PruneOps for SqlitePrune<'_> {
     ) -> Result<Vec<(i64, LeaseId, bool, LeaseRow)>, AuditError> {
         // A top is a lease with no parent, or whose parent row is gone (a store that lost
         // rows): its run is decided there, its descendants are skipped. `+l.tenant` keeps the
-        // walk on the rowid, off `leases_tenant_expiry_idx` (which would sort the tenant's
-        // leases).
+        // walk on the rowid, off any index that starts with the tenant (which would sort the
+        // tenant's leases).
         type Seen = (i64, String, bool, Option<String>, String, Option<String>);
         let seen: Vec<Seen> = self
             .tx
@@ -1134,7 +1136,8 @@ const LEASES_PER_QUERY: usize = 64;
 const PARENTS_PER_QUERY: usize = 200;
 
 /// `SELECT ... WHERE tenant = ?1 AND id IN (?,...,?)` with `n` id placeholders, built once per
-/// `n`.
+/// `n`. No index of the tenant can take it: those of schema 16 are partial, and this has
+/// none of their conditions (the plan test pins it on the key of `id` for 64 ids).
 fn leases_in_sql(n: usize) -> &'static str {
     static SQL: OnceLock<Vec<String>> = OnceLock::new();
     &SQL.get_or_init(|| {
@@ -1213,7 +1216,8 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
 }
 
 /// How many live leases tenant `t` holds at `now` (not revoked, expiry after `now`), read
-/// through the indexes of schema 16. An expiry written in UTC (`Z`) at or past the second after
+/// through the partial indexes of the leases not revoked (schema 16), from the second of `now`
+/// on: neither a revoked lease nor an expired one is read. An expiry written in UTC (`Z`) at or past the second after
 /// `now` is counted in SQL, through `leases_tenant_expiry_idx`; one that ends in the second of
 /// `now`, and one written with another offset (`leases_tenant_offset_idx`, whose text does not
 /// sort as time), is read and compared with `now` itself (`quota::second_bounds`).
@@ -1608,6 +1612,26 @@ impl LeaseRegistryIn for SqliteLeaseStore {
 
     fn tenant_quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
+    }
+
+    fn check_quota(
+        &self,
+        tenant: &TenantId,
+        kind: crate::QuotaKind,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let t = tenant.as_str();
+        let Some(cap) = self.quotas.cap(tenant, kind) else {
+            return Ok(());
+        };
+        let conn = self.conn.lock()?;
+        let held = match kind {
+            crate::QuotaKind::LiveLeases => live_leases(&conn, t, now)?,
+            crate::QuotaKind::PendingApprovals => {
+                super::approvals::pending_of_tenant(&conn, t, now)?
+            }
+        };
+        crate::quota::within(t, kind, Some(cap), held.saturating_add(1))
     }
 }
 

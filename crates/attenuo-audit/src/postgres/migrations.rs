@@ -519,14 +519,20 @@ const V15: &str = concat!(
 
 /// Version 16: each tenant's quotas (ADR-0039 section 8), as SQLite's version 16 has them.
 ///
-/// `leases_tenant_expiry_idx` on `leases (tenant, expires_at COLLATE "C")` counts a tenant's
-/// live leases and `approvals_tenant_state_idx` on `approvals (tenant, state)` its pending
-/// approvals (`crate::quota`). The expiry is RFC 3339 text: the index orders it byte by byte
-/// (`COLLATE "C"`), whatever the database's collation, so that a range of it is a range of
-/// times (`quota::second_bounds`). Text sorts as time only between times written in UTC
-/// (`Z`): `leases_tenant_offset_idx` holds, for each tenant, the leases whose expiry was written
-/// with another offset, which the count reads and compares one by one (none, for a lease the
-/// server issued). Each index reads its table once; no row is rewritten.
+/// Four partial indexes count what a tenant holds against its quotas (`crate::quota`):
+/// `leases_tenant_expiry_idx` on `leases (tenant, expires_at COLLATE "C")` of the leases not
+/// revoked counts its live leases, and `approvals_tenant_pending_idx` on `approvals (tenant,
+/// expires_at COLLATE "C")` of the approvals still pending its pending approvals (an approval
+/// stays `pending` once it has expired, until its lease is pruned). A count reads the range
+/// from the second of `now` on, so it reads no revoked lease, no expired lease and no expired
+/// approval; a pending approval whose lease was revoked is read (and not counted) until it
+/// expires. The expiry is RFC 3339 text: the indexes order it byte by byte (`COLLATE "C"`),
+/// whatever the database's collation, so that a range of it is a range of times
+/// (`quota::second_bounds`). Text sorts as time only between times written in UTC (`Z`):
+/// `leases_tenant_offset_idx` and `approvals_tenant_pending_offset_idx` hold, for each
+/// tenant, those whose expiry was written with another offset, which the count reads and
+/// compares one by one (none, for a lease or an approval the server wrote). Each index reads
+/// its table once; no row is rewritten.
 ///
 /// `used_credentials` gets `tenant TEXT NOT NULL DEFAULT 'default'`, the tenant whose request
 /// recorded each marker, and `used_credentials_tenant_idx` on `(tenant, expires_at)`, so that
@@ -541,9 +547,14 @@ const V15: &str = concat!(
 /// Catalogue changes and indexes only: no statement reads or writes a tenant's rows, so the
 /// step needs no `attenuo.tenant` setting (row-level security does not hold an index build).
 const V16: &str =
-    "CREATE INDEX leases_tenant_expiry_idx ON leases (tenant, expires_at COLLATE \"C\");
-CREATE INDEX leases_tenant_offset_idx ON leases (tenant) WHERE right(expires_at, 1) <> 'Z';
-CREATE INDEX approvals_tenant_state_idx ON approvals (tenant, state);
+    "CREATE INDEX leases_tenant_expiry_idx ON leases (tenant, expires_at COLLATE \"C\")
+    WHERE revoked_at IS NULL;
+CREATE INDEX leases_tenant_offset_idx ON leases (tenant)
+    WHERE right(expires_at, 1) <> 'Z' AND revoked_at IS NULL;
+CREATE INDEX approvals_tenant_pending_idx ON approvals (tenant, expires_at COLLATE \"C\")
+    WHERE state = 'pending';
+CREATE INDEX approvals_tenant_pending_offset_idx ON approvals (tenant)
+    WHERE state = 'pending' AND right(expires_at, 1) <> 'Z';
 ALTER TABLE used_credentials ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';
 CREATE INDEX used_credentials_tenant_idx ON used_credentials (tenant, expires_at);";
 
@@ -691,16 +702,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 16,
-        description: "each tenant's quotas (ADR-0039 section 8): the indexes \
+        description: "each tenant's quotas (ADR-0039 section 8): the partial indexes \
                       `leases_tenant_expiry_idx` on `leases (tenant, expires_at)` (the expiry \
-                      ordered byte by byte), `leases_tenant_offset_idx` on the leases whose \
-                      expiry is not written in UTC, and `approvals_tenant_state_idx` on `approvals \
-                      (tenant, state)`, which count a tenant's live leases and pending \
-                      approvals, and a `tenant` column (text, not null, default 'default') on \
-                      `used_credentials`, the tenant whose request recorded each single-use \
-                      credential marker, with `used_credentials_tenant_idx` on `(tenant, \
-                      expires_at)`; every existing marker is the default tenant's; the key \
-                      stays global and the table has no row-level security; no row is rewritten",
+                      ordered byte by byte) and `leases_tenant_offset_idx` on the expiries not \
+                      written in UTC, both of the leases not revoked, and \
+                      `approvals_tenant_pending_idx` and `approvals_tenant_pending_offset_idx` \
+                      likewise of the pending approvals, which count a tenant's live leases and \
+                      pending approvals, and a `tenant` column (text, not null, default \
+                      'default') on `used_credentials`, the tenant whose request recorded each \
+                      single-use credential marker, with `used_credentials_tenant_idx` on \
+                      `(tenant, expires_at)`; every existing marker is the default tenant's; the \
+                      key stays global and the table has no row-level security; no row is \
+                      rewritten",
         compatible_from: 16,
         sql: V16,
     },
@@ -887,28 +900,52 @@ pub(crate) fn activate_format(
 }
 
 /// Bring `schema` to [`POSTGRES_SCHEMA_VERSION`] on `conn`, one transaction per step, under
-/// an advisory lock so two migrations never run at once.
+/// an advisory lock so two migrations never run at once. Each step may run for `step` (its
+/// statements and the client's deadline alike) and waits at most `lock` for a lock.
 pub(crate) fn migrate(
     conn: &mut PgConn,
     schema: &str,
-    budget: Duration,
+    step: Duration,
+    lock: Duration,
 ) -> Result<SchemaVersion, AuditError> {
-    migrate_to(conn, schema, budget, POSTGRES_SCHEMA_VERSION)
+    migrate_to(conn, schema, step, lock, POSTGRES_SCHEMA_VERSION)
 }
 
 /// [`migrate`], stopping at `target` (at most [`POSTGRES_SCHEMA_VERSION`]): tests bring a
 /// schema to an older version to check a later step on it.
+///
+/// Each step's transaction sets its own bounds, whatever the session's (the connection's
+/// `statement_timeout` of a few seconds is for the server's short statements): an index built
+/// on a large table runs for as long as the step may (`step_bound`, the client's deadline
+/// too), while a lock another session holds (a node of the old build still writing) is waited
+/// for only `lock`, so the step fails at once and says so rather than queueing every write
+/// behind it.
 pub(crate) fn migrate_to(
     conn: &mut PgConn,
     schema: &str,
-    budget: Duration,
+    step_bound: Duration,
+    lock: Duration,
     target: u32,
 ) -> Result<SchemaVersion, AuditError> {
     debug_assert!(super::valid_schema(schema));
     debug_assert!(target <= POSTGRES_SCHEMA_VERSION);
+    let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128);
+    let mut bounds = format!(
+        "SET LOCAL statement_timeout = {}; SET LOCAL lock_timeout = {}; \
+         SET LOCAL idle_in_transaction_session_timeout = {};",
+        ms(step_bound),
+        ms(lock),
+        ms(step_bound)
+    );
+    if conn.server_version >= 170_000 {
+        bounds.push_str(&format!(
+            " SET LOCAL transaction_timeout = {};",
+            ms(step_bound)
+        ));
+    }
     let mut migrated_from = None;
     loop {
-        let deadline = Deadline::after(budget);
+        let deadline = Deadline::after(step_bound);
         let mut tx = Tx {
             conn: &mut *conn,
             deadline,
@@ -918,6 +955,7 @@ pub(crate) fn migrate_to(
         };
         let step = (|| {
             tx.batch("BEGIN")?;
+            tx.batch(&bounds)?;
             tx.lock_keys([("migrate", Vec::new())])?;
             // Created only when missing: `CREATE SCHEMA IF NOT EXISTS` needs `CREATE` on the
             // database even when the schema is there, which the migration role need not have

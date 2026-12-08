@@ -19,10 +19,11 @@
 //!   cap counts, SR-92 and SR-97).
 //!
 //! One more past the cap is refused with [`AuditError::TenantQuotaExceeded`], and nothing is
-//! written. The counts are read from the rows each time, through the indexes of schema 16
-//! (`leases (tenant, expires_at)` and `approvals (tenant, state)`), never kept in memory: a
-//! renewal, a revocation (a cascade too), an expiry, a prune and a takeover need no
-//! bookkeeping to keep them right.
+//! written. The counts are read from the rows each time, through the partial indexes of
+//! schema 16 (the unrevoked leases' `(tenant, expires_at)` and the pending approvals'), never
+//! kept in memory: a renewal, a revocation (a cascade too), an expiry, a prune and a takeover
+//! need no bookkeeping to keep them right. `LeaseRegistryIn::check_quota` reads the same count
+//! without writing, for a caller to refuse before it spends something it cannot give back.
 //!
 //! The default tenant has no quota: it is the platform's own, as it has no share of any other
 //! limit. A tenant with no entry of its own gets the caps set for every tenant
@@ -40,8 +41,10 @@ use time::OffsetDateTime;
 
 use crate::error::AuditError;
 
-/// Which quota refused a write.
+/// Which quota refused a write. More may come: a match outside this crate needs an arm for
+/// the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum QuotaKind {
     /// The live leases of one tenant (`max_live_leases`).
     LiveLeases,

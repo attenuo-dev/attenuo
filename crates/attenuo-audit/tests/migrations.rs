@@ -731,7 +731,8 @@ fn a_version_1_file_keeps_its_approvals_in_order() {
             indexes,
             [
                 ("approvals_call_idx".to_string(), false),
-                ("approvals_tenant_state_idx".to_string(), false),
+                ("approvals_tenant_pending_idx".to_string(), false),
+                ("approvals_tenant_pending_offset_idx".to_string(), false),
                 ("sqlite_autoindex_approvals_1".to_string(), true)
             ]
         );
@@ -2328,6 +2329,34 @@ fn migration_16_keeps_every_row() {
         conn.execute_batch(attenuo_audit::sqlite::undo_tenant_quotas_sql())
             .unwrap();
         conn.pragma_update(None, "user_version", 15).unwrap();
+        // Another tenant's rows at version 15 (the column is there since migration 11): live
+        // leases, one with an expiry written ten hours behind UTC, an expired and a revoked
+        // one; pending approvals, one with an expiry ten hours ahead, and an expired one.
+        let west = (t0() + Duration::minutes(30))
+            .to_offset(time::UtcOffset::from_hms(-10, 0, 0).unwrap())
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let east = (t0() + Duration::minutes(30))
+            .to_offset(time::UtcOffset::from_hms(10, 0, 0).unwrap())
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO leases (tenant, id, parent, expires_at) VALUES \
+                 ('team-a', 'ta-1', NULL, '2100-01-01T00:00:00Z'), \
+                 ('team-a', 'ta-2', 'ta-1', '{west}'), \
+                 ('team-a', 'ta-old', NULL, '2000-01-01T00:00:00Z');
+             INSERT INTO leases (tenant, id, expires_at, revoked_at, revoke_reason) VALUES \
+                 ('team-a', 'ta-gone', '2100-01-01T00:00:00Z', '2000-01-01T00:00:00Z', 'r');
+             INSERT INTO approvals (tenant, id, chain_id, lease, call_hash, server, tool, \
+                 arguments, labels, decision_id, chain, created_at, expires_at, state) VALUES \
+                 ('team-a', 'ta-a1', 'ta-1', 'ta-2', 'h1', 's', 't', '{{}}', '[]', 'd', '[]', \
+                  '2000-01-01T00:00:00Z', '2100-01-01T00:00:00Z', 'pending'), \
+                 ('team-a', 'ta-a2', 'ta-1', 'ta-2', 'h2', 's', 't', '{{}}', '[]', 'd', '[]', \
+                  '2000-01-01T00:00:00Z', '{east}', 'pending'), \
+                 ('team-a', 'ta-a3', 'ta-1', 'ta-2', 'h3', 's', 't', '{{}}', '[]', 'd', '[]', \
+                  '2000-01-01T00:00:00Z', '2000-01-02T00:00:00Z', 'pending');"
+        ))
+        .unwrap();
     }
     let rows = dump(&path);
     assert_eq!(rows["used_credentials"].0, ["key", "expires_at"]);
@@ -2343,18 +2372,46 @@ fn migration_16_keeps_every_row() {
         .filter(|o| !objects_before.contains(o))
         .cloned()
         .collect();
-    for index in [
-        "leases_tenant_expiry_idx",
-        "leases_tenant_offset_idx",
-        "approvals_tenant_state_idx",
-        "used_credentials_tenant_idx",
+    // Each index with its columns and its condition, as the counts' statements need them.
+    let master = master(&path);
+    for (index, sql) in [
+        (
+            "leases_tenant_expiry_idx",
+            "CREATE INDEX leases_tenant_expiry_idx ON leases(tenant, expires_at) \
+             WHERE revoked_at IS NULL",
+        ),
+        (
+            "leases_tenant_offset_idx",
+            "CREATE INDEX leases_tenant_offset_idx ON leases(tenant) \
+             WHERE substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL",
+        ),
+        (
+            "approvals_tenant_pending_idx",
+            "CREATE INDEX approvals_tenant_pending_idx ON approvals(tenant, expires_at) \
+             WHERE state = 'pending'",
+        ),
+        (
+            "approvals_tenant_pending_offset_idx",
+            "CREATE INDEX approvals_tenant_pending_offset_idx ON approvals(tenant) \
+             WHERE state = 'pending' AND substr(expires_at, -1) <> 'Z'",
+        ),
+        (
+            "used_credentials_tenant_idx",
+            "CREATE INDEX used_credentials_tenant_idx ON used_credentials(tenant, expires_at)",
+        ),
     ] {
         assert!(
-            added.iter().any(|o| o.contains(index)),
+            added.contains(&format!("index {index}")),
             "{index}: {added:?}"
         );
+        assert!(
+            master
+                .iter()
+                .any(|(_, name, s)| name == index && s.as_deref() == Some(sql)),
+            "{index}: {master:?}"
+        );
     }
-    assert_eq!(added.len(), 4, "{added:?}");
+    assert_eq!(added.len(), 5, "{added:?}");
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
     let after = dump(&path);
     // Every old row kept; the added `tenant` of a marker is the text `default`.
@@ -2372,6 +2429,107 @@ fn migration_16_keeps_every_row() {
         .is_empty());
     assert_eq!(head(&path), head_before);
     assert_eq!(user_version(&path), 16);
+    // The counts read the rows written before: two live leases and two pending approvals of
+    // `team-a` (the expired, the revoked and the expired approval hold no place).
+    let team = attenuo_core::TenantId::parse("team-a").unwrap();
+    attenuo_audit::LeaseRegistryIn::tenant_quotas(&store).serve(
+        &[(
+            team.clone(),
+            attenuo_audit::TenantQuota::new(Some(3), Some(2)),
+        )],
+        attenuo_audit::TenantQuota::none(),
+    );
+    let issued = |lease: &str| {
+        attenuo_audit::IssuedLease::new(
+            id(lease),
+            None,
+            t0() + Duration::days(1),
+            format!("binding-{lease}"),
+            "https://idp.example",
+            "alice",
+        )
+        .with_issued_at(t0())
+    };
+    attenuo_audit::LeaseRegistryIn::register_issued(&store, &team, &issued("ta-3")).unwrap();
+    let over = attenuo_audit::LeaseRegistryIn::register_issued(&store, &team, &issued("ta-4"));
+    assert!(
+        matches!(
+            over,
+            Err(AuditError::TenantQuotaExceeded {
+                quota: attenuo_audit::QuotaKind::LiveLeases,
+                ..
+            })
+        ),
+        "{over:?}"
+    );
+    let mut more = approval(9);
+    more.chain_id = id("ta-1");
+    more.lease = id("ta-2");
+    more.chain = chain("alice", ("ta-1", "ta-2"));
+    more.call_hash = "h9".into();
+    let over = attenuo_audit::ApprovalStoreIn::create_approval(&store, &team, &more);
+    assert!(
+        matches!(
+            over,
+            Err(AuditError::TenantQuotaExceeded {
+                quota: attenuo_audit::QuotaKind::PendingApprovals,
+                ..
+            })
+        ),
+        "{over:?}"
+    );
+}
+
+/// Migration 16 rewrites no row and writes, besides the schema change, only the entries of its
+/// indexes, which are partial: a file with twenty times the revoked leases and the decided
+/// approvals (rows that no index of the step holds) has the step write the same WAL frames.
+#[test]
+fn migration_16_writes_only_what_its_indexes_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = |n: usize| {
+        let path = dir.path().join(format!("v15-{n}.sqlite"));
+        {
+            let store = SqliteLeaseStore::open(&path).unwrap();
+            write_tenant_rows(&store);
+        }
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_tenant_quotas_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n})
+             INSERT INTO leases (tenant, id, expires_at, revoked_at, revoke_reason)
+                 SELECT 'team-' || (i % 7), 'gone-' || i, '2100-01-01T00:00:00Z',
+                 '2000-01-01T00:00:00Z', 'r' FROM k;
+             WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n})
+             INSERT INTO approvals (tenant, id, chain_id, lease, call_hash, server, tool,
+                 arguments, labels, decision_id, chain, created_at, expires_at, state)
+                 SELECT 'team-' || (i % 7), 'decided-' || i, 'gone-' || i, 'gone-' || i,
+                 'h' || i, 's', 't', '{{}}', '[]', 'd', '[]', '2000-01-01T00:00:00Z',
+                 '2100-01-01T00:00:00Z', 'denied' FROM k;"
+        ))
+        .unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let state = attenuo_audit::sqlite::migrate_to_for_tests(&mut conn, 16).unwrap();
+        assert_eq!((state.version, state.migrated_from), (16, Some(15)));
+        let frames = wal_frames(&path);
+        drop(conn);
+        (size, frames)
+    };
+    let (small_size, small) = frames(500);
+    let (big_size, big) = frames(10_000);
+    assert!(
+        big_size > 5 * small_size,
+        "the big file holds far more pages: {small_size} and {big_size} bytes"
+    );
+    assert!(small > 0, "the migration writes the schema change");
+    assert!(
+        big <= small + 4,
+        "the frames written stay flat as rows outside the indexes grow: {small} for 500, \
+         {big} for 10000"
+    );
 }
 
 /// Frames the WAL holds now, read on another connection.
