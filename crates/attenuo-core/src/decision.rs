@@ -284,6 +284,12 @@ pub struct SingleWriterInfo {
     pub head_hash: String,
     /// When the operator acknowledged (RFC 3339).
     pub acknowledged_at: String,
+    /// The tenant whose audit chain the latch was found on, and whose head `head_seq` and
+    /// `head_hash` are (ADR-0039 section 6); the record of the acknowledgement is in that
+    /// chain. Absent for the default chain, so an acknowledgement of the default chain keeps
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
 }
 
 /// What a [`RecordKind::Search`] record says about one action search (see

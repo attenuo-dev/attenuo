@@ -1500,7 +1500,7 @@ impl Inner {
     /// What follows every commit that wrote entries on `chain`, with the gate released: the
     /// unsigned tail (of the default chain), the hand-off to the signer, the WAL
     /// checkpointer's counters and kicks, and the signer's wake when a checkpoint is owed.
-    fn after_commit(
+    pub(super) fn after_commit(
         &self,
         conn: &mut Connection,
         chain: &ChainRef,
