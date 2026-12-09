@@ -68,7 +68,7 @@ fn aes_gcm_matches_the_gcm_specification() {
          8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662\
          76fc6ece0f4e1768cddf8853bb2d551b"
     );
-    assert_eq!(aead_open(&k16, nonce, &aad, &buf).unwrap(), plaintext);
+    assert_eq!(*aead_open(&k16, nonce, &aad, &buf).unwrap(), plaintext);
     assert_eq!(
         aead_open(&k16, nonce, &aad[1..], &buf),
         Err(SealError::OpenFailed)

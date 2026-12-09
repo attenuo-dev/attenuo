@@ -20,13 +20,18 @@
 //!   back from storage. It can only open, and it can only be built by checking the key
 //!   against its commitment. A key read from storage therefore never encrypts, so the count of
 //!   a [`SealingDek`] is the whole count of its key and no nonce space is ever shared.
-//! - An [`IndexKey`] makes keyed tags: HMAC-SHA256 under the index key of the canonical JSON
-//!   of `["attenuo-tag-v1", field, value]`, the first 32 hex characters, prefixed `t1:`. Its
+//! - An [`IndexKey`] makes keyed tags. HKDF-SHA256 turns its 32 bytes into a tag key (info:
+//!   `["attenuo-index-tag-v1", tenant, ix]`) and a commitment key (info:
+//!   `["attenuo-index-commit-v1", tenant, ix]`). A tag is HMAC-SHA256 under the tag key of the
+//!   canonical JSON of `["attenuo-tag-v1", field, value]`, the first 32 hex characters,
+//!   prefixed `t1:`. The same bytes under another tenant or index key id give other tags. The
 //!   commitment is made as a DEK's is, with the label `attenuo-index-commit-v1`.
 //!
 //! Key types never print their key: `Debug` shows the tenant and id and `[redacted]`. Key
-//! bytes handed in or out are in [`Zeroizing`] buffers. `ring`'s own key objects do not zero
-//! their memory when dropped (ADR-0040 section 3).
+//! bytes handed in or out are a [`KeyMaterial`]: zeroed when dropped, printed as
+//! `[redacted]`, never cloned or compared, read only through [`KeyMaterial::expose`].
+//! Opened plaintext is returned in [`Zeroizing`] buffers. `ring`'s own key objects do not
+//! zero their memory when dropped (ADR-0040 section 3).
 //!
 //! # Envelopes
 //!
@@ -45,7 +50,10 @@
 //! cannot be moved to another cell, table or tenant.
 //!
 //! Both envelopes are parsed strictly: exactly their members, canonical bytes, strict
-//! base64url, a 12-byte nonce and a ciphertext at least as long as the tag. A sealed entry's
+//! base64url, a 12-byte nonce, a ciphertext at least as long as the tag, lowercase tags, and
+//! no `tenant` member naming `default` (a record of the default chain has no `tenant`).
+//! Integer row keys are limited to plus or minus 2^53, the range every canonical JSON
+//! encoder writes with the same digits. A sealed entry's
 //! chain hash is [`entry_hash_sealed`].
 //!
 //! The vectors in `crates/attenuo-audit/tests/vectors/sealed-v1.json` are made by the test
@@ -85,6 +93,8 @@ pub const DEK_COMMIT_V1: &str = "attenuo-dek-commit-v1";
 /// The HKDF label of an index key's commitment key, and the first element of its committed
 /// message.
 pub const INDEX_COMMIT_V1: &str = "attenuo-index-commit-v1";
+/// The HKDF label of an index key's tag key.
+pub const INDEX_TAG_V1: &str = "attenuo-index-tag-v1";
 /// The first element of a keyed tag's message.
 pub const TAG_V1: &str = "attenuo-tag-v1";
 /// What every keyed tag starts with.
@@ -105,6 +115,8 @@ pub const AEAD_TAG_LEN: usize = 16;
 const TAG_HEX_LEN: usize = 32;
 /// The longest DEK or index key id.
 const MAX_ID_LEN: usize = 64;
+/// The largest magnitude of an integer row key: 2^53.
+pub const MAX_ROW_KEY_INT: u64 = 1 << 53;
 
 /// Why sealing or opening failed. No variant carries key material or sealed content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -234,14 +246,15 @@ fn aead_seal(key: &aead::LessSafeKey, nonce: [u8; NONCE_LEN], aad: &[u8], buf: &
     .expect("a plaintext within AES-GCM's length limit");
 }
 
-/// AES-256-GCM: the plaintext of `ct` (ciphertext and tag), or [`SealError::OpenFailed`].
+/// AES-256-GCM: the plaintext of `ct` (ciphertext and tag), or [`SealError::OpenFailed`]. The
+/// buffer is zeroed when dropped, on every path.
 fn aead_open(
     key: &aead::LessSafeKey,
     nonce: [u8; NONCE_LEN],
     aad: &[u8],
     ct: &[u8],
-) -> Result<Vec<u8>, SealError> {
-    let mut buf = ct.to_vec();
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    let mut buf = Zeroizing::new(ct.to_vec());
     let len = key
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce),
@@ -259,9 +272,10 @@ fn hmac_key(bytes: &[u8]) -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, bytes)
 }
 
-/// The commitment of a key: HMAC-SHA256 under `commit_key` of `[label, tenant, id]`, hex.
-fn commitment(commit_key: &hmac::Key, label: &str, tenant: &str, id: &str) -> String {
-    hex::encode(hmac::sign(commit_key, &labelled(label, tenant, id)))
+/// The commitment of a key: HMAC-SHA256 under `commit_key` of `[label, tenant, id]`.
+fn commitment(commit_key: &hmac::Key, label: &str, tenant: &str, id: &str) -> Commitment {
+    let tag = hmac::sign(commit_key, &labelled(label, tenant, id));
+    Commitment(tag.as_ref().try_into().expect("HMAC-SHA256 gives 32 bytes"))
 }
 
 /// Check a key's commitment in constant time.
@@ -270,11 +284,73 @@ fn check_commitment(
     label: &str,
     tenant: &str,
     id: &str,
-    expected: &str,
+    expected: &Commitment,
 ) -> Result<(), SealError> {
-    let expected = decode_lower_hex(expected, 32).ok_or(SealError::Invalid("commitment"))?;
-    hmac::verify(commit_key, &labelled(label, tenant, id), &expected)
+    hmac::verify(commit_key, &labelled(label, tenant, id), &expected.0)
         .map_err(|_| SealError::CommitmentMismatch)
+}
+
+/// A key's commitment, as the chain's key records hold it: 32 bytes, written as 64 lowercase
+/// hex characters. It is public; it is not a key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Commitment([u8; 32]);
+
+impl Commitment {
+    /// `text` as a commitment: exactly 64 lowercase hex characters.
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::Invalid`] for anything else.
+    pub fn parse(text: &str) -> Result<Self, SealError> {
+        decode_lower_hex(text, 32)
+            .and_then(|b| b.try_into().ok())
+            .map(Self)
+            .ok_or(SealError::Invalid("commitment"))
+    }
+}
+
+impl fmt::Display for Commitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+impl fmt::Debug for Commitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Commitment({self})")
+    }
+}
+
+/// The bytes of a DEK or an index key. They live on the heap, are zeroed when dropped, print
+/// as `[redacted]`, and cannot be cloned, compared, displayed or serialized; the only way to
+/// read them is [`KeyMaterial::expose`], to wrap them under the KEK.
+pub struct KeyMaterial(Box<Zeroizing<[u8; KEY_LEN]>>);
+
+impl KeyMaterial {
+    /// Key bytes from an unwrapped buffer (which is zeroed when it drops).
+    pub fn from_bytes(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        let mut boxed = Box::new(Zeroizing::new([0u8; KEY_LEN]));
+        boxed.copy_from_slice(&bytes[..]);
+        Self(boxed)
+    }
+
+    /// 32 bytes from the system random source.
+    fn random(rng: &SystemRandom) -> Result<Self, SealError> {
+        let mut boxed = Box::new(Zeroizing::new([0u8; KEY_LEN]));
+        rng.fill(&mut boxed[..]).map_err(|_| SealError::Random)?;
+        Ok(Self(boxed))
+    }
+
+    /// The bytes, to wrap them under the KEK.
+    pub fn expose(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for KeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyMaterial([redacted])")
+    }
 }
 
 /// `text` as `len` bytes of lowercase hex, or `None`.
@@ -330,6 +406,15 @@ fn check_record_tenant(record_tenant: Option<&str>, key_tenant: &str) -> Result<
     }
 }
 
+/// A `tenant` member as stored: a tenant name, never `default`.
+fn check_stored_tenant(tenant: Option<&str>) -> Result<(), SealError> {
+    match tenant {
+        None => Ok(()),
+        Some(t) if t != DEFAULT_TENANT && check_tenant(t).is_ok() => Ok(()),
+        Some(_) => Err(SealError::Malformed("tenant")),
+    }
+}
+
 fn is_tag(text: &str) -> bool {
     text.strip_prefix(TAG_PREFIX)
         .is_some_and(|hex| decode_lower_hex(hex, TAG_HEX_LEN / 2).is_some())
@@ -379,7 +464,7 @@ impl DekKeys {
         })
     }
 
-    fn commitment(&self) -> String {
+    fn commitment(&self) -> Commitment {
         commitment(&self.commit, DEK_COMMIT_V1, &self.tenant, &self.id)
     }
 
@@ -418,7 +503,11 @@ impl DekKeys {
         }
     }
 
-    fn open_value(&self, cell: &Cell<'_>, envelope: &ValueEnvelope) -> Result<Vec<u8>, SealError> {
+    fn open_value(
+        &self,
+        cell: &Cell<'_>,
+        envelope: &ValueEnvelope,
+    ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         if envelope.dek != self.id {
             return Err(SealError::WrongDek);
         }
@@ -479,14 +568,10 @@ impl SealingDek {
     /// [`SealError::Invalid`] for a tenant that is not a valid name, `default` or `platform`,
     /// or an id that is not 1 to 64 of `A-Z a-z 0-9 - _`; [`SealError::Random`] if the
     /// random source fails.
-    pub fn generate(
-        tenant: &str,
-        dek_id: &str,
-    ) -> Result<(Self, Zeroizing<[u8; KEY_LEN]>), SealError> {
+    pub fn generate(tenant: &str, dek_id: &str) -> Result<(Self, KeyMaterial), SealError> {
         let rng = SystemRandom::new();
-        let mut material = Zeroizing::new([0u8; KEY_LEN]);
-        rng.fill(&mut material[..]).map_err(|_| SealError::Random)?;
-        let keys = DekKeys::from_material(tenant, dek_id, &material)?;
+        let material = KeyMaterial::random(&rng)?;
+        let keys = DekKeys::from_material(tenant, dek_id, material.expose())?;
         Ok((
             Self {
                 keys,
@@ -507,8 +592,8 @@ impl SealingDek {
         &self.keys.id
     }
 
-    /// The key's commitment (64 lowercase hex characters).
-    pub fn commitment(&self) -> String {
+    /// The key's commitment.
+    pub fn commitment(&self) -> Commitment {
         self.keys.commitment()
     }
 
@@ -627,7 +712,7 @@ impl SealingDek {
         &self,
         cell: &Cell<'_>,
         envelope: &ValueEnvelope,
-    ) -> Result<Vec<u8>, SealError> {
+    ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         self.keys.open_value(cell, envelope)
     }
 }
@@ -643,7 +728,7 @@ impl SealingDek {
     pub fn with_fixed_nonces(
         tenant: &str,
         dek_id: &str,
-        material: Zeroizing<[u8; KEY_LEN]>,
+        material: KeyMaterial,
         nonces: Vec<[u8; NONCE_LEN]>,
     ) -> Result<Self, SealError> {
         let mut seen = std::collections::HashSet::new();
@@ -651,7 +736,7 @@ impl SealingDek {
             return Err(SealError::NonceUnavailable);
         }
         Ok(Self {
-            keys: DekKeys::from_material(tenant, dek_id, &material)?,
+            keys: DekKeys::from_material(tenant, dek_id, material.expose())?,
             used: AtomicU64::new(0),
             nonces: NonceSource::Fixed(std::sync::Mutex::new(nonces.into())),
         })
@@ -696,15 +781,14 @@ impl OpenOnlyDek {
     /// # Errors
     ///
     /// [`SealError::CommitmentMismatch`] when the bytes, tenant or id are not the ones
-    /// committed to; [`SealError::Invalid`] for a commitment that is not 64 lowercase hex
-    /// characters, or a bad tenant or id.
+    /// committed to; [`SealError::Invalid`] for a bad tenant or id.
     pub fn new(
         tenant: &str,
         dek_id: &str,
-        material: Zeroizing<[u8; KEY_LEN]>,
-        commitment: &str,
+        material: KeyMaterial,
+        commitment: &Commitment,
     ) -> Result<Self, SealError> {
-        let keys = DekKeys::from_material(tenant, dek_id, &material)?;
+        let keys = DekKeys::from_material(tenant, dek_id, material.expose())?;
         check_commitment(&keys.commit, DEK_COMMIT_V1, tenant, dek_id, commitment)?;
         Ok(Self { keys })
     }
@@ -747,7 +831,7 @@ impl OpenOnlyDek {
         &self,
         cell: &Cell<'_>,
         envelope: &ValueEnvelope,
-    ) -> Result<Vec<u8>, SealError> {
+    ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         self.keys.open_value(cell, envelope)
     }
 }
@@ -777,7 +861,7 @@ impl IndexKey {
         Ok(Self {
             tenant: tenant.to_owned(),
             id: id.to_owned(),
-            tag: hmac_key(material),
+            tag: hmac_key(&derive(material, INDEX_TAG_V1, tenant, id)[..]),
             commit: hmac_key(&derive(material, INDEX_COMMIT_V1, tenant, id)[..]),
         })
     }
@@ -787,15 +871,12 @@ impl IndexKey {
     /// # Errors
     ///
     /// As [`SealingDek::generate`].
-    pub fn generate(
-        tenant: &str,
-        ix_id: &str,
-    ) -> Result<(Self, Zeroizing<[u8; KEY_LEN]>), SealError> {
-        let mut material = Zeroizing::new([0u8; KEY_LEN]);
-        SystemRandom::new()
-            .fill(&mut material[..])
-            .map_err(|_| SealError::Random)?;
-        Ok((Self::from_material(tenant, ix_id, &material)?, material))
+    pub fn generate(tenant: &str, ix_id: &str) -> Result<(Self, KeyMaterial), SealError> {
+        let material = KeyMaterial::random(&SystemRandom::new())?;
+        Ok((
+            Self::from_material(tenant, ix_id, material.expose())?,
+            material,
+        ))
     }
 
     /// The index key `ix_id` of `tenant` from its unwrapped bytes, checked against
@@ -807,10 +888,10 @@ impl IndexKey {
     pub fn new(
         tenant: &str,
         ix_id: &str,
-        material: Zeroizing<[u8; KEY_LEN]>,
-        commitment: &str,
+        material: KeyMaterial,
+        commitment: &Commitment,
     ) -> Result<Self, SealError> {
-        let key = Self::from_material(tenant, ix_id, &material)?;
+        let key = Self::from_material(tenant, ix_id, material.expose())?;
         check_commitment(&key.commit, INDEX_COMMIT_V1, tenant, ix_id, commitment)?;
         Ok(key)
     }
@@ -825,8 +906,8 @@ impl IndexKey {
         &self.id
     }
 
-    /// The key's commitment (64 lowercase hex characters).
-    pub fn commitment(&self) -> String {
+    /// The key's commitment.
+    pub fn commitment(&self) -> Commitment {
         commitment(&self.commit, INDEX_COMMIT_V1, &self.tenant, &self.id)
     }
 
@@ -852,9 +933,9 @@ impl IndexKey {
     pub fn fixed_for_tests(
         tenant: &str,
         ix_id: &str,
-        material: Zeroizing<[u8; KEY_LEN]>,
+        material: KeyMaterial,
     ) -> Result<Self, SealError> {
-        Self::from_material(tenant, ix_id, &material)
+        Self::from_material(tenant, ix_id, material.expose())
     }
 }
 
@@ -1059,6 +1140,7 @@ impl RecordEnvelope {
         for id in [&wire.dek, &wire.ix] {
             check_id("id", id).map_err(|_| SealError::Malformed("key id"))?;
         }
+        check_stored_tenant(wire.tenant.as_deref())?;
         let tags_ok = [&wire.subject, &wire.server, &wire.tool]
             .into_iter()
             .chain(wire.agents.iter())
@@ -1186,7 +1268,7 @@ fn nonce_and_ct(nonce: &str, ct: &str) -> Result<([u8; NONCE_LEN], Vec<u8>), Sea
 pub enum KeyPart<'a> {
     /// A text key (a UUID, a name).
     Text(&'a str),
-    /// An integer key.
+    /// An integer key, at most 2^53 in magnitude ([`MAX_ROW_KEY_INT`]).
     Int(i64),
 }
 
@@ -1219,6 +1301,13 @@ impl Cell<'_> {
             return Err(SealError::Invalid("column name"));
         }
         if self.row_key.is_empty() {
+            return Err(SealError::Invalid("row key"));
+        }
+        let in_range = |k: &KeyPart<'_>| match k {
+            KeyPart::Text(_) => true,
+            KeyPart::Int(n) => n.unsigned_abs() <= MAX_ROW_KEY_INT,
+        };
+        if !self.row_key.iter().all(in_range) {
             return Err(SealError::Invalid("row key"));
         }
         Ok(())

@@ -2,8 +2,8 @@
 //! sealed record or value must fail to open.
 
 use attenuo_audit::seal::{
-    Cell, IndexKey, KeyPart, OpenOnlyDek, RecordEnvelope, SealError, SealingDek, TagField,
-    ValueEnvelope, MAX_SEALS_PER_DEK,
+    Cell, Commitment, IndexKey, KeyMaterial, KeyPart, OpenOnlyDek, RecordEnvelope, SealError,
+    SealingDek, TagField, ValueEnvelope, MAX_ROW_KEY_INT, MAX_SEALS_PER_DEK,
 };
 use attenuo_core::{jcs, DecisionRecord};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -42,9 +42,9 @@ fn record(tenant: Option<&str>) -> DecisionRecord {
 
 struct Keys {
     dek: SealingDek,
-    material: Zeroizing<[u8; 32]>,
+    material: KeyMaterial,
     ix: IndexKey,
-    ix_material: Zeroizing<[u8; 32]>,
+    ix_material: KeyMaterial,
 }
 
 fn keys(tenant: &str) -> Keys {
@@ -58,11 +58,16 @@ fn keys(tenant: &str) -> Keys {
     }
 }
 
+/// Another handle on the same key bytes (a test needs them twice; the type has no `Clone`).
+fn copy(m: &KeyMaterial) -> KeyMaterial {
+    KeyMaterial::from_bytes(Zeroizing::new(*m.expose()))
+}
+
 fn open_only(k: &Keys) -> OpenOnlyDek {
     OpenOnlyDek::new(
         k.dek.tenant(),
         k.dek.id(),
-        k.material.clone(),
+        copy(&k.material),
         &k.dek.commitment(),
     )
     .unwrap()
@@ -512,9 +517,8 @@ fn the_same_bytes_under_another_tenant_or_id_are_another_key() {
     let sealed = k.dek.seal_value(&cell, b"limits").unwrap();
     // The bytes of acme's DEK loaded as beta's, with the commitment they would have there.
     let as_beta =
-        SealingDek::with_fixed_nonces("beta", "dek-1", k.material.clone(), vec![]).unwrap();
-    let beta =
-        OpenOnlyDek::new("beta", "dek-1", k.material.clone(), &as_beta.commitment()).unwrap();
+        SealingDek::with_fixed_nonces("beta", "dek-1", copy(&k.material), vec![]).unwrap();
+    let beta = OpenOnlyDek::new("beta", "dek-1", copy(&k.material), &as_beta.commitment()).unwrap();
     let beta_cell = Cell {
         tenant: "beta",
         ..cell
@@ -561,8 +565,11 @@ fn a_value_round_trips_and_does_not_open_in_another_cell() {
     let parsed = ValueEnvelope::parse(&text).unwrap();
     assert_eq!(parsed, envelope);
     assert_eq!(parsed.dek(), "dek-1");
-    assert_eq!(k.dek.open_value(&cell, &parsed).unwrap(), plaintext);
-    assert_eq!(open_only(&k).open_value(&cell, &parsed).unwrap(), plaintext);
+    assert_eq!(&k.dek.open_value(&cell, &parsed).unwrap()[..], plaintext);
+    assert_eq!(
+        &open_only(&k).open_value(&cell, &parsed).unwrap()[..],
+        plaintext
+    );
 
     let other_row = [KeyPart::Text("5d0c6a8e-1111-4c1b-9a0e-6f1d2c3b4a5a")];
     let two_parts = [row[0], KeyPart::Int(0)];
@@ -794,46 +801,49 @@ fn bad_cells_ids_and_tenants_are_refused() {
 fn a_key_is_checked_against_its_commitment() {
     let k = keys("acme");
     let c = k.dek.commitment();
-    assert_eq!(c.len(), 64);
+    assert_eq!(c.to_string().len(), 64);
     assert!(c
+        .to_string()
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     let other = keys("acme");
     // Another key's bytes, the same bytes under another id or tenant, and another key's
     // commitment all fail.
     let mismatch = [
-        OpenOnlyDek::new("acme", "dek-1", other.material.clone(), &c),
-        OpenOnlyDek::new("acme", "dek-2", k.material.clone(), &c),
-        OpenOnlyDek::new("beta", "dek-1", k.material.clone(), &c),
-        OpenOnlyDek::new("acme", "dek-1", k.material.clone(), &other.dek.commitment()),
+        OpenOnlyDek::new("acme", "dek-1", copy(&other.material), &c),
+        OpenOnlyDek::new("acme", "dek-2", copy(&k.material), &c),
+        OpenOnlyDek::new("beta", "dek-1", copy(&k.material), &c),
+        OpenOnlyDek::new("acme", "dek-1", copy(&k.material), &other.dek.commitment()),
     ];
     for got in mismatch {
         assert_eq!(got.map(|_| ()), Err(SealError::CommitmentMismatch));
     }
+    let text = c.to_string();
+    assert_eq!(Commitment::parse(&text).unwrap(), c);
     for bad in [
-        c.to_uppercase(),
-        c[..62].to_owned(),
-        format!("{c}00"),
+        text.to_uppercase(),
+        text[..62].to_owned(),
+        format!("{text}00"),
         String::new(),
     ] {
         assert_eq!(
-            OpenOnlyDek::new("acme", "dek-1", k.material.clone(), &bad).map(|_| ()),
+            Commitment::parse(&bad).map(|_| ()),
             Err(SealError::Invalid("commitment"))
         );
     }
-    OpenOnlyDek::new("acme", "dek-1", k.material.clone(), &c).unwrap();
+    OpenOnlyDek::new("acme", "dek-1", copy(&k.material), &c).unwrap();
 
     let ic = k.ix.commitment();
-    IndexKey::new("acme", "ix-1", k.ix_material.clone(), &ic).unwrap();
+    IndexKey::new("acme", "ix-1", copy(&k.ix_material), &ic).unwrap();
     for got in [
-        IndexKey::new("acme", "ix-1", other.ix_material.clone(), &ic),
-        IndexKey::new("acme", "ix-2", k.ix_material.clone(), &ic),
-        IndexKey::new("beta", "ix-1", k.ix_material.clone(), &ic),
+        IndexKey::new("acme", "ix-1", copy(&other.ix_material), &ic),
+        IndexKey::new("acme", "ix-2", copy(&k.ix_material), &ic),
+        IndexKey::new("beta", "ix-1", copy(&k.ix_material), &ic),
     ] {
         assert_eq!(got.map(|_| ()), Err(SealError::CommitmentMismatch));
     }
     // A DEK's commitment and an index key's over the same bytes, tenant and id differ.
-    let as_index = IndexKey::fixed_for_tests("acme", "dek-1", k.material.clone()).unwrap();
+    let as_index = IndexKey::fixed_for_tests("acme", "dek-1", copy(&k.material)).unwrap();
     assert_ne!(as_index.commitment(), c);
 }
 
@@ -862,7 +872,7 @@ fn the_use_limit_refuses_the_encryption_after_the_last() {
     );
     assert_eq!(k.dek.seals_used(), MAX_SEALS_PER_DEK);
     // It still opens what it sealed.
-    assert_eq!(k.dek.open_value(&cell, &last).unwrap(), b"x");
+    assert_eq!(&k.dek.open_value(&cell, &last).unwrap()[..], b"x");
 }
 
 #[test]
@@ -890,7 +900,7 @@ fn every_seal_takes_a_fresh_nonce() {
 
 #[test]
 fn the_fixed_nonce_hook_never_hands_out_a_nonce_twice() {
-    let material = || Zeroizing::new([7u8; 32]);
+    let material = || KeyMaterial::from_bytes(Zeroizing::new([7u8; 32]));
     assert_eq!(
         SealingDek::with_fixed_nonces("acme", "d", material(), vec![[1; 12], [2; 12], [1; 12]])
             .map(|_| ()),
@@ -916,7 +926,7 @@ fn keys_never_print_their_bytes() {
     let k = keys("acme");
     let only = open_only(&k);
     let mut forms = Vec::new();
-    for m in [&k.material, &k.ix_material] {
+    for m in [k.material.expose(), k.ix_material.expose()] {
         forms.push(hex::encode(&m[..]));
         forms.push(hex::encode_upper(&m[..]));
         forms.push(URL_SAFE_NO_PAD.encode(&m[..]));
@@ -924,7 +934,20 @@ fn keys_never_print_their_bytes() {
         forms.push(format!("{:?}", &m[..]));
         forms.push(format!("{:?}", &m[..4]).trim_end_matches(']').to_owned());
     }
+    // What `generate` returns, printed whole, as a careless log line would.
+    let (fresh_dek, fresh_bytes) = SealingDek::generate("acme", "dek-9").unwrap();
+    let (fresh_ix, fresh_ix_bytes) = IndexKey::generate("acme", "ix-9").unwrap();
+    for m in [fresh_bytes.expose(), fresh_ix_bytes.expose()] {
+        forms.push(hex::encode(&m[..]));
+        forms.push(URL_SAFE_NO_PAD.encode(&m[..]));
+        forms.push(format!("{:?}", &m[..]));
+        forms.push(format!("{:?}", &m[..4]).trim_end_matches(']').to_owned());
+    }
     let printed = [
+        format!("{:?}", (&fresh_dek, &fresh_bytes)),
+        format!("{:#?}", (&fresh_ix, &fresh_ix_bytes)),
+        format!("{:?}", k.material),
+        format!("{:#?}", k.ix_material),
         format!("{:?}", k.dek),
         format!("{:#?}", k.dek),
         format!("{only:?}"),
@@ -934,7 +957,6 @@ fn keys_never_print_their_bytes() {
     ];
     for p in &printed {
         assert!(p.contains("[redacted]"), "{p}");
-        assert!(p.contains("acme"), "{p}");
         for f in &forms {
             assert!(!p.contains(f.as_str()), "{p} shows {f}");
         }
@@ -966,7 +988,117 @@ fn keys_never_print_their_bytes() {
     }
 }
 
-fn mutation_cases() -> (Keys, String) {
+#[test]
+fn the_same_index_bytes_under_another_tenant_or_id_give_other_tags() {
+    let bytes = || KeyMaterial::from_bytes(Zeroizing::new([9u8; 32]));
+    let tag_of = |tenant: &str, ix: &str| {
+        IndexKey::fixed_for_tests(tenant, ix, bytes())
+            .unwrap()
+            .tag(TagField::Subject, "user:alice")
+    };
+    let tag = tag_of("acme", "ix-1");
+    assert_eq!(tag_of("acme", "ix-1"), tag);
+    assert_ne!(tag_of("acme", "ix-2"), tag);
+    assert_ne!(tag_of("beta", "ix-1"), tag);
+    let commitment_of = |tenant: &str, ix: &str| {
+        IndexKey::fixed_for_tests(tenant, ix, bytes())
+            .unwrap()
+            .commitment()
+    };
+    assert_ne!(commitment_of("acme", "ix-2"), commitment_of("acme", "ix-1"));
+    assert_ne!(commitment_of("beta", "ix-1"), commitment_of("acme", "ix-1"));
+}
+
+/// `ix` is bound by the associated data itself, not only by the tags: the envelope relabelled
+/// `ix-2` and opened with the same bytes as index key `ix-2` fails in AES-GCM.
+#[test]
+fn the_index_key_id_is_in_the_associated_data() {
+    let k = keys("acme");
+    let bytes = || KeyMaterial::from_bytes(Zeroizing::new([5u8; 32]));
+    let ix1 = IndexKey::fixed_for_tests("acme", "ix-1", bytes()).unwrap();
+    let ix2 = IndexKey::fixed_for_tests("acme", "ix-2", bytes()).unwrap();
+    let text = k
+        .dek
+        .seal_record(&ix1, &record(Some("acme")))
+        .unwrap()
+        .to_json();
+    let relabelled = edited(&text, |m| {
+        m.insert("ix".into(), json!("ix-2"));
+    });
+    let envelope = RecordEnvelope::parse(&relabelled).unwrap();
+    assert_eq!(
+        k.dek.open_record(&ix2, &envelope),
+        Err(SealError::OpenFailed)
+    );
+}
+
+#[test]
+fn a_stored_tenant_member_never_names_default() {
+    let k = keys("acme");
+    let text = k
+        .dek
+        .seal_record(&k.ix, &record(Some("acme")))
+        .unwrap()
+        .to_json();
+    for bad in ["default", "Acme", "attenuo-x", ""] {
+        let changed = edited(&text, |m| {
+            m.insert("tenant".into(), json!(bad));
+        });
+        assert_eq!(
+            RecordEnvelope::parse(&changed),
+            Err(SealError::Malformed("tenant")),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn integer_row_keys_stay_within_two_to_the_53() {
+    let k = keys("acme");
+    let max = i64::try_from(MAX_ROW_KEY_INT).unwrap();
+    for n in [max, -max, 0] {
+        let row = [KeyPart::Int(n)];
+        let cell = Cell {
+            tenant: "acme",
+            table: "notice_outbox",
+            column: "body",
+            row_key: &row,
+        };
+        let sealed = k.dek.seal_value(&cell, b"x").unwrap();
+        assert_eq!(&k.dek.open_value(&cell, &sealed).unwrap()[..], b"x");
+    }
+    for n in [max + 1, -max - 1, i64::MAX, i64::MIN] {
+        let row = [KeyPart::Text("a"), KeyPart::Int(n)];
+        let cell = Cell {
+            tenant: "acme",
+            table: "notice_outbox",
+            column: "body",
+            row_key: &row,
+        };
+        assert_eq!(
+            k.dek.seal_value(&cell, b"x"),
+            Err(SealError::Invalid("row key")),
+            "{n}"
+        );
+        assert_eq!(
+            k.dek.open_value(
+                &cell,
+                &k.dek
+                    .seal_value(
+                        &Cell {
+                            row_key: &row[..1],
+                            ..cell
+                        },
+                        b"x"
+                    )
+                    .unwrap()
+            ),
+            Err(SealError::Invalid("row key"))
+        );
+    }
+}
+
+fn sealed_record_fixture() -> (Keys, String) {
     let k = keys("acme");
     let text = k
         .dek
@@ -982,7 +1114,7 @@ proptest! {
     /// Any one-byte change to a stored envelope (that is still text) stops it opening.
     #[test]
     fn no_one_byte_change_opens(pos in any::<prop::sample::Index>(), xor in 1u8..=255) {
-        thread_local!(static CASE: (Keys, String) = mutation_cases());
+        thread_local!(static CASE: (Keys, String) = sealed_record_fixture());
         CASE.with(|(k, text)| {
             let mut bytes = text.clone().into_bytes();
             let i = pos.index(bytes.len());
