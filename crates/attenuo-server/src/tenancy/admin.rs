@@ -133,7 +133,7 @@ pub(crate) async fn list_tenants(
     let cap = crate::tenancy::readiness::HEAD_READS_AT_ONCE;
     let at_once = Arc::new(tokio::sync::Semaphore::new(cap));
     let mut reads = tokio::task::JoinSet::new();
-    for name in served {
+    for name in served.clone() {
         let Ok(id) = attenuo_core::TenantId::parse(&name) else {
             continue;
         };
@@ -145,13 +145,36 @@ pub(crate) async fn list_tenants(
             (name, head)
         });
     }
-    let mut ready = std::collections::BTreeMap::new();
-    while let Some(done) = reads.join_next().await {
+    // The whole list within one deadline: with every chain stalled, the reads not done by
+    // then are given up (each read already started goes on, alone, until it ends), and those
+    // tenants are shown as not read.
+    #[cfg(test)]
+    let total = tenancy
+        .list_reads_deadline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(crate::tenancy::readiness::LIST_READS_DEADLINE);
+    #[cfg(not(test))]
+    let total = crate::tenancy::readiness::LIST_READS_DEADLINE;
+    let deadline = tokio::time::Instant::now() + total;
+    let mut heads = std::collections::BTreeMap::new();
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, reads.join_next()).await {
         if let Ok((name, head)) = done {
-            let r = crate::tenancy::readiness::of(&state, &name, head).json();
-            ready.insert(name, r);
+            heads.insert(name, head);
         }
     }
+    reads.abort_all();
+    let ready: std::collections::BTreeMap<String, Value> = served
+        .into_iter()
+        .filter(|n| attenuo_core::TenantId::parse(n).is_ok())
+        .map(|name| {
+            let head = heads
+                .remove(&name)
+                .unwrap_or(crate::tenancy::readiness::HeadRead::NotRead);
+            let r = crate::tenancy::readiness::of(&state, &name, head).json();
+            (name, r)
+        })
+        .collect();
     Ok(Json(tenants_json(tenancy, &tenants, Some(&ready))))
 }
 

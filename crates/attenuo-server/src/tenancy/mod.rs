@@ -103,9 +103,11 @@ pub struct Tenancy {
     /// a test can reload the tenants in between.
     #[cfg(test)]
     pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
-    /// The tenants whose chain head a readiness read is reading now
-    /// ([`readiness::read_head`]): at most one read per tenant runs at a time.
-    pub(crate) head_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The tenants whose chain head a readiness read is reading now, each with its read
+    /// ([`readiness::read_head`]): at most one read per tenant runs at a time, and a caller
+    /// meanwhile waits for it.
+    pub(crate) head_reads:
+        std::sync::Mutex<std::collections::BTreeMap<String, readiness::InFlightRead>>,
     /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
     /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
     #[cfg(test)]
@@ -118,6 +120,10 @@ pub struct Tenancy {
     /// [`readiness::HEAD_READS_AT_ONCE`].
     #[cfg(test)]
     pub(crate) head_reads_at_once: std::sync::Mutex<Option<usize>>,
+    /// Tests: how long `GET /admin/tenants` waits for the chain heads, in place of
+    /// [`readiness::LIST_READS_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
@@ -186,6 +192,8 @@ impl Tenancy {
             head_read_timeout: std::sync::Mutex::new(None),
             #[cfg(test)]
             head_reads_at_once: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            list_reads_deadline: std::sync::Mutex::new(None),
         }))
     }
 

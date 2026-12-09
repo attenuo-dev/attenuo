@@ -364,8 +364,9 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: the tenant each IdP and actor issuer key source the last check of a tenant's
-    /// sections made on this thread was bound to (`None`: the platform's rule).
+    /// Tests: the tenant each key source the last check of a tenant's sections made on this
+    /// thread was bound to (`None`: the platform's rule): its IdPs' and actor issuers' key
+    /// caches, its agents' and PEPs' `jwks_url` caches and SPIFFE bundle sources.
     pub(crate) static CHECKED_SOURCES: std::cell::RefCell<Vec<Option<String>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1001,7 +1002,17 @@ fn check_sections(
                  [[actor_trust]] entry"
             );
         }
-        crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        let (_clients, _) =
+            crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            s.borrow_mut().extend(
+                _clients
+                    .bound_to()
+                    .into_iter()
+                    .map(|b| b.map(str::to_owned)),
+            );
+        });
         Ok(())
     };
     crate::idp::jwks::with_egress(&egress, id.as_str(), run).map_err(|e| format!("{e:#}"))

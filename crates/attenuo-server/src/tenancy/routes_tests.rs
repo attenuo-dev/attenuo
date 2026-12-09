@@ -2606,3 +2606,33 @@ async fn a_restart_restores_each_tenants_replay_count() {
     assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
     assert_eq!(state.replay.share_held("beta", state.now()), Some(0));
 }
+
+/// A tenant state whose key sources are not bound to its egress rule is not built: the build
+/// fails, naming how many, and the tenant does not get a state. Shown by making the sources
+/// of one build on its thread as if they were made outside `with_egress`.
+#[tokio::test]
+async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
+    let f = Fixture::new();
+    let (_app, state) = f.server();
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let (spec, keys) = state.tenants().routable(&id).expect("alpha has routes");
+    let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
+    let e = state
+        .blocking(move |app| {
+            crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(true));
+            let r = crate::tenancy::runtime::build(app, &s, &k);
+            crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(false));
+            r.map(drop)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("not bound to its egress rule"),
+        "{e:#}"
+    );
+    // The same build, bound: it is built.
+    state
+        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys).map(drop))
+        .await
+        .unwrap();
+}

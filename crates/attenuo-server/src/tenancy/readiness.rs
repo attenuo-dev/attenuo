@@ -141,6 +141,10 @@ pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How many tenants' chain heads `GET /admin/tenants` reads at once.
 pub(crate) const HEAD_READS_AT_ONCE: usize = 4;
 
+/// How long `GET /admin/tenants` waits for the chain heads of all the tenants it lists; a
+/// tenant whose head was not read by then is shown as [`HeadRead::NotRead`].
+pub(crate) const LIST_READS_DEADLINE: Duration = Duration::from_secs(5);
+
 /// What a read of a tenant's chain head found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeadRead {
@@ -148,11 +152,22 @@ pub(crate) enum HeadRead {
     Answered,
     /// The read failed.
     Failed,
-    /// The read did not answer within [`HEAD_READ_TIMEOUT`]; it goes on, and is not started
-    /// again until it ends.
+    /// The read did not answer within [`HEAD_READ_TIMEOUT`] of its start; it goes on, and is
+    /// not started again until it ends.
     TimedOut,
-    /// An earlier read of this tenant's head has not ended yet, so none was started.
+    /// A read of this tenant's head started more than [`HEAD_READ_TIMEOUT`] ago and has not
+    /// ended, so none was started and none was waited for.
     Busy,
+    /// `GET /admin/tenants` reached [`LIST_READS_DEADLINE`] before this tenant's head was read.
+    NotRead,
+}
+
+/// A read of one tenant's chain head that has not ended ([`crate::tenancy::Tenancy::head_reads`]):
+/// when it started, and where its result is published to every caller that waits for it.
+#[derive(Debug, Clone)]
+pub(crate) struct InFlightRead {
+    started: std::time::Instant,
+    done: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
 }
 
 /// The platform's log of a tenant's chain head that cannot be read: one line per tenant a
@@ -161,8 +176,8 @@ pub(crate) enum HeadRead {
 static HEAD_READ_LOG: crate::tenancy::log_limit::LogLimit =
     crate::tenancy::log_limit::LogLimit::new(Duration::from_secs(60));
 
-/// The tenant's name in [`crate::tenancy::Tenancy::head_reads`] while a read of its head
-/// runs; taken out when the read ends, also after the caller stopped waiting.
+/// The tenant's entry in [`crate::tenancy::Tenancy::head_reads`] while a read of its head
+/// runs; taken out when the read ends, also after every caller stopped waiting.
 struct ReadInFlight {
     state: Arc<AppState>,
     name: String,
@@ -179,10 +194,12 @@ impl Drop for ReadInFlight {
     }
 }
 
-/// Read the head of the tenant `name`'s chain through `audit`, on a blocking thread, for at
-/// most [`HEAD_READ_TIMEOUT`]. At most one read per tenant runs at a time: while one has not
-/// ended (one that timed out included), the answer is [`HeadRead::Busy`] at once, so a chain
-/// that stalls holds one blocking thread, not one per request.
+/// Read the head of the tenant `name`'s chain through `audit`, on a blocking thread, bounded
+/// by [`HEAD_READ_TIMEOUT`] from the read's start. At most one read per tenant runs at a time:
+/// a caller that comes while one runs waits for that read and shares its result, within the
+/// same bound; once a read is past its bound and still has not ended, a caller gets
+/// [`HeadRead::Busy`] at once. So a healthy chain answers every overlapping caller, and a
+/// chain that stalls holds one blocking thread, not one per request.
 pub(crate) async fn read_head(
     state: &Arc<AppState>,
     name: &str,
@@ -191,24 +208,6 @@ pub(crate) async fn read_head(
     let Some(tenancy) = state.tenancy() else {
         return HeadRead::Failed;
     };
-    if !tenancy
-        .head_reads
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(name.to_owned())
-    {
-        return HeadRead::Busy;
-    }
-    let in_flight = ReadInFlight {
-        state: Arc::clone(state),
-        name: name.to_owned(),
-    };
-    #[cfg(test)]
-    let hook = tenancy
-        .before_head_read
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
     #[cfg(test)]
     let timeout = tenancy
         .head_read_timeout
@@ -217,20 +216,44 @@ pub(crate) async fn read_head(
         .unwrap_or(HEAD_READ_TIMEOUT);
     #[cfg(not(test))]
     let timeout = HEAD_READ_TIMEOUT;
-    #[cfg(test)]
-    let hooked = name.to_owned();
-    let read = state.blocking(move |_| {
-        // Held until the read ends, also when the caller stopped waiting.
-        let _held = in_flight;
-        #[cfg(test)]
-        if let Some(hook) = hook {
-            hook(&hooked)?;
+    let now = std::time::Instant::now();
+    let read = {
+        let mut reads = tenancy
+            .head_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match reads.get(name) {
+            Some(r) if now.duration_since(r.started) >= timeout => return HeadRead::Busy,
+            Some(r) => r.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let read = InFlightRead {
+                    started: now,
+                    done: rx,
+                };
+                reads.insert(name.to_owned(), read.clone());
+                start_read(state, name, audit, tx);
+                read
+            }
         }
-        audit.head().map(|_| ()).map_err(|e| e.to_string())
-    });
-    let (outcome, error) = match tokio::time::timeout(timeout, read).await {
-        Ok(Ok(())) => return HeadRead::Answered,
-        Ok(Err(e)) => (HeadRead::Failed, e),
+    };
+    let deadline =
+        tokio::time::Instant::from_std(crate::sink::instant_after(read.started, timeout));
+    let mut done = read.done;
+    let found = tokio::time::timeout_at(deadline, done.wait_for(Option::is_some)).await;
+    let (outcome, error) = match found {
+        Ok(Ok(r)) => match r.clone() {
+            Some(Ok(())) => return HeadRead::Answered,
+            Some(Err(e)) => (HeadRead::Failed, e),
+            None => (
+                HeadRead::Failed,
+                "the read ended without a result".to_owned(),
+            ),
+        },
+        Ok(Err(_)) => (
+            HeadRead::Failed,
+            "the read ended without a result".to_owned(),
+        ),
         Err(_) => (HeadRead::TimedOut, "no answer in time".to_owned()),
     };
     if let Some(left_out) = HEAD_READ_LOG.allow(name) {
@@ -242,6 +265,49 @@ pub(crate) async fn read_head(
         );
     }
     outcome
+}
+
+/// Start the read of `name`'s head on a blocking thread; it publishes its result on `tx` and
+/// then leaves [`crate::tenancy::Tenancy::head_reads`], whether anyone still waits or not.
+fn start_read(
+    state: &Arc<AppState>,
+    name: &str,
+    audit: Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>,
+    tx: tokio::sync::watch::Sender<Option<Result<(), String>>>,
+) {
+    let in_flight = ReadInFlight {
+        state: Arc::clone(state),
+        name: name.to_owned(),
+    };
+    #[cfg(test)]
+    let hook = state.tenancy().and_then(|t| {
+        t.before_head_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    #[cfg(test)]
+    let hooked = name.to_owned();
+    let state = Arc::clone(state);
+    // Under the scope of the request that started the read (crate::cluster::Scope): the store
+    // checks it, and the task outlives that request's wait.
+    let scope = crate::cluster::Scope::current();
+    tokio::spawn(crate::cluster::scoped(scope, async move {
+        state
+            .blocking(move |_| {
+                // Held until the read ends, also when every caller stopped waiting.
+                let _held = in_flight;
+                let read = || {
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook(&hooked)?;
+                    }
+                    audit.head().map(|_| ()).map_err(|e| e.to_string())
+                };
+                let _ = tx.send(Some(read()));
+            })
+            .await;
+    }));
 }
 
 /// The readiness of the tenant `name` (not the default) from what the server holds in memory,

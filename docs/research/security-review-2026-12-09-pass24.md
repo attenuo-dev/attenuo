@@ -15,18 +15,20 @@ The code read was `crates/attenuo-server/src/tenancy/egress.rs`, every place a t
 
 A second round of review on the same branch found thirteen more (SR-186 to SR-198): how the check behaves when this host's interfaces cannot be read, addresses of this server that are not its interfaces, what a tenant can learn from a refusal, the cost of a readiness read, and gaps in the tests and the docs. They are below the first six.
 
-Nineteen findings. The numbers start at SR-180. That is a range set aside for this pass while other review passes are open on other branches, so they may be renumbered when the passes are merged. Thirteen are fixed on this branch; six are accepted.
+A third round (SR-199 to SR-206) reviewed the second round's fixes: the NAT64 reading of SR-191 had leaked into `egress_allow`, the single read per tenant of SR-189 answered a healthy tenant's second probe with a false `503`, and the snapshot of SR-186 could still fail open at start or after its thread stopped. It also reworded SR-186 and SR-188 (fixed in part) and added what stays open to SR-183, SR-185 and SR-194.
+
+Twenty-seven findings. The numbers start at SR-180. That is a range set aside for this pass while other review passes are open on other branches, so they may be renumbered when the passes are merged. Nineteen are fixed on this branch, one of them (SR-188) in part; eight are accepted.
 
 ## Summary
 
 | Severity | Found | Fixed (here) | Proposed (maintainer decides) | Accepted |
 |---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 |
-| High | 0 | 0 | 0 | 0 |
+| High | 1 | 1 (SR-199) | 0 | 0 |
 | Medium | 0 | 0 | 0 | 0 |
-| Low | 7 | 7 (SR-180, SR-186 to SR-191) | 0 | 0 |
-| Info | 12 | 6 (SR-181, SR-192 to SR-196) | 0 | 6 (SR-182 to SR-185, SR-197, SR-198) |
-| **Total** | **19** | **13** | **0** | **6** |
+| Low | 9 | 9 (SR-180, SR-186 to SR-191, SR-200, SR-201) | 0 | 0 |
+| Info | 17 | 9 (SR-181, SR-192 to SR-196, SR-203, SR-204, SR-206) | 0 | 8 (SR-182 to SR-185, SR-197, SR-198, SR-202, SR-205) |
+| **Total** | **27** | **19** | **0** | **8** |
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -38,7 +40,7 @@ Nineteen findings. The numbers start at SR-180. That is a range set aside for th
 | SR-185 | Info | `GET /admin/tenants` | Each call reads every served tenant's audit head | Accepted: admin only, now bounded (SR-189) |
 | SR-186 | Low | `OwnListeners` | When this host's interfaces could not be read, the check failed open | Fixed: it fails closed, from a snapshot read off the request threads |
 | SR-187 | Low | `OwnListeners` | An address that reaches this server through a load balancer, a NAT or another node could not be refused | Fixed: `[tenancy] own_addresses`, refused at any port |
-| SR-188 | Low | export sinks, notifiers | A refusal told a tenant why: an own listener, an internal address or a name outside the list | Fixed: one fixed text; the reason goes to the platform's log |
+| SR-188 | Low | export sinks, notifiers | A refusal told a tenant why: an own listener, an internal address or a name outside the list | Fixed in part: one fixed text, the reason in the platform's log; a tenant that controls DNS for a listed name still learns "own" |
 | SR-189 | Low | readiness | A readiness read of a stalled chain had no bound, and the list read every head one after another | Fixed: 2 seconds, one read per tenant at a time, 4 at once in the list |
 | SR-190 | Low | `is_public` | Five special-purpose ranges counted as public | Fixed |
 | SR-191 | Low | `OwnListeners` | A NAT64 form of an own address was not matched | Fixed |
@@ -49,6 +51,14 @@ Nineteen findings. The numbers start at SR-180. That is a range set aside for th
 | SR-196 | Info | readiness | A branch reported the chain `ok` without reading it | Fixed: the branch is gone |
 | SR-197 | Info | readiness | `checkpoint_lane` shows a tenant a part of the platform's state | Accepted: documented |
 | SR-198 | Info | `egress_allow` | One list for every tenant, and a wide range opens loopback and metadata | Accepted: documented; a list per tenant is not built |
+| SR-199 | High (when configured) | `egress_allow` | An `egress_allow` entry `64:ff9b::/96` read as `0.0.0.0/0`, opening loopback, metadata and private ranges | Fixed: NAT64 is read as IPv4 for own addresses only |
+| SR-200 | Low | readiness | A second probe of a healthy tenant during a read answered a false `503` | Fixed: it waits for the read in flight and shares its answer |
+| SR-201 | Low | `OwnListeners` | The interface snapshot was unread at start, dropped at one failed read, and kept for ever by a stopped thread | Fixed: first read before start returns, 30-second grace, a snapshot past it counts as unread |
+| SR-202 | Info | `OwnListeners` | An address that comes onto this host is not refused until the next read, and a pooled connection made meanwhile is reused | Accepted: documented; list virtual IPs in `own_addresses` |
+| SR-203 | Info | logs | A stream of dull refusals could hide an own-listener refusal from the log | Fixed: the log window is per kind too |
+| SR-204 | Info | `GET /admin/tenants` | With every chain stalled the list took one bound per 4 tenants | Fixed: 5 seconds for the whole list |
+| SR-205 | Info | `OwnListeners` | 6to4, ISATAP and operator-chosen NAT64 forms of an own address are not matched | Accepted: documented; list them in `own_addresses` |
+| SR-206 | Info | tenant state | No test showed that a build with an unbound key source is refused; the load-time test saw IdP and actor sources only | Fixed: a build test, and agent sources in the load-time test |
 
 ## Findings
 
@@ -77,7 +87,7 @@ A discovery document can name a key URL on another origin, and the tenant writes
 
 ### SR-183: literal addresses skip the resolver (Info, accepted)
 
-The HTTP client connects to a literal IP address without asking the resolver. So for a URL such as `https://10.0.0.5:8443/` the resolver cannot help. A notifier, an export sink and a key fetch call `ClientEgress::check_target` before each request, which checks a literal address against the list and the own addresses. The proxy does not: it checks each upstream URL once, when it is mounted, and then only the connect layer checks the peer. So an upstream whose literal address becomes an own address after the mount (an interface added, or `own_addresses` changed without a new state) is refused at connect, after the TCP connection, and over `https://` after the handshake. A redirect is never followed, so no literal address reaches a client unchecked. Test `internal_addresses_are_refused_before_any_connection` covers loopback, link-local, private ranges and IPv4-mapped IPv6, written as literals and as names.
+The HTTP client connects to a literal IP address without asking the resolver. So for a URL such as `https://10.0.0.5:8443/` the resolver cannot help. A notifier, an export sink and a key fetch call `ClientEgress::check_target` before each request, which checks a literal address against the list and the own addresses. The proxy does not: it checks each upstream URL once, when it is mounted, and then only the connect layer checks the peer. So an upstream whose literal address becomes an own address after the mount (an interface added, or `own_addresses` changed without a new state) is refused at connect, after the TCP connection, and over `https://` after the handshake. And at every stage an address that comes onto this host is refused only from the next read of the interfaces, up to 5 seconds later; a connection opened to it in that window may be reused from the client's pool for later requests while it stays open (SR-202). A redirect is never followed, so no literal address reaches a client unchecked. Test `internal_addresses_are_refused_before_any_connection` covers loopback, link-local, private ranges and IPv4-mapped IPv6, written as literals and as names.
 
 ### SR-184: listeners on port 0 (Info, accepted)
 
@@ -85,13 +95,13 @@ A listener configured with port 0 gets its port from the system when it binds, s
 
 ### SR-185: `GET /admin/tenants` reads each tenant's audit head (Info, accepted)
 
-To fill `ready`, each call reads the audit head of every served tenant, on the blocking pool. The cost grows with the number of tenants. Only the platform's admins can call it, and the read is the same one `/readyz` makes for the default tenant. Since SR-189 each read is bounded, and at most 4 run at once.
+To fill `ready`, each call reads the audit head of every served tenant, on the blocking pool. The cost grows with the number of tenants. Only the platform's admins can call it, and the read is the same one `/readyz` makes for the default tenant. Since SR-189 each read is bounded, and at most 4 run at once; since SR-204 the whole list answers within 5 seconds. What stays: each stalled tenant holds one blocking thread, and on Postgres one store connection, until its read really ends; a later list neither waits for it nor starts another.
 
 ### SR-186: unread interfaces failed open (Low, fixed)
 
 - **What it was.** A listener on `0.0.0.0` or `::` counts at every address of this host. Which addresses those are came from a read of the network interfaces, made inside the resolver's future. When that read failed, only loopback and the unspecified address counted as this host, so a tenant URL at another address of this host, at the port of such a listener, passed every check and reached the listener with a request.
-- **Effect.** Low: the read fails rarely and a tenant cannot make it fail, but when it does the check that keeps a tenant off the admin and metrics listeners is off. The read also ran on an async thread.
-- **Fix.** A thread of its own reads the interfaces every 5 seconds and keeps a snapshot. No check reads them itself. Before the first read and after a failed one, every address counts as this host's at the port of a listener on the unspecified address, so the check refuses more, never less. A warning is logged at most every ten minutes.
+- **Effect.** Low: the read fails rarely, and this review found no way for a tenant to make it fail (it was not shown that none exists), but when it does the check that keeps a tenant off the admin and metrics listeners is off. The read also ran on an async thread.
+- **Fix.** A thread of its own reads the interfaces every 5 seconds and keeps a snapshot. No check reads them itself. Before the first read, every address counts as this host's at the port of a listener on the unspecified address, so the check refuses more, never less; SR-201 then made the first read happen before any check, kept the last good read through a failed one for 30 seconds, and aged out a snapshot not read again. A warning is logged at most every ten minutes.
 - **Tests.** `with_the_interfaces_unread_a_wildcard_listeners_port_is_refused_everywhere` goes through the resolver with a wildcard listener and an address that is not loopback; `this_host_is_its_interface_addresses_not_what_a_bind_accepts`.
 
 ### SR-187: own addresses the server cannot see (Low, fixed)
@@ -101,18 +111,20 @@ To fill `ready`, each call reads the audit head of every served tenant, on the b
 - **Fix.** `[tenancy] own_addresses`: IP addresses and CIDR ranges, set by the platform only and checked at start. They are refused at any port, not only the listeners' ports, since such a device may send another port to a listener and the server cannot see how it maps them. What stays open: an address of this kind the operator did not list.
 - **Tests.** `own_addresses_are_refused_at_every_port`, `own_listeners_of_a_config_hold_every_listener_and_own_address`, `the_enabled_checks` (an entry that does not parse stops the start).
 
-### SR-188: a refusal told the tenant why (Low, fixed)
+### SR-188: a refusal told the tenant why (Low, fixed in part)
 
 - **What it was.** An export sink's `last_error`, which the tenant reads at `GET /t/{tenant}/admin/audit/export/sinks`, held the egress rule's reason: that the address was one of the server's own listeners, or was not in a listed range, or that the name was not listed.
 - **Effect.** Low: a tenant could map which addresses and ports are the server's own, and what the list holds, one sink URL at a time.
 - **Fix.** Every refusal shows as "refused by the egress rule", at every stage (`target`, `resolve`, `connect`); the reason goes to the platform's log with the tenant. Checked, tenant-visible: the export sinks route (`last_error`, fixed text now); the notifiers (no tenant route shows their errors; readiness shows only `ok`, `degraded`, `held` or `off`; their error is the fixed text too); the key fetch errors of IdPs, actor trust, `jwks_url` agents and SPIFFE bundles (a tenant's caller gets a fixed code such as `jwks_unavailable`, the detail only in the log, SR-17); the proxy's upstream error (a fixed `upstream_unreachable`, the error only in the log); readiness (enum values only); audit records (no error text).
 - **Tests.** `a_refused_send_reads_the_same_whatever_the_reason` (an own listener, an internal address, a name outside the list, and a listed name that resolves to an own listener read the same, and no listener is connected to); the notifier and sink tests assert the fixed text.
+- **What the fixed text does not hide.** A tenant that controls DNS for a listed name can make it resolve to an address that is public or inside a listed range; then the only reason left for a refusal is that the address is one of the server's own, so it learns that one address is the server's, one address at a time. And the stage shows in how a refusal behaves, not in its text: a refusal before the request (`target`) or at lookup (`resolve`) fails the send at once, while one at `connect` comes after a TCP connection; the tenant sees the same text and the same retry, but a tenant that times its sink's `last_error` can tell them apart. It learns neither the listener nor the port mapping.
+- **Build-time errors.** The reasons a client's build carries (`detail()`) were traced to where they end: the proxy's `[[upstreams]]` errors (`tenancy/proxy.rs:111`, `:117`) go up through `runtime::build` to the warning at `tenancy/routes.rs:376`, and the tenant gets `404 tenant_unknown`; a sink's build error (`audit_export/http.rs:170`) goes to `failed` at `tenancy/workers.rs:758` (logged at `:608`), so no sink is started and none is listed; a notifier's (`notify.rs:1341`) goes to `held` at `tenancy/workers.rs:665` and `:715` (logged at `:617`), and the tenant sees only `held` in its readiness. No tenant route returns them. One tenant route does return a load-time refusal: `POST /t/{tenant}/admin/policies/reload` answers `policy_invalid` with the reason of `load_one` (`tenancy/policy_reload.rs:274`, `:303`), which may hold `the URL is refused: ...` from the load-time check (`tenancy/spec.rs:408`). It can carry an egress reason only when the tenant's other files are the ones loaded last (`tenancy/policy_reload.rs:243-250` refuses a reload otherwise, before any load), so only for a URL that passed at the last load and is refused now because the platform's own addresses or list changed. Accepted: the tenant learns that a URL it already set is now refused, and why.
 
 ### SR-189: an unbounded readiness read (Low, fixed)
 
 - **What it was.** The read of a tenant's chain head had no timeout, and `GET /admin/tenants` read every tenant's head one after another.
 - **Effect.** Low: a tenant's stalled store held each readiness request, and one blocking thread per request, until it answered; the platform's list waited for it too.
-- **Fix.** Each read has 2 seconds. One read per tenant runs at a time: a read that timed out keeps its place until it really ends, and a request meanwhile answers `degraded` at once. The list reads at most 4 heads at once. The tenant route counts in the tenant's admin share of requests in flight (`/t/{tenant}/admin/*`; only `/readyz` itself is not shed).
+- **Fix.** Each read has 2 seconds from its start. One read per tenant runs at a time: a request that comes while it runs waits for it and shares its answer within the same 2 seconds (SR-200); a read past its 2 seconds keeps its place until it really ends, and a request meanwhile answers `degraded` at once. The list reads at most 4 heads at once, and answers within 5 seconds (SR-204). The tenant route counts in the tenant's admin share of requests in flight (`/t/{tenant}/admin/*`; only `/readyz` itself is not shed).
 - **Tests.** `a_stalled_chain_head_read_is_bounded_and_not_repeated` (a stall injected in the read, no sleep), `a_tenant_whose_chain_cannot_be_read_is_not_ready_at_its_route_and_in_the_list`, `the_list_reads_at_most_its_cap_of_heads_at_once`.
 
 ### SR-190: special-purpose ranges counted as public (Low, fixed)
@@ -133,7 +145,7 @@ The 64 origins a tenant state could learn were shared by all its key sources, an
 
 ### SR-194: logs a tenant could flood (Info, fixed)
 
-The readiness warning and the refusal lines were logged once per request. A tenant could fill the platform's log. Now each is logged at most once a minute per tenant (and stage, for a refusal), with the count of lines left out. The resolve stage now logs too, with the tenant.
+The readiness warning and the refusal lines were logged once per request. A tenant could fill the platform's log. Now each is logged at most once a minute per tenant (and stage and kind, own address or not, for a refusal: SR-203), with the count of lines left out. The resolve stage now logs too, with the tenant. Each limiter keeps at most 4096 keys: when it is full and every key is inside its minute, a new key logs nothing until one ages out, so memory stays bounded and many tenants refused at once can lose lines for up to a minute; a key already held keeps its own window.
 
 ### SR-195: key sources outside the tenant's rule (Info, fixed)
 
@@ -150,6 +162,46 @@ A tenant's readiness has `checkpoint_lane`: whether `[audit.sink]` is configured
 ### SR-198: one egress list for every tenant (Info, accepted)
 
 `egress_allow` is one list for all tenants: a range listed for one tenant's IdP is open to every tenant. A listed range is allowed whether public or not, so `0.0.0.0/0` or `::/0` opens loopback and `169.254.169.254` too; only the own-address check still holds. A list per tenant is not built. Documented in the threat model and the config reference.
+
+### SR-199: an `egress_allow` range in NAT64 form read as IPv4 (High when configured, fixed)
+
+- **What it was.** The fix of SR-191 taught the one address parser to read a NAT64 (`64:ff9b::/96`) address as the IPv4 address it carries, and that parser served both `own_addresses` and `egress_allow`. So an `egress_allow` entry `64:ff9b::/96` parsed as `0.0.0.0/0`, and `64:ff9b::a00:0/104` as `10.0.0.0/8`. An IPv4-mapped range (`::ffff:0:0/96`) did the same.
+- **Effect.** High when an operator lists such a range, none otherwise: every tenant's names could resolve to loopback, `169.254.169.254` and the private ranges. Never released: the parser change came in the same branch.
+- **Fix.** Two readings. `canonical_ip` reads only an IPv4-mapped address as IPv4, as before this branch; `own_ip` also reads a NAT64 one, and only `own_addresses` and the listeners use it. An `egress_allow` range keeps its literal meaning: `64:ff9b::/96` holds the NAT64 addresses only. A single IPv4-mapped address is the IPv4 address it carries; a range written in IPv4-mapped form is refused at start ("write it as an IPv4 range"), since it would otherwise read as the IPv4 range.
+- **Tests.** `a_nat64_allow_range_is_only_the_nat64_addresses` (`127.0.0.1`, `169.254.169.254`, `10.x`, `8.8.8.8` and `0.0.0.0`, plain and IPv4-mapped, are outside both NAT64 entries; a NAT64 address is inside; the IPv4-mapped ranges are refused; the NAT64 form of an own address and a range in NAT64 form still count), `own_addresses_are_refused_at_every_port`.
+
+### SR-200: a false `503` for a second probe (Low, fixed)
+
+- **What it was.** One read of a tenant's head ran at a time, and any request that came while it ran answered `Busy`, so `degraded` and `503`, even for a healthy chain whose read would answer in a millisecond. Two probes at once, or a probe and the platform's list, made a ready tenant look down.
+- **Fix.** A request that finds a read in flight waits for it, within 2 seconds of that read's start, and shares its answer (a `watch` channel). Only once that read is past its 2 seconds does a request answer `degraded` at once.
+- **Tests.** `overlapping_probes_of_a_healthy_chain_share_one_read` (two probes and the list overlap one read held by a hook: both `200`, the list `ok`, the store read once), `a_stalled_chain_head_read_is_bounded_and_not_repeated`.
+
+### SR-201: the interface snapshot at start and after its thread stopped (Low, fixed)
+
+- **What it was.** The snapshot of SR-186 was read first by its thread, after `OwnListeners::of` returned, so tenants loaded at start ran without it; a single failed read dropped it; and a thread that died or hung left the last snapshot in force for ever.
+- **Effect.** Low: the first two refused too much (a tenant URL at a wildcard listener's port refused at every address); the last failed open for any address added after the thread stopped.
+- **Fix.** The first read is made before `start` returns; the process's snapshot is made and started the first time any `OwnListeners` is, so none can read a snapshot that was never started. A failed read keeps the last good one, and a snapshot counts for 30 seconds after its read: past that, with reads failing or no thread reading, the check fails closed. The reader and the clock are injected in the tests.
+- **Tests.** `a_snapshot_lasts_its_grace_after_its_read_then_the_check_fails_closed`, `the_first_read_is_made_before_start_returns`, `the_listeners_of_a_config_read_a_snapshot_already_read`.
+
+### SR-202: an address that comes onto the host, and pooled connections (Info, accepted)
+
+An address that comes onto this host while the server runs (a virtual IP that fails over to it, an interface added) is refused at a wildcard listener's port only from the next read, up to 5 seconds later. A connection a tenant client opens to it in that window passes the connect layer, which checks only new connections, and the client's pool may reuse it for later requests while it stays open. reqwest has no way to drop a client's pooled connections when the snapshot changes, so this is documented, not closed: in the code (`OwnListenerLayer`), the config reference, the threat model and the CHANGELOG, with the advice to list virtual IPs in `own_addresses`, which are refused from the start.
+
+### SR-203: an own-listener refusal hidden in the log (Info, fixed)
+
+The refusal log of SR-194 kept one window per tenant and stage, so a tenant could keep that window busy with refusals of a name not listed and have a refusal for an own listener in the same minute left out. The window is now per tenant, stage and kind (own or not), and each line says which. Test `refusals_are_logged_once_a_window_and_an_own_one_is_never_hidden`, which also fails when the limiter is not used.
+
+### SR-204: the list with every chain stalled (Info, fixed)
+
+With every chain stalled, `GET /admin/tenants` took one 2-second bound per 4 tenants. It now answers within 5 seconds; a tenant whose head was not read by then is shown with `chain` `degraded`, and the reads already started go on alone. Test `the_list_answers_within_its_deadline_with_every_chain_stalled`. The blocking thread and connection a stalled read holds are in SR-185.
+
+### SR-205: other IPv6 forms of an own address (Info, accepted)
+
+Only the IPv4-mapped form and the well-known NAT64 prefix are read as the IPv4 address they carry when matched against own addresses. A 6to4 (`2002::/16`) or ISATAP form, and an address under a NAT64 prefix the operator chose (RFC 6052 network-specific), are not; such an address passes as an IPv6 address unless it is listed. The config reference says to list those forms in `own_addresses` when a tenant's name can resolve to them.
+
+### SR-206: the unbound-source guard untested (Info, fixed)
+
+`all_bound_to` refused a state with a key source not bound to its tenant, but no test made a build with such a source, and the load-time test saw only IdP and actor sources. The guard already covers agents' and PEPs' `jwks_url` caches and SPIFFE bundle sources (`ClientSets::bound_to`, `clientauth.rs`), and the load-time capture now records them too. Tests `a_build_with_a_key_source_not_bound_to_the_tenant_is_refused` (the sources of one build made as if outside `with_egress`) and `the_load_checks_build_key_sources_under_the_tenants_rule` (an IdP and a `jwks_url` agent). What is checked is the handle each source holds; the reqwest client inside cannot be inspected for its resolver, so that it uses it is shown by behaviour: `no_tenant_client_takes_a_proxy_from_the_environment` and the own-listener connection tests of each client kind.
 
 ## Tried and held
 
@@ -202,6 +254,26 @@ The second round ran the table above again (every row still fails its tests) and
 | No rate limit on log lines | `one_line_per_key_and_window` |
 | `192.88.99.0/24` counted as public | `only_public_addresses_pass_without_a_range` |
 | `2001:20::/28` counted as public | `only_public_addresses_pass_without_a_range` |
+
+The third round:
+
+| Guard removed | Test that failed |
+|---|---|
+| An `egress_allow` range reads NAT64 addresses as IPv4 | `a_nat64_allow_range_is_only_the_nat64_addresses` |
+| An `own_addresses` range does not read NAT64 addresses as IPv4 | `a_nat64_allow_range_is_only_the_nat64_addresses` |
+| A range in IPv4-mapped form accepted in `egress_allow` | `a_nat64_allow_range_is_only_the_nat64_addresses` |
+| A request during a read of the head answers `degraded` at once | `overlapping_probes_of_a_healthy_chain_share_one_read` |
+| No deadline on `GET /admin/tenants` | `the_list_answers_within_its_deadline_with_every_chain_stalled` |
+| The first read of the interfaces made after `start` returns | `the_first_read_is_made_before_start_returns`, `the_listeners_of_a_config_read_a_snapshot_already_read` |
+| A failed read drops the snapshot | `a_snapshot_lasts_its_grace_after_its_read_then_the_check_fails_closed` |
+| A snapshot never ages out | `a_snapshot_lasts_its_grace_after_its_read_then_the_check_fails_closed` |
+| The process's snapshot never started | `the_listeners_of_a_config_read_a_snapshot_already_read` |
+| Refusals logged without the limiter | `refusals_are_logged_once_a_window_and_an_own_one_is_never_hidden` |
+| The log key without own or not | `refusals_are_logged_once_a_window_and_an_own_one_is_never_hidden` |
+| `build_checked` without `all_bound_to` | `a_build_with_a_key_source_not_bound_to_the_tenant_is_refused` |
+| Agents' key sources left out of `ClientSets::bound_to` | `the_load_checks_build_key_sources_under_the_tenants_rule` |
+
+Not a separate row: dropping the check that answers `degraded` at once for a read past its bound changes nothing, since a request then waits until a deadline that has already passed and times out at once, with the same answer.
 
 ## Differences from the design
 

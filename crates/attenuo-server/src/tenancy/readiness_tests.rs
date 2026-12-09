@@ -339,7 +339,7 @@ async fn a_stalled_chain_head_read_is_bounded_and_not_repeated() {
     assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
     release.send(()).unwrap();
     until("the stalled read to end", || {
-        !tenancy.head_reads.lock().unwrap().contains("alpha")
+        !tenancy.head_reads.lock().unwrap().contains_key("alpha")
     })
     .await;
     *tenancy.before_head_read.lock().unwrap() = None;
@@ -379,4 +379,110 @@ async fn the_list_reads_at_most_its_cap_of_heads_at_once() {
     *tenancy.head_reads_at_once.lock().unwrap() = Some(8);
     assert_eq!(listed(&app, "alpha").await["checks"]["chain"], "ok");
     assert_eq!(inside.lock().unwrap().1, 2, "the reads did not overlap");
+}
+
+/// Two readiness probes of a healthy chain that overlap, and the platform's list overlapping
+/// them, all answer the chain `ok`: a caller that comes while a read of the head runs waits
+/// for that read and shares its result, rather than counting the chain as not answering. The
+/// store is read once. The read is held by a hook until every caller has asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_probes_of_a_healthy_chain_share_one_read() {
+    let (_f, app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::Mutex::new(released));
+    let seen = Arc::clone(&entered);
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |t: &str| {
+        if t == "alpha" {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1));
+        }
+        Ok(())
+    }));
+    let viewer = op_token("alpha", "viewer");
+    let first = {
+        let (app, viewer) = (app.clone(), viewer.clone());
+        tokio::spawn(async move { get(&app, "/t/alpha/admin/readyz", &viewer).await })
+    };
+    until("the first read to reach the store", || {
+        entered.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    let second = {
+        let (app, viewer) = (app.clone(), viewer.clone());
+        tokio::spawn(async move { get(&app, "/t/alpha/admin/readyz", &viewer).await })
+    };
+    let list = {
+        let app = app.clone();
+        tokio::spawn(async move { listed(&app, "alpha").await })
+    };
+    // Let both callers reach the read in flight, then let it answer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.send(()).unwrap();
+    let (first, second, list) = (
+        first.await.unwrap(),
+        second.await.unwrap(),
+        list.await.unwrap(),
+    );
+    for a in [&first, &second] {
+        assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+        assert_eq!(a.json()["checks"]["chain"], "ok");
+    }
+    assert_eq!(list["checks"]["chain"], "ok", "{list}");
+    assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    *tenancy.before_head_read.lock().unwrap() = None;
+}
+
+/// With every chain stalled, `GET /admin/tenants` still answers within its deadline, each
+/// tenant whose head was not read shown `not_ready` with `chain` `degraded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_answers_within_its_deadline_with_every_chain_stalled() {
+    let (_f, app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.head_read_timeout.lock().unwrap() = Some(Duration::from_secs(60));
+    *tenancy.list_reads_deadline.lock().unwrap() = Some(Duration::from_millis(300));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = Arc::clone(&release);
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !released.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }));
+    let started = std::time::Instant::now();
+    let list = tokio::time::timeout(
+        Duration::from_secs(10),
+        get(&app, "/admin/tenants", &platform_token("admin")),
+    )
+    .await
+    .expect("the list answered");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(list.status, StatusCode::OK);
+    for name in ["alpha", "beta"] {
+        let ready = list.json()["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["ready"]
+            .clone();
+        assert_eq!(ready["status"], "not_ready", "{name}: {ready}");
+        assert_eq!(ready["checks"]["chain"], "degraded", "{name}: {ready}");
+    }
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    until("the stalled reads to end", || {
+        tenancy.head_reads.lock().unwrap().is_empty()
+    })
+    .await;
+    *tenancy.before_head_read.lock().unwrap() = None;
 }

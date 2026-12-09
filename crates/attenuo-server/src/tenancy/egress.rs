@@ -79,15 +79,37 @@ pub struct OwnListeners {
 }
 
 /// Where the addresses of this host's interfaces come from.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum HostAddrs {
-    /// The snapshot the refresh thread keeps ([`start_host_addrs_refresh`]).
-    #[default]
-    System,
+    /// A snapshot kept by a refresh thread ([`HostAddrsCache`]): the process's
+    /// ([`host_addrs`]), or a test's.
+    Cache(Arc<HostAddrsCache>),
     /// Tests: a fixed list, or `None` for interfaces that could not be read.
     #[cfg(test)]
     Fixed(Option<Vec<IpAddr>>),
 }
+
+/// The process's snapshot, started (and read once) on first use: every [`OwnListeners`] made
+/// outside the tests reads a snapshot that has been read.
+impl Default for HostAddrs {
+    fn default() -> Self {
+        Self::Cache(host_addrs())
+    }
+}
+
+impl PartialEq for HostAddrs {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Cache(a), Self::Cache(b)) => Arc::ptr_eq(a, b),
+            #[cfg(test)]
+            (Self::Fixed(a), Self::Fixed(b)) => a == b,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HostAddrs {}
 
 impl OwnListeners {
     /// The listeners at `addrs`.
@@ -96,15 +118,15 @@ impl OwnListeners {
             listeners: addrs
                 .into_iter()
                 .filter(|a| a.port() != 0)
-                .map(|a| SocketAddr::new(canonical_ip(a.ip()), a.port()))
+                .map(|a| SocketAddr::new(own_ip(a.ip()), a.port()))
                 .collect(),
             addresses: Vec::new(),
-            host: HostAddrs::System,
+            host: HostAddrs::default(),
         }
     }
 
-    /// The listeners `config` binds, and its `[tenancy] own_addresses`. Starts the refresh of
-    /// this host's interface addresses ([`start_host_addrs_refresh`]).
+    /// The listeners `config` binds, and its `[tenancy] own_addresses`. This host's interface
+    /// addresses come from the process's snapshot (`host_addrs`), read before this returns.
     ///
     /// # Errors
     ///
@@ -127,7 +149,6 @@ impl OwnListeners {
             .tenancy
             .as_ref()
             .map_or(&[][..], |t| t.own_addresses.as_slice());
-        start_host_addrs_refresh();
         Self::new(addrs).with_addresses(own)
     }
 
@@ -143,7 +164,7 @@ impl OwnListeners {
             if entry.is_empty() {
                 return Err("an entry is empty".into());
             }
-            self.addresses.push(Cidr::parse(entry).map_err(|e| {
+            self.addresses.push(Cidr::parse_own(entry).map_err(|e| {
                 if entry.parse::<IpAddr>().is_err() && !entry.contains('/') {
                     format!("`{raw}` is not an IP address or a CIDR range")
                 } else {
@@ -163,6 +184,14 @@ impl OwnListeners {
         self
     }
 
+    /// Tests: `self`, reading this host's interface addresses from `cache`.
+    #[cfg(test)]
+    #[must_use]
+    fn with_host_cache_for_tests(mut self, cache: Arc<HostAddrsCache>) -> Self {
+        self.host = HostAddrs::Cache(cache);
+        self
+    }
+
     /// Whether a connection to `to` reaches this server: an address of `[tenancy]
     /// own_addresses` at any port; or one of the listeners: the same address and port; a
     /// listener on the unspecified address (`0.0.0.0` or `::`) and an address of this host
@@ -172,8 +201,8 @@ impl OwnListeners {
     /// read failed), every address counts as this host's: the check fails closed.
     pub fn reached_by(&self, to: SocketAddr) -> bool {
         match &self.host {
-            HostAddrs::System => {
-                let snapshot = host_snapshot();
+            HostAddrs::Cache(cache) => {
+                let snapshot = cache.current();
                 self.reached_by_with(to, snapshot.as_deref().map(Vec::as_slice))
             }
             #[cfg(test)]
@@ -184,7 +213,7 @@ impl OwnListeners {
     /// [`reached_by`](Self::reached_by) with this host's interface addresses `host` (`None`
     /// when they are not known).
     fn reached_by_with(&self, to: SocketAddr, host: Option<&[IpAddr]>) -> bool {
-        let ip = canonical_ip(to.ip());
+        let ip = own_ip(to.ip());
         if self.addresses.iter().any(|c| c.contains(ip)) {
             return true;
         }
@@ -206,53 +235,117 @@ fn interface_addrs() -> std::io::Result<Vec<IpAddr>> {
 }
 
 /// How often the refresh thread reads this host's interface addresses again: an address
-/// added or removed while the server runs counts from the next read on.
+/// added or removed while the server runs counts from the next read on. Until then an
+/// address newly on this host is not refused as one of its own (see `[tenancy]
+/// own_addresses`, which is refused from the start).
 const HOST_ADDRS_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// This host's interface addresses as last read; `None` before the first read and after a
-/// read that failed.
-static HOST_ADDRS: std::sync::RwLock<Option<Arc<Vec<IpAddr>>>> = std::sync::RwLock::new(None);
+/// How long a snapshot counts after the read that made it. A failed read keeps the last good
+/// snapshot this long, so one passing failure does not refuse every tenant URL at a wildcard
+/// listener's port; past it (reads failing all along, or a refresh thread that died or hangs),
+/// the interfaces count as unread and the check fails closed.
+const HOST_ADDRS_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Start, once per process, the thread that reads this host's interface addresses now and
-/// then every `HOST_ADDRS_REFRESH`, off the async threads: no check reads them itself.
-pub fn start_host_addrs_refresh() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
+/// This host's interface addresses as last read, with when they were read.
+#[derive(Debug, Clone)]
+struct HostSnapshot {
+    addrs: Arc<Vec<IpAddr>>,
+    read_at: std::time::Instant,
+}
+
+/// A reader of this host's interface addresses.
+type ReadAddrs = Box<dyn Fn() -> std::io::Result<Vec<IpAddr>> + Send + Sync>;
+/// A clock.
+type Now = Box<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+/// A snapshot of this host's interface addresses, read by `read` and timed by `now` (the
+/// system's in the process's, [`host_addrs`]; a test's own in the tests).
+pub(crate) struct HostAddrsCache {
+    read: ReadAddrs,
+    now: Now,
+    snapshot: std::sync::RwLock<Option<HostSnapshot>>,
+}
+
+impl std::fmt::Debug for HostAddrsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAddrsCache")
+            .field("snapshot", &self.snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostAddrsCache {
+    fn new(read: ReadAddrs, now: Now) -> Self {
+        Self {
+            read,
+            now,
+            snapshot: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Read the addresses once now, before this returns, then start the thread that reads
+    /// them every [`HOST_ADDRS_REFRESH`], off the async threads: no check reads them itself.
+    fn start(self: &Arc<Self>) {
+        self.refresh();
+        let cache = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("attenuo-host-addrs".into())
-            .spawn(|| loop {
-                refresh_host_addrs(interface_addrs());
+            .spawn(move || loop {
                 std::thread::sleep(HOST_ADDRS_REFRESH);
+                cache.refresh();
             });
         if let Err(e) = spawned {
-            // The snapshot stays unread, so every check fails closed.
+            // The first snapshot ages out after its grace, and then every check fails closed.
             warn_host_addrs_unread(&e);
         }
-    });
-}
+    }
 
-/// Keep `read` as the snapshot: the addresses, or none after a failed read.
-fn refresh_host_addrs(read: std::io::Result<Vec<IpAddr>>) {
-    let next = match read {
-        Ok(addrs) => Some(Arc::new(addrs)),
-        Err(e) => {
-            warn_host_addrs_unread(&e);
-            None
+    /// Read the addresses: a good read replaces the snapshot; a failed one keeps it, with the
+    /// time of its own read, so it ages out after [`HOST_ADDRS_GRACE`].
+    fn refresh(&self) {
+        match (self.read)() {
+            Ok(addrs) => {
+                let next = HostSnapshot {
+                    addrs: Arc::new(addrs),
+                    read_at: (self.now)(),
+                };
+                *self
+                    .snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+            }
+            Err(e) => warn_host_addrs_unread(&e),
         }
-    };
-    *HOST_ADDRS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    /// The addresses of the last good read, or `None` when there was none or it is older than
+    /// [`HOST_ADDRS_GRACE`]: the check then fails closed.
+    fn current(&self) -> Option<Arc<Vec<IpAddr>>> {
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let age = (self.now)().saturating_duration_since(snapshot.read_at);
+        (age <= HOST_ADDRS_GRACE).then_some(snapshot.addrs)
+    }
 }
 
-fn host_snapshot() -> Option<Arc<Vec<IpAddr>>> {
-    HOST_ADDRS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+/// The process's snapshot of this host's interface addresses, made, read once and its refresh
+/// thread started on the first call.
+pub(crate) fn host_addrs() -> Arc<HostAddrsCache> {
+    static CACHE: std::sync::OnceLock<Arc<HostAddrsCache>> = std::sync::OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| {
+        let cache = Arc::new(HostAddrsCache::new(
+            Box::new(interface_addrs),
+            Box::new(std::time::Instant::now),
+        ));
+        cache.start();
+        cache
+    }))
 }
 
-/// Whether `ip` (canonical, [`canonical_ip`]) is an address of this host: loopback, the
+/// Whether `ip` (canonical, [`own_ip`]) is an address of this host: loopback, the
 /// unspecified address, or an address of one of its interfaces in `host`. It is not decided
 /// by binding a socket to `ip`: with non-local binds allowed (`net.ipv4.ip_nonlocal_bind`,
 /// `IP_FREEBIND`) a bind to any address succeeds. When the interfaces are not known
@@ -262,7 +355,7 @@ fn is_this_host(ip: IpAddr, host: Option<&[IpAddr]>) -> bool {
         return true;
     }
     match host {
-        Some(addrs) => addrs.iter().any(|a| canonical_ip(*a) == ip),
+        Some(addrs) => addrs.iter().any(|a| own_ip(*a) == ip),
         None => true,
     }
 }
@@ -285,8 +378,9 @@ fn warn_host_addrs_unread(e: &std::io::Error) {
     *last = Some(now);
     tracing::warn!(
         error = %e,
-        "this host's interface addresses cannot be read; until they are, a tenant URL is \
-         refused at every address with the port of a listener on the unspecified address"
+        "this host's interface addresses cannot be read; the last read counts for 30 seconds, \
+         then until they are read a tenant URL is refused at every address with the port of a \
+         listener on the unspecified address"
     );
 }
 
@@ -298,37 +392,80 @@ enum NamePattern {
     Below(String),
 }
 
-/// An IP range: the address with its host bits cleared, and the prefix length.
+/// An IP range: the address with its host bits cleared, the prefix length, and which IPv6
+/// forms of an IPv4 address it reads as that address ([`Forms`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cidr {
     net: IpAddr,
     prefix: u8,
+    forms: Forms,
+}
+
+/// Which IPv6 addresses that carry an IPv4 address a range reads as that IPv4 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forms {
+    /// IPv4-mapped (`::ffff:0:0/96`) only: a socket to such an address reaches the IPv4
+    /// address itself. A range of `[tenancy] egress_allow` keeps the literal meaning of
+    /// every other IPv6 range: `64:ff9b::/96` is the NAT64 addresses, not every IPv4 address.
+    Mapped,
+    /// IPv4-mapped and NAT64 (`64:ff9b::/96`): the server's own addresses
+    /// ([`OwnListeners`]), so that a NAT64 form of one is refused as the address it reaches.
+    MappedAndNat64,
 }
 
 /// The NAT64 well-known prefix `64:ff9b::/96` (RFC 6052), as the top 96 bits.
 const NAT64_PREFIX: u128 = 0x0064_ff9b_0000_0000_0000_0000;
 
-/// An IPv4-mapped IPv6 address (`::ffff:0:0/96`), or one of the NAT64 well-known prefix
-/// (`64:ff9b::/96`, which a NAT64 gateway turns into the IPv4 address it carries), as that
-/// IPv4 address; anything else as it is.
+/// An IPv4-mapped IPv6 address (`::ffff:0:0/96`) as the IPv4 address it carries; anything
+/// else as it is. A connection to the mapped form is a connection to the IPv4 address.
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// As [`canonical_ip`], and an address of the NAT64 well-known prefix (`64:ff9b::/96`, which
+/// a NAT64 gateway turns into the IPv4 address it carries) as that IPv4 address too. Only for
+/// matching the server's own addresses: never for `[tenancy] egress_allow` ranges, where it
+/// would make `64:ff9b::/96` read as `0.0.0.0/0`.
+fn own_ip(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return IpAddr::V4(v4);
-            }
             let bits = u128::from(v6);
             if bits >> 32 == NAT64_PREFIX {
                 return IpAddr::V4(std::net::Ipv4Addr::from((bits & 0xffff_ffff) as u32));
             }
-            ip
+            IpAddr::V6(v6)
         }
         v4 => v4,
     }
 }
 
+impl Forms {
+    fn canonical(self, ip: IpAddr) -> IpAddr {
+        match self {
+            Self::Mapped => canonical_ip(ip),
+            Self::MappedAndNat64 => own_ip(ip),
+        }
+    }
+}
+
 impl Cidr {
+    /// A range of `[tenancy] egress_allow`. A single IPv4-mapped address is the IPv4 address
+    /// it carries; a range of them is refused (written as IPv4, it cannot be misread), and a
+    /// NAT64 range is the IPv6 range it is.
     fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_as(text, Forms::Mapped)
+    }
+
+    /// A range of `[tenancy] own_addresses`: a range of IPv4-mapped or NAT64 addresses is the
+    /// IPv4 range it carries, and each of those forms of an address in it counts.
+    fn parse_own(text: &str) -> Result<Self, String> {
+        Self::parse_as(text, Forms::MappedAndNat64)
+    }
+
+    fn parse_as(text: &str, forms: Forms) -> Result<Self, String> {
         let (ip, prefix) = match text.split_once('/') {
             Some((ip, p)) => {
                 let prefix: u8 = p
@@ -341,16 +478,21 @@ impl Cidr {
         let given: IpAddr = ip
             .parse()
             .map_err(|_| format!("`{text}` is neither a host name nor an IP address or range"))?;
-        let ip = canonical_ip(given);
-        // A range of IPv4-mapped or NAT64 addresses is the IPv4 range they carry: its prefix
-        // counts the IPv6 bits, of which the first 96 are the mapping's own.
+        let ip = forms.canonical(given);
         let prefix = match prefix {
+            Some(_) if given.is_ipv6() && ip.is_ipv4() && forms == Forms::Mapped => {
+                return Err(format!(
+                    "`{text}`: a range of IPv4-mapped addresses; write it as an IPv4 range"
+                ));
+            }
+            // A range of IPv4-mapped or NAT64 addresses is the IPv4 range they carry: its
+            // prefix counts the IPv6 bits, of which the first 96 are the mapping's own.
             Some(p) if given.is_ipv6() && ip.is_ipv4() => {
                 Some(p.checked_sub(96).ok_or_else(|| {
                     format!(
-                    "`{text}`: a range of IPv4-mapped or NAT64 addresses needs a prefix length \
-                     of at least 96"
-                )
+                        "`{text}`: a range of IPv4-mapped or NAT64 addresses needs a prefix \
+                         length of at least 96"
+                    )
                 })?)
             }
             p => p,
@@ -363,11 +505,12 @@ impl Cidr {
         Ok(Self {
             net: mask(ip, prefix),
             prefix,
+            forms,
         })
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        let ip = canonical_ip(ip);
+        let ip = self.forms.canonical(ip);
         ip.is_ipv4() == self.net.is_ipv4() && mask(ip, self.prefix) == self.net
     }
 }
@@ -674,13 +817,29 @@ pub const REFUSED: &str = "refused by the egress rule";
 #[derive(Debug)]
 pub struct EgressRefused {
     detail: String,
+    /// Whether it was refused for reaching this server (an own listener or own address).
+    own: bool,
 }
 
 impl EgressRefused {
     fn new(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
+            own: false,
         }
+    }
+
+    /// A refusal for reaching this server.
+    fn own(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            own: true,
+        }
+    }
+
+    /// Whether it was refused for reaching this server: for the platform's log only.
+    pub fn is_own(&self) -> bool {
+        self.own
     }
 
     /// Why, naming the host, the address or the port: for the platform's log only.
@@ -717,17 +876,23 @@ static REFUSAL_LOG: crate::tenancy::log_limit::LogLimit =
     crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// Log, within [`REFUSAL_LOG`], that the egress rule refused a request of `tenant` at
-/// `stage` (`resolve`, `target`, `connect`) for `detail`.
-fn note_refusal(tenant: &str, stage: &'static str, detail: &str) {
-    if let Some(left_out) = REFUSAL_LOG.allow(&format!("{tenant}\u{0}{stage}")) {
-        tracing::warn!(
-            tenant,
-            stage,
-            detail,
-            left_out,
-            "a tenant's request was refused by [tenancy] egress_allow"
-        );
-    }
+/// `stage` (`resolve`, `target`, `connect`). The window is per tenant, stage and whether the
+/// refusal was for reaching this server, so a stream of dull refusals (a name not listed)
+/// cannot hide one that reached for an own listener. Returns whether a line was written.
+fn note_refusal(tenant: &str, stage: &'static str, refused: &EgressRefused) -> bool {
+    let kind = if refused.own { "own" } else { "other" };
+    let Some(left_out) = REFUSAL_LOG.allow(&format!("{tenant}\u{0}{stage}\u{0}{kind}")) else {
+        return false;
+    };
+    tracing::warn!(
+        tenant,
+        stage,
+        own = refused.own,
+        detail = refused.detail(),
+        left_out,
+        "a tenant's request was refused by [tenancy] egress_allow"
+    );
+    true
 }
 
 /// Where a tenant client sends its requests: the scheme, the host as every check compares it
@@ -874,20 +1039,22 @@ impl Resolve for EgressResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = normal_name(name.as_str());
         let tenant = Arc::clone(&self.tenant);
-        let refuse = move |detail: String| -> Box<dyn std::error::Error + Send + Sync> {
-            note_refusal(&tenant, "resolve", &detail);
-            Box::new(EgressRefused::new(detail))
+        let refuse = move |e: EgressRefused| -> Box<dyn std::error::Error + Send + Sync> {
+            note_refusal(&tenant, "resolve", &e);
+            Box::new(e)
         };
         let ports = self.origins.ports_of(&host);
         if ports.is_empty() {
-            let e = refuse(format!(
+            let e = refuse(EgressRefused::new(format!(
                 "the host `{host}` is not an origin this client was made for"
-            ));
+            )));
             return Box::pin(std::future::ready(Err(e)));
         }
         let named = self.allow.allows_name(&host) && !is_localhost(&host);
         if !named && !is_localhost(&host) {
-            let e = refuse(format!("the host `{host}` is not listed"));
+            let e = refuse(EgressRefused::new(format!(
+                "the host `{host}` is not listed"
+            )));
             return Box::pin(std::future::ready(Err(e)));
         }
         let allow = Arc::clone(&self.allow);
@@ -899,9 +1066,9 @@ impl Resolve for EgressResolver {
                 .filter(|a| allow.allows_address(a.ip()) || (named && is_public(a.ip())))
                 .collect();
             if allowed.is_empty() {
-                return Err(refuse(format!(
+                return Err(refuse(EgressRefused::new(format!(
                     "the host `{host}` resolves to no public address and none inside its ranges"
-                )));
+                ))));
             }
             let own = allow.own_listeners();
             let (dropped, kept): (Vec<SocketAddr>, Vec<SocketAddr>) =
@@ -919,11 +1086,11 @@ impl Resolve for EgressResolver {
                     shown.join(", ")
                 );
                 if kept.is_empty() {
-                    return Err(refuse(format!(
+                    return Err(refuse(EgressRefused::own(format!(
                         "the host `{host}` resolves only to this server's own listeners ({detail})"
-                    )));
+                    ))));
                 }
-                drop(refuse(detail));
+                drop(refuse(EgressRefused::own(detail)));
             }
             Ok(Box::new(kept.into_iter()) as Addrs)
         })
@@ -1038,8 +1205,10 @@ impl Egress {
         self.allow.check_host_why(url).map_err(|r| {
             if r.own {
                 EgressCounters::count(&self.counters.target);
+                EgressRefused::own(r.why)
+            } else {
+                EgressRefused::new(r.why)
             }
-            EgressRefused::new(r.why)
         })
     }
 }
@@ -1125,7 +1294,7 @@ impl ClientEgress {
     /// Why the URL may not be fetched; it shows as [`REFUSED`].
     pub fn check_target(&self, url: &reqwest::Url) -> Result<(), EgressRefused> {
         self.check_target_inner(url).inspect_err(|e| {
-            note_refusal(&self.tenant, "target", e.detail());
+            note_refusal(&self.tenant, "target", e);
         })
     }
 
@@ -1172,6 +1341,14 @@ impl ClientEgress {
 /// refuse such an address before any connection, so this layer is reached only if they were
 /// passed by: a literal address in a URL whose check was not made, or an address of this
 /// host that the last read of its interfaces did not hold yet.
+///
+/// What neither layer closes: an address that appears on this host (a VIP moved to it, an
+/// interface added) is not refused until the next read of the interfaces, up to
+/// `HOST_ADDRS_REFRESH` (5 seconds) later; a connection opened to it in that window is
+/// checked only when it is made, so the client's pool may reuse it for later requests for as
+/// long as it stays open. reqwest offers no way to drop a client's pooled connections when the snapshot
+/// changes, so this is documented, not closed: list such addresses in `[tenancy]
+/// own_addresses`, which is refused from the start.
 #[derive(Debug, Clone)]
 pub struct OwnListenerLayer {
     own: Arc<OwnListeners>,
@@ -1234,20 +1411,20 @@ where
             let peer = extras
                 .get::<hyper_util::client::legacy::connect::HttpInfo>()
                 .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
-            let detail = match peer {
+            let refused = match peer {
                 Some(peer) if !own.reached_by(peer) => return Ok(conn),
                 Some(peer) => {
                     EgressCounters::count(&counters.connect);
-                    format!(
+                    EgressRefused::own(format!(
                         "the address {} port {} reaches this server's own listeners",
                         peer.ip(),
                         peer.port()
-                    )
+                    ))
                 }
-                None => "the connection does not report its peer address".to_owned(),
+                None => EgressRefused::new("the connection does not report its peer address"),
             };
-            note_refusal(&tenant, "connect", &detail);
-            Err(EgressRefused::new(detail).into())
+            note_refusal(&tenant, "connect", &refused);
+            Err(refused.into())
         })
     }
 }
@@ -1744,15 +1921,6 @@ mod tests {
             assert!(reached(a, None), "{a}");
         }
         assert!(!reached("8.8.8.8:444", None));
-        // A read that fails empties the snapshot: back to failing closed.
-        refresh_host_addrs(Ok(listed.clone()));
-        refresh_host_addrs(Err(std::io::Error::other("no interfaces")));
-        // (The snapshot is the process's; other tests may refresh it, so only its state after
-        // a failed read is checked, through a listener that reads it.)
-        let system = OwnListeners::new(["0.0.0.0:443".parse().unwrap()]);
-        if host_snapshot().is_none() {
-            assert!(system.reached_by("8.8.8.8:443".parse().unwrap()));
-        }
         // An address a bind accepts is not this host's unless the list holds it. Shown with
         // one of this host's own addresses when it has one other than loopback (a bind to it
         // succeeds without any sysctl); every assertion above holds without it.
@@ -1766,6 +1934,120 @@ mod tests {
             assert!(!reached(&format!("{real}:443"), Some(&listed)), "{real}");
             assert!(reached(&format!("{real}:443"), Some(&[real])), "{real}");
         }
+    }
+
+    /// The refusal log is limited: one line per tenant, stage and kind a window. A refusal
+    /// for reaching this server has a window of its own, so dull refusals do not hide it.
+    #[test]
+    fn refusals_are_logged_once_a_window_and_an_own_one_is_never_hidden() {
+        let other = EgressRefused::new("the host `x.test` is not listed");
+        let own = EgressRefused::own("the address 127.0.0.1 port 8443 reaches this server");
+        let t = "log-limit-tenant";
+        assert!(note_refusal(t, "target", &other));
+        assert!(!note_refusal(t, "target", &other));
+        assert!(note_refusal(t, "target", &own));
+        assert!(!note_refusal(t, "target", &own));
+        assert!(!note_refusal(t, "target", &other));
+        assert!(note_refusal(t, "resolve", &other));
+        assert!(note_refusal("log-limit-other", "target", &other));
+    }
+
+    /// A test's snapshot: the reads `reads` answers in turn (the last again once they run
+    /// out), timed by a clock the test moves.
+    fn test_cache(
+        reads: Vec<std::io::Result<Vec<IpAddr>>>,
+    ) -> (
+        Arc<HostAddrsCache>,
+        Arc<std::sync::Mutex<std::time::Instant>>,
+    ) {
+        let clock = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let reads = std::sync::Mutex::new(std::collections::VecDeque::from(reads));
+        let at = Arc::clone(&clock);
+        let cache = HostAddrsCache::new(
+            Box::new(move || {
+                let mut reads = reads.lock().unwrap();
+                let next = if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    match reads.front().unwrap() {
+                        Ok(a) => Ok(a.clone()),
+                        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                    }
+                };
+                next
+            }),
+            Box::new(move || *at.lock().unwrap()),
+        );
+        (Arc::new(cache), clock)
+    }
+
+    /// The snapshot: a failed read keeps the last good one for its grace, then the check
+    /// fails closed; a snapshot not read again for longer than the grace (a refresh thread
+    /// that died or hangs) fails closed too; a good read restores it. A listener on the
+    /// unspecified address shows it: an address that is not this host's is refused at its
+    /// port only while the snapshot is unread.
+    #[test]
+    fn a_snapshot_lasts_its_grace_after_its_read_then_the_check_fails_closed() {
+        let host: Vec<IpAddr> = vec!["192.0.2.50".parse().unwrap()];
+        let (cache, clock) = test_cache(vec![
+            Ok(host.clone()),
+            Err(std::io::Error::other("no interfaces")),
+            Err(std::io::Error::other("no interfaces")),
+            Ok(host.clone()),
+        ]);
+        let own = OwnListeners::new(["0.0.0.0:443".parse().unwrap()])
+            .with_host_cache_for_tests(Arc::clone(&cache));
+        let outside = || own.reached_by("198.51.100.1:443".parse().unwrap());
+        let tick = |d: u64| *clock.lock().unwrap() += std::time::Duration::from_secs(d);
+        // Never read: fails closed.
+        assert!(cache.current().is_none());
+        assert!(outside());
+        cache.refresh();
+        assert_eq!(cache.current().as_deref(), Some(&host));
+        assert!(!outside());
+        assert!(own.reached_by("192.0.2.50:443".parse().unwrap()));
+        // A failed read within the grace keeps the snapshot.
+        tick(10);
+        cache.refresh();
+        assert_eq!(cache.current().as_deref(), Some(&host));
+        assert!(!outside());
+        // Failing still, past the grace of the last good read: fails closed.
+        tick(HOST_ADDRS_GRACE.as_secs() - 10 + 1);
+        cache.refresh();
+        assert!(cache.current().is_none());
+        assert!(outside());
+        // A good read again.
+        cache.refresh();
+        assert!(!outside());
+        // No read at all for longer than the grace (the thread is gone): fails closed.
+        tick(HOST_ADDRS_GRACE.as_secs());
+        assert!(!outside());
+        tick(1);
+        assert!(outside());
+    }
+
+    /// The snapshot is read before `start` returns, so a tenant loaded right after start
+    /// sees this host's addresses rather than the fail-closed answer.
+    #[test]
+    fn the_first_read_is_made_before_start_returns() {
+        let host: Vec<IpAddr> = vec!["192.0.2.50".parse().unwrap()];
+        let (cache, _clock) = test_cache(vec![Ok(host.clone())]);
+        cache.start();
+        assert_eq!(cache.current().as_deref(), Some(&host));
+    }
+
+    /// The listeners of a config read the process's snapshot, already read: with a listener on
+    /// the unspecified address, an address that is no interface of this host (TEST-NET-1) is
+    /// not refused at its port, and loopback is. A snapshot not started or not read would
+    /// refuse every address there.
+    #[test]
+    fn the_listeners_of_a_config_read_a_snapshot_already_read() {
+        let mut config = crate::config::Config::default();
+        config.server.listen = "0.0.0.0:18443".parse().unwrap();
+        let own = OwnListeners::of(&config).unwrap();
+        assert!(own.reached_by("127.0.0.1:18443".parse().unwrap()));
+        assert!(!own.reached_by("192.0.2.1:18443".parse().unwrap()));
+        assert!(!own.reached_by("192.0.2.1:18444".parse().unwrap()));
     }
 
     /// While this host's interfaces are not known, a name that resolves to an address that is
@@ -1918,6 +2200,66 @@ mod tests {
         let e = a.check_url("https://10.96.0.10:8443/").unwrap_err();
         assert!(e.contains("own listeners or own addresses"), "{e}");
         a.check_url("https://10.95.0.10:8443/").unwrap();
+    }
+
+    /// An `egress_allow` range in NAT64 form is the NAT64 addresses it names, never the IPv4
+    /// addresses they carry: `64:ff9b::/96` does not open loopback, the metadata address or
+    /// the private ranges. A range of IPv4-mapped addresses is refused (it would read as the
+    /// IPv4 range); a single mapped address is the IPv4 address. The NAT64 form still counts
+    /// for an own address.
+    #[test]
+    fn a_nat64_allow_range_is_only_the_nat64_addresses() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for entry in ["64:ff9b::/96", "64:ff9b::a00:0/104"] {
+            let a = allow(&[entry]);
+            for v4 in [
+                "127.0.0.1",
+                "169.254.169.254",
+                "10.1.2.3",
+                "8.8.8.8",
+                "0.0.0.0",
+            ] {
+                assert!(!a.allows_address(ip(v4)), "{entry} allows {v4}");
+                assert!(
+                    !a.allows_address(ip(&format!("::ffff:{v4}"))),
+                    "{entry} allows ::ffff:{v4}"
+                );
+            }
+            assert!(a.allows_address(ip("64:ff9b::a01:203")), "{entry}");
+            assert!(!a.allows_address(ip("64:ff9c::a01:203")), "{entry}");
+            let e = a.check_url("https://127.0.0.1/").unwrap_err();
+            assert!(!e.is_empty());
+            let e = a.check_url("https://10.1.2.3/").unwrap_err();
+            assert!(!e.is_empty());
+        }
+        assert!(!allow(&["64:ff9b::/104"]).allows_address(ip("64:ff9b::a01:203")));
+        for entry in [
+            "::ffff:0:0/96",
+            "::ffff:10.0.0.0/104",
+            "::ffff:127.0.0.1/128",
+        ] {
+            let e = EgressAllow::parse(&[entry.to_owned()]).unwrap_err();
+            assert!(e.contains("write it as an IPv4 range"), "{entry}: {e}");
+        }
+        let a = allow(&["::ffff:10.0.0.1"]);
+        assert!(a.allows_address(ip("10.0.0.1")));
+        assert!(a.allows_address(ip("::ffff:10.0.0.1")));
+        assert!(!a.allows_address(ip("10.0.0.2")));
+        assert!(!a.allows_address(ip("64:ff9b::a00:1")));
+        // An own address: each form counts, a range written in NAT64 form too.
+        let own = OwnListeners::new([])
+            .with_addresses(&["64:ff9b::a60:0/108".into(), "203.0.113.10".into()])
+            .unwrap()
+            .with_host_addrs_for_tests(Some(Vec::new()));
+        for a in [
+            "10.96.0.1:80",
+            "[64:ff9b::a60:1]:80",
+            "[::ffff:10.96.0.1]:80",
+            "[64:ff9b::cb00:710a]:443",
+        ] {
+            assert!(own.reached_by(a.parse().unwrap()), "{a}");
+        }
+        assert!(!own.reached_by("10.112.0.1:80".parse().unwrap()));
     }
 
     /// Which connections reach a listener: its own address and port; for a listener on the

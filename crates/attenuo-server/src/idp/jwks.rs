@@ -309,9 +309,24 @@ pub(crate) fn with_egress<R>(
             BUILD_EGRESS.with(|e| *e.borrow_mut() = previous);
         }
     }
+    #[cfg(test)]
+    if UNBOUND_FOR_TESTS.with(std::cell::Cell::get) {
+        // As if `f` were run outside this call: its sources get the platform's rule.
+        let previous = BUILD_EGRESS.with(|e| e.borrow_mut().take());
+        let _restore = Restore(previous);
+        return f();
+    }
     let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.for_fetches(tenant)));
     let _restore = Restore(previous);
     f()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: when set, [`with_egress`] on this thread runs `f` with no egress rule, so the key
+    /// sources it makes are the platform's (what a source made off the thread would be).
+    pub(crate) static UNBOUND_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The discovery document's URL of the issuer `issuer`.

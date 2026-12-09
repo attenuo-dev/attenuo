@@ -238,10 +238,19 @@ fn a_reload_checks_the_bytes_it_digests() {
 fn the_load_checks_build_key_sources_under_the_tenants_rule() {
     let f = Fixture::new();
     full_tenant(&f, "acme");
+    // An agent with a `jwks_url`, so an agent's key source is checked too.
+    let file = f.root("acme").join("tenant.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{text}\n[[agents]]\nid = \"keyed\"\njwks_url = \"https://idp.example.com/agent-keys\"\n"),
+    )
+    .unwrap();
     spec::CHECKED_SOURCES.with(|s| s.borrow_mut().clear());
     f.load("acme").unwrap();
     let seen = spec::CHECKED_SOURCES.with(|s| s.borrow().clone());
-    assert!(!seen.is_empty(), "no key source was checked");
+    // The IdP's key cache and the agent's.
+    assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(
         seen.iter().all(|b| b.as_deref() == Some("acme")),
         "{seen:?}"
