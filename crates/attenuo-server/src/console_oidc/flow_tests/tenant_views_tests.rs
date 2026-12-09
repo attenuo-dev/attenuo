@@ -1005,7 +1005,8 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
 /// A tenant's mappings count while the tenant is served only: `off` (disabled) and `nokey`
 /// (no signing key) map the session's claim to `admin`, and the session has no role there,
 /// in `whoami` or on their paths. When a tenants reload removes the only mapping a session's
-/// roles came from, its next request ends it.
+/// roles came from, a request under a tenant's prefix answers as an unknown tenant and writes
+/// nothing, and its next unprefixed request ends it.
 #[tokio::test]
 async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_session() {
     let h = start(&format!(
@@ -1060,6 +1061,16 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
     assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
     let key = session_key(&session);
     let now = h.state.now().unix_timestamp();
+    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
+    // Under a tenant's prefix, a session with no role anywhere answers as an unknown tenant,
+    // and that request writes nothing: the session is still there.
+    let r = h
+        .session_req(reqwest::Method::GET, "/t/alpha/admin/audit", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "tenant_unknown");
     assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{who}");
