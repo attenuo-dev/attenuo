@@ -180,9 +180,11 @@ pub struct AdminIdentity {
     /// (`[admin_ui.oidc]`); `None` for every bearer credential.
     pub sso: Option<Arc<SsoOperator>>,
     /// The credential the request authenticated with (the SHA-256 of its token), set by
-    /// [`authenticate_among`]; `None` for an identity made by hand (a takeover's records) and
-    /// for a console sign-in. A grant of `POST /admin/tenants/{tenant}/access` is held by
-    /// it, so a new token given the same name does not hold the old one's grant.
+    /// [`authenticate_among`]; for a request of a console sign-in session, a value derived from
+    /// the session id (`crate::console_oidc::roles::session_credential`); `None` for an identity
+    /// made by hand (a takeover's records, a sign-in's own records). A grant of `POST
+    /// /admin/tenants/{tenant}/access` is held by it, so a new token given the same name, or
+    /// a new session of the same account, does not hold the old one's grant.
     pub credential: Option<CredentialId>,
 }
 
@@ -205,6 +207,14 @@ pub enum PlatformAdmin {
 /// no digest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CredentialId([u8; 32]);
+
+impl CredentialId {
+    /// A credential id from a digest made elsewhere: a console session's access credential
+    /// (`crate::console_oidc::roles::session_credential`), which no admin token has.
+    pub(crate) fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+}
 
 impl fmt::Debug for CredentialId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1492,6 +1502,35 @@ impl AccessGrants {
             .grants
             .get(&key)
             .is_some_and(|held| now < held.until && held.term.is_some() && held.term == term)
+    }
+
+    /// The tenants `who` holds a grant for that is live at `now` in the (term, epoch) `term`,
+    /// by name, each with its end: what `GET /admin/whoami` shows.
+    pub fn held_by(
+        &self,
+        who: &AdminIdentity,
+        now: OffsetDateTime,
+        term: Option<(u64, u64)>,
+    ) -> Vec<(String, OffsetDateTime)> {
+        let Some(credential) = who.credential else {
+            return Vec::new();
+        };
+        let subject = who.subject();
+        let mut out: Vec<(String, OffsetDateTime)> = self
+            .lock()
+            .grants
+            .iter()
+            .filter(|((c, s, _), held)| {
+                *c == credential
+                    && *s == subject
+                    && now < held.until
+                    && held.term.is_some()
+                    && held.term == term
+            })
+            .map(|((_, _, t), held)| (t.clone(), held.until))
+            .collect();
+        out.sort();
+        out
     }
 
     /// End every grant for the tenant named `tenant`.

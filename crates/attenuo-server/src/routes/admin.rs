@@ -30,7 +30,9 @@ use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTIO
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
-use crate::operators::{reaches, required_role, route_scope, AdminIdentity, AuthFailure};
+use crate::operators::{
+    reaches, required_role, route_scope, AdminIdentity, AdminRole, AuthFailure,
+};
 use crate::state::AppState;
 use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
@@ -235,9 +237,27 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// `{"name": ..., "role": "viewer" | "operator" | "admin", "expires_at": <RFC 3339> | null}`.
 /// The operator of `[admin] token` is `{"name": "admin", "role": "admin", "expires_at":
 /// null}`. With tenancy on (ADR-0039 section 4) it adds `scope: {platform, tenant}`: whether
-/// the credential covers the platform, and the tenant it covers (`null` for none); with tenancy
-/// off the answer is as before. Reads nothing else and records nothing.
-pub async fn whoami(Extension(who): Extension<AdminIdentity>) -> Json<Value> {
+/// the credential covers the platform, and the tenant it covers (`null` for none); and
+/// `roles` ([`roles_shown`]): the caller's role on the platform and in each tenant it has one
+/// in. With tenancy off the answer is as before. Reads nothing else and records nothing.
+pub async fn whoami(
+    State(state): State<Arc<AppState>>,
+    Extension(who): Extension<AdminIdentity>,
+    session: Option<Extension<Arc<crate::console_oidc::SessionRoles>>>,
+) -> Json<Value> {
+    Json(whoami_body(
+        &state,
+        &who,
+        session.as_deref().map(AsRef::as_ref),
+    ))
+}
+
+/// The answer of [`whoami`] for `who`, with `session` the roles of a console sign-in.
+pub(crate) fn whoami_body(
+    state: &AppState,
+    who: &AdminIdentity,
+    session: Option<&crate::console_oidc::SessionRoles>,
+) -> Value {
     let expires_at = who
         .expires_at
         .and_then(|t| t.format(&Rfc3339).ok())
@@ -246,7 +266,75 @@ pub async fn whoami(Extension(who): Extension<AdminIdentity>) -> Json<Value> {
     if let Some((platform, tenant)) = who.scope.shown() {
         body["scope"] = json!({ "platform": platform, "tenant": tenant });
     }
-    Json(body)
+    if let Some(roles) = roles_shown(state, who, session) {
+        body["roles"] = roles;
+    }
+    body
+}
+
+/// With tenancy on, `{"platform": <role> | null, "tenants": [{"tenant", "role",
+/// "access_until"}]}`: the caller's role on the platform's routes, and each tenant it has a
+/// role in, by name, `default` included. Exactly the tenants whose routes the caller reaches:
+///
+/// - a bearer: the tenant of its scope (`default` for `[admin] token`);
+/// - a console sign-in: each tenant served here its claims map to a role in;
+/// - and, for a platform `admin`, each tenant it holds a live access to (`POST
+///   /admin/tenants/{tenant}/access`) with role `admin` and `access_until`, the access's end.
+///
+/// A tenant the caller has no role in is never named, so the answer tells nothing of the
+/// other tenants. `None` with tenancy off.
+fn roles_shown(
+    state: &AppState,
+    who: &AdminIdentity,
+    session: Option<&crate::console_oidc::SessionRoles>,
+) -> Option<Value> {
+    use crate::operators::AdminScope;
+    state.tenancy()?;
+    let (platform, mut tenants): (Option<AdminRole>, BTreeMap<String, (AdminRole, Value)>) =
+        match (session, &who.scope) {
+            (Some(roles), _) => (
+                roles.platform,
+                roles
+                    .tenants
+                    .iter()
+                    .map(|(t, r)| (t.clone(), (*r, Value::Null)))
+                    .collect(),
+            ),
+            (None, AdminScope::Unscoped) => return None,
+            (None, AdminScope::PlatformAndDefault) => (
+                Some(who.role),
+                BTreeMap::from([(
+                    crate::tenant::DEFAULT_TENANT.to_owned(),
+                    (who.role, Value::Null),
+                )]),
+            ),
+            (None, AdminScope::Platform) => (Some(who.role), BTreeMap::new()),
+            (None, AdminScope::Tenant(t)) => (
+                None,
+                BTreeMap::from([(t.as_str().to_owned(), (who.role, Value::Null))]),
+            ),
+        };
+    // A live access counts only for a platform admin, as `operators::reaches` honours it.
+    if platform == Some(AdminRole::Admin) {
+        let now = state.now();
+        let term = state.leadership.serving();
+        for (tenant, until) in state.admin_access.held_by(who, now, term) {
+            let until = until.format(&Rfc3339).map_or(Value::Null, Value::String);
+            match tenants.get(&tenant) {
+                Some((AdminRole::Admin, _)) => {}
+                _ => {
+                    tenants.insert(tenant, (AdminRole::Admin, until));
+                }
+            }
+        }
+    }
+    Some(json!({
+        "platform": platform,
+        "tenants": tenants
+            .into_iter()
+            .map(|(t, (role, until))| json!({ "tenant": t, "role": role, "access_until": until }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 /// Body of `POST /admin/leases/{lease_id}/revoke`; an empty body is allowed.

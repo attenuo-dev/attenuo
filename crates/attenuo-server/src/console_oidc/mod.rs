@@ -90,6 +90,7 @@
 //! answered `401 console_session_invalid`: a removed mapping takes effect at once. The kept
 //! claims are the first sign-in's until a step-up replaces them with its own ID token's.
 
+pub mod roles;
 pub mod sessions;
 
 use std::sync::{Arc, Mutex};
@@ -118,6 +119,7 @@ use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constan
 use crate::routes::extract::Query;
 use crate::state::AppState;
 use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, StepUp};
+pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 
 /// The cookie that binds the browser that started a sign-in to it.
@@ -823,18 +825,16 @@ fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
 // Claims and identity
 // ---------------------------------------------------------------------------------------------
 
-/// The claims of `claims` that `mappings` read: strings, and lists of strings (at most
-/// [`MAX_CLAIM_VALUES`] kept). Kept with the session so that new mappings can be applied.
-fn mapped_claims(
-    mappings: &[ConsoleRoleMapping],
-    claims: &Map<String, Value>,
-) -> Map<String, Value> {
+/// The claims of `claims` named in `read` (the claims the mappings in force read,
+/// [`roles::claims_read`]): strings, and lists of strings (at most [`MAX_CLAIM_VALUES`] kept).
+/// Kept with the session so that new mappings can be applied.
+fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for m in mappings {
-        if out.contains_key(&m.claim) {
+    for claim in read {
+        if out.contains_key(claim) {
             continue;
         }
-        let kept = match claims.get(&m.claim) {
+        let kept = match claims.get(claim) {
             Some(Value::String(s)) => Value::String(s.clone()),
             Some(Value::Array(l)) => Value::Array(
                 l.iter()
@@ -845,23 +845,9 @@ fn mapped_claims(
             ),
             _ => continue,
         };
-        out.insert(m.claim.clone(), kept);
+        out.insert(claim.clone(), kept);
     }
     out
-}
-
-/// The highest role a mapping gives for `claims`: a mapping matches when its claim is its
-/// value, or is a list holding it. `None` when none matches.
-pub fn role_of(mappings: &[ConsoleRoleMapping], claims: &Map<String, Value>) -> Option<AdminRole> {
-    mappings
-        .iter()
-        .filter(|m| match claims.get(&m.claim) {
-            Some(Value::String(s)) => *s == m.value,
-            Some(Value::Array(l)) => l.iter().any(|v| v.as_str() == Some(m.value.as_str())),
-            _ => false,
-        })
-        .map(|m| m.role)
-        .max()
 }
 
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters
@@ -883,10 +869,9 @@ fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
         .unwrap_or_else(|| clean(sub))
 }
 
-/// The identity of a console session. Its scope is [`AdminScope::Unscoped`]: with tenancy on
-/// a console session reaches no admin route until its role mappings carry scopes (the console
-/// SSO part of ADR-0039 section 9 that the tenant views build), never the platform's by
-/// default.
+/// The identity of a console session in its audit records (sign-in, step-up, logout): the
+/// provider's account and `role`, with no scope. A request's identity is made by
+/// [`roles::identity_for`], for the route and the tenant of its path.
 fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
     AdminIdentity {
         name: if s.display.is_empty() {
@@ -1080,7 +1065,7 @@ pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
     let now = ctx.state.now().unix_timestamp();
-    let (_, session, _) = match session_of(&ctx.oidc, request_parts(&req), now).await {
+    let (_, session, _) = match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -1226,8 +1211,8 @@ async fn finish_login(
         return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
     }
     let roles = oidc.roles();
-    let kept = mapped_claims(&roles, claims);
-    let Some(role) = role_of(&roles, &kept) else {
+    let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    let Some(role) = roles::session_roles(&ctx.state, &roles, &kept).highest() else {
         return Err(refuse(Refusal::NoRole).await);
     };
     let id = random32();
@@ -1378,8 +1363,8 @@ async fn finish_step_up(
     // The role from the step-up's own claims and the mappings in force, not the claims kept
     // at the first sign-in: someone removed from a group at the provider since is not raised.
     let roles = oidc.roles();
-    let kept = mapped_claims(&roles, claims);
-    let role = role_of(&roles, &kept);
+    let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    let role = roles::session_roles(&ctx.state, &roles, &kept).highest();
     let grant = role.map(|r| (kept.clone(), r.as_str().to_owned()));
     let acr = acr.map(str::to_owned);
     let raised = oidc
@@ -1515,11 +1500,12 @@ async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
 /// page), when the provider advertises one.
 pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, role) = match session_of(&ctx.oidc, request_parts(&req), now).await {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
-    let who = identity_of(&session, role);
+    let (id, session, roles) =
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+    let who = identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer));
     if let Err(r) = ctx.oidc.sessions.delete(sha256(&id)).await {
         return Refusal::from(r).into_api().into_response();
     }
@@ -1564,14 +1550,15 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
     (req.headers().clone(), read, whoami)
 }
 
-/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its role
-/// under the mappings in force, after the CSRF rules for its method and route; or the refusal
-/// (boxed: a `Response` is large).
+/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
+/// roles under the mappings in force ([`roles::session_roles`]), after the CSRF rules for its
+/// method and route; or the refusal (boxed: a `Response` is large).
 async fn session_of(
+    state: &AppState,
     oidc: &ConsoleOidc,
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
-) -> Result<([u8; 32], ConsoleSession, AdminRole), Box<Response>> {
+) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Response>> {
     let headers = &headers;
     let refuse = |e: ApiError| Box::new(e.into_response());
     if !read {
@@ -1598,11 +1585,11 @@ async fn session_of(
         },
         None => None,
     };
-    // The role from the kept claims and the mappings in force: none any more ends the session.
+    // The roles from the kept claims and the mappings in force: none anywhere ends the session.
     let found = match found {
-        Some((id, session)) => match role_of(&oidc.roles(), &session.claims) {
-            Some(role) => Some((id, session, role)),
-            None => {
+        Some((id, session)) => match roles::session_roles(state, &oidc.roles(), &session.claims) {
+            roles if roles.highest().is_some() => Some((id, session, roles)),
+            _ => {
                 tracing::info!(
                     issuer = %session.issuer,
                     sub = ?session.subject,
@@ -1673,7 +1660,12 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
             )
             .into_response();
         }
-        let identity = match authenticate_bearer(&ctx.state, req.headers(), None) {
+        // As the admin API: under `/t/{tenant}/admin/` the platform's credentials and that
+        // tenant's operators are tried, and a token that is none of them answers as an
+        // unknown tenant; without a prefix, the platform's alone.
+        let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+        let routed = prefixed.then_some(&tenant);
+        let identity = match authenticate_bearer(&ctx.state, req.headers(), routed) {
             Ok(i) => i,
             Err(resp) => return *resp,
         };
@@ -1707,11 +1699,31 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         };
     }
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, role) = match session_of(&ctx.oidc, request_parts(&req), now).await {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
-    let identity = identity_of(&session, role);
+    let (id, session, roles) =
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+    // The identity for this route and the tenant of its path (the default without a prefix),
+    // which the gate then checks as it checks a bearer's.
+    let kind = crate::operators::route_scope(
+        req.method(),
+        req.extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str),
+    );
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let term = ctx.state.leadership.serving();
+    let at = ctx.state.now();
+    let identity = roles::identity_for(
+        &session,
+        &roles,
+        kind,
+        &tenant,
+        prefixed,
+        ctx.state.tenancy().is_some(),
+        |who, t| ctx.state.admin_access.live(who, t, at, term),
+    );
     if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
         return *resp;
     }
@@ -1728,6 +1740,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         }
     }
     req.extensions_mut().insert(identity);
+    req.extensions_mut().insert(Arc::new(roles));
     req.extensions_mut().insert(ConsoleAuth::Session {
         csrf: csrf_token_of(&id),
         auth_time: session.auth_time,

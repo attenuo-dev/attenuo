@@ -94,9 +94,17 @@ pub struct ConsoleRoleMapping {
     pub claim: String,
     /// The value it must have, compared exactly.
     pub value: String,
-    /// Only `"platform"` is accepted, or no key: the one scope there is without tenancy.
+    /// Only `"platform"` is accepted, or no key. With tenancy on (ADR-0039 section 4) it gives
+    /// the role on the platform's routes; with tenancy off every mapping gives its role on
+    /// every route, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Only `"default"` is accepted, or no key: with tenancy on, the role on the default
+    /// tenant's routes. A mapping with neither `scope` nor `tenant` gives nothing with tenancy
+    /// on, so nobody keeps a role by accident (as `[[admin.operators]]`); another tenant's
+    /// roles are its own `[[console_roles]]` in its `tenant.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     /// The role given.
     pub role: AdminRole,
 }
@@ -118,7 +126,8 @@ fn default_true() -> bool {
 }
 
 /// The rules of `[[admin_ui.oidc.roles]]`, at start and on a reload: at least one entry, each
-/// with a claim and a value, and a scope that is `"platform"` or absent.
+/// with a claim and a value, a scope that is `"platform"` or absent, a tenant that is
+/// `"default"` or absent, and not both.
 ///
 /// # Errors
 ///
@@ -138,10 +147,21 @@ pub fn check_roles(roles: &[ConsoleRoleMapping]) -> anyhow::Result<()> {
         if let Some(scope) = &m.scope {
             if scope != "platform" {
                 anyhow::bail!(
-                    "{at}: scope must be \"platform\" or absent (tenant scopes come with \
-                     tenancy)"
+                    "{at}: scope must be \"platform\" or absent (another tenant's roles are \
+                     its own [[console_roles]])"
                 );
             }
+        }
+        if let Some(tenant) = &m.tenant {
+            if tenant != crate::tenant::DEFAULT_TENANT {
+                anyhow::bail!(
+                    "{at}: tenant must be \"default\" or absent (another tenant's roles are \
+                     its own [[console_roles]])"
+                );
+            }
+        }
+        if m.scope.is_some() && m.tenant.is_some() {
+            anyhow::bail!("{at}: scope and tenant cannot both be set");
         }
     }
     Ok(())
@@ -402,6 +422,25 @@ mod tests {
         assert!(e.contains("scope must be"), "{e}");
         let unknown = text.replace("role = \"operator\"", "role = \"operator\"\nwho = 1");
         assert!(roles_from_toml(&unknown).is_err());
+        // `tenant` names the default tenant only, and never with `scope`.
+        let default = text.replace(
+            "role = \"operator\"",
+            "role = \"operator\"\ntenant = \"default\"",
+        );
+        let roles = roles_from_toml(&default).unwrap().unwrap();
+        assert_eq!(roles[0].tenant.as_deref(), Some("default"));
+        let other = text.replace(
+            "role = \"operator\"",
+            "role = \"operator\"\ntenant = \"t1\"",
+        );
+        let e = roles_from_toml(&other).unwrap_err().to_string();
+        assert!(e.contains("tenant must be"), "{e}");
+        let both = text.replace(
+            "role = \"operator\"",
+            "role = \"operator\"\ntenant = \"default\"\nscope = \"platform\"",
+        );
+        let e = roles_from_toml(&both).unwrap_err().to_string();
+        assert!(e.contains("cannot both be set"), "{e}");
     }
 
     /// The transport rule: https redirect (TLS at the listener or a proxy), or loopback over

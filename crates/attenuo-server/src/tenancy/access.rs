@@ -192,7 +192,10 @@ fn grant(
         // An operators reload swaps the credentials and ends the grants of the ones that no
         // longer hold `admin` on the platform under `change_memory` too: a credential it
         // removed or demoted after the access was checked is granted nothing.
-        if let Some(credential) = &who.credential {
+        // A console session's role was worked out at this request from the mappings in force
+        // (`console_auth`); it has no entry in the operators. An operators reload ends every
+        // session's grant (`AccessGrants::retain` keeps platform admins' tokens only).
+        if let (Some(credential), None) = (&who.credential, &who.sso) {
             let stands =
                 s.admin_credentials
                     .snapshot()

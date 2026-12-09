@@ -1,0 +1,482 @@
+//! The tenant views of the console (ADR-0039 sections 4 and 9, plan PR 16), end to end against
+//! the test provider of the parent module, with tenancy on through the test-only constructor:
+//! a sign-in's roles come from the platform's mappings (`scope = "platform"`, `tenant =
+//! "default"`) and from each tenant's own `[[console_roles]]`; `whoami` lists exactly the
+//! tenants the caller has a role in; the console mounts the tenants' admin routes with its own
+//! gate (CSRF, `Origin`, step-up and the role of that tenant); a tenant without a role answers
+//! as an unknown tenant; a platform admin's session gets into a tenant only through an access,
+//! which `whoami` shows with its end. Every tenant has the same agent id, upstream name and
+//! provider, and the user is one account, so a key collision between tenants would show.
+
+use super::*;
+
+/// The tenants' policy, with an id of the tenant's own.
+fn tenant_files(name: &str, console_roles: &str) -> String {
+    format!(
+        "display_name = \"{name}\"\n\
+         [policy]\npolicies_path = \"policies.cedar\"\n\
+         [[agents]]\nid = \"coder\"\nsecret_sha256 = \"{}\"\n\
+         [[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/github\"\n\
+         {console_roles}",
+        "b".repeat(64)
+    )
+}
+
+/// A server with tenancy on: `alpha` maps the claim `team` = `alpha-ops` to `admin`, `beta`
+/// maps `groups` = `staff` to `viewer`, `gamma` maps `groups` = `gamma-ops` to `admin`. The
+/// platform's mappings: `groups` = `staff` gives `operator` in the default tenant, and the
+/// parent's `attenuo-admins` gives the platform's `admin`. `alpha` also has an operator token.
+async fn start(alpha_token: &str) -> H {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let secret = format!("s{}", hex::encode(super::super::random32()));
+    let idp = Idp::start(clock.clone(), &secret).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = config(dir.path(), addr, &idp.issuer, &secret);
+    cfg.admin_ui.oidc.as_mut().unwrap().roles.push(
+        serde_json::from_value(json!({
+            "claim": "groups", "value": "staff", "tenant": "default", "role": "operator",
+        }))
+        .unwrap(),
+    );
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (tenants, keys) = (root.join("tenants"), root.join("keys"));
+    std::fs::create_dir(&keys).unwrap();
+    let roles = |claim: &str, value: &str, role: &str| {
+        format!("[[console_roles]]\nclaim = \"{claim}\"\nvalue = \"{value}\"\nrole = \"{role}\"\n")
+    };
+    for (name, mapping) in [
+        ("alpha", roles("team", "alpha-ops", "admin")),
+        ("beta", roles("groups", "staff", "viewer")),
+        ("gamma", roles("groups", "gamma-ops", "admin")),
+    ] {
+        let d = tenants.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("policies.cedar"),
+            format!("@id(\"{name}-rule\")\npermit (principal, action, resource);\n"),
+        )
+        .unwrap();
+        let operators = if name == "alpha" {
+            format!(
+                "[[operators]]\nname = \"ann\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",
+                crate::operators::token_sha256_hex(alpha_token)
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            d.join(crate::tenancy::spec::TENANT_FILE),
+            tenant_files(name, &format!("{mapping}{operators}")),
+        )
+        .unwrap();
+    }
+    let mut with = cfg.clone();
+    with.server.public_url = Some("https://attenuo.example".into());
+    with.tenancy = Some(crate::config::TenancySection {
+        enabled: true,
+        directory: Some(tenants),
+        keys_directory: Some(keys),
+        egress_allow: vec!["mcp.example.com".into()],
+        ..crate::config::TenancySection::default()
+    });
+    let state = Arc::new(
+        AppState::from_config_with_clock(&cfg, clock.clone())
+            .unwrap()
+            .with_tenancy_for_tests(&with)
+            .unwrap(),
+    );
+    let oidc = state.console_oidc().expect("sign-in is on").clone();
+    let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))
+        .await
+        .unwrap();
+    let main = spawn_router(crate::router(state.clone(), Vec::new(), &cfg))
+        .await
+        .unwrap();
+    let admin = spawn_router(crate::admin_router(state.clone()))
+        .await
+        .unwrap();
+    H {
+        idp,
+        state,
+        oidc,
+        clock,
+        console,
+        main,
+        admin,
+        origin: format!("http://localhost:{}", cfg.admin_ui.listen.port()),
+        cfg,
+        dir,
+    }
+}
+
+impl H {
+    /// A request of `session` with its CSRF token, and `Origin` and JSON on a `POST`.
+    async fn with_session(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        session: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, AxHeaders, Value) {
+        let csrf = self.csrf(session).await;
+        let mut req = self
+            .session_req(method, path, session)
+            .header(super::super::CSRF_HEADER, csrf);
+        if let Some(b) = body {
+            req = req.header("origin", &self.origin).json(&b);
+        }
+        let r = req.send().await.unwrap();
+        let status = r.status();
+        let headers = r.headers().clone();
+        (status, headers, r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// What an answer is made of, to compare one with an unknown tenant's: status, the headers
+/// but the date, and the body.
+fn shape(
+    status: StatusCode,
+    headers: &AxHeaders,
+    body: &Value,
+) -> (StatusCode, Vec<String>, Value) {
+    let mut h: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| *k != header::DATE)
+        .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("?")))
+        .collect();
+    h.sort();
+    (status, h, body.clone())
+}
+
+/// A session's roles are its claims under the mappings in force, each in its own place: the
+/// default tenant's from `tenant = "default"`, another tenant's from its own
+/// `[[console_roles]]` (on a claim the platform's mappings do not read, which the session
+/// keeps all the same). `whoami` names those tenants and no other; each tenant's routes take
+/// that tenant's role; a tenant without one answers as a tenant that does not exist, the
+/// whole answer; the CSRF, `Origin` and step-up rules hold under the prefix; an action's
+/// record is in its own tenant's chain only; no platform route is reached.
+#[tokio::test]
+async fn a_session_reaches_each_tenant_its_claims_map_and_no_other() {
+    let h = start(&format!(
+        "alpha-op-{}",
+        hex::encode(super::super::random32())
+    ))
+    .await;
+    h.idp.claims(|c| {
+        c.insert("groups".into(), json!(["staff"]));
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let (st, who) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::OK, "{who}");
+    assert_eq!(
+        who["roles"],
+        json!({"platform": null, "tenants": [
+            {"tenant": "alpha", "role": "admin", "access_until": null},
+            {"tenant": "beta", "role": "viewer", "access_until": null},
+            {"tenant": "default", "role": "operator", "access_until": null},
+        ]})
+    );
+    assert!(!who.to_string().contains("gamma"), "{who}");
+
+    // Each tenant's reads with its role; gamma and an unknown tenant alike.
+    for path in [
+        "/t/alpha/admin/audit",
+        "/t/beta/admin/policies",
+        "/admin/audit",
+    ] {
+        let (st, _, v) = h
+            .with_session(reqwest::Method::GET, path, &session, None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{path}: {v}");
+    }
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::GET,
+            "/t/beta/admin/policies",
+            &session,
+            None,
+        )
+        .await;
+    assert!(
+        v.to_string().contains("beta-rule") && !v.to_string().contains("alpha-rule"),
+        "{v}"
+    );
+    for path in ["/audit", "/policies"] {
+        let (s1, h1, b1) = h
+            .with_session(
+                reqwest::Method::GET,
+                &format!("/t/gamma/admin{path}"),
+                &session,
+                None,
+            )
+            .await;
+        let (s2, h2, b2) = h
+            .with_session(
+                reqwest::Method::GET,
+                &format!("/t/nosuch/admin{path}"),
+                &session,
+                None,
+            )
+            .await;
+        assert_eq!(s1, StatusCode::NOT_FOUND, "{b1}");
+        assert_eq!(b1["code"], "tenant_unknown");
+        assert_eq!(shape(s1, &h1, &b1), shape(s2, &h2, &b2));
+    }
+    let _ = st;
+
+    // Writes: alpha's admin reloads alpha's policies; beta's viewer may not.
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::POST,
+            "/t/beta/admin/policies/reload",
+            &session,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["code"], "admin_role_insufficient");
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::POST,
+            "/t/alpha/admin/policies/reload",
+            &session,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let id = v["audit_id"]
+        .as_str()
+        .expect("the reload's record")
+        .to_owned();
+    // Its record is in alpha's chain, and in no other.
+    for (path, there) in [
+        ("/t/alpha/admin/audit?limit=100", true),
+        ("/t/beta/admin/audit?limit=100", false),
+        ("/admin/audit?limit=100", false),
+    ] {
+        let (st, _, v) = h
+            .with_session(reqwest::Method::GET, path, &session, None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{path}: {v}");
+        assert_eq!(v.to_string().contains(&id), there, "{path}: {v}");
+    }
+
+    // The CSRF header, `Origin` and JSON under the prefix, as without one.
+    let csrf = h.csrf(&session).await;
+    let r = h
+        .session_req(reqwest::Method::GET, "/t/alpha/admin/audit", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "console_csrf_mismatch"
+    );
+    let r = h
+        .session_req(
+            reqwest::Method::POST,
+            "/t/alpha/admin/policies/reload",
+            &session,
+        )
+        .header(super::super::CSRF_HEADER, &csrf)
+        .header("origin", "http://localhost:1")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "console_origin_mismatch"
+    );
+
+    // No platform route: the platform's role is not this session's.
+    let (st, _, v) = h
+        .with_session(reqwest::Method::GET, "/admin/tenants", &session, None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["code"], "tenant_unknown");
+
+    // Step-up under the prefix: an old sign-in is sent to the provider.
+    h.clock.advance(Duration::from_secs(301));
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::POST,
+            "/t/alpha/admin/policies/reload",
+            &session,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "step_up_required");
+}
+
+/// A bearer on a tenant's path of the console is answered as on the admin API: the tenant's
+/// own operator reaches its tenant, and `whoami` there names it; under another tenant's path
+/// the operator's token, and a token that is nobody's, answer as an unknown tenant (not `401`,
+/// which would tell the tenant exists).
+#[tokio::test]
+async fn a_bearer_on_a_tenant_path_of_the_console_answers_as_the_admin_api() {
+    let token = format!("alpha-op-{}", hex::encode(super::super::random32()));
+    let h = start(&token).await;
+    let get = |path: &str, token: &str| client().get(h.url(path)).bearer_auth(token).send();
+    let r = get("/t/alpha/admin/whoami", &token).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let who: Value = r.json().await.unwrap();
+    assert_eq!(
+        who["roles"],
+        json!({"platform": null, "tenants": [
+            {"tenant": "alpha", "role": "admin", "access_until": null},
+        ]})
+    );
+    assert_eq!(
+        get("/t/alpha/admin/audit", &token).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let nobody = format!("nobody-{}", hex::encode(super::super::random32()));
+    let unknown = get("/t/nosuch/admin/audit", &nobody).await.unwrap();
+    let (us, uh) = (unknown.status(), unknown.headers().clone());
+    let ub: Value = unknown.json().await.unwrap();
+    for t in [&token, &nobody] {
+        let r = get("/t/beta/admin/audit", t).await.unwrap();
+        let (s, hd) = (r.status(), r.headers().clone());
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(shape(s, &hd, &b), shape(us, &uh, &ub));
+        assert_eq!(b["code"], "tenant_unknown");
+    }
+    // `[admin] token`: the platform's admin and the default tenant's, and no other tenant.
+    let r = get("/admin/whoami", ADMIN).await.unwrap();
+    let who: Value = r.json().await.unwrap();
+    assert_eq!(
+        who["roles"],
+        json!({"platform": "admin", "tenants": [
+            {"tenant": "default", "role": "admin", "access_until": null},
+        ]})
+    );
+}
+
+/// A platform admin's session lists the tenants and gets into one only through an access: its
+/// record goes to that tenant's chain, `whoami` then names the tenant with `access_until`, the
+/// session reaches the tenant's routes until the hour is over, and another session of the
+/// same account holds none of it. From an old sign-in, the access needs a step-up.
+#[tokio::test]
+async fn a_platform_admins_session_gets_into_a_tenant_only_by_an_access() {
+    let h = start(&format!(
+        "alpha-op-{}",
+        hex::encode(super::super::random32())
+    ))
+    .await;
+    h.idp.claims(|c| {
+        c.insert("groups".into(), json!([ADMINS]));
+    });
+    let session = h.sign_in().await;
+    let other = h.sign_in().await;
+    let (_, who) = h.whoami(&session).await;
+    assert_eq!(who["roles"], json!({"platform": "admin", "tenants": []}));
+    let (st, _, v) = h
+        .with_session(reqwest::Method::GET, "/admin/tenants", &session, None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let names: Vec<&str> = v["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "beta", "gamma"]);
+    let (st, _, _) = h
+        .with_session(reqwest::Method::GET, "/t/beta/admin/audit", &session, None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::POST,
+            "/admin/tenants/beta/access",
+            &session,
+            Some(json!({"reason": "incident 7"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let until = v["expires_at"].as_str().unwrap().to_owned();
+    let id = v["audit_id"].as_str().unwrap().to_owned();
+    let (_, who) = h.whoami(&session).await;
+    assert_eq!(
+        who["roles"]["tenants"],
+        json!([{"tenant": "beta", "role": "admin", "access_until": until}])
+    );
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::GET,
+            "/t/beta/admin/audit?limit=100",
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v.to_string().contains(&id), "{v}");
+    for path in ["/t/alpha/admin/audit?limit=100", "/t/gamma/admin/audit"] {
+        let (st, _, _) = h
+            .with_session(reqwest::Method::GET, path, &session, None)
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+    }
+    // Another session of the same account: no access.
+    let (_, who) = h.whoami(&other).await;
+    assert_eq!(who["roles"]["tenants"], json!([]));
+    let (st, _, _) = h
+        .with_session(reqwest::Method::GET, "/t/beta/admin/audit", &other, None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The hour, in steps that keep the session alive: at its end the tenant is gone from
+    // `whoami` and its routes.
+    for _ in 0..5 {
+        h.clock.advance(Duration::from_secs(600));
+        let (_, who) = h.whoami(&session).await;
+        assert_eq!(who["roles"]["tenants"][0]["tenant"], "beta", "{who}");
+    }
+    h.clock.advance(Duration::from_secs(600));
+    let (_, who) = h.whoami(&session).await;
+    assert_eq!(who["roles"]["tenants"], json!([]), "{who}");
+    let (st, _, _) = h
+        .with_session(reqwest::Method::GET, "/t/beta/admin/audit", &session, None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let session = h.sign_in().await;
+    // An old sign-in asks for a step-up before an access.
+    h.clock.advance(Duration::from_secs(301));
+    let (st, _, v) = h
+        .with_session(
+            reqwest::Method::POST,
+            "/admin/tenants/beta/access",
+            &session,
+            Some(json!({"reason": "incident 8"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "step_up_required");
+}
+
+/// With tenancy off nothing of this shows: `whoami` has no `roles` member, and the console
+/// mounts no tenant route.
+#[tokio::test]
+async fn with_tenancy_off_the_console_has_no_tenant_views() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let (st, who) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(who.get("roles").is_none(), "{who}");
+    assert!(who.get("scope").is_none(), "{who}");
+    for path in ["/t/alpha/admin/whoami", "/admin/tenants"] {
+        let r = client()
+            .get(h.url(path))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}

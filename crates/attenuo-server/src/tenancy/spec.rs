@@ -17,12 +17,16 @@
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
 //!   this tenant only. `scope` and `tenant` are refused: a tenant file cannot define a
 //!   platform operator, an operator of another tenant, or widen its own scope.
+//! - `[[console_roles]]`, which console sign-ins get a role in this tenant (ADR-0039 section
+//!   9): `claim`, `value` and `role`, as `[[admin_ui.oidc.roles]]`, at most
+//!   [`MAX_CONSOLE_ROLES`] entries. `scope` and `tenant` are refused: a tenant's mappings
+//!   give roles in that tenant only, never on the platform or in another tenant.
 //!
 //! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
 //! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
 //! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
-//! so is any unknown key. `[[console_roles]]` and `[audit.retention]` are in the ADR's list
-//! but are refused until the PRs that define them (PR 14, PR 5).
+//! so is any unknown key. `[audit.retention]` is in the ADR's list but is refused until the
+//! PR that defines it.
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
@@ -75,6 +79,7 @@ pub const ALLOWED: &[&str] = &[
     "audit",
     "limits",
     "operators",
+    "console_roles",
 ];
 
 /// Sections of the platform config a `tenant.toml` may not set.
@@ -95,10 +100,25 @@ pub const PLATFORM_ONLY: &[&str] = &[
 ];
 
 /// Sections ADR-0039 lists for a `tenant.toml` that no PR has defined yet, with the PR.
-const LATER: &[(&str, &str)] = &[(
-    "console_roles",
-    "[[console_roles]] (console SSO, plan PR 14)",
-)];
+const LATER: &[(&str, &str)] = &[];
+
+/// The most `[[console_roles]]` entries one `tenant.toml` may hold: every console request
+/// reads every tenant's mappings, so each tenant's share of that work is bounded.
+pub const MAX_CONSOLE_ROLES: usize = 32;
+
+/// One `[[console_roles]]` entry of a `tenant.toml` (ADR-0039 section 9): a console sign-in
+/// whose ID token claim `claim` is `value` (or a list holding it) gets `role` in this tenant
+/// only. No `scope` or `tenant` key: the file cannot give a role anywhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantConsoleRole {
+    /// The claim read from the ID token.
+    pub claim: String,
+    /// The value it must have, compared exactly.
+    pub value: String,
+    /// The role given in this tenant.
+    pub role: crate::operators::AdminRole,
+}
 
 /// `[issuer]` of a tenant: lifetimes only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +237,9 @@ pub struct TenantFile {
     /// `tenant` are refused before that, when the file is read.
     #[serde(default)]
     pub operators: Vec<crate::config::AdminOperator>,
+    /// `[[console_roles]]`: the console sign-ins that get a role in this tenant only.
+    #[serde(default)]
+    pub console_roles: Vec<TenantConsoleRole>,
 }
 
 /// A loaded, validated tenant: what the registry holds for a tenant other than the default
@@ -358,6 +381,7 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
             );
         }
     }
+    check_console_roles(&file.console_roles)?;
     let caps = tenant_caps(&cx.caps, &file.limits)?;
     let written = check_paths(&mut dir, &mut file)?;
     for (field, url) in urls(&file) {
@@ -390,6 +414,24 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         caps,
         operators: std::sync::Arc::new(operators),
     })
+}
+
+/// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
+fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
+    if roles.len() > MAX_CONSOLE_ROLES {
+        return Err(format!(
+            "[[console_roles]] has {} entries; at most {MAX_CONSOLE_ROLES} are allowed",
+            roles.len()
+        ));
+    }
+    for (i, m) in roles.iter().enumerate() {
+        if m.claim.is_empty() || m.value.is_empty() {
+            return Err(format!(
+                "[[console_roles]] entry {i}: claim and value must not be empty"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The top-level keys and the sub-keys with a rule of their own, before the file is
@@ -447,6 +489,17 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                     "[[operators]] entry {i}: {key} is refused: a tenant's operators act in \
                      that tenant only; a {TENANT_FILE} cannot define a platform operator or an \
                      operator of another tenant (ADR-0039 section 4)"
+                ));
+            }
+        }
+    }
+    for (i, m) in array_tables(table.get("console_roles")).enumerate() {
+        for key in ["scope", "tenant"] {
+            if m.contains_key(key) {
+                return Err(format!(
+                    "[[console_roles]] entry {i}: {key} is refused: a tenant's console roles \
+                     give a role in that tenant only; a {TENANT_FILE} cannot give a role on the \
+                     platform or in another tenant (ADR-0039 section 9)"
                 ));
             }
         }

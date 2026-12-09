@@ -288,13 +288,7 @@ fn an_unknown_section_or_key_is_refused() {
     f.write("acme", "[limits]\nmax_in_flight = 1\nmax_inflight = 2\n");
     assert!(f.refused("acme").contains("max_inflight"));
     // Sections the ADR lists that no release defines yet.
-    for (toml, what) in [
-        (
-            "[[console_roles]]\nclaim = \"groups\"\n",
-            "[[console_roles]]",
-        ),
-        ("[audit.retention]\nprune = \"off\"\n", "[audit.retention]"),
-    ] {
+    for (toml, what) in [("[audit.retention]\nprune = \"off\"\n", "[audit.retention]")] {
         f.write("acme", toml);
         let e = f.refused("acme");
         assert!(e.contains(what) && e.contains("not accepted"), "{e}");
@@ -342,6 +336,58 @@ fn a_tenant_file_cannot_define_a_platform_operator() {
         &format!("[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"admin\"\n"),
     );
     f.load("acme").unwrap();
+}
+
+/// A tenant's `[[console_roles]]` give roles in that tenant only (ADR-0039 section 9, plan
+/// PR 14 test 6): an entry with `scope` or `tenant` is refused, and so is an empty claim or
+/// value, an unknown role, an unknown key and more than 32 entries; a well-formed list loads.
+#[test]
+fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
+    let f = Fixture::new();
+    let entry = "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n";
+    for extra in [
+        "scope = \"platform\"\n",
+        "tenant = \"default\"\n",
+        "tenant = \"other\"\n",
+    ] {
+        f.write("acme", &format!("{entry}{extra}"));
+        let e = f.refused("acme");
+        assert!(
+            e.contains("[[console_roles]]") && e.contains("in that tenant only"),
+            "{extra}: {e}"
+        );
+    }
+    for (toml, needle) in [
+        (
+            "[[console_roles]]\nclaim = \"\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"root\"\n",
+            "expected one of",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\nwho = 1\n",
+            "who",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(needle), "{toml}: {e}");
+    }
+    f.write("acme", &entry.repeat(33));
+    assert!(f.refused("acme").contains("at most 32"));
+    f.write("acme", &entry.repeat(32));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 32);
+    assert_eq!(
+        spec.file.console_roles[0].role,
+        crate::operators::AdminRole::Admin
+    );
 }
 
 /// `[issuer]` holds lifetimes only: no issuer, audience or key location.

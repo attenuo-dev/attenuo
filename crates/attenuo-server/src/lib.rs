@@ -535,6 +535,21 @@ pub fn build_with_clock(
     Ok((router, state))
 }
 
+/// Tests only (the `testing` feature, never in a release build): [`build`] with `config`'s
+/// `[tenancy]` turned on, as a later release will at start; a real start refuses `[tenancy]
+/// enabled = true`. For the console's browser test of the tenant views
+/// (`examples/console_tenants.rs`).
+///
+/// # Errors
+///
+/// As [`build`]; a `[tenancy]` section its checks refuse.
+#[cfg(feature = "testing")]
+pub fn build_with_tenancy_for_tests(config: &Config) -> anyhow::Result<(Router, Arc<AppState>)> {
+    let state = Arc::new(AppState::from_config_with_tenancy_for_tests(config)?);
+    let router = router(state.clone(), config.upstreams.clone(), config);
+    Ok((router, state))
+}
+
 /// The full router of the main listener over an existing state: every route of the table
 /// above, the admin routes included unless `[admin] listen` moves them to a listener of their
 /// own ([`admin_router`]). Then `/admin/*` is not mounted here at all, so the main listener
