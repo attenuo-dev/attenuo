@@ -818,3 +818,30 @@ fn a_backup_of_a_latched_file_restores_latched() {
     super::backup(&path, &copy).unwrap();
     assert!(is_latched(&ours(&copy).append(record(3)), 1, 2));
 }
+
+/// `attenuo audit single-writer` refuses a file whose `min_reader_version` is above the record
+/// format this build reads, before it reads or writes anything, as every other open does.
+#[test]
+fn the_latch_command_refuses_a_file_for_a_newer_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.sqlite");
+    {
+        let a = ours(&path);
+        a.append(record(0)).unwrap();
+        theirs(&path).append(record(1)).unwrap();
+        assert!(is_latched(&a.append(record(2)), 1, 2));
+    }
+    super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
+        .unwrap();
+    let before = latch_rows(&path);
+    for ask in [SingleWriterAck::Show, SingleWriterAck::Head(2)] {
+        let err = super::single_writer_latch(&path, ask)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("min_reader_version"), "{err}");
+    }
+    assert_eq!(latch_rows(&path), before, "nothing written");
+}

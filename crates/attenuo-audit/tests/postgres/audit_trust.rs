@@ -604,6 +604,191 @@ fn the_runtime_role_cannot_bend_the_markers_or_the_cursors() {
     }
 }
 
+/// The tenancy markers (`tenancy` and `tenant_import:<tenant>`, schema 18) are the schema
+/// owner's: the runtime role can neither write, change nor delete one, and once written not
+/// even the owner changes or deletes it. Other keys keep their rules.
+#[test]
+fn the_runtime_role_cannot_write_or_change_the_tenancy_marker() {
+    const TEST: &str = "the_runtime_role_cannot_write_or_change_the_tenancy_marker";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
+    drop(log(&schema));
+    let runtime = |stmt: &str| as_role(&schema, "attenuo_runtime", stmt);
+    for key in ["tenancy", "tenant_import:acme"] {
+        refused_with(
+            runtime(&format!(
+                "INSERT INTO audit_meta (key, value) VALUES ('{key}', '{{}}')"
+            )),
+            "P0001",
+            "written only by the schema's owner",
+        );
+        refused_with(
+            runtime(&format!(
+                "INSERT INTO audit_meta (key, value) VALUES ('{key}', '{{}}') \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            )),
+            "P0001",
+            "written only by the schema's owner",
+        );
+        // The owner writes it once.
+        sql(
+            &schema,
+            &format!("INSERT INTO audit_meta (key, value) VALUES ('{key}', '{{\"a\":1}}')"),
+        )
+        .unwrap();
+        for stmt in [
+            format!("UPDATE audit_meta SET value = '{{}}' WHERE key = '{key}'"),
+            format!("UPDATE audit_meta SET value = value WHERE key = '{key}'"),
+        ] {
+            refused_with(runtime(&stmt), "P0001", "never changed");
+            refused_with(sql(&schema, &stmt), "P0001", "never changed");
+        }
+        let rename = format!("UPDATE audit_meta SET key = 'other' WHERE key = '{key}'");
+        refused_with(runtime(&rename), "P0001", "never deleted or renamed");
+        refused_with(sql(&schema, &rename), "P0001", "never deleted or renamed");
+        // The runtime role has no DELETE on `audit_meta` at all; the owner is refused by the
+        // guard.
+        let delete = format!("DELETE FROM audit_meta WHERE key = '{key}'");
+        refused_with(runtime(&delete), "42501", "permission denied");
+        refused_with(sql(&schema, &delete), "P0001", "never deleted or renamed");
+        refused_with(
+            sql(
+                &schema,
+                &format!(
+                    "INSERT INTO audit_meta (key, value) VALUES ('{key}', '{{}}') \
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+                ),
+            ),
+            "P0001",
+            "never changed",
+        );
+    }
+    // No other key is renamed into a marker.
+    sql(
+        &schema,
+        "INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '1')",
+    )
+    .unwrap();
+    refused_with(
+        sql(
+            &schema,
+            "UPDATE audit_meta SET key = 'tenant_import:other' WHERE key = 'dpop_max_iat'",
+        ),
+        "P0001",
+        "never deleted or renamed",
+    );
+    let value = schema
+        .admin
+        .with_raw_tx(|tx| tx.value_i64("SELECT count(*) FROM audit_meta WHERE value = '{\"a\":1}'"))
+        .unwrap();
+    assert_eq!(value, 2, "both markers kept as written");
+}
+
+/// `tenant_names` (schema 18): the runtime role reads and inserts a row and changes its state,
+/// time and record, and nothing else; no role deletes or truncates it.
+#[test]
+fn the_runtime_role_keeps_the_tenant_names() {
+    const TEST: &str = "the_runtime_role_keeps_the_tenant_names";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
+    drop(log(&schema));
+    let runtime = |stmt: &str| as_role(&schema, "attenuo_runtime", stmt);
+    runtime(
+        "INSERT INTO tenant_names (tenant, state, changed_at) VALUES ('acme', 'served', now())",
+    )
+    .unwrap();
+    runtime(
+        "UPDATE tenant_names SET state = 'retired', changed_at = now(), record_id = 'r-1' \
+         WHERE tenant = 'acme'",
+    )
+    .unwrap();
+    runtime("SELECT 1 FROM tenant_names").unwrap();
+    refused_with(
+        runtime("UPDATE tenant_names SET tenant = 'acme2' WHERE tenant = 'acme'"),
+        "42501",
+        "permission denied",
+    );
+    for stmt in ["DELETE FROM tenant_names", "TRUNCATE tenant_names"] {
+        refused_with(runtime(stmt), "42501", "permission denied");
+        refused_with(sql(&schema, stmt), "P0001", "attenuo");
+    }
+    for bad in [
+        "default",
+        "platform",
+        "attenuo-x",
+        "Acme",
+        "1acme",
+        "ac_me",
+        "",
+    ] {
+        refused_with(
+            sql(
+                &schema,
+                &format!(
+                    "INSERT INTO tenant_names (tenant, state, changed_at) \
+                     VALUES ('{bad}', 'served', now())"
+                ),
+            ),
+            "23514",
+            "tenant_names",
+        );
+    }
+    refused_with(
+        runtime(
+            "INSERT INTO tenant_names (tenant, state, changed_at) VALUES ('beta', 'gone', now())",
+        ),
+        "23514",
+        "tenant_names",
+    );
+}
+
+/// The record format gate on Postgres: while `min_reader_version` is 1 a record of format 2
+/// is refused before anything is written; once the owner raises it (as a later build turning
+/// tenancy on does) the same handle appends it, and the chain verifies.
+#[test]
+fn a_v2_record_appends_once_the_owner_raises_the_reader_version() {
+    let Some(schema) = setup("a_v2_record_appends_once_the_owner_raises_the_reader_version") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let mut r = record(1);
+    r.access = Some(attenuo_core::AccessInfo {
+        tenant: "acme".into(),
+        reason: "support case".into(),
+        expires_at: now(),
+        tenant_record_id: uuid::Uuid::from_u128(1),
+        platform_record_id: uuid::Uuid::from_u128(2),
+    });
+    match a.append(r.clone()) {
+        Err(AuditError::FormatGate {
+            needed: 2,
+            min_reader_version: 1,
+        }) => {}
+        other => panic!("expected the format gate, got {other:?}"),
+    }
+    assert_eq!(a.head().unwrap().unwrap().seq, 1);
+    sql(
+        &schema,
+        "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+    )
+    .unwrap();
+    let e = a.append(r.clone()).unwrap();
+    assert_eq!(e.seq, 2);
+    assert_eq!(a.range(2, 1).unwrap()[0].record, r);
+    assert!(a.verify_chain().unwrap().ok);
+}
+
 /// A schema whose audit triggers are missing or disabled is refused at open and by a
 /// migration; so is one a build of PR 5 migrated (no audit tables), with the advice to drop
 /// it and migrate again.

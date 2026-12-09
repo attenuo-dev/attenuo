@@ -296,6 +296,9 @@ fn every_tenant_table_is_checked() {
     // no filter: the markers are one set for the whole store, so the table has no
     // row-level security (`the_replay_markers_are_one_set_for_every_tenant`).
     want.push("used_credentials");
+    // Schema 18: the names tenants were served under, a platform table keyed by the tenant
+    // name, without row-level security (like `cluster_nodes`).
+    want.push("tenant_names");
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }

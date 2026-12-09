@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 18;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -206,6 +206,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       `[[audit.export]]` sinks of the tenants' chains, keyed by tenant and \
                       sink name, empty; no row is rewritten",
         apply: v17_tenant_notify,
+    },
+    Migration {
+        version: 18,
+        description: "the record format gate and the tenancy markers (ADR-0039 sections 7 and \
+                      10): `audit_meta` gets `min_reader_version` = 1, which every open checks \
+                      against the record format the build reads, and triggers that refuse to \
+                      lower or remove it and to change or remove the markers `tenancy` and \
+                      `tenant_import:*` once written; and `tenant_names` (each name a tenant \
+                      was served under, and whether it is retired), whose rows are never \
+                      deleted or renamed, empty; no row is rewritten",
+        apply: v18_tenancy_gate,
     },
 ];
 
@@ -643,17 +654,183 @@ fn v17_tenant_notify(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// The `audit_meta` value of migration 18: the record format every build that may open the
+/// file reads.
+const FIRST_READER_VERSION: &str = "1";
+
+/// Migration 18's guards of `audit_meta` and its table `tenant_names`.
+///
+/// `audit_meta`: `min_reader_version` is never removed (deleted, renamed, or replaced by an
+/// insert of the same key) and never lowered, and is a decimal integer from 1; the markers
+/// `tenancy` and `tenant_import:<tenant>` are written once and then never changed, renamed,
+/// replaced or removed. An insert of a key already there is refused before SQLite resolves the
+/// conflict, so `INSERT OR REPLACE` cannot remove a row past these triggers (SQLite runs no
+/// delete trigger for a row a `REPLACE` removes). SQLite has no roles: whoever can write the
+/// file can drop the triggers too, so the checks of the stored markers against the chains are
+/// what catch a marker changed by hand; these keep the server's own statements, and anyone
+/// who does not drop them, from doing it by mistake.
+///
+/// `tenant_names`: one row per name a tenant was served under (never `default` or
+/// `platform`, never a name the system reserves), with its state, `served` or `retired`, when
+/// that last changed and the record that says so. A row is never deleted, renamed or
+/// replaced; its state, time and record change.
+pub(super) const TENANCY_GATE_SCHEMA: &str = r#"
+CREATE TRIGGER audit_meta_markers_insert BEFORE INSERT ON audit_meta
+WHEN NEW.key IN ('tenancy', 'min_reader_version') OR substr(NEW.key, 1, 14) = 'tenant_import:'
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version and the tenancy markers are written once')
+        WHERE EXISTS (SELECT 1 FROM audit_meta m WHERE m.key = NEW.key);
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version is a decimal integer from 1')
+        WHERE NEW.key = 'min_reader_version'
+          AND NOT (typeof(NEW.value) = 'text' AND length(NEW.value) BETWEEN 1 AND 9
+                   AND NEW.value GLOB '[1-9]*' AND NEW.value NOT GLOB '*[^0-9]*');
+END;
+CREATE TRIGGER audit_meta_markers_update BEFORE UPDATE ON audit_meta
+WHEN OLD.key IN ('tenancy', 'min_reader_version') OR substr(OLD.key, 1, 14) = 'tenant_import:'
+  OR NEW.key IN ('tenancy', 'min_reader_version') OR substr(NEW.key, 1, 14) = 'tenant_import:'
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: audit_meta tenancy markers are written once and never changed')
+        WHERE OLD.key = 'tenancy' OR substr(OLD.key, 1, 14) = 'tenant_import:'
+           OR NEW.key = 'tenancy' OR substr(NEW.key, 1, 14) = 'tenant_import:';
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version is never renamed')
+        WHERE NEW.key IS NOT OLD.key;
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version is a decimal integer from 1')
+        WHERE NOT (typeof(NEW.value) = 'text' AND length(NEW.value) BETWEEN 1 AND 9
+                   AND NEW.value GLOB '[1-9]*' AND NEW.value NOT GLOB '*[^0-9]*');
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version only grows')
+        WHERE CAST(NEW.value AS INTEGER) < CAST(OLD.value AS INTEGER);
+END;
+CREATE TRIGGER audit_meta_markers_delete BEFORE DELETE ON audit_meta
+WHEN OLD.key IN ('tenancy', 'min_reader_version') OR substr(OLD.key, 1, 14) = 'tenant_import:'
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version and the tenancy markers are never deleted');
+END;
+
+CREATE TABLE tenant_names (
+    tenant     TEXT NOT NULL PRIMARY KEY
+               CHECK (length(tenant) BETWEEN 1 AND 40 AND tenant GLOB '[a-z]*'
+                      AND tenant NOT GLOB '*[^a-z0-9-]*'
+                      AND tenant NOT IN ('default', 'platform')
+                      AND substr(tenant, 1, 7) <> 'attenuo'),
+    state      TEXT NOT NULL CHECK (state IN ('served', 'retired')),
+    changed_at TEXT NOT NULL,
+    record_id  TEXT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER tenant_names_insert BEFORE INSERT ON tenant_names BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant name is inserted once; change its row instead')
+        WHERE EXISTS (SELECT 1 FROM tenant_names n WHERE n.tenant = NEW.tenant);
+END;
+CREATE TRIGGER tenant_names_no_rename BEFORE UPDATE ON tenant_names
+WHEN NEW.tenant IS NOT OLD.tenant
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: tenant_names rows are never renamed');
+END;
+CREATE TRIGGER tenant_names_no_delete BEFORE DELETE ON tenant_names BEGIN
+    SELECT RAISE(ABORT, 'attenuo: tenant_names rows are never deleted');
+END;
+"#;
+
+/// Migration 18: the record format gate and the tenancy markers (ADR-0039 sections 7 and 10;
+/// the tenancy design, section 3.2).
+///
+/// `audit_meta` gets `min_reader_version` = 1. Every open of the file checks it against the
+/// record format the build reads ([`check_reader_version`]), as the Postgres store has done
+/// since its version 1, so a store that holds records of a later format (`tenancy` and
+/// `access`, record format 2) is refused by a build that cannot read them, rather than read
+/// wrong or written to. Before this the file had no such gate: only its schema version made an
+/// older build refuse it. The triggers of [`TENANCY_GATE_SCHEMA`] keep the value and the
+/// tenancy markers as they are written, and `tenant_names` starts empty.
+///
+/// One row inserted, no row rewritten.
+fn v18_tenancy_gate(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('min_reader_version', ?1)",
+        [FIRST_READER_VERSION],
+    )?;
+    conn.execute_batch(TENANCY_GATE_SCHEMA)?;
+    Ok(())
+}
+
+/// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
+/// an append.
+///
+/// # Errors
+///
+/// A database fault, or [`AuditError::Storage`] for a value that is missing or not a version
+/// (migration 18 writes it, and its triggers keep it).
+pub(super) fn min_reader_version(conn: &Connection) -> Result<u32, AuditError> {
+    let value = read_reader_version(conn)?;
+    value
+        .as_deref()
+        .and_then(crate::log::parse_reader_version)
+        .ok_or_else(|| {
+            AuditError::Storage(
+                "audit_meta min_reader_version is missing or not a version: the file was \
+                 changed outside attenuo"
+                    .into(),
+            )
+        })
+}
+
+fn read_reader_version(conn: &Connection) -> Result<Option<String>, AuditError> {
+    if !table_exists(conn, "audit_meta")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS TEXT) FROM audit_meta WHERE key = 'min_reader_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Refuse a file whose `min_reader_version` is above `reader` (the record format the opening
+/// build reads: [`READER_VERSION`](crate::READER_VERSION)), or missing on a file at schema 18
+/// or later. Every open of a file calls this next to [`check_entry_hash`]: the audit log, the
+/// backup, the compaction and the import's source. Nothing is written.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`], saying what was found.
+pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(), AuditError> {
+    crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
+}
+
+/// The SQL of [`undo_tenancy_gate_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenancy_gate {
+    () => {
+        "DROP TABLE tenant_names; DROP TRIGGER audit_meta_markers_insert; \
+         DROP TRIGGER audit_meta_markers_update; DROP TRIGGER audit_meta_markers_delete; \
+         DELETE FROM audit_meta WHERE key = 'min_reader_version'; "
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 17, before
+/// migration 18 (`tenant_names` and the triggers of `audit_meta` dropped, and its
+/// `min_reader_version` deleted), so that a test can make a file of version 17 from a new
+/// one. The other `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_tenancy_gate_sql() -> &'static str {
+    undo_tenancy_gate!()
+}
+
 /// The SQL of [`undo_tenant_notify_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_tenant_notify {
     () => {
-        "DROP TABLE tenant_export_cursors; ALTER TABLE notice_outbox DROP COLUMN tenant; "
+        concat!(
+            undo_tenancy_gate!(),
+            "DROP TABLE tenant_export_cursors; ALTER TABLE notice_outbox DROP COLUMN tenant; "
+        )
     };
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 16, before
-/// migration 17 (`tenant_export_cursors` dropped, and the `tenant` column of
-/// `notice_outbox`), so that a test can make a file of version 16 from a new one. The other
+/// migration 17 (after [`undo_tenancy_gate_sql`]: `tenant_export_cursors` dropped, and the
+/// `tenant` column of `notice_outbox`), so that a test can make a file of version 16 from a new one. The other
 /// `undo_` SQL of this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -809,6 +986,16 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // Migration 18's table, triggers and key, where the copy has them.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS tenant_names; \
+         DROP TRIGGER IF EXISTS audit_meta_markers_insert; \
+         DROP TRIGGER IF EXISTS audit_meta_markers_update; \
+         DROP TRIGGER IF EXISTS audit_meta_markers_delete;",
+    )?;
+    if table_exists_rusqlite(conn, "audit_meta")? {
+        conn.execute_batch("DELETE FROM audit_meta WHERE key = 'min_reader_version';")?;
+    }
     // Migration 17's table and column, where the copy has them.
     conn.execute_batch("DROP TABLE IF EXISTS tenant_export_cursors;")?;
     if has("notice_outbox")? {
@@ -857,6 +1044,16 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Whether `table` exists, as a `rusqlite` result (for the `undo_` helpers).
+#[cfg(any(test, feature = "testing"))]
+fn table_exists_rusqlite(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )
 }
 
 /// Migration 10's objects created again on a current file that lost them (a table dropped by
@@ -1192,6 +1389,233 @@ mod tests {
     #[test]
     fn a_build_before_migration_8_refuses_a_migrated_file() {
         a_build_ending_at_refuses_a_migrated_file(7);
+    }
+
+    /// A build from before migration 18 (its list ends at 17) refuses a migrated file. So a
+    /// build that does not check `min_reader_version` never opens a file that may hold
+    /// records of a format it cannot read.
+    #[test]
+    fn a_build_before_migration_18_refuses_a_migrated_file() {
+        a_build_ending_at_refuses_a_migrated_file(17);
+    }
+
+    fn migrated() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn refused(conn: &Connection, sql: &str, says: &str) {
+        let err = match conn.execute_batch(sql) {
+            Ok(()) => panic!("{sql}: was not refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(says), "{sql}: {err}");
+    }
+
+    fn meta(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT CAST(value AS TEXT) FROM audit_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// Migration 18 writes `min_reader_version` = 1, and the file reads as version 1.
+    #[test]
+    fn migration_18_writes_reader_version_1() {
+        let conn = migrated();
+        assert_eq!(meta(&conn, "min_reader_version").as_deref(), Some("1"));
+        assert_eq!(min_reader_version(&conn).unwrap(), 1);
+        check_reader_version(&conn, 1).unwrap();
+        assert!(object_exists(&conn, "tenant_names"));
+    }
+
+    /// The tenancy markers are written once and then never changed, renamed, replaced or
+    /// deleted, `INSERT OR REPLACE` included (SQLite runs no delete trigger for the row a
+    /// replace removes, so the insert trigger refuses it first).
+    #[test]
+    fn the_tenancy_marker_cannot_be_changed_or_deleted() {
+        let conn = migrated();
+        for key in ["tenancy", "tenant_import:acme"] {
+            conn.execute(
+                "INSERT INTO audit_meta (key, value) VALUES (?1, 'first')",
+                [key],
+            )
+            .unwrap();
+            let k = key;
+            refused(
+                &conn,
+                &format!("INSERT INTO audit_meta (key, value) VALUES ('{k}', 'second')"),
+                "written once",
+            );
+            refused(
+                &conn,
+                &format!("INSERT OR REPLACE INTO audit_meta (key, value) VALUES ('{k}', 'second')"),
+                "written once",
+            );
+            refused(
+                &conn,
+                &format!("REPLACE INTO audit_meta (key, value) VALUES ('{k}', 'second')"),
+                "written once",
+            );
+            refused(
+                &conn,
+                &format!("UPDATE audit_meta SET value = 'second' WHERE key = '{k}'"),
+                "never changed",
+            );
+            refused(
+                &conn,
+                &format!("UPDATE audit_meta SET key = 'other' WHERE key = '{k}'"),
+                "never changed",
+            );
+            refused(
+                &conn,
+                &format!("DELETE FROM audit_meta WHERE key = '{k}'"),
+                "never deleted",
+            );
+            assert_eq!(meta(&conn, key).as_deref(), Some("first"), "{key}");
+        }
+        // No other key may be renamed into a marker either.
+        conn.execute_batch("INSERT INTO audit_meta (key, value) VALUES ('scratch', 'x')")
+            .unwrap();
+        refused(
+            &conn,
+            "UPDATE audit_meta SET key = 'tenant_import:other' WHERE key = 'scratch'",
+            "never changed",
+        );
+    }
+
+    /// `min_reader_version` only grows, stays a decimal integer from 1, and is never renamed,
+    /// replaced or deleted.
+    #[test]
+    fn min_reader_version_only_grows() {
+        let conn = migrated();
+        for (sql, says) in [
+            (
+                "UPDATE audit_meta SET value = '0' WHERE key = 'min_reader_version'",
+                "decimal integer",
+            ),
+            (
+                "UPDATE audit_meta SET value = '01' WHERE key = 'min_reader_version'",
+                "decimal integer",
+            ),
+            (
+                "UPDATE audit_meta SET value = 'two' WHERE key = 'min_reader_version'",
+                "decimal integer",
+            ),
+            (
+                "UPDATE audit_meta SET value = x'32' WHERE key = 'min_reader_version'",
+                "decimal integer",
+            ),
+            (
+                "UPDATE audit_meta SET value = '1000000000' WHERE key = 'min_reader_version'",
+                "decimal integer",
+            ),
+            (
+                "UPDATE audit_meta SET key = 'min_reader' WHERE key = 'min_reader_version'",
+                "never renamed",
+            ),
+            (
+                "DELETE FROM audit_meta WHERE key = 'min_reader_version'",
+                "never deleted",
+            ),
+            (
+                "INSERT OR REPLACE INTO audit_meta (key, value) VALUES ('min_reader_version', '1')",
+                "written once",
+            ),
+        ] {
+            refused(&conn, sql, says);
+        }
+        conn.execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
+            .unwrap();
+        refused(
+            &conn,
+            "UPDATE audit_meta SET value = '1' WHERE key = 'min_reader_version'",
+            "only grows",
+        );
+        assert_eq!(min_reader_version(&conn).unwrap(), 2);
+        // The other keys are not guarded.
+        conn.execute_batch("UPDATE audit_meta SET value = value WHERE key = 'entry_hash'")
+            .unwrap();
+    }
+
+    /// A file whose `min_reader_version` is above the reader is refused, naming both, and
+    /// one at schema 18 without the row is refused too.
+    #[test]
+    fn a_newer_min_reader_version_is_refused() {
+        let conn = migrated();
+        conn.execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
+            .unwrap();
+        let err = check_reader_version(&conn, 1).unwrap_err().to_string();
+        assert!(err.contains('2') && err.contains('1'), "{err}");
+        check_reader_version(&conn, 2).unwrap();
+
+        let conn = migrated();
+        conn.execute_batch(undo_tenancy_gate!()).unwrap();
+        let err = check_reader_version(&conn, 1).unwrap_err().to_string();
+        assert!(err.contains("min_reader_version"), "{err}");
+    }
+
+    /// `tenant_names` takes a valid name once, refuses the reserved ones, and its rows are
+    /// never deleted, renamed or replaced; their state, time and record change.
+    #[test]
+    fn tenant_names_rows_are_kept() {
+        let conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)",
+        )
+        .unwrap();
+        for bad in [
+            "default",
+            "platform",
+            "attenuo-x",
+            "Acme",
+            "1acme",
+            "ac_me",
+            "",
+        ] {
+            let sql = format!(
+                "INSERT INTO tenant_names VALUES ('{bad}', 'served', '2026-01-01T00:00:00Z', NULL)"
+            );
+            refused(&conn, &sql, "CHECK");
+        }
+        refused(
+            &conn,
+            &format!(
+                "INSERT INTO tenant_names VALUES ('{}', 'served', 't', NULL)",
+                "a".repeat(41)
+            ),
+            "CHECK",
+        );
+        refused(
+            &conn,
+            "INSERT INTO tenant_names VALUES ('beta', 'gone', 't', NULL)",
+            "CHECK",
+        );
+        for sql in [
+            "INSERT INTO tenant_names VALUES ('acme', 'retired', 't', NULL)",
+            "INSERT OR REPLACE INTO tenant_names VALUES ('acme', 'retired', 't', NULL)",
+        ] {
+            refused(&conn, sql, "inserted once");
+        }
+        refused(
+            &conn,
+            "UPDATE tenant_names SET tenant = 'acme2' WHERE tenant = 'acme'",
+            "never renamed",
+        );
+        refused(&conn, "DELETE FROM tenant_names", "never deleted");
+        conn.execute_batch(
+            "UPDATE tenant_names SET state = 'retired', changed_at = 't2', record_id = 'r' \
+             WHERE tenant = 'acme'",
+        )
+        .unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM tenant_names", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "retired");
     }
 
     /// A negative `user_version` was not written by attenuo.

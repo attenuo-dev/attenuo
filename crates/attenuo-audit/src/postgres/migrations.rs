@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 17;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 18;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -621,6 +621,89 @@ CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_exp
     notify_tenant_tables!(row_security)
 );
 
+/// Version 18: the tenancy markers made owner-only and immutable, and `tenant_names` (ADR-0039
+/// sections 7 and 10), as SQLite's version 18 has them.
+///
+/// `audit_meta_guard` is made again: on top of what version 5 made it check, an insert of the
+/// key `tenancy` (the marker that tenancy was turned on for the store) or of a key that starts with
+/// `tenant_import:` (the marker of a tenant's import) needs a member of the owner's role, as
+/// `min_reader_version` does, and an update of such a key is refused to every role, the owner
+/// too. A delete of any key was refused already. The runtime role keeps its grant on
+/// `audit_meta` (it writes the DPoP liveness marker), so the guard is what keeps the markers
+/// from it. `min_reader_version` stays as version 1 made it (1), and stays the owner's.
+///
+/// `tenant_names` keeps every name a tenant was served under, and whether it is retired, so
+/// that a name is not given to another party by mistake. A platform table: its `tenant` column
+/// is the row's key, not a filter, so it has no row-level security (as `cluster_nodes`). A row
+/// is never deleted
+/// (`audit_refuse`, and no truncate); the runtime role may insert a row and change its
+/// `state`, `changed_at` and `record_id`, never its name. It starts empty.
+///
+/// One function made again, one table, two triggers: no row is read or written.
+const V18: &str = r#"
+CREATE OR REPLACE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    owner BOOLEAN := pg_catalog.pg_has_role(current_user,
+        (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER');
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF NEW.key IN ('min_reader_version', 'dpop_max_iat')
+       AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.key IN ('entry_hash', 'min_reader_version', 'import_from_sqlite')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written by a migration', NEW.key;
+        END IF;
+        IF (NEW.key = 'tenancy' OR pg_catalog.left(NEW.key, 14) = 'tenant_import:')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written only by the schema''s owner',
+                NEW.key;
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.key IS DISTINCT FROM OLD.key THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF OLD.key = 'tenancy' OR pg_catalog.left(OLD.key, 14) = 'tenant_import:' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is written once and never changed', OLD.key;
+    END IF;
+    IF OLD.key = 'entry_hash' AND NEW.value IS DISTINCT FROM OLD.value THEN
+        RAISE EXCEPTION 'attenuo: the entry hash construction never changes';
+    END IF;
+    IF OLD.key = 'min_reader_version' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is changed by a migration';
+    END IF;
+    IF OLD.key = 'import_from_sqlite' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta import_from_sqlite is written by an import';
+    END IF;
+    IF OLD.key IN ('min_reader_version', 'dpop_max_iat')
+       AND NEW.value::bigint < OLD.value::bigint THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % only grows', OLD.key;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TABLE tenant_names (
+    tenant     TEXT        PRIMARY KEY
+               CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'
+                      AND tenant NOT IN ('default', 'platform')
+                      AND pg_catalog.left(tenant, 7) <> 'attenuo'),
+    state      TEXT        NOT NULL CHECK (state IN ('served', 'retired')),
+    changed_at TIMESTAMPTZ NOT NULL,
+    record_id  TEXT        NULL
+);
+CREATE TRIGGER tenant_names_no_delete BEFORE DELETE ON tenant_names
+    FOR EACH ROW EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER tenant_names_no_truncate BEFORE TRUNCATE ON tenant_names
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+"#;
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -793,6 +876,19 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // security now answers with no row: it must not run on this schema.
         compatible_from: 17,
         sql: V17,
+    },
+    Migration {
+        version: 18,
+        description: "the tenancy markers and the names of tenants (ADR-0039 sections 7 and \
+                      10): `audit_meta_guard` made again so that the keys `tenancy` and \
+                      `tenant_import:*` are inserted only by the schema's owner and never \
+                      changed; `tenant_names` (each name a tenant was served under, and whether \
+                      it is retired), a platform table with no row-level security whose rows \
+                      are never deleted, empty; no row is rewritten",
+        // A build of version 17 lets the runtime role write and change the tenancy markers: it
+        // must not run on this schema.
+        compatible_from: 18,
+        sql: V18,
     },
 ];
 
@@ -1173,6 +1269,13 @@ const NOTIFY_TRIGGERS: &[(&str, &str, &str)] = &[
     ("tenant_export_cursors_guard", "tenant_export_cursors", "tenant_export_cursor_guard"),
 ];
 
+/// The triggers of version 18: the rows of `tenant_names` are never deleted.
+#[rustfmt::skip]
+const TENANT_NAMES_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("tenant_names_no_delete", "tenant_names", "audit_refuse"),
+    ("tenant_names_no_truncate", "tenant_names", "audit_refuse"),
+];
+
 /// The triggers of the tenants' audit chains (schema 14, `tenant_chains.sql`), as
 /// [`AUDIT_TRIGGERS`]: each a namesake of a version 5 trigger of the default chain, made from
 /// the same template for the tenant tables.
@@ -1226,8 +1329,8 @@ const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
 ];
 
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
-/// with their prune guards from version 15 on, and the guard of the tenants' export cursors
-/// from version 17 on.
+/// with their prune guards from version 15 on, the guard of the tenants' export cursors from
+/// version 17 on, and the guards of `tenant_names` from version 18 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -1237,6 +1340,9 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     }
     if version >= 17 {
         all.extend_from_slice(NOTIFY_TRIGGERS);
+    }
+    if version >= 18 {
+        all.extend_from_slice(TENANT_NAMES_TRIGGERS);
     }
     all
 }
@@ -1608,6 +1714,22 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
             tx.batch(
                 "GRANT SELECT, INSERT, UPDATE ON tenant_export_cursors TO attenuo_runtime;
                  REVOKE DELETE, TRUNCATE ON tenant_export_cursors FROM attenuo_runtime;",
+            )?;
+        }
+        // The names of tenants (version 18): a row inserted, then only its state, time and
+        // record changed; never renamed or deleted.
+        let names: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.tenant_names') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if names {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON tenant_names FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON tenant_names TO attenuo_runtime;
+                 GRANT UPDATE (state, changed_at, record_id) ON tenant_names TO attenuo_runtime;",
             )?;
         }
     }

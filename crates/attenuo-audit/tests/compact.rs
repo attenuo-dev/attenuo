@@ -94,6 +94,8 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
         upstream_credential: None,
         single_writer: None,
         tenant: None,
+        tenancy: None,
+        access: None,
     }
 }
 
@@ -813,6 +815,70 @@ fn refused_at_another_schema_version() {
         assert_eq!(code, "schema_version");
         assert!(detail.contains(&format!("schema version {v}")), "{detail}");
         assert_eq!(std::fs::read(&path).unwrap(), was);
+    }
+}
+
+/// A file whose `min_reader_version` is above the record format this build reads (it may
+/// hold records this build cannot read) is refused by compaction, backup and every open of the
+/// log, and nothing is written; a build that reads that format opens it and appends a record
+/// of that format.
+#[test]
+fn refused_when_the_file_needs_a_newer_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer());
+    {
+        // A plain log refuses a record of format 2 while the file says 1.
+        let log = SqliteAudit::open(&path).unwrap();
+        let mut r = record(50);
+        r.access = Some(access());
+        match log.append(r) {
+            Err(attenuo_audit::AuditError::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            }) => {}
+            other => panic!("expected the format gate, got {other:?}"),
+        }
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'")
+        .unwrap();
+    let was = bytes(&path);
+
+    let (code, detail) = refused(compact(&path, options()));
+    assert_eq!(code, "schema_version");
+    assert!(detail.contains("min_reader_version"), "{detail}");
+    match attenuo_audit::backup(&path, &dir.path().join("copy.sqlite")) {
+        Err(attenuo_audit::BackupError::Refused { code, detail }) => {
+            assert_eq!(code, "schema_version");
+            assert!(detail.contains("min_reader_version"), "{detail}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!dir.path().join("copy.sqlite").exists());
+    let err = SqliteAudit::open(&path).unwrap_err().to_string();
+    assert!(err.contains("min_reader_version"), "{err}");
+    assert_eq!(bytes(&path), was);
+
+    let log =
+        SqliteAudit::open_reading_for_tests(&path, attenuo_audit::TENANCY_READER_VERSION).unwrap();
+    let head = log.head().unwrap().unwrap();
+    let mut r = record(51);
+    r.access = Some(access());
+    let e = log.append(r.clone()).unwrap();
+    assert_eq!(e.seq, head.seq + 1);
+    assert_eq!(e.record, r);
+    assert_eq!(log.range(e.seq, 1).unwrap()[0].record.access, r.access);
+    assert!(log.verify_chain().unwrap().ok);
+}
+
+fn access() -> attenuo_core::AccessInfo {
+    attenuo_core::AccessInfo {
+        tenant: "acme".into(),
+        reason: "support case".into(),
+        expires_at: t0() + Duration::hours(1),
+        tenant_record_id: uuid::Uuid::from_u128(1),
+        platform_record_id: uuid::Uuid::from_u128(2),
     }
 }
 

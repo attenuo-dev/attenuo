@@ -1072,6 +1072,58 @@ fn a_source_this_build_cannot_read_is_refused() {
         );
         assert!(why.contains(table) && why.contains("tenant"), "{why}");
     }
+    // The tenancy markers: a store that turned tenancy on, or imported a tenant, is not
+    // copied by this build (its chains need the keys of each chain).
+    let why = try_copy(
+        "tenancy.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}')"),
+        "tenancy_enabled",
+    );
+    assert!(why.contains("tenancy"), "{why}");
+    // With a tenant's row too, the marker is the reason given.
+    try_copy(
+        "tenancy-and-names.db",
+        Some(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
+             INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)",
+        ),
+        "tenancy_enabled",
+    );
+    let why = try_copy(
+        "names.db",
+        Some("INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)"),
+        "tenant_chains",
+    );
+    assert!(why.contains("tenant_names"), "{why}");
+    try_copy(
+        "tenant-import.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{}')"),
+        "tenant_chains",
+    );
+    // The record format gate of the file: above this build's reader, missing, or not a
+    // version (the last two with the file's guards dropped, as only a hand edit can).
+    let why = try_copy(
+        "reader-2.db",
+        Some("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'"),
+        "unknown_schema",
+    );
+    assert!(why.contains("min_reader_version"), "{why}");
+    try_copy(
+        "reader-missing.db",
+        Some(
+            "DROP TRIGGER audit_meta_markers_delete; \
+             DELETE FROM audit_meta WHERE key = 'min_reader_version'",
+        ),
+        "unknown_schema",
+    );
+    try_copy(
+        "reader-junk.db",
+        Some(
+            "DROP TRIGGER audit_meta_markers_update; \
+             UPDATE audit_meta SET value = 'one' WHERE key = 'min_reader_version'",
+        ),
+        "bad_value",
+    );
     try_copy(
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),

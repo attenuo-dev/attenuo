@@ -12,9 +12,15 @@ use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
-use crate::log::{verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport};
+use crate::log::{
+    check_format_gate, verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport,
+};
 use crate::pending::ChainOptions;
 use crate::query::{EntryFilter, Order};
+
+/// The `min_reader_version` of every memory log: it is never raised, so tenancy is never on
+/// for one and a record of a later format is never taken.
+const MEMORY_MIN_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_FIRST;
 
 /// A `Mutex<Vec<AuditEntry>>`. Appends are serialized by the lock, so the chain never forks.
 /// The chains of tenants other than the default ([`AuditChainsIn`]) are kept apart, one
@@ -66,7 +72,10 @@ impl MemoryAudit {
 }
 
 impl AuditSink for MemoryAudit {
+    /// The memory log's readers read the first record format only: a record of a later one is
+    /// refused ([`check_format_gate`]), as a store at `min_reader_version` 1 refuses it.
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let mut entries = self.entries.lock()?;
         let entry = AuditEntry::next(entries.last(), record);
         entries.push(entry.clone());
@@ -113,6 +122,7 @@ impl AuditChainsIn for MemoryAudit {
         opts: ChainOptions,
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let record = stamped(&chain, record)?;
         let _share = self.shares.hold(&chain, opts.slack)?;
         let mut tenants = self.tenants.lock()?;

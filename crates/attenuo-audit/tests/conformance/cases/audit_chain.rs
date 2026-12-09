@@ -72,3 +72,54 @@ pub fn head_and_range(f: &dyn Factory) {
         }
     }
 }
+
+/// A record carrying a member of record format 2 (`tenancy` or `access`) is refused while the
+/// store's minimum reader version is 1, before anything is written, and a plain record still
+/// appends after it.
+pub fn a_v2_member_is_refused_below_reader_version_2(f: &dyn Factory) {
+    use attenuo_audit::AuditError;
+    use attenuo_core::{AccessInfo, TenancyInfo, TenancyStep};
+
+    for (name, sink) in sinks(f) {
+        fill(sink.as_ref(), 2);
+        let before = sink.head().unwrap().unwrap();
+
+        let mut with_tenancy = record(7);
+        with_tenancy.tenancy = Some(TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: "0".repeat(64),
+            platform_kid: "kid-1".into(),
+            default_head_seq: None,
+            default_head_hash: None,
+            platform_first_hash: None,
+            marker: "m".into(),
+        });
+        let mut with_access = record(8);
+        with_access.access = Some(AccessInfo {
+            tenant: "default".into(),
+            reason: "support".into(),
+            expires_at: time::OffsetDateTime::UNIX_EPOCH,
+            tenant_record_id: uuid::Uuid::nil(),
+            platform_record_id: uuid::Uuid::nil(),
+        });
+
+        for r in [with_tenancy, with_access] {
+            match sink.append(r) {
+                Err(AuditError::FormatGate {
+                    needed: 2,
+                    min_reader_version: 1,
+                }) => {}
+                other => panic!("{name}: expected the format gate, got {other:?}"),
+            }
+            assert_eq!(
+                sink.head().unwrap().unwrap(),
+                before,
+                "{name}: nothing written"
+            );
+        }
+
+        let next = sink.append(record(9)).unwrap();
+        assert_eq!(next.seq, before.seq + 1, "{name}");
+        assert!(sink.verify_chain().unwrap().ok, "{name}");
+    }
+}

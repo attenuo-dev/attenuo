@@ -678,6 +678,8 @@ pub(crate) fn admin_record(
         upstream_credential: None,
         single_writer: None,
         tenant: None,
+        tenancy: None,
+        access: None,
     }
 }
 

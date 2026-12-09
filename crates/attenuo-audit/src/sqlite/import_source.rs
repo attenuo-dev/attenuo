@@ -46,8 +46,10 @@ use crate::prune::{AnchorState, StoredAnchor};
 /// make the import hold more than this per value in memory.
 pub(crate) const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The `audit_meta` keys the import understands; any other is refused.
-const META_KEYS: &[&str] = &["entry_hash", "dpop_max_iat"];
+/// The `audit_meta` keys the import understands; any other is refused. The tenancy markers
+/// (`tenancy`, `tenant_import:<tenant>`) are known and refused: this version does not import a
+/// store tenancy was turned on for, or a tenant's import.
+const META_KEYS: &[&str] = &["entry_hash", "dpop_max_iat", "min_reader_version"];
 
 /// The rows of the audit log read per page by the verify.
 const VERIFY_PAGE: i64 = 1000;
@@ -77,6 +79,9 @@ pub(crate) struct Source {
     pub(crate) checkpoints: Vec<Checkpoint>,
     /// The `audit_meta` value `dpop_max_iat`, when the file has one.
     pub(crate) dpop_max_iat: Option<String>,
+    /// The `audit_meta` value `min_reader_version` (schema 18): at most this build's
+    /// [`READER_VERSION`](crate::READER_VERSION). The target gets the same.
+    pub(crate) min_reader_version: u32,
     /// The highest `approvals.position` SQLite ever gave (`sqlite_sequence`), when it has one.
     pub(crate) approvals_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
@@ -279,6 +284,7 @@ impl Source {
             anchors: Vec::new(),
             checkpoints: Vec::new(),
             dpop_max_iat: None,
+            min_reader_version: 0,
             approvals_sequence: None,
             file_bytes,
         };
@@ -412,6 +418,22 @@ impl Source {
                 }
             }
         }
+        // A store tenancy was turned on for (the tenancy marker, schema 18) is not imported
+        // by this version, whatever else it holds: said first, as the reason.
+        let enabled: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE key = 'tenancy')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if enabled {
+            return Err(refuse(
+                "tenancy_enabled",
+                "the file is a store tenancy was turned on for (audit_meta holds the tenancy \
+                 marker): this version does not import one",
+            ));
+        }
         // The tenants' chains (schema 14) are not imported by this version: a file that holds
         // a row of one is refused, never imported without it.
         for table in super::tenant_chain::TENANT_CHAIN_TABLES {
@@ -444,9 +466,44 @@ impl Source {
                 )
             })?;
         let mut entry_hash = None;
+        let mut reader = None;
         for (key, value) in meta {
             match key.as_str() {
                 "entry_hash" => entry_hash = Some(value),
+                "min_reader_version" => {
+                    let Some(v) = crate::log::parse_reader_version(&value) else {
+                        return Err(refuse(
+                            "bad_value",
+                            "audit_meta min_reader_version is not a decimal integer from 1",
+                        ));
+                    };
+                    if v > crate::READER_VERSION {
+                        return Err(refuse(
+                            "unknown_schema",
+                            format!(
+                                "audit_meta min_reader_version is {v}: the file holds records \
+                                 only a newer attenuo reads (this one reads version {})",
+                                crate::READER_VERSION
+                            ),
+                        ));
+                    }
+                    reader = Some(v);
+                }
+                "tenancy" => {
+                    return Err(refuse(
+                        "tenancy_enabled",
+                        "the file is a store tenancy was turned on for (audit_meta holds the \
+                         tenancy marker): this version does not import one",
+                    ))
+                }
+                k if k.starts_with("tenant_import:") => {
+                    return Err(refuse(
+                        "tenant_chains",
+                        "the file holds the marker of a tenant's import: it has the audit \
+                         chain of a tenant other than the default, which this version does not \
+                         import",
+                    ))
+                }
                 "dpop_max_iat" => {
                     let ok = !value.is_empty()
                         && value.len() <= 18
@@ -490,6 +547,14 @@ impl Source {
                 }
             }
         }
+        let Some(reader) = reader else {
+            return Err(refuse(
+                "unknown_schema",
+                "audit_meta has no min_reader_version, which schema 18 always writes: the \
+                 file was changed outside attenuo",
+            ));
+        };
+        self.min_reader_version = reader;
         if entry_hash.as_deref() != Some(ENTRY_HASH_VERSION) {
             return Err(refuse(
                 "unknown_schema",

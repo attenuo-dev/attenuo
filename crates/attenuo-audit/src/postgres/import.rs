@@ -487,16 +487,17 @@ const POSTGRES_ONLY: &[&str] = &[
     "tenant_audit_heads",
 ];
 
-/// The tables of the tenants' audit chains that both stores have (schema 14), and the
-/// cursors of their export sinks (schema 17). The import copies none of them: a source file
-/// that holds a row of one is refused (`tenant_chains`), and the target must hold none, as
-/// every other table.
+/// The tables of the tenants' audit chains that both stores have (schema 14), the cursors of
+/// their export sinks (schema 17) and the names of tenants (schema 18). The import copies none
+/// of them: a source file that holds a row of one is refused (`tenant_chains`), and the
+/// target must hold none, as every other table.
 pub(crate) const CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
     "tenant_checkpoints",
     "tenant_audit_anchors",
     "tenant_export_cursors",
+    "tenant_names",
 ];
 
 /// The tables both stores have that the import leaves empty on purpose, with no row copied:
@@ -881,7 +882,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_checkpoints) THEN 'tenant_checkpoints' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -1758,6 +1760,17 @@ fn copy(
                 &[v],
             )?;
         }
+        // The record format gate: the target's is the migration's, raised to the source's
+        // when that is higher (never past this build's reader version: the source's check
+        // refused such a file).
+        let target_reader = super::log::min_reader_version_in(&mut tx)?;
+        if source.min_reader_version > target_reader {
+            let value = source.min_reader_version.to_string();
+            tx.execute(
+                "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
+                &[&value],
+            )?;
+        }
         options.step(ImportStep::LeaseTables, pid)?;
 
         // Step 5: the check, read back from Postgres in the same transaction.
@@ -2253,6 +2266,9 @@ fn check_copy(
         .transpose()?;
     if meta != source.dpop_max_iat {
         return Err(differ("the DPoP liveness marker".into()));
+    }
+    if super::log::min_reader_version_in(tx)? != source.min_reader_version {
+        return Err(differ("the record format gate (min_reader_version)".into()));
     }
     let cell = std::cell::RefCell::new(tx);
     let report = if anchors.is_empty() {
