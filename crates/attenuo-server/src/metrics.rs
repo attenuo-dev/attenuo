@@ -59,7 +59,12 @@ const APPROVER_KINDS: [&str; 2] = ["user", "operator"];
 
 /// The pools the tenants share, as the `pool` label of `tenant_shares_oversubscribed` names
 /// them.
-pub(crate) const SHARE_POOLS: [&str; 3] = ["max_in_flight", "replay_capacity", "audit_queue_max"];
+pub(crate) const SHARE_POOLS: [&str; 4] = [
+    "max_in_flight",
+    "replay_capacity",
+    "audit_queue_max",
+    "max_sessions",
+];
 
 fn approver_index(by: &str) -> Option<usize> {
     APPROVER_KINDS.iter().position(|k| *k == by)
@@ -708,10 +713,7 @@ impl Metrics {
     /// on. A tenant served before keeps its counts; one not in `served` loses its series. The
     /// label values are these names only, the operator's tenant directories, never a value a
     /// request sent, so the series are as many as the tenants.
-    pub(crate) fn serve_tenants(
-        &self,
-        served: &[(String, Option<Arc<attenuo_audit::ChainShare>>)],
-    ) {
+    pub(crate) fn serve_tenants(&self, served: &[TenantShares]) {
         let mut tenants = self
             .tenants
             .lock()
@@ -719,20 +721,25 @@ impl Metrics {
         let old = tenants.take().unwrap_or_default();
         let next = served
             .iter()
-            .map(|(name, audit)| {
-                let counters = match old.get(name) {
+            .map(|t| {
+                let counters = match old.get(&t.name) {
                     Some(c) => {
                         *c.audit
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = audit.clone();
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = t.audit.clone();
+                        *c.sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            t.sessions.as_ref().map(Arc::downgrade);
                         Arc::clone(c)
                     }
                     None => Arc::new(TenantCounters {
-                        audit: Mutex::new(audit.clone()),
+                        audit: Mutex::new(t.audit.clone()),
+                        sessions: Mutex::new(t.sessions.as_ref().map(Arc::downgrade)),
                         ..TenantCounters::default()
                     }),
                 };
-                (name.clone(), counters)
+                (t.name.clone(), counters)
             })
             .collect();
         *tenants = Some(next);
@@ -916,6 +923,33 @@ impl Metrics {
         for (t, c) in &tenants {
             let v = audit(c).map_or(0, |a| a.held() as u64);
             line(out, "tenant_audit_share_held", tenant_label(t), v);
+        }
+        let sessions = |c: &TenantCounters| {
+            c.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+        };
+        header_lines(
+            out,
+            "tenant_session_share_held",
+            "MCP sessions a tenant's proxy holds bound in its share of [proxy] max_sessions, expired ones not yet swept included.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = sessions(c).map_or(0, |s| s.held() as u64);
+            line(out, "tenant_session_share_held", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_session_share_most",
+            "The most MCP sessions a tenant's proxy may hold bound: its share of [proxy] max_sessions in force.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = sessions(c).map_or(0, |s| s.most() as u64);
+            line(out, "tenant_session_share_most", tenant_label(t), v);
         }
         header_lines(
             out,
@@ -2544,6 +2578,19 @@ struct TenantCounters {
     decisions: [AtomicU64; 2],
     /// The tenant's share of the audit writer, read at a render.
     audit: Mutex<Option<Arc<attenuo_audit::ChainShare>>>,
+    /// The tenant's share of `[proxy] max_sessions`, read at a render. Held weakly: a share
+    /// lives while a proxy holds it or its tenant is served, never for a gauge.
+    sessions: Mutex<Option<std::sync::Weak<attenuo_proxy::SessionPool>>>,
+}
+
+/// One served tenant's shares whose sizes its gauges read ([`Metrics::serve_tenants`]).
+pub(crate) struct TenantShares {
+    /// The tenant's name.
+    pub(crate) name: String,
+    /// Its share of the audit writer, when the store has one.
+    pub(crate) audit: Option<Arc<attenuo_audit::ChainShare>>,
+    /// Its share of `[proxy] max_sessions`.
+    pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
 fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
