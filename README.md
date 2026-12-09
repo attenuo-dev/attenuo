@@ -21,23 +21,21 @@ When you give an AI agent access to your GitHub, your mail or your bank, it usua
 
 In May 2025 researchers showed that a malicious issue in a public repository could steer an AI assistant. Through the official GitHub MCP server it read the user's private repositories and published them ([write-up](https://invariantlabs.ai/blog/mcp-github-vulnerability)). The demo replays that against a fake GitHub MCP server, so it runs offline.
 
-You need a Rust toolchain, `curl` and `python3`.
+With Docker, one command runs it. Nothing is cloned, compiled or installed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/try.sh | sh
+```
+
+It fetches five small demo files from a fixed commit into a temporary directory, pulls `ghcr.io/attenuo-dev/attenuo:0.2.1` and the stock Python image (which runs a small fake GitHub server), plays the scenario, and removes its containers and the directory again. [Read the script](scripts/try.sh) first if you prefer, or clone and run `examples/github-leak-demo/run-docker.sh`, which is the same demo ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
+
+To build it from source instead, you need a Rust toolchain, `curl` and `python3`:
 
 ```sh
 git clone https://github.com/attenuo-dev/attenuo.git
 cd attenuo
 examples/github-leak-demo/run.sh
 ```
-
-No Rust toolchain? With Docker, the same scenario runs from the published image and compiles nothing:
-
-```sh
-git clone https://github.com/attenuo-dev/attenuo.git
-cd attenuo
-examples/github-leak-demo/run-docker.sh
-```
-
-It pulls `ghcr.io/attenuo-dev/attenuo:0.2.1` and the stock Python image, which runs a small fake GitHub server ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
 
 With the Rust toolchain, the first run compiles the workspace: about a minute and a half on a 4-core machine, nearly all of it compiling (plus crate downloads if your cargo cache is empty). After that the script takes about a second ([measured](docs/design/bench/2026-10-24-vm-demo-cold-timing.md)). It starts attenuo and the fake server on free ports, plays nine steps with the `attenuo` CLI, and exits non-zero if any step comes out differently. In short:
 

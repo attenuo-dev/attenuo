@@ -87,7 +87,7 @@ jobs:
             # The demo from the published image: its compose file, script, fake upstream, and
             # the config and policy it mounts.
             quickstart:
-              - "{examples/github-leak-demo/compose.image.yml,examples/github-leak-demo/run-docker.sh,examples/github-leak-demo/fake_github_mcp.py,examples/github-leak-demo/config.docker.toml,examples/github-leak-demo/policy.cedar,.github/workflows/ci.yml}"
+              - "{examples/github-leak-demo/compose.image.yml,examples/github-leak-demo/run-docker.sh,examples/github-leak-demo/fake_github_mcp.py,examples/github-leak-demo/config.docker.toml,examples/github-leak-demo/policy.cedar,scripts/try.sh,.github/workflows/ci.yml}"
             # The getting-started guide and the walkthrough are documentation, which `rust` leaves
             # out, but their commands are checked by running them (the `getting-started` job).
             guide:
@@ -442,6 +442,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash examples/github-leak-demo/run-docker.sh
+      # scripts/try.sh, the one-command form: piped into sh as the README shows it, with the
+      # demo files served from this checkout, then once with its own pinned commit from GitHub.
+      - name: One-command demo, files from the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/serve" && ln -s "$PWD" "$RUNNER_TEMP/serve/checkout"
+          ATTENUO_DEMO_BASE_URL="file://$RUNNER_TEMP/serve" ATTENUO_DEMO_REF=checkout sh < scripts/try.sh
+      - name: One-command demo, files from the pinned commit
+        run: sh < scripts/try.sh
 
   # scripts/install.sh: its test against a fake release (every target, every refusal), then
   # a real install of the published release 0.2.1 on this runner, and the binaries run.
