@@ -5,6 +5,7 @@ members = [
     "crates/attenuo-token",
     "crates/attenuo-policy",
     "crates/attenuo-audit",
+    "crates/attenuo-kms",
     "crates/attenuo-proxy",
     "crates/attenuo-server",
     "crates/attenuo-cli",
