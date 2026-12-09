@@ -25,14 +25,17 @@
 //! across tenants), tracing, the clock and the leadership.
 //!
 //! **Egress.** Every upstream request of the tenant goes through one HTTP client made with
-//! the platform's `[tenancy] egress_allow` ([`crate::tenancy::egress::Egress::apply`]: names
-//! resolved through the allow list, no redirect, no proxy from the environment), with a
-//! credential or without. Every upstream URL is checked against the list
+//! the platform's `[tenancy] egress_allow` and bound to the origins of the tenant's upstream
+//! URLs ([`crate::tenancy::egress::Egress::for_urls`],
+//! [`crate::tenancy::egress::ClientEgress::apply`]: names resolved through the allow list, no
+//! connection to one of the server's own listeners, no redirect, no proxy from the
+//! environment), with a credential or without. Every upstream URL is checked against the list
 //! ([`crate::tenancy::egress::Egress::check_target`]) before the proxy is built, and a URL that
 //! fails stops the build: the tenant answers `tenant_unknown`. A tenants reload checked the same
 //! URLs already; an upstream's URL and the list cannot change while the proxy lives, so this
-//! check holds for each of its requests, and a name that resolves outside the list at connect
-//! is refused by the client's resolver before any connection.
+//! check holds for each of its requests, and a name that resolves outside the list, or to one
+//! of the server's own listeners, at connect is refused by the client's resolver before any
+//! connection.
 //!
 //! **When the state is rebuilt, its sessions end.** A new state (a tenants reload that changed
 //! the tenant's files, a keys entry made anew) has a new proxy with an empty session table, so
@@ -87,13 +90,19 @@ fn mount_checked(
         .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
     let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
     let egress = tenancy.egress();
+    let mut urls = Vec::with_capacity(c.upstreams.len());
     for u in &c.upstreams {
         let url = reqwest::Url::parse(&u.url)
             .map_err(|_| anyhow::anyhow!("[[upstreams]] `{}`: the URL does not parse", u.name))?;
         egress
             .check_target(&url)
             .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}", u.name))?;
+        urls.push(url);
     }
+    // One client for the tenant's upstreams, bound to their origins.
+    let egress = egress
+        .for_urls(&urls)
+        .map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}"))?;
     let config = c
         .proxy
         .apply(attenuo_proxy::ProxyConfig::new(

@@ -8,34 +8,44 @@
 //!    the list allows by name (`idp.example.com`, or `*.example.com` for its subdomains), or a
 //!    literal IP inside one of its CIDR ranges. `localhost` and names under `.localhost` count
 //!    as the loopback addresses, since the key-fetch clients connect them there themselves.
-//! 2. **At connect** ([`Egress::apply`] and [`Egress::check_target`]): a tenant's HTTP client
-//!    resolves names through [`EgressResolver`], which refuses a name the list does not allow
-//!    and, of the addresses a listed name resolves to, keeps each one that is inside a listed
-//!    CIDR range **or** is a public address ([`is_public`]). A name that resolves to an
-//!    internal address (DNS rebinding, or a record changed after load) is refused before any
-//!    connection, unless the operator listed that range. A literal IP in a URL is never handed
-//!    to a resolver, so [`Egress::check_target`] checks it before each request: it needs a
-//!    listed range, public or not. The client follows no redirect and uses no proxy from the
-//!    environment (the resolver would then check the proxy's name, not the target's).
+//! 2. **At connect** ([`ClientEgress::apply`] and [`ClientEgress::check_target`]): a
+//!    tenant's HTTP client resolves names through [`EgressResolver`], which refuses a name
+//!    the list does not allow and, of the addresses a listed name resolves to, keeps each one
+//!    that is inside a listed CIDR range **or** is a public address ([`is_public`]). A name
+//!    that resolves to an internal address (DNS rebinding, or a record changed after load) is
+//!    refused before any connection, unless the operator listed that range. A literal IP in a
+//!    URL is never handed to a resolver, so [`Egress::check_target`] checks it before each
+//!    request: it needs a listed range, public or not. The client follows no redirect and
+//!    uses no proxy from the environment (the resolver would then check the proxy's name, not
+//!    the target's).
 //!
 //! So a listed name reaches the public internet without its provider's address ranges being
 //! listed (nobody can keep those right), and reaches a private, loopback, link-local or other
 //! non-public address only through a listed range. `localhost` and names under `.localhost`
 //! always need a listed range.
 //!
-//! **The server's own listeners** ([`OwnListeners`]) are refused at both checks whatever the
-//! list says: a literal address or a loopback name with a listener's port at load, and a
-//! connection whose peer is a listener at connect ([`OwnListenerLayer`], which sees the
-//! address actually connected, so a listed name that resolves to one is caught too). A
-//! listener on the unspecified address is reached by every address of this host. Over TLS
-//! the handshake has run when the connection is dropped; no request is written.
+//! **The server's own listeners** ([`OwnListeners`]) are refused whatever the list says, and
+//! before any connection to one is opened: a literal address or a loopback name with a
+//! listener's port, at load and before each request ([`Egress::check_target`]); and an address
+//! a name resolves to, in the resolver. The resolver needs the port to tell, and a name gives
+//! none: so every tenant client is bound to the origins (scheme, host and port) it sends to
+//! ([`Egress::for_urls`], [`Egress::for_fetches`]), its resolver drops each address that is
+//! an own listener at the port of the name's origins, and [`ClientEgress::check_target`]
+//! refuses a URL whose origin is not the client's. A listener on the unspecified address is
+//! reached by every address of this host. No TCP connection is opened to an own listener, so
+//! no TLS handshake reaches one either. A second layer stays under it ([`OwnListenerLayer`]):
+//! a connection whose peer is an own listener is dropped before a request is written.
+//! [`EgressCounters`] counts each refusal by where it was made.
 //!
 //! The default tenant is not subject to any of this: its config is the platform's.
 //!
-//! **Where it is used.** Every client of a tenant other than the default is built from
-//! [`Egress::apply`] and calls [`Egress::check_target`] before each request: the key fetches
-//! and upstreams of its state (PR 8 of the multi-tenancy plan), and its notifiers and export
-//! sinks (PR 12, `crate::tenancy::workers`).
+//! **Where it is used.** Every client of a tenant other than the default is built from a
+//! [`ClientEgress`], and each request's URL is checked with [`ClientEgress::check_target`]
+//! first: the key fetches and upstreams of its state (PR 8 of the multi-tenancy plan), and
+//! its notifiers and export sinks (PR 12, `crate::tenancy::workers`). A notifier, a sink and
+//! the upstreams are bound to the origins of their URLs when they are made; the key fetches
+//! of one tenant state learn theirs as they fetch, a key URL named by a discovery document
+//! included.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -339,6 +349,19 @@ fn is_localhost(name: &str) -> bool {
     name == "localhost" || name.ends_with(".localhost")
 }
 
+/// Why a URL's host was refused, and whether it was for being one of the server's own
+/// listeners (counted at the stage `target`).
+struct HostRefused {
+    own: bool,
+    why: String,
+}
+
+impl HostRefused {
+    fn other(why: String) -> Self {
+        Self { own: false, why }
+    }
+}
+
 impl EgressAllow {
     /// Parse the entries of `egress_allow`.
     ///
@@ -419,26 +442,29 @@ impl EgressAllow {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("it is not an http or https URL".into());
         }
-        self.check_host(&parsed)
+        self.check_host_why(&parsed).map_err(|r| r.why)
     }
 
-    fn check_host(&self, url: &reqwest::Url) -> Result<(), String> {
+    /// The host check of [`check_url`](Self::check_url) and [`Egress::check_target`].
+    fn check_host_why(&self, url: &reqwest::Url) -> Result<(), HostRefused> {
         // The parser prints an IP host in its normal form (IPv6 in brackets), and a domain in
         // lower case.
         let Some(host) = url.host_str() else {
-            return Err("it has no host".into());
+            return Err(HostRefused::other("it has no host".into()));
         };
         let port = url.port_or_known_default().unwrap_or(0);
         if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
             let ip: IpAddr = v6
                 .parse()
-                .map_err(|_| "its host is not a valid IPv6 address".to_owned())?;
+                .map_err(|_| HostRefused::other("its host is not a valid IPv6 address".into()))?;
             self.check_own(ip, port)?;
-            return self.check_literal(ip);
+            return self.check_literal(ip).map_err(HostRefused::other);
         }
         if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
             self.check_own(IpAddr::V4(ip), port)?;
-            return self.check_literal(IpAddr::V4(ip));
+            return self
+                .check_literal(IpAddr::V4(ip))
+                .map_err(HostRefused::other);
         }
         if is_localhost(host) {
             for ip in [
@@ -450,27 +476,28 @@ impl EgressAllow {
             return if self.allows_address(IpAddr::from([127, 0, 0, 1])) {
                 Ok(())
             } else {
-                Err(format!(
+                Err(HostRefused::other(format!(
                     "its host `{host}` is a loopback name, and [tenancy] egress_allow has no \
                      range holding 127.0.0.1"
-                ))
+                )))
             };
         }
         if self.allows_name(host) {
             Ok(())
         } else {
-            Err(format!(
+            Err(HostRefused::other(format!(
                 "its host `{host}` is not in [tenancy] egress_allow"
-            ))
+            )))
         }
     }
 
     /// `Err` when `ip` and `port` reach one of the server's own listeners.
-    fn check_own(&self, ip: IpAddr, port: u16) -> Result<(), String> {
+    fn check_own(&self, ip: IpAddr, port: u16) -> Result<(), HostRefused> {
         if self.own.reached_by(SocketAddr::new(ip, port)) {
-            Err(format!(
-                "its address {ip} port {port} is one of this server's own listeners"
-            ))
+            Err(HostRefused {
+                own: true,
+                why: format!("its address {ip} port {port} is one of this server's own listeners"),
+            })
         } else {
             Ok(())
         }
@@ -499,6 +526,112 @@ impl std::fmt::Display for EgressRefused {
 
 impl std::error::Error for EgressRefused {}
 
+/// Where a tenant client sends its requests: the scheme, the host as every check compares it
+/// (lower case, one trailing dot dropped; an IPv6 address in brackets) and the port, the
+/// scheme's own when the URL names none.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    /// The origin of `url`.
+    ///
+    /// # Errors
+    ///
+    /// The URL has no host or no port (a scheme other than `http` or `https`).
+    pub fn of(url: &reqwest::Url) -> Result<Self, EgressRefused> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| EgressRefused("the URL has no host".into()))?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| EgressRefused("the URL has no port".into()))?;
+        Ok(Self {
+            scheme: url.scheme().to_owned(),
+            host: normal_name(host),
+            port,
+        })
+    }
+}
+
+/// The most origins the key-fetch clients of one tenant state learn
+/// ([`Egress::for_fetches`]): a discovery document can name a key URL at an origin of its
+/// own, and each one is learnt once. Past this a new origin is refused.
+pub const MAX_LEARNT_ORIGINS: usize = 64;
+
+/// The origins a set of tenant clients is bound to ([`ClientEgress`]).
+#[derive(Debug)]
+struct Origins {
+    set: std::sync::Mutex<std::collections::BTreeSet<Origin>>,
+    /// Whether an origin outside the set is added when a URL is checked (the key fetches),
+    /// up to [`MAX_LEARNT_ORIGINS`]; otherwise it is refused.
+    learns: bool,
+}
+
+impl Origins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<Origin>> {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The ports the set holds for the host name `name`.
+    fn ports_of(&self, name: &str) -> Vec<u16> {
+        let name = normal_name(name);
+        self.lock()
+            .iter()
+            .filter(|o| o.host == name)
+            .map(|o| o.port)
+            .collect()
+    }
+
+    /// `Ok` when `origin` is in the set, or was added to it now.
+    fn admit(&self, origin: Origin) -> Result<(), EgressRefused> {
+        let mut set = self.lock();
+        if set.contains(&origin) {
+            return Ok(());
+        }
+        if self.learns && set.len() < MAX_LEARNT_ORIGINS {
+            set.insert(origin);
+            return Ok(());
+        }
+        Err(EgressRefused(format!(
+            "the host `{}` port {} is not an origin this client was made for",
+            origin.host, origin.port
+        )))
+    }
+}
+
+/// How many connections to one of the server's own listeners the egress check refused, by
+/// where: at `resolve` (an address a name resolved to, dropped before any connection), at
+/// `target` (a URL's literal address or loopback name, before the request) and at `connect`
+/// (a connection whose peer is one, dropped before anything is written on it).
+#[derive(Debug, Default)]
+pub struct EgressCounters {
+    resolve: std::sync::atomic::AtomicU64,
+    target: std::sync::atomic::AtomicU64,
+    connect: std::sync::atomic::AtomicU64,
+}
+
+impl EgressCounters {
+    /// Each stage with its count, in a fixed order.
+    pub fn by_stage(&self) -> [(&'static str, u64); 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            ("resolve", self.resolve.load(Relaxed)),
+            ("target", self.target.load(Relaxed)),
+            ("connect", self.connect.load(Relaxed)),
+        ]
+    }
+
+    fn count(stage: &std::sync::atomic::AtomicU64) {
+        stage.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The system resolver, as a [`Resolve`]: `getaddrinfo` on the blocking pool.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
@@ -514,40 +647,67 @@ impl Resolve for SystemResolver {
     }
 }
 
-/// The resolver of a tenant's HTTP client: a name the list does not allow is refused, and of
-/// the addresses `inner` gives only those inside the list's ranges, or public ([`is_public`])
-/// for a name the list names, are kept; none left is a refusal. A `localhost` name needs a
-/// range. So the client connects only where the list allows, whatever DNS says at connect.
+/// The resolver of a tenant's HTTP client ([`ClientEgress::apply`]). A name that is not the
+/// host of one of the client's origins is refused before it is looked up, and so is a name
+/// the list does not allow. Of the addresses `inner` gives, only those inside the list's
+/// ranges, or public ([`is_public`]) for a name the list names, are kept; a `localhost` name
+/// needs a range. Then every address that is one of the server's own listeners at the port
+/// of one of the client's origins of that name is dropped ([`OwnListeners::reached_by`]).
+/// None left is a refusal. The client connects only to the addresses this returns, so it
+/// connects only where the list allows and never to an own listener, whatever DNS says: no
+/// TCP connection is opened, and so no TLS handshake is made.
 pub struct EgressResolver {
     allow: Arc<EgressAllow>,
     inner: Arc<dyn Resolve>,
-}
-
-impl EgressResolver {
-    /// A resolver that checks what `inner` answers against `allow`.
-    pub fn new(allow: Arc<EgressAllow>, inner: Arc<dyn Resolve>) -> Self {
-        Self { allow, inner }
-    }
+    origins: Arc<Origins>,
+    counters: Arc<EgressCounters>,
 }
 
 impl Resolve for EgressResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
+        let host = normal_name(name.as_str());
+        let ports = self.origins.ports_of(&host);
+        if ports.is_empty() {
+            let refused = EgressRefused(format!(
+                "the host `{host}` is not an origin this client was made for"
+            ));
+            return Box::pin(std::future::ready(Err(refused.into())));
+        }
         let named = self.allow.allows_name(&host) && !is_localhost(&host);
         if !named && !is_localhost(&host) {
             let refused = EgressRefused(format!("the host `{host}` is not listed"));
             return Box::pin(std::future::ready(Err(refused.into())));
         }
         let allow = Arc::clone(&self.allow);
+        let counters = Arc::clone(&self.counters);
         let pending = self.inner.resolve(name);
         Box::pin(async move {
-            let kept: Vec<SocketAddr> = pending
+            let allowed: Vec<SocketAddr> = pending
                 .await?
                 .filter(|a| allow.allows_address(a.ip()) || (named && is_public(a.ip())))
                 .collect();
-            if kept.is_empty() {
+            if allowed.is_empty() {
                 return Err(EgressRefused(format!(
                     "the host `{host}` resolves to no public address and none inside its ranges"
+                ))
+                .into());
+            }
+            let own = allow.own_listeners();
+            let kept: Vec<SocketAddr> = allowed
+                .iter()
+                .copied()
+                .filter(|a| {
+                    !ports
+                        .iter()
+                        .any(|p| own.reached_by(SocketAddr::new(a.ip(), *p)))
+                })
+                .collect();
+            if kept.len() < allowed.len() {
+                EgressCounters::count(&counters.resolve);
+            }
+            if kept.is_empty() {
+                return Err(EgressRefused(format!(
+                    "the host `{host}` resolves only to this server's own listeners"
                 ))
                 .into());
             }
@@ -556,11 +716,13 @@ impl Resolve for EgressResolver {
     }
 }
 
-/// The egress rule of the tenants: the parsed list and the resolver tenant clients use.
+/// The egress rule of the tenants: the parsed list, the resolver tenant clients use, and the
+/// counts of what it refused for being one of the server's own listeners.
 #[derive(Clone)]
 pub struct Egress {
     allow: Arc<EgressAllow>,
     resolver: Arc<dyn Resolve>,
+    counters: Arc<EgressCounters>,
 }
 
 impl std::fmt::Debug for Egress {
@@ -582,6 +744,7 @@ impl Egress {
         Self {
             allow: Arc::new(allow),
             resolver: inner,
+            counters: Arc::default(),
         }
     }
 
@@ -590,32 +753,55 @@ impl Egress {
         &self.allow
     }
 
-    /// `builder` as a tenant client: names resolved through [`EgressResolver`], no redirect
-    /// followed (a redirect would lead to a URL no load-time check saw), no proxy from the
-    /// environment (the resolver would check the proxy's name instead of the target's), and
-    /// every new connection checked once it is made: one whose peer is one of the server's
-    /// own listeners ([`OwnListeners`]), or whose peer is not known, is dropped before
-    /// anything is sent on it ([`OwnListenerLayer`]). The caller adds no `resolve_to_addrs`
-    /// override after this (it would skip the resolver), and calls
-    /// [`check_target`](Self::check_target) before each request.
-    pub fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        builder
-            .dns_resolver(Arc::new(EgressResolver::new(
-                Arc::clone(&self.allow),
-                Arc::clone(&self.resolver),
-            )))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connector_layer(OwnListenerLayer {
-                own: Arc::new(self.allow.own.clone()),
-            })
+    /// The counts of connections to an own listener refused, for the metrics.
+    pub fn counters(&self) -> Arc<EgressCounters> {
+        Arc::clone(&self.counters)
     }
 
-    /// The connect-time check of a request's URL that no resolver sees: a literal IP host must
-    /// be inside a range, and a loopback name (which the key-fetch clients connect to the
-    /// loopback addresses without a resolver) needs a range holding `127.0.0.1`. A name is
-    /// checked by the resolver, and here too, so a URL learnt at run time (a JWKS location
-    /// from a discovery document) is refused before the request is built.
+    /// The rule for clients that send to the origins of `urls` only: each URL is checked
+    /// first ([`check_target`](Self::check_target)), so a client is never made for an origin
+    /// the rule refuses. For a client whose URLs are known when it is made: a notifier, an
+    /// export sink, a tenant's upstreams.
+    ///
+    /// # Errors
+    ///
+    /// The first URL the rule refuses.
+    pub fn for_urls<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a reqwest::Url>,
+    ) -> Result<ClientEgress, EgressRefused> {
+        let mut set = std::collections::BTreeSet::new();
+        for url in urls {
+            self.check_target(url)?;
+            set.insert(Origin::of(url)?);
+        }
+        Ok(self.bound(set, false))
+    }
+
+    /// The rule for the key-fetch clients of one tenant state, whose URLs are learnt as they
+    /// are fetched (a key URL named by a discovery document): each URL's origin is added when
+    /// [`ClientEgress::check_target`] passes it, up to [`MAX_LEARNT_ORIGINS`], and a name is
+    /// resolved only once one of its origins was added.
+    pub fn for_fetches(&self) -> ClientEgress {
+        self.bound(std::collections::BTreeSet::new(), true)
+    }
+
+    fn bound(&self, set: std::collections::BTreeSet<Origin>, learns: bool) -> ClientEgress {
+        ClientEgress {
+            egress: self.clone(),
+            origins: Arc::new(Origins {
+                set: std::sync::Mutex::new(set),
+                learns,
+            }),
+        }
+    }
+
+    /// The check of a request's URL that no resolver sees: it is `http` or `https`, a literal
+    /// IP host must be inside a range, a loopback name (which the key-fetch clients connect
+    /// to the loopback addresses without a resolver) needs a range holding `127.0.0.1`, and
+    /// neither may be one of the server's own listeners at the URL's port. A name is checked
+    /// by the resolver, and here too, so a URL learnt at run time (a JWKS location from a
+    /// discovery document) is refused before the request is built.
     ///
     /// # Errors
     ///
@@ -624,18 +810,73 @@ impl Egress {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(EgressRefused("not an http or https URL".into()));
         }
-        self.allow.check_host(url).map_err(EgressRefused)
+        self.allow.check_host_why(url).map_err(|r| {
+            if r.own {
+                EgressCounters::count(&self.counters.target);
+            }
+            EgressRefused(r.why)
+        })
     }
 }
 
-/// The connect-time check of [`Egress::apply`]: a layer over a tenant client's connector that
-/// drops a new connection whose peer is one of the server's own listeners, or whose peer
-/// address the connection does not report, before the request is written. It sees the address
-/// actually connected, so a listed name that resolves to a listener, and a literal address,
-/// are both caught.
+/// The egress rule bound to the origins a set of clients may send to ([`Egress::for_urls`],
+/// [`Egress::for_fetches`]). A client is made from it with [`apply`](Self::apply), and each
+/// request's URL is checked first with [`check_target`](Self::check_target). Cheap to clone;
+/// clones share the origins.
+#[derive(Debug, Clone)]
+pub struct ClientEgress {
+    egress: Egress,
+    origins: Arc<Origins>,
+}
+
+impl ClientEgress {
+    /// `builder` as a tenant client of these origins: names resolved through
+    /// [`EgressResolver`] (which also drops each address that is one of the server's own
+    /// listeners at the port of the name's origins, so no connection is opened to one), no
+    /// redirect followed (a redirect would lead to a URL no check saw), no proxy from the
+    /// environment (the resolver would check the proxy's name instead of the target's), and
+    /// every new connection checked again once it is made ([`OwnListenerLayer`], a second
+    /// layer: a connection whose peer is an own listener, or not known, is dropped before
+    /// anything is sent on it). The caller adds no `resolve_to_addrs` override after this
+    /// (it would skip the resolver).
+    pub fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder
+            .dns_resolver(Arc::new(EgressResolver {
+                allow: Arc::clone(&self.egress.allow),
+                inner: Arc::clone(&self.egress.resolver),
+                origins: Arc::clone(&self.origins),
+                counters: Arc::clone(&self.egress.counters),
+            }))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connector_layer(OwnListenerLayer {
+                own: Arc::new(self.egress.allow.own.clone()),
+                counters: Arc::clone(&self.egress.counters),
+            })
+    }
+
+    /// [`Egress::check_target`], and the URL's origin must be one of these clients': one they
+    /// were made for, or, for the key fetches, one learnt now.
+    ///
+    /// # Errors
+    ///
+    /// Why the URL may not be fetched, naming its host only.
+    pub fn check_target(&self, url: &reqwest::Url) -> Result<(), EgressRefused> {
+        self.egress.check_target(url)?;
+        self.origins.admit(Origin::of(url)?)
+    }
+}
+
+/// The connect-time check of [`ClientEgress::apply`], a second layer under the resolver's: a
+/// layer over a tenant client's connector that drops a new connection whose peer is one of
+/// the server's own listeners, or whose peer address the connection does not report, before
+/// the request is written. It sees the address actually connected; over `https://` it runs
+/// after the TLS handshake. The resolver and [`Egress::check_target`] refuse such an address
+/// before any connection, so this layer is reached only if they were passed by.
 #[derive(Debug, Clone)]
 pub struct OwnListenerLayer {
     own: Arc<OwnListeners>,
+    counters: Arc<EgressCounters>,
 }
 
 impl<S> tower::Layer<S> for OwnListenerLayer {
@@ -645,6 +886,7 @@ impl<S> tower::Layer<S> for OwnListenerLayer {
         OwnListenerCheck {
             inner,
             own: Arc::clone(&self.own),
+            counters: Arc::clone(&self.counters),
         }
     }
 }
@@ -654,6 +896,7 @@ impl<S> tower::Layer<S> for OwnListenerLayer {
 pub struct OwnListenerCheck<S> {
     inner: S,
     own: Arc<OwnListeners>,
+    counters: Arc<EgressCounters>,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -678,6 +921,7 @@ where
 
     fn call(&mut self, req: R) -> Self::Future {
         let own = Arc::clone(&self.own);
+        let counters = Arc::clone(&self.counters);
         let connecting = self.inner.call(req);
         Box::pin(async move {
             let conn = connecting.await?;
@@ -689,12 +933,15 @@ where
                 .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
             match peer {
                 Some(peer) if !own.reached_by(peer) => Ok(conn),
-                Some(peer) => Err(EgressRefused(format!(
-                    "the address {} port {} is one of this server's own listeners",
-                    peer.ip(),
-                    peer.port()
-                ))
-                .into()),
+                Some(peer) => {
+                    EgressCounters::count(&counters.connect);
+                    Err(EgressRefused(format!(
+                        "the address {} port {} is one of this server's own listeners",
+                        peer.ip(),
+                        peer.port()
+                    ))
+                    .into())
+                }
                 None => Err(EgressRefused(
                     "the connection does not report its peer address".into(),
                 )
@@ -884,8 +1131,22 @@ mod tests {
         (Egress::with_resolver(allow(entries), t.clone()), t)
     }
 
-    fn client(e: &Egress) -> reqwest::Client {
-        e.apply(reqwest::Client::builder()).build().unwrap()
+    /// A client of `e` bound to the origin of `url` (unchecked: the tests of the resolver
+    /// and the connect layer reach them with URLs the target check would refuse first).
+    fn client(e: &Egress, url: &str) -> reqwest::Client {
+        bound(e, &[url])
+            .apply(reqwest::Client::builder())
+            .build()
+            .unwrap()
+    }
+
+    /// `e` bound to the origins of `urls`, unchecked.
+    fn bound(e: &Egress, urls: &[&str]) -> ClientEgress {
+        let set = urls
+            .iter()
+            .map(|u| Origin::of(&reqwest::Url::parse(u).unwrap()).unwrap())
+            .collect();
+        e.bound(set, false)
     }
 
     /// A listed name that resolves inside a range is reached; the same name resolving outside
@@ -898,14 +1159,14 @@ mod tests {
         let url = format!("http://ok.test:{port}/");
         good.check_target(&reqwest::Url::parse(&url).unwrap())
             .unwrap();
-        let r = client(&good).get(&url).send().await.unwrap();
+        let r = client(&good, &url).get(&url).send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // The name passes the load-time check (it is listed), but resolves outside the ranges.
         let (rebound, lookups) = egress(&["ok.test", "10.0.0.0/8"], &[("ok.test", loopback)]);
         rebound.allow().check_url(&url).unwrap();
-        let e = client(&rebound).get(&url).send().await.unwrap_err();
+        let e = client(&rebound, &url).get(&url).send().await.unwrap_err();
         let chain = crate::idp::jwks::error_chain(&e);
         assert!(
             chain.contains("resolves to no public address and none inside its ranges"),
@@ -922,13 +1183,13 @@ mod tests {
                 ("ok.test", loopback),
             ],
         );
-        let r = client(&mixed).get(&url).send().await.unwrap();
+        let r = client(&mixed, &url).get(&url).send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         // A name not listed is refused before it is looked up.
         let (unlisted, lookups) = egress(&["127.0.0.0/8"], &[("ok.test", loopback)]);
-        let e = client(&unlisted).get(&url).send().await.unwrap_err();
+        let e = client(&unlisted, &url).get(&url).send().await.unwrap_err();
         assert!(crate::idp::jwks::error_chain(&e).contains("is not listed"));
         assert_eq!(lookups.1.load(Ordering::SeqCst), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -1014,7 +1275,12 @@ mod tests {
     async fn resolved(entries: &[&str], name: &str, ips: &[&str]) -> Result<Vec<IpAddr>, String> {
         let table: Vec<(&str, IpAddr)> = ips.iter().map(|ip| (name, ip.parse().unwrap())).collect();
         let (e, inner) = egress(entries, &table);
-        let r = EgressResolver::new(Arc::clone(&e.allow), inner);
+        let r = EgressResolver {
+            allow: Arc::clone(&e.allow),
+            inner,
+            origins: bound(&e, &[&format!("https://{name}/")]).origins,
+            counters: e.counters(),
+        };
         match r.resolve(name.parse::<Name>().unwrap()).await {
             Ok(addrs) => Ok(addrs.map(|a| a.ip()).collect()),
             Err(err) => Err(err.to_string()),
@@ -1234,12 +1500,111 @@ mod tests {
         a.check_url("https://127.0.0.1/").unwrap();
     }
 
-    /// A listed name that resolves to one of the server's own listeners is refused at
-    /// connect, before anything is written on the connection; a literal one is refused by
-    /// `check_target`; the same name at another port is reached.
+    /// A listener on `addr` that answers every request with `response` and counts the TCP
+    /// connections it accepts.
+    async fn listener_at(addr: SocketAddr, response: &'static str) -> Arc<AtomicUsize> {
+        counting(tokio::net::TcpListener::bind(addr).await.unwrap(), response)
+    }
+
+    /// `l`, answering every request with `response` and counting the connections it accepts.
+    fn counting(l: tokio::net::TcpListener, response: &'static str) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(response.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        hits
+    }
+
+    /// The chain of `e`'s errors, as one text.
+    fn chain(e: &reqwest::Error) -> String {
+        crate::idp::jwks::error_chain(e)
+    }
+
+    /// A name that resolves to one of the server's own listeners is refused in the resolver,
+    /// so no TCP connection is opened at all: not over `http://`, not over `https://` (no TLS
+    /// handshake), not through an IPv4-mapped IPv6 address, not through `localhost`. A literal
+    /// address of one, plain or IPv4-mapped, is refused by `check_target`. The listener counts
+    /// every connection it accepts, and accepts none. The same name at another port is reached.
     #[tokio::test]
-    async fn a_name_that_resolves_to_an_own_listener_is_refused_at_connect() {
-        // A listener that reports how many bytes its first connection received.
+    async fn a_name_that_resolves_to_an_own_listener_opens_no_connection() {
+        let (port, accepted) = listener(OK).await;
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let own = OwnListeners::new([SocketAddr::new(loopback, port)]);
+        let e = Egress::with_resolver(
+            allow(&["ok.test", "mapped.test", "127.0.0.0/8"]).with_own_listeners(own),
+            Arc::new(Table(
+                HashMap::from([
+                    ("ok.test".to_owned(), vec![loopback]),
+                    ("mapped.test".to_owned(), vec![mapped]),
+                    ("localhost".to_owned(), vec![loopback]),
+                ]),
+                AtomicUsize::new(0),
+            )),
+        );
+        for url in [
+            format!("http://ok.test:{port}/"),
+            format!("https://ok.test:{port}/"),
+            format!("http://mapped.test:{port}/"),
+        ] {
+            // The name passes the load-time check: it resolves only at connect.
+            e.allow().check_url(&url).unwrap();
+            let checked = e.for_urls([&reqwest::Url::parse(&url).unwrap()]).unwrap();
+            let c = checked.apply(reqwest::Client::builder()).build().unwrap();
+            let err = c.get(&url).send().await.unwrap_err();
+            let why = chain(&err);
+            assert!(
+                why.contains("resolves only to this server's own listeners"),
+                "{url}: {why}"
+            );
+        }
+        // `localhost` is resolved by the tenant's resolver too, and refused the same way.
+        let err = client(&e, &format!("http://localhost:{port}/"))
+            .get(format!("http://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(chain(&err).contains("own listeners"), "{}", chain(&err));
+        for literal in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            format!("http://localhost:{port}/"),
+        ] {
+            let url = reqwest::Url::parse(&literal).unwrap();
+            let why = e.check_target(&url).unwrap_err().to_string();
+            assert!(why.contains("own listeners"), "{literal}: {why}");
+            assert!(e.for_urls([&url]).is_err(), "{literal}");
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "no connection was opened"
+        );
+        let counts = e.counters().by_stage();
+        assert_eq!(counts[0], ("resolve", 4), "{counts:?}");
+        assert_eq!(counts[1], ("target", 6), "{counts:?}");
+        assert_eq!(counts[2], ("connect", 0), "{counts:?}");
+        // The same name at another port, with a client of that origin, is reached.
+        let (other, other_hits) = listener(OK).await;
+        let url = format!("http://ok.test:{other}/");
+        let r = client(&e, &url).get(&url).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    }
+
+    /// The second layer stays: a connection whose peer is an own listener, made by a client
+    /// that skipped `check_target` for a literal address (which no resolver sees), is dropped
+    /// before anything is written on it.
+    #[tokio::test]
+    async fn the_connect_layer_still_drops_a_connection_to_an_own_listener() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let (sent, received) = tokio::sync::oneshot::channel::<usize>();
@@ -1253,42 +1618,258 @@ mod tests {
         let loopback = IpAddr::from([127, 0, 0, 1]);
         let own = OwnListeners::new([SocketAddr::new(loopback, port)]);
         let e = Egress::with_resolver(
+            allow(&["127.0.0.0/8"]).with_own_listeners(own),
+            Arc::new(Table(HashMap::new(), AtomicUsize::new(0))),
+        );
+        let url = format!("http://127.0.0.1:{port}/");
+        // Bounded: were the connection kept, the listener would wait for the end of the
+        // request and the client for an answer.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client(&e, &url).get(&url).send(),
+        )
+        .await
+        .expect("the connection was dropped at once")
+        .unwrap_err();
+        assert!(chain(&err).contains("own listeners"), "{}", chain(&err));
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), received)
+            .await
+            .expect("the connection ended")
+            .unwrap();
+        assert_eq!(bytes, 0, "nothing was sent to the listener");
+        assert_eq!(e.counters().by_stage()[2], ("connect", 1));
+    }
+
+    /// Loopback, link-local (the metadata address), private and unique local addresses, and
+    /// the IPv4-mapped form of one, are refused for a listed name with no range: in the
+    /// resolver, before any connection, so the listener on this host's loopback address sees
+    /// none. Literal ones are refused by `check_target`.
+    #[tokio::test]
+    async fn internal_addresses_are_refused_before_any_connection() {
+        let (port, accepted) = listener(OK).await;
+        let table: Vec<(&str, IpAddr)> = vec![
+            ("loop.test", "127.0.0.1".parse().unwrap()),
+            ("mapped.test", "::ffff:127.0.0.1".parse().unwrap()),
+            ("metadata.test", "169.254.169.254".parse().unwrap()),
+            ("ten.test", "10.0.0.1".parse().unwrap()),
+            ("home.test", "192.168.1.1".parse().unwrap()),
+            ("corp.test", "172.16.0.1".parse().unwrap()),
+            ("ula.test", "fd00::1".parse().unwrap()),
+            ("link.test", "fe80::1".parse().unwrap()),
+            ("cgnat.test", "100.64.0.1".parse().unwrap()),
+        ];
+        let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
+        let (e, lookups) = egress(&names, &table);
+        for name in &names {
+            let url = format!("http://{name}:{port}/");
+            let err = client(&e, &url).get(&url).send().await.unwrap_err();
+            let why = chain(&err);
+            assert!(
+                why.contains("resolves to no public address and none inside its ranges"),
+                "{name}: {why}"
+            );
+        }
+        assert_eq!(lookups.1.load(Ordering::SeqCst), names.len());
+        for literal in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            "http://[::ffff:169.254.169.254]/".to_owned(),
+            "http://10.0.0.1/".to_owned(),
+            "http://192.168.1.1/".to_owned(),
+            "http://[fd00::1]/".to_owned(),
+            "http://[fe80::1]/".to_owned(),
+            format!("http://localhost:{port}/"),
+        ] {
+            let url = reqwest::Url::parse(&literal).unwrap();
+            assert!(e.check_target(&url).is_err(), "{literal}");
+            assert!(e.for_urls([&url]).is_err(), "{literal}");
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "no connection was opened"
+        );
+    }
+
+    /// A client sends to the origins it was made for only: another port or another name of
+    /// the list is refused by `check_target`, and its resolver refuses a name of no origin
+    /// before it is looked up. The key-fetch rule learns origins as they are checked, up to
+    /// its bound.
+    #[tokio::test]
+    async fn a_client_sends_to_its_own_origins_only() {
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let (e, lookups) = egress(
+            &["ok.test", "other.test", "127.0.0.0/8"],
+            &[("ok.test", loopback), ("other.test", loopback)],
+        );
+        let at = |u: &str| reqwest::Url::parse(u).unwrap();
+        let c = e.for_urls([&at("https://ok.test:8443/a")]).unwrap();
+        c.check_target(&at("https://ok.test:8443/b?x=1")).unwrap();
+        c.check_target(&at("https://OK.TEST.:8443/c")).unwrap();
+        for refused in [
+            "https://ok.test/a",
+            "http://ok.test:8443/a",
+            "https://other.test:8443/a",
+        ] {
+            let why = c.check_target(&at(refused)).unwrap_err().to_string();
+            assert!(
+                why.contains("not an origin this client was made for"),
+                "{refused}: {why}"
+            );
+        }
+        let (port, hits) = listener(OK).await;
+        let url = format!("http://ok.test:{port}/");
+        let client = client(&e, &url);
+        let err = client
+            .get(format!("http://other.test:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(chain(&err).contains("not an origin this client was made for"));
+        assert_eq!(lookups.1.load(Ordering::SeqCst), 0, "nothing was looked up");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // The key fetches learn each origin they check, up to the bound.
+        let fetches = e.for_fetches();
+        for i in 0..MAX_LEARNT_ORIGINS {
+            fetches
+                .check_target(&at(&format!("https://ok.test:{}/", 1000 + i)))
+                .unwrap();
+        }
+        fetches
+            .check_target(&at("https://ok.test:1000/again"))
+            .unwrap();
+        assert!(fetches.check_target(&at("https://ok.test:9/")).is_err());
+        // A URL the rule refuses is never learnt.
+        let fresh = e.for_fetches();
+        assert!(fresh.check_target(&at("https://nowhere.test/")).is_err());
+        assert!(fresh.origins.ports_of("nowhere.test").is_empty());
+    }
+
+    /// A resolver that answers each lookup of a name with the next of its answers, the last
+    /// one for good, and counts its lookups.
+    struct Flip(std::sync::Mutex<Vec<IpAddr>>, AtomicUsize);
+
+    impl Resolve for Flip {
+        fn resolve(&self, _: Name) -> Resolving {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let mut answers = self.0.lock().unwrap();
+            let ip = if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers[0]
+            };
+            let addrs = vec![SocketAddr::new(ip, 0)];
+            Box::pin(std::future::ready(Ok(Box::new(addrs.into_iter()) as Addrs)))
+        }
+    }
+
+    /// A name whose second lookup answers otherwise than its first: each connection is made
+    /// to an address of the one lookup that was checked for it, never to one of a lookup no
+    /// check saw. Checked first and own second: the first request reaches the other
+    /// listener, the second is refused, and the own listener accepts nothing. Own first and
+    /// checked second: the first is refused, the second reaches the other listener. One
+    /// lookup per connection.
+    #[tokio::test]
+    async fn a_name_that_resolves_otherwise_the_second_time_is_connected_where_it_was_checked() {
+        // Another listener on 127.0.0.2, and the own one on 127.0.0.1 at the same port: the
+        // URL's port is one, and only the address tells them apart.
+        let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let other = l.local_addr().unwrap();
+        let port = other.port();
+        let other_hits = counting(l, OK);
+        let own_hits = listener_at(SocketAddr::from(([127, 0, 0, 1], port)), OK).await;
+        let own_ip = IpAddr::from([127, 0, 0, 1]);
+        let own = OwnListeners::new([SocketAddr::new(own_ip, port)]);
+        let url = format!("http://flip.test:{port}/");
+        for (order, first_ok) in [
+            (vec![other.ip(), own_ip], true),
+            (vec![own_ip, other.ip()], false),
+        ] {
+            let flip = Arc::new(Flip(std::sync::Mutex::new(order), AtomicUsize::new(0)));
+            let e = Egress::with_resolver(
+                allow(&["flip.test", "127.0.0.0/8"]).with_own_listeners(own.clone()),
+                flip.clone(),
+            );
+            let c = e
+                .for_urls([&reqwest::Url::parse(&url).unwrap()])
+                .unwrap()
+                .apply(reqwest::Client::builder().pool_max_idle_per_host(0))
+                .build()
+                .unwrap();
+            let before = other_hits.load(Ordering::SeqCst);
+            let first = c.get(&url).send().await;
+            let second = c.get(&url).send().await;
+            let (reached, refused) = if first_ok {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(reached.unwrap().status(), 200);
+            let why = chain(&refused.unwrap_err());
+            assert!(why.contains("own listeners"), "{why}");
+            assert_eq!(other_hits.load(Ordering::SeqCst), before + 1);
+            assert_eq!(
+                own_hits.load(Ordering::SeqCst),
+                0,
+                "the own listener saw nothing"
+            );
+            assert_eq!(
+                flip.1.load(Ordering::SeqCst),
+                2,
+                "one lookup per connection"
+            );
+        }
+    }
+
+    /// A redirect to one of the server's own listeners, by address or by a listed name that
+    /// resolves to one, is not followed: the client gets the redirect, and the listener
+    /// accepts no connection.
+    #[tokio::test]
+    async fn a_redirect_to_an_own_listener_is_not_followed() {
+        let (own_port, own_hits) = listener(OK).await;
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let own = OwnListeners::new([SocketAddr::new(loopback, own_port)]);
+        let e = Egress::with_resolver(
             allow(&["ok.test", "127.0.0.0/8"]).with_own_listeners(own),
             Arc::new(Table(
                 HashMap::from([("ok.test".to_owned(), vec![loopback])]),
                 AtomicUsize::new(0),
             )),
         );
-        let url = format!("http://ok.test:{port}/");
-        // The name passes the load-time check: it resolves only at connect.
-        e.allow().check_url(&url).unwrap();
-        // Bounded: were the connection kept, the listener would wait for the end of the
-        // request and the client for an answer.
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client(&e).get(&url).send(),
-        )
-        .await
-        .expect("the connection was dropped at once")
-        .unwrap_err();
-        let chain = crate::idp::jwks::error_chain(&err);
-        assert!(chain.contains("own listeners"), "{chain}");
-        let literal = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        assert!(e.check_target(&literal).is_err());
-        // The connection was made and dropped with nothing written on it.
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), received)
-            .await
-            .expect("the connection ended")
-            .unwrap();
-        assert_eq!(bytes, 0, "nothing was sent to the listener");
-        let (other, other_hits) = listener(OK).await;
-        let r = client(&e)
-            .get(format!("http://ok.test:{other}/"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+        for location in [
+            format!("http://127.0.0.1:{own_port}/"),
+            format!("http://ok.test:{own_port}/"),
+            format!("http://[::ffff:127.0.0.1]:{own_port}/"),
+        ] {
+            let redirect: &'static str = Box::leak(
+                format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\n\
+                     content-length: 0\r\nconnection: close\r\n\r\n"
+                )
+                .into_boxed_str(),
+            );
+            let (port, hits) = listener(redirect).await;
+            let url = format!("http://ok.test:{port}/");
+            let r = e
+                .for_urls([&reqwest::Url::parse(&url).unwrap()])
+                .unwrap()
+                .apply(reqwest::Client::builder())
+                .build()
+                .unwrap()
+                .post(&url)
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 307, "{location}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(
+            own_hits.load(Ordering::SeqCst),
+            0,
+            "no connection was opened"
+        );
     }
 
     /// A redirect is never followed, so it cannot lead out of the list: the client gets the
@@ -1309,11 +1890,8 @@ mod tests {
             &["ok.test", "elsewhere.test", "127.0.0.0/8"],
             &[("ok.test", loopback), ("elsewhere.test", loopback)],
         );
-        let r = client(&e)
-            .get(format!("http://ok.test:{port}/"))
-            .send()
-            .await
-            .unwrap();
+        let url = format!("http://ok.test:{port}/");
+        let r = client(&e, &url).get(&url).send().await.unwrap();
         assert_eq!(r.status(), 302);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(

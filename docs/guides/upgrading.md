@@ -164,6 +164,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `SingleWriterInfo::chain` (`Option<String>`, set it to `None` for the default chain).
 - `attenuo_server::tenancy::keys::KeyLoadError::Unjudged` (add the arm to a `match` without a wildcard; its code is `tenant_chain_unjudged`).
 - `attenuo_server::tenancy::key_reload::TenantKeysReloadBody::allow_hold_unjudged` (`bool`, set it to `false`, or keep `..Default::default()`).
+- `attenuo_server::tenancy::egress`: `Egress::apply` and `EgressResolver::new` are gone; make a tenant client from `Egress::for_urls(urls)` (or `Egress::for_fetches()`) and its `ClientEgress::apply`, and check each request's URL with `ClientEgress::check_target`.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

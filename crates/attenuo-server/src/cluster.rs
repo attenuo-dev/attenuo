@@ -1465,6 +1465,16 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "as /admin/whoami, for the tenant (and a platform admin's access lives on the leader)",
     ),
     (
+        "/t/{tenant}/admin/readyz",
+        "a tenant's readiness: reads the tenant's audit head and the state of its notifiers and \
+         export sinks, which run on the leader (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/admin/readyz",
+        "mounted only in the tenants' handler router, reached through /t/{tenant}/admin/readyz \
+         (above)",
+    ),
+    (
         "/t/{tenant}/admin/leases/revoke",
         "as /admin/leases/revoke, for the tenant (and a platform admin's access lives on the leader)",
     ),
@@ -3474,7 +3484,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
-            ("metrics.rs", 132, "metrics, read by no decision (the tenants' notifier and export series among them)"),
+            ("metrics.rs", 133, "metrics, read by no decision (the tenants' notifier, export and egress series among them)"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
             (
@@ -3488,6 +3498,7 @@ mod tests {
             ("state.rs", 4, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys and the keyring installed on the store), held by the start alone before any state serves and consumed by install_tenancy"),
             ("rollback.rs", 3, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory)"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
+            ("tenancy/egress.rs", 4, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), and the counts of refusals of the server's own listeners; neither is read by a decision"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 9, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),

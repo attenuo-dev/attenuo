@@ -80,7 +80,7 @@ use crate::sink::{
     Backoff, Deliver, Queue, QueueHandle, QueueItem, QueueOwner, QueueRole, Settle, Settled,
     SinkLimits, SinkStatus,
 };
-use crate::tenancy::egress::Egress;
+use crate::tenancy::egress::{ClientEgress, Egress};
 
 /// The signature header: `t=<unix seconds>,v1=<hex HMAC-SHA-256 of "<t>.<body>">`.
 pub const SIGNATURE_HEADER: &str = "x-attenuo-signature";
@@ -1246,9 +1246,9 @@ pub struct WebhookNotify {
     headers: reqwest::header::HeaderMap,
     /// Zeroed when the notifier is dropped.
     secret: zeroize::Zeroizing<Vec<u8>>,
-    /// A tenant's notifier: the egress rule its client was built under, and that each
-    /// request's URL is checked against first.
-    egress: Option<Egress>,
+    /// A tenant's notifier: the egress rule its client was built under, bound to the URL's
+    /// origin, and that each request's URL is checked against first.
+    egress: Option<ClientEgress>,
 }
 
 impl std::fmt::Debug for WebhookNotify {
@@ -1317,14 +1317,14 @@ impl WebhookNotify {
     }
 
     /// A tenant's webhook (no extra header: a tenant's file names none): as
-    /// [`new_for`](Self::new_for), with the client built under `egress`
-    /// ([`Egress::apply`]: its resolver, no redirect, no proxy, and no connection to one of
-    /// the server's own listeners), and each request's URL checked first
-    /// ([`Egress::check_target`]).
+    /// [`new_for`](Self::new_for), with the client built under `egress` bound to the URL's
+    /// origin ([`Egress::for_urls`], [`ClientEgress::apply`]: its resolver, no redirect, no
+    /// proxy, and no connection to one of the server's own listeners), and each request's
+    /// URL checked first ([`ClientEgress::check_target`]).
     ///
     /// # Errors
     ///
-    /// As [`new_for`](Self::new_for).
+    /// As [`new_for`](Self::new_for), and when `egress` refuses the URL.
     pub fn for_tenant(
         stream: NoticeStream,
         url: &str,
@@ -1335,6 +1335,9 @@ impl WebhookNotify {
         let parsed = reqwest::Url::parse(url)
             .map_err(|_| anyhow::anyhow!("{} url does not parse", stream.section()))?;
         let host = parsed.host_str().unwrap_or_default().to_string();
+        let egress = egress
+            .for_urls([&parsed])
+            .map_err(|why| anyhow::anyhow!("{} url: {why}", stream.section()))?;
         let client = egress
             .apply(reqwest::Client::builder().timeout(timeout))
             .build()?;
@@ -3837,16 +3840,33 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
-        let w = WebhookNotify::for_tenant(
+        let secret = || zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]);
+        // The client is never made for a URL the rule refuses.
+        let Err(why) = WebhookNotify::for_tenant(
             NoticeStream::Approvals,
             &format!("http://{addr}/hook"),
-            zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),
+            secret(),
+            Duration::from_secs(5),
+            Egress::new(allow.clone()),
+        ) else {
+            panic!("a notifier was made for a URL outside egress_allow");
+        };
+        assert!(why.to_string().contains("egress_allow"), "{why}");
+        // One made for an allowed URL checks each request's URL again before it sends.
+        let w = WebhookNotify::for_tenant(
+            NoticeStream::Approvals,
+            "http://10.1.2.3/hook",
+            secret(),
             Duration::from_secs(5),
             Egress::new(allow),
         )
         .unwrap();
         // The secret is held where it is zeroed when the notifier is dropped.
         let _: &zeroize::Zeroizing<Vec<u8>> = &w.secret;
+        let w = WebhookNotify {
+            url: format!("http://{addr}/hook"),
+            ..w
+        };
         let notice = Notice::new(NoticeKind::Pending, &approval(ApprovalState::Pending));
         let why = w.deliver(&notice).await.unwrap_err();
         assert!(why.contains("egress_allow"), "{why}");
@@ -4144,7 +4164,11 @@ mod tests {
     /// tenant's: its bounds and URL rule are checked there, whoever calls.
     #[test]
     fn a_tenant_webhook_is_built_only_from_settings_that_hold_as_a_tenants() {
-        let allow = crate::tenancy::egress::EgressAllow::parse(&["0.0.0.0/0".to_owned()]).unwrap();
+        let allow = crate::tenancy::egress::EgressAllow::parse(&[
+            "0.0.0.0/0".to_owned(),
+            "hook.test".to_owned(),
+        ])
+        .unwrap();
         let t = TenantNotifier {
             owner: NotifierOwner::default(),
             secret: zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),

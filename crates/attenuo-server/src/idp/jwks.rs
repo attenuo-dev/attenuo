@@ -275,34 +275,39 @@ pub(crate) fn entry_client_and_ca_digest(
 
 thread_local! {
     /// The egress rule of the tenant whose clients are being made on this thread
-    /// ([`with_egress`]); `None` for the platform's.
-    static BUILD_EGRESS: std::cell::RefCell<Option<crate::tenancy::egress::Egress>> =
+    /// ([`with_egress`]), bound to the origins those clients learn; `None` for the
+    /// platform's.
+    static BUILD_EGRESS: std::cell::RefCell<Option<crate::tenancy::egress::ClientEgress>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with every key-fetch client it makes on this thread ([`fetch_client`],
 /// [`fetch_client_only`], [`fetch_client_with_tls`]) made under `egress`
-/// ([`crate::tenancy::egress::Egress::apply`]: names resolved through the allow list, no
-/// redirect, no proxy), and every key cache it makes ([`JwksCache`]) checking each URL against
-/// it before the fetch ([`crate::tenancy::egress::Egress::check_target`]): so a tenant's IdPs,
-/// agents, PEPs, actor trust and SPIFFE bundle sources reach only what `[tenancy]
-/// egress_allow` allows (ADR-0039 section 2, "Egress"; plan PR 8). What `f` made keeps the
-/// rule after it returns; the thread goes back to the rule it had.
+/// ([`crate::tenancy::egress::ClientEgress::apply`]: names resolved through the allow list,
+/// no connection to one of the server's own listeners, no redirect, no proxy), and every key
+/// cache and SPIFFE bundle source it makes ([`JwksCache`], `crate::client_spiffe`) checking
+/// each URL against it before the fetch
+/// ([`crate::tenancy::egress::ClientEgress::check_target`]): so a tenant's IdPs, agents,
+/// PEPs, actor trust and SPIFFE bundle sources reach only what `[tenancy] egress_allow`
+/// allows (ADR-0039 section 2, "Egress"; plan PR 8). The clients of one call share the
+/// origins they learn ([`crate::tenancy::egress::Egress::for_fetches`]): a URL's origin is
+/// learnt when it is checked, and a client resolves a name only for an origin learnt. What
+/// `f` made keeps the rule after it returns; the thread goes back to the rule it had.
 pub(crate) fn with_egress<R>(egress: &crate::tenancy::egress::Egress, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<crate::tenancy::egress::Egress>);
+    struct Restore(Option<crate::tenancy::egress::ClientEgress>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
             BUILD_EGRESS.with(|e| *e.borrow_mut() = previous);
         }
     }
-    let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.clone()));
+    let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.for_fetches()));
     let _restore = Restore(previous);
     f()
 }
 
 /// The egress rule clients made on this thread now are made under ([`with_egress`]).
-fn build_egress() -> Option<crate::tenancy::egress::Egress> {
+pub(crate) fn build_egress() -> Option<crate::tenancy::egress::ClientEgress> {
     BUILD_EGRESS.with(|e| e.borrow().clone())
 }
 
@@ -486,7 +491,7 @@ struct Inner<K> {
     done: watch::Sender<u64>,
     /// `[tenancy] egress_allow`, for a cache made for a tenant ([`with_egress`]): every URL is
     /// checked against it before it is fetched. `None` for the platform's caches.
-    egress: Option<crate::tenancy::egress::Egress>,
+    egress: Option<crate::tenancy::egress::ClientEgress>,
     #[cfg(test)]
     fake: Option<FakeFetch<K>>,
 }

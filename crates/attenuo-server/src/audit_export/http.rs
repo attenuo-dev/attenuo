@@ -90,9 +90,10 @@ pub struct Transport {
     /// `Authorization`, marked sensitive.
     authorization: Option<HeaderValue>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
-    /// A tenant's sink: the egress rule its client was built under, and that each request's
-    /// URL is checked against first ([`crate::tenancy::egress::Egress::check_target`]).
-    egress: Option<crate::tenancy::egress::Egress>,
+    /// A tenant's sink: the egress rule its client was built under, bound to the URL's
+    /// origin, and that each request's URL is checked against first
+    /// ([`crate::tenancy::egress::ClientEgress::check_target`]).
+    egress: Option<crate::tenancy::egress::ClientEgress>,
 }
 
 impl std::fmt::Debug for Transport {
@@ -158,7 +159,21 @@ impl Transport {
         for c in p.roots {
             b = b.add_root_certificate(c);
         }
-        if let Some(e) = &p.egress {
+        // A tenant's sink: a client of the URL's origin only, and never made for a URL the
+        // rule refuses.
+        let egress = match &p.egress {
+            Some(e) => {
+                let url = reqwest::Url::parse(&p.url).map_err(|_| {
+                    anyhow::anyhow!("[[audit.export]] `{}`: the url does not parse", p.sink)
+                })?;
+                Some(
+                    e.for_urls([&url])
+                        .map_err(|why| anyhow::anyhow!("[[audit.export]] `{}`: {why}", p.sink))?,
+                )
+            }
+            None => None,
+        };
+        if let Some(e) = &egress {
             b = e.apply(b);
         }
         if let Some(pem) = &p.identity_pem {
@@ -204,7 +219,7 @@ impl Transport {
             sink: p.sink,
             authorization,
             hmac_key: p.hmac_key,
-            egress: p.egress,
+            egress,
         })
     }
 
@@ -430,9 +445,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
-        let t = Transport::new(TransportParts {
+        let parts = |url: String| TransportParts {
             sink: "siem".into(),
-            url: format!("http://{addr}/hook"),
+            url,
             host: addr.ip().to_string(),
             format: ExportFormat::Webhook,
             token: None,
@@ -440,9 +455,19 @@ mod tests {
             roots: Vec::new(),
             identity_pem: None,
             timeout: Duration::from_secs(5),
-            egress: Some(crate::tenancy::egress::Egress::new(allow)),
-        })
-        .unwrap();
+            egress: Some(crate::tenancy::egress::Egress::new(allow.clone())),
+        };
+        // The client is never made for a URL the rule refuses.
+        let why = Transport::new(parts(format!("http://{addr}/hook")))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("egress_allow"), "{why}");
+        // One made for an allowed URL checks each request's URL again before it sends.
+        let t = Transport::new(parts("http://10.1.2.3/hook".into())).unwrap();
+        let t = Transport {
+            url: format!("http://{addr}/hook"),
+            ..t
+        };
         let batch = Batch {
             body: b"{\"seq\":1}\n".to_vec(),
             first_seq: 1,

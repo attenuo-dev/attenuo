@@ -16,7 +16,8 @@
 //! forwarding listener.
 //!
 //! **What is mounted.** The routes that act only through the tenant's own context:
-//! `whoami`, leases, budget refunds, the audit log and its export, the policies and their dry
+//! `whoami`, the tenant's readiness (`readyz`, [`crate::tenancy::readiness`], which has no
+//! unprefixed form: `/readyz` is the platform's and the default tenant's), leases, budget refunds, the audit log and its export, the policies and their dry
 //! run, approvals; and the tenant's own policy reload and keys reload, which take the tenant
 //! from the context and run the tenant's reloads
 //! ([`crate::tenancy::policy_reload::reload_tenant_policies`],
@@ -59,6 +60,7 @@ pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
     };
     Router::new()
         .route("/t/{tenant}/admin/whoami", get(to(&inner)))
+        .route("/t/{tenant}/admin/readyz", get(to(&inner)))
         .route("/t/{tenant}/admin/leases/revoke", post(to(&inner)))
         .route("/t/{tenant}/admin/leases/{lease_id}", get(to(&inner)))
         .route(
@@ -96,10 +98,11 @@ pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
 /// calls with the tenant in the request. Any other path is `404` with an empty body.
 fn handlers(state: &Arc<AppState>) -> Router {
     use crate::routes::{admin, approvals, policies};
-    use crate::tenancy::{key_reload, policy_reload};
+    use crate::tenancy::{key_reload, policy_reload, readiness};
 
     Router::new()
         .route("/admin/whoami", get(admin::whoami))
+        .route("/admin/readyz", get(readiness::tenant_readyz))
         .route("/admin/leases/revoke", post(admin::revoke_by_selector))
         .route("/admin/leases/{lease_id}", get(admin::lease_status))
         .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))

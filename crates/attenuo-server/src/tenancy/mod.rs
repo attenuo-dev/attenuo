@@ -39,6 +39,7 @@ pub mod keys;
 pub mod paths;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
+pub(crate) mod readiness;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;

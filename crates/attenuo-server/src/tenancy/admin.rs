@@ -51,9 +51,10 @@ pub(crate) fn scrub(tenancy: &Tenancy, text: &str) -> String {
     text.replace(&dir, "<tenants>")
 }
 
-fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
+/// One tenant's entry; with `ready` (its readiness, `null` when not served) when given.
+fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry, ready: Option<Value>) -> Value {
     let spec = e.spec.as_deref();
-    json!({
+    let mut entry = json!({
         "name": name,
         "display_name": spec.and_then(|s| s.file.display_name.clone()),
         "loaded": spec.is_some(),
@@ -68,16 +69,27 @@ fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
         "loaded_at": time_text(e.loaded_at),
         "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
         "console_roles_refused": spec.and_then(|s| s.console_roles_refused.clone()),
-    })
+    });
+    if let Some(ready) = ready {
+        entry["ready"] = ready;
+    }
+    entry
 }
 
-fn tenants_json(tenancy: &Tenancy, tenants: &Tenants) -> Value {
+fn tenants_json(
+    tenancy: &Tenancy,
+    tenants: &Tenants,
+    ready: Option<&std::collections::BTreeMap<String, Value>>,
+) -> Value {
     json!({
         "scanned_at": time_text(tenants.scanned_at),
         "tenants": tenants
             .entries
             .iter()
-            .map(|(n, e)| entry_json(tenancy, n, e))
+            .map(|(n, e)| {
+                let r = ready.map(|r| r.get(n).cloned().unwrap_or(Value::Null));
+                entry_json(tenancy, n, e, r)
+            })
             .collect::<Vec<_>>(),
         "refused_entries": tenants
             .refused
@@ -89,7 +101,9 @@ fn tenants_json(tenancy: &Tenancy, tenants: &Tenants) -> Value {
 
 /// `GET /admin/tenants` (role `admin`): every tenant other than the default as loaded last,
 /// with whether it is loaded and enabled, the digest of its files, each file by name with its
-/// digest, when it was loaded and why its last reading was refused; and the entries of the
+/// digest, when it was loaded, why its last reading was refused, and for a tenant served
+/// (loaded and enabled) its readiness (`ready`, as `GET /t/{tenant}/admin/readyz` answers it,
+/// [`crate::tenancy::readiness`]; `null` for a tenant not served); and the entries of the
 /// directory that are not tenant directories.
 ///
 /// # Errors
@@ -100,7 +114,30 @@ pub(crate) async fn list_tenants(
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = tenancy(&state)?;
     let tenants = state.tenants().others();
-    Ok(Json(tenants_json(tenancy, &tenants)))
+    let served: Vec<String> = tenants
+        .entries
+        .keys()
+        .filter(|n| crate::tenancy::serves(&tenants, n))
+        .cloned()
+        .collect();
+    let reads = crate::tenancy::readiness::reads_stores(&state);
+    let ready = state
+        .blocking(move |s| {
+            served
+                .into_iter()
+                .map(|name| {
+                    let head = reads.then(|| {
+                        attenuo_core::TenantId::parse(&name).is_ok_and(|id| {
+                            attenuo_audit::AuditSink::head(&*s.stores_of(id).audit).is_ok()
+                        })
+                    });
+                    let r = crate::tenancy::readiness::of(s, &name, head).json();
+                    (name, r)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .await;
+    Ok(Json(tenants_json(tenancy, &tenants, Some(&ready))))
 }
 
 fn changes_json(tenancy: &Tenancy, c: &Changes) -> Value {
@@ -279,7 +316,7 @@ pub(crate) async fn reload_tenants(
         refused = changes.refused.len(),
         "tenants reloaded"
     );
-    let mut body = tenants_json(&tenancy, &tenants);
+    let mut body = tenants_json(&tenancy, &tenants, None);
     body["complete"] = json!(changes.complete());
     body["changes"] = changes_json(&tenancy, &changes);
     body["audit_id"] = json!(audit_id);
