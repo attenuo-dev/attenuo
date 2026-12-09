@@ -49,6 +49,7 @@
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
 - [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
 - [Multi-tenancy and console SSO plan (proposed)](design/multi-tenancy-plan.md)
+  - [Enabling tenancy and importing a tenant (proposed)](design/tenancy-enable-and-import.md)
 - [Customer-held encryption keys plan (proposed)](design/byok-plan.md)
 - [Cloud KMS and HSM signers plan (proposed)](design/kms-signer-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
