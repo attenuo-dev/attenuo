@@ -1,6 +1,6 @@
 # Multi-tenancy and console SSO: plan
 
-- Status: proposed, with [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md). Nothing here is built.
+- Status: proposed, with [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md). Most steps are built and merged, each marked below; tenancy cannot be turned on from a config yet.
 - Date: 2026-12-04. Base: `main` at 7a0fd9d0.
 - Shape: tenants in one process and one database, a tenant id on every row, one audit chain and one signing key per tenant, tenant config in files, OIDC login for the console. Tenancy is off by default.
 - Builds on: [ADR-0037](../decisions/0037-postgres-and-high-availability.md) and the [Postgres and HA plan](postgres-ha-plan.md).
