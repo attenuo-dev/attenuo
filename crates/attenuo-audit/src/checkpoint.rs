@@ -21,6 +21,11 @@
 //! for no other chain and for neither version. A verifier refuses a version 1 checkpoint or
 //! anchor for a tenant's chain, a version 2 one for the default chain, and a version 2 one of
 //! another tenant, before it looks at the signature.
+//!
+//! An imported chain ([`ChainMeta`](crate::ChainMeta)) is both: its checkpoints and anchors
+//! below its `v2_from_seq` (an anchor by its `through_seq`) are version 1, signed by the
+//! store it was imported from, and those at or past it are version 2 of its tenant. The
+//! verifier takes the version each seq needs from the chain ([`ChainRef::tenant_at`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -179,15 +184,22 @@ impl std::fmt::Debug for Anchor {
     }
 }
 
-/// Why a checkpoint or anchor of the tenant `tenant` (`None`: version 1) cannot stand for
-/// `chain`, or `None` when its version and tenant are the chain's (ADR-0039 section 6).
-pub fn version_problem(chain: &ChainRef, tenant: Option<&str>) -> Option<String> {
-    match (chain.tenant(), tenant) {
+/// Why a checkpoint or anchor at `seq` (an anchor's `through_seq`) of the tenant `tenant`
+/// (`None`: version 1) cannot stand for `chain`, or `None` when its version and tenant are
+/// the ones the chain has at that seq ([`ChainRef::tenant_at`]; ADR-0039 section 6).
+pub fn version_problem(chain: &ChainRef, seq: u64, tenant: Option<&str>) -> Option<String> {
+    match (chain.tenant_at(seq), tenant) {
         (None, None) => None,
         (Some(c), Some(t)) if c.as_str() == t => None,
-        (None, Some(t)) => Some(format!(
-            "a version 2 signature of tenant `{t}` is not one of the default chain"
-        )),
+        (None, Some(t)) => Some(match chain.tenant() {
+            None => {
+                format!("a version 2 signature of tenant `{t}` is not one of the default chain")
+            }
+            Some(c) => format!(
+                "a version 2 signature of tenant `{t}` at seq {seq} is not one of the imported \
+                 section of the chain of tenant `{c}`, which is version 1"
+            ),
+        }),
         (Some(c), None) => Some(format!(
             "a version 1 signature is not one of the chain of tenant `{c}`"
         )),
@@ -635,27 +647,29 @@ impl CheckpointKeys {
         self.verify_signed(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
-    /// `Ok` when `cp` is a checkpoint of `chain` (its version and tenant, [`version_problem`])
-    /// with a valid signature by a known key.
+    /// `Ok` when `cp` is a checkpoint of `chain` (its version and tenant at its seq, which
+    /// for an imported chain is version 1 below the chain's `v2_from_seq`,
+    /// [`version_problem`]) with a valid signature by a known key.
     ///
     /// # Errors
     ///
     /// The reason as text, for [`BadCheckpoint::reason`].
     pub fn verify_in(&self, chain: &ChainRef, cp: &Checkpoint) -> Result<(), String> {
-        if let Some(problem) = version_problem(chain, cp.tenant.as_deref()) {
+        if let Some(problem) = version_problem(chain, cp.seq, cp.tenant.as_deref()) {
             return Err(problem);
         }
         self.verify(cp)
     }
 
-    /// `Ok` when `anchor` is an anchor of `chain` (its version and tenant) with a valid
-    /// signature by a known key.
+    /// `Ok` when `anchor` is an anchor of `chain` (its version and tenant at its
+    /// `through_seq`) with a valid signature by a known key.
     ///
     /// # Errors
     ///
     /// The reason as text, for [`BadAnchor::reason`].
     pub fn verify_anchor_in(&self, chain: &ChainRef, anchor: &Anchor) -> Result<(), String> {
-        if let Some(problem) = version_problem(chain, anchor.tenant.as_deref()) {
+        if let Some(problem) = version_problem(chain, anchor.through_seq, anchor.tenant.as_deref())
+        {
             return Err(problem);
         }
         self.verify_anchor(anchor)

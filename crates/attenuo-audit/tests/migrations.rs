@@ -14,10 +14,10 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, AuditError, AuditExportCursors, AuditLog,
-    AuditRetention, AuditSink, CheckpointKeys, LeaseCnf, LeaseRegistry, NewNotice, NoticeOutbox,
-    ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore, ENTRY_HASH_VERSION,
-    SCHEMA_VERSION,
+    Approval, ApprovalState, ApprovalStore, AuditChainsIn, AuditError, AuditExportCursors,
+    AuditLog, AuditRetention, AuditSink, CheckpointKeys, LeaseCnf, LeaseRegistry, NewNotice,
+    NoticeOutbox, ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore,
+    ENTRY_HASH_VERSION, SCHEMA_VERSION,
 };
 use attenuo_core::LeaseId;
 use attenuo_token::{Confirmation, Issuer, IssuerConfig};
@@ -183,8 +183,9 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 
 /// Columns a migration adds with a value in every existing row, as `(table, column)`:
 /// `approvals.position` (migration 2) is each row's rowid, which
-/// `a_version_1_file_keeps_its_approvals_in_order` checks value for value.
-const FILLED_COLUMNS: &[(&str, &str)] = &[("approvals", "position")];
+/// `a_version_1_file_keeps_its_approvals_in_order` checks value for value;
+/// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively.
+const FILLED_COLUMNS: &[(&str, &str)] = &[("approvals", "position"), ("chain_meta", "base_seq")];
 
 /// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
 /// `default`, from the column's default, on every lease-store table.
@@ -2076,7 +2077,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2220,8 +2221,8 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 18);
-    assert_eq!(store.schema().version, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
@@ -2251,7 +2252,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     }
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 18);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     let log = SqliteAudit::open(&path).unwrap();
     assert!(log.verify_chain().unwrap().ok);
 }
@@ -2483,7 +2484,7 @@ fn migration_16_keeps_every_row() {
         .unwrap()
         .is_empty());
     assert_eq!(head(&path), head_before);
-    assert_eq!(user_version(&path), 18);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     // The counts read the rows written before: two live leases and two pending approvals of
     // `team-a` (the expired, the revoked and the expired approval hold no place).
     let team = attenuo_core::TenantId::parse("team-a").unwrap();
@@ -2673,7 +2674,7 @@ fn migration_17_keeps_every_notice_as_the_default_tenants() {
 
     let log = SqliteAudit::open(&path).unwrap();
     assert_eq!(log.schema().migrated_from, Some(16));
-    assert_eq!(user_version(&path), 18);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
     let added: Vec<&String> = objects_after
@@ -2822,7 +2823,7 @@ fn migration_18_keeps_every_row_and_adds_the_gate() {
         .unwrap()
         .with_checkpointing(issuer.detached_signer(), 7);
     assert_eq!(log.schema().migrated_from, Some(17));
-    assert_eq!(user_version(&path), 18);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     assert_eq!(reader_version_row(&path).as_deref(), Some("1"));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
@@ -2884,6 +2885,164 @@ fn migration_18_rewrites_no_row() {
     assert!(
         big <= small + 4,
         "the frames written stay flat as the rows grow: {small} for 500, {big} for 10000"
+    );
+}
+
+/// A version 18 file with the chains of two tenants, signed every two entries, one of them
+/// pruned through 2, and the default chain: what migration 19 finds.
+fn v18_file_with_chains(path: &Path, issuer: &Issuer) {
+    let (a, b) = (
+        attenuo_core::TenantId::parse("chain-a").unwrap(),
+        attenuo_core::TenantId::parse("chain-b").unwrap(),
+    );
+    {
+        let log = SqliteAudit::open(path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2);
+        let plain = attenuo_audit::ChainOptions::default();
+        for i in 0..6 {
+            log.chain_append(&a, record(i), plain).unwrap();
+            log.chain_append(&b, record(10 + i), plain).unwrap();
+            log.append(record(20 + i)).unwrap();
+        }
+        log.chain_settle_checkpoints(&a).unwrap();
+        log.chain_settle_checkpoints(&b).unwrap();
+        log.settle_checkpoints().unwrap();
+        let rb = log.chain_retention(&b).unwrap();
+        rb.prune_through_expecting(
+            2,
+            None,
+            &attenuo_audit::PruneExpect::default(),
+            &attenuo_audit::PruneLimits {
+                min_age: Duration::ZERO,
+                sink: None,
+                now: time::OffsetDateTime::now_utc() + Duration::days(365),
+            },
+            &|args: &serde_json::Value| {
+                let mut r = record(99);
+                r.tool = attenuo_audit::PRUNE_TOOL.into();
+                r.server = "attenuo".into();
+                r.kind = attenuo_core::RecordKind::Admin;
+                r.decision = attenuo_core::Decision::Allow;
+                r.originating_subject = "urn:attenuo:admin".into();
+                r.arguments_digest =
+                    attenuo_core::ToolCall::new("attenuo", attenuo_audit::PRUNE_TOOL, args.clone())
+                        .arguments_digest();
+                r
+            },
+        )
+        .unwrap();
+        while !rb.prune_step(100).unwrap().done {}
+    }
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(attenuo_audit::sqlite::undo_imported_chains_sql())
+        .unwrap();
+    conn.pragma_update(None, "user_version", 18).unwrap();
+}
+
+/// Migration 19 on a version 18 file with tenant chains: every row kept, `chain_meta` given
+/// `base_seq` 0 in each row (every chain there was started by the store), the same objects by
+/// name, and each chain verifying and going on as before.
+#[test]
+fn migration_19_keeps_every_row_and_each_chain_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v18.sqlite");
+    let issuer = issuer();
+    v18_file_with_chains(&path, &issuer);
+    let rows = dump(&path);
+    assert_eq!(
+        rows["chain_meta"].0,
+        ["tenant", "genesis_version", "v2_from_seq", "genesis_hash"]
+    );
+    assert_eq!(rows["chain_meta"].1.len(), 2);
+    assert!(!rows["tenant_audit_anchors"].1.is_empty());
+    let objects_before = objects(&path);
+    let head_before = head(&path);
+
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    assert_eq!(log.schema().migrated_from, Some(18));
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+    assert_eq!(objects(&path), current_objects());
+    assert_eq!(objects(&path), objects_before, "the same objects, by name");
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len());
+    assert_eq!(
+        after["chain_meta"].0.last().map(String::as_str),
+        Some("base_seq")
+    );
+    assert!(after["chain_meta"].1.iter().all(|r| r.ends_with("|i:0")));
+    for table in [
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+        "audit",
+    ] {
+        assert_eq!(after[table], rows[table], "{table}");
+    }
+    assert_eq!(head(&path), head_before);
+    let keys = keys(&issuer);
+    for name in ["chain-a", "chain-b"] {
+        let t = attenuo_core::TenantId::parse(name).unwrap();
+        assert_eq!(
+            log.chain_meta(&t).unwrap(),
+            Some(attenuo_audit::ChainMeta::NATIVE)
+        );
+        let report = log.chain_verify_signed(&t, &keys).unwrap();
+        assert!(report.ok, "{name}: {report:?}");
+        let next = log
+            .chain_append(&t, record(50), attenuo_audit::ChainOptions::default())
+            .unwrap();
+        assert_eq!(next.record.tenant.as_deref(), Some(name));
+        log.chain_settle_checkpoints(&t).unwrap();
+        assert!(log.chain_verify_signed(&t, &keys).unwrap().ok, "{name}");
+    }
+    assert!(log.verify_chain_signed(&keys).unwrap().ok);
+}
+
+/// Migration 19 rewrites no row but those of `chain_meta` (one per tenant chain): a file with
+/// ten times the rows of a tenant's chain has the step write the same WAL frames.
+#[test]
+fn migration_19_rewrites_no_row_of_a_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = |n: usize| {
+        let path = dir.path().join(format!("v18-{n}.sqlite"));
+        {
+            let log = SqliteAudit::open(&path).unwrap();
+            let t = attenuo_core::TenantId::parse("chain-a").unwrap();
+            let rows: Vec<_> = (0..n).map(record).collect();
+            for chunk in rows.chunks(500) {
+                for r in chunk {
+                    log.chain_append(&t, r.clone(), attenuo_audit::ChainOptions::default())
+                        .unwrap();
+                }
+            }
+        }
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_imported_chains_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 18).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let state = attenuo_audit::sqlite::migrate_to_for_tests(&mut conn, 19).unwrap();
+        assert_eq!((state.version, state.migrated_from), (19, Some(18)));
+        let frames = wal_frames(&path);
+        drop(conn);
+        (size, frames)
+    };
+    let (small_size, small) = frames(300);
+    let (big_size, big) = frames(3_000);
+    assert!(
+        big_size > 5 * small_size,
+        "the big file holds far more pages: {small_size} and {big_size} bytes"
+    );
+    assert!(small > 0, "the migration writes the schema change");
+    assert!(
+        big <= small + 4,
+        "the frames written stay flat as the rows grow: {small} for 300, {big} for 3000"
     );
 }
 

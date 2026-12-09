@@ -164,6 +164,16 @@ pub(crate) trait ChainTx {
     /// A store fault.
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError>;
 
+    /// The first seq this store signs a checkpoint at: `v2_from_seq` of an imported tenant
+    /// chain, whose imported section only the source signed; 0 for every other chain.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        Ok(0)
+    }
+
     /// Insert `entry`, whose record serializes to `record_json`.
     ///
     /// # Errors
@@ -1006,7 +1016,8 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
 /// What a checkpoint of the head of a tenant's chain needs ([`head_target_in`]).
 #[derive(Debug)]
 pub(crate) enum HeadCheckpoint {
-    /// The head has a checkpoint already, of its hash.
+    /// The head has a checkpoint already, of its hash; or the head is in the imported section
+    /// of an imported chain, which the store does not sign.
     Stored,
     /// The head has none: what to sign.
     Owed(Target),
@@ -1028,6 +1039,10 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
     now: OffsetDateTime,
 ) -> Result<HeadCheckpoint, AuditError> {
     let (head, head_hash) = tx.head_link()?;
+    // The head of an imported section is the source's to have signed: nothing is owed.
+    if head < tx.first_signed_seq()? {
+        return Ok(HeadCheckpoint::Stored);
+    }
     match tx.checkpoint_at(head)? {
         Some(cp) if cp.head_hash == head_hash => return Ok(HeadCheckpoint::Stored),
         Some(_) => {
@@ -1053,7 +1068,7 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
 }
 
 /// [`checked_entry`] for the chain `chain`: the entry at `seq` hashes to its `entry_hash`, its
-/// record names the chain's tenant ([`ChainRef::check_record`]), and its `prev_hash` is the
+/// record names the chain's tenant ([`ChainRef::check_record_at`]), and its `prev_hash` is the
 /// entry before's hash; when that entry is pruned, the head hash of the checkpoint at
 /// `seq - 1`, which a prune keeps; at seq 1, the chain's genesis ([`ChainRef::genesis_hash`]).
 ///
@@ -1073,7 +1088,7 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
     if !entry.hash_matches() {
         return Err(corrupt(fault::HASH));
     }
-    if chain.check_record(&entry.record).is_err() {
+    if chain.check_record_at(seq, &entry.record).is_err() {
         return Err(corrupt(fault::TENANT));
     }
     let before = if seq <= 1 {

@@ -182,6 +182,7 @@ pub(super) fn insert_checkpoint_if_absent(
 ) -> Result<bool, AuditError> {
     if let Some(problem) = crate::checkpoint::version_problem(
         &crate::chain::ChainRef::default_chain(),
+        cp.seq,
         cp.tenant.as_deref(),
     ) {
         return Err(AuditError::ChainNotServed(problem));

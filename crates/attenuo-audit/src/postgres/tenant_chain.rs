@@ -41,9 +41,11 @@ use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
 use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
-use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
+use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain};
-use crate::chains::{stamped, tenant_chain, AuditChainsIn};
+use crate::chains::{
+    check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
+};
 use crate::checkpoint::{
     verify_with_checkpoints_in, version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -61,6 +63,10 @@ macro_rules! tenant_entry_columns {
          policy_ids, record_json, kind, chain_id"
     };
 }
+
+/// What [`PostgresAudit::tenant_verify_snapshot`] reads: the head seq, the newest row's seq,
+/// the checkpoints and anchors as stored, and the chain in its stored form.
+pub(super) type VerifySnapshot = (u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>, ChainRef);
 
 /// Rows one page of a tenant chain's verify reads.
 const VERIFY_PAGE: i64 = 1000;
@@ -81,6 +87,8 @@ pub(super) struct PgTenantTx<'a, 'c> {
     head: Option<(u64, String)>,
     last: Option<u64>,
     rows: Vec<(AuditEntry, String)>,
+    /// The chain in its stored form, read with the head ([`PgTenantTx::stored`]).
+    stored: Option<ChainRef>,
 }
 
 impl<'a, 'c> PgTenantTx<'a, 'c> {
@@ -102,7 +110,19 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             head: None,
             last: None,
             rows: Vec::new(),
+            stored: None,
         })
+    }
+
+    /// The chain in its stored form (its `chain_meta` row, read with its head): what its
+    /// rows, checkpoints and anchors are read and checked as. [`ChainRef::of`] before the
+    /// chain's first write.
+    pub(super) fn stored(&mut self) -> Result<ChainRef, AuditError> {
+        self.head_link()?;
+        Ok(self
+            .stored
+            .clone()
+            .unwrap_or_else(|| ChainRef::of(self.tenant)))
     }
 
     /// The tenant's name, for the statements of its pending rows (`pending.rs`).
@@ -124,21 +144,28 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
     }
 
     /// The head of the chain: in a write transaction made at genesis when missing (with its
-    /// `chain_meta` row) and locked `FOR UPDATE`; in a read, `(0, genesis)` when missing.
+    /// `chain_meta` row) and locked `FOR UPDATE`; in a read, `(0, genesis)` when missing. The
+    /// chain's `chain_meta` row is read with it ([`PgTenantTx::stored`]). Neither row is made
+    /// when it is there already: the insert's guards would refuse the head of an imported
+    /// chain at genesis before `ON CONFLICT` is reached.
     fn read_head(&mut self) -> Result<(u64, String), AuditError> {
         let t = self.tenant.as_str();
         if self.lock {
             let epoch = self.epoch()?;
-            let genesis = self.chain.genesis_hash();
+            let genesis = ChainRef::of(self.tenant).genesis_hash();
             let version = i32::try_from(CHAIN_GENESIS_VERSION).unwrap_or(i32::MAX);
             self.tx.execute(
                 "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq) \
-                 VALUES ($1, $2, 1) ON CONFLICT (tenant) DO NOTHING",
+                 SELECT $1, $2, 1 \
+                 WHERE NOT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+                 ON CONFLICT (tenant) DO NOTHING",
                 &[&t, &version],
             )?;
             self.tx.execute(
                 "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
-                 VALUES ($1, 0, $2, $3) ON CONFLICT (tenant) DO NOTHING",
+                 SELECT $1, 0, $2, $3 \
+                 WHERE NOT EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+                 ON CONFLICT (tenant) DO NOTHING",
                 &[&t, &genesis, &epoch],
             )?;
             // A wait for the head that ends at `lock_timeout` or, first with the defaults,
@@ -146,19 +173,33 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             let row = self
                 .tx
                 .query_one(
-                    "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1 FOR UPDATE",
+                    "SELECT h.seq, h.entry_hash, m.genesis_version, m.base_seq, m.v2_from_seq \
+                     FROM tenant_audit_heads h JOIN chain_meta m ON m.tenant = h.tenant \
+                     WHERE h.tenant = $1 FOR UPDATE OF h",
                     &[&t],
                 )
                 .map_err(|e| super::busy_on_wait(e, crate::chain_share::CHAIN_BUSY))?;
+            self.stored = Some(self.chain_of_row(&row, 2)?);
             return Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?));
         }
         match self.tx.query_opt(
-            "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
+            "SELECT h.seq, h.entry_hash, m.genesis_version, m.base_seq, m.v2_from_seq \
+             FROM tenant_audit_heads h JOIN chain_meta m ON m.tenant = h.tenant \
+             WHERE h.tenant = $1",
             &[&t],
         )? {
-            Some(row) => Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?)),
-            None => Ok((0, self.chain.genesis_hash())),
+            Some(row) => {
+                self.stored = Some(self.chain_of_row(&row, 2)?);
+                Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?))
+            }
+            None => Ok((0, ChainRef::of(self.tenant).genesis_hash())),
         }
+    }
+
+    /// The chain of this tenant in the form the `chain_meta` columns of `row` give it, from
+    /// column `at` on (`genesis_version`, `base_seq`, `v2_from_seq`).
+    fn chain_of_row(&self, row: &tokio_postgres::Row, at: usize) -> Result<ChainRef, AuditError> {
+        chain_of_meta_row(self.tenant, row, at)
     }
 
     /// Write the buffered rows, in seq order, and move this tenant's head over them: exactly
@@ -261,14 +302,28 @@ impl ChainTx for PgTenantTx<'_, '_> {
     /// The newest checkpoint of the chain at or below its head that verifies under a key
     /// this handle trusts (`Trust::tenant_checkpoint`), among the newest [`SCAN_MAX`] rows: a
     /// row nobody signed does not shorten the unsigned tail.
+    ///
+    /// Never below one before `v2_from_seq` of an imported chain: its imported section is the
+    /// source's to have signed.
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
         if let Some(l) = self.last {
             return Ok(l);
         }
         let (head, _) = self.head_link()?;
-        let newest = trust::tenant_newest_signed_seq(self.tx, self.trust, self.chain, head)?;
+        let stored = self.stored()?;
+        let newest = trust::tenant_newest_signed_seq(self.tx, self.trust, &stored, head)?
+            .max(signed_floor(stored.meta()));
         self.last = Some(newest);
         Ok(newest)
+    }
+
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        let meta = self.stored()?.meta();
+        Ok(if meta.is_imported() {
+            meta.v2_from_seq
+        } else {
+            0
+        })
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
@@ -282,19 +337,23 @@ impl ChainTx for PgTenantTx<'_, '_> {
     /// Only a checkpoint of this chain whose signature verifies.
     fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         self.flush()?;
-        trust::tenant_signed_checkpoint_at(self.tx, self.trust, self.chain, seq)
+        let stored = self.stored()?;
+        trust::tenant_signed_checkpoint_at(self.tx, self.trust, &stored, seq)
     }
 
     /// A checkpoint that is not a version 2 checkpoint of this chain's tenant is refused
-    /// before anything is written. A row at its seq that does not verify is refused, as for
-    /// the default chain.
+    /// before anything is written, and so is one below `v2_from_seq` of an imported chain:
+    /// the store signs no checkpoint of an imported section. A row at its seq that does not
+    /// verify is refused, as for the default chain.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
-        if let Some(problem) = version_problem(self.chain, cp.tenant.as_deref()) {
+        let stored = self.stored()?;
+        let problem = version_problem(&stored, cp.seq, cp.tenant.as_deref())
+            .or_else(|| version_problem(self.chain, cp.seq, cp.tenant.as_deref()));
+        if let Some(problem) = problem {
             return Err(AuditError::ChainNotServed(problem));
         }
         self.flush()?;
-        self.head_link()?;
-        let n = trust::tenant_insert_checkpoint(self.tx, self.chain, cp)?;
+        let n = trust::tenant_insert_checkpoint(self.tx, &stored, cp)?;
         if n {
             let newest = self.last.unwrap_or(0).max(cp.seq);
             self.last = Some(newest);
@@ -338,7 +397,8 @@ impl CheckpointTx for PgTenantTx<'_, '_> {
     /// (`trust::tenant_signed_anchor`).
     fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
         self.flush()?;
-        trust::tenant_signed_anchor(self.tx, self.trust, self.chain)
+        let stored = self.stored()?;
+        trust::tenant_signed_anchor(self.tx, self.trust, &stored)
     }
 }
 
@@ -641,15 +701,16 @@ impl PostgresAudit {
         )
     }
 
-    /// `(head seq, newest row seq, checkpoints and anchors as stored)` of `tenant`'s chain, in
-    /// one fenced snapshot of that tenant.
+    /// `(head seq, newest row seq, checkpoints and anchors as stored, the chain in its stored
+    /// form)` of `tenant`'s chain, in one fenced snapshot of that tenant.
     pub(super) fn tenant_verify_snapshot(
         &self,
         tenant: &TenantId,
-    ) -> Result<(u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
-        let chain = tenant_chain(tenant)?;
+    ) -> Result<VerifySnapshot, AuditError> {
+        tenant_chain(tenant)?;
         let t = tenant.as_str();
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             let r = tx.query_one(
                 "SELECT (SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
                  (SELECT COALESCE(max(seq), 0) FROM tenant_audit WHERE tenant = $1)",
@@ -666,7 +727,7 @@ impl PostgresAudit {
                 .into_iter()
                 .map(trust::Unverified::for_verify)
                 .collect();
-            Ok((head, top, cps, anchors))
+            Ok((head, top, cps, anchors, chain))
         })
     }
 
@@ -790,6 +851,157 @@ impl PostgresAudit {
             keys,
         )
     }
+}
+
+/// The chain of `tenant` in the form the `chain_meta` columns of `row` give it, from column
+/// `at` on (`genesis_version`, `base_seq`, `v2_from_seq`).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a row that is not a form this build reads.
+pub(super) fn chain_of_meta_row(
+    tenant: &TenantId,
+    row: &tokio_postgres::Row,
+    at: usize,
+) -> Result<ChainRef, AuditError> {
+    let version: i32 = get(row, at)?;
+    let meta = ChainMeta::from_row(
+        i64::from(version),
+        seq_of(get(row, at + 1)?)?,
+        seq_of(get(row, at + 2)?)?,
+    )
+    .map_err(|detail| AuditError::Corrupt { seq: 0, detail })?;
+    ChainRef::with_meta(tenant, meta).map_err(AuditError::ChainNotServed)
+}
+
+/// The `chain_meta` row of `tenant`'s chain, read on `tx` (a transaction of that tenant, or
+/// the platform's): `None` before the chain's first write.
+///
+/// # Errors
+///
+/// A store fault; [`AuditError::Corrupt`] for a row that is not a form this build reads.
+pub(super) fn meta_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {
+    let t = tenant.as_str();
+    tx.query_opt(
+        "SELECT genesis_version, base_seq, v2_from_seq FROM chain_meta WHERE tenant = $1",
+        &[&t],
+    )?
+    .map(|row| chain_of_meta_row(tenant, &row, 0).map(|c| c.meta()))
+    .transpose()
+}
+
+/// The chain of `tenant` in its stored form, read on `tx`: as the store starts it
+/// ([`ChainRef::of`]) before its first write.
+///
+/// # Errors
+///
+/// As [`meta_in`].
+pub(super) fn stored_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<ChainRef, AuditError> {
+    match meta_in(tx, tenant)? {
+        None => Ok(ChainRef::of(tenant)),
+        Some(meta) => ChainRef::with_meta(tenant, meta).map_err(AuditError::ChainNotServed),
+    }
+}
+
+/// Write `import` as the imported chain `chain` (named with the form [`check_import`] gave it)
+/// in `tx`, a fenced write transaction of its tenant, and read it back: the `chain_meta` row,
+/// the anchors oldest first (as the source stored them), the head at `base_seq` (the genesis,
+/// or the newest anchor's boundary hash), the rows with the head moved over them, then the
+/// checkpoints. The triggers of version 19 hold each to the imported form and to the owner's
+/// role. Nothing is committed here.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] when the tenant holds any row of a chain already, or when
+/// what was read back is not what was written; a store fault, including a trigger's refusal.
+pub(super) fn import_in(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    import: &ChainImport,
+) -> Result<(), AuditError> {
+    let tenant = chain
+        .tenant()
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the chain is not of the imported form",
+        ));
+    }
+    let t = tenant.as_str();
+    let epoch = tx.epoch.ok_or_else(|| {
+        AuditError::Storage("an imported chain written in a transaction without the fence".into())
+    })?;
+    let used = trust::tenant_chain_in_use(tx, t)?;
+    if used {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the tenant holds a chain already",
+        ));
+    }
+    let version = i32::try_from(meta.genesis_version).unwrap_or(i32::MAX);
+    let base = big(meta.base_seq, "seq")?;
+    let v2_from = big(meta.v2_from_seq, "seq")?;
+    tx.execute(
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+         VALUES ($1, $2, $3, $4)",
+        &[&t, &version, &v2_from, &base],
+    )?;
+    for s in &import.anchors {
+        trust::tenant_import_anchor(tx, chain, s)?;
+    }
+    let start = match import.anchors.last() {
+        Some(s) => s.anchor.through_hash.clone(),
+        None => crate::log::GENESIS_HASH.to_string(),
+    };
+    tx.execute(
+        "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) VALUES ($1, $2, $3, $4)",
+        &[&t, &base, &start, &epoch],
+    )?;
+    let trust = Trust::default();
+    let mut ctx = PgTenantTx::new(tx, chain, &trust, true)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    for entry in &import.entries {
+        let json = crate::log::canonical_record_json(&entry.record);
+        ctx.insert_entry(entry, &json)?;
+    }
+    ctx.flush()?;
+    let found_head = ctx.head_link()?;
+    let found_chain = ctx.stored()?;
+    for cp in &import.checkpoints {
+        if !trust::tenant_insert_checkpoint(tx, chain, cp)? {
+            return Err(crate::chains::import_refused(
+                tenant,
+                "two checkpoint rows of the import share a seq",
+            ));
+        }
+    }
+    // Read back in the same transaction: the form, the head and the counts.
+    let r = tx.query_one(
+        "SELECT (SELECT count(*) FROM tenant_audit WHERE tenant = $1), \
+                (SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
+                (SELECT entry_hash FROM tenant_audit_heads WHERE tenant = $1)",
+        &[&t],
+    )?;
+    let (checkpoints, anchors) = trust::tenant_import_counts(tx, t)?;
+    let counts = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let head = import.entries.last().map(|e| (e.seq, e.entry_hash.clone()));
+    let stored_head = (seq_of(get::<i64>(&r, 1)?)?, get::<String>(&r, 2)?);
+    if meta_in(tx, tenant)? != Some(meta)
+        || found_chain.meta() != meta
+        || head.as_ref() != Some(&found_head)
+        || head != Some(stored_head)
+        || get::<i64>(&r, 0)? != counts(import.entries.len())
+        || checkpoints != counts(import.checkpoints.len())
+        || anchors != counts(import.anchors.len())
+    {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "what was read back is not what was written",
+        ));
+    }
+    Ok(())
 }
 
 /// The entry of the tenant chain `chain` at `seq`, read on `tx`.
@@ -1074,8 +1286,7 @@ impl AuditChainsIn for PostgresAudit {
     }
 
     fn chain_verify(&self, tenant: &TenantId) -> Result<VerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, top, _, anchors) = self.tenant_verify_snapshot(tenant)?;
+        let (head, top, _, anchors, chain) = self.tenant_verify_snapshot(tenant)?;
         match anchors.last() {
             None => verify_entries_in(&chain, self.tenant_entries_through(tenant, None, head, top)),
             // Without keys the anchor's signature cannot be checked: the chain is walked from
@@ -1101,8 +1312,7 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, top, checkpoints, anchors) = self.tenant_verify_snapshot(tenant)?;
+        let (head, top, checkpoints, anchors, chain) = self.tenant_verify_snapshot(tenant)?;
         self.tenant_verify_from(&chain, tenant, (head, top), &checkpoints, &anchors, keys)
     }
 
@@ -1130,7 +1340,9 @@ impl AuditChainsIn for PostgresAudit {
                 Some(r) => (seq_of(get(&r, 0)?)?, get::<String>(&r, 1)?),
                 None => (0, chain.genesis_hash()),
             };
-            let existing = trust::tenant_checkpoint_at(tx, trust, &chain, head.0)?;
+            let stored = stored_in(tx, tenant)?;
+            crate::chains::refuse_imported_head(&stored, head.0)?;
+            let existing = trust::tenant_checkpoint_at(tx, trust, &stored, head.0)?;
             Ok((head, existing))
         })?;
         match existing {
@@ -1169,11 +1381,12 @@ impl AuditChainsIn for PostgresAudit {
         from: u64,
         to: u64,
     ) -> Result<Vec<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let (lo, hi) = (bound_of(from), bound_of(to));
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_between(tx, trust, &chain, lo, hi)
         })
     }
@@ -1185,8 +1398,8 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         now: OffsetDateTime,
     ) -> Result<Option<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, last) = self.tenant_head_and_newest(tenant, &chain)?;
+        tenant_chain(tenant)?;
+        let (head, last) = self.tenant_head_and_newest(tenant)?;
         if head == 0 || head <= last {
             return Ok(None);
         }
@@ -1209,10 +1422,11 @@ impl AuditChainsIn for PostgresAudit {
         before: u64,
         n: usize,
     ) -> Result<Vec<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_before(tx, trust, &chain, before, n)
         })
     }
@@ -1223,10 +1437,11 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         seq: u64,
     ) -> Result<Option<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_covering(tx, trust, &chain, seq)
         })
     }
@@ -1236,18 +1451,28 @@ impl AuditChainsIn for PostgresAudit {
         &self,
         tenant: &TenantId,
     ) -> Result<std::collections::BTreeSet<String>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
-        self.inner
-            .store
-            .tenant_fenced_snapshot(tenant, |tx| trust::tenant_named_kids(tx, trust, &chain))
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
+            trust::tenant_named_kids(tx, trust, &chain)
+        })
     }
 
     /// The chains whose head is past their newest checkpoint that verifies, read in one
     /// platform snapshot, then asked of the signer together.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
         let moved = with_chain_heads(&self.inner.store, |tx, heads| {
+            // The imported chains, with the last seq of their imported section: nothing there
+            // is the store's to sign.
+            let mut floors = std::collections::BTreeMap::new();
+            for r in tx.query(
+                "SELECT tenant, v2_from_seq - 1 FROM chain_meta WHERE genesis_version = 1",
+                &[],
+            )? {
+                floors.insert(get::<String>(&r, 0)?, seq_of(get(&r, 1)?)?);
+            }
             let mut moved = Vec::new();
             for (t, head) in heads {
                 // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
@@ -1262,7 +1487,8 @@ impl AuditChainsIn for PostgresAudit {
                 }
                 let chain = ChainRef::of(&t);
                 let trust = self.inner.trust_of(&t);
-                if trust::tenant_newest_signed_seq(tx, &trust, &chain, head)? < head {
+                let floor = floors.get(t.as_str()).copied().unwrap_or(0);
+                if trust::tenant_newest_signed_seq(tx, &trust, &chain, head)?.max(floor) < head {
                     moved.push(t);
                 }
             }
@@ -1277,6 +1503,35 @@ impl AuditChainsIn for PostgresAudit {
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
+    }
+
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {
+        tenant_chain(tenant)?;
+        self.inner
+            .store
+            .tenant_snapshot(tenant, |tx| meta_in(tx, tenant))
+    }
+
+    /// In one fenced write transaction of the tenant (`import_in`), with this handle's
+    /// appends held off as a prune holds them. The guards of version 19 let only a member of
+    /// the schema owner's role write an imported chain: a handle that logs in as the runtime
+    /// role is refused by the database.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        import: &ChainImport,
+        keys: &CheckpointKeys,
+    ) -> Result<ChainMeta, AuditError> {
+        let (meta, chain) = check_import(tenant, import, keys)?;
+        let inner = &self.inner;
+        let _gate = inner
+            .gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .store
+            .tenant_write(tenant, |tx| import_in(tx, &chain, import))?;
+        Ok(meta)
     }
 
     /// As the default chain's (`log.rs`), on `tenant_audit` under the tenant's scope, with
@@ -1495,30 +1750,28 @@ impl PostgresAudit {
         sql: &'static str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = &self.inner.trust;
-        let rows = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+        let (rows, chain) = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             let floor = bound_of(
                 trust::tenant_trusted_anchor(tx, trust, &chain)?
                     .map_or(0, |a| a.anchor.through_seq),
             );
             let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
             all.push(&floor);
-            tx.query(sql, &all)
+            Ok((tx.query(sql, &all)?, chain))
         })?;
         let entries = rows.iter().map(entry_of).collect::<Result<Vec<_>, _>>()?;
-        crate::chains::own_entries(tenant, entries)
+        crate::chains::own_entries(&chain, entries)
     }
 }
 
 impl PostgresAudit {
     /// `(head seq, newest checkpoint seq that verifies)` of `tenant`'s chain, in one fenced
-    /// snapshot of that tenant.
-    fn tenant_head_and_newest(
-        &self,
-        tenant: &TenantId,
-        chain: &ChainRef,
-    ) -> Result<(u64, u64), AuditError> {
+    /// snapshot of that tenant; never below one before `v2_from_seq` of an imported chain,
+    /// whose imported section is not the store's to sign.
+    fn tenant_head_and_newest(&self, tenant: &TenantId) -> Result<(u64, u64), AuditError> {
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         let t = tenant.as_str();
@@ -1530,10 +1783,9 @@ impl PostgresAudit {
                 Some(r) => seq_of(get(&r, 0)?)?,
                 None => 0,
             };
-            Ok((
-                head,
-                trust::tenant_newest_signed_seq(tx, trust, chain, head)?,
-            ))
+            let chain = stored_in(tx, tenant)?;
+            let newest = trust::tenant_newest_signed_seq(tx, trust, &chain, head)?;
+            Ok((head, newest.max(signed_floor(chain.meta()))))
         })
     }
 

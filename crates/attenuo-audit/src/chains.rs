@@ -10,7 +10,8 @@
 //! chain does not serve yet (the export cursors, the key changes of the store's signer).
 //!
 //! What a tenant's chain is bound to (its genesis, the `tenant` field of its records, the
-//! version 2 checkpoints) is in [`crate::chain`].
+//! version 2 checkpoints) is in [`crate::chain`], and so is the form of an imported chain
+//! ([`ChainMeta`]), which [`AuditChainsIn::chain_import`] writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,11 +19,14 @@ use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
 use crate::audit_store::{AuditExportCursors, AuditRetention};
-use crate::chain::ChainRef;
-use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
+use crate::chain::{ChainMeta, ChainRef};
+use crate::checkpoint::{
+    verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
+};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, VerifyReport};
 use crate::pending::ChainOptions;
+use crate::prune::{AnchorState, StoredAnchor};
 use crate::query::{EntryFilter, Order};
 
 /// The chains of the tenants other than the default (see the module docs). Every method
@@ -318,6 +322,49 @@ pub trait AuditChainsIn: Send + Sync {
     /// count for none. The server requires this of every store it opens. It cannot be undone.
     fn chains_require_own_keys(&self);
 
+    /// The form of the chain of `tenant` as its `chain_meta` row gives it: `None` for a chain
+    /// that has no row yet (never written), [`ChainMeta::NATIVE`] for a chain the store
+    /// started, an imported form for a chain [`chain_import`](Self::chain_import) wrote. The
+    /// memory store keeps no imported chain: every chain it holds is native.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, [`AuditError::Corrupt`] for a row that is not a form this build reads;
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError>;
+
+    /// Write `import`, the retained chain of a single-tenant store, as the chain of `tenant`,
+    /// in one transaction, as it was stored: nothing re-hashed or re-signed (ADR-0039 section
+    /// 6, point 15; the tenancy design, section 4.1). The chain's `chain_meta` row says it is
+    /// imported: version 1, its `base_seq` the `through_seq` of the newest anchor (0 when the
+    /// source was never pruned), its `v2_from_seq` one past the imported head, so the tenant's
+    /// first record of its own, and every checkpoint from it on, is version 2.
+    ///
+    /// Before anything is written, `import` is checked as `check_import` says and verified
+    /// under `keys` (the source's public keys): the hash chain from the genesis or from the
+    /// newest anchor, every checkpoint and every anchor. After the rows are written they are
+    /// read back in the same transaction: the head, and the number of rows, checkpoints and
+    /// anchors of the tenant. The tenant must hold nothing of a chain yet. The tables' guards
+    /// hold the same rules in the database: on Postgres the imported `chain_meta` row, and every
+    /// row, checkpoint and anchor below `v2_from_seq`, may be written only by a member of the
+    /// schema owner's role; on SQLite, which has no roles, only before the chain has a row of
+    /// its own tenant.
+    ///
+    /// The import's marker in `audit_meta`, and the copy of what is not the chain (leases,
+    /// approvals, counters), are not written here.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for the default tenant, for an import that is refused
+    /// (nothing is written; the reason says why), and on the memory store, which keeps no
+    /// signed log; a store fault, the whole transaction rolled back.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        import: &ChainImport,
+        keys: &CheckpointKeys,
+    ) -> Result<ChainMeta, AuditError>;
+
     /// Up to `limit` entries of the chain of `tenant` with `lo <= seq <= hi` that match
     /// `filter`, in `order`, as [`AuditLog::entries_matching`](crate::AuditLog::entries_matching)
     /// for the default chain: above the chain's newest anchor (a prune's rows are gone to a
@@ -384,27 +431,240 @@ pub trait AuditChainsIn: Send + Sync {
     ) -> Result<Vec<AuditEntry>, AuditError>;
 }
 
-/// `entries`, read for the chain of `tenant`, each checked to be a record of that tenant: a
-/// read of a tenant's chain never answers with a row of another chain, even if a statement
-/// lost its tenant filter (the filter is the first layer, this the second).
+/// `entries`, read for the tenant chain `chain` (named with its stored form), each checked to
+/// be a record of that chain at its seq ([`ChainRef::check_record_at`]): a read of a tenant's
+/// chain never answers with a row of another chain, even if a statement lost its tenant filter
+/// (the filter is the first layer, this the second). A record of the imported section of an
+/// imported chain names no tenant; every other names the chain's tenant.
 ///
 /// # Errors
 ///
-/// [`AuditError::Corrupt`] at the first entry whose record does not name `tenant`.
+/// [`AuditError::Corrupt`] at the first entry whose record is not one of `chain` at its seq.
 pub(crate) fn own_entries(
-    tenant: &TenantId,
+    chain: &ChainRef,
     entries: Vec<AuditEntry>,
 ) -> Result<Vec<AuditEntry>, AuditError> {
     if let Some(e) = entries
         .iter()
-        .find(|e| e.record.tenant.as_deref() != Some(tenant.as_str()))
+        .find(|e| chain.check_record_at(e.seq, &e.record).is_err())
     {
         return Err(AuditError::Corrupt {
             seq: e.seq,
-            detail: format!("a row read for the chain of tenant `{tenant}` is not a record of it"),
+            detail: format!("a row read for {chain} is not a record of it"),
         });
     }
     Ok(entries)
+}
+
+/// The retained chain of a single-tenant store, as it was stored, for
+/// [`AuditChainsIn::chain_import`]: its entries above its newest anchor, the checkpoints it
+/// keeps and its anchors, oldest first. Each is of the source's default chain: records that
+/// name no tenant, version 1 checkpoints and anchors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainImport {
+    /// Every retained entry, in seq order, from one past the newest anchor's `through_seq`
+    /// (seq 1 when there is no anchor) to the head.
+    pub entries: Vec<AuditEntry>,
+    /// The checkpoints the source keeps, from the newest anchor's `through_seq` (seq 0 for a
+    /// source never pruned) to the head.
+    pub checkpoints: Vec<Checkpoint>,
+    /// The source's anchors, oldest first, each `done`.
+    pub anchors: Vec<StoredAnchor>,
+}
+
+/// A refused import of the chain of `tenant` ([`AuditChainsIn::chain_import`]): nothing was
+/// written.
+pub(crate) fn import_refused(tenant: &TenantId, why: impl std::fmt::Display) -> AuditError {
+    AuditError::ChainNotServed(format!(
+        "the import of a chain for tenant `{tenant}` is refused: {why}"
+    ))
+}
+
+/// Check `import` as the chain of `tenant` and verify it under `keys`, before anything is
+/// written ([`AuditChainsIn::chain_import`]); the form it will have, and the chain named with
+/// it. Refused:
+///
+/// - the default tenant, and an import with no entry (a source with no record has nothing to
+///   import: the tenant starts its own chain);
+/// - an anchor that is not a version 1 anchor (`tenant` set), not `done`, out of order, not
+///   linked to the one before it (`previous_through_seq`), or whose prune record is not past
+///   its boundary;
+/// - entries that do not run from one past the newest anchor (seq 1 without one) to the head
+///   without a gap;
+/// - a record that names a tenant, or is of a record format past the first: the imported
+///   section is a single-tenant store's chain, written before any of these;
+/// - a checkpoint that is version 2, below the newest anchor's `through_seq`, past the head,
+///   or at a seq another checkpoint has;
+/// - anything [`verify_with_checkpoints_in`] or, with anchors, the verify of a pruned chain
+///   reports: a break, a checkpoint or anchor that does not verify under `keys`, the newest
+///   anchor without its checkpoint at its boundary or its prune record.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] for each refusal ([`import_refused`]); a fault of the walk.
+pub(crate) fn check_import(
+    tenant: &TenantId,
+    import: &ChainImport,
+    keys: &CheckpointKeys,
+) -> Result<(ChainMeta, ChainRef), AuditError> {
+    tenant_chain(tenant)?;
+    let refuse = |why: String| Err(import_refused(tenant, why));
+    let Some(last) = import.entries.last() else {
+        return refuse("it holds no entry".into());
+    };
+    let mut previous: Option<u64> = None;
+    for s in &import.anchors {
+        let a = &s.anchor;
+        if a.tenant.is_some() {
+            return refuse(format!(
+                "the anchor through seq {} is not a version 1 anchor",
+                a.through_seq
+            ));
+        }
+        if s.state != AnchorState::Done {
+            return refuse(format!(
+                "the anchor through seq {} is still deleting its rows",
+                a.through_seq
+            ));
+        }
+        if previous.is_some_and(|p| a.through_seq <= p) || a.previous_through_seq != previous {
+            return refuse(format!(
+                "the anchor through seq {} is out of order or does not name the one before it",
+                a.through_seq
+            ));
+        }
+        if a.prune_seq <= a.through_seq {
+            return refuse(format!(
+                "the anchor through seq {} names a prune record at or below its boundary",
+                a.through_seq
+            ));
+        }
+        previous = Some(a.through_seq);
+    }
+    let base_seq = previous.unwrap_or(0);
+    let head = last.seq;
+    let contiguous = import.entries.iter().enumerate().all(|(i, e)| {
+        u64::try_from(i)
+            .ok()
+            .and_then(|i| base_seq.checked_add(i + 1))
+            == Some(e.seq)
+    });
+    if !contiguous {
+        return refuse(format!(
+            "its entries do not run from seq {} to its head without a gap",
+            base_seq + 1
+        ));
+    }
+    if let Some(e) = import.entries.iter().find(|e| e.record.tenant.is_some()) {
+        return refuse(format!("the record at seq {} names a tenant", e.seq));
+    }
+    if let Some(e) = import
+        .entries
+        .iter()
+        .find(|e| e.record.format_version() != attenuo_core::RECORD_FORMAT_FIRST)
+    {
+        return refuse(format!(
+            "the record at seq {} is of a record format past the first",
+            e.seq
+        ));
+    }
+    let mut seqs = BTreeSet::new();
+    for cp in &import.checkpoints {
+        if cp.tenant.is_some() {
+            return refuse(format!(
+                "the checkpoint at seq {} is not a version 1 checkpoint",
+                cp.seq
+            ));
+        }
+        if cp.seq < base_seq || cp.seq > head || !seqs.insert(cp.seq) {
+            return refuse(format!(
+                "the checkpoint at seq {} is outside seq {base_seq} to {head}, or repeated",
+                cp.seq
+            ));
+        }
+    }
+    let v2_from_seq = head
+        .checked_add(1)
+        .ok_or_else(|| import_refused(tenant, "its head is the last seq there is"))?;
+    let meta = ChainMeta::imported(base_seq, v2_from_seq).map_err(|e| import_refused(tenant, e))?;
+    let chain = ChainRef::with_meta(tenant, meta).map_err(|e| import_refused(tenant, e))?;
+    let entries = |after: Option<u64>| {
+        import
+            .entries
+            .iter()
+            .filter(move |e| after.is_none_or(|a| e.seq > a))
+            .cloned()
+            .map(Ok)
+    };
+    let report = if import.anchors.is_empty() {
+        verify_with_checkpoints_in(
+            &chain,
+            entries(None),
+            &import.checkpoints,
+            keys,
+            Start::Genesis,
+        )?
+    } else {
+        crate::chain_engine::verify_pruned_in(
+            &chain,
+            entries,
+            &import.checkpoints,
+            &import.anchors,
+            keys,
+        )?
+    };
+    if !report.ok {
+        return refuse(format!(
+            "it does not verify under the keys given: {report:?}"
+        ));
+    }
+    Ok((meta, chain))
+}
+
+/// The seq below which a checkpoint of a tenant's chain is not the store's to sign: one before
+/// `v2_from_seq` of an imported chain (its imported section was signed by the source, and its
+/// head is covered by the chain's first version 2 checkpoint), 0 otherwise. The newest
+/// checkpoint the chain engine reads is never below it, so neither the bound of an append nor
+/// the signer's targets reach into the imported section.
+pub(crate) fn signed_floor(meta: ChainMeta) -> u64 {
+    if meta.is_imported() {
+        meta.v2_from_seq - 1
+    } else {
+        0
+    }
+}
+
+/// A checkpoint of the head is refused while the head is in the imported section of the
+/// tenant chain `chain` (named with its stored form): that section's checkpoints are the
+/// source's, and the store signs from the tenant's first record of its own on.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`].
+pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), AuditError> {
+    match chain.tenant() {
+        Some(tenant) if chain.meta().is_imported() && head < chain.meta().v2_from_seq => Err(
+            not_served(tenant, "a checkpoint of the head of an imported section"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// A prune whose boundary is below `v2_from_seq` of the imported tenant chain `chain` (named
+/// with its stored form) is refused: its anchor would be in the imported section, which the
+/// store signs nothing of. The chain is pruned through its first version 2 checkpoint or
+/// later, which takes the imported rows with it.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`].
+pub(crate) fn refuse_imported_boundary(chain: &ChainRef, through: u64) -> Result<(), AuditError> {
+    match chain.tenant() {
+        Some(tenant) if chain.meta().is_imported() && through < chain.meta().v2_from_seq => {
+            Err(not_served(tenant, "a prune through the imported section"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The issuance record of each lease of `wanted` among `entries` (the issuance rows of one

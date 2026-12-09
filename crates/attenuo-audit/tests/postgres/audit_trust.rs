@@ -1062,8 +1062,8 @@ fn the_reader_version_is_a_short_decimal_integer() {
     set("999999999").unwrap();
 }
 
-/// A guard function of schema 18 that is not the one the migration made is refused at open,
-/// each of the three: its body replaced (here by one that passes every row), made `SECURITY
+/// A guard function of schema 18 or 19 that is not the one the migration made is refused at
+/// open, each of the eight: its body replaced (here by one that passes every row), made `SECURITY
 /// DEFINER` (its owner check would then be true for every role) with its body kept, its
 /// `search_path` removed, or a second function of the same name added. Put back as it was,
 /// the schema opens again.
@@ -1084,6 +1084,11 @@ fn a_replaced_guard_function_is_refused_at_open() {
         "audit_meta_guard",
         "audit_format_guard",
         "tenant_names_guard",
+        "chain_meta_insert_guard",
+        "tenant_audit_head_start",
+        "tenant_audit_chain_check",
+        "tenant_checkpoint_insert_guard",
+        "tenant_audit_anchor_insert_guard",
     ] {
         let made = schema
             .admin

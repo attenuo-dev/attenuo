@@ -41,14 +41,14 @@ use super::schema::{
     create_record_id_index, ANCHOR_SCHEMA, AUDIT_SCHEMA, CHECKPOINT_SCHEMA, LEASE_SCHEMA,
     META_SCHEMA,
 };
-use super::tenant_chain::{TENANT_CHAIN_SCHEMA, TENANT_PRUNE_SCHEMA};
+use super::tenant_chain::{IMPORTED_CHAIN_SCHEMA, TENANT_CHAIN_SCHEMA, TENANT_PRUNE_SCHEMA};
 use super::tenant_export_cursor::TENANT_EXPORT_CURSOR_SCHEMA;
 use crate::error::AuditError;
 use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -217,6 +217,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       was served under, and whether it is retired), whose rows are never \
                       deleted or renamed, empty; no row is rewritten",
         apply: v18_tenancy_gate,
+    },
+    Migration {
+        version: 19,
+        description: "imported chains in the tenant tables (ADR-0039 section 6, point 15): \
+                      `chain_meta` is made again with `base_seq` (integer, not null, default \
+                      0) and checks that allow a chain imported from a single-tenant store \
+                      (genesis version 1, the global genesis, `v2_from_seq` past `base_seq`) \
+                      beside a chain started here (version 2 from seq 1), its rows copied as \
+                      they are; the guards of `tenant_audit`, `tenant_checkpoints` and \
+                      `tenant_audit_anchors` that name it are made again for both forms; no \
+                      other row is read or written",
+        apply: v19_imported_chains,
     },
 ];
 
@@ -868,6 +880,15 @@ fn v18_tenancy_gate(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 19: imported chains ([`IMPORTED_CHAIN_SCHEMA`]; the tenancy design, section
+/// 4.1). SQLite cannot drop a column check, so `chain_meta` is made again and its rows (one per
+/// tenant chain, every one of them version 2 from seq 1) copied with `base_seq` 0; no other
+/// table is rebuilt and no row of a chain is read or written.
+fn v19_imported_chains(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(IMPORTED_CHAIN_SCHEMA)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -914,23 +935,120 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
+/// The SQL of [`undo_imported_chains_sql`]: `chain_meta` and its guards as migrations 14, 15
+/// and 18 left them.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_imported_chains {
+    () => {
+        "DROP TRIGGER tenant_audit_chain; DROP TRIGGER tenant_checkpoints_insert; \
+         DROP TRIGGER tenant_audit_anchors_insert; DROP TRIGGER chain_meta_no_change; \
+         DROP TRIGGER chain_meta_no_delete; DROP TRIGGER chain_meta_once;
+         CREATE TABLE chain_meta_v18 (
+             tenant          TEXT    NOT NULL PRIMARY KEY
+                             CHECK (length(tenant) BETWEEN 1 AND 40 AND tenant <> 'default'
+                                    AND tenant NOT GLOB '*[^a-z0-9-]*'),
+             genesis_version INTEGER NOT NULL CHECK (genesis_version = 2),
+             v2_from_seq     INTEGER NOT NULL CHECK (v2_from_seq = 1),
+             genesis_hash    TEXT    NOT NULL CHECK (length(genesis_hash) = 64)
+         ) WITHOUT ROWID;
+         INSERT INTO chain_meta_v18 SELECT tenant, genesis_version, v2_from_seq, genesis_hash
+             FROM chain_meta;
+         DROP TABLE chain_meta;
+         ALTER TABLE chain_meta_v18 RENAME TO chain_meta;
+         CREATE TRIGGER chain_meta_no_change BEFORE UPDATE ON chain_meta BEGIN
+             SELECT RAISE(ABORT, 'attenuo: chain_meta rows are never changed');
+         END;
+         CREATE TRIGGER chain_meta_no_delete BEFORE DELETE ON chain_meta BEGIN
+             SELECT RAISE(ABORT, 'attenuo: chain_meta rows are never deleted');
+         END;
+         CREATE TRIGGER chain_meta_once BEFORE INSERT ON chain_meta
+         WHEN EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant)
+         BEGIN
+             SELECT RAISE(ABORT, 'attenuo: a tenant''s chain_meta row is written once and never replaced')
+                 WHERE NOT EXISTS (SELECT 1 FROM chain_meta m
+                                   WHERE m.tenant = NEW.tenant
+                                     AND m.genesis_version IS NEW.genesis_version
+                                     AND m.v2_from_seq IS NEW.v2_from_seq
+                                     AND m.genesis_hash IS NEW.genesis_hash);
+             SELECT RAISE(IGNORE);
+         END;
+         CREATE TRIGGER tenant_audit_chain BEFORE INSERT ON tenant_audit BEGIN
+             SELECT RAISE(ABORT, 'attenuo: a tenant chain row needs its chain_meta row')
+                 WHERE NOT EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant);
+             SELECT RAISE(ABORT, 'attenuo: a tenant chain row is not the next seq of its tenant')
+                 WHERE NEW.seq IS NOT (SELECT COALESCE(MAX(a.seq), 0) + 1 FROM tenant_audit a
+                                       WHERE a.tenant = NEW.tenant);
+             SELECT RAISE(ABORT, 'attenuo: a tenant chain row does not link to the row before it')
+                 WHERE NEW.prev_hash IS NOT (CASE WHEN NEW.seq = 1
+                     THEN (SELECT m.genesis_hash FROM chain_meta m WHERE m.tenant = NEW.tenant)
+                     ELSE (SELECT a.entry_hash FROM tenant_audit a
+                           WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq - 1) END);
+             SELECT RAISE(ABORT, 'attenuo: a tenant chain row names another tenant in its record')
+                 WHERE NOT json_valid(NEW.record_json)
+                    OR json_extract(NEW.record_json, '$.tenant') IS NOT NEW.tenant;
+         END;
+         CREATE TRIGGER tenant_checkpoints_insert BEFORE INSERT ON tenant_checkpoints BEGIN
+             SELECT RAISE(ABORT, 'attenuo: a tenant checkpoint names another hash than the row there')
+                 WHERE NEW.head_hash IS NOT (CASE
+                     WHEN NEW.seq = 0 AND NOT EXISTS (SELECT 1 FROM tenant_audit a
+                                                      WHERE a.tenant = NEW.tenant)
+                     THEN (SELECT m.genesis_hash FROM chain_meta m WHERE m.tenant = NEW.tenant)
+                     ELSE (SELECT a.entry_hash FROM tenant_audit a
+                           WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq) END);
+         END;
+         CREATE TRIGGER tenant_audit_anchors_insert BEFORE INSERT ON tenant_audit_anchors BEGIN
+             SELECT RAISE(ABORT, 'attenuo: an anchor is stored as deleting and not shipped')
+                 WHERE NEW.state IS NOT 'deleting' OR NEW.shipped_at IS NOT NULL;
+             SELECT RAISE(ABORT, 'attenuo: an anchor''s prune record is its tenant''s head')
+                 WHERE NOT EXISTS (SELECT 1 FROM tenant_audit a
+                                   WHERE a.tenant = NEW.tenant AND a.seq = NEW.prune_seq
+                                     AND a.entry_hash = NEW.prune_entry_hash)
+                    OR NEW.prune_seq IS NOT (SELECT MAX(a.seq) FROM tenant_audit a
+                                             WHERE a.tenant = NEW.tenant);
+             SELECT RAISE(ABORT, 'attenuo: an anchor''s boundary is past the newest anchor and below its prune record, and names the newest anchor as the previous one')
+                 WHERE NEW.through_seq >= NEW.prune_seq
+                    OR NEW.through_seq <= COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n
+                                                    WHERE n.tenant = NEW.tenant), 0)
+                    OR NEW.previous_through_seq IS NOT (SELECT MAX(n.through_seq)
+                                                        FROM tenant_audit_anchors n
+                                                        WHERE n.tenant = NEW.tenant);
+             SELECT RAISE(ABORT, 'attenuo: an anchor''s boundary is a row with a checkpoint, of its hash')
+                 WHERE NEW.through_hash IS NOT (SELECT a.entry_hash FROM tenant_audit a
+                                                WHERE a.tenant = NEW.tenant AND a.seq = NEW.through_seq)
+                    OR NEW.through_hash IS NOT (SELECT c.head_hash FROM tenant_checkpoints c
+                                                WHERE c.tenant = NEW.tenant AND c.seq = NEW.through_seq);
+         END; "
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 18, before
+/// migration 19 (`chain_meta` made again without `base_seq`, with the checks and guards of
+/// migrations 14, 15 and 18), so that a test can make a file of version 18 from a new one. It
+/// fails on a file that holds an imported chain. The other `undo_` SQL of this module, which go
+/// back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_imported_chains_sql() -> &'static str {
+    undo_imported_chains!()
+}
+
 /// The SQL of [`undo_tenancy_gate_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_tenancy_gate {
     () => {
-        "DROP TABLE tenant_names; DROP TRIGGER audit_meta_markers_insert; \
+        concat!(undo_imported_chains!(), "DROP TABLE tenant_names; DROP TRIGGER audit_meta_markers_insert; \
          DROP TRIGGER audit_meta_markers_update; DROP TRIGGER audit_meta_markers_delete; \
          DROP TRIGGER audit_meta_rowid_insert; DROP TRIGGER audit_meta_rowid_update; \
          DROP TRIGGER audit_meta_rowid_positive; DROP TRIGGER chain_meta_once; DROP TRIGGER tenant_audit_entry_hash_once; \
          DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_anchors_prune_once; \
          DROP TRIGGER audit_format_gate; DROP TRIGGER tenant_audit_format_gate; \
-         DELETE FROM audit_meta WHERE key = 'min_reader_version'; "
+         DELETE FROM audit_meta WHERE key = 'min_reader_version'; ")
     };
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 17, before
-/// migration 18 (`tenant_names` and the triggers of `audit_meta` dropped, and its
-/// `min_reader_version` deleted), so that a test can make a file of version 17 from a new
+/// migration 18 (after [`undo_imported_chains_sql`]: `tenant_names` and the triggers of
+/// `audit_meta` dropped, and its `min_reader_version` deleted), so that a test can make a file of version 17 from a new
 /// one. The other `undo_` SQL of this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -1951,7 +2069,7 @@ mod tests {
             )
         };
         conn.execute_batch(&format!(
-            "INSERT INTO chain_meta VALUES ('acme', 2, 1, '{g}');
+            "INSERT INTO chain_meta VALUES ('acme', 2, 1, '{g}', 0);
              {}; {}; {};
              INSERT INTO tenant_checkpoints VALUES ('acme', 1, '{}', 't', 'k', 'first');
              INSERT INTO tenant_checkpoints VALUES ('acme', 2, '{}', 't', 'k', 'first');
@@ -1974,14 +2092,14 @@ mod tests {
         refused(
             &conn,
             &format!(
-                "INSERT OR REPLACE INTO chain_meta VALUES ('acme', 2, 1, '{}')",
+                "INSERT OR REPLACE INTO chain_meta VALUES ('acme', 2, 1, '{}', 0)",
                 h(9)
             ),
             "written once and never replaced",
         );
         for verb in ["INSERT OR REPLACE", "INSERT OR IGNORE"] {
             conn.execute_batch(&format!(
-                "{verb} INTO chain_meta VALUES ('acme', 2, 1, '{g}')"
+                "{verb} INTO chain_meta VALUES ('acme', 2, 1, '{g}', 0)"
             ))
             .unwrap();
         }
@@ -2049,7 +2167,7 @@ mod tests {
         };
         let g = "0".repeat(64);
         conn.execute_batch(&format!(
-            "INSERT INTO chain_meta VALUES ('acme', 2, 1, '{g}')"
+            "INSERT INTO chain_meta VALUES ('acme', 2, 1, '{g}', 0)"
         ))
         .unwrap();
         for member in [r#""tenancy":{"step":"platform_start"}"#, r#""access":{}"#] {

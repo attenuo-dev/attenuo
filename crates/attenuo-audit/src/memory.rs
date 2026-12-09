@@ -324,6 +324,29 @@ impl AuditChainsIn for MemoryAudit {
         self.keys.require_own();
     }
 
+    /// Every chain the memory log holds is one it started: native once written, `None`
+    /// before.
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<crate::ChainMeta>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(self
+            .tenants
+            .lock()?
+            .contains_key(tenant)
+            .then_some(crate::ChainMeta::NATIVE))
+    }
+
+    /// The memory log keeps no signed log, so it holds no imported chain: refused, nothing
+    /// written.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        _import: &crate::ChainImport,
+        _keys: &CheckpointKeys,
+    ) -> Result<crate::ChainMeta, AuditError> {
+        tenant_chain(tenant)?;
+        Err(crate::chains::not_served(tenant, "the import of a chain"))
+    }
+
     /// The tenant's own list, filtered in the process. It is never pruned, so there is no
     /// anchor to clamp to.
     fn chain_entries_matching(
@@ -344,7 +367,7 @@ impl AuditChainsIn for MemoryAudit {
             entries.reverse();
         }
         entries.truncate(limit);
-        own_entries(tenant, entries)
+        own_entries(&ChainRef::of(tenant), entries)
     }
 
     fn chain_entry_by_record_id(
@@ -358,7 +381,7 @@ impl AuditChainsIn for MemoryAudit {
             .filter(|e| e.record.id.to_string() == id)
             .take(1)
             .collect();
-        Ok(own_entries(tenant, found)?.pop())
+        Ok(own_entries(&ChainRef::of(tenant), found)?.pop())
     }
 
     fn chain_first_entry_after(
@@ -380,7 +403,7 @@ impl AuditChainsIn for MemoryAudit {
             })
             .take(1)
             .collect();
-        Ok(own_entries(tenant, found)?.pop())
+        Ok(own_entries(&ChainRef::of(tenant), found)?.pop())
     }
 
     fn chain_issuance_records(
@@ -397,7 +420,10 @@ impl AuditChainsIn for MemoryAudit {
                     && matches!(e.record.kind, RecordKind::RootToken | RecordKind::Exchange)
             })
             .collect();
-        Ok(issuance_of(own_entries(tenant, rows)?, leases))
+        Ok(issuance_of(
+            own_entries(&ChainRef::of(tenant), rows)?,
+            leases,
+        ))
     }
 }
 

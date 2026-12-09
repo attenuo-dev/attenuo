@@ -247,6 +247,11 @@ macro_rules! with_cases {
             chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];
             chains_a_tenants_reads_never_yield_another_chains_row => cases::chains::a_tenants_reads_never_yield_another_chains_row, [];
             chains_a_tenants_reads_start_at_its_anchor => cases::chains::a_tenants_reads_start_at_its_anchor, [SignedLog];
+            // A tenant's chain imported from a single-tenant store.
+            imported_chains_the_form_of_a_chain_is_answered => cases::imported_chains::the_form_of_a_chain_is_answered, [];
+            imported_chains_an_imported_chain_goes_on_as_the_tenants => cases::imported_chains::an_imported_chain_goes_on_as_the_tenants, [SignedLog];
+            imported_chains_an_unpruned_import_starts_at_the_genesis => cases::imported_chains::an_unpruned_import_starts_at_the_genesis, [SignedLog];
+            imported_chains_an_import_that_is_not_as_stored_is_refused => cases::imported_chains::an_import_that_is_not_as_stored_is_refused, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).

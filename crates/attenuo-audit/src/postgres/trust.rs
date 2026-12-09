@@ -223,7 +223,7 @@ impl Trust {
     /// per chain).
     pub(super) fn tenant_checkpoint(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
-            && crate::checkpoint::version_problem(chain, cp.tenant.as_deref()).is_none()
+            && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
             && !self
                 .keys
                 .lock()
@@ -241,7 +241,7 @@ impl Trust {
     /// the reference signed by the same key passes would call a healthy chain rolled back.
     fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
-            && crate::checkpoint::version_problem(chain, cp.tenant.as_deref()).is_none()
+            && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -935,15 +935,19 @@ pub(super) fn rows_for_verify(tx: &mut Tx<'_>) -> Result<VerifyRows, AuditError>
 }
 
 /// A checkpoint row of the chain of a tenant (`tenant_checkpoints`): a version 2 checkpoint of
-/// that tenant, as the row's `tenant` column says.
+/// that tenant, as the row's `tenant` column says, or a version 1 checkpoint of the imported
+/// section of an imported chain ([`ChainRef::tenant_at`]). A chain named without its stored
+/// form reads every row as version 2: a row of an imported section then fails its signature
+/// check, which leaves it unsigned to the read, never trusted.
 fn tenant_checkpoint_of(chain: &ChainRef, row: &Row) -> Result<Checkpoint, AuditError> {
+    let seq = seq_of(get(row, 0)?)?;
     Ok(Checkpoint {
-        seq: seq_of(get(row, 0)?)?,
+        seq,
         head_hash: get(row, 1)?,
         at: get(row, 2)?,
         kid: get(row, 3)?,
         signature: get(row, 4)?,
-        tenant: chain.tenant().map(|t| t.as_str().to_string()),
+        tenant: chain.tenant_at(seq).map(|t| t.as_str().to_string()),
     })
 }
 
@@ -1270,10 +1274,14 @@ pub(super) fn tenant_insert_checkpoint(
 }
 
 /// An anchor row of the chain of a tenant (`tenant_audit_anchors`): a version 2 anchor of that
-/// tenant, as the row's `tenant` column says (multi-tenancy plan PR 5, part 5c).
+/// tenant, as the row's `tenant` column says (multi-tenancy plan PR 5, part 5c), or a version 1
+/// anchor of the imported section of an imported chain, by its `through_seq`
+/// ([`tenant_checkpoint_of`] says how a chain named without its form reads it).
 fn tenant_anchor_of(chain: &ChainRef, row: &Row) -> Result<StoredAnchor, AuditError> {
     let mut a = anchor_of(row)?;
-    a.anchor.tenant = chain.tenant().map(|t| t.as_str().to_string());
+    a.anchor.tenant = chain
+        .tenant_at(a.anchor.through_seq)
+        .map(|t| t.as_str().to_string());
     Ok(a)
 }
 
@@ -1283,7 +1291,8 @@ impl Trust {
     /// ceiling: as [`Trust::tenant_checkpoint`], a key's ceiling is a seq of the default chain.
     pub(super) fn tenant_anchor(&self, chain: &ChainRef, a: &Anchor) -> bool {
         chain.tenant().is_some()
-            && crate::checkpoint::version_problem(chain, a.tenant.as_deref()).is_none()
+            && crate::checkpoint::version_problem(chain, a.through_seq, a.tenant.as_deref())
+                .is_none()
             && !self
                 .keys
                 .lock()
@@ -1666,6 +1675,80 @@ pub(super) fn tenant_insert_anchor(
         ],
     )?;
     Ok(())
+}
+
+/// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
+/// or an anchor. An import is refused for a tenant that does.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_chain_in_use(tx: &mut Tx<'_>, t: &str) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = $1)",
+            &[&t],
+        )?,
+        0,
+    )
+}
+
+/// An imported anchor of the tenant chain `chain`, stored as it was held at its source: its
+/// state and its shipped time kept. The trigger lets only an anchor of the imported section,
+/// written before any row, take this path.
+///
+/// # Errors
+///
+/// A store fault; the trigger's refusal.
+pub(super) fn tenant_import_anchor(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    s: &StoredAnchor,
+) -> Result<(), AuditError> {
+    let t = tenant_of(chain)?;
+    let a = &s.anchor;
+    let through = big(a.through_seq, "seq")?;
+    let prune = big(a.prune_seq, "seq")?;
+    let previous = a.previous_through_seq.map(|p| big(p, "seq")).transpose()?;
+    tx.execute(
+        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+         shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        &[
+            &t,
+            &through,
+            &a.through_hash,
+            &prune,
+            &a.prune_entry_hash,
+            &previous,
+            &a.archive_sha256,
+            &a.at,
+            &a.kid,
+            &a.signature,
+            &s.state.as_str(),
+            &s.shipped_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The number of checkpoints and of anchors the tenant `t` holds: an import reads them back
+/// before it commits.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_import_counts(tx: &mut Tx<'_>, t: &str) -> Result<(i64, i64), AuditError> {
+    let r = tx.query_one(
+        "SELECT (SELECT count(*) FROM tenant_checkpoints WHERE tenant = $1), \
+                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1)",
+        &[&t],
+    )?;
+    Ok((get(&r, 0)?, get(&r, 1)?))
 }
 
 /// The end of a prune's deletes on the tenant chain `chain` under the anchor through `b`: its
