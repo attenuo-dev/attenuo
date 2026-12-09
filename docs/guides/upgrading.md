@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 17 |
+| 0.3.0 | prepared on `main`, not tagged yet | 17 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -79,11 +79,21 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 | **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
 | **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
 
-## Upgrading from 0.2.1 to the next release
+## Upgrading from 0.3.0 to the next release
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
-### Every BREAKING change since 0.2.1
+### Every BREAKING change since 0.3.0
+
+None yet.
+
+## Upgrading from 0.2.1 to 0.3.0
+
+The CHANGELOG's 0.3.0 section is the full record, and the [0.3.0 release notes](../release/0.3.0.md#upgrade-from-021) have the steps. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` checks this list against that section too.
+
+**The database goes from schema 5 to schema 17.** 0.2.1 wrote schema 5. The first start of 0.3.0 on the file migrates it one step at a time, 6 to 17, each step in its own transaction, before the server listens ([How the database is upgraded](#how-the-database-is-upgraded)). No step rewrites an audit row. **Back up the database and the issuer key first**, with the server stopped: once 0.3.0 has migrated the file, 0.2.1 refuses it, and the backup is the only way back ([Downgrade](#downgrade)). 0.2.1 had no Postgres store, so an upgrade from 0.2.1 is always on SQLite; the Postgres notes in the list below are for deployments that ran a build of `main` between the two releases.
+
+### Every BREAKING change in 0.3.0
 
 For operators, in the order of an upgrade:
 
