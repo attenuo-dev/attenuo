@@ -1533,7 +1533,9 @@ pub async fn run(
     }
     // The notifiers and export sinks of the tenants other than the default, by the same
     // deadline.
-    for workers in state.tenants().all_workers() {
+    // A reconcile still running (a reload's, in a request the drain gave up on) starts
+    // nothing from here on.
+    for workers in state.tenants().close_workers() {
         stopping.push(tokio::task::spawn_blocking(move || {
             workers.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
         }));

@@ -2585,6 +2585,11 @@ impl NotifyCounters {
         self.outbox_rows.store(rows, Ordering::Relaxed);
     }
 
+    /// The open outbox rows gauge now.
+    pub fn outbox_rows_now(&self) -> u64 {
+        self.outbox_rows.load(Ordering::Relaxed)
+    }
+
     /// One notice stored in the outbox.
     pub fn outbox_opened(&self) {
         self.outbox_rows.fetch_add(1, Ordering::Relaxed);

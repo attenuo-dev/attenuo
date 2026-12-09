@@ -32,8 +32,10 @@
 //! **A part that cannot start.** A notifier whose start fails is held
 //! ([`ApprovalNotifier::held`]): it runs no thread and sends nothing, but every notice of the
 //! tenant is still stored in the outbox, and its status is degraded. It is started again at
-//! each reconcile and every [`RETRY_HELD_EVERY`] ([`retry_held_ticks`]); the notifier started
-//! then sends what was stored, oldest first.
+//! each reconcile and by a timer ([`retry_held_ticks`]), which tries the held tenants alone,
+//! each after a wait that grows from [`RETRY_HELD_EVERY`] to [`RETRY_HELD_MAX`]; the notifier
+//! started then sends what was stored, oldest first, and its sweeps send what is stored later
+//! where no queue holds it. Nothing starts once the shutdown took the workers.
 //!
 //! **What a stop keeps.** A stop is at once and waits for nothing: what the queue holds is not
 //! delivered, and a request already in flight ends by its own timeout. Every notice stays open
@@ -93,8 +95,28 @@ impl<T: Holds> Part<T> {
     }
 }
 
-/// How often the notifiers that could not start are tried again ([`retry_held`]).
+/// How often the timer of [`retry_held`] looks for held notifiers, and the first wait before
+/// a held tenant's notifiers are tried again after a try that failed.
 pub(crate) const RETRY_HELD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The longest wait between two tries of a tenant's held notifiers: the wait doubles from
+/// [`RETRY_HELD_EVERY`] up to it.
+pub(crate) const RETRY_HELD_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The wait after the `tries`-th try in a row that left a notifier of the tenant held.
+fn held_wait(tries: u32) -> std::time::Duration {
+    RETRY_HELD_EVERY
+        .saturating_mul(1u32 << tries.saturating_sub(1).min(16))
+        .min(RETRY_HELD_MAX)
+}
+
+/// When a tenant's held notifiers are tried again by [`retry_held`]: the tries in a row that
+/// left one held, and when the next is due.
+#[derive(Debug, Clone, Copy)]
+struct HeldRetry {
+    tries: u32,
+    next: std::time::Instant,
+}
 
 impl<T> Clone for Part<T> {
     fn clone(&self) -> Self {
@@ -114,6 +136,8 @@ pub(crate) struct TenantWorkers {
     export: Option<Part<AuditExport>>,
     /// The tenant's handle on the log the export sinks follow.
     log: Arc<dyn attenuo_audit::TenantAuditStore>,
+    /// When a notifier is held: when [`retry_held`] tries it again.
+    held_retry: Option<HeldRetry>,
 }
 
 impl std::fmt::Debug for TenantWorkers {
@@ -312,10 +336,39 @@ fn wanted(spec: &TenantSpec) -> Wanted {
 /// registry's lock is never held while it reads, builds or starts: a request reading a
 /// tenant's workers meanwhile gets the ones in force until then.
 pub(crate) fn reconcile(state: &AppState, others: &crate::tenancy::Tenants) {
+    reconcile_in(state, others, None);
+}
+
+/// [`reconcile`] of the tenants `only` names, alone ([`crate::tenancy::reconcile_some`]).
+pub(crate) fn reconcile_only(
+    state: &AppState,
+    others: &crate::tenancy::Tenants,
+    only: &std::collections::BTreeSet<String>,
+) {
+    reconcile_in(state, others, Some(only));
+}
+
+/// [`reconcile`], of the tenants `only` names when set: no other tenant's files are read and
+/// no other tenant's workers change. Nothing starts once the server's shutdown has begun
+/// ([`crate::tenant::TenantRegistry::close_workers`]): the new map is put in place only
+/// while the registry is open, checked under the same lock as the swap, and what this
+/// reconcile started is stopped otherwise.
+fn reconcile_in(
+    state: &AppState,
+    others: &crate::tenancy::Tenants,
+    only: Option<&std::collections::BTreeSet<String>>,
+) {
     let Some(tenancy) = state.tenancy() else {
         return;
     };
-    let mut map = state.tenants().workers_lock().clone();
+    let picked = |name: &str| only.is_none_or(|o| o.contains(name));
+    let mut map = {
+        let current = state.tenants().workers_lock();
+        if state.tenants().workers_closed() {
+            return;
+        }
+        current.clone()
+    };
     #[cfg(test)]
     if let Some(hook) = WHILE_BUILDING.with(|h| h.borrow_mut().take()) {
         hook();
@@ -324,7 +377,7 @@ pub(crate) fn reconcile(state: &AppState, others: &crate::tenancy::Tenants) {
     // their rows kept.
     let ended: Vec<String> = map
         .keys()
-        .filter(|n| !crate::tenancy::serves(others, n))
+        .filter(|n| picked(n) && !crate::tenancy::serves(others, n))
         .cloned()
         .collect();
     let mut stop = Vec::new();
@@ -340,10 +393,16 @@ pub(crate) fn reconcile(state: &AppState, others: &crate::tenancy::Tenants) {
             );
         }
     }
+    let before = map.clone();
     for (name, entry) in &others.entries {
+        if !picked(name) {
+            continue;
+        }
         let Some(spec) = entry.spec.as_ref().filter(|s| s.enabled) else {
             continue;
         };
+        #[cfg(test)]
+        READ_FOR.with(|r| r.borrow_mut().push(name.clone()));
         let current = map.get(name).cloned();
         let f = &spec.file;
         let names_any =
@@ -377,14 +436,40 @@ pub(crate) fn reconcile(state: &AppState, others: &crate::tenancy::Tenants) {
             }
         }
     }
-    *state.tenants().workers_lock() = map;
+    {
+        let mut current = state.tenants().workers_lock();
+        if state.tenants().workers_closed() {
+            // The shutdown began while this built: it stops what it read, and nothing this
+            // reconcile started is put in place.
+            drop(current);
+            for (name, w) in &map {
+                if !before.get(name).is_some_and(|b| Arc::ptr_eq(b, w)) {
+                    w.stop_now();
+                }
+            }
+            tracing::info!(
+                "the server is stopping: the tenants' notifiers and export sinks are not changed"
+            );
+            return;
+        }
+        *current = map;
+    }
     for w in stop {
         w.stop_now();
     }
     // The checkpoint sink's lanes of the tenants no longer served stop too.
-    if let Some(sink) = &state.checkpoint_sink {
-        sink.retire_lanes_except(|n| crate::tenancy::serves(others, n));
+    if only.is_none() {
+        if let Some(sink) = &state.checkpoint_sink {
+            sink.retire_lanes_except(|n| crate::tenancy::serves(others, n));
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the tenants whose files a reconcile on this thread read, in order.
+    pub(crate) static READ_FOR: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -407,15 +492,25 @@ pub(crate) fn any_held(state: &AppState) -> bool {
         .any(|w| w.has_held())
 }
 
-/// Try again to start the notifiers that could not start: a reconcile
-/// ([`crate::tenancy::forget_unserved`], which applies the tenants in force again, a change
-/// of nothing else), when any is held. `true` when it ran. Blocking. The server calls it
-/// every [`RETRY_HELD_EVERY`].
+/// Try again to start the notifiers that could not start, of the tenants whose wait is over
+/// (it doubles from [`RETRY_HELD_EVERY`] after each try that leaves one held, up to
+/// [`RETRY_HELD_MAX`]): a reconcile of those tenants alone, under the lock of
+/// [`crate::tenancy::forget_unserved`], so it runs one at a time with the others and reads no
+/// other tenant's files. `true` when it ran. Blocking. The server calls it every
+/// [`RETRY_HELD_EVERY`].
 pub(crate) fn retry_held(state: &AppState) -> bool {
-    if !any_held(state) {
+    let now = std::time::Instant::now();
+    let due: std::collections::BTreeSet<String> = state
+        .tenants()
+        .workers_lock()
+        .iter()
+        .filter(|(_, w)| w.held_retry.is_some_and(|r| now >= r.next))
+        .map(|(n, _)| n.clone())
+        .collect();
+    if due.is_empty() {
         return false;
     }
-    crate::tenancy::forget_unserved(state);
+    crate::tenancy::reconcile_some(state, &due);
     true
 }
 
@@ -425,14 +520,28 @@ pub(crate) async fn retry_held_ticks(
     state: Arc<AppState>,
     stop: impl std::future::Future<Output = ()>,
 ) {
+    retry_held_every(state, RETRY_HELD_EVERY, stop).await;
+}
+
+/// [`retry_held_ticks`] every `every`.
+async fn retry_held_every(
+    state: Arc<AppState>,
+    every: std::time::Duration,
+    stop: impl std::future::Future<Output = ()>,
+) {
     tokio::pin!(stop);
     loop {
         tokio::select! {
             () = &mut stop => return,
-            () = tokio::time::sleep(RETRY_HELD_EVERY) => {}
+            () = tokio::time::sleep(every) => {}
         }
         if any_held(&state) {
             state.blocking(retry_held).await;
+        }
+        // The lanes of the checkpoint sink whose thread does not run are tried here too,
+        // never by a status read.
+        if let Some(sink) = &state.checkpoint_sink {
+            sink.retry_lanes();
         }
     }
 }
@@ -638,12 +747,32 @@ fn next_workers(
     if approval.is_none() && lease.is_none() {
         state.metrics.forget_tenant_workers(&name, true, false);
     }
-    Some(TenantWorkers {
+    let mut w = TenantWorkers {
         approval,
         lease,
         export,
         log,
-    })
+        held_retry: None,
+    };
+    if w.has_held() {
+        // The first held is tried at the next tick; each try that leaves one held waits
+        // longer before the next.
+        let now = std::time::Instant::now();
+        w.held_retry = Some(match current.and_then(|c| c.held_retry) {
+            Some(r) => {
+                let tries = r.tries.saturating_add(1);
+                HeldRetry {
+                    tries,
+                    next: crate::sink::instant_after(now, held_wait(tries)),
+                }
+            }
+            None => HeldRetry {
+                tries: 0,
+                next: now,
+            },
+        });
+    }
+    Some(w)
 }
 
 /// What a tenant's notifier starts with besides its section: its secret from `secret_path`
@@ -661,6 +790,23 @@ fn tenant_notifier(
         secret: notify_secret(section, path)?,
         egress: tenancy.egress().clone(),
     })
+}
+
+/// Tests: the ticks of [`retry_held_ticks`] every `every`.
+#[cfg(test)]
+pub(crate) async fn retry_held_ticks_every(
+    state: Arc<AppState>,
+    every: std::time::Duration,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    retry_held_every(state, every, stop).await;
+}
+
+/// Tests: the tries in a row that left a notifier of the tenant held, and when the next is
+/// due; `None` when none is held.
+#[cfg(test)]
+pub(crate) fn held_tries(w: &TenantWorkers) -> Option<(u32, std::time::Instant)> {
+    w.held_retry.map(|r| (r.tries, r.next))
 }
 
 /// Tests: the tenant `id`'s workers in force.

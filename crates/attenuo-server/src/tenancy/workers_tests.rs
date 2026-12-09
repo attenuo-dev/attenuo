@@ -768,6 +768,139 @@ async fn a_tenant_notifier_that_could_not_start_stores_its_notices_for_a_later_s
     assert!(!held.status().last_error.unwrap().contains("alpha"));
 }
 
+/// A notice the held notifier stores after the notifier that replaced it read the outbox (a
+/// request that took the held one just before the swap) is delivered by the new one's next
+/// sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notice_a_held_notifier_stores_after_the_start_is_delivered_by_a_sweep() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let held = alpha.approval_notifier.clone().expect("a held notifier");
+    assert!(held.is_held());
+    let (root, _) = mint_root(&state, &alpha);
+    let first = ask(&app, "alpha", &root).await;
+    // The notifier started on this thread sweeps every 20 ms.
+    crate::notify::TEST_SWEEP_EVERY.with(|d| d.set(Some(Duration::from_millis(20))));
+    assert!(crate::tenancy::workers::retry_held(&state));
+    crate::notify::TEST_SWEEP_EVERY.with(|d| d.set(None));
+    until("the first notice", || hook.count() >= 1).await;
+    let mut late = attenuo_audit::ApprovalStore::approval(&*outbox_of(&state, "alpha"), &first)
+        .unwrap()
+        .expect("the approval");
+    late.id = format!("{}-late", late.id);
+    held.handle().pending(&late);
+    until("the late notice", || hook.count() >= 2).await;
+    assert_eq!(approval_ids(&hook), [first, late.id]);
+    until("its rows closed", || open_notices(&state, "alpha") == 0).await;
+}
+
+/// A retry of the held notifiers reads the files of the held tenants only, and a try that
+/// leaves one held puts the next one off, longer each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_of_held_notifiers_reads_the_held_tenants_alone_and_waits_longer_each_time() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    tenant_notify(&f, "beta", Some(&hook.url), None);
+    // alpha's start fails (alpha is started first); beta's runs.
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let (_app, state) = f.server();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let beta = TenantId::parse("beta").unwrap();
+    let beta_before = crate::tenancy::workers::of(&state, &beta).unwrap();
+    let tries = |state: &AppState| {
+        crate::tenancy::workers::held_tries(&crate::tenancy::workers::of(state, &alpha).unwrap())
+    };
+    assert_eq!(tries(&state).map(|t| t.0), Some(0));
+    let read = || crate::tenancy::workers::READ_FOR.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    read();
+    // A try that fails again: alpha's files only, and the next try put off.
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let at = Instant::now();
+    assert!(crate::tenancy::workers::retry_held(&state));
+    assert_eq!(read(), ["alpha"]);
+    let (n, next) = tries(&state).expect("still held");
+    assert_eq!(n, 1);
+    assert!(next >= at + crate::tenancy::workers::RETRY_HELD_EVERY);
+    assert!(
+        !crate::tenancy::workers::retry_held(&state),
+        "not before its wait"
+    );
+    assert!(read().is_empty());
+    assert!(Arc::ptr_eq(
+        &beta_before,
+        &crate::tenancy::workers::of(&state, &beta).unwrap()
+    ));
+}
+
+/// The timer of the retries starts a held notifier once its wait is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_retry_timer_starts_a_held_notifier() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let (_app, state) = f.server();
+    assert!(crate::tenancy::workers::any_held(&state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let ticks = tokio::spawn(crate::tenancy::workers::retry_held_ticks_every(
+        Arc::clone(&state),
+        Duration::from_millis(20),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    until("the held notifier started", || {
+        !crate::tenancy::workers::any_held(&state)
+    })
+    .await;
+    stop_tx.send(()).unwrap();
+    ticks.await.unwrap();
+}
+
+/// A reconcile still building when the shutdown takes the workers puts nothing in place, and
+/// stops what it started; one that begins after it starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconcile_after_the_shutdown_began_starts_nothing() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(1));
+    let (_app, state) = f.server();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let before = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(before.approval_notifier().unwrap().is_held());
+    let s = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        let closing = Arc::clone(&s);
+        crate::tenancy::workers::WHILE_BUILDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(closing.tenants().close_workers().len(), 1);
+            }));
+        });
+        crate::tenancy::workers::READ_FOR.with(|r| r.borrow_mut().clear());
+        crate::tenancy::forget_unserved(&s);
+        // It built alpha's notifier, and put nothing in place.
+        assert!(crate::tenancy::workers::READ_FOR
+            .with(|r| std::mem::take(&mut *r.borrow_mut()))
+            .contains(&"alpha".to_owned()));
+        crate::tenancy::forget_unserved(&s);
+        assert!(
+            crate::tenancy::workers::READ_FOR.with(|r| r.borrow().is_empty()),
+            "a reconcile after the shutdown began reads nothing"
+        );
+    })
+    .await
+    .unwrap();
+    let after = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(Arc::ptr_eq(&before, &after));
+    assert!(after.approval_notifier().unwrap().is_held());
+}
+
 /// Each tenant's export sink sends its own chain's records only: never one of `beta`'s or of
 /// the default chain, which the platform's sink sends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

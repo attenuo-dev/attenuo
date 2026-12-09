@@ -452,6 +452,21 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     workers::reconcile(state, &others);
 }
 
+/// [`forget_unserved`]'s reconcile of the workers of the tenants `only` names, alone, under
+/// the same lock: nothing else of the tenants in force is applied again
+/// ([`workers::retry_held`]).
+pub(crate) fn reconcile_some(
+    state: &crate::state::AppState,
+    only: &std::collections::BTreeSet<String>,
+) {
+    let _one_at_a_time = state
+        .shares_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let others = state.tenants().others();
+    workers::reconcile_only(state, &others, only);
+}
+
 #[cfg(test)]
 thread_local! {
     static AFTER_READING_TENANTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =

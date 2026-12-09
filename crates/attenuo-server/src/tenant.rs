@@ -423,6 +423,9 @@ pub struct TenantRegistry {
     /// force, under the lock of `crate::tenancy::forget_unserved`. A state is built with the
     /// ones in force, and one built with others is built again ([`TenantRegistry::built`]).
     workers: std::sync::Mutex<BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>,
+    /// Set, with `workers` locked, when the server's shutdown takes the workers to stop them:
+    /// no reconcile puts workers in place after that ([`TenantRegistry::close_workers`]).
+    workers_closed: std::sync::atomic::AtomicBool,
     /// Bumped by every change of the tenants or their keys (a tenants reload, a keys reload, a
     /// takeover and its put-back) and of the guard: a failed build is retried at the next
     /// request after one, even when the spec and the keys entry are the same allocations as
@@ -502,6 +505,7 @@ impl TenantRegistry {
             building: std::sync::Mutex::new(BTreeMap::new()),
             quarantines: std::sync::Mutex::new(BTreeMap::new()),
             workers: std::sync::Mutex::new(BTreeMap::new()),
+            workers_closed: std::sync::atomic::AtomicBool::new(false),
             guard: InForce::new(Arc::new(GuardInForce::default())),
             reloads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -634,9 +638,27 @@ impl TenantRegistry {
         self.workers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every tenant's notifiers and export sinks running now, for the shutdown.
+    /// Tests: every tenant's notifiers and export sinks running now.
+    #[cfg(test)]
     pub(crate) fn all_workers(&self) -> Vec<Arc<crate::tenancy::workers::TenantWorkers>> {
         self.workers_lock().values().cloned().collect()
+    }
+
+    /// For the shutdown: every tenant's notifiers and export sinks running now, and from then
+    /// on no reconcile puts workers in place (one still running when this is called stops
+    /// what it started). Set and read with the map locked, so a reconcile either swaps its
+    /// map in before (and its workers are among these) or never does.
+    pub(crate) fn close_workers(&self) -> Vec<Arc<crate::tenancy::workers::TenantWorkers>> {
+        let map = self.workers_lock();
+        self.workers_closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        map.values().cloned().collect()
+    }
+
+    /// Whether [`close_workers`](Self::close_workers) was called. Read with the map locked.
+    pub(crate) fn workers_closed(&self) -> bool {
+        self.workers_closed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// How many reloads of the tenants or their keys there have been

@@ -360,13 +360,16 @@ impl QueueItem for Notice {
 /// The queue's [`Settle`] hook: keeps each notice's outbox row in step with its delivery. A
 /// write the store refuses for a passing reason (`transient`: a busy pool or connection, a
 /// lost link) is tried again a few times (`SETTLE_WAITS`); one that still fails is logged
-/// and leaves the row open, so it is delivered again after the next restart (the receiver
-/// deduplicates by `event_id`).
+/// and leaves the row open, so it is delivered again by the next sweep or restart (the
+/// receiver deduplicates by `event_id`).
 ///
 /// It also hands the delivery thread the rows a restart left open, and those stored while it
 /// works through them (`Backlog`), a batch at a time whenever the queue runs empty, so that
 /// none is dropped for lack of room (SR-93) and they go out in the order they were stored.
-/// It reads only the rows of its own notifier ([`NoticeStream::kind_prefix`]).
+/// It reads only the rows of its own notifier ([`NoticeStream::kind_prefix`]). When the
+/// queue is idle it reads the outbox again now and then (a sweep, every `sweep_every` plus
+/// up to as much again at random): a row stored where no running notifier queued it is
+/// delivered within that time.
 pub struct OutboxSettle {
     stream: NoticeStream,
     store: Arc<dyn NoticeOutbox>,
@@ -375,6 +378,8 @@ pub struct OutboxSettle {
     own: Option<Arc<NotifyCounters>>,
     backlog: Arc<Backlog>,
     clock: Arc<dyn Clock>,
+    /// The shortest time between two sweeps ([`OUTBOX_SWEEP_EVERY`]).
+    sweep_every: Duration,
 }
 
 impl std::fmt::Debug for OutboxSettle {
@@ -401,8 +406,17 @@ const BACKLOG_RETRY_MAX: Duration = Duration::from_secs(5);
 const BACKLOG_RETRY_FIRST: Duration = Duration::from_millis(100);
 
 /// Reads in a row refused for a passing reason after which the drain ends as for any other
-/// failure (the rows left stay open for the next restart): about ten minutes of tries.
+/// failure (the rows left stay open for the next sweep): about ten minutes of tries.
 const BACKLOG_RETRY_TRIES: u32 = 125;
+
+/// The shortest time between two sweeps of an idle notifier's outbox ([`OutboxSettle`]); each
+/// waits this plus up to as much again at random, so that tenants do not read at once.
+pub(crate) const OUTBOX_SWEEP_EVERY: Duration = Duration::from_secs(30);
+
+/// The open notices one tenant's notifier keeps in the outbox at most. Past it, the oldest
+/// open notice is given up and counted as dropped; the request that made the new one is
+/// never refused. A held notifier or a receiver down for long fills the outbox no further.
+pub(crate) const TENANT_OUTBOX_OPEN_MAX: u64 = 10_000;
 
 /// A store error that may pass if tried again soon: the pool, a job's connection or a share
 /// was busy (`Overloaded`), or the database could not be reached or answered with an error
@@ -419,9 +433,12 @@ fn transient(e: &AuditError) -> bool {
 /// above `after`, the last row handed. While `draining`, [`Emitter::emit`] stores a new notice
 /// without queuing it, so the delivery thread reads it from the outbox behind every row stored
 /// before it; the first read that finds no row (or fails) clears `draining`, and from then on
-/// notices are queued when stored and the outbox is not read again. `draining` changes only
-/// with `after` locked, and `emit` decides with it locked too, so a notice is either read from
-/// the outbox or queued, never both and never neither.
+/// notices are queued when stored, until the next sweep drains again from the first open row.
+/// `draining` changes only with `after` locked, and `emit` decides with it locked too, so a
+/// notice is either read from the outbox or queued, never both: the rows queued are kept in
+/// `queued` until settled, and a read skips them. A read runs without the lock; a notice
+/// stored and left to the drain meanwhile (`Cursor::stored`) makes the drain read again
+/// before it ends, so none is left behind.
 ///
 /// A notice stored during the drain gets a row id above `after`: SQLite gives a new row an id
 /// above every id in the table, and the row `after` names is the last of the batch being
@@ -443,6 +460,11 @@ struct Backlog {
     /// Reads in a row the store refused for a passing reason ([`transient`]); the drain goes
     /// on, read again after a wait that grows with it ([`Settle::refill_again`]).
     failed_reads: AtomicU32,
+    /// The rows queued in memory and not yet settled: a read of the outbox skips them. Taken
+    /// after `cursor` when both are.
+    queued: Mutex<HashSet<i64>>,
+    /// When the next sweep is due; `None` until the first is set.
+    sweep_at: Mutex<Option<Instant>>,
 }
 
 /// Where the backlog's reads are, and the term of the queue (`None` ungated, or before the
@@ -451,6 +473,9 @@ struct Backlog {
 struct Cursor {
     after: i64,
     term: Option<(u64, u64)>,
+    /// Notices stored and left to the drain so far: a read that finds nothing ends the drain
+    /// only when none was stored since it began.
+    stored: u64,
 }
 
 impl Backlog {
@@ -461,6 +486,14 @@ impl Backlog {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cursor> {
         self.cursor.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn queued(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.queued.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sweep_at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.sweep_at.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl OutboxSettle {
@@ -470,21 +503,34 @@ impl OutboxSettle {
             .unwrap_or_else(|| self.stream.counters(&self.metrics))
     }
 
-    /// The next open rows of the backlog, oldest first, at most `room`. A row of a type this
-    /// version does not know is skipped. A read that finds nothing ends the backlog. A read
-    /// the store refuses for a passing reason ([`transient`]) does not: it returns nothing,
-    /// and the queue asks again after a wait ([`Settle::refill_again`]), up to
-    /// [`BACKLOG_RETRY_TRIES`] times in a row. Any other failure, or one more, ends it,
-    /// logged, and the rows left stay open for the next restart.
+    /// The next open rows of the backlog, oldest first, at most `room`, less the rows queued
+    /// now. A row of a type this version does not know is skipped. A read that finds nothing
+    /// ends the backlog, unless a notice was left to it meanwhile. A read the store refuses
+    /// for a passing reason ([`transient`]) does not: it returns nothing, and the queue asks
+    /// again after a wait ([`Settle::refill_again`]), up to [`BACKLOG_RETRY_TRIES`] times in
+    /// a row. Any other failure, or one more, ends it, logged, and the rows left stay open for
+    /// the next sweep. The store is read without the cursor locked, so a request that stores
+    /// a notice meanwhile never waits on it.
     fn next_backlog(&self, room: usize) -> Vec<Notice> {
         let section = self.stream.section();
         let prefix = self.stream.kind_prefix();
-        let mut cursor = self.backlog.lock();
-        while self.backlog.is_draining() && room > 0 {
-            let rows = match self
+        loop {
+            let (after, term, stored) = {
+                let cursor = self.backlog.lock();
+                if !self.backlog.is_draining() || room == 0 {
+                    return Vec::new();
+                }
+                (cursor.after, cursor.term, cursor.stored)
+            };
+            let read = self
                 .store
-                .outbox_open_between_of(prefix, cursor.after, i64::MAX, room)
-            {
+                .outbox_open_between_of(prefix, after, i64::MAX, room);
+            let mut cursor = self.backlog.lock();
+            if cursor.after != after || cursor.term != term || !self.backlog.is_draining() {
+                // A new term or drain began meanwhile: read from where it is now.
+                continue;
+            }
+            let rows = match read {
                 Ok(rows) => {
                     self.backlog.failed_reads.store(0, Ordering::Release);
                     rows
@@ -496,25 +542,32 @@ impl OutboxSettle {
                 {
                     let n = self.backlog.failed_reads.fetch_add(1, Ordering::AcqRel) + 1;
                     tracing::warn!(error = %e, failed_reads = n, "{section} could not read the outbox for now: reading it again soon");
-                    break;
+                    return Vec::new();
                 }
                 Err(e) => {
                     self.backlog.failed_reads.store(0, Ordering::Release);
-                    tracing::error!(error = %e, "{section} could not read the outbox: notices stored before the restart and not yet queued are left until the next one");
+                    tracing::error!(error = %e, "{section} could not read the outbox: the notices left in it are read again by the next sweep");
                     self.backlog.draining.store(false, Ordering::Release);
-                    break;
+                    return Vec::new();
                 }
             };
             let Some(last) = rows.last() else {
+                if cursor.stored != stored {
+                    // A notice was left to the drain while it read: read again.
+                    continue;
+                }
                 self.backlog.draining.store(false, Ordering::Release);
-                break;
+                return Vec::new();
             };
             cursor.after = last.id;
+            let mut queued = self.backlog.queued();
             let notices: Vec<Notice> = rows
                 .into_iter()
+                .filter(|row| queued.insert(row.id))
                 .filter_map(|row| {
                     let n = Notice::from_outbox(row);
                     if n.is_none() {
+                        // Kept in `queued`, so a sweep does not warn of it again.
                         tracing::warn!("{section} outbox row of an unknown type: skipped");
                     }
                     n
@@ -524,7 +577,37 @@ impl OutboxSettle {
                 return notices;
             }
         }
-        Vec::new()
+    }
+
+    /// Whether a sweep is due now; when it is, the next is set. The first call only sets it.
+    fn sweep_due(&self, now: Instant) -> bool {
+        let mut at = self.backlog.sweep_at();
+        match *at {
+            Some(t) if now < t => false,
+            Some(_) => {
+                *at = Some(self.next_sweep(now));
+                true
+            }
+            None => {
+                *at = Some(self.next_sweep(now));
+                false
+            }
+        }
+    }
+
+    /// When the sweep after one at `now` is due: `sweep_every` plus up to as much again.
+    fn next_sweep(&self, now: Instant) -> Instant {
+        let spread = self.sweep_every.mul_f64(crate::sink::Jitter::new().unit());
+        crate::sink::instant_after(now, self.sweep_every.saturating_add(spread))
+    }
+
+    /// Start a sweep: drain again from the first open row (the rows queued now are skipped).
+    fn begin_sweep(&self) {
+        let mut cursor = self.backlog.lock();
+        if !self.backlog.is_draining() {
+            cursor.after = 0;
+            self.backlog.draining.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -592,19 +675,46 @@ impl Settle<Notice> for OutboxSettle {
             Err(e) => tracing::warn!(
                 notice = %n.log_id(),
                 error = %e,
-                "{} could not update the outbox row: it may be delivered again after a restart",
+                "{} could not update the outbox row: it may be delivered again by the next sweep",
                 self.stream.section()
             ),
+        }
+        // Out of the queue (written first, so a read that still finds the row open finds it
+        // queued): a later sweep may read it again only if the write failed.
+        if !matches!(how, Settled::Retry { .. }) {
+            self.backlog.queued().remove(&row);
         }
     }
 
     fn refill(&self, room: usize) -> Vec<Notice> {
+        if !self.backlog.is_draining() {
+            if !self.sweep_due(Instant::now()) {
+                return Vec::new();
+            }
+            self.begin_sweep();
+            let found = self.next_backlog(room);
+            if !found.is_empty() {
+                tracing::info!(
+                    notices = found.len(),
+                    "{} found notices open in the outbox and not queued: delivering them",
+                    self.stream.section()
+                );
+            }
+            return found;
+        }
         self.next_backlog(room)
     }
 
     fn refill_again(&self) -> Option<Duration> {
         let n = self.backlog.failed_reads.load(Ordering::Acquire);
-        (n > 0 && self.backlog.is_draining()).then(|| backlog_retry_wait(n))
+        if self.backlog.is_draining() {
+            return (n > 0).then(|| backlog_retry_wait(n));
+        }
+        // Idle: ask again when the next sweep is due.
+        let now = Instant::now();
+        let mut at = self.backlog.sweep_at();
+        let t = *at.get_or_insert_with(|| self.next_sweep(now));
+        Some(t.saturating_duration_since(now))
     }
 
     /// A new term: drop what an earlier term queued, and read every open row again, oldest
@@ -615,6 +725,10 @@ impl Settle<Notice> for OutboxSettle {
         cursor.term = Some(term);
         cursor.after = 0;
         self.backlog.draining.store(true, Ordering::Release);
+        // A new drain: its count of refused reads starts again, and nothing of an earlier
+        // term stays queued.
+        self.backlog.failed_reads.store(0, Ordering::Release);
+        self.backlog.queued().clear();
         drop(cursor);
         let section = self.stream.section();
         match self.store.outbox_open_count_of(self.stream.kind_prefix()) {
@@ -660,20 +774,26 @@ impl Emitter {
         } else {
             None
         };
-        if self.gated || self.backlog.is_draining() {
-            let cursor = self.backlog.lock();
-            // Decided with the cursor locked: the drain may have ended meanwhile, and a new
-            // term may have begun.
-            let queue_now = !self.backlog.is_draining()
-                && cursor.term == term
-                && (!self.gated || term.is_some());
-            if !self.store(&mut n) {
-                return;
-            }
-            if n.row.is_some() {
-                if queue_now {
-                    self.queue.push_in(n, term);
-                } else if self.gated && term.is_none() {
+        // Stored first, without the cursor locked: the delivery thread never waits on it.
+        if !self.store(&mut n) {
+            return;
+        }
+        let mut cursor = self.backlog.lock();
+        // Decided with the cursor locked: a drain may have begun or ended meanwhile, and a
+        // new term may have begun.
+        let queue_now =
+            !self.backlog.is_draining() && cursor.term == term && (!self.gated || term.is_some());
+        if let Some(row) = n.row {
+            if queue_now {
+                if !self.backlog.queued().insert(row) {
+                    // A drain read it already: queued once.
+                    return;
+                }
+                self.queue.push_in(n, term);
+            } else {
+                // Stored: the drain reads it behind the rows before it (or the next term's).
+                cursor.stored = cursor.stored.wrapping_add(1);
+                if self.gated && term.is_none() {
                     tracing::warn!(
                         notice = %n.log_id(),
                         "{} a notice made outside a request's term waits in the outbox for the \
@@ -681,28 +801,23 @@ impl Emitter {
                         self.stream.section()
                     );
                 }
-                // Otherwise stored: the delivery thread reads it behind the rows before it.
-                return;
             }
-            // Not stored, so no drain can read it.
-            if self.gated && !(term.is_some() && cursor.term == term) {
-                // Of no term this queue holds: a node that does not lead it keeps nothing.
-                self.counters().dropped();
-                tracing::warn!(
-                    notice = %n.log_id(),
-                    "{} a notice that could not be stored is not of the term this node \
-                     delivers: dropped",
-                    self.stream.section()
-                );
-                return;
-            }
-            // Queued now, in memory only.
-            self.queue.push_in(n, term);
             return;
         }
-        if self.store(&mut n) {
-            self.queue.push_in(n, None);
+        // Not stored, so no drain can read it.
+        if self.gated && !(term.is_some() && cursor.term == term) {
+            // Of no term this queue holds: a node that does not lead it keeps nothing.
+            self.counters().dropped();
+            tracing::warn!(
+                notice = %n.log_id(),
+                "{} a notice that could not be stored is not of the term this node \
+                 delivers: dropped",
+                self.stream.section()
+            );
+            return;
         }
+        // Queued now, in memory only.
+        self.queue.push_in(n, term);
     }
 
     /// Store `n` in the outbox and set its row. `false` when it was stored before (an expiry
@@ -718,6 +833,9 @@ impl Emitter {
             Ok(Some(row)) => {
                 n.row = Some(row);
                 self.counters().outbox_opened();
+                if self.owner.tenant.is_some() && self.counters().outbox_rows_now() > open_max() {
+                    self.trim_outbox();
+                }
             }
             // Stored before (an expiry found again after a restart): queued then, or done.
             Ok(None) => return false,
@@ -730,6 +848,58 @@ impl Emitter {
             ),
         }
         true
+    }
+
+    /// Past [`TENANT_OUTBOX_OPEN_MAX`] open notices: give up the oldest until it holds no
+    /// more, each counted as dropped. The gauge says when to look; the table says how many.
+    /// A failure is logged and changes nothing: the request goes on.
+    fn trim_outbox(&self) {
+        let section = self.stream.section();
+        let prefix = self.stream.kind_prefix();
+        let max = open_max();
+        let open = match self.store.outbox_open_count_of(prefix) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "{section} could not count the outbox");
+                return;
+            }
+        };
+        self.counters().outbox_rows(open);
+        let over = usize::try_from(open.saturating_sub(max)).unwrap_or(usize::MAX);
+        if over == 0 {
+            return;
+        }
+        let oldest = match self.store.outbox_open_between_of(prefix, 0, i64::MAX, over) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "{section} could not read the outbox to give up its oldest notices");
+                return;
+            }
+        };
+        let now = self.clock.now_utc();
+        let mut given_up = 0u64;
+        for row in oldest {
+            match self.store.outbox_given_up(row.id, row.attempts, now) {
+                Ok(true) => {
+                    given_up += 1;
+                    self.counters().outbox_closed();
+                    self.counters().dropped();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "{section} could not give up an outbox notice");
+                    break;
+                }
+            }
+        }
+        if given_up > 0 {
+            tracing::warn!(
+                given_up,
+                max,
+                "{section} the outbox holds the most open notices it may: the oldest are \
+                 given up and not delivered"
+            );
+        }
     }
 
     fn counters(&self) -> &NotifyCounters {
@@ -1313,14 +1483,16 @@ fn limits_of<K: NotifyTarget>(cfg: &NotifySection<K>) -> SinkLimits {
 ///
 /// # Errors
 ///
-/// When `cfg` does not validate, names environment variables (`headers`), or the secret is
-/// shorter than `NOTIFY_SECRET_MIN_LEN` bytes, or as [`WebhookNotify::for_tenant`].
+/// When `cfg` does not validate as a tenant's ([`NotifySection::validate_for_tenant`]: its
+/// bounds and URL rule hold here whoever calls), names environment variables (`headers`),
+/// or the secret is shorter than `NOTIFY_SECRET_MIN_LEN` bytes, or as
+/// [`WebhookNotify::for_tenant`].
 fn webhook_for_tenant<K: NotifyTarget>(
     stream: NoticeStream,
     cfg: &NotifySection<K>,
     t: &TenantNotifier,
 ) -> anyhow::Result<(WebhookNotify, SinkLimits)> {
-    cfg.validate()?;
+    cfg.validate_for_tenant()?;
     let section = stream.section();
     if !cfg.headers.is_empty() {
         anyhow::bail!("{section} headers names environment variables, which are the platform's");
@@ -1377,6 +1549,7 @@ impl Channel {
             own: owner.counters.clone(),
             backlog: backlog.clone(),
             clock: clock.clone(),
+            sweep_every: sweep_every(),
         };
         let queue = Queue::start_owned(
             deliver,
@@ -1450,8 +1623,42 @@ impl Channel {
             gated,
             owner,
         };
+        // The gauge the outbox's cap is checked by starts from the table.
+        emit.as_job(|| count_open(&emit));
         Self { queue, emit }
     }
+}
+
+/// The shortest time between two sweeps of a notifier started on this thread
+/// ([`OUTBOX_SWEEP_EVERY`]; a test may set a shorter one for its thread).
+fn sweep_every() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_SWEEP_EVERY.with(std::cell::Cell::get) {
+        return d;
+    }
+    OUTBOX_SWEEP_EVERY
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A shorter [`OUTBOX_SWEEP_EVERY`] for the notifiers this thread starts.
+    pub(crate) static TEST_SWEEP_EVERY: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// The open notices a tenant's notifier keeps at most ([`TENANT_OUTBOX_OPEN_MAX`]; a test
+/// may set a lower one for its thread).
+fn open_max() -> u64 {
+    #[cfg(test)]
+    if let Some(max) = TEST_OPEN_MAX.with(std::cell::Cell::get) {
+        return max;
+    }
+    TENANT_OUTBOX_OPEN_MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A lower [`TENANT_OUTBOX_OPEN_MAX`] for the notices this thread stores.
+    pub(crate) static TEST_OPEN_MAX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// What `/readyz` and the status of a notifier that could not start say: no path, no error
@@ -2185,9 +2392,8 @@ fn backlog_at_start(stream: NoticeStream, store: &dyn NoticeOutbox) -> Backlog {
         }
     };
     Backlog {
-        cursor: Mutex::new(Cursor::default()),
         draining: AtomicBool::new(draining),
-        failed_reads: AtomicU32::new(0),
+        ..Backlog::default()
     }
 }
 
@@ -2715,6 +2921,10 @@ mod tests {
         fail_reads: std::sync::atomic::AtomicU32,
         fail_settles: std::sync::atomic::AtomicU32,
         fail_last: std::sync::atomic::AtomicU32,
+        /// Backlog reads asked for so far, refused or not.
+        reads: std::sync::atomic::AtomicU32,
+        /// When set, the next backlog read, once done, says so and waits to be let go.
+        hold_read: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl BusyOutbox {
@@ -2743,9 +2953,17 @@ mod tests {
             through: i64,
             limit: usize,
         ) -> Result<Vec<OutboxNotice>, AuditError> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
             Self::refuse(&self.fail_reads)?;
-            self.inner
-                .outbox_open_between_of(prefix, after, through, limit)
+            let rows = self
+                .inner
+                .outbox_open_between_of(prefix, after, through, limit);
+            let hold = self.hold_read.lock().unwrap().take();
+            if let Some((done, release)) = hold {
+                done.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            rows
         }
         fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
             Self::refuse(&self.fail_last)?;
@@ -2791,6 +3009,8 @@ mod tests {
             fail_reads: fail_reads.into(),
             fail_settles: fail_settles.into(),
             fail_last: 0.into(),
+            reads: 0.into(),
+            hold_read: Mutex::new(None),
         });
         let settle = OutboxSettle {
             stream: NoticeStream::Approvals,
@@ -2799,6 +3019,7 @@ mod tests {
             own: None,
             backlog: Arc::new(backlog_at_start(NoticeStream::Approvals, &**store)),
             clock: attenuo_core::clock::system_clock(),
+            sweep_every: OUTBOX_SWEEP_EVERY,
         };
         (settle, busy)
     }
@@ -2849,7 +3070,9 @@ mod tests {
             .store(BACKLOG_RETRY_TRIES, Ordering::Release);
         assert!(settle.next_backlog(4).is_empty());
         assert!(!settle.backlog.is_draining());
-        assert_eq!(settle.refill_again(), None);
+        // The rows left are read again by the next sweep, not before.
+        let wait = settle.refill_again().expect("a sweep is due later");
+        assert!(wait > OUTBOX_SWEEP_EVERY / 2 && wait <= OUTBOX_SWEEP_EVERY * 2);
     }
 
     /// A read at start that fails does not skip the backlog: the delivery thread drains it,
@@ -3632,5 +3855,319 @@ mod tests {
             std::io::ErrorKind::WouldBlock,
             "the listener was connected to"
         );
+    }
+
+    /// Store an open approval notice in `store` directly, as a notifier that queues nothing
+    /// (a held one) does: its event id.
+    fn store_open_row(store: &SqliteLeaseStore, about: &str) -> String {
+        let mut a = approval(ApprovalState::Pending);
+        a.id = about.to_owned();
+        let notice = Notice::new(NoticeKind::Pending, &a);
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: &notice.event_id,
+                    kind: notice.kind.as_str(),
+                    approval_id: &notice.about,
+                    body: &notice.body,
+                },
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+            .unwrap();
+        notice.event_id
+    }
+
+    fn quick_limits() -> SinkLimits {
+        SinkLimits {
+            capacity: 8,
+            max_lag: Duration::from_secs(3600),
+            backoff: Backoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(5),
+            },
+        }
+    }
+
+    /// Gated (every node of a cluster), a backlog read refused for now waits out its backoff
+    /// too: the term is looked at often, the store is not read again before the wait is over.
+    #[test]
+    fn a_gated_backlog_read_refused_for_now_waits_out_its_backoff() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        rt.block_on(l.ensure_ready());
+        let (store, _) = store_with_open_rows(2);
+        let (settle, busy) = busy_settle(&store, 1_000, 0);
+        let recorder = Arc::new(Recorder::default());
+        let queue = Queue::start_owned(
+            Box::new(RecorderRef(recorder.clone())),
+            quick_limits(),
+            NoticeStream::Approvals.role(3),
+            Metrics::new(),
+            Some(Box::new(settle)),
+            QueueOwner::default(),
+        )
+        .unwrap();
+        queue.gate(crate::cluster::Workers::of(&l));
+        wait_until(|| busy.reads.load(Ordering::Acquire) >= 1);
+        let first = Instant::now();
+        // Three more reads: after 100, 200 and 400 ms, not one every look at the term.
+        wait_until(|| busy.reads.load(Ordering::Acquire) >= 4);
+        let took = first.elapsed();
+        queue.shutdown(Duration::from_secs(1));
+        assert!(
+            took >= Duration::from_millis(600),
+            "read again after {took:?}"
+        );
+        assert!(recorder.got.lock().unwrap().is_empty());
+    }
+
+    /// Each new term starts its count of refused reads again, and keeps nothing of an earlier
+    /// term as queued.
+    #[test]
+    fn a_new_term_starts_its_count_of_refused_reads_again() {
+        let (store, _) = store_with_open_rows(1);
+        let (settle, _) = busy_settle(&store, 0, 0);
+        settle
+            .backlog
+            .failed_reads
+            .store(BACKLOG_RETRY_TRIES, Ordering::Release);
+        settle.backlog.queued().insert(42);
+        assert!(settle.begin_term((2, 1), &|| {}).is_empty());
+        assert_eq!(settle.backlog.failed_reads.load(Ordering::Acquire), 0);
+        assert!(settle.backlog.queued().is_empty());
+        assert!(settle.backlog.is_draining());
+    }
+
+    /// The store is read without the cursor locked, so a request that stores a notice
+    /// meanwhile does not wait; a notice left to the drain during the read is read before
+    /// the drain ends.
+    #[test]
+    fn a_notice_left_to_the_drain_while_it_read_is_read_before_the_drain_ends() {
+        let (store, _) = store_with_open_rows(0);
+        let (settle, busy) = busy_settle(&store, 0, 0);
+        settle.backlog.draining.store(true, Ordering::Release);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *busy.hold_read.lock().unwrap() = Some((done_tx, release_rx));
+        let settle = Arc::new(settle);
+        let reader = {
+            let s = settle.clone();
+            std::thread::spawn(move || s.next_backlog(4))
+        };
+        done_rx.recv().unwrap();
+        // The read found nothing; a request stores a notice and leaves it to the drain.
+        let mut cursor = settle
+            .backlog
+            .cursor
+            .try_lock()
+            .expect("the cursor is not locked during the read");
+        let event = store_open_row(&store, "left-to-the-drain");
+        cursor.stored += 1;
+        drop(cursor);
+        release_tx.send(()).unwrap();
+        let got: Vec<String> = reader
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.event_id)
+            .collect();
+        assert_eq!(got, [event]);
+        assert!(settle.backlog.is_draining());
+    }
+
+    /// A notice a request stores while a drain's read runs is left to the drain, which reads
+    /// again before it ends: the read found nothing, yet the notice is handed.
+    #[test]
+    fn a_notice_stored_while_a_drain_reads_is_handed_by_that_drain() {
+        let (store, _) = store_with_open_rows(0);
+        let (settle, busy) = busy_settle(&store, 0, 0);
+        settle.backlog.draining.store(true, Ordering::Release);
+        let queue = Queue::unstarted(
+            quick_limits(),
+            NoticeStream::Approvals.role(3),
+            Metrics::new(),
+            None,
+            QueueOwner::default(),
+        );
+        let emitter = Emitter {
+            stream: NoticeStream::Approvals,
+            queue: queue.handle(),
+            store: store.clone(),
+            metrics: Metrics::new(),
+            clock: attenuo_core::clock::system_clock(),
+            backlog: settle.backlog.clone(),
+            gated: false,
+            owner: NotifierOwner::default(),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *busy.hold_read.lock().unwrap() = Some((done_tx, release_rx));
+        let settle = Arc::new(settle);
+        let reader = {
+            let s = settle.clone();
+            std::thread::spawn(move || s.next_backlog(4))
+        };
+        done_rx.recv().unwrap();
+        let mut a = approval(ApprovalState::Pending);
+        a.id = "stored-during-the-read".to_owned();
+        let notice = Notice::new(NoticeKind::Pending, &a);
+        let event = notice.event_id.clone();
+        emitter.emit(notice);
+        assert_eq!(queue.status().queued, 0, "left to the drain, not queued");
+        release_tx.send(()).unwrap();
+        let got: Vec<String> = reader
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.event_id)
+            .collect();
+        assert_eq!(got, [event]);
+    }
+
+    /// A row stored after the drain ended, where no running notifier queued it (a held one's,
+    /// say), is delivered by the next sweep; the sweeps after it send nothing again.
+    #[test]
+    fn a_row_stored_after_the_drain_ended_is_delivered_by_the_next_sweep() {
+        let (store, events) = store_with_open_rows(1);
+        let (mut settle, busy) = busy_settle(&store, 0, 0);
+        settle.sweep_every = Duration::from_millis(20);
+        let recorder = Arc::new(Recorder::default());
+        let queue = Queue::start_owned(
+            Box::new(RecorderRef(recorder.clone())),
+            quick_limits(),
+            NoticeStream::Approvals.role(3),
+            Metrics::new(),
+            Some(Box::new(settle)),
+            QueueOwner::default(),
+        )
+        .unwrap();
+        wait_until(|| !recorder.got.lock().unwrap().is_empty());
+        let late = store_open_row(&store, "stored-late");
+        wait_until(|| recorder.got.lock().unwrap().len() >= 2);
+        let reads = busy.reads.load(Ordering::Acquire);
+        wait_until(|| busy.reads.load(Ordering::Acquire) >= reads + 3);
+        queue.shutdown(Duration::from_secs(1));
+        assert_eq!(*recorder.got.lock().unwrap(), [events[0].clone(), late]);
+        assert_eq!(store.outbox_open_count().unwrap(), 0);
+    }
+
+    /// A sweep skips the rows queued now; a row whose final settle could not be written is
+    /// out of the queue all the same, so a sweep reads it again.
+    #[test]
+    fn a_sweep_skips_the_rows_queued_now() {
+        let (store, _) = store_with_open_rows(2);
+        let (settle, busy) = busy_settle(&store, 0, 0);
+        let first = settle.next_backlog(4);
+        assert_eq!(first.len(), 2);
+        assert!(settle.next_backlog(4).is_empty());
+        assert!(!settle.backlog.is_draining());
+        // Both open, both queued: a sweep finds nothing to hand.
+        settle.begin_sweep();
+        assert!(settle.next_backlog(4).is_empty());
+        settle.settled(
+            &first[0],
+            Settled::Retry {
+                attempts: 1,
+                wait: Duration::ZERO,
+            },
+        );
+        settle.begin_sweep();
+        assert!(
+            settle.next_backlog(4).is_empty(),
+            "a notice to try again stays queued"
+        );
+        // Delivered, but the store refuses the write every time.
+        busy.fail_settles.store(u32::MAX, Ordering::Release);
+        settle.settled(&first[0], Settled::Delivered);
+        busy.fail_settles.store(0, Ordering::Release);
+        settle.begin_sweep();
+        let again: Vec<String> = settle
+            .next_backlog(4)
+            .into_iter()
+            .map(|n| n.event_id)
+            .collect();
+        assert_eq!(again, [first[0].event_id.clone()]);
+    }
+
+    /// A tenant's outbox holds at most its cap of open notices: past it the oldest is given
+    /// up and counted as dropped, and the notice of the request is stored all the same.
+    #[test]
+    fn a_tenants_outbox_gives_up_its_oldest_notices_past_its_cap() {
+        let store = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
+        let metrics = Metrics::new();
+        let [counters, _] = metrics.tenant_notify("acme");
+        let owner = NotifierOwner {
+            tenant: Some(TenantId::parse("acme").unwrap()),
+            counters: Some(counters.clone()),
+        };
+        let held = Channel::held(
+            NoticeStream::Approvals,
+            quick_limits(),
+            3,
+            metrics.clone(),
+            store.clone(),
+            attenuo_core::clock::system_clock(),
+            false,
+            owner,
+        );
+        TEST_OPEN_MAX.with(|m| m.set(Some(3)));
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let mut a = approval(ApprovalState::Pending);
+            a.id = format!("00000000-0000-4000-8000-{i:012}");
+            held.emit.emit(Notice::new(NoticeKind::Pending, &a));
+            ids.push(a.id);
+        }
+        TEST_OPEN_MAX.with(|m| m.set(None));
+        let open: Vec<String> = store
+            .outbox_open_between_of("approval.", 0, i64::MAX, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.approval_id)
+            .collect();
+        assert_eq!(open, ids[2..]);
+        assert_eq!(counters.outbox_rows_now(), 3);
+        let text = metrics.render();
+        assert!(
+            text.lines().any(|l| l.contains("dropped_total{")
+                && l.contains("tenant=\"acme\"")
+                && l.ends_with(" 2")),
+            "{text}"
+        );
+    }
+
+    /// The deliverer of a tenant's notifier is built only from settings that hold as a
+    /// tenant's: its bounds and URL rule are checked there, whoever calls.
+    #[test]
+    fn a_tenant_webhook_is_built_only_from_settings_that_hold_as_a_tenants() {
+        let allow = crate::tenancy::egress::EgressAllow::parse(&["0.0.0.0/0".to_owned()]).unwrap();
+        let t = TenantNotifier {
+            owner: NotifierOwner::default(),
+            secret: zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),
+            egress: Egress::new(allow),
+        };
+        let cfg = |extra: &str| -> NotifySection<ForApprovals> {
+            toml::from_str(&format!("url = \"https://hook.test/hook\"\n{extra}")).unwrap()
+        };
+        assert!(webhook_for_tenant(NoticeStream::Approvals, &cfg(""), &t).is_ok());
+        let plain: NotifySection<ForApprovals> =
+            toml::from_str("url = \"http://hook.test/hook\"").unwrap();
+        plain.validate().unwrap();
+        let Err(why) = webhook_for_tenant(NoticeStream::Approvals, &plain, &t) else {
+            panic!("plain http to a name is refused");
+        };
+        let why = why.to_string();
+        assert!(why.contains("https://"), "{why}");
+        let slow = cfg("timeout_seconds = 3600");
+        slow.validate().unwrap();
+        let Err(why) = webhook_for_tenant(NoticeStream::Approvals, &slow, &t) else {
+            panic!("a timeout past its bound is refused");
+        };
+        let why = why.to_string();
+        assert!(why.contains("timeout_seconds"), "{why}");
     }
 }
