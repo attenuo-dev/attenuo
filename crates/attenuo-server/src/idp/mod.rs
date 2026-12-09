@@ -295,6 +295,11 @@ pub struct IdpRegistry {
 }
 
 impl IdpRegistry {
+    /// The tenant each entry's key cache fetches under (`None`: the platform's), in order.
+    pub(crate) fn bound_to(&self) -> Vec<Option<&str>> {
+        self.idps.iter().map(|i| i.jwks.bound_to()).collect()
+    }
+
     /// Validate the `[[idps]]` entries and build their key caches.
     pub fn from_config(idps: &[IdpConfig], our_issuer: &str) -> anyhow::Result<Self> {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own,

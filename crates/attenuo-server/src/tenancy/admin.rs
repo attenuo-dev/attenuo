@@ -120,23 +120,38 @@ pub(crate) async fn list_tenants(
         .filter(|n| crate::tenancy::serves(&tenants, n))
         .cloned()
         .collect();
-    let reads = crate::tenancy::readiness::reads_stores(&state);
-    let ready = state
-        .blocking(move |s| {
-            served
-                .into_iter()
-                .map(|name| {
-                    let head = reads.then(|| {
-                        attenuo_core::TenantId::parse(&name).is_ok_and(|id| {
-                            attenuo_audit::AuditSink::head(&*s.stores_of(id).audit).is_ok()
-                        })
-                    });
-                    let r = crate::tenancy::readiness::of(s, &name, head).json();
-                    (name, r)
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        })
-        .await;
+    // Each served tenant's chain head, read at most `HEAD_READS_AT_ONCE` at a time and each
+    // within its own bound, so one chain that stalls costs one bound, once, and never holds
+    // the list up for longer.
+    #[cfg(test)]
+    let cap = tenancy
+        .head_reads_at_once
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(crate::tenancy::readiness::HEAD_READS_AT_ONCE);
+    #[cfg(not(test))]
+    let cap = crate::tenancy::readiness::HEAD_READS_AT_ONCE;
+    let at_once = Arc::new(tokio::sync::Semaphore::new(cap));
+    let mut reads = tokio::task::JoinSet::new();
+    for name in served {
+        let Ok(id) = attenuo_core::TenantId::parse(&name) else {
+            continue;
+        };
+        let (state, at_once) = (Arc::clone(&state), Arc::clone(&at_once));
+        reads.spawn(async move {
+            let _place = at_once.acquire_owned().await;
+            let audit = state.stores_of(id).audit;
+            let head = crate::tenancy::readiness::read_head(&state, &name, audit).await;
+            (name, head)
+        });
+    }
+    let mut ready = std::collections::BTreeMap::new();
+    while let Some(done) = reads.join_next().await {
+        if let Ok((name, head)) = done {
+            let r = crate::tenancy::readiness::of(&state, &name, head).json();
+            ready.insert(name, r);
+        }
+    }
     Ok(Json(tenants_json(tenancy, &tenants, Some(&ready))))
 }
 

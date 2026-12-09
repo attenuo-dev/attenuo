@@ -362,6 +362,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the tenant each IdP and actor issuer key source the last check of a tenant's
+    /// sections made on this thread was bound to (`None`: the platform's rule).
+    pub(crate) static CHECKED_SOURCES: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
@@ -942,6 +950,9 @@ fn check_sections(
     file: &TenantFile,
 ) -> Result<(), String> {
     let c = as_config(cx.platform, file);
+    // What the checks build is built as the tenant's state builds it: every key source under
+    // the egress rule, though nothing is fetched and all of it is dropped.
+    let egress = crate::tenancy::egress::Egress::new(cx.egress.clone());
     let run = || -> anyhow::Result<()> {
         crate::state::issuer_config(&c)?;
         crate::state::lease_interval(&c)?;
@@ -972,8 +983,18 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
-        crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+        let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            *s.borrow_mut() = idps
+                .bound_to()
+                .into_iter()
+                .chain(actor_trust.bound_to())
+                .map(|b| b.map(str::to_owned))
+                .collect();
+        });
+        drop(idps);
         if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {
             anyhow::bail!(
                 "[token] actor_auth = \"actor_token\" (the platform's) needs at least one \
@@ -983,7 +1004,7 @@ fn check_sections(
         crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
         Ok(())
     };
-    run().map_err(|e| format!("{e:#}"))
+    crate::idp::jwks::with_egress(&egress, id.as_str(), run).map_err(|e| format!("{e:#}"))
 }
 
 /// Header names a tenant's upstream credential may not use, beyond those no credential may use

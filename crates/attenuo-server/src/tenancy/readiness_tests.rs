@@ -151,13 +151,18 @@ async fn each_tenants_readyz_is_its_own_parts() {
     assert_eq!(ready("off"), Value::Null);
     // A tenant whose chain's head cannot be read is `not_ready`, and its route answers `503`
     // (`200` once the head reads). A tenant with no keys has no routes: its route is unknown.
-    let alpha = crate::tenancy::readiness::of(&state, "alpha", Some(false));
+    let alpha =
+        crate::tenancy::readiness::of(&state, "alpha", crate::tenancy::readiness::HeadRead::Failed);
     assert_eq!(alpha.json()["status"], "not_ready");
     assert_eq!(alpha.json()["checks"]["chain"], "degraded");
     let (code, body) = crate::tenancy::readiness::answer(&alpha);
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body.0, alpha.json());
-    let served = crate::tenancy::readiness::of(&state, "alpha", Some(true));
+    let served = crate::tenancy::readiness::of(
+        &state,
+        "alpha",
+        crate::tenancy::readiness::HeadRead::Answered,
+    );
     assert_eq!(crate::tenancy::readiness::answer(&served).0, StatusCode::OK);
     let nokey = get(&app, "/t/nokey/admin/readyz", &platform_token("admin")).await;
     assert_eq!(nokey.status, StatusCode::NOT_FOUND);
@@ -243,4 +248,135 @@ async fn without_tenancy_no_readiness_route_or_egress_metric_is_there() {
             "{stage}"
         );
     }
+}
+
+/// `ready` of `name` in `GET /admin/tenants`, asked by the platform's admin.
+async fn listed(app: &axum::Router, name: &str) -> Value {
+    let list = get(app, "/admin/tenants", &platform_token("admin")).await;
+    assert_eq!(list.status, StatusCode::OK, "{:?}", list.json());
+    list.json()["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("{name} listed"))["ready"]
+        .clone()
+}
+
+/// Make every readiness read of `name`'s chain head fail, as a closed store does; the
+/// other tenants' reads go on.
+fn fail_head_reads(state: &AppState, name: &'static str) {
+    *state.tenancy().unwrap().before_head_read.lock().unwrap() = Some(Arc::new(move |t: &str| {
+        if t == name {
+            Err("the store is closed".into())
+        } else {
+            Ok(())
+        }
+    }));
+}
+
+/// A tenant whose chain's head cannot be read is `not_ready` at its route, a `503` with the
+/// whole body (which names no tenant), and in `GET /admin/tenants`; another tenant stays as it
+/// was. Once the head reads again, the route answers `200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_chain_cannot_be_read_is_not_ready_at_its_route_and_in_the_list() {
+    let (_f, app, state, _hook) = setup().await;
+    fail_head_reads(&state, "alpha");
+    let a = get(&app, "/t/alpha/admin/readyz", &op_token("alpha", "viewer")).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        a.json(),
+        json!({"status": "not_ready", "checks": {
+            "keys": "ok", "chain": "degraded", "approval_notifier": "held",
+            "lease_notifier": "off", "export": "ok", "checkpoint_lane": "off"}})
+    );
+    let alpha = listed(&app, "alpha").await;
+    assert_eq!(alpha, a.json());
+    assert_eq!(listed(&app, "beta").await["status"], "ready");
+    let b = get(&app, "/t/beta/admin/readyz", &op_token("beta", "viewer")).await;
+    assert_eq!(b.status, StatusCode::OK);
+    *state.tenancy().unwrap().before_head_read.lock().unwrap() = None;
+    let a = get(&app, "/t/alpha/admin/readyz", &op_token("alpha", "viewer")).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(a.json()["checks"]["chain"], "ok");
+}
+
+/// A read of a chain head that stalls is bounded: the route answers `503` (`chain`
+/// `degraded`) once the bound passes, and while that read has not ended no other read of the
+/// tenant's head starts (the next request answers at once, and the store is asked once).
+/// `GET /admin/tenants` answers in the meantime, the stalled tenant `not_ready` and the other
+/// `ready`. Once the read ends, the tenant reads again. The stall is a hook that waits for the
+/// test, so the bound always passes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_chain_head_read_is_bounded_and_not_repeated() {
+    let (_f, app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::Mutex::new(released));
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&entered);
+    *tenancy.head_read_timeout.lock().unwrap() = Some(Duration::from_millis(200));
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |t: &str| {
+        if t == "alpha" {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = released.lock().unwrap().recv();
+        }
+        Ok(())
+    }));
+    let viewer = op_token("alpha", "viewer");
+    let a = get(&app, "/t/alpha/admin/readyz", &viewer).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(a.json()["checks"]["chain"], "degraded");
+    let again = get(&app, "/t/alpha/admin/readyz", &viewer).await;
+    assert_eq!(again.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(listed(&app, "alpha").await["status"], "not_ready");
+    assert_eq!(listed(&app, "beta").await["status"], "ready");
+    // The first read may reach the store only after its answer was given; it is the only one.
+    until("the stalled read to reach the store", || {
+        entered.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    release.send(()).unwrap();
+    until("the stalled read to end", || {
+        !tenancy.head_reads.lock().unwrap().contains("alpha")
+    })
+    .await;
+    *tenancy.before_head_read.lock().unwrap() = None;
+    let a = get(&app, "/t/alpha/admin/readyz", &viewer).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(a.json()["checks"]["chain"], "ok");
+}
+
+/// `GET /admin/tenants` reads at most its cap of chain heads at once. With a cap of one, a
+/// read of one tenant's head that waits for another tenant's read to start never sees it
+/// start: the other waits for the place the first holds. The wait is bounded so the test
+/// ends either way; with the cap it always passes, without it the second read starts at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_reads_at_most_its_cap_of_heads_at_once() {
+    let (_f, app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.head_reads_at_once.lock().unwrap() = Some(1);
+    *tenancy.head_read_timeout.lock().unwrap() = Some(Duration::from_secs(60));
+    let inside = Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+    let started = Arc::new(std::sync::Condvar::new());
+    let (seen, wake) = (Arc::clone(&inside), Arc::clone(&started));
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        let mut g = seen.lock().unwrap();
+        g.0 += 1;
+        g.1 = g.1.max(g.0);
+        wake.notify_all();
+        // Wait for a second read to start, for at most a few seconds.
+        let (mut g, _) = wake
+            .wait_timeout_while(g, Duration::from_secs(2), |g| g.0 < 2)
+            .unwrap();
+        g.0 -= 1;
+        Ok(())
+    }));
+    assert_eq!(listed(&app, "alpha").await["checks"]["chain"], "ok");
+    assert_eq!(inside.lock().unwrap().1, 1, "two heads were read at once");
+    // The same with the cap lifted: the reads overlap (the test's own check that it can tell).
+    *tenancy.head_reads_at_once.lock().unwrap() = Some(8);
+    assert_eq!(listed(&app, "alpha").await["checks"]["chain"], "ok");
+    assert_eq!(inside.lock().unwrap().1, 2, "the reads did not overlap");
 }

@@ -13,9 +13,10 @@
 //! - `keys`: the tenant's keys are in force (`ok`); its chain could not be judged under its
 //!   keys against the rollback reference, so they were taken (`held`); or it has none: its key
 //!   could not be read, or was refused (`nokey`).
-//! - `chain`: its audit chain, with keys, answers a read of its head (`ok`) or not
-//!   (`degraded`); without keys, as `keys` says. On a node that does not serve (a standby) the
-//!   head is not read.
+//! - `chain`: its audit chain, with keys, answers a read of its head within
+//!   [`HEAD_READ_TIMEOUT`] (`ok`) or not (`degraded`: the read failed, did not answer in
+//!   time, or an earlier read has not ended); without keys, as `keys` says. Both routes are
+//!   served on the leader only, so the head is always read.
 //! - `approval_notifier`, `lease_notifier`: `off` when its file names none; `held` when it
 //!   could not start (its notices are stored and sent once it starts); `degraded` on the rule
 //!   `/readyz` applies to the platform's notifiers; else `ok`.
@@ -36,6 +37,7 @@
 //! `GET /admin/tenants`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use attenuo_audit::AuditSink as _;
 use axum::extract::State;
@@ -132,10 +134,119 @@ impl Readiness {
     }
 }
 
+/// How long one read of a tenant's chain head may take before the chain counts as not
+/// answering (`degraded`, so the tenant is `not_ready`).
+pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many tenants' chain heads `GET /admin/tenants` reads at once.
+pub(crate) const HEAD_READS_AT_ONCE: usize = 4;
+
+/// What a read of a tenant's chain head found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadRead {
+    /// The read answered.
+    Answered,
+    /// The read failed.
+    Failed,
+    /// The read did not answer within [`HEAD_READ_TIMEOUT`]; it goes on, and is not started
+    /// again until it ends.
+    TimedOut,
+    /// An earlier read of this tenant's head has not ended yet, so none was started.
+    Busy,
+}
+
+/// The platform's log of a tenant's chain head that cannot be read: one line per tenant a
+/// minute, so a viewer who asks again and again during an outage cannot write log lines at
+/// its request rate.
+static HEAD_READ_LOG: crate::tenancy::log_limit::LogLimit =
+    crate::tenancy::log_limit::LogLimit::new(Duration::from_secs(60));
+
+/// The tenant's name in [`crate::tenancy::Tenancy::head_reads`] while a read of its head
+/// runs; taken out when the read ends, also after the caller stopped waiting.
+struct ReadInFlight {
+    state: Arc<AppState>,
+    name: String,
+}
+
+impl Drop for ReadInFlight {
+    fn drop(&mut self) {
+        if let Some(t) = self.state.tenancy() {
+            t.head_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.name);
+        }
+    }
+}
+
+/// Read the head of the tenant `name`'s chain through `audit`, on a blocking thread, for at
+/// most [`HEAD_READ_TIMEOUT`]. At most one read per tenant runs at a time: while one has not
+/// ended (one that timed out included), the answer is [`HeadRead::Busy`] at once, so a chain
+/// that stalls holds one blocking thread, not one per request.
+pub(crate) async fn read_head(
+    state: &Arc<AppState>,
+    name: &str,
+    audit: Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>,
+) -> HeadRead {
+    let Some(tenancy) = state.tenancy() else {
+        return HeadRead::Failed;
+    };
+    if !tenancy
+        .head_reads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_owned())
+    {
+        return HeadRead::Busy;
+    }
+    let in_flight = ReadInFlight {
+        state: Arc::clone(state),
+        name: name.to_owned(),
+    };
+    #[cfg(test)]
+    let hook = tenancy
+        .before_head_read
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    #[cfg(test)]
+    let timeout = tenancy
+        .head_read_timeout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(HEAD_READ_TIMEOUT);
+    #[cfg(not(test))]
+    let timeout = HEAD_READ_TIMEOUT;
+    #[cfg(test)]
+    let hooked = name.to_owned();
+    let read = state.blocking(move |_| {
+        // Held until the read ends, also when the caller stopped waiting.
+        let _held = in_flight;
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(&hooked)?;
+        }
+        audit.head().map(|_| ()).map_err(|e| e.to_string())
+    });
+    let (outcome, error) = match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(())) => return HeadRead::Answered,
+        Ok(Err(e)) => (HeadRead::Failed, e),
+        Err(_) => (HeadRead::TimedOut, "no answer in time".to_owned()),
+    };
+    if let Some(left_out) = HEAD_READ_LOG.allow(name) {
+        tracing::warn!(
+            tenant = %name,
+            error = %error,
+            left_out,
+            "a tenant's readiness: its audit chain's head cannot be read"
+        );
+    }
+    outcome
+}
+
 /// The readiness of the tenant `name` (not the default) from what the server holds in memory,
-/// with `head_read` whether a read of its chain's head answered (`None` when it was not
-/// read).
-pub(crate) fn of(state: &AppState, name: &str, head_read: Option<bool>) -> Readiness {
+/// with `head` what a read of its chain's head found ([`read_head`]).
+pub(crate) fn of(state: &AppState, name: &str, head: HeadRead) -> Readiness {
     let tenants = state.tenants();
     let keys = match tenants.tenant_keys(name) {
         Some(k) => match k.keys() {
@@ -145,9 +256,9 @@ pub(crate) fn of(state: &AppState, name: &str, head_read: Option<bool>) -> Readi
         },
         None => Check::NoKey,
     };
-    let chain = match (keys, head_read) {
-        (Check::Ok, Some(false)) => Check::Degraded,
-        (Check::Ok, _) => Check::Ok,
+    let chain = match (keys, head) {
+        (Check::Ok, HeadRead::Answered) => Check::Ok,
+        (Check::Ok, _) => Check::Degraded,
         (other, _) => other,
     };
     let workers = tenants.workers_of(name);
@@ -184,36 +295,18 @@ pub(crate) fn of(state: &AppState, name: &str, head_read: Option<bool>) -> Readi
     }
 }
 
-/// Whether this node reads its stores now: not a node with a leader lease that does not
-/// serve (a standby, whose reads are fenced).
-pub(crate) fn reads_stores(state: &AppState) -> bool {
-    !(state.leadership.has_lease() && !state.leadership.is_serving())
-}
-
 /// `GET /t/{tenant}/admin/readyz` (role `viewer`): the readiness of the tenant of the path,
 /// `200` when it can sign and record, `503` when it cannot (see the module docs). Mounted only
 /// under a tenant's prefix, where the dispatch has resolved the tenant from the path and the
-/// admin gate has checked that the credential reaches it.
+/// admin gate has checked that the credential reaches it. Its place is one of the tenant's
+/// admin share of in-flight requests (`crate::limits`), as every route under
+/// `/t/{tenant}/admin/` takes.
 pub(crate) async fn tenant_readyz(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
 ) -> (StatusCode, Json<Value>) {
-    let head_read = if reads_stores(&state) {
-        let read = tenant
-            .blocking(&state, |_, t| t.stores.audit.head().map(|_| ()))
-            .await;
-        if let Err(e) = &read {
-            tracing::warn!(
-                tenant = %tenant.name(),
-                error = %e,
-                "a tenant's readiness: its audit chain's head cannot be read"
-            );
-        }
-        Some(read.is_ok())
-    } else {
-        None
-    };
-    answer(&of(&state, tenant.name(), head_read))
+    let head = read_head(&state, tenant.name(), Arc::clone(&tenant.stores.audit)).await;
+    answer(&of(&state, tenant.name(), head))
 }
 
 /// The route's answer for `readiness`: `200` when the tenant can sign and record, else `503`,

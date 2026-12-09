@@ -79,6 +79,18 @@ pub(crate) fn mount(
     )
 }
 
+/// The client of a tenant's upstreams, made under `egress`
+/// ([`crate::tenancy::egress::ClientEgress::apply`]: its resolver, no redirect, no proxy from
+/// the environment, no connection to this server).
+pub(crate) fn upstream_client(
+    egress: &crate::tenancy::egress::ClientEgress,
+    connect_timeout: std::time::Duration,
+) -> reqwest::Result<reqwest::Client> {
+    egress
+        .apply(reqwest::Client::builder().connect_timeout(connect_timeout))
+        .build()
+}
+
 fn mount_checked(
     app: Weak<AppState>,
     state: &AppState,
@@ -96,13 +108,13 @@ fn mount_checked(
             .map_err(|_| anyhow::anyhow!("[[upstreams]] `{}`: the URL does not parse", u.name))?;
         egress
             .check_target(&url)
-            .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}", u.name))?;
+            .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}: {}", u.name, e.detail()))?;
         urls.push(url);
     }
     // One client for the tenant's upstreams, bound to their origins.
     let egress = egress
-        .for_urls(&urls)
-        .map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}"))?;
+        .for_urls(spec.id.as_str(), &urls)
+        .map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}: {}", e.detail()))?;
     let config = c
         .proxy
         .apply(attenuo_proxy::ProxyConfig::new(
@@ -110,9 +122,7 @@ fn mount_checked(
             c.upstreams.clone(),
         ))
         .with_ext_authz(c.ext_authz.clone());
-    let client = egress
-        .apply(reqwest::Client::builder().connect_timeout(config.upstream_connect_timeout))
-        .build()
+    let client = upstream_client(&egress, config.upstream_connect_timeout)
         .map_err(|e| anyhow::anyhow!("the tenant's upstream client: {e}"))?;
     let config = config
         .with_challenges(

@@ -528,6 +528,15 @@ pub(crate) const TOO_OLD: &str = "spiffe_bundle_expired";
 pub(crate) const ROOTS_OUT_OF_DATE: &str = "spiffe_bundle_roots_expired";
 
 impl BundleSource {
+    /// The tenant whose egress rule this source fetches under
+    /// ([`crate::idp::jwks::with_egress`]); `None` for a source of the platform's.
+    pub(crate) fn bound_to(&self) -> Option<&str> {
+        self.inner
+            .egress
+            .as_ref()
+            .map(crate::tenancy::egress::ClientEgress::tenant)
+    }
+
     /// A source for `url` (normalised `key`) of `trust_domain`, fetched with `client` (a
     /// [`crate::idp::jwks::fetch_client`] with [`FETCH_TIMEOUT`]).
     #[allow(clippy::too_many_arguments)]
@@ -542,6 +551,8 @@ impl BundleSource {
         clock: Arc<dyn attenuo_core::Clock>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
     ) -> Self {
+        // A tenant's source: its URL's origin is its client's, uncounted.
+        let egress = crate::idp::jwks::build_egress().map(|e| e.for_source([url.as_str()]));
         let inner = Arc::new(Inner {
             url,
             key,
@@ -550,7 +561,7 @@ impl BundleSource {
             ca_pem_sha256,
             endpoint,
             client,
-            egress: crate::idp::jwks::build_egress(),
+            egress,
             clock,
             metrics: metrics.clone(),
             state: Mutex::new(State {

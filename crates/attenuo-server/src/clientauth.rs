@@ -2577,6 +2577,21 @@ pub struct ClientChanges {
 }
 
 impl ClientSets {
+    /// The tenant each key cache (`jwks_url`) and SPIFFE bundle source of these lists fetches
+    /// under (`None`: the platform's).
+    pub(crate) fn bound_to(&self) -> Vec<Option<&str>> {
+        let mut out = Vec::new();
+        for c in self.agents.iter().chain(self.peps.iter()) {
+            if let Some(r) = &c.remote {
+                out.push(r.bound_to());
+            }
+            if let Some(s) = &c.spiffe {
+                out.push(s.source.bound_to());
+            }
+        }
+        out
+    }
+
     /// Give the SPIFFE bundle sources of these lists the bundles of `old`'s sources of the same
     /// URL, trust domain and endpoint CA file (and, for `https_spiffe`, the same endpoint
     /// SPIFFE ID, bootstrap file bytes and state file), right before these lists go in force

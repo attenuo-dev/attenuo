@@ -1327,6 +1327,7 @@ impl WebhookNotify {
     /// As [`new_for`](Self::new_for), and when `egress` refuses the URL.
     pub fn for_tenant(
         stream: NoticeStream,
+        tenant: &str,
         url: &str,
         secret: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
@@ -1336,8 +1337,8 @@ impl WebhookNotify {
             .map_err(|_| anyhow::anyhow!("{} url does not parse", stream.section()))?;
         let host = parsed.host_str().unwrap_or_default().to_string();
         let egress = egress
-            .for_urls([&parsed])
-            .map_err(|why| anyhow::anyhow!("{} url: {why}", stream.section()))?;
+            .for_urls(tenant, [&parsed])
+            .map_err(|why| anyhow::anyhow!("{} url: {why}: {}", stream.section(), why.detail()))?;
         let client = egress
             .apply(reqwest::Client::builder().timeout(timeout))
             .build()?;
@@ -1380,8 +1381,8 @@ impl Deliver<Notice> for WebhookNotify {
         if let Some(e) = &self.egress {
             let url = reqwest::Url::parse(&self.url)
                 .map_err(|_| format!("the url of {} does not parse", self.host))?;
-            e.check_target(&url)
-                .map_err(|why| format!("refused by [tenancy] egress_allow: {why}"))?;
+            // The reason is in the platform's log (`ClientEgress::check_target`).
+            e.check_target(&url).map_err(|why| why.to_string())?;
         }
         let sig = signature(&self.secret, unix_now(), &n.body);
         let resp = self
@@ -1395,8 +1396,12 @@ impl Deliver<Notice> for WebhookNotify {
             .body(n.body.clone())
             .send()
             .await
-            // The URL is left out of the error: its path or query may hold a credential.
-            .map_err(|e| format!("request to {} failed: {}", self.host, e.without_url()))?;
+            // The URL is left out of the error: its path or query may hold a credential. A
+            // refusal by the egress rule shows only as that, whatever its reason.
+            .map_err(|e| match crate::tenancy::egress::refusal_in(&e) {
+                Some(r) => format!("request to {} failed: {r}", self.host),
+                None => format!("request to {} failed: {}", self.host, e.without_url()),
+            })?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -1505,6 +1510,7 @@ fn webhook_for_tenant<K: NotifyTarget>(
     }
     let deliver = WebhookNotify::for_tenant(
         stream,
+        t.owner.tenant.as_ref().map_or("", TenantId::as_str),
         &cfg.url,
         t.secret.clone(),
         Duration::from_secs(cfg.timeout_seconds),
@@ -3851,6 +3857,7 @@ mod tests {
         // The client is never made for a URL the rule refuses.
         let Err(why) = WebhookNotify::for_tenant(
             NoticeStream::Approvals,
+            "alpha",
             &format!("http://{addr}/hook"),
             secret(),
             Duration::from_secs(5),
@@ -3862,6 +3869,7 @@ mod tests {
         // One made for an allowed URL checks each request's URL again before it sends.
         let w = WebhookNotify::for_tenant(
             NoticeStream::Approvals,
+            "alpha",
             "http://10.1.2.3/hook",
             secret(),
             Duration::from_secs(5),
@@ -3876,7 +3884,8 @@ mod tests {
         };
         let notice = Notice::new(NoticeKind::Pending, &approval(ApprovalState::Pending));
         let why = w.deliver(&notice).await.unwrap_err();
-        assert!(why.contains("egress_allow"), "{why}");
+        // The one text of every refusal: nothing of the reason.
+        assert_eq!(why, crate::tenancy::egress::REFUSED);
         assert_eq!(
             listener.accept().map(drop).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,

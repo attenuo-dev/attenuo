@@ -12,6 +12,8 @@
 //!   Read by the tenant registry.
 //! - `egress_allow`: the hosts and CIDR ranges a tenant's URLs may use, checked at load and
 //!   again at connect (`crate::tenancy::egress`). Required when tenancy is on.
+//! - `own_addresses`: addresses and ranges that reach this server or its cluster, which no
+//!   tenant URL may reach at any port (`crate::tenancy::egress::OwnListeners`).
 //! - `keys_directory` and `[tenancy.vault]` (PR 7): where each tenant's signing key is
 //!   (`crate::tenancy::keys`). The tenant's issuer URL is `[server] public_url` with
 //!   `/t/<tenant>` after it, so `public_url` is required when tenancy is on.
@@ -81,6 +83,12 @@ pub struct TenancySection {
     /// on. The default tenant is not subject to it.
     #[serde(default)]
     pub egress_allow: Vec<String>,
+    /// IP addresses and CIDR ranges that reach this server or its cluster other than through
+    /// the addresses of this host's interfaces: a load balancer's address, a NAT or hairpin
+    /// address, a Kubernetes Service address, the other nodes of a cluster. No tenant URL may
+    /// reach one, at any port, whatever `egress_allow` says. Default: none.
+    #[serde(default)]
+    pub own_addresses: Vec<String>,
     /// Requests of one tenant in flight at once on the main listener (ADR-0039 section 8),
     /// taken before a place of `[limits] max_in_flight`. Default half of `[limits]
     /// max_in_flight`; at most what all tenants may use together ([`tenants_total`]).
@@ -127,6 +135,7 @@ impl Default for TenancySection {
             keys_directory: None,
             vault: None,
             egress_allow: Vec::new(),
+            own_addresses: Vec::new(),
             max_in_flight: None,
             rate_limit_max_keys: None,
             replay_capacity: None,
@@ -415,6 +424,9 @@ impl TenancySection {
         }
         crate::tenancy::egress::EgressAllow::parse(&self.egress_allow)
             .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+        crate::tenancy::egress::OwnListeners::default()
+            .with_addresses(&self.own_addresses)
+            .map_err(|e| anyhow::anyhow!("[tenancy] own_addresses: {e}"))?;
         match (&self.keys_directory, &self.vault) {
             (Some(_), Some(_)) => {
                 anyhow::bail!("[tenancy] set one of keys_directory and [tenancy.vault], not both")
@@ -583,6 +595,19 @@ mod tests {
         let e = s.check_enabled(&platform).unwrap_err().to_string();
         assert!(e.contains("[tenancy] egress_allow"), "{e}");
         s.egress_allow = vec!["10.0.0.0/8".into()];
+        // own_addresses: addresses and ranges only.
+        for bad in ["lb.example.com", "10.0.0.0/33", "", "::ffff:10.0.0.0/90"] {
+            s.own_addresses = vec![bad.into()];
+            let e = s.check_enabled(&platform).unwrap_err().to_string();
+            assert!(e.contains("[tenancy] own_addresses"), "{bad}: {e}");
+        }
+        s.own_addresses = vec![
+            "203.0.113.10".into(),
+            "10.96.0.0/12".into(),
+            "2001:db8::/48".into(),
+        ];
+        s.check_enabled(&platform).unwrap();
+        s.own_addresses.clear();
         // A key location is required, and only one.
         s.vault = None;
         let e = s.check_enabled(&platform).unwrap_err().to_string();

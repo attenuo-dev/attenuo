@@ -232,6 +232,22 @@ fn a_reload_checks_the_bytes_it_digests() {
     assert!(e.contains("polic"), "{e}");
 }
 
+/// The load-time checks build a tenant's key sources as its state does: under the tenant's
+/// own egress rule, never the platform's.
+#[test]
+fn the_load_checks_build_key_sources_under_the_tenants_rule() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    spec::CHECKED_SOURCES.with(|s| s.borrow_mut().clear());
+    f.load("acme").unwrap();
+    let seen = spec::CHECKED_SOURCES.with(|s| s.borrow().clone());
+    assert!(!seen.is_empty(), "no key source was checked");
+    assert!(
+        seen.iter().all(|b| b.as_deref() == Some("acme")),
+        "{seen:?}"
+    );
+}
+
 /// A tenant file that sets a platform-only section is refused, naming the tenant, the section
 /// and the rule.
 #[test]
@@ -1218,10 +1234,7 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
     ] {
         f.write("acme", &with_url(url));
         let e = f.refused("acme");
-        assert!(
-            e.contains("one of this server's own listeners"),
-            "{url}: {e}"
-        );
+        assert!(e.contains("this server's own listeners"), "{url}: {e}");
     }
     for url in [
         "http://127.0.0.1:18081/mcp",

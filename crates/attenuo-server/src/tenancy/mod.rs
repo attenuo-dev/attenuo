@@ -36,6 +36,7 @@ pub(crate) mod files;
 pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
+pub(crate) mod log_limit;
 pub mod paths;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
@@ -102,7 +103,26 @@ pub struct Tenancy {
     /// a test can reload the tenants in between.
     #[cfg(test)]
     pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
+    /// The tenants whose chain head a readiness read is reading now
+    /// ([`readiness::read_head`]): at most one read per tenant runs at a time.
+    pub(crate) head_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
+    /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
+    #[cfg(test)]
+    pub(crate) before_head_read: std::sync::Mutex<Option<HeadHook>>,
+    /// Tests: the bound of a readiness read of a chain head in place of
+    /// [`readiness::HEAD_READ_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) head_read_timeout: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: how many chain heads `GET /admin/tenants` reads at once, in place of
+    /// [`readiness::HEAD_READS_AT_ONCE`].
+    #[cfg(test)]
+    pub(crate) head_reads_at_once: std::sync::Mutex<Option<usize>>,
 }
+
+/// Tests: a hook of [`Tenancy::before_head_read`].
+#[cfg(test)]
+pub(crate) type HeadHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
 #[cfg(test)]
@@ -132,7 +152,10 @@ impl Tenancy {
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
             .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
-            .with_own_listeners(egress::OwnListeners::of(config));
+            .with_own_listeners(
+                egress::OwnListeners::of(config)
+                    .map_err(|e| anyhow::anyhow!("[tenancy] own_addresses: {e}"))?,
+            );
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
@@ -156,6 +179,13 @@ impl Tenancy {
             fail_access_grant: Default::default(),
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
+            head_reads: std::sync::Mutex::default(),
+            #[cfg(test)]
+            before_head_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_read_timeout: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_reads_at_once: std::sync::Mutex::new(None),
         }))
     }
 
@@ -726,6 +756,10 @@ mod registry_tests;
 
 #[cfg(test)]
 mod admin_scope_tests;
+
+// Runs in a process of its own: it sets the proxy variables (see the file).
+#[cfg(test)]
+mod egress_proxy_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]

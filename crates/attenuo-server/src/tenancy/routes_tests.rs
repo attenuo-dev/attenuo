@@ -2196,6 +2196,17 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         Some(hex::encode(sha2::Sha256::digest(policy_text.as_bytes())).as_str())
     );
     assert_eq!(alpha.clients.snapshot().crl_sets().count(), 1);
+    // Every key source of the state fetches under the tenant's egress rule: the IdP, the
+    // actor issuer, the `jwks_url` agent and both SPIFFE bundle sources.
+    let clients = alpha.clients.snapshot();
+    let sources: Vec<Option<&str>> = alpha
+        .idps
+        .bound_to()
+        .into_iter()
+        .chain(alpha.actor_trust.bound_to())
+        .chain(clients.bound_to())
+        .collect();
+    assert_eq!(sources, vec![Some("alpha"); 5]);
     let credential = alpha
         .upstream_credentials
         .get("github")

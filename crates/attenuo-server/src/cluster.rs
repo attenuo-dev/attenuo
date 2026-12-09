@@ -3211,6 +3211,7 @@ mod tests {
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
+            ("tenancy/egress.rs", 1, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope"),
             (
                 "console_oidc/mod.rs",
                 1,
@@ -3500,7 +3501,8 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/egress.rs", 4, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), and the counts of refusals of the server's own listeners; neither is read by a decision"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 9, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
+            ("tenancy/log_limit.rs", 1, "when each kind of log line was last written, so a flood of one is written once a window; read by no decision"),
+            ("tenancy/mod.rs", 13, "the tenants reload lock; the tenants whose chain head is being read for readiness now, so a stalled read is not started again (it only answers busy); and test hooks and test overrides (cfg(test))"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
