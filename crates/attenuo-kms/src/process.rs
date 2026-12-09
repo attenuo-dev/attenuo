@@ -2,8 +2,9 @@
 //!
 //! On Linux, a process marked not dumpable (`prctl(PR_SET_DUMPABLE, 0)`) writes no core
 //! dump, and another process of the same account cannot attach a debugger to it or read its
-//! memory through `/proc`. [`crate::KeyCache::new`] and [`crate::FileWrapper::open`] mark
-//! the process so, since both hold keys in memory. Swap, hibernation images and memory
+//! memory through `/proc`. Nothing in this crate sets it: it changes the whole process, so
+//! the program that holds keys calls [`mark_not_dumpable`] once at start and decides what to
+//! do with the outcome (refuse to start, or report it). Swap, hibernation images and memory
 //! snapshots of a virtual machine are not covered (ADR-0040 section 3).
 
 /// What [`mark_not_dumpable`] did.
@@ -52,15 +53,5 @@ pub fn is_dumpable() -> Option<bool> {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
-    }
-}
-
-/// Mark the process, and log a warning if the kernel refused.
-pub(crate) fn protect() {
-    if let Err(e) = mark_not_dumpable() {
-        tracing::warn!(
-            error = %e,
-            "could not mark the process not dumpable; unwrapped keys may appear in a core dump"
-        );
     }
 }

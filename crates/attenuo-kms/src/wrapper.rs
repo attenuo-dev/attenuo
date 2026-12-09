@@ -101,16 +101,22 @@ impl WrapContext {
         self.purpose
     }
 
-    /// The associated data of a wrapped key: the canonical JSON of
-    /// `["attenuo-dek-wrap-v1", tenant, key_id, purpose]`.
-    pub fn associated_data(&self) -> Vec<u8> {
-        jcs::to_vec(&[
+    /// The associated data of a key wrapped by `backend` under KEK version `kek_version`:
+    /// the canonical JSON of
+    /// `["attenuo-dek-wrap-v1", backend, kek_version, tenant, key_id, purpose]`, the version
+    /// as a JSON number. A backend that binds associated data binds all of it, so a wrapped
+    /// key does not unwrap as another backend's, another version's, or for another tenant,
+    /// id or purpose.
+    pub fn associated_data(&self, backend: &str, kek_version: u32) -> Vec<u8> {
+        jcs::to_vec(&(
             WRAP_AAD_V1,
+            backend,
+            kek_version,
             self.tenant.as_str(),
             self.key_id.as_str(),
             self.purpose.as_str(),
-        ])
-        .expect("strings have a canonical JSON form")
+        ))
+        .expect("strings and a number have a canonical JSON form")
     }
 }
 
@@ -314,8 +320,11 @@ pub trait KeyWrapper: Send + Sync {
         deadline: Instant,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, WrapError>;
 
-    /// Wrap the key inside `wrapped` again under the newest version of the KEK, for the same
-    /// `ctx`, without returning it.
+    /// Wrap the key inside `wrapped` again, for the same `ctx`, without returning it to the
+    /// caller: under the newest version of the KEK where the backend has versions. A backend
+    /// with one version (the `file` backend) wraps it again under the same key with a new
+    /// nonce. Whether the key is ever in attenuo's memory depends on the backend: the `file`
+    /// backend unwraps it in this process.
     ///
     /// # Errors
     ///
@@ -356,9 +365,14 @@ mod tests {
     fn the_context_is_checked_and_bound() {
         let ctx = WrapContext::new("acme", "dek-1", KeyPurpose::Dek).unwrap();
         assert_eq!(
-            ctx.associated_data(),
-            br#"["attenuo-dek-wrap-v1","acme","dek-1","dek"]"#
+            ctx.associated_data("file", 1),
+            br#"["attenuo-dek-wrap-v1","file",1,"acme","dek-1","dek"]"#
         );
+        assert_eq!(
+            ctx.associated_data("vault", 12),
+            br#"["attenuo-dek-wrap-v1","vault",12,"acme","dek-1","dek"]"#
+        );
+        assert!(WrapContext::new("acme", &"x".repeat(64), KeyPurpose::Dek).is_ok());
         assert!(WrapContext::new("default", "ix_2", KeyPurpose::Index).is_ok());
         assert!(WrapContext::new("platform", "a", KeyPurpose::Index).is_ok());
         assert_eq!(

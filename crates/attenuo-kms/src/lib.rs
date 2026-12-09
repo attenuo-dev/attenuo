@@ -9,20 +9,27 @@
 //!   [`WrapContext`] (tenant, key id, purpose). Every failure is a [`WrapError`] of one of three
 //!   classes ([`ErrorClass`]): the service could not be used, attenuo's own credential was
 //!   refused, or this tenant's key was refused. Only the last withdraws keys.
-//! - [`FileWrapper`]: the `file` backend. The KEK is 32 random bytes in base64 in a file that
-//!   only the server's account can read. The file is read again every `cache_seconds`; a file
-//!   that is gone or holds another key is a key-class error.
+//! - [`FileWrapper`]: the `file` backend. The KEK is 32 random bytes in base64 in a file
+//!   owned by the server's account and open to nobody else, or owned by root and readable
+//!   only by its group (the server's). The file is read again at every call; a file that is
+//!   gone or holds another key is a key-class error.
 //! - [`KeyCache`]: unwrapped keys per tenant. A key is used without a call for `cache_seconds`
 //!   after its last good call, kept through an outage or a refused credential for at most
 //!   `max_unavailable_seconds`, and dropped at once, with every other key of its tenant, on a
 //!   key-class error. Both times are measured on a clock that counts while the host is
 //!   suspended, and a move of the wall clock by more than the bound drops a key too
-//!   ([`Clock`]).
+//!   ([`Clock`]). The bounds hold only for keys the cache gives out: a caller that keeps a
+//!   [`KeyHandle`], or anything derived from its key, across requests must check
+//!   [`KeyCache::is_current`] before each use.
 //! - [`process::mark_not_dumpable`]: on Linux, keeps the process's memory out of core dumps
-//!   and away from debuggers of the same account.
+//!   and away from debuggers of the same account. The program calls it once at start.
 //!
-//! Key bytes are zeroed when dropped and never printed: `Debug` shows `[redacted]`, and no
-//! error message holds key bytes or the contents of a key file.
+//! No key is printed: `Debug` shows `[redacted]`, and no error message holds key bytes or the
+//! contents of a key file. The heap buffers this crate keeps keys in (the file backend's KEK,
+//! the cache's keys) are zeroed when dropped. Other copies are not: a key returned by value
+//! (the `Zeroizing` array `unwrap` returns) is zeroed where it ends up but may leave copies
+//! where it was moved from, `ring`'s key objects and its HKDF intermediate key are not
+//! zeroed, and the base64 decoding of the key file does not run in constant time.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -42,7 +49,7 @@ pub mod process;
 pub mod testing;
 mod wrapper;
 
-pub use cache::{CacheConfig, CacheConfigError, KeyCache, UnwrappedKey};
+pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey};
 pub use clock::{Clock, ClockReading, SystemClock};
 pub use file::{FileWrapper, MAX_KEY_FILE_BYTES};
 pub use wrapper::{

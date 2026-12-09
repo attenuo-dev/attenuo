@@ -73,16 +73,23 @@ fn timespec(ts: rustix::time::Timespec) -> Duration {
     Duration::new(secs, nanos)
 }
 
+/// The clock the bounds are measured on: one that counts while the host is suspended.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn boot_clock() -> Duration {
-    timespec(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
-}
+const BOOT_CLOCK: rustix::time::ClockId = rustix::time::ClockId::Boottime;
 
+/// On macOS and iOS, `CLOCK_MONOTONIC` counts sleep (`Instant` uses `CLOCK_UPTIME_RAW`,
+/// which does not).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+const BOOT_CLOCK: rustix::time::ClockId = rustix::time::ClockId::Monotonic;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 fn boot_clock() -> Duration {
-    timespec(rustix::time::clock_gettime(
-        rustix::time::ClockId::Monotonic,
-    ))
+    timespec(rustix::time::clock_gettime(BOOT_CLOCK))
 }
 
 #[cfg(not(any(
@@ -116,6 +123,13 @@ mod tests {
         // The wall clock set forward or back.
         assert_eq!(at(110, 1_005_000).since(&start), Duration::from_secs(5000));
         assert_eq!(at(110, 990_000).since(&start), Duration::from_secs(10_000));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn on_linux_the_bounds_are_measured_on_boottime() {
+        // A real suspend cannot be made in a test; this pins the clock that is read.
+        assert_eq!(BOOT_CLOCK, rustix::time::ClockId::Boottime);
     }
 
     #[test]

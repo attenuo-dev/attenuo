@@ -1,5 +1,8 @@
 //! The per-tenant key cache: hits, refreshes, the three error classes, the bounds on the boot
-//! and wall clocks, the size bound, and recovery. Time is moved by hand; nothing sleeps.
+//! and wall clocks, the size bound, handles, and recovery. Time is moved by hand; nothing
+//! sleeps.
+
+mod common;
 
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
@@ -7,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
-    CacheConfig, CacheConfigError, ErrorClass, KeyCache, KeyPurpose, KeyWrapper, UnwrappedKey,
-    WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
+    CacheConfig, CacheConfigError, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
+    UnwrappedKey, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
 };
+use common::assert_no_key_in;
 use ring::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroizing;
 
@@ -55,8 +59,8 @@ impl Fixture {
         }
     }
 
-    fn key(&self, tenant: &str, id: &str) -> Key {
-        let ctx = WrapContext::new(tenant, id, KeyPurpose::Dek).unwrap();
+    fn key_for(&self, tenant: &str, id: &str, purpose: KeyPurpose) -> Key {
+        let ctx = WrapContext::new(tenant, id, purpose).unwrap();
         let bytes = random_key();
         let wrapped = self.kms.wrap(&bytes, &ctx, soon()).unwrap();
         Key {
@@ -66,16 +70,21 @@ impl Fixture {
         }
     }
 
-    fn get(&self, k: &Key) -> Result<Arc<UnwrappedKey>, WrapError> {
+    fn key(&self, tenant: &str, id: &str) -> Key {
+        self.key_for(tenant, id, KeyPurpose::Dek)
+    }
+
+    fn get(&self, k: &Key) -> Result<KeyHandle, WrapError> {
         self.cache.unwrap(&self.kms, &k.wrapped, &k.ctx, soon())
     }
 
     /// The key comes back with its own bytes.
-    fn ok(&self, k: &Key) {
+    fn ok(&self, k: &Key) -> KeyHandle {
         let got = self
             .get(k)
             .unwrap_or_else(|e| panic!("{}: {e}", k.ctx.key_id()));
         assert_eq!(got.expose(), &k.bytes);
+        got
     }
 }
 
@@ -113,6 +122,51 @@ fn a_refresh_makes_one_call() {
 }
 
 #[test]
+fn the_time_starts_when_the_good_call_starts() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    // The call itself takes 100 seconds.
+    let clock = f.clock.clone();
+    f.kms
+        .on_unwrap(Some(Box::new(move || clock.advance(100 * SEC))));
+    f.ok(&k);
+    f.kms.on_unwrap(None);
+    // 200 more seconds: cache_seconds from the start of the call, so a refresh.
+    f.clock.advance(200 * SEC);
+    f.ok(&k);
+    assert_eq!(f.kms.unwraps(), 2);
+}
+
+#[test]
+fn a_hit_must_match_the_purpose() {
+    let f = Fixture::new();
+    let d = f.key_for("acme", "k-1", KeyPurpose::Dek);
+    let i = f.key_for("acme", "k-1", KeyPurpose::Index);
+    for _ in 0..3 {
+        f.ok(&d);
+        f.ok(&i);
+    }
+    assert_eq!(f.kms.unwraps(), 2, "two keys, each cached");
+    assert_eq!(f.cache.cached_keys("acme"), 2);
+}
+
+#[test]
+fn another_wrapped_key_under_the_same_id_is_a_miss() {
+    let f = Fixture::new();
+    let first = f.key("acme", "dek-1");
+    f.ok(&first);
+    // The row is replaced: another key wrapped under the same tenant, id and purpose.
+    let second = f.key("acme", "dek-1");
+    f.ok(&second);
+    assert_eq!(f.kms.unwraps(), 2);
+    // During an outage a cached key is served only for the wrapped key it came from.
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&second);
+    assert!(f.get(&first).is_err());
+}
+
+#[test]
 fn a_key_class_error_drops_only_that_tenant() {
     for kind in [
         WrapErrorKind::KeyDenied,
@@ -128,7 +182,10 @@ fn a_key_class_error_drops_only_that_tenant() {
         for k in [&a1, &a2, &b1, &b2] {
             f.ok(k);
         }
-        let held: Weak<UnwrappedKey> = Arc::downgrade(&f.get(&a2).unwrap());
+        let h2 = f.get(&a2).unwrap();
+        let held: Weak<UnwrappedKey> = Arc::downgrade(h2.key());
+        let hb = f.get(&b1).unwrap();
+        assert!(f.cache.is_current(&h2) && f.cache.is_current(&hb));
 
         // Only a1 is due for a refresh; it is refused.
         f.clock.advance(CACHE);
@@ -137,8 +194,11 @@ fn a_key_class_error_drops_only_that_tenant() {
         assert_eq!(e.kind(), kind);
         assert_eq!(e.class(), ErrorClass::Key);
 
-        // Every acme key is gone at once, a2 too though it was not asked for.
+        // Every acme key is gone at once, a2 too though it was not asked for, and a
+        // handle given out earlier is no longer current.
         assert_eq!(f.cache.cached_keys("acme"), 0, "{kind}");
+        assert!(!f.cache.is_current(&h2), "{kind}");
+        drop(h2);
         assert!(held.upgrade().is_none(), "{kind}: the cache kept a copy");
         assert_eq!(f.cache.failing("acme"), Some(kind));
         let calls = f.kms.unwraps_for("acme");
@@ -148,12 +208,12 @@ fn a_key_class_error_drops_only_that_tenant() {
         );
         assert_eq!(f.kms.unwraps_for("acme"), calls + 1);
 
-        // beta keeps its keys; a refresh within its own time is no call.
+        // beta keeps its keys and its handles.
         assert_eq!(f.cache.cached_keys("beta"), 2, "{kind}");
+        assert!(f.cache.is_current(&hb), "{kind}");
         assert_eq!(f.cache.failing("beta"), None);
         let beta_calls = f.kms.unwraps_for("beta");
         f.clock.advance(SEC);
-        // beta's keys are past cache_seconds now too, and the key service answers for beta.
         f.ok(&b1);
         f.ok(&b2);
         assert_eq!(f.kms.unwraps_for("beta"), beta_calls + 2);
@@ -169,15 +229,17 @@ fn service_errors_keep_keys_until_the_bound() {
     ] {
         let f = Fixture::new();
         let k = f.key("acme", "dek-1");
-        f.ok(&k);
+        let h = f.ok(&k);
         f.clock.advance(CACHE);
         f.kms.fail_all(Some(kind));
         f.ok(&k);
+        assert!(f.cache.is_current(&h));
         assert_eq!(f.cache.failing("acme"), Some(kind));
         f.clock.advance(BOUND - CACHE - SEC);
         f.ok(&k);
         assert_eq!(f.cache.cached_keys("acme"), 1);
         f.clock.advance(SEC);
+        assert!(!f.cache.is_current(&h), "{kind}: past the bound");
         let e = f.get(&k).unwrap_err();
         assert_eq!(e.kind(), kind);
         assert_eq!(
@@ -186,6 +248,37 @@ fn service_errors_keep_keys_until_the_bound() {
             "{kind}: dropped at the bound"
         );
     }
+}
+
+#[test]
+fn a_call_that_outlives_the_bound_does_not_serve_the_key() {
+    // The key is past cache_seconds but within the bound when the call starts; the call
+    // fails after the bound has passed.
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    f.ok(&k);
+    f.clock.advance(BOUND - 10 * SEC);
+    let clock = f.clock.clone();
+    f.kms
+        .on_unwrap(Some(Box::new(move || clock.advance(20 * SEC))));
+    f.kms.fail_all(Some(WrapErrorKind::Timeout));
+    assert!(f.get(&k).is_err());
+    assert_eq!(f.cache.cached_keys("acme"), 0);
+}
+
+#[test]
+fn a_use_drops_the_tenants_keys_past_the_bound() {
+    let f = Fixture::new();
+    let old = f.key("acme", "dek-old");
+    let new = f.key("acme", "dek-new");
+    f.ok(&old);
+    f.clock.advance(BOUND - 100 * SEC);
+    f.ok(&new);
+    f.clock.advance(100 * SEC);
+    // A hit on `new` makes no call and drops `old`, now at the bound.
+    f.ok(&new);
+    assert_eq!(f.kms.unwraps(), 2);
+    assert_eq!(f.cache.cached_keys("acme"), 1);
 }
 
 #[test]
@@ -216,9 +309,8 @@ fn a_refused_shared_credential_keeps_every_tenants_keys() {
     f.ok(&b);
     f.clock.advance(SEC);
     assert_eq!(f.get(&a).unwrap_err().class(), ErrorClass::Credential);
-    // The call's own sweep dropped beta's key as well.
-    assert!(f.cache.is_empty());
     assert_eq!(f.get(&b).unwrap_err().class(), ErrorClass::Credential);
+    assert!(f.cache.is_empty());
 }
 
 #[test]
@@ -265,14 +357,12 @@ fn the_bound_holds_across_a_wall_clock_jump() {
         let k = f.key("acme", "dek-1");
         f.ok(&k);
         f.kms.fail_all(Some(WrapErrorKind::Unavailable));
-        // Within the bound on every clock: kept.
         if forward {
             f.clock.wall_forward(BOUND - SEC);
         } else {
             f.clock.wall_back(BOUND - SEC);
         }
         f.ok(&k);
-        // One more second of wall clock: dropped, though the boot clock has not moved.
         if forward {
             f.clock.wall_forward(SEC);
         } else {
@@ -313,22 +403,22 @@ fn a_good_call_after_an_outage_restores() {
 }
 
 #[test]
-fn the_cache_holds_at_most_max_cached_keys() {
+fn the_size_bound_is_per_tenant() {
     let f = Fixture::with(CacheConfig::new(300, 900, 3).unwrap());
-    let keys: Vec<Key> = (0..4)
-        .map(|i| {
-            f.key(
-                if i % 2 == 0 { "acme" } else { "beta" },
-                &format!("dek-{i}"),
-            )
-        })
-        .collect();
+    let keys: Vec<Key> = (0..4).map(|i| f.key("acme", &format!("dek-{i}"))).collect();
+    let theirs = f.key("beta", "dek-1");
+    f.ok(&theirs);
     for k in &keys[..3] {
         f.ok(k);
     }
-    f.ok(&keys[0]); // keys[1] is now the least recently used
+    f.ok(&keys[0]); // keys[1] is now acme's least recently used
     f.ok(&keys[3]);
-    assert_eq!(f.cache.len(), 3);
+    assert_eq!(f.cache.cached_keys("acme"), 3);
+    assert_eq!(
+        f.cache.cached_keys("beta"),
+        1,
+        "acme's reads leave beta alone"
+    );
     let calls = f.kms.unwraps();
     f.ok(&keys[0]);
     f.ok(&keys[2]);
@@ -340,7 +430,35 @@ fn the_cache_holds_at_most_max_cached_keys() {
         calls + 1,
         "the least recently used was dropped"
     );
-    assert_eq!(f.cache.len(), 3);
+
+    // During an outage, beta still has its key, whatever acme read.
+    let more: Vec<Key> = (4..10)
+        .map(|i| f.key("acme", &format!("dek-{i}")))
+        .collect();
+    for k in &more {
+        f.ok(k);
+    }
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&theirs);
+}
+
+#[test]
+fn a_key_used_during_an_outage_counts_as_recently_used() {
+    let f = Fixture::with(CacheConfig::new(300, 900, 2).unwrap());
+    let a = f.key("acme", "dek-a");
+    let b = f.key("acme", "dek-b");
+    let c = f.key("acme", "dek-c");
+    f.ok(&a);
+    f.ok(&b);
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&a); // served from the cache, and now more recent than b
+    f.kms.fail_all(None);
+    f.ok(&c); // drops the least recently used: b
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&a);
+    assert!(f.get(&b).is_err());
 }
 
 #[test]
@@ -348,16 +466,20 @@ fn a_sweep_drops_keys_past_the_bound_without_a_call() {
     let f = Fixture::new();
     let a = f.key("acme", "dek-1");
     let b = f.key("beta", "dek-1");
-    f.ok(&a);
+    let ha = f.ok(&a);
     f.clock.advance(CACHE);
-    f.ok(&b);
+    let hb = f.ok(&b);
     f.clock.advance(BOUND - CACHE);
     assert_eq!(f.cache.sweep(), 1);
     assert_eq!(f.cache.cached_keys("acme"), 0);
     assert_eq!(f.cache.cached_keys("beta"), 1);
+    assert!(!f.cache.is_current(&ha));
+    assert!(f.cache.is_current(&hb));
     assert_eq!(f.kms.unwraps(), 2);
     assert_eq!(f.cache.forget_tenant("beta"), 1);
+    assert!(!f.cache.is_current(&hb));
     assert!(f.cache.is_empty());
+    assert_eq!(f.cache.tenants(), 0, "tenants with nothing are not kept");
 }
 
 /// A key service whose unwrap waits until the test lets it go.
@@ -369,10 +491,10 @@ struct Gate {
 
 impl KeyWrapper for Gate {
     fn backend(&self) -> &'static str {
-        "gate"
+        "fake"
     }
     fn key_ref(&self) -> &str {
-        "gate"
+        "fake-kek"
     }
     fn wrap(
         &self,
@@ -416,19 +538,32 @@ fn a_call_that_started_before_a_withdrawal_does_not_put_its_key_back() {
     let ctx = WrapContext::new("acme", "dek-1", KeyPurpose::Dek).unwrap();
     let bytes = random_key();
     let wrapped = gate.wrap(&bytes, &ctx, soon()).unwrap();
+    // Another key of the tenant, refused while the first call waits.
+    let refusing = FakeWrapper::default();
+    let other = WrapContext::new("acme", "dek-2", KeyPurpose::Dek).unwrap();
+    let other_wrapped = refusing.wrap(&random_key(), &other, soon()).unwrap();
+    refusing.fail_tenant("acme", Some(WrapErrorKind::KeyDenied));
 
     std::thread::scope(|s| {
         let t = s.spawn(|| cache.unwrap(&gate, &wrapped, &ctx, soon()));
         started_rx.recv().unwrap();
-        cache.forget_tenant("acme");
+        assert!(cache
+            .unwrap(&refusing, &other_wrapped, &other, soon())
+            .is_err());
         go_tx.send(()).unwrap();
         let got = t.join().unwrap().unwrap();
         assert_eq!(got.expose(), &bytes, "the caller still gets its key");
+        assert!(!cache.is_current(&got), "but its handle is not current");
     });
     assert_eq!(
         cache.cached_keys("acme"),
         0,
-        "but the cache does not keep it"
+        "and the cache does not keep it"
+    );
+    assert_eq!(
+        cache.failing("acme"),
+        Some(WrapErrorKind::KeyDenied),
+        "and the withdrawal still shows"
     );
 }
 
@@ -437,18 +572,16 @@ fn keys_never_print_their_bytes() {
     let f = Fixture::new();
     let k = f.key("acme", "dek-1");
     let got = f.get(&k).unwrap();
-    let hex: String = k.bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let list = format!("{:?}", k.bytes);
-    for shown in [
-        format!("{got:?}"),
-        format!("{got:#?}"),
-        format!("{:?}", f.cache),
-        format!("{:?}", f.kms),
-        format!("{:?}", k.wrapped),
+    for (what, shown) in [
+        ("UnwrappedKey", format!("{:?} {:#?}", got.key(), got.key())),
+        ("KeyHandle", format!("{got:?} {got:#?}")),
+        ("KeyCache", format!("{:?} {:#?}", f.cache, f.cache)),
+        ("FakeWrapper", format!("{:?} {:#?}", f.kms, f.kms)),
+        ("Wrapped", format!("{:?} {:#?}", k.wrapped, k.wrapped)),
     ] {
-        assert!(!shown.contains(&hex) && !shown.contains(&list), "{shown}");
+        assert_no_key_in(&shown, &k.bytes, what);
     }
-    assert_eq!(format!("{got:?}"), "UnwrappedKey([redacted])");
+    assert_eq!(format!("{:?}", got.key()), "UnwrappedKey([redacted])");
 }
 
 #[test]
@@ -479,11 +612,4 @@ fn the_bounds_are_checked() {
         CacheConfig::new(300, 900, 0),
         Err(CacheConfigError::MaxCachedKeys)
     );
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[test]
-fn a_cache_marks_the_process_not_dumpable() {
-    let _f = Fixture::new();
-    assert_eq!(attenuo_kms::process::is_dumpable(), Some(false));
 }

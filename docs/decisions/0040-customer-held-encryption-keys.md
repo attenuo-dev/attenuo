@@ -165,7 +165,7 @@ KEK per tenant --wraps--> DEK rows and index key rows --unwrap--> key cache (zer
 
 **The cache.** Unwrapped keys live in `Zeroizing` buffers and in `ring` key objects.
 
-- A key is kept for `cache_seconds` (default 300) after its last successful KMS call, then unwrapped again. Each DEK in use costs one KMS call per `cache_seconds`, which the customer sees in their KMS log.
+- A key is kept for `cache_seconds` (default 300) after its last successful KMS call, then unwrapped again. Each DEK in use costs about one KMS call per `cache_seconds`, which the customer sees in their KMS log; several requests that find the same key due at the same moment may each make a call (amendment below).
 - A key-level refusal (section 5) drops every cached key of that tenant at once.
 - When the KMS cannot be reached, or attenuo's own credential is refused, cached keys are kept up to `max_unavailable_seconds` (default 900) after the last successful call, then dropped. attenuo cannot tell an outage from a withdrawal it was not told about, so this is also the worst-case time from a withdrawal to the last read (Owner decision 3).
 - Both bounds are measured on a clock that keeps counting while the host is suspended (`CLOCK_BOOTTIME` on Linux, through `rustix`; `Instant` does not count suspend there), and a key is also dropped when the wall clock has moved more than the bound. A paused virtual machine is not covered: its memory holds the keys while it is paused, and a snapshot of it holds them for ever.
@@ -190,7 +190,7 @@ Once a tenant's keys are dropped (the bound above, or a refusal):
 **AEAD (N1).** AES-256-GCM from `ring::aead`, 96-bit nonce, 128-bit tag, key from HKDF (section 3).
 
 - **Nonces**: 96 random bits per encryption. At 2^28 encryptions per DEK the chance that two nonces collide is about 2^-41, far below NIST's 2^-32 target. Each DEK encrypts in one process only (section 3), so HA pairs, restarts and takeovers share no nonce space and no counter is kept in the database.
-- **Associated data**, canonical JSON: a record, `["attenuo-seal-record-v1", header]` (section 2); a column value, `["attenuo-seal-value-v1", tenant, table, column, primary key values..., dek_id]`; a wrapped key (file backend), `["attenuo-dek-wrap-v1", tenant, dek_id, purpose]`.
+- **Associated data**, canonical JSON: a record, `["attenuo-seal-record-v1", header]` (section 2); a column value, `["attenuo-seal-value-v1", tenant, table, column, primary key values..., dek_id]`; a wrapped key (file backend), `["attenuo-dek-wrap-v1", backend, kek_version, tenant, dek_id, purpose]` (amendment below).
 - **No trial decryption.** Every envelope names its DEK, and a DEK is checked against its commitment before use, so attenuo never tries several keys on one ciphertext.
 - **Why not N2 (counter nonces):** one bug that resumes a DEK repeats nonces, and a repeated GCM nonce leaks the authentication key. **Why not N3:** `ring` has neither; a RustCrypto crate would fit `deny.toml`'s licences but adds a second AES implementation to review, for a margin N1 has by capping DEK use.
 
@@ -217,7 +217,7 @@ A backend must tell the classes apart. For Vault, where a policy refusal, a miss
 
 **Backends.**
 
-1. **`file`**: 32 random bytes in base64, mode `0600`, owned by the server's user; wrapping with AES-256-GCM in process. The key is in memory for the process's life. The start refuses a key file in the database's directory. Shredding is deleting the file and every copy.
+1. **`file`**: 32 random bytes in base64, in a file owned by the server's user with no access for its group or others (mode `0600` or `0400`), or owned by root with at most read for its group and none for others (`0640` or `0440`), as for the TLS key file; refused on a system without Unix owners and modes; wrapping with AES-256-GCM in process. The key is in memory for the process's life. The start refuses a key file in the database's directory. Shredding is deleting the file and every copy.
 2. **`vault`**: Vault Transit with an `aes256-gcm96` key, through `encrypt`, `decrypt` and `rewrap`. The connection settings and rules are those of `[issuer.vault]` (ADR-0035). The client moves from `vault_signer.rs` into `attenuo-kms` so the signer and the wrapper share it.
 3. **Later: `aws-kms` and `gcp-kms`.** ADR-0041 (a cloud KMS signer, written in parallel) adds the cloud clients to `attenuo-kms`; the wrappers reuse them. Config sections follow the Vault pattern (`[encryption.aws_kms]`) with the same names for the shared connection settings; if ADR-0041 introduces named connections, `[encryption]` takes `connection = "<name>"`.
 
@@ -328,7 +328,7 @@ attenuo learns of 1 and 2 at its next KMS call, at most `cache_seconds` later, o
 
 **Import.** `attenuo store import` and `attenuo tenant import` copy envelopes and key rows as stored, verify the source chain without the key, and check that the target's KEK unwraps every copied key and that each matches its commitment before they commit.
 
-**Cost to measure** (plan PR 14): an append with one seal, four tag HMACs and the envelope; the signer opening every entry it signs; row size (about a third more for base64, plus about 200 bytes of header and tags); `GET /admin/audit` with opening; **long reads over many DEKs** (a year of history with one DEK per process per day is several hundred DEKs, each one KMS unwrap at first use: the cache holds at most `max_cached_keys`, default 1024, unwraps run in parallel up to 8, and a read that needs more than `max_unwraps_per_request`, default 64, answers what it opened and a cursor); start-up with many tenants; the capacity benchmark with and without encryption.
+**Cost to measure** (plan PR 14): an append with one seal, four tag HMACs and the envelope; the signer opening every entry it signs; row size (about a third more for base64, plus about 200 bytes of header and tags); `GET /admin/audit` with opening; **long reads over many DEKs** (a year of history with one DEK per process per day is several hundred DEKs, each one KMS unwrap at first use: the cache holds at most `max_cached_keys` per tenant, default 1024, unwraps run in parallel up to 8, and a read that needs more than `max_unwraps_per_request`, default 64, answers what it opened and a cursor); start-up with many tenants; the capacity benchmark with and without encryption.
 
 ### 9. Threat model
 
@@ -404,7 +404,14 @@ The second step (plan PR 2, `crates/attenuo-kms`) fixed these details of section
 
 1. **One more key-class kind, `unwrap_refused`**: the wrapped key does not unwrap under this KEK and context (another tenant, id or purpose, another KEK, changed bytes). It withdraws the tenant's keys like the other key-class kinds.
 2. **The `file` backend wraps under a key derived from the KEK**: HKDF-SHA256, salt empty, info `attenuo-kek-file-wrap-v1`. The KEK is never used as a key itself, as with DEKs and index keys.
-3. **A key file that is gone or holds another key** is a key-class error at the next read (every `cache_seconds`). A new key is not taken up until a restart.
+3. **The key file is read at every wrap, unwrap and rewrap** and compared with the key read at start; the cache keeps those calls to about one per key per `cache_seconds`. A file that is gone or holds another key is a key-class error at once. A file with another key is never taken up.
+4. **The wrap context binds the backend and the KEK version**: the associated data of a wrapped key is `["attenuo-dek-wrap-v1", backend, kek_version, tenant, key_id, purpose]` (section 5's form, with the backend name and the version as a JSON number added).
+5. **Wraps under one file key.** Every node that uses a key file wraps under the same derived key, with random 96-bit nonces, for the KEK's whole life. A KEK wraps a few keys per tenant per process start and per day, so even a million wraps give a chance of a repeated nonce of about 2^-57, far within the limit of 2^32 encryptions per key.
+6. **`max_cached_keys` is per tenant**, so one tenant reading many old DEKs never pushes out another tenant's keys.
+7. **The bounds hold for what the cache gives out.** A caller that keeps an unwrapped key, or a key object built from it, across requests checks that the tenant's keys have not been withdrawn, forgotten or dropped at their bound since (`KeyCache::is_current`) before each use.
+8. **A hit must match the wrapped key** (backend, KEK reference and version, bytes) as well as the tenant, id and purpose, so a key row replaced under the same id is unwrapped again.
+9. **No single flight.** Concurrent requests that find a key due at once each call the KMS; plan PR 9 adds one call per key and a pause between tries during an outage.
+10. **Marking the process not dumpable** is the program's choice, made once at start, not a side effect of building a cache or a key file wrapper.
 
 ### 10. Out of scope
 

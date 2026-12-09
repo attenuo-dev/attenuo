@@ -79,7 +79,11 @@ pub struct FakeWrapper {
     fail_tenant: Mutex<HashMap<String, WrapErrorKind>>,
     unwraps: AtomicU64,
     unwraps_by_tenant: Mutex<HashMap<String, u64>>,
+    on_unwrap: Mutex<Option<OnUnwrap>>,
 }
+
+/// A function the fake runs inside each unwrap, before it answers.
+pub type OnUnwrap = Box<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for FakeWrapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,6 +109,15 @@ impl FakeWrapper {
             Some(k) => m.insert(tenant.to_owned(), k),
             None => m.remove(tenant),
         };
+    }
+
+    /// Run `f` inside every unwrap call from now on, before the answer (to move a clock
+    /// while a call is under way). `None` to stop.
+    pub fn on_unwrap(&self, f: Option<OnUnwrap>) {
+        *self
+            .on_unwrap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = f;
     }
 
     /// How many unwrap calls were made, failed ones included.
@@ -180,6 +193,13 @@ impl KeyWrapper for FakeWrapper {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(ctx.tenant().to_owned())
             .or_default() += 1;
+        if let Some(f) = &*self
+            .on_unwrap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            f();
+        }
         self.hook(ctx)?;
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         match keys.get(wrapped.as_bytes()) {
