@@ -591,7 +591,7 @@ test('a path with an empty, "." or ".." segment is never sent', async () => {
   const requests = recordAdminRequests(c.page);
   for (const hash of ['#/approval/.', '#/lease/..', '#/lease/%2e%2E', '#/entry/..']) {
     await c.go(hash);
-    await c.page.locator('#status', { hasText: 'segment, so it is not sent' }).waitFor({ timeout: 5000 });
+    await c.page.locator('#status', { hasText: 'or a backslash or line break, so it is not sent' }).waitFor({ timeout: 5000 });
   }
   assert.deepEqual(requests, [], 'a path with a dot segment was sent');
   const urls = await c.page.evaluate(async () => {
@@ -602,9 +602,13 @@ test('a path with an empty, "." or ".." segment is never sent', async () => {
       tenantUrl('/admin/leases/%2E%2e/tree', false, 'alpha'),
       tenantUrl('/admin//audit', false, 'alpha'),
       tenantUrl('/admin/tenants/./access', true),
+      tenantUrl('/admin/leases/..\\..\\tenants', false, 'alpha'),
+      tenantUrl('/admin/leases/.\t./tree', false, 'alpha'),
+      tenantUrl('/admin/approvals/a\nb', false, 'alpha'),
+      tenantUrl('/admin/approvals/a\rb', false, 'alpha'),
     ];
   });
-  assert.deepEqual(urls, [null, null, null, null, null]);
+  assert.deepEqual(urls, [null, null, null, null, null, null, null, null, null]);
   c.problems.length = 0;
 });
 
@@ -814,5 +818,78 @@ test('an access that ends moves the page off the tenant, its cached policies for
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);
+  }
+});
+
+/** Rewrite tenant `t`'s tenant.toml with `edit` and reload the tenants; returns the old text. */
+async function editTenant(t, edit) {
+  const file = path.join(TENANTS_DIR, t, 'tenant.toml');
+  const before = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, edit(before));
+  const resp = await fetch(`${SERVER}/admin/tenants/reload`, {
+    method: 'POST', headers: { Authorization: `Bearer ${PLATFORM_TOKEN}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(resp.status, 200, await resp.text());
+  return before;
+}
+
+test('a fresh whoami with another role in the same tenant redraws the header and the buttons', async () => {
+  await select(c, 'beta');
+  await c.go('#/reload');
+  const keys = c.page.locator('#reload-keys button.primary');
+  await keys.waitFor();
+  assert.equal(await keys.isDisabled(), true, 'beta\'s viewer may reload keys');
+  assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · viewer`);
+  const old = await editTenant('beta', (t) => t.replace('role = "viewer"', 'role = "admin"'));
+  try {
+    // One tenant route answered as an unknown tenant: the page reads whoami again, finds beta
+    // still there with another role, and redraws without leaving it.
+    let once = false;
+    const fake = async (route) => {
+      if (once) return route.continue();
+      once = true;
+      await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ code: 'tenant_unknown', detail: 'no such tenant' }) });
+    };
+    const pred = (u) => u.pathname === '/t/beta/admin/audit';
+    await c.page.route(pred, fake);
+    try {
+      c.page.evaluate(async () => {
+        const { api } = await import('/admin/ui/api.js');
+        await api('/admin/audit?limit=1').catch(() => {});
+      }).catch(() => {});
+      await c.page.locator('#whoami', { hasText: `${NAME} · admin` }).waitFor({ timeout: 5000 });
+      await c.page.locator('#reload-keys button.primary:not([disabled])').waitFor({ timeout: 5000 });
+    } finally {
+      await c.page.unroute(pred, fake);
+    }
+    assert.equal(await c.page.locator('#tenant-select').inputValue(), 'beta');
+  } finally {
+    await editTenant('beta', () => old);
+  }
+  c.problems.length = 0;
+});
+
+test('the Platform page shows why a tenant\'s console roles give no role, as text', async () => {
+  // beta maps a claim the platform does not list.
+  const old = await editTenant('beta', (t) => t.replace('claim = "groups"', 'claim = "<b>team</b>"'));
+  await setGroups([...BASE_GROUPS, 'console-admins']);
+  const p = await Console.open(UI);
+  try {
+    await signIn(p);
+    await p.go('#/platform');
+    await p.page.locator('#platform-tenants tbody tr').first().waitFor();
+    const rows = {};
+    for (const row of await p.page.locator('#platform-tenants tbody tr').all()) {
+      const cells = await row.locator('td').allInnerTexts();
+      rows[cells[0]] = cells[4];
+    }
+    assert.match(rows.beta, /^\[\[console_roles\]\] entry 0: the claim "<b>team<\/b>" is not in the platform's \[admin_ui\.oidc\] tenant_claims \(\["groups"\]\)/);
+    assert.equal(rows.alpha, 'in force');
+    assert.equal(await p.page.locator('#platform-tenants td b').count(), 0);
+    assert.ok(!(await pickerOptions(p)).some(([v]) => v === 'beta'), 'beta still gives a role');
+  } finally {
+    await p.close();
+    await setGroups(BASE_GROUPS);
+    await editTenant('beta', () => old);
   }
 });

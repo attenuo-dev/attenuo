@@ -1,4 +1,4 @@
-//! The tenant views of the console (ADR-0039 sections 4 and 9, plan PR 16), end to end against
+//! The tenant views of the console (ADR-0039 sections 4 and 9), end to end against
 //! the test provider of the parent module, with tenancy on through the test-only constructor:
 //! a sign-in's roles come from the platform's mappings (`scope = "platform"`, `tenant =
 //! "default"`) and from each tenant's own `[[console_roles]]`; `whoami` lists exactly the
@@ -900,7 +900,7 @@ async fn a_tenant_mapping_an_unlisted_claim_gives_no_role_and_still_serves() {
         .unwrap();
     let why = alpha["console_roles_refused"].as_str().expect("the reason");
     assert!(
-        why.contains("`email`") && why.contains("team, groups"),
+        why.contains("\"email\"") && why.contains("[\"team\", \"groups\"]"),
         "{why}"
     );
     let beta = v["tenants"]
@@ -914,7 +914,8 @@ async fn a_tenant_mapping_an_unlisted_claim_gives_no_role_and_still_serves() {
 
 /// When sessions whose roles all come from tenant files hold seven eighths of the session
 /// table, another such sign-in is refused with its own text and counted; a sign-in with a
-/// role from the platform's own config still gets in.
+/// role from the platform's own config (on the platform only, or in the default tenant) still
+/// gets in.
 #[tokio::test]
 async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
     let h = start(&format!(
@@ -993,6 +994,15 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
         .metrics
         .render()
         .contains("attenuo_console_tenant_sessions_refused_total 1"));
+    // A role on the platform only: in.
+    h.idp.claims(|c| {
+        c.remove("team");
+        c.insert("groups".into(), json!(["platform-viewers"]));
+    });
+    let session = h.sign_in().await;
+    let (st, who) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who["roles"], json!({"platform": "viewer", "tenants": []}));
     // The default tenant's role comes from the platform's config: in.
     h.idp.claims(|c| {
         c.insert("groups".into(), json!(["staff"]));

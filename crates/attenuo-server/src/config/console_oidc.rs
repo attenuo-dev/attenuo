@@ -37,7 +37,22 @@ pub const MAX_STEP_UP_SECONDS: u64 = 24 * 60 * 60;
 /// person is in: never in `tenant_claims`, since a tenant mapping on one would let every
 /// account of the provider sign in.
 pub(super) const REGISTERED_CLAIMS: &[&str] = &[
-    "iss", "aud", "exp", "iat", "nbf", "nonce", "azp", "at_hash", "sid",
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "nonce",
+    "azp",
+    "auth_time",
+    "acr",
+    "amr",
+    "at_hash",
+    "c_hash",
+    "s_hash",
+    "sid",
 ];
 
 /// Most entries of `tenant_claims`.
@@ -95,9 +110,9 @@ pub struct ConsoleOidcSection {
     /// With tenancy on: the ID token claims a tenant's `[[console_roles]]` may map. Default
     /// empty: no tenant gives a console role. A mapping lets every account whose claim matches
     /// sign in to the console and see that tenant, so the platform decides which claims
-    /// tenants may use; claims that name the provider or the token rather than the person
-    /// (`iss`, `aud`, `exp`, `iat`, `nbf`, `nonce`, `azp`, `at_hash`, `sid`) can never be
-    /// listed. At most 16.
+    /// tenants may use; claims that name the provider, the token or the sign-in rather than the
+    /// person (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `nonce`, `azp`, `auth_time`,
+    /// `acr`, `amr`, `at_hash`, `c_hash`, `s_hash`, `sid`) can never be listed. At most 16.
     #[serde(default)]
     pub tenant_claims: Vec<String>,
     /// `[[admin_ui.oidc.roles]]`: which claim values give which role. A sign-in that maps to
@@ -146,6 +161,12 @@ fn default_true() -> bool {
     true
 }
 
+/// Whether `name` is a well-formed claim name: 1 to 128 bytes, no control character. The rule
+/// of `tenant_claims` entries and of a tenant's `[[console_roles]]` claims.
+pub fn claim_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_CLAIM_NAME_BYTES && !name.chars().any(char::is_control)
+}
+
 /// `tenant_claims`: at most [`MAX_TENANT_CLAIMS`] distinct names, none empty, none longer
 /// than 128 bytes, none of [`REGISTERED_CLAIMS`].
 ///
@@ -161,7 +182,7 @@ pub(super) fn check_tenant_claims(claims: &[String]) -> anyhow::Result<()> {
         );
     }
     for (i, c) in claims.iter().enumerate() {
-        if c.is_empty() || c.len() > MAX_CLAIM_NAME_BYTES || c.chars().any(char::is_control) {
+        if !claim_name_ok(c) {
             anyhow::bail!(
                 "[admin_ui.oidc] tenant_claims entry {i}: a claim name of 1 to \
                  {MAX_CLAIM_NAME_BYTES} bytes with no control character"
@@ -618,9 +639,27 @@ mod tests {
             "step_up_acr must be",
         );
         fails(&|s| s.roles.clear(), "nobody could sign in");
-        for claim in REGISTERED_CLAIMS {
+        // Spelled out, so that taking a name off the list fails here.
+        for claim in [
+            "iss",
+            "sub",
+            "aud",
+            "exp",
+            "iat",
+            "nbf",
+            "jti",
+            "nonce",
+            "azp",
+            "auth_time",
+            "acr",
+            "amr",
+            "at_hash",
+            "c_hash",
+            "s_hash",
+            "sid",
+        ] {
             fails(
-                &|s| s.tenant_claims = vec!["groups".into(), (*claim).into()],
+                &|s| s.tenant_claims = vec!["groups".into(), claim.into()],
                 &format!("entry 1: `{claim}` names the provider or the token"),
             );
         }

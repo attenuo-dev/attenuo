@@ -441,13 +441,13 @@ pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> 
         .enumerate()
         .find(|(_, m)| !listed.contains(&m.claim))?;
     Some(format!(
-        "[[console_roles]] entry {i}: the claim `{}` is not in the platform's [admin_ui.oidc] \
+        "[[console_roles]] entry {i}: the claim {:?} is not in the platform's [admin_ui.oidc] \
          tenant_claims ({}); this tenant's console roles give no role until it is",
         m.claim,
         if listed.is_empty() {
             "which lists none".to_owned()
         } else {
-            listed.join(", ")
+            format!("{listed:?}")
         }
     ))
 }
@@ -464,6 +464,12 @@ fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
         if m.claim.is_empty() || m.value.is_empty() {
             return Err(format!(
                 "[[console_roles]] entry {i}: claim and value must not be empty"
+            ));
+        }
+        if !crate::config::claim_name_ok(&m.claim) {
+            return Err(format!(
+                "[[console_roles]] entry {i}: the claim must be a name of 1 to 128 bytes with \
+                 no control character"
             ));
         }
     }

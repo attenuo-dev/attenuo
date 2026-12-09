@@ -339,9 +339,9 @@ fn a_tenant_file_cannot_define_a_platform_operator() {
     f.load("acme").unwrap();
 }
 
-/// A tenant's `[[console_roles]]` give roles in that tenant only (ADR-0039 section 9, plan
-/// PR 14 test 6): an entry with `scope` or `tenant` is refused, and so is an empty claim or
-/// value, an unknown role, an unknown key and more than 32 entries; a well-formed list loads.
+/// A tenant's `[[console_roles]]` give roles in that tenant only (ADR-0039 section 9): an entry with `scope` or `tenant` is refused, and so is an empty
+/// claim or value, a claim name with a control character or over 128 bytes, an unknown role,
+/// an unknown key and more than 32 entries; a well-formed list loads.
 #[test]
 fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
     let f = Fixture::new();
@@ -380,6 +380,26 @@ fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
         let e = f.refused("acme");
         assert!(e.contains(needle), "{toml}: {e}");
     }
+    // A claim name with a control character, or longer than 128 bytes.
+    for claim in ["gro\\nups".to_owned(), "g".repeat(129)] {
+        f.write(
+            "acme",
+            &format!("[[console_roles]]\nclaim = \"{claim}\"\nvalue = \"ops\"\nrole = \"admin\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(
+            e.contains("a name of 1 to 128 bytes with no control character"),
+            "{e}"
+        );
+    }
+    f.write(
+        "acme",
+        &format!(
+            "[[console_roles]]\nclaim = \"{}\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "g".repeat(128)
+        ),
+    );
+    f.load("acme").unwrap();
     f.write("acme", &entry.repeat(33));
     assert!(f.refused("acme").contains("at most 32"));
     f.write("acme", &entry.repeat(32));
@@ -411,7 +431,7 @@ fn a_tenant_mapping_a_claim_the_platform_does_not_list_has_no_console_role() {
     assert!(spec.file.console_roles.is_empty());
     let why = spec.console_roles_refused.expect("the reason");
     assert!(
-        why.contains("entry 0") && why.contains("`groups`") && why.contains("which lists none"),
+        why.contains("entry 0") && why.contains("\"groups\"") && why.contains("which lists none"),
         "{why}"
     );
     // One of the two claims listed: the first unlisted one is named, and nothing is kept.
@@ -420,7 +440,7 @@ fn a_tenant_mapping_a_claim_the_platform_does_not_list_has_no_console_role() {
     assert!(spec.file.console_roles.is_empty());
     let why = spec.console_roles_refused.expect("the reason");
     assert!(
-        why.contains("entry 1") && why.contains("`email`") && why.contains("(groups)"),
+        why.contains("entry 1") && why.contains("\"email\"") && why.contains("([\"groups\"])"),
         "{why}"
     );
     // Both listed: both kept.

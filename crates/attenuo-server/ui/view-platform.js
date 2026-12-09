@@ -58,11 +58,15 @@ export async function platformView(root, refreshIdentity, setBusy = () => {}) {
   }
   const tenants = Array.isArray(list.tenants) ? list.tenants.filter((t) => t && tenantNameOk(t.name)) : [];
   replace(listBox, tenants.length
-    ? table(['Name', 'Display name', 'State', 'Loaded at', 'Last error'], tenants.map((t) => h('tr', null,
+    ? table(['Name', 'Display name', 'State', 'Loaded at', 'Console roles', 'Last error'], tenants.map((t) => h('tr', null,
       h('td', null, mono(t.name)),
       h('td', null, typeof t.display_name === 'string' ? t.display_name : h('span', { class: 'muted' }, 'none')),
       h('td', null, t.enabled ? pill('enabled', 'active') : t.loaded ? pill('disabled', 'expired') : pill('not loaded', 'revoked')),
       h('td', null, time(typeof t.loaded_at === 'string' ? t.loaded_at : null)),
+      // Why the tenant's [[console_roles]] give no role (a claim the platform does not list).
+      h('td', { class: 'wrap' }, typeof t.console_roles_refused === 'string'
+        ? h('span', { class: 'console-roles-refused' }, t.console_roles_refused)
+        : h('span', { class: 'muted' }, 'in force')),
       h('td', { class: 'wrap' }, typeof t.last_error === 'string' ? t.last_error : h('span', { class: 'muted' }, 'none')))))
     : empty('No tenant other than the default.'));
   replace(accessBox, accessForm([DEFAULT_TENANT, ...tenants.filter((t) => t.enabled).map((t) => t.name)], afterAccess, setBusy));

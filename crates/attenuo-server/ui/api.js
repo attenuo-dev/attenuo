@@ -204,11 +204,14 @@ export function routeAvailable(path) {
 
 /**
  * Whether `path` (its query aside) has an empty, `.` or `..` segment, spelled out or
- * percent-encoded (`%2e`): the browser would resolve it into another route.
+ * percent-encoded (`%2e`), or a backslash, tab, CR or LF anywhere in a segment: the browser
+ * would resolve it into another route (it reads a backslash as `/` and drops tabs and line
+ * breaks).
  */
 export function hasDotSegment(path) {
   const segments = String(path).split('?')[0].split('/').slice(1);
   return segments.some((s) => {
+    if (/[\\\t\r\n]/.test(s)) return true;
     const d = s.replace(/%2e/gi, '.');
     return d === '' || d === '.' || d === '..';
   });
@@ -407,7 +410,7 @@ export async function api(path, opts = {}) {
   const url = tenantUrl(path, platform);
   if (url === null) {
     const err = hasDotSegment(path)
-      ? new ApiError(0, 'bad_path', `${path} has an empty, "." or ".." segment, so it is not sent`)
+      ? new ApiError(0, 'bad_path', `${path} has an empty, "." or ".." segment, or a backslash or line break, so it is not sent`)
       : new ApiError(0, 'not_for_tenant', `${path} is not a route of the selected tenant`);
     if (!(opts.quiet || []).includes(0)) showError(err.message);
     throw err;

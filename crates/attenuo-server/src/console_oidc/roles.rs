@@ -282,6 +282,43 @@ fn base(s: &ConsoleSession) -> AdminIdentity {
 mod tests {
     use super::*;
 
+    /// A role counts as the platform's own config on the platform, in the default tenant or
+    /// without tenancy; a session with tenants' roles only does not.
+    #[test]
+    fn from_platform_config_names_the_platforms_own_roles() {
+        let tenants = |names: &[&str]| -> BTreeMap<String, AdminRole> {
+            names
+                .iter()
+                .map(|n| ((*n).to_owned(), AdminRole::Admin))
+                .collect()
+        };
+        let roles = |unscoped, platform, names: &[&str]| SessionRoles {
+            unscoped,
+            platform,
+            tenants: tenants(names),
+        };
+        let v = Some(AdminRole::Viewer);
+        assert!(roles(None, v, &[]).from_platform_config(), "platform only");
+        assert!(
+            roles(None, None, &["default"]).from_platform_config(),
+            "default only"
+        );
+        assert!(
+            !roles(None, None, &["alpha", "beta"]).from_platform_config(),
+            "tenants only"
+        );
+        assert!(
+            roles(None, v, &["alpha"]).from_platform_config(),
+            "platform and a tenant"
+        );
+        assert!(
+            roles(None, None, &["alpha", "default"]).from_platform_config(),
+            "default and a tenant"
+        );
+        assert!(roles(v, None, &[]).from_platform_config(), "tenancy off");
+        assert!(!roles(None, None, &[]).from_platform_config(), "no role");
+    }
+
     fn session() -> ConsoleSession {
         ConsoleSession {
             id_sha256: [7; 32],

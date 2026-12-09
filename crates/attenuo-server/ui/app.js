@@ -326,9 +326,13 @@ async function retryStepUp(action) {
   }
 }
 
+// The role the header shows now: a fresh `whoami` with another one redraws the page.
+let shownRole = null;
+
 /** The header's name and role: the role where the page acts now (the selected tenant's). */
 function showWho() {
   const who = getIdentity();
+  shownRole = currentRole();
   const role = currentRole() ?? (platformRole() ? `platform ${platformRole()}` : 'no role');
   if (who && inSession()) {
     // Every part is text: the display name comes from the identity provider's claims.
@@ -397,7 +401,14 @@ function onTenantPage() {
  * stays). Whether the selected tenant changed.
  */
 function applyTenant(name, redraw = true) {
-  if (name === selectedTenant()) return false;
+  if (name === selectedTenant()) {
+    // The same tenant, maybe with another role in a fresh `whoami`: the header and a tenant
+    // page's buttons follow it. Nothing in flight is aborted.
+    const before = shownRole;
+    showWho();
+    if (currentRole() !== before && redraw && hasToken() && onTenantPage()) route();
+    return false;
+  }
   forgetPolicyCache();
   forgetReloadsInFlight();
   if (name === null || !selectTenant(name)) clearTenant();
