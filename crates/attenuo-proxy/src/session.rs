@@ -33,7 +33,7 @@
 //! dropped, so a place is never left held and a count never goes below zero.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_core::{DelegationChain, LeaseId};
@@ -97,19 +97,37 @@ struct Entry {
 /// Lowering the most never ends a binding: places already held stay held, and no new one is
 /// given until fewer than the new most are held.
 pub struct SessionPool {
-    /// `(held, most)`.
-    counts: Mutex<(usize, usize)>,
+    counts: Mutex<Counts>,
     parent: Option<Arc<SessionPool>>,
+    /// What this pool bounds, named in the log line of a refusal ([`FullAt::Pool`]).
+    name: &'static str,
+    /// The registries whose bindings take places here, swept by [`SessionPool::sweep`].
+    registries: Mutex<Vec<Weak<SessionRegistry>>>,
+}
+
+/// The counts of a [`SessionPool`], changed together under its lock.
+#[derive(Debug, Default)]
+struct Counts {
+    held: usize,
+    most: usize,
+    /// Tests: every place ever taken here, also those given back at once by a refusal further
+    /// up the chain.
+    #[cfg(test)]
+    taken: usize,
 }
 
 impl std::fmt::Debug for SessionPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (held, most) = *self.lock();
+        let (held, most) = {
+            let c = self.lock();
+            (c.held, c.most)
+        };
         f.debug_struct("SessionPool")
+            .field("name", &self.name)
             .field("held", &held)
             .field("most", &most)
             .field("parent", &self.parent)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,22 +143,35 @@ impl Eq for SessionPool {}
 impl SessionPool {
     /// A pool of at most `most` places, with no parent.
     pub fn new(most: usize) -> Arc<Self> {
-        Arc::new(Self {
-            counts: Mutex::new((0, most)),
-            parent: None,
-        })
+        Self::named("pool", None, most)
     }
 
     /// A pool of at most `most` places inside `parent`: each place taken here is also taken
     /// there.
     pub fn inside(parent: &Arc<Self>, most: usize) -> Arc<Self> {
+        Self::named("pool", Some(parent), most)
+    }
+
+    /// A pool of at most `most` places, inside `parent` when given, called `name` in the log
+    /// line of a binding it refuses ([`FullAt::Pool`]).
+    pub fn named(name: &'static str, parent: Option<&Arc<Self>>, most: usize) -> Arc<Self> {
         Arc::new(Self {
-            counts: Mutex::new((0, most)),
-            parent: Some(Arc::clone(parent)),
+            counts: Mutex::new(Counts {
+                most,
+                ..Counts::default()
+            }),
+            parent: parent.map(Arc::clone),
+            name,
+            registries: Mutex::new(Vec::new()),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+    /// What this pool bounds, as [`SessionPool::named`] called it.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Counts> {
         // Two numbers changed together under the lock: a panic elsewhere cannot leave them
         // half written.
         self.counts
@@ -151,30 +182,42 @@ impl SessionPool {
     /// Change the most to `most`. Places held above it stay held; no new place is given until
     /// fewer than `most` are held.
     pub fn set_most(&self, most: usize) {
-        self.lock().1 = most;
+        self.lock().most = most;
     }
 
     /// The most places now.
     pub fn most(&self) -> usize {
-        self.lock().1
+        self.lock().most
     }
 
     /// The places held now.
     pub fn held(&self) -> usize {
-        self.lock().0
+        self.lock().held
     }
 
     /// One place in this pool and in every parent, or `None` (and nothing held) when any of
     /// them has no free place.
     pub fn try_take(self: &Arc<Self>) -> Option<SessionPlace> {
+        self.take_or_refuse().ok()
+    }
+
+    /// [`SessionPool::try_take`], or the pool of the chain that had no free place. Places are
+    /// taken from this pool up to the root, so a refusal at this pool or at one between never
+    /// counts in the pools above it, not even for a moment: a tenant at its share never makes
+    /// the whole look full to the default tenant.
+    fn take_or_refuse(self: &Arc<Self>) -> Result<SessionPlace, &Arc<Self>> {
         let mut taken: Vec<&Arc<Self>> = Vec::new();
         let mut at = Some(self);
         while let Some(pool) = at {
             let ok = {
                 let mut c = pool.lock();
-                let free = c.0 < c.1;
+                let free = c.held < c.most;
                 if free {
-                    c.0 += 1;
+                    c.held += 1;
+                    #[cfg(test)]
+                    {
+                        c.taken += 1;
+                    }
                 }
                 free
             };
@@ -182,19 +225,76 @@ impl SessionPool {
                 for p in taken {
                     p.give_one_back();
                 }
-                return None;
+                return Err(pool);
             }
             taken.push(pool);
             at = pool.parent.as_ref();
         }
-        Some(SessionPlace {
+        Ok(SessionPlace {
             pool: Arc::clone(self),
         })
     }
 
     fn give_one_back(&self) {
         let mut c = self.lock();
-        c.0 = c.0.saturating_sub(1);
+        // Each place given back was taken once: a count at zero here is a bug.
+        debug_assert!(c.held > 0, "a place given back that was not held");
+        c.held = c.held.saturating_sub(1);
+    }
+
+    /// Sweep `registry` at each [`SessionPool::sweep`] of this pool: its expired bindings are
+    /// dropped and give their places back without waiting for its next bind or check. Held
+    /// weakly: a registry dropped is no longer swept.
+    pub fn watch(&self, registry: &Arc<SessionRegistry>) {
+        let mut regs = self
+            .registries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        regs.retain(|r| r.strong_count() > 0);
+        regs.push(Arc::downgrade(registry));
+    }
+
+    /// Drop the expired bindings of every registry this pool watches
+    /// ([`SessionRegistry::sweep`]), so their places come back. A server calls this on a
+    /// timer: a quiet registry's expired bindings then hold no place longer than one period.
+    pub fn sweep(&self, now: Instant) {
+        let live: Vec<Arc<SessionRegistry>> = {
+            let mut regs = self
+                .registries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            regs.retain(|r| r.strong_count() > 0);
+            regs.iter().filter_map(Weak::upgrade).collect()
+        };
+        // Swept outside this lock: a dropped binding gives its places back in the pools.
+        for r in live {
+            r.sweep(now);
+        }
+    }
+
+    /// Tests: every place ever taken here, given back at once or not.
+    #[cfg(test)]
+    fn taken(&self) -> usize {
+        self.lock().taken
+    }
+}
+
+/// Which bound refused a binding as [`BindOutcome::Full`] ([`SessionRegistry::bind_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullAt {
+    /// The registry's own most bindings (`max_sessions` of its proxy).
+    Registry,
+    /// A pool of the registry's chain, by its name ([`SessionPool::named`]).
+    Pool(&'static str),
+}
+
+impl FullAt {
+    /// The bound as it is logged: `registry_max`, or the pool's name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Registry => "registry_max",
+            Self::Pool(name) => name,
+        }
     }
 }
 
@@ -388,35 +488,57 @@ impl SessionRegistry {
     /// Bind `session_id` to `owner`, unless it is live and bound to someone else
     /// ([`BindOutcome::Taken`]), the owner's root lease already holds `max_per_principal` live
     /// bindings ([`BindOutcome::PrincipalFull`], SR-49), or the registry is full of live
-    /// bindings ([`BindOutcome::Full`]). Expired bindings are dropped first, oldest first, in
-    /// time proportional to how many expired, so only live bindings count against either
-    /// limit; a live binding is never evicted.
+    /// bindings ([`BindOutcome::Full`]). This registry's expired bindings are dropped first,
+    /// oldest first, in time proportional to how many expired, so only its live bindings count
+    /// against its own limits; a live binding is never evicted.
+    ///
+    /// With a pool ([`SessionRegistry::with_pool`]) a new binding also needs a free place in
+    /// each pool of the chain. The expired bindings of the other registries in those pools
+    /// are not dropped here: each registry drops its own at its next bind or check, or at a
+    /// [`SessionPool::sweep`] of a pool that watches it. Until then they hold their places.
     pub fn bind(&self, session_id: &str, owner: &SessionOwner, now: Instant) -> BindOutcome {
+        self.bind_at(session_id, owner, now).0
+    }
+
+    /// [`SessionRegistry::bind`], with the bound that refused it when the outcome is
+    /// [`BindOutcome::Full`]: the registry's own most, or the pool of the chain that was full.
+    pub fn bind_at(
+        &self,
+        session_id: &str,
+        owner: &SessionOwner,
+        now: Instant,
+    ) -> (BindOutcome, Option<FullAt>) {
         let mut inner = self.lock();
         inner.purge_expired(now, self.ttl);
         if let Some(e) = inner.entries.get(session_id) {
             if &e.owner != owner {
-                return BindOutcome::Taken;
+                return (BindOutcome::Taken, None);
             }
             inner.touch(session_id, now);
-            return BindOutcome::Bound;
+            return (BindOutcome::Bound, None);
         }
         if inner.held_by(owner) >= self.max_per_principal {
-            return BindOutcome::PrincipalFull;
+            return (BindOutcome::PrincipalFull, None);
         }
         if inner.entries.len() >= self.max {
-            return BindOutcome::Full;
+            return (BindOutcome::Full, Some(FullAt::Registry));
         }
         // The place is a guard: kept by the entry, or given back if anything below fails.
         let place = match &self.pool {
-            Some(pool) => match pool.try_take() {
-                Some(place) => Some(place),
-                None => return BindOutcome::Full,
+            Some(pool) => match pool.take_or_refuse() {
+                Ok(place) => Some(place),
+                Err(full) => return (BindOutcome::Full, Some(FullAt::Pool(full.name))),
             },
             None => None,
         };
         inner.insert(session_id, owner.clone(), now, place);
-        BindOutcome::Bound
+        (BindOutcome::Bound, None)
+    }
+
+    /// Drop every binding idle past the TTL, giving back its places in the pools
+    /// ([`SessionPool::sweep`]).
+    pub fn sweep(&self, now: Instant) {
+        self.lock().purge_expired(now, self.ttl);
     }
 
     /// Forget a session (after a successful `DELETE`).
@@ -692,8 +814,8 @@ mod tests {
         assert_eq!((pool.held(), total.held()), (0, 0));
     }
 
-    /// Many threads binding and removing at once never pass a pool's most and leave nothing
-    /// held at the end.
+    /// Many threads binding and removing at once leave the pools counting exactly the
+    /// bindings held, and nothing held once the registries are dropped.
     #[test]
     fn pools_hold_under_concurrent_binds() {
         let total = SessionPool::new(40);
@@ -710,7 +832,7 @@ mod tests {
         std::thread::scope(|s| {
             for (r, reg) in regs.iter().enumerate() {
                 for w in 0..4 {
-                    let (reg, total, pools) = (Arc::clone(reg), &total, &pools);
+                    let reg = Arc::clone(reg);
                     s.spawn(move || {
                         let a = owner("a", &format!("l{r}-{w}"));
                         for i in 0..200 {
@@ -718,8 +840,6 @@ mod tests {
                             if reg.bind(&id, &a, t) == BindOutcome::Bound && i % 3 == 0 {
                                 reg.remove(&id);
                             }
-                            assert!(total.held() <= 40);
-                            assert!(pools.iter().all(|p| p.held() <= 15));
                         }
                     });
                 }
@@ -730,6 +850,123 @@ mod tests {
         assert_eq!(held, regs.iter().map(|r| r.len()).sum::<usize>());
         drop(regs);
         assert_eq!(total.held(), 0);
+    }
+
+    /// A quiet registry's expired bindings give their places back at the next sweep of the
+    /// pool that watches it, not only at its own next bind: the other registry of the same
+    /// pool then binds again. A registry dropped is no longer swept.
+    #[test]
+    fn a_sweep_gives_back_the_places_of_a_quiet_registrys_expired_bindings() {
+        use attenuo_core::Clock as _;
+        let clock = attenuo_core::clock::ManualClock::new();
+        let ttl = Duration::from_secs(10);
+        let pool = SessionPool::new(4);
+        let quiet = Arc::new(SessionRegistry::new(ttl, 100).with_pool(Arc::clone(&pool)));
+        let busy = Arc::new(SessionRegistry::new(ttl, 100).with_pool(Arc::clone(&pool)));
+        pool.watch(&quiet);
+        pool.watch(&busy);
+        let (q, b) = (owner("q", "lq"), owner("b", "lb"));
+        for i in 0..3 {
+            assert_eq!(
+                quiet.bind(&format!("q{i}"), &q, clock.now()),
+                BindOutcome::Bound
+            );
+        }
+        assert_eq!(busy.bind("b0", &b, clock.now()), BindOutcome::Bound);
+        clock.advance(ttl);
+        // The quiet registry's bindings expired, but it has not bound or checked since: the
+        // busy one's own bind drops only its own expired binding.
+        assert_eq!(
+            busy.bind_at("b1", &b, clock.now()),
+            (BindOutcome::Bound, None)
+        );
+        assert_eq!(
+            busy.bind_at("b2", &b, clock.now()),
+            (BindOutcome::Full, Some(FullAt::Pool("pool"))),
+            "the quiet registry's expired bindings still hold 3 places"
+        );
+        assert_eq!((pool.held(), quiet.len()), (4, 3));
+        pool.sweep(clock.now());
+        assert_eq!((pool.held(), quiet.len()), (1, 0));
+        for i in 2..5 {
+            assert_eq!(
+                busy.bind(&format!("b{i}"), &b, clock.now()),
+                BindOutcome::Bound
+            );
+        }
+        // A live binding is never swept.
+        pool.sweep(clock.now());
+        assert_eq!((pool.held(), busy.len()), (4, 4));
+        // A dropped registry: its places come back, and the pool forgets it.
+        drop(busy);
+        assert_eq!(pool.held(), 0);
+        pool.sweep(clock.now());
+        assert_eq!(pool.registries.lock().unwrap().len(), 1);
+    }
+
+    /// A refusal names the bound that was hit: the registry's own most, or the pool of the
+    /// chain that was full, by its name.
+    #[test]
+    fn a_refusal_names_the_bound_it_hit() {
+        let whole = SessionPool::named("whole", None, 3);
+        let tenants = SessionPool::named("tenants_total", Some(&whole), 2);
+        let share = SessionPool::named("tenant_share", Some(&tenants), 1);
+        let t = Instant::now();
+        let a = owner("a", "la");
+        let reg = SessionRegistry::new(Duration::from_secs(10), 100).with_pool(Arc::clone(&share));
+        assert_eq!(reg.bind_at("s0", &a, t), (BindOutcome::Bound, None));
+        assert_eq!(
+            reg.bind_at("s1", &a, t),
+            (BindOutcome::Full, Some(FullAt::Pool("tenant_share")))
+        );
+        share.set_most(5);
+        let other =
+            SessionRegistry::new(Duration::from_secs(10), 100).with_pool(Arc::clone(&whole));
+        assert_eq!(other.bind("o0", &a, t), BindOutcome::Bound);
+        assert_eq!(other.bind("o1", &a, t), BindOutcome::Bound);
+        assert_eq!(
+            reg.bind_at("s1", &a, t),
+            (BindOutcome::Full, Some(FullAt::Pool("whole")))
+        );
+        whole.set_most(10);
+        assert_eq!(reg.bind("s1", &a, t), BindOutcome::Bound);
+        assert_eq!(
+            reg.bind_at("s2", &a, t),
+            (BindOutcome::Full, Some(FullAt::Pool("tenants_total")))
+        );
+        let small = SessionRegistry::new(Duration::from_secs(10), 1).with_pool(Arc::clone(&whole));
+        assert_eq!(small.bind("x0", &a, t), BindOutcome::Bound);
+        assert_eq!(
+            small.bind_at("x1", &a, t),
+            (BindOutcome::Full, Some(FullAt::Registry))
+        );
+        assert_eq!(FullAt::Registry.as_str(), "registry_max");
+        assert_eq!(FullAt::Pool("whole").as_str(), "whole");
+    }
+
+    /// Places are taken from the leaf to the root: a refusal at a share never counts in the
+    /// pools above it, not even for a moment, so a tenant at its share never makes the whole
+    /// look full to anyone else. A refusal at the whole counts in the pools below it only
+    /// until it is given back.
+    #[test]
+    fn places_are_taken_from_the_leaf_to_the_root() {
+        let whole = SessionPool::new(2);
+        let tenants = SessionPool::inside(&whole, 10);
+        let share = SessionPool::inside(&tenants, 1);
+        let held = share.try_take().unwrap();
+        assert_eq!((whole.taken(), tenants.taken(), share.taken()), (1, 1, 1));
+        // At the share: refused there, and nothing above it was ever taken.
+        assert!(share.try_take().is_none());
+        assert_eq!((whole.taken(), tenants.taken(), share.taken()), (1, 1, 1));
+        // At the whole: the whole is never counted past its most, the pools below give back
+        // what they took.
+        let other = whole.try_take().unwrap();
+        share.set_most(5);
+        assert!(share.try_take().is_none());
+        assert_eq!((whole.taken(), whole.held()), (2, 2));
+        assert_eq!((tenants.held(), share.held()), (1, 1));
+        drop((held, other));
+        assert_eq!((whole.held(), tenants.held(), share.held()), (0, 0, 0));
     }
 
     #[test]

@@ -275,7 +275,7 @@ struct AppState {
     /// [`ProxyConfig::upstream_response_timeout`].
     response_timeout: Duration,
     authorizer: Arc<dyn Authorizer>,
-    sessions: SessionRegistry,
+    sessions: Arc<SessionRegistry>,
     /// [`ProxyConfig::stream_recheck`].
     stream_recheck: Duration,
     /// [`ProxyConfig::require_listed_tools`].
@@ -386,6 +386,12 @@ pub fn router_with_clock(
         .with_max_per_principal(config.max_sessions_per_principal);
     if let Some(pool) = config.session_pool.clone() {
         sessions = sessions.with_pool(pool);
+    }
+    // A pool sweeps the registries in it ([`crate::SessionPool::sweep`]), so the expired
+    // bindings of a quiet proxy give their places back to the others.
+    let sessions = Arc::new(sessions);
+    if let Some(pool) = &config.session_pool {
+        pool.watch(&sessions);
     }
     let credentials = config.credentials;
     let upstreams = config
@@ -1230,9 +1236,10 @@ async fn adopt_session(
         return;
     };
     let outcome = match owner {
-        Some(o) => state.sessions.bind(&sid, o, state.clock.now()),
-        None => BindOutcome::Taken,
+        Some(o) => state.sessions.bind_at(&sid, o, state.clock.now()),
+        None => (BindOutcome::Taken, None),
     };
+    let (outcome, full_at) = outcome;
     match outcome {
         BindOutcome::Bound => {}
         BindOutcome::Taken => {
@@ -1243,8 +1250,11 @@ async fn adopt_session(
             response.headers_mut().remove(HEADER_MCP_SESSION_ID);
         }
         BindOutcome::Full => {
+            // Which bound: the proxy's own `max_sessions`, or with tenancy the tenant's
+            // share, the tenants' total or the whole.
             tracing::warn!(
                 session = %session_tag(&sid),
+                bound = full_at.map_or("registry_max", crate::session::FullAt::as_str),
                 "session registry full; refusing to bind a new session"
             );
             let body = attenuo_error(

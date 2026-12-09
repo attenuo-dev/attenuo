@@ -168,6 +168,9 @@ pub(crate) async fn reload_tenants(
     // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
     // lock from its check to its swap, so the platform's set does not change meanwhile.
     crate::tenancy::refuse_platform_tokens(&mut scan, &state.admin_credentials.snapshot());
+    // A tenant whose shares would leave a default share no place is refused: a tenant served
+    // before keeps what it had, one not served before is not served.
+    crate::tenancy::refuse_unfit_shares(&mut scan, &old, tenancy.totals());
     let (next, changes) = crate::tenancy::merge(&old, scan, now);
     for r in &changes.refused {
         tracing::warn!(

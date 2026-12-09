@@ -761,9 +761,12 @@ fn a_tenant_cannot_raise_its_own_limits_or_set_its_override() {
     f.write("acme", "[limits]\nmax_sessions = 5\n");
     let spec = f.load("acme").unwrap();
     assert_eq!(spec.caps.max_sessions, 5);
+    // A tenant's own value bounds its share and nothing else: it is not set by hand, so it
+    // takes no part of the tenants' total from the others.
+    let own = spec.caps.explicit;
     assert!(
-        spec.caps.explicit.max_sessions,
-        "a lowered share is set by hand"
+        !own.max_sessions && !own.max_in_flight && !own.replay_capacity && !own.audit_queue_max,
+        "a tenant's own [limits] value is not a share set by hand"
     );
     // The platform's override for acme: in_flight raised above `[tenancy]`'s, sessions set to
     // 3. Acme's own file may lower them, never raise them, also back to `[tenancy]`'s.

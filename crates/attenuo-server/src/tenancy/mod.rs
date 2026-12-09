@@ -63,6 +63,8 @@ pub struct Tenancy {
     caps: TenantCaps,
     /// The caps of each tenant `[tenancy.overrides]` names, in place of `caps`.
     overrides: BTreeMap<String, TenantCaps>,
+    /// What all tenants may hold together of each shared pool.
+    totals: crate::config::TenantTotals,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
@@ -140,6 +142,7 @@ impl Tenancy {
             keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
             overrides: section.override_caps(config)?,
+            totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -196,10 +199,9 @@ impl Tenancy {
         &self.caps
     }
 
-    /// The caps the platform gives the tenant `name`: its `[tenancy.overrides.<name>]` in
-    /// place of [`caps`](Self::caps) when it has one (a `tenant.toml` may lower them).
-    pub fn caps_of(&self, name: &str) -> &TenantCaps {
-        self.overrides.get(name).unwrap_or(&self.caps)
+    /// What all tenants other than the default may hold together of each shared pool.
+    pub(crate) fn totals(&self) -> &crate::config::TenantTotals {
+        &self.totals
     }
 
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
@@ -640,6 +642,79 @@ pub(crate) fn tenant_operators_in(
     }
     taken.sort();
     taken
+}
+
+/// The caps of each tenant `tenants` serves (loaded and enabled).
+pub(crate) fn served_caps(tenants: &Tenants) -> Vec<TenantCaps> {
+    tenants
+        .entries
+        .values()
+        .filter_map(|e| e.spec.as_ref().filter(|s| s.enabled).map(|s| s.caps))
+        .collect()
+}
+
+/// Refuse, in `scan`, each tenant that would leave a tenant with a default share no place of
+/// its own ([`crate::config::default_shares_fit`]), before [`merge`], so default shares never
+/// add up to more than a tenants' total. The tenants `old` serves come first and keep being
+/// served: one whose shares as loaded take no more than before is served with them; one whose
+/// shares grew is served with them if they fit, else refused, and keeps what it had (which
+/// fit). Then each tenant not served before (added, or enabled again), in name order: served
+/// if it fits, else refused and not served. The reason names the pool's key.
+pub(crate) fn refuse_unfit_shares(
+    scan: &mut Scan,
+    old: &Tenants,
+    totals: &crate::config::TenantTotals,
+) {
+    let before: BTreeMap<&str, TenantCaps> = old
+        .entries
+        .iter()
+        .filter_map(|(n, e)| {
+            let s = e.spec.as_ref().filter(|s| s.enabled)?;
+            Some((n.as_str(), s.caps))
+        })
+        .collect();
+    let grew = |now: &TenantCaps, then: &TenantCaps| (0..4).any(|i| now.demand(i) > then.demand(i));
+    // What each entry of the scan would serve: its new caps, or, refused, the caps it keeps.
+    let mut kept: Vec<TenantCaps> = Vec::new();
+    let mut grown: Vec<(String, TenantCaps, TenantCaps)> = Vec::new();
+    let mut new: Vec<(String, TenantCaps)> = Vec::new();
+    for (name, slot) in &scan.tenants {
+        let then = before.get(name.as_str()).copied();
+        let now = match slot {
+            Ok(spec) if spec.enabled => Some(spec.caps),
+            Ok(_) => None,
+            Err(_) => then,
+        };
+        match (now, then) {
+            (None, _) => {}
+            (Some(now), Some(then)) if !grew(&now, &then) => kept.push(now),
+            (Some(now), Some(then)) => grown.push((name.clone(), now, then)),
+            (Some(now), None) => new.push((name.clone(), now)),
+        }
+    }
+    let refuse = |scan: &mut Scan, name: &str, why: &crate::config::Unfit| {
+        if let Some(slot) = scan.tenants.get_mut(name) {
+            *slot = Err(format!(
+                "tenant `{name}` is not served with these caps: {why}; give it, or another \
+                 tenant, a smaller override, or remove one"
+            ));
+        }
+    };
+    for (name, now, then) in grown {
+        kept.push(now);
+        if let Err(why) = crate::config::default_shares_fit(totals, &kept) {
+            kept.pop();
+            kept.push(then);
+            refuse(scan, &name, &why);
+        }
+    }
+    for (name, now) in new {
+        kept.push(now);
+        if let Err(why) = crate::config::default_shares_fit(totals, &kept) {
+            kept.pop();
+            refuse(scan, &name, &why);
+        }
+    }
 }
 
 /// The lock that keeps an operators reload and a tenants reload apart, so that each checks

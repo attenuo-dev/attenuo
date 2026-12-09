@@ -250,10 +250,12 @@ pub struct TenantCaps {
     pub max_policy_bytes: u64,
     /// MCP session bindings of the tenant's proxy.
     pub max_sessions: u64,
-    /// Which of the four shares were set (in `[tenancy]` or the tenant's `[limits]`). A share
-    /// not set is a default: its value above is only its upper bound, and the server gives
-    /// the tenant an even part of the tenants' total ([`TenantCaps::in_force`]). Not part of
-    /// any digest: the values above are.
+    /// Which of the four shares the platform set by hand (in `[tenancy]` for every tenant, or
+    /// in the tenant's `[tenancy.overrides.<tenant>]`). A share not set is a default: its
+    /// value above is only its upper bound, and the server gives the tenant an even part of
+    /// the tenants' total ([`TenantCaps::in_force`]). A tenant's own `[limits]` never sets a
+    /// share: its value only lowers the upper bound. Not part of any digest: the values above
+    /// are.
     #[serde(skip)]
     pub explicit: ExplicitShares,
 }
@@ -283,6 +285,101 @@ pub struct TenantTotals {
     pub audit_queue_max: u64,
     /// Of the proxy's session bindings.
     pub max_sessions: u64,
+}
+
+impl TenantTotals {
+    /// The totals of the platform `platform`: [`tenants_total`] of each whole the tenants
+    /// draw from (`[limits] max_in_flight`, the replay capacity, `[audit] append_queue_max`,
+    /// `[proxy] max_sessions`).
+    pub fn of(platform: &super::Config) -> Self {
+        let b = Bounds::of(platform);
+        Self {
+            max_in_flight: tenants_total(b.in_flight_whole),
+            replay_capacity: tenants_total(b.replay_whole),
+            audit_queue_max: tenants_total(b.queue_whole),
+            max_sessions: tenants_total(b.sessions_whole),
+        }
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        [
+            self.max_in_flight,
+            self.replay_capacity,
+            self.audit_queue_max,
+            self.max_sessions,
+        ][i]
+    }
+}
+
+/// A pool whose shares set by hand leave a tenant with a default share no place of its own
+/// ([`default_shares_fit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfit {
+    /// The key of the pool, as `[tenancy]` and `[tenancy.overrides.<tenant>]` name it.
+    pub key: &'static str,
+    /// The shares set by hand, added up.
+    pub set: u64,
+    /// The tenants served with a default share of the pool.
+    pub defaults: usize,
+    /// The tenants' total of the pool.
+    pub total: u64,
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[tenancy.overrides] {key}: the overrides served add up to {set} of the tenants'              total of {total}, which leaves {left} for the {defaults} tenant(s) served with a              default share of {key}; each needs at least 1",
+            key = self.key,
+            set = self.set,
+            total = self.total,
+            left = self.total.saturating_sub(self.set),
+            defaults = self.defaults,
+        )
+    }
+}
+
+/// Whether the default shares of the tenants served (`served`, their caps as loaded) all fit:
+/// for each pool where a tenant served has a default share, the shares set by hand and one
+/// place for each default share add up to at most the tenants' total of the pool. Then each
+/// default share is at least 1 and all of them fit in what the shares set by hand leave
+/// ([`TenantCaps::in_force_among`]), so default shares never make the shares add up to more
+/// than the total. A pool where every share is set by hand (by `[tenancy]` for every tenant)
+/// is not checked here: such shares may add up to more, which the server reports
+/// (`tenant_shares_oversubscribed`).
+///
+/// # Errors
+///
+/// The first pool that does not fit, in the order of [`TenantTotals`]'s fields.
+pub fn default_shares_fit(totals: &TenantTotals, served: &[TenantCaps]) -> Result<(), Unfit> {
+    const KEYS: [&str; 4] = [
+        "max_in_flight",
+        "replay_capacity",
+        "audit_queue_max",
+        "max_sessions",
+    ];
+    for (i, key) in KEYS.into_iter().enumerate() {
+        let (mut set, mut defaults) = (0u64, 0usize);
+        for c in served {
+            let (explicit, value) = c.share(i);
+            if explicit {
+                set = set.saturating_add(value);
+            } else {
+                defaults += 1;
+            }
+        }
+        let total = totals.get(i);
+        let need = set.saturating_add(u64::try_from(defaults).unwrap_or(u64::MAX));
+        if defaults > 0 && need > total {
+            return Err(Unfit {
+                key,
+                set,
+                defaults,
+                total,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// How many of the tenants served have each share left to its default, and what the shares
@@ -365,6 +462,26 @@ pub fn share_part(explicit: bool, value: u64, total: u64, served: usize) -> u64 
 }
 
 impl TenantCaps {
+    /// Whether the share of the pool `i` (in the order of [`TenantTotals`]'s fields) was set
+    /// by hand, and its value.
+    fn share(&self, i: usize) -> (bool, u64) {
+        [
+            (self.explicit.max_in_flight, self.max_in_flight),
+            (self.explicit.replay_capacity, self.replay_capacity),
+            (self.explicit.audit_queue_max, self.audit_queue_max),
+            (self.explicit.max_sessions, self.max_sessions),
+        ][i]
+    }
+
+    /// How much of the pool `i` the share takes from what default shares may use: its value
+    /// when it was set by hand, else the one place a default share has at least.
+    pub(crate) fn demand(&self, i: usize) -> u64 {
+        match self.share(i) {
+            (true, v) => v,
+            (false, _) => 1,
+        }
+    }
+
     /// The caps in force for one of `served` tenants: a share that was set is kept as written;
     /// a default one is an even part of the tenants' total, `total / served` (at least 1),
     /// never above its upper bound. So with default shares the tenants served can all hold
@@ -1467,6 +1584,75 @@ mod tests {
         assert_eq!(
             plain.in_force_among(&totals, &even),
             plain.in_force(&totals, 2)
+        );
+    }
+
+    /// Overrides that leave a tenant with a default share no place are found, naming the
+    /// pool's key: a=400 and b=300 of 700 with a third tenant (701 places), and more tenants
+    /// than places. Shares set by hand for every tenant are not checked (they may add up to
+    /// more, which is reported). With the check passed, the default shares fit in what the
+    /// overrides leave.
+    #[test]
+    fn default_shares_that_would_not_fit_are_found() {
+        let mut platform = Config::default();
+        platform.proxy.max_sessions = 800;
+        let totals = TenantTotals::of(&platform);
+        assert_eq!(totals.max_sessions, 700);
+        let s: TenancySection = toml::from_str(
+            "[overrides.a]\nmax_sessions = 400\n[overrides.b]\nmax_sessions = 300\n",
+        )
+        .unwrap();
+        let (a, b) = (
+            s.caps_of(&platform, "a").unwrap(),
+            s.caps_of(&platform, "b").unwrap(),
+        );
+        let c = s.caps_of(&platform, "c").unwrap();
+        assert_eq!(default_shares_fit(&totals, &[a, b]), Ok(()));
+        let e = default_shares_fit(&totals, &[a, b, c]).unwrap_err();
+        assert_eq!(
+            e,
+            Unfit {
+                key: "max_sessions",
+                set: 700,
+                defaults: 1,
+                total: 700
+            }
+        );
+        let text = e.to_string();
+        assert!(text.contains("[tenancy.overrides] max_sessions"), "{text}");
+        assert!(text.contains("leaves 0 for the 1 tenant(s)"), "{text}");
+        // 699 of 700: one place left for c, its default share is 1, and the sum fits.
+        let s: TenancySection = toml::from_str(
+            "[overrides.a]\nmax_sessions = 400\n[overrides.b]\nmax_sessions = 299\n",
+        )
+        .unwrap();
+        let (a, b) = (
+            s.caps_of(&platform, "a").unwrap(),
+            s.caps_of(&platform, "b").unwrap(),
+        );
+        let served = [a, b, c];
+        assert_eq!(default_shares_fit(&totals, &served), Ok(()));
+        let split = DefaultSplit::of(&totals, &served);
+        assert_eq!(c.in_force_among(&totals, &split).max_sessions, 1);
+        // More tenants than places, no override: refused at the first pool that is short.
+        let small = TenantTotals {
+            max_sessions: 2,
+            ..totals
+        };
+        let plain = TenancySection::default().caps(&platform).unwrap();
+        assert_eq!(default_shares_fit(&small, &[plain, plain]), Ok(()));
+        let e = default_shares_fit(&small, &[plain, plain, plain]).unwrap_err();
+        assert_eq!(
+            (e.key, e.set, e.defaults, e.total),
+            ("max_sessions", 0, 3, 2)
+        );
+        // Every share set by hand, adding up to more: not this check's to refuse.
+        let mut by_hand = plain;
+        by_hand.explicit.max_sessions = true;
+        by_hand.max_sessions = 2;
+        assert_eq!(
+            default_shares_fit(&small, &[by_hand, by_hand, by_hand]),
+            Ok(())
         );
     }
 }

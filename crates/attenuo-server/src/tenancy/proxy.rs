@@ -128,7 +128,13 @@ fn mount_checked(
     // The tenant's share of `[proxy] max_sessions`, inside what all tenants may hold
     // together, inside the whole ([`crate::session_shares`]). Kept by name, so a rebuilt
     // state's proxy counts in the same share as the one it replaces.
-    let config = config.with_session_pool(state.session_shares.share_of(tenant.id().as_str()));
+    // A share made here, before the shares are next set, is no larger than the tenant's own
+    // cap.
+    let config = config.with_session_pool(
+        state
+            .session_shares
+            .share_of(tenant.id().as_str(), spec.caps.max_sessions),
+    );
     let authorizer = crate::authz::ServerAuthorizer::new(
         tenant.keys.clone(),
         tenant.pipeline.clone(),
