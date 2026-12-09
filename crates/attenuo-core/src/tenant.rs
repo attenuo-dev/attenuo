@@ -4,7 +4,9 @@
 //! with a letter. It is fixed for the tenant's life: it is part of the issuer URL, the chain
 //! genesis and every record. `default` and `platform` are reserved for the system, and so is
 //! every name that starts with `attenuo`. [`TenantId::parse`] refuses all of them, each with
-//! its own [`TenantIdError`]; [`TenantId::default_tenant`] is the only way to get `default`.
+//! its own [`TenantIdError`]; [`TenantId::default_tenant`] is the only way to get `default`,
+//! and [`TenantId::platform`] the only way to get `platform`, the name of the platform's own
+//! audit chain (ADR-0039 section 6), which no request can name.
 
 use std::fmt;
 use std::str::FromStr;
@@ -18,8 +20,8 @@ pub const PLATFORM: &str = "platform";
 /// No tenant name may start with this.
 pub const RESERVED_PREFIX: &str = "attenuo";
 
-/// A valid tenant name. Made by [`TenantId::parse`] (for a name the system does not reserve)
-/// or [`TenantId::default_tenant`].
+/// A valid tenant name. Made by [`TenantId::parse`] (for a name the system does not reserve),
+/// [`TenantId::default_tenant`] or [`TenantId::platform`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantId(String);
 
@@ -59,6 +61,14 @@ impl TenantId {
     /// The default tenant, `default`: the only way to get that name.
     pub fn default_tenant() -> Self {
         Self(DEFAULT_TENANT.to_owned())
+    }
+
+    /// `platform`: the name of the platform's own audit chain (ADR-0039 section 6), kept in
+    /// the tables of the tenants' chains under a name no tenant can have. The only way to get
+    /// that name: [`TenantId::parse`] refuses it, so nothing a request carries can name the
+    /// platform's chain. Only the code that writes or reads the platform's records calls this.
+    pub fn platform() -> Self {
+        Self(PLATFORM.to_owned())
     }
 
     /// `name` as a tenant name, when it follows the rules and the system does not reserve it.
@@ -106,6 +116,11 @@ impl TenantId {
     /// Whether this is the default tenant.
     pub fn is_default(&self) -> bool {
         self.0 == DEFAULT_TENANT
+    }
+
+    /// Whether this is the platform's chain ([`TenantId::platform`]).
+    pub fn is_platform(&self) -> bool {
+        self.0 == PLATFORM
     }
 }
 
@@ -233,6 +248,31 @@ mod tests {
         assert!(d.is_default());
         assert!(!TenantId::parse("team-a").unwrap().is_default());
         assert!("default".parse::<TenantId>().is_err());
+    }
+
+    /// `platform` comes only from its constructor: no name a request carries parses to it, in
+    /// any spelling, and it is neither the default tenant nor equal to any parsed name.
+    #[test]
+    fn the_platform_comes_only_from_its_constructor() {
+        let p = TenantId::platform();
+        assert_eq!(p.as_str(), PLATFORM);
+        assert!(p.is_platform());
+        assert!(!p.is_default());
+        assert!(!TenantId::default_tenant().is_platform());
+        for name in [
+            "platform",
+            "Platform",
+            "PLATFORM",
+            " platform",
+            "platform ",
+            "platform\0",
+        ] {
+            assert!(TenantId::parse(name).is_err(), "{name:?}");
+            assert!(name.parse::<TenantId>().is_err(), "{name:?}");
+        }
+        let near = TenantId::parse("platforms").unwrap();
+        assert!(!near.is_platform());
+        assert_ne!(near, p);
     }
 
     #[test]

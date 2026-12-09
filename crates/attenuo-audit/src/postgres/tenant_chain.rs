@@ -308,6 +308,10 @@ impl ChainTx for PgTenantTx<'_, '_> {
         }
         Ok(false)
     }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        super::log::min_reader_version_in(self.tx)
+    }
 }
 
 impl CheckpointTx for PgTenantTx<'_, '_> {

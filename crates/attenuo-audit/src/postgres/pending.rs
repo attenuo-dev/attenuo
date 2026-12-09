@@ -304,6 +304,11 @@ fn insert_pending(
     slack: bool,
     now: OffsetDateTime,
 ) -> Result<String, AuditError> {
+    // The record format gate, before the row is durable: a record of a format above the
+    // store's `min_reader_version` never becomes a pending row that a drain would then refuse.
+    if record.format_version() > attenuo_core::RECORD_FORMAT_FIRST {
+        crate::log::check_format_gate(record, super::log::min_reader_version_in(tx)?)?;
+    }
     let (id, json) = pending_json(record);
     super::log::storable(&json)?;
     let at = fmt_time(now)?;

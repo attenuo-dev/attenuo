@@ -281,6 +281,23 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 1, "chain-z", 1, "prev_hash"),
         "needs its chain_meta row",
     );
+    // These copies repeat an entry hash of the chain, which migration 18's guard refuses
+    // first; with it dropped for the check, the guards of migration 14 refuse them too.
+    for (seq, prev) in [(4, &a2), (3, &a1)] {
+        refused(
+            &log,
+            &copy_row("chain-a", 2, "chain-a", seq, &format!("'{prev}'")),
+            "repeats an entry hash",
+        );
+    }
+    // Migration 18's guards of the chain tables are dropped for the check and made again
+    // from the migration's own SQL.
+    exec(
+        &log,
+        "DROP TRIGGER chain_meta_once; DROP TRIGGER tenant_audit_entry_hash_once; \
+         DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_anchors_prune_once;",
+    )
+    .unwrap();
     refused(
         &log,
         &copy_row("chain-a", 2, "chain-a", 4, &format!("'{a2}'")),
@@ -291,6 +308,7 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 2, "chain-a", 3, &format!("'{a1}'")),
         "does not link",
     );
+    exec(&log, super::migrations::TENANT_CHAIN_REPLACE_GUARDS).unwrap();
     refused(
         &log,
         "UPDATE tenant_audit SET tool = 'x' WHERE tenant = 'chain-a'",

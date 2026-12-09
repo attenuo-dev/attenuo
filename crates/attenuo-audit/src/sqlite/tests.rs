@@ -452,7 +452,10 @@ fn a_log_with_v1_hashes_is_refused_sr20() {
     {
         let log = SqliteAudit::open(&other).unwrap();
         log.with_connection(|c| {
-            Ok(c.execute("UPDATE audit_meta SET value = 'attenuo-audit-entry-v9'", [])?)
+            Ok(c.execute(
+                "UPDATE audit_meta SET value = 'attenuo-audit-entry-v9' WHERE key = 'entry_hash'",
+                [],
+            )?)
         })
         .unwrap();
     }

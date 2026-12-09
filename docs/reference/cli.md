@@ -673,7 +673,7 @@ It does not copy the issuer key, the config, the policy or TLS files. While the 
 Exit status:
 
 - 0 when the copy was written, its hash chain verifies and its checkpoints and anchors fit its entries. This is not a full verification: the signatures are checked only by `audit verify`.
-- 2 on a refusal, printed as `backup refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}`). Nothing was written. The codes are `out_exists`, `no_directory`, `same_file`, `schema_version` and `not_attenuo`.
+- 2 on a refusal, printed as `backup refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}`). Nothing was written. The codes are `out_exists`, `no_directory`, `same_file`, `schema_version` (also for a file whose `min_reader_version` is above the record format this build reads) and `not_attenuo`.
 - 2 when the copy did not match the snapshot (`{ok: false, copy_mismatch: [...]}`). The copy was deleted.
 - 2 when the copy was written but the hash chain of the snapshot does not verify, or a stored checkpoint or anchor does not fit the entries (`ok: false` in the report, each problem on stderr as `CHECKPOINT DOES NOT FIT: ...`). The copy is kept as evidence. Do not restore it as a good state.
 - 1 on any other error, such as a missing file. When the error comes after the copy was put at `--out` (reading it back for its digest, or flushing its directory), the message says so, and the complete copy is left there; check it with `audit verify --file` after an export, or take the backup again.
@@ -710,7 +710,7 @@ It prints the size before and after, the bytes given back, the entry count and t
 Exit status:
 
 - 0 on success.
-- 2 on a refusal, printed as `compact refused: <code>: <detail>` on stderr (with `--json`, `{ok: false, refused: {code, detail}}` on stdout). The database and its WAL were not changed. The codes are `in_use`, `network_filesystem`, `not_wal`, `integrity`, `schema_version`, `not_attenuo`, `rowid_unsafe`, `chain_broken` and `disk_space`.
+- 2 on a refusal, printed as `compact refused: <code>: <detail>` on stderr (with `--json`, `{ok: false, refused: {code, detail}}` on stdout). The database and its WAL were not changed. The codes are `in_use`, `network_filesystem`, `not_wal`, `integrity`, `schema_version` (also for a file whose `min_reader_version` is above the record format this build reads), `not_attenuo`, `rowid_unsafe`, `chain_broken` and `disk_space`.
 - 3 when `VACUUM` rewrote the file and then the check failed: either something differs, printed as `COMPACTED, BUT THE CHECK AFTER VACUUM FAILED:` and the differences (`{ok: false, post_check_failed: [...]}`), or a step after `VACUUM` failed, so the file could not be checked, printed as `COMPACTED, BUT THE FILE COULD NOT BE CHECKED: ...` (`{ok: false, unverified: "..."}`). Do not start the server on the file; restore the backup.
 - 1 on any other error, such as a missing file. These happen before `VACUUM` commits; if `VACUUM` itself fails, SQLite rolls it back.
 
@@ -733,7 +733,7 @@ A marker can name a tenant's chain (`chain:` in the text, `chain` in the JSON), 
 
 A marker row that does not parse (planted or damaged) keeps a server from starting. The command shows its text, and removes it only with `--acknowledge-unreadable` as well; the record then carries the SHA-256 of that text.
 
-The command first checks that the file is an attenuo database, then takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It changes nothing but the two `audit_meta` rows, and writes no audit entry itself.
+The command first checks that the file is an attenuo database, then takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It refuses a file whose `min_reader_version` is above the record format this build reads (it may hold records only a newer build reads), and changes nothing then. It changes nothing but the two `audit_meta` rows, and writes no audit entry itself.
 
 | Flag | Meaning |
 |---|---|
@@ -747,7 +747,7 @@ Exit status:
 
 - 0 when there is no marker, or it was acknowledged.
 - 2 when a marker is left: no `--acknowledge-head-seq`, the wrong seq, or an unreadable marker without `--acknowledge-unreadable`. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
-- 1 on any other error, such as a missing file or one that is not an attenuo database.
+- 1 on any other error, such as a missing file, one that is not an attenuo database, or one whose `min_reader_version` is above what this build reads.
 
 ### `store migrate` / `import` / `activate-format`
 
@@ -779,7 +779,7 @@ No password reaches the output: an error keeps only Postgres's code and message.
 
 #### `store migrate`
 
-Creates the schema when it is missing and brings it to this build's schema version, one step per transaction under an advisory lock, so two runs never migrate at once. When the role `attenuo_runtime` exists it is granted its tables. A schema that a newer attenuo migrated past what this build can run on (its newest step's `compatible_from` is above this build's version) is refused, and nothing is changed. The server never migrates Postgres: run this before the first server starts, and after each upgrade before the new build starts. It prints `schema S is current (version N)` or `schema S migrated from version M to N`; with `--json`, `{ok, schema, version, migrated_from}`. Exit 0 when the schema is current, 1 on an error.
+Creates the schema when it is missing and brings it to this build's schema version, one step per transaction under an advisory lock, so two runs never migrate at once. When the role `attenuo_runtime` exists it is granted its tables. A schema that a newer attenuo migrated past what this build can run on (its newest step's `compatible_from` is above this build's version) is refused, and nothing is changed. The server never migrates Postgres: run this before the first server starts, and after each upgrade before the new build starts. It does not check whether a server of the older build is still running or holds the lead: stop them all first. It prints `schema S is current (version N)` or `schema S migrated from version M to N`; with `--json`, `{ok, schema, version, migrated_from}`. Exit 0 when the schema is current, 1 on an error.
 
 Each step runs under bounds of its own, whatever the login's or the database's `statement_timeout`: `--step-timeout-seconds <SECONDS>` (default 3600, at most 604800) is the longest one step's statements may run, and the wait for its answer. A step that builds an index reads its table once, so its time grows with the rows of that table. A lock that another session holds on a table the step changes is waited for only the store's `lock_timeout` (5 seconds), and the step then fails with Postgres's lock error and changes nothing: stop the servers first ([Upgrading](../guides/upgrading.md)).
 
@@ -809,7 +809,7 @@ It prints the source's size, the schema version, the head, the prune boundary, t
 Exit status:
 
 - 0 when the copy committed, or the dry run passed.
-- 2 on a refusal, printed as `import refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}` with `--json`). Nothing was written to the schema. The codes are `not_a_file`, `network_filesystem`, `in_use`, `not_attenuo`, `schema_version`, `integrity`, `unknown_schema`, `latched`, `bad_value`, `tail_ahead` (an entry after the last checkpoint timed more than 10 minutes ahead of this host's clock), `source_unverified`, `tenant_chains` (the file holds the audit chain of a tenant other than the default, which this version does not import), `not_owner` and `not_empty`.
+- 2 on a refusal, printed as `import refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}` with `--json`). Nothing was written to the schema. The codes are `not_a_file`, `network_filesystem`, `in_use`, `not_attenuo`, `schema_version`, `integrity`, `unknown_schema`, `latched`, `bad_value`, `tail_ahead` (an entry after the last checkpoint timed more than 10 minutes ahead of this host's clock), `source_unverified`, `tenant_chains` (the file holds the audit chain of a tenant other than the default, which this version does not import), `tenancy_enabled` (the file is a store tenancy was turned on for, which this version does not import), `not_owner` and `not_empty`.
 - 3 when the copy failed after step 5, printed as `THE IMPORT DID NOT FINISH: ...` (`{ok: false, unfinished, code}`). `code` is `source_changed` (the file changed meanwhile), `copy_differs` (the copy read back differs), or null for a fault such as a lost connection. The schema holds only the marker, and no server starts on it. Run the import again (it starts over), or drop the schema and migrate it again. When a check refused during the copy (a `code` that is not null), the answer also has `refused: {code, detail}`, and the advice is to fix what the refusal names and run the import again: a new schema would not help.
 - 4 when the copy's `COMMIT` was not confirmed, printed as `THE IMPORT'S COMMIT WAS NOT CONFIRMED: ...` (`{ok: false, not_confirmed, committed}`): its answer was lost, or it came back with Postgres's warning that the wait for a synchronous standby was cancelled. The import then reads the marker on a new connection. `committed` true: the whole copy is in the schema (the marker is `done`), but with synchronous replication it may not have reached the standby; check that the standby holds the marker as `done` before a server starts, or drop the schema and start over. The marker is read only once the copy's transaction is over: a commit that did not answer in time may still be waiting on the server for a synchronous standby, and may still commit, while the marker reads `pending` to everyone else. `committed` null: the marker could not be read, or the copy's transaction was still open, so the copy may or may not be there and may still commit. Do not run the import again or start a server yet: wait until no session of the import is left in `pg_stat_activity`, then read the marker `import_from_sqlite` in the schema's `audit_meta`. When the marker, read after the copy's transaction ended, shows the copy did not commit, the exit is 3 as above.
 - 1 on any other error, before anything was written.

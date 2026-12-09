@@ -379,6 +379,8 @@ fn record(i: usize, at: time::OffsetDateTime) -> DecisionRecord {
         upstream_credential: None,
         single_writer: None,
         tenant: None,
+        tenancy: None,
+        access: None,
     }
 }
 

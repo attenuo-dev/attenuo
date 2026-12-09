@@ -143,6 +143,8 @@ impl Row {
             upstream_credential: None,
             single_writer: None,
             tenant: None,
+            tenancy: None,
+            access: None,
         }
     }
 }

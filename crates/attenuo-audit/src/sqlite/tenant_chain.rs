@@ -236,8 +236,8 @@ END;
 CREATE INDEX tenant_audit_chain_id_idx ON tenant_audit (tenant, chain_id, seq);
 "#;
 
-/// The names of migration 14's tables, and of the tenants' export cursors (migration 17),
-/// which `attenuo store import` reads.
+/// The names of migration 14's tables, of the tenants' export cursors (migration 17) and of
+/// the names of tenants (migration 18), which `attenuo store import` reads.
 #[cfg(feature = "postgres")]
 pub(crate) const TENANT_CHAIN_TABLES: &[&str] = &[
     "chain_meta",
@@ -245,6 +245,7 @@ pub(crate) const TENANT_CHAIN_TABLES: &[&str] = &[
     "tenant_checkpoints",
     "tenant_audit_anchors",
     "tenant_export_cursors",
+    "tenant_names",
 ];
 
 /// The entry columns of [`ENTRY_COLUMNS`], read from `tenant_audit`.
@@ -418,6 +419,10 @@ impl ChainTx for TenantTx<'_> {
             ])?;
         Ok(n == 1)
     }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        super::migrations::min_reader_version(self.conn)
+    }
 }
 
 impl CheckpointTx for TenantTx<'_> {
@@ -488,6 +493,13 @@ impl ChainTx for AnyTx<'_> {
         match self {
             Self::Default(t) => t.insert_checkpoint_if_absent(cp),
             Self::Tenant(t) => t.insert_checkpoint_if_absent(cp),
+        }
+    }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        match self {
+            Self::Default(t) => t.min_reader_version(),
+            Self::Tenant(t) => t.min_reader_version(),
         }
     }
 }

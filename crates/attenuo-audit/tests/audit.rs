@@ -831,6 +831,48 @@ fn upstream_credential_records_keep_existing_hashes_and_pin_their_own() {
     );
 }
 
+/// Record format 2: `tenancy` and `access` are omitted when absent, so the golden decision
+/// record keeps its bytes and hash and reads as format 1; a record with either member reads as
+/// format 2, and a stored record that carries one decodes back to it.
+#[test]
+fn format_2_members_keep_existing_hashes_when_absent() {
+    let base = serde_json::json!({
+        "agents": ["agent:planner"], "arguments_digest": "ab".repeat(32), "chain_depth": 1,
+        "chain_digest": "cd".repeat(32), "chain_id": "l1", "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001", "kind": "decision", "leases": ["l1"],
+        "originating_subject": "user:mudit", "reason": "policy_allow", "server": "github",
+        "tool": "read_file", "at": "2026-10-23T12:00:00Z"
+    });
+    let record: attenuo_core::DecisionRecord = serde_json::from_value(base.clone()).unwrap();
+    assert!(record.tenancy.is_none() && record.access.is_none());
+    assert_eq!(record.format_version(), attenuo_core::RECORD_FORMAT_FIRST);
+    let json = attenuo_audit::canonical_record_json(&record);
+    assert!(
+        !json.contains("tenancy") && !json.contains("access"),
+        "{json}"
+    );
+    assert_eq!(json, attenuo_core::jcs::to_string(&base).unwrap());
+    assert_eq!(
+        compute_entry_hash(7, &"11".repeat(32), &record),
+        "e8ababad86538918f6eee2d5edb7e6aa4bfa8f8f6ea032f2b5fde00dfe52d693"
+    );
+
+    let mut with_access = base;
+    with_access["access"] = serde_json::json!({
+        "tenant": "acme", "reason": "support case", "expires_at": "2026-10-23T13:00:00Z",
+        "tenant_record_id": "00000000-0000-4000-8000-000000000002",
+        "platform_record_id": "00000000-0000-4000-8000-000000000003"
+    });
+    let with_access: attenuo_core::DecisionRecord = serde_json::from_value(with_access).unwrap();
+    assert_eq!(
+        with_access.format_version(),
+        attenuo_core::RECORD_FORMAT_TENANCY
+    );
+    let json = attenuo_audit::canonical_record_json(&with_access);
+    let back: attenuo_core::DecisionRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with_access);
+}
+
 /// Fuzzing F4: an entry whose `seq` is `u64::MAX`, with a correct hash, used to overflow
 /// `seq + 1` in the chain walk (a panic with overflow checks on). It is now a bad entry.
 #[test]

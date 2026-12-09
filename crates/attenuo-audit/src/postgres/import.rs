@@ -487,16 +487,17 @@ const POSTGRES_ONLY: &[&str] = &[
     "tenant_audit_heads",
 ];
 
-/// The tables of the tenants' audit chains that both stores have (schema 14), and the
-/// cursors of their export sinks (schema 17). The import copies none of them: a source file
-/// that holds a row of one is refused (`tenant_chains`), and the target must hold none, as
-/// every other table.
+/// The tables of the tenants' audit chains that both stores have (schema 14), the cursors of
+/// their export sinks (schema 17) and the names of tenants (schema 18). The import copies none
+/// of them: a source file that holds a row of one is refused (`tenant_chains`), and the
+/// target must hold none, as every other table.
 pub(crate) const CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
     "tenant_checkpoints",
     "tenant_audit_anchors",
     "tenant_export_cursors",
+    "tenant_names",
 ];
 
 /// The tables both stores have that the import leaves empty on purpose, with no row copied:
@@ -621,6 +622,10 @@ pub struct ImportOptions {
     /// Tests: reading the source's leases for the report fails.
     #[cfg(any(test, feature = "testing"))]
     fail_lease_read: bool,
+    /// Tests: the record format the import reads, in place of
+    /// [`READER_VERSION`](crate::READER_VERSION).
+    #[cfg(any(test, feature = "testing"))]
+    reader: Option<u32>,
 }
 
 impl Default for ImportOptions {
@@ -636,6 +641,8 @@ impl Default for ImportOptions {
             commit_held: false,
             #[cfg(any(test, feature = "testing"))]
             fail_lease_read: false,
+            #[cfg(any(test, feature = "testing"))]
+            reader: None,
         }
     }
 }
@@ -650,6 +657,25 @@ impl std::fmt::Debug for ImportOptions {
 }
 
 impl ImportOptions {
+    /// Tests: import as a build that reads records up to the format `reader` (the test
+    /// reader of format 2, [`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reading_for_tests(mut self, reader: u32) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+
+    /// The record format this import reads.
+    fn reader(&self) -> u32 {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(r) = self.reader {
+            return r;
+        }
+        crate::READER_VERSION
+    }
+
     /// Do every step and every check, then roll the copy back: the target is not changed
     /// (no marker either), and the report's time is how long the copy took.
     pub fn dry_run(mut self, on: bool) -> Self {
@@ -881,7 +907,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_checkpoints) THEN 'tenant_checkpoints' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -1146,9 +1173,39 @@ fn prescan(
             row_check(spec, &values, head_seq)?;
             if spec.name == AUDIT.name {
                 tail_check(&values, last_signed, now)?;
+                format_check(&values, source.min_reader_version)?;
             }
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+/// A record of a format above the source's `min_reader_version` (the record format gate,
+/// which every store applies at an append) is refused: no store of attenuo wrote it, and a
+/// build that the file lets open could not read it.
+fn format_check(values: &[Value], min_reader_version: u32) -> Result<(), ImportError> {
+    let at = |name: &str| AUDIT.columns.iter().position(|(c, _)| *c == name);
+    let (Some(Value::Int(seq)), Some(Value::Text(json))) = (
+        at("seq").map(|i| &values[i]),
+        at("record_json").map(|i| &values[i]),
+    ) else {
+        return Ok(());
+    };
+    // A record that does not parse is the verification's to report.
+    let Ok(record) = serde_json::from_str::<attenuo_core::DecisionRecord>(json) else {
+        return Ok(());
+    };
+    let format = record.format_version();
+    if format > min_reader_version {
+        return Err(refuse(
+            "bad_value",
+            format!(
+                "audit seq {seq} holds a record of format {format}, above the file's \
+                 min_reader_version {min_reader_version}: no attenuo store writes one, so the \
+                 file was changed outside attenuo; it cannot be imported as it is"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1201,7 +1258,7 @@ pub fn import_sqlite(
     keys: &CheckpointKeys,
     mut options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
-    let source = Source::open(source)?;
+    let source = Source::open(source, options.reader())?;
     let report = source.verify(keys)?;
     if !report.ok {
         let mut why = Vec::new();
@@ -1605,6 +1662,20 @@ fn copy(
                 &[&seq, hash],
             )?;
         }
+        // The record format gate: the target's is the migration's, raised to the source's
+        // when that is higher (never past this build's reader version: the source's check
+        // refused such a file). Raised before any audit row is copied, in the same
+        // transaction, so that the gate's trigger on `audit` takes the source's records of
+        // the format the source allows.
+        let target_reader = super::log::min_reader_version_in(&mut tx)?;
+        let reader = copied_reader_version(source.min_reader_version, target_reader);
+        if reader != target_reader {
+            let value = reader.to_string();
+            tx.execute(
+                "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
+                &[&value],
+            )?;
+        }
         let (early, late): (Vec<&Checkpoint>, Vec<&Checkpoint>) = source
             .checkpoints
             .iter()
@@ -1761,7 +1832,16 @@ fn copy(
         options.step(ImportStep::LeaseTables, pid)?;
 
         // Step 5: the check, read back from Postgres in the same transaction.
-        let copy_report = check_copy(&mut tx, &digests, head, source, source_report, keys, budget)?;
+        let copy_report = check_copy(
+            &mut tx,
+            &digests,
+            head,
+            source,
+            source_report,
+            keys,
+            budget,
+            reader,
+        )?;
         source.finish()?;
         let marker = serde_json::json!({
             "state": "done",
@@ -2163,8 +2243,20 @@ fn pg_entries<'a, 'c>(
     })
 }
 
+/// The target's `min_reader_version` after the copy: the higher of the source's and the one
+/// the target's migration wrote, so the copy never lowers the gate of either.
+fn copied_reader_version(source: u32, target_before: u32) -> u32 {
+    source.max(target_before)
+}
+
+/// The check after the copy: the target's `min_reader_version` is not the one the copy set.
+fn reader_version_differs(found: u32, expected: u32) -> bool {
+    found != expected
+}
+
 /// Step 5: the copy read back from Postgres must give the source's digests, head and signed
 /// verify, and every trigger must be on.
+#[allow(clippy::too_many_arguments)]
 fn check_copy(
     tx: &mut Tx<'_>,
     digests: &[TableDigest],
@@ -2173,6 +2265,7 @@ fn check_copy(
     source_report: &SignedVerifyReport,
     keys: &CheckpointKeys,
     budget: Duration,
+    reader: u32,
 ) -> Result<SignedVerifyReport, ImportError> {
     let differ = |what: String| {
         refuse(
@@ -2254,6 +2347,9 @@ fn check_copy(
     if meta != source.dpop_max_iat {
         return Err(differ("the DPoP liveness marker".into()));
     }
+    if reader_version_differs(super::log::min_reader_version_in(tx)?, reader) {
+        return Err(differ("the record format gate (min_reader_version)".into()));
+    }
     let cell = std::cell::RefCell::new(tx);
     let report = if anchors.is_empty() {
         verify_with_checkpoints(
@@ -2298,7 +2394,21 @@ fn check_copy(
 
 #[cfg(test)]
 mod tests {
-    use super::holds_nul_escape;
+    use super::{copied_reader_version, holds_nul_escape, reader_version_differs};
+
+    /// The copy keeps the higher of the source's and the target's `min_reader_version`, and
+    /// the check after it refuses a target at any other value, above or below.
+    #[test]
+    fn the_copied_reader_version_is_the_higher_and_checked_exactly() {
+        let reader = crate::READER_VERSION;
+        let next = crate::TENANCY_READER_VERSION;
+        assert_eq!(copied_reader_version(reader, reader), reader);
+        assert_eq!(copied_reader_version(next, reader), next);
+        assert_eq!(copied_reader_version(reader, next), next);
+        assert!(!reader_version_differs(next, next));
+        assert!(reader_version_differs(next + 1, next));
+        assert!(reader_version_differs(reader, next));
+    }
 
     /// The import refuses a record holding the escape of U+0000 exactly when the store's own
     /// append would (`log::storable`): every text of up to 8 characters over `\`, `u`, `0`

@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 
 use super::filesystem::{self, Filesystem};
 use super::log::{entry_from_row, ENTRY_COLUMNS};
-use super::migrations::{check_entry_hash, user_version, SCHEMA_VERSION};
+use super::migrations::{check_entry_hash, check_reader_version, user_version, SCHEMA_VERSION};
 use super::retention::all_anchors;
 use super::WriterFence;
 use crate::error::AuditError;
@@ -438,6 +438,8 @@ pub fn compact(path: &Path, options: CompactOptions) -> Result<CompactReport, Co
         ));
     }
     check_entry_hash(&conn, false).map_err(|e| refuse("not_attenuo", e.to_string()))?;
+    check_reader_version(&conn, crate::READER_VERSION)
+        .map_err(|e| refuse("schema_version", e.to_string()))?;
     let unsafe_tables = rowid_unsafe_tables(&conn)?;
     if !unsafe_tables.is_empty() {
         return Err(refuse(

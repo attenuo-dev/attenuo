@@ -49,7 +49,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::compact::state;
-use super::migrations::{check_entry_hash, user_version, SCHEMA_VERSION};
+use super::migrations::{check_entry_hash, check_reader_version, user_version, SCHEMA_VERSION};
 use super::CompactError;
 use super::CompactState;
 use crate::error::AuditError;
@@ -250,6 +250,8 @@ pub fn backup_with_timeout(
         ));
     }
     check_entry_hash(&src, false).map_err(|e| refuse("not_attenuo", e.to_string()))?;
+    check_reader_version(&src, crate::READER_VERSION)
+        .map_err(|e| refuse("schema_version", e.to_string()))?;
 
     let name = out
         .file_name()
