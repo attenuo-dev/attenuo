@@ -163,6 +163,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../ui/view-reload.js"),
     },
     Asset {
+        path: "view-platform.js",
+        content_type: JS,
+        bytes: include_bytes!("../ui/view-platform.js"),
+    },
+    Asset {
         path: "view-verify.js",
         content_type: JS,
         bytes: include_bytes!("../ui/view-verify.js"),

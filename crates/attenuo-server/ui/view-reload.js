@@ -11,7 +11,7 @@
 'use strict';
 
 import { h, append, replace, link, mono, short, kv, table, time, modal } from './dom.js';
-import { api, showNotice, showError, needsRole, roleAllows, writesAllowed } from './api.js';
+import { api, showNotice, showError, needsRole, roleAllows, writesAllowed, routeAvailable } from './api.js';
 
 /** The reloads this page offers, in the order shown. */
 const RELOADS = [
@@ -98,7 +98,8 @@ export async function reloadView(root) {
         'Writes are disabled on this listener ([admin_ui] allow_write is off), so the console does not offer the reloads. Run them with the attenuo CLI against the admin API, or set allow_write = true.')
       : null,
     policyPanel(),
-    RELOADS.map((spec) => reloadPanel(spec, writes)),
+    // A tenant other than the default has only its own keys reload.
+    RELOADS.filter((spec) => routeAvailable(spec.path)).map((spec) => reloadPanel(spec, writes)),
   ]);
 }
 

@@ -9,6 +9,15 @@
 // same-origin (the console listener serves both the page and the API), so the browser never
 // sends either anywhere else.
 //
+// Tenants (tenancy on, ADR-0039): `GET /admin/whoami` lists the tenants the caller has a role
+// in (`roles.tenants`). The page keeps one selected tenant, in this module only, and api()
+// sends every tenant route to that tenant's prefix, `/t/<tenant>/admin/...` (the default
+// tenant without one, as always). A tenant name is used only after it was checked against that
+// list and the name rule, and it is URL-encoded in the path. Selecting another tenant aborts
+// every request in flight, and an answer that arrives after the switch is dropped: its promise
+// never settles, so no code of the old tenant's page ever sees it. A platform route (the tenants
+// list, an access) is sent as is, with `platform: true`. With tenancy off none of this applies.
+//
 // Step-up (cookie mode only): an action the server keeps for a recent sign-in answers
 // 401 `step_up_required`. api() then asks `POST /admin/ui/step-up` for the provider's URL,
 // keeps the action (method, path and JSON body, never a credential) in sessionStorage for the
@@ -53,6 +62,117 @@ export const SIGN_IN = (() => {
 
 const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 };
 
+/** The name rule of a tenant other than the default (the server's `TenantId`). */
+const TENANT_NAME = /^[a-z][a-z0-9-]{0,39}$/;
+/** The default tenant: its routes have no prefix. */
+export const DEFAULT_TENANT = 'default';
+
+// The selected tenant (a name from `roles.tenants`), or null: tenancy off, or no tenant.
+let tenant = null;
+// Bumped at every switch of tenant (and at a logout): an answer to a request sent before it
+// is dropped.
+let epoch = 0;
+// The requests in flight, aborted at a switch.
+const inFlight = new Set();
+
+/** Whether a tenant name is well formed: `default`, or the server's name rule. */
+export function tenantNameOk(name) {
+  return typeof name === 'string' && (name === DEFAULT_TENANT || (TENANT_NAME.test(name) && !name.startsWith('attenuo') && name !== 'platform'));
+}
+
+/**
+ * The tenants of the logged-in caller, from `roles.tenants` of `GET /admin/whoami`: each
+ * `{tenant, role, accessUntil}` whose name and role are well formed, sorted by name; [] with
+ * tenancy off or none.
+ */
+export function tenantsOf(who = identity) {
+  const list = who && who.roles && typeof who.roles === 'object' && Array.isArray(who.roles.tenants) ? who.roles.tenants : [];
+  const out = [];
+  for (const t of list) {
+    if (!t || typeof t !== 'object' || !tenantNameOk(t.tenant) || !(t.role in ROLE_RANK)) continue;
+    if (out.some((o) => o.tenant === t.tenant)) continue;
+    out.push({ tenant: t.tenant, role: t.role, accessUntil: typeof t.access_until === 'string' ? t.access_until : null });
+  }
+  return out.sort((a, b) => (a.tenant < b.tenant ? -1 : a.tenant > b.tenant ? 1 : 0));
+}
+
+/** Whether the server runs with tenancy on: its `whoami` has a `roles` member. */
+export function tenancyOn() {
+  return Boolean(identity && identity.roles && typeof identity.roles === 'object');
+}
+
+/** The caller's role on the platform's routes (`roles.platform`), or null. */
+export function platformRole() {
+  const r = tenancyOn() ? identity.roles.platform : null;
+  return typeof r === 'string' && r in ROLE_RANK ? r : null;
+}
+
+/** The selected tenant's name, or null. */
+export function selectedTenant() {
+  return tenant;
+}
+
+/**
+ * Select the tenant `name`, which must be one of tenantsOf(). Every request in flight is
+ * aborted and its answer dropped. False, and nothing changed, for any other name.
+ */
+export function selectTenant(name) {
+  const found = tenantsOf().find((t) => t.tenant === name);
+  if (!found) return false;
+  tenant = found.tenant;
+  dropInFlight();
+  return true;
+}
+
+/** Forget the selected tenant (no tenant view is reachable then), dropping requests in flight. */
+export function clearTenant() {
+  tenant = null;
+  dropInFlight();
+}
+
+function dropInFlight() {
+  epoch++;
+  for (const c of inFlight) c.abort();
+  inFlight.clear();
+}
+
+// The admin routes a tenant has (`/t/{tenant}/admin/...` on the server): the rest are the
+// platform's, or the default tenant's only (the prune plan, the policy lint, the operators,
+// agents and TLS reloads).
+const TENANT_ROUTE = /^\/admin\/(whoami$|audit$|audit\/(verify|checkpoint|checkpoints|export|export\/sinks)$|audit\/(entries|records)\/[^/]+$|leases\/revoke$|leases\/[^/]+(\/tree|\/revoke)?$|budgets\/refund$|policies$|policies\/(evaluate|reload)$|keys\/reload$|approvals$|approvals\/[^/]+$)/;
+
+/** Whether `path` (an `/admin/...` path, its query aside) is a route every tenant has. */
+export function isTenantRoute(path) {
+  return TENANT_ROUTE.test(String(path).split('?')[0]);
+}
+
+/**
+ * Whether the page may call `path` for the selected tenant: always with tenancy off and for
+ * the default tenant, else only a tenant route.
+ */
+export function routeAvailable(path) {
+  if (!tenancyOn() || tenant === DEFAULT_TENANT) return true;
+  return tenant !== null && isTenantRoute(path);
+}
+
+/** The URL of `path` for the selected tenant, or null when the page must not send it. */
+function tenantUrl(path, platform) {
+  if (platform || !tenancyOn()) return path;
+  if (tenant === null || !tenantNameOk(tenant)) return null;
+  if (tenant === DEFAULT_TENANT) return path;
+  if (!isTenantRoute(path)) return null;
+  return `/t/${encodeURIComponent(tenant)}${path}`;
+}
+
+/** The role of the logged-in caller where the page acts now: in the selected tenant with
+ * tenancy on, else its one role. */
+export function currentRole() {
+  if (identity === null) return null;
+  if (!tenancyOn()) return identity.role;
+  const t = tenantsOf().find((x) => x.tenant === tenant);
+  return t ? t.role : null;
+}
+
 /** Install the callback that shows the login screen after a 401. */
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
@@ -80,11 +200,15 @@ export function inSession() {
 }
 
 /** Forget the token or the CSRF token, and who they were. The session cookie stays until
- * signOut() or the server ends it. */
+ * signOut() or the server ends it. With tenancy on, every answer still on its way is dropped
+ * too; with tenancy off nothing changes for them, as before tenants. */
 export function forgetToken() {
+  const tenants = tenancyOn();
   token = null;
   csrf = null;
   identity = null;
+  tenant = null;
+  if (tenants) dropInFlight();
 }
 
 export function setIdentity(who) {
@@ -118,7 +242,7 @@ export const WRITES_OFF = 'Writes are disabled on this listener ([admin_ui] allo
 /** Whether the logged-in operator's role reaches `min` (`viewer`, `operator` or `admin`). */
 export function roleAllows(min) {
   if (identity === null) return true;
-  return (ROLE_RANK[identity.role] ?? -1) >= ROLE_RANK[min];
+  return (ROLE_RANK[currentRole()] ?? -1) >= ROLE_RANK[min];
 }
 
 /**
@@ -130,7 +254,7 @@ export function needsRole(btn, min) {
   if (btn && !roleAllows(min)) {
     btn.disabled = true;
     btn.dataset.role = min;
-    btn.title = `Needs the ${min} role; you are ${identity.role}.`;
+    btn.title = `Needs the ${min} role; you are ${currentRole() ?? 'not an operator here'}.`;
   }
   return btn;
 }
@@ -206,24 +330,51 @@ async function errorFrom(resp) {
  */
 export async function api(path, opts = {}) {
   const method = opts.method || 'GET';
-  const init = { method, headers: headers(), cache: 'no-store', credentials: credentials() };
+  const url = tenantUrl(path, opts.platform === true);
+  if (url === null) {
+    const err = new ApiError(0, 'not_for_tenant', `${path} is not a route of the selected tenant`);
+    if (!(opts.quiet || []).includes(0)) showError(err.message);
+    throw err;
+  }
+  const sent = epoch;
+  const ctl = new AbortController();
+  inFlight.add(ctl);
+  const init = { method, headers: headers(), cache: 'no-store', credentials: credentials(), signal: ctl.signal };
   if (method === 'POST') {
     init.headers = headers({ 'Content-Type': 'application/json' });
     init.body = JSON.stringify(opts.body ?? {});
   }
+  try {
+    return await send(path, url, opts, method, init, sent);
+  } finally {
+    inFlight.delete(ctl);
+  }
+}
+
+/** A promise that never settles: the answer of a request sent for another tenant. */
+function dropped() {
+  return new Promise(() => {});
+}
+
+async function send(path, url, opts, method, init, sent) {
   let resp;
   try {
-    resp = await fetch(path, init);
+    resp = await fetch(url, init);
   } catch (e) {
+    if (sent !== epoch) return dropped();
     const err = new ApiError(0, 'network', `Could not reach the server: ${e.message}`);
     showError(err.message);
     throw err;
   }
+  if (sent !== epoch) return dropped();
   if (resp.status === 401 && !opts.loginCheck && csrf !== null && token === null) {
     // A step-up action with a sign-in that is not recent enough: not a logout.
     const err = await errorFrom(resp.clone());
+    if (sent !== epoch) return dropped();
     if (err.code === 'step_up_required') {
-      if (opts.stepUp !== false) await beginStepUp({ method, path, body: opts.body ?? {} });
+      if (opts.stepUp !== false) {
+        await beginStepUp({ method, path, body: opts.body ?? {}, tenant: opts.platform === true ? null : tenant, platform: opts.platform === true });
+      }
       if (!(opts.quiet || []).includes(401)) showError(`${path}: ${err.message} (${err.status} ${err.code})`);
       throw err;
     }
@@ -236,10 +387,19 @@ export async function api(path, opts = {}) {
   }
   if (!resp.ok) {
     const err = await errorFrom(resp);
+    if (sent !== epoch) return dropped();
     if (!(opts.quiet || []).includes(resp.status)) showError(`${path}: ${err.message} (${err.status} ${err.code})`);
     throw err;
   }
-  return resp.json();
+  let body;
+  try {
+    body = await resp.json();
+  } catch (e) {
+    if (sent !== epoch) return dropped();
+    throw e;
+  }
+  if (sent !== epoch) return dropped();
+  return body;
 }
 
 /**
@@ -275,6 +435,7 @@ async function beginStepUp(action) {
   try {
     sessionStorage.setItem(STEP_UP_KEY, JSON.stringify({
       method: action.method, path: action.path, body: action.body, hash: location.hash, at: Date.now(),
+      tenant: action.tenant, platform: action.platform,
     }));
   } catch {
     // No storage: the step-up still happens, the action is not retried.
@@ -286,8 +447,8 @@ async function beginStepUp(action) {
 
 /**
  * The action a step-up kept, taken out of sessionStorage (it is removed whatever is found):
- * `{method, path, body, hash}`, or null when there is none, it is older than 10 minutes, or it
- * is not a POST to an admin route.
+ * `{method, path, body, hash, tenant, platform}`, or null when there is none, it is older than
+ * 10 minutes, it is not a POST to an admin route, or its tenant is not a well-formed name.
  */
 export function takeStepUpAction() {
   let raw = null;
@@ -306,8 +467,14 @@ export function takeStepUpAction() {
   if (!a || typeof a !== 'object' || a.method !== 'POST' || typeof a.path !== 'string'
     || !a.path.startsWith('/admin/') || a.path.startsWith('/admin/ui/')
     || typeof a.at !== 'number' || Date.now() - a.at > STEP_UP_TTL_MS || Date.now() < a.at) return null;
+  // The tenant it was for: null, or a well-formed name, which the page checks against the
+  // tenants of `whoami` before it sends anything.
+  if (a.tenant !== undefined && a.tenant !== null && !tenantNameOk(a.tenant)) return null;
   const hash = typeof a.hash === 'string' && a.hash.startsWith('#/') ? a.hash : '#/audit';
-  return { method: 'POST', path: a.path, body: a.body ?? {}, hash };
+  return {
+    method: 'POST', path: a.path, body: a.body ?? {}, hash,
+    tenant: typeof a.tenant === 'string' ? a.tenant : null, platform: a.platform === true,
+  };
 }
 
 /**
@@ -316,7 +483,11 @@ export function takeStepUpAction() {
  * blob: link with a `download` name.
  */
 export async function download(path, filename) {
-  const resp = await fetch(path, { headers: headers({ Accept: 'application/x-ndjson' }), cache: 'no-store', credentials: credentials() });
+  const url = tenantUrl(path, false);
+  if (url === null) return;
+  const sent = epoch;
+  const resp = await fetch(url, { headers: headers({ Accept: 'application/x-ndjson' }), cache: 'no-store', credentials: credentials() });
+  if (sent !== epoch) return;
   if (resp.status === 401) {
     const text = refusedText();
     forgetToken();
@@ -329,15 +500,16 @@ export async function download(path, filename) {
     throw err;
   }
   const blob = await resp.blob();
-  const url = URL.createObjectURL(blob);
+  if (sent !== epoch) return;
+  const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.setAttribute('href', url);
+  a.setAttribute('href', blobUrl);
   a.setAttribute('download', filename);
   document.body.append(a);
   a.click();
   a.remove();
   // Give the browser a moment to start the download before the URL is released.
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
 }
 
 /**

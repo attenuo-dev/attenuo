@@ -1065,10 +1065,11 @@ pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
     let now = ctx.state.now().unix_timestamp();
-    let (_, session, _) = match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
+    let (_, session, _) =
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
     match begin_sign_in(&ctx, crate::limits::peer_key(peer), Some(session.id_sha256)).await {
         Ok((url, binding)) => {
             let mut resp = Json(json!({ "authorization_url": url })).into_response();
@@ -1501,7 +1502,7 @@ async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
 pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
     let (id, session, roles) =
-        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
@@ -1551,13 +1552,15 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
 }
 
 /// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
-/// roles under the mappings in force ([`roles::session_roles`]), after the CSRF rules for its
-/// method and route; or the refusal (boxed: a `Response` is large).
+/// roles under the mappings in force ([`roles::session_roles`]), after the Origin and JSON
+/// rules for its method and, unless `csrf_later`, the CSRF rule ([`check_csrf`]); or the
+/// refusal (boxed: a `Response` is large).
 async fn session_of(
     state: &AppState,
     oidc: &ConsoleOidc,
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
+    csrf_later: bool,
 ) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Response>> {
     let headers = &headers;
     let refuse = |e: ApiError| Box::new(e.into_response());
@@ -1615,20 +1618,37 @@ async fn session_of(
             .append(header::SET_COOKIE, clear_session_cookie());
         return Err(Box::new(resp));
     };
-    if !whoami {
-        let csrf_ok = headers
-            .get(CSRF_HEADER)
-            .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
-        if !csrf_ok {
-            return Err(refuse(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "console_csrf_mismatch",
-                "a request with the console session must carry its CSRF token in \
-                 X-Attenuo-CSRF (GET /admin/whoami answers it)",
-            )));
-        }
+    if !csrf_later {
+        check_csrf(headers, whoami, &session)?;
     }
     Ok((id, session, role))
+}
+
+/// 403 `console_csrf_mismatch` unless the request carries the session's CSRF token in
+/// `X-Attenuo-CSRF`; `GET /admin/whoami`, which answers the token, needs none.
+fn check_csrf(
+    headers: &HeaderMap,
+    whoami: bool,
+    session: &ConsoleSession,
+) -> Result<(), Box<Response>> {
+    if whoami {
+        return Ok(());
+    }
+    let csrf_ok = headers
+        .get(CSRF_HEADER)
+        .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
+    if csrf_ok {
+        return Ok(());
+    }
+    Err(Box::new(
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "console_csrf_mismatch",
+            "a request with the console session must carry its CSRF token in \
+             X-Attenuo-CSRF (GET /admin/whoami answers it)",
+        )
+        .into_response(),
+    ))
 }
 
 /// How a console request authenticated, in its extensions when sign-in is on.
@@ -1699,11 +1719,15 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         };
     }
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, roles) =
-        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now).await {
-            Ok(s) => s,
-            Err(resp) => return *resp,
-        };
+    let parts = request_parts(&req);
+    let whoami = parts.2;
+    // The CSRF token is checked after the scope: a session that does not reach the tenant of
+    // the path answers as a tenant that does not exist, with or without the token. Nothing
+    // runs for the request before both checks pass.
+    let (id, session, roles) = match session_of(&ctx.state, &ctx.oidc, parts, now, true).await {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
     // The identity for this route and the tenant of its path (the default without a prefix),
     // which the gate then checks as it checks a bearer's.
     let kind = crate::operators::route_scope(
@@ -1725,6 +1749,9 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         |who, t| ctx.state.admin_access.live(who, t, at, term),
     );
     if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
+        return *resp;
+    }
+    if let Err(resp) = check_csrf(req.headers(), whoami, &session) {
         return *resp;
     }
     if let Err(resp) = check_role(&identity, &req) {

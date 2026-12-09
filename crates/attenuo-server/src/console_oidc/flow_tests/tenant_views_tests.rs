@@ -276,6 +276,20 @@ async fn a_session_reaches_each_tenant_its_claims_map_and_no_other() {
         r.json::<Value>().await.unwrap()["code"],
         "console_csrf_mismatch"
     );
+    // Without the token, a tenant the session does not reach still answers as one that does
+    // not exist: the CSRF refusal would tell it apart.
+    let mut answers = Vec::new();
+    for path in ["/t/gamma/admin/audit", "/t/nosuch/admin/audit"] {
+        let r = h
+            .session_req(reqwest::Method::GET, path, &session)
+            .send()
+            .await
+            .unwrap();
+        let (st, headers) = (r.status(), r.headers().clone());
+        let body = r.json::<Value>().await.unwrap();
+        answers.push(shape(st, &headers, &body));
+    }
+    assert_eq!(answers[0], answers[1]);
     let r = h
         .session_req(
             reqwest::Method::POST,
