@@ -238,7 +238,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// The operator of `[admin] token` is `{"name": "admin", "role": "admin", "expires_at":
 /// null}`. With tenancy on (ADR-0039 section 4) it adds `scope: {platform, tenant}`: whether
 /// the credential covers the platform, and the tenant it covers (`null` for none); and
-/// `roles` ([`roles_shown`]): the caller's role on the platform and in each tenant it has one
+/// `roles` (see `roles_shown`): the caller's role on the platform and in each tenant it has one
 /// in. With tenancy off the answer is as before. Reads nothing else and records nothing.
 pub async fn whoami(
     State(state): State<Arc<AppState>>,

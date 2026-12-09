@@ -87,6 +87,7 @@ allow_token_login = true
 claim = "groups"
 value = "attenuo-admins"
 scope = "platform"
+tenant = "default"
 role = "admin"
 
 [server.forwarded_client_cert]

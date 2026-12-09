@@ -287,12 +287,13 @@ fn an_unknown_section_or_key_is_refused() {
     assert!(e.contains("policies_paht"), "{e}");
     f.write("acme", "[limits]\nmax_in_flight = 1\nmax_inflight = 2\n");
     assert!(f.refused("acme").contains("max_inflight"));
-    // Sections the ADR lists that no release defines yet.
-    for (toml, what) in [("[audit.retention]\nprune = \"off\"\n", "[audit.retention]")] {
-        f.write("acme", toml);
-        let e = f.refused("acme");
-        assert!(e.contains(what) && e.contains("not accepted"), "{e}");
-    }
+    // A section the ADR lists that no release defines yet.
+    f.write("acme", "[audit.retention]\nprune = \"off\"\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[audit.retention]") && e.contains("not accepted"),
+        "{e}"
+    );
 }
 
 /// A tenant's `[[operators]]` act in that tenant only: an entry with `scope` or `tenant` (a
