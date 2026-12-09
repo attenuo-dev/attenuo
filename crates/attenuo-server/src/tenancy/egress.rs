@@ -214,7 +214,7 @@ const HOST_ADDRS_REFRESH: std::time::Duration = std::time::Duration::from_secs(5
 static HOST_ADDRS: std::sync::RwLock<Option<Arc<Vec<IpAddr>>>> = std::sync::RwLock::new(None);
 
 /// Start, once per process, the thread that reads this host's interface addresses now and
-/// then every [`HOST_ADDRS_REFRESH`], off the async threads: no check reads them itself.
+/// then every `HOST_ADDRS_REFRESH`, off the async threads: no check reads them itself.
 pub fn start_host_addrs_refresh() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -1118,7 +1118,7 @@ impl ClientEgress {
 
     /// [`Egress::check_target`], and the URL's origin must be one of these clients': one they
     /// were made for, or, for a key source, one its file names or one it learns now, within
-    /// [`MAX_LEARNT_PER_SOURCE`]. A refusal is logged for the platform ([`REFUSAL_LOG`]).
+    /// [`MAX_LEARNT_PER_SOURCE`]. A refusal is logged for the platform (`REFUSAL_LOG`).
     ///
     /// # Errors
     ///
