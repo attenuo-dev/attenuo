@@ -1,11 +1,15 @@
-//! The tenants' digests across a cluster on Postgres (plan PR 6): a standby publishes one
-//! digest per tenant in `cluster_nodes`, and a takeover whose tenant files differ from the
-//! ones the last leader enforced is refused, with the same override as any other set.
+//! Tenancy across a cluster on Postgres. The tenants' digests (plan PR 6): a standby
+//! publishes one digest per tenant in `cluster_nodes`, and a takeover whose tenant files
+//! differ from the ones the last leader enforced is refused, with the same override as any
+//! other set. The tenants' keys at a takeover (plan PR 7), and a start with tenants and the
+//! full rollback check (plan PR 13).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL`, as for `tests/cluster_postgres.rs`;
 //! without it the test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. Tenancy is
-//! turned on through the test-only constructor, so this test lives in the library (an
-//! integration test cannot turn it on until plan PR 13).
+//! turned on through the test-only constructors, so this test lives in the library (an
+//! integration test cannot turn it on until plan PR 13 accepts it). The tests of a real start
+//! run `AppState::from_config_on_postgres_accepting_tenancy_for_tests`, the start with only
+//! the refusal of `[tenancy] enabled = true` skipped.
 #![cfg(feature = "postgres")]
 
 use std::sync::Arc;
@@ -207,11 +211,15 @@ impl Node {
     }
 
     async fn tick(&self) -> Role {
+        self.try_tick().await.unwrap()
+    }
+
+    async fn try_tick(&self) -> Result<Role, String> {
         let state = Arc::clone(self.state());
         tokio::task::spawn_blocking(move || state.leadership.tick_now())
             .await
             .unwrap()
-            .unwrap()
+            .map_err(|e| e.to_string())
     }
 
     async fn ready(&self) -> Option<u64> {
@@ -497,6 +505,7 @@ async fn a_tenant_keys_reload_that_drops_a_key_needs_its_record_on_postgres() {
     let drop_both = || crate::tenancy::key_reload::TenantKeysReloadBody {
         allow_drop_current: true,
         allow_drop_audit_key: true,
+        ..Default::default()
     };
 
     // A new signing key, the old one dropped; its record refused: nothing changes.
@@ -647,6 +656,7 @@ async fn a_takeover_gives_the_platform_a_key_a_tenant_still_holds_on_the_standby
     let drop_both = crate::tenancy::key_reload::TenantKeysReloadBody {
         allow_drop_current: true,
         allow_drop_audit_key: true,
+        ..Default::default()
     };
     reload_in_term(&a, "acme", drop_both).await.unwrap();
     std::fs::write(db.dir.path().join("k1.pem"), &old_pem).unwrap();
@@ -727,6 +737,7 @@ async fn a_tenant_keys_reload_of_a_term_no_longer_served_answers_not_leader() {
                 crate::tenancy::key_reload::TenantKeysReloadBody {
                     allow_drop_current: true,
                     allow_drop_audit_key: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -804,6 +815,7 @@ async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing()
                 crate::tenancy::key_reload::TenantKeysReloadBody {
                     allow_drop_current: true,
                     allow_drop_audit_key: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -995,12 +1007,10 @@ async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_re
         );
         hooks.insert(name, got);
     }
+    // Each tenant has keys: a tenant held with no keys runs no notifier.
     let loopback = || TenancySection {
         egress_allow: vec!["127.0.0.1/32".into()],
-        vault: Some(TenancyVaultSection {
-            key_prefix: "tenant-".into(),
-            ..TenancyVaultSection::default()
-        }),
+        keys_directory: Some(db.keys()),
         ..TenancySection::default()
     };
     let a = db.node_in("a", loopback()).await;
@@ -1077,4 +1087,966 @@ async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_re
     )
     .await;
     assert_eq!(open, 1);
+}
+
+/// A rollback reference for the tests below: a webhook `[audit.sink]` with `reference_url`
+/// that accepts every delivery and answers `GET` (with `tenant=<t>`, for that tenant's chain)
+/// with what was planted for the chain, else the newest checkpoint of the chain it was sent,
+/// else 404. While `refuse` is set it refuses every delivery (503); while `down` is set it
+/// answers nothing but 503.
+#[derive(Default)]
+struct Reference {
+    planted: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    got: std::sync::Mutex<Vec<axum::body::Bytes>>,
+    refuse: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl Reference {
+    async fn start() -> (Arc<Self>, attenuo_proxy::testing::Spawned, String) {
+        async fn newest(
+            axum::extract::State(r): axum::extract::State<Arc<Reference>>,
+            axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            if r.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let tenant = q.get("tenant").cloned();
+            if let Some(body) = tenant
+                .as_ref()
+                .and_then(|t| r.planted.lock().unwrap().get(t).cloned())
+            {
+                return body.into_response();
+            }
+            let got = r.got.lock().unwrap().clone();
+            let newest = got
+                .iter()
+                .flat_map(|b| {
+                    std::str::from_utf8(b)
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter_map(|l| {
+                    let v: Value = serde_json::from_str(&l).ok()?;
+                    let of = v["checkpoint"]["tenant"].as_str().map(str::to_owned);
+                    (of == tenant).then_some(())?;
+                    Some((v["checkpoint"]["seq"].as_u64()?, l))
+                })
+                .max_by_key(|(seq, _)| *seq);
+            match newest {
+                Some((_, line)) => line.into_response(),
+                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        async fn receive(
+            axum::extract::State(r): axum::extract::State<Arc<Reference>>,
+            body: axum::body::Bytes,
+        ) -> axum::http::StatusCode {
+            if r.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                || r.down.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            r.got.lock().unwrap().push(body);
+            axum::http::StatusCode::OK
+        }
+        let reference = Arc::new(Self::default());
+        let app = axum::Router::new()
+            .route("/sink", axum::routing::post(receive).get(newest))
+            .with_state(Arc::clone(&reference));
+        let spawned = attenuo_proxy::testing::spawn_router(app).await.unwrap();
+        let url = spawned.url("/sink");
+        (reference, spawned, url)
+    }
+
+    /// The sink holds a checkpoint of `tenant`'s chain at `seq`, signed with `key`, over a
+    /// hash no row has: what it holds when the database lost that chain's entries.
+    fn plant(&self, tenant: &str, key: &attenuo_token::Issuer, seq: u64) {
+        self.plant_at(tenant, key, seq, &"ab".repeat(32));
+    }
+
+    /// The sink holds a checkpoint of `tenant`'s chain at `seq` over `head_hash`, signed with
+    /// `key`.
+    fn plant_at(&self, tenant: &str, key: &attenuo_token::Issuer, seq: u64, head_hash: &str) {
+        let c = attenuo_audit::Checkpoint::sign_in(
+            &key.detached_signer(),
+            &attenuo_audit::ChainRef::of(&attenuo_core::TenantId::parse(tenant).unwrap()),
+            seq,
+            head_hash,
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        self.planted.lock().unwrap().insert(
+            tenant.to_owned(),
+            attenuo_audit::ShippedCheckpoint::new(&c, None).to_canonical_json(),
+        );
+    }
+}
+
+impl Db {
+    /// `tenant`'s key file under [`keys`](Self::keys), holding `key`.
+    fn write_key(&self, tenant: &str, key: &attenuo_token::Issuer) {
+        let dir = self.keys().join(tenant);
+        if dir.is_file() {
+            std::fs::remove_file(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::keys::SIGNING_FILE), key.private_key_pem()).unwrap();
+    }
+
+    /// `tenant`'s key cannot be read: its place in the keys directory is a file.
+    fn spoil_key(&self, tenant: &str) {
+        let place = self.keys().join(tenant);
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::write(&place, b"not a directory").unwrap();
+    }
+
+    /// A node named `name` started as a release that accepts `[tenancy] enabled = true` will
+    /// start it (the config carries the section; only its refusal is skipped), with the
+    /// tenants' keys in files, and a rollback reference required: a webhook sink at `sink`.
+    async fn start(&self, name: &str, sink: &str) -> anyhow::Result<Node> {
+        self.start_with(name, sink, true).await
+    }
+
+    /// [`start`](Self::start), the reference required or not.
+    async fn start_with(&self, name: &str, sink: &str, required: bool) -> anyhow::Result<Node> {
+        let text = std::fs::read_to_string(self.dir.path().join("attenuo.toml")).unwrap();
+        let path = self.dir.path().join(format!("attenuo-{name}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "{text}\n[audit.sink]\nkind = \"webhook\"\nurl = {sink:?}\nreference_url = \
+                 {sink:?}\n"
+            ),
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.server.public_url = Some("https://attenuo.example".into());
+        cfg.tenancy = Some(TenancySection {
+            enabled: true,
+            directory: Some(self.tenants()),
+            keys_directory: Some(self.keys()),
+            egress_allow: vec!["10.0.0.0/8".into()],
+            max_live_leases: Some(1000),
+            ..TenancySection::default()
+        });
+        let mut pg = self.config.clone();
+        pg.rollback_reference = if required {
+            attenuo_audit::RollbackReference::Required
+        } else {
+            attenuo_audit::RollbackReference::NoneAttested
+        };
+        let mut leader = LeaderConfig::new(name);
+        leader.ttl = Duration::from_millis(2_000);
+        leader.renew_every = Duration::from_millis(200);
+        leader.margin = Duration::from_millis(500);
+        let state = tokio::task::spawn_blocking(move || {
+            AppState::from_config_on_postgres_accepting_tenancy_for_tests(
+                &cfg,
+                attenuo_core::clock::system_clock(),
+                &pg,
+                leader,
+            )
+            .map(Arc::new)
+        })
+        .await
+        .unwrap()?;
+        crate::takeover::install(&state);
+        Ok(Node { state: Some(state) })
+    }
+}
+
+/// `POST /admin/tenants/reload` on the leader `node`, as a request of the term it serves, by
+/// the operator of the tests.
+async fn reload_tenants_on(node: &Node) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            super::admin::reload_tenants(
+                axum::extract::State(state),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+            )
+            .await
+            .map(|j| j.0)
+        },
+    )
+    .await
+}
+
+fn chain_signer(node: &Node, tenant: &str) -> Option<String> {
+    node.state()
+        .unscoped_audit()
+        .chain_signer_kid(&attenuo_core::TenantId::parse(tenant).unwrap())
+}
+
+/// A real start with tenants on Postgres gives each tenant's chain its own keys before the
+/// full rollback check, and the check judges every registered tenant under them: a database
+/// that lost a tenant's whole chain (the sink holds its checkpoint, the database no row of
+/// it) is a rollback, and the node does not start. Two tenants with the same files; a
+/// checkpoint at acme's place signed with beta's key is no reference for acme's chain, so
+/// acme is held with no keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_start_judges_each_tenants_chain_under_its_own_keys() {
+    let Some(db) = Db::new("a_real_start_judges_each_tenants_chain_under_its_own_keys").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    for t in ["acme", "beta"] {
+        db.write_tenant(t, "display_name = \"Same\"\n");
+    }
+    let (ka, kb) = (new_key(), new_key());
+    db.write_key("acme", &ka);
+    db.write_key("beta", &kb);
+
+    // Nothing in the sink for either: the node starts, each chain signed by its own key.
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(chain_signer(&a, "acme"), Some(ka.key_id()));
+    assert_eq!(chain_signer(&a, "beta"), Some(kb.key_id()));
+    drop(a);
+
+    // acme's checkpoint is in the sink and its chain is not in the database: a rollback.
+    reference.plant("acme", &ka, 13);
+    let err = format!("{:#}", db.start("b", &url).await.err().expect("refused"));
+    assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+    assert!(!err.contains("beta"), "{err}");
+
+    // At acme's place, a checkpoint signed with beta's key, which acme's keys do not verify:
+    // whether acme's chain was lost cannot be told, so acme is held with no keys (its chain
+    // signed by nothing), and beta is served.
+    reference.plant("acme", &kb, 13);
+    let c = db.start("c", &url).await.expect("c starts");
+    let entry = c.state().tenants().tenant_keys("acme").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert_eq!(err.code(), "tenant_chain_unjudged", "{err}");
+    assert!(err.to_string().contains("does not verify"), "{err}");
+    assert_eq!(chain_signer(&c, "acme"), None);
+    assert_eq!(chain_signer(&c, "beta"), Some(kb.key_id()));
+}
+
+/// A tenant whose key cannot be read at start has no keys: the full check cannot judge its
+/// chain, so it passes it (logged, with a reference required too) and the tenant
+/// is held with no keys, failing closed. Its chain is judged under its keys before they go in
+/// force: by its keys reload (gamma: nothing in the sink, its keys go in) and by a tenants
+/// reload (acme). A chain that cannot be judged leaves the tenant with no keys
+/// (`tenant_chain_unjudged`); a chain the database lost is a rollback the node keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_with_no_keys_is_held_until_its_chain_is_judged_under_them() {
+    for required in [true, false] {
+        tenant_with_no_keys_is_held(required).await;
+    }
+}
+
+async fn tenant_with_no_keys_is_held(required: bool) {
+    let Some(db) =
+        Db::new("a_tenant_with_no_keys_is_held_until_its_chain_is_judged_under_them").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    for t in ["acme", "gamma"] {
+        db.write_tenant(t, "display_name = \"Same\"\n");
+        db.spoil_key(t);
+    }
+    let (ka, kg) = (new_key(), new_key());
+    reference.plant("acme", &ka, 13);
+    let a = db.start_with("a", &url, required).await.expect("a starts");
+    for t in ["acme", "gamma"] {
+        assert!(a.state().tenants().tenant_keys(t).unwrap().keys().is_err());
+        assert_eq!(chain_signer(&a, t), None);
+    }
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = db.start_with("b", &url, required).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    // gamma's key is back, and the sink holds nothing for it: its keys reload judges its
+    // chain and puts them in force.
+    db.write_key("gamma", &kg);
+    let answer = reload_in_term(&a, "gamma", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["signing_kid"], json!(kg.key_id()), "{answer}");
+    assert_eq!(chain_signer(&a, "gamma"), Some(kg.key_id()));
+    assert!(a.state().leadership.rollback_detected().is_none());
+
+    // acme's key is back, but at acme's place the sink holds a checkpoint signed with another
+    // key, which acme's keys do not verify: whether acme's chain was lost cannot be told,
+    // reference required or not, so neither a tenants reload nor acme's keys reload puts its
+    // keys in force.
+    db.write_key("acme", &ka);
+    reference.plant("acme", &kg, 13);
+    reload_tenants_on(&a).await.unwrap();
+    let entry = a.state().tenants().tenant_keys("acme").unwrap();
+    let err = entry.keys().unwrap_err();
+    assert_eq!(err.code(), "tenant_chain_unjudged", "{err}");
+    assert!(err.to_string().contains("does not verify"), "{err}");
+    assert_eq!(chain_signer(&a, "acme"), None);
+    let e = reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_chain_unjudged", "{e:?}");
+    assert_eq!(chain_signer(&a, "acme"), None);
+    assert!(a.state().leadership.rollback_detected().is_none());
+
+    // The sink holds a checkpoint of acme's chain signed with acme's key, which the database
+    // does not hold: judged at the tenants reload, a rollback. The node keeps it, steps down
+    // and gives the lease up, so the reload writes nothing and ends as
+    // `audit_rollback_detected`, acme still has no keys, and the standby takes the lead.
+    let (term, epoch) = a.state().leadership.serving().expect("a serves");
+    reference.plant("acme", &ka, 13);
+    let e = reload_tenants_on(&a).await.unwrap_err();
+    assert_eq!(e.stable_code(), "audit_rollback_detected", "{e:?}");
+    assert!(a
+        .state()
+        .tenants()
+        .tenant_keys("acme")
+        .is_some_and(|k| k.keys().is_err()));
+    assert_eq!(chain_signer(&a, "acme"), None);
+    let why = a
+        .state()
+        .leadership
+        .rollback_detected()
+        .expect("the rollback is kept");
+    assert!(why.contains("tenant `acme`"), "{why}");
+    assert_eq!(chain_signer(&a, "gamma"), Some(kg.key_id()));
+    // acme's keys reload, admitted in the term the node served: it judges acme's chain, finds
+    // the rollback found already, and writes no `deny` into that chain.
+    let state = Arc::clone(a.state());
+    let e = crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            crate::tenancy::key_reload::reload_tenant_keys(
+                &state,
+                "acme",
+                crate::operators::AdminIdentity::legacy(),
+                Default::default(),
+            )
+            .await
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.stable_code(), "audit_rollback_detected", "{e:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Role::Leader { .. } = b.tick().await {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node that found the rollback still holds the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A tenant whose key file is missing at start gets a key made for it; when the sink already
+/// holds a checkpoint at its place, the new key does not verify it, so the chain cannot be
+/// judged and the tenant is held with no keys, reference required or not: a chain the
+/// database lost is never served under a key made after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_made_at_start_does_not_serve_a_chain_the_sink_already_holds() {
+    for required in [true, false] {
+        let Some(db) =
+            Db::new("a_key_made_at_start_does_not_serve_a_chain_the_sink_already_holds").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "display_name = \"Same\"\n");
+        db.write_tenant("beta", "display_name = \"Same\"\n");
+        db.write_key("beta", &new_key());
+        // The key acme's chain was signed with is gone; a checkpoint of it is in the sink.
+        reference.plant("acme", &new_key(), 13);
+        let a = db.start_with("a", &url, required).await.expect("a starts");
+        assert!(db
+            .keys()
+            .join("acme")
+            .join(super::keys::SIGNING_FILE)
+            .exists());
+        let entry = a.state().tenants().tenant_keys("acme").unwrap();
+        let err = entry.keys().unwrap_err();
+        assert_eq!(
+            err.code(),
+            "tenant_chain_unjudged",
+            "required {required}: {err}"
+        );
+        assert_eq!(chain_signer(&a, "acme"), None);
+        assert!(chain_signer(&a, "beta").is_some());
+        let metrics = a.state().metrics.render();
+        assert!(
+            metrics.contains("attenuo_cluster_rollback_unjudged_total"),
+            "{metrics}"
+        );
+    }
+}
+
+/// A takeover judges a tenant's chain under the keys it reads before they go in force, when
+/// they differ from the keys the chain was judged under at the takeover's check: a key rotated
+/// on the old leader, whose checkpoints only the new key verifies. The standby's check holds
+/// the tenant (its keys from its start do not verify), and the re-read judges it under the new
+/// keys: a chain the database lost is a rollback; a chain that is whole is served with the
+/// new key. Reference required or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_judges_a_chain_under_keys_rotated_on_the_old_leader() {
+    for required in [true, false] {
+        for lost in [false, true] {
+            let Some(db) =
+                Db::new("a_takeover_judges_a_chain_under_keys_rotated_on_the_old_leader").await
+            else {
+                return;
+            };
+            let (reference, _sink, url) = Reference::start().await;
+            db.write_tenant("acme", "display_name = \"Same\"\n");
+            let ka = new_key();
+            db.write_key("acme", &ka);
+            let a = db.start_with("a", &url, required).await.expect("a starts");
+            assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+            let b = db.start_with("b", &url, required).await.expect("b starts");
+            assert_eq!(b.tick().await, Role::Standby);
+            assert_eq!(a.ready().await, Some(1));
+            // acme's key rotates on the old leader: k2 signs, ka is retired.
+            let k2 = new_key();
+            let dir = db.keys().join("acme");
+            std::fs::create_dir_all(dir.join(super::keys::PREVIOUS_DIR)).unwrap();
+            std::fs::write(
+                dir.join(super::keys::PREVIOUS_DIR).join("1.pem"),
+                ka.private_key_pem(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+            reload_in_term(&a, "acme", Default::default())
+                .await
+                .unwrap();
+            assert_eq!(signing_kid(&a, "acme"), k2.key_id());
+            assert_eq!(
+                signing_kid(&b, "acme"),
+                ka.key_id(),
+                "the standby read nothing"
+            );
+            // A checkpoint of acme's chain signed with k2 that the database does not hold.
+            if lost {
+                reference.plant("acme", &k2, 13);
+            }
+            drop(a);
+            db.run_out();
+            assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+            if lost {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while b.state().leadership.rollback_detected().is_none()
+                    && Instant::now() < deadline
+                {
+                    let _ = b.ready().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let why = b
+                    .state()
+                    .leadership
+                    .rollback_detected()
+                    .expect("the takeover served a chain judged under other keys");
+                assert!(why.contains("tenant `acme`"), "required {required}: {why}");
+                assert_eq!(b.ready().await, None, "b serves");
+            } else {
+                assert!(
+                    b.eventually_serving().await.is_some(),
+                    "required {required}"
+                );
+                assert_eq!(signing_kid(&b, "acme"), k2.key_id());
+                assert_eq!(chain_signer(&b, "acme"), Some(k2.key_id()));
+            }
+        }
+    }
+}
+
+/// A takeover holds a tenant whose chain it cannot judge under the keys it reads again, before
+/// they go in force, though its own full check passed under the keys the node started with:
+/// the old leader rotated acme to a key that drops the one the sink's checkpoint is signed
+/// with (`dropped`), so the new keys cannot verify it. And it holds a tenant its full check
+/// held, though its keys did not change: the sink's checkpoint at acme's place is signed by a
+/// key acme never had (`foreign`). In both the node serves, and acme has no keys and runs no
+/// notifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_holds_a_chain_it_cannot_judge_under_the_keys_it_reads_again() {
+    for required in [true, false] {
+        for dropped in [true, false] {
+            let Some(db) =
+                Db::new("a_takeover_holds_a_chain_it_cannot_judge_under_the_keys_it_reads_again")
+                    .await
+            else {
+                return;
+            };
+            let (reference, _sink, url) = Reference::start().await;
+            // acme names a notifier: a held tenant runs none.
+            let dir = db.tenants().join("acme");
+            std::fs::create_dir_all(&dir).unwrap();
+            let secret = dir.join("approvals.secret");
+            std::fs::write(
+                &secret,
+                format!("acme-approvals-signing-{}", "q".repeat(24)),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            db.write_tenant(
+                "acme",
+                "[approvals.notify]\nurl = \"https://10.0.0.1/hook\"\n\
+                 secret_path = \"approvals.secret\"\n",
+            );
+            let ka = new_key();
+            db.write_key("acme", &ka);
+            let a = db.start_with("a", &url, required).await.expect("a starts");
+            assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+            let b = db.start_with("b", &url, required).await.expect("b starts");
+            assert_eq!(b.tick().await, Role::Standby);
+            assert_eq!(a.ready().await, Some(1));
+            if dropped {
+                // k2 alone signs: ka is dropped, its record written in acme's chain.
+                let k2 = new_key();
+                db.write_key("acme", &k2);
+                reload_in_term(
+                    &a,
+                    "acme",
+                    crate::tenancy::key_reload::TenantKeysReloadBody {
+                        allow_drop_current: true,
+                        allow_drop_audit_key: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(signing_kid(&a, "acme"), k2.key_id());
+                // The sink's checkpoint of that head, signed with ka: the full check judges it
+                // under ka, which b started with, and finds nothing wrong.
+                let head = chain_head_on(&a, "acme").await;
+                reference.plant_at("acme", &ka, head.seq, &head.entry_hash);
+            } else {
+                reference.plant("acme", &new_key(), 1);
+            }
+            drop(a);
+            db.run_out();
+            assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+            assert!(
+                b.eventually_serving().await.is_some(),
+                "required {required}, dropped {dropped}"
+            );
+            assert!(
+                b.state().leadership.rollback_detected().is_none(),
+                "required {required}, dropped {dropped}"
+            );
+            let entry = b.state().tenants().tenant_keys("acme").unwrap();
+            assert!(
+                matches!(entry.keys(), Err(super::keys::KeyLoadError::Unjudged(_))),
+                "required {required}, dropped {dropped}: {:?}",
+                entry.keys().map(|k| k.issuer.key_id())
+            );
+            assert_eq!(chain_signer(&b, "acme"), None);
+            assert!(
+                b.state().tenants().workers_of("acme").is_none(),
+                "required {required}, dropped {dropped}: a held tenant runs its notifier"
+            );
+        }
+    }
+}
+
+/// The head of `tenant`'s chain on `node`, read in the term it serves.
+async fn chain_head_on(node: &Node, tenant: &str) -> attenuo_audit::AuditEntry {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let tenant = attenuo_core::TenantId::parse(tenant).unwrap();
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move { state.unscoped_audit().chain_head(&tenant) },
+    )
+    .await
+    .unwrap()
+    .expect("the chain has entries")
+}
+
+/// A reconnect of the lease's database connection that cannot judge a tenant's chain under
+/// the keys the node holds holds that tenant, not the node. The leader rotates acme (k2
+/// signs, ka retired) and the sink's newest checkpoint of acme's chain is signed with k2; the
+/// standby b still holds ka. b's lease reconnects: the tick that runs the check starts the
+/// hold and fails (b renews nothing), b holds acme (no keys, no chain signer), the next tick
+/// passes, b can take over, and its takeover judges acme's chain under k2 and serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node() {
+    for required in [true, false] {
+        let Some(db) = Db::new("a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "display_name = \"Same\"\n");
+        let ka = new_key();
+        db.write_key("acme", &ka);
+        let a = db.start_with("a", &url, required).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        let b = db.start_with("b", &url, required).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        assert_eq!(a.ready().await, Some(1));
+        let k2 = new_key();
+        let dir = db.keys().join("acme");
+        std::fs::create_dir_all(dir.join(super::keys::PREVIOUS_DIR)).unwrap();
+        std::fs::write(
+            dir.join(super::keys::PREVIOUS_DIR).join("1.pem"),
+            ka.private_key_pem(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+        reload_in_term(&a, "acme", Default::default())
+            .await
+            .unwrap();
+        let head = chain_head_on(&a, "acme").await;
+        reference.plant_at("acme", &k2, head.seq, &head.entry_hash);
+
+        let state = Arc::clone(b.state());
+        tokio::task::spawn_blocking(move || {
+            state
+                .leadership
+                .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+        })
+        .await
+        .unwrap()
+        .expect("b's lease runs");
+        let out = b.try_tick().await;
+        let Err(why) = &out else {
+            panic!("required {required}: {out:?}");
+        };
+        assert!(why.contains("renews nothing"), "{why}");
+        assert!(why.contains("held with no keys"), "{why}");
+        // The hold runs on a task of its own: its keys go first, then its chain's key.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while b
+            .state()
+            .tenants()
+            .tenant_keys("acme")
+            .is_some_and(|k| k.keys().is_ok())
+            || chain_signer(&b, "acme").is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "required {required}: acme not held"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = b.state().tenants().tenant_keys("acme").unwrap();
+        assert_eq!(
+            err.keys().unwrap_err().code(),
+            "tenant_chain_unjudged",
+            "required {required}"
+        );
+        assert_eq!(chain_signer(&b, "acme"), None, "required {required}");
+        assert!(b.state().leadership.rollback_detected().is_none());
+        assert_eq!(b.tick().await, Role::Standby, "required {required}");
+
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert!(
+            b.eventually_serving().await.is_some(),
+            "required {required}"
+        );
+        assert_eq!(signing_kid(&b, "acme"), k2.key_id(), "required {required}");
+        assert_eq!(
+            chain_signer(&b, "acme"),
+            Some(k2.key_id()),
+            "required {required}"
+        );
+    }
+}
+
+/// On Postgres a tenant's keys reload never drops a key while the newest checkpoint of the
+/// tenant's chain in the sink does not verify under the new keys, `allow_drop_audit_key` or
+/// not: the chain could not be judged at the next takeover, restart or reconnect, and the
+/// tenant, held with no keys, could never ship a checkpoint under its new key. Once a
+/// checkpoint signed with a key that stays is in the sink, the drop goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_keeps_the_key_the_sinks_checkpoint_is_signed_with() {
+    let Some(db) = Db::new("a_keys_reload_keeps_the_key_the_sinks_checkpoint_is_signed_with").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "display_name = \"Same\"\n");
+    let ka = new_key();
+    db.write_key("acme", &ka);
+    let a = db.start_with("a", &url, true).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    // k2 signs, ka retired: nothing dropped.
+    let k2 = new_key();
+    let dir = db.keys().join("acme");
+    let prev = dir.join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("1.pem"), ka.private_key_pem()).unwrap();
+    std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+    reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
+    let head = chain_head_on(&a, "acme").await;
+    reference.plant_at("acme", &ka, head.seq, &head.entry_hash);
+    // ka dropped while the sink's checkpoint is signed with it: refused, flags or not.
+    std::fs::remove_dir_all(&prev).unwrap();
+    let drop_both = || crate::tenancy::key_reload::TenantKeysReloadBody {
+        allow_drop_current: true,
+        allow_drop_audit_key: true,
+        ..Default::default()
+    };
+    for opts in [Default::default(), drop_both()] {
+        let e = reload_in_term(&a, "acme", opts).await.unwrap_err();
+        assert_eq!(e.stable_code(), "keys_reload_drops_reference_key", "{e:?}");
+    }
+    let kids = super::keys::kids_of(
+        &a.state()
+            .tenants()
+            .tenant_keys("acme")
+            .unwrap()
+            .keys()
+            .unwrap(),
+    );
+    assert!(kids.contains(&ka.key_id()), "{kids:?}");
+    // A checkpoint signed with k2 reached the sink: the drop goes through, once every
+    // checkpoint signed with ka is delivered (until then the sink's queue may still ship one).
+    reference.plant_at("acme", &k2, head.seq, &head.entry_hash);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(e) = reload_in_term(&a, "acme", drop_both()).await {
+        assert_eq!(e.stable_code(), "keys_reload_drops_reference_key", "{e:?}");
+        assert!(Instant::now() < deadline, "{e:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kids = super::keys::kids_of(
+        &a.state()
+            .tenants()
+            .tenant_keys("acme")
+            .unwrap()
+            .keys()
+            .unwrap(),
+    );
+    assert!(!kids.contains(&ka.key_id()), "{kids:?}");
+}
+
+/// A checkpoint of the chain signed with the key a reload would drop, and not yet delivered,
+/// would still be shipped as it was signed: the drop is refused, with `allow_drop_audit_key`,
+/// though the sink's newest checkpoint verifies under the keys that stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_keeps_a_key_that_signed_a_checkpoint_not_yet_delivered() {
+    let Some(db) =
+        Db::new("a_keys_reload_keeps_a_key_that_signed_a_checkpoint_not_yet_delivered").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "display_name = \"Same\"\n");
+    let ka = new_key();
+    db.write_key("acme", &ka);
+    let a = db.start_with("a", &url, true).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    // The sink takes nothing from now on; a reload with the same keys moves the head, and ka
+    // signs a checkpoint of it that is not delivered.
+    reference
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("a serves");
+    let signed = crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), {
+        let state = Arc::clone(&state);
+        async move {
+            state
+                .blocking(|s| {
+                    s.unscoped_audit().chain_checkpoint_signed(
+                        &attenuo_core::TenantId::parse("acme").unwrap(),
+                        time::OffsetDateTime::now_utc(),
+                    )
+                })
+                .await
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(signed.kid, ka.key_id());
+    // k2 signs, ka retired, and the sink's newest checkpoint is signed with k2.
+    let k2 = new_key();
+    let dir = db.keys().join("acme");
+    let prev = dir.join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("1.pem"), ka.private_key_pem()).unwrap();
+    std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+    reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
+    let head = chain_head_on(&a, "acme").await;
+    reference.plant_at("acme", &k2, head.seq, &head.entry_hash);
+    // ka dropped: refused with `allow_drop_audit_key`, naming the checkpoint not yet
+    // delivered.
+    std::fs::remove_dir_all(&prev).unwrap();
+    for current in [false, true] {
+        let opts = crate::tenancy::key_reload::TenantKeysReloadBody {
+            allow_drop_current: current,
+            allow_drop_audit_key: true,
+            ..Default::default()
+        };
+        let e = reload_in_term(&a, "acme", opts).await.unwrap_err();
+        assert_eq!(e.stable_code(), "keys_reload_drops_reference_key", "{e:?}");
+        let body = format!("{e:?}");
+        assert!(body.contains("not yet delivered"), "{body}");
+    }
+    let kids = super::keys::kids_of(
+        &a.state()
+            .tenants()
+            .tenant_keys("acme")
+            .unwrap()
+            .keys()
+            .unwrap(),
+    );
+    assert!(kids.contains(&ka.key_id()), "{kids:?}");
+}
+
+/// A key that must go at once (a stolen one) while the sink is down: without
+/// `allow_hold_unjudged` the drop is refused (`keys_reload_drops_reference_key`, whose answer
+/// says the sink could not be read and names no host); with it the key goes, trusted no more,
+/// and the tenant is held with no keys and no chain key. It gets keys back only through a
+/// tenants reload that judges its chain, once the sink can be read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down() {
+    let Some(db) =
+        Db::new("a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "display_name = \"Same\"\n");
+    let ka = new_key();
+    db.write_key("acme", &ka);
+    let a = db.start_with("a", &url, true).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    // k2 signs, ka retired.
+    let k2 = new_key();
+    let dir = db.keys().join("acme");
+    let prev = dir.join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&prev).unwrap();
+    std::fs::write(prev.join("1.pem"), ka.private_key_pem()).unwrap();
+    std::fs::write(dir.join(super::keys::SIGNING_FILE), k2.private_key_pem()).unwrap();
+    reload_in_term(&a, "acme", Default::default())
+        .await
+        .unwrap();
+    // The sink goes down and ka must go.
+    reference
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(&prev).unwrap();
+    let opts = |hold| crate::tenancy::key_reload::TenantKeysReloadBody {
+        allow_drop_audit_key: true,
+        allow_hold_unjudged: hold,
+        ..Default::default()
+    };
+    let e = reload_in_term(&a, "acme", opts(false)).await.unwrap_err();
+    assert_eq!(e.stable_code(), "keys_reload_drops_reference_key", "{e:?}");
+    let body = format!("{e:?}");
+    // Fixed text, with nothing of the sink's own error after it.
+    assert!(
+        body.contains("tenant `acme`: the sink could not be read. Keep"),
+        "{body}"
+    );
+    assert!(body.contains("allow_hold_unjudged"), "{body}");
+    let host = url.split('/').nth(2).unwrap();
+    assert!(!body.contains(host), "{body}");
+    assert_eq!(signing_kid(&a, "acme"), k2.key_id());
+
+    let out = reload_in_term(&a, "acme", opts(true)).await.unwrap();
+    assert_eq!(out["held"], true, "{out}");
+    assert_eq!(out["removed"], json!([ka.key_id()]), "{out}");
+    let entry = a.state().tenants().tenant_keys("acme").unwrap();
+    assert_eq!(entry.keys().unwrap_err().code(), "tenant_chain_unjudged");
+    assert_eq!(chain_signer(&a, "acme"), None);
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let trust = a.state().unscoped_audit().chain_trust(&acme);
+    assert_eq!(trust.kids().count(), 0);
+
+    // The sink is back with a checkpoint k2 signed: a tenants reload judges the chain under k2
+    // and gives acme its keys, ka not among them.
+    reference
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let head = chain_head_on(&a, "acme").await;
+    reference.plant_at("acme", &k2, head.seq, &head.entry_hash);
+    reload_tenants_on(&a).await.unwrap();
+    let kids = super::keys::kids_of(
+        &a.state()
+            .tenants()
+            .tenant_keys("acme")
+            .unwrap()
+            .keys()
+            .unwrap(),
+    );
+    assert_eq!(kids, [k2.key_id()].into_iter().collect());
+    assert_eq!(chain_signer(&a, "acme"), Some(k2.key_id()));
+}
+
+/// A takeover's full check judges the tenants registered now, not only those registered when
+/// the node started: a tenant added by a tenants reload while the node led, whose chain the
+/// database lost by the node's next takeover, is a rollback at that takeover, and the node
+/// does not serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_judges_a_tenant_registered_after_the_start() {
+    let Some(db) = Db::new("a_takeover_judges_a_tenant_registered_after_the_start").await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "display_name = \"Same\"\n");
+    db.write_key("acme", &new_key());
+    let b = db.start("b", &url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 1 });
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Standby);
+    assert_eq!(b.ready().await, Some(1));
+
+    // gamma is added while b leads, and loaded there.
+    let kg = new_key();
+    db.write_tenant("gamma", "display_name = \"Same\"\n");
+    db.write_key("gamma", &kg);
+    reload_tenants_on(&b).await.unwrap();
+    assert_eq!(chain_signer(&b, "gamma"), Some(kg.key_id()));
+
+    // a takes over and serves.
+    b.state().leadership.pause_ticks(true);
+    db.run_out();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 2 });
+    assert!(a.eventually_serving().await.is_some());
+
+    // Then gamma's checkpoint is found in the sink and its chain is not in the database; b
+    // takes over again.
+    reference.plant("gamma", &kg, 13);
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    b.state().leadership.pause_ticks(false);
+    assert_eq!(b.tick().await, Role::Leader { epoch: 3 });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let why = b
+        .state()
+        .leadership
+        .rollback_detected()
+        .expect("the takeover's check found nothing");
+    assert!(why.contains("tenant `gamma`"), "{why}");
+    assert_eq!(b.ready().await, None, "b serves");
 }

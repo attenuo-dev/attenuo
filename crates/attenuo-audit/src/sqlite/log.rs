@@ -439,6 +439,10 @@ pub struct SqliteAudit {
     pub(super) reader: Option<Mutex<Connection>>,
     /// The file's schema version and what this open did to it.
     schema: SchemaState,
+    /// What the opener asked this store to keep until it is closed
+    /// ([`hold_until_closed`](Self::hold_until_closed)). Declared last: dropped after the
+    /// threads are joined and the connections closed.
+    held: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What the writer thread and the readers share.
@@ -1500,7 +1504,7 @@ impl Inner {
     /// What follows every commit that wrote entries on `chain`, with the gate released: the
     /// unsigned tail (of the default chain), the hand-off to the signer, the WAL
     /// checkpointer's counters and kicks, and the signer's wake when a checkpoint is owed.
-    fn after_commit(
+    pub(super) fn after_commit(
         &self,
         conn: &mut Connection,
         chain: &ChainRef,
@@ -2056,12 +2060,23 @@ impl SqliteAudit {
             wal: None,
             reader,
             schema,
+            held: None,
         })
     }
 
     /// The file's schema version and whether this open migrated it (for the start-up log).
     pub fn schema(&self) -> SchemaState {
         self.schema
+    }
+
+    /// Keep `held` until this store is closed: it is dropped after the store's drop has
+    /// joined its threads (the writer, the checkpoint signer, the WAL checkpointer) and
+    /// closed its connections, the last close's WAL checkpoint included. For what must outlive
+    /// every write to the file, whoever drops the store last (a server's single-writer fence).
+    #[must_use]
+    pub fn hold_until_closed(mut self, held: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.held = Some(held);
+        self
     }
 
     /// The connection queries run on: the read-only reader when there is one, else the

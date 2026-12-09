@@ -189,7 +189,25 @@ pub(crate) async fn reload_tenants(
     // held, each within its deadline (`key_reload::read_keys`): a slow Vault holds no other
     // change of keys off, and a tenant whose key is late fails closed.
     let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
-    let read = crate::tenancy::key_reload::read_keys(&state, &tenancy, first, true).await;
+    let read = crate::tenancy::key_reload::read_keys(
+        &state,
+        &tenancy,
+        first,
+        crate::tenancy::keys::Missing::Make,
+    )
+    .await;
+    // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
+    // judged against the rollback reference under the keys read before they go in force.
+    let read = crate::tenancy::key_reload::judge_before_keys(
+        &state,
+        read,
+        crate::tenancy::key_reload::Judge::Keyless,
+    )
+    .await;
+    // A rollback found there: the reload writes nothing.
+    if let Some(found) = crate::tenancy::key_reload::rollback_found(&state) {
+        return Err(found);
+    }
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.

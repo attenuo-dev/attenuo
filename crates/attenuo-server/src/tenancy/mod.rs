@@ -24,8 +24,9 @@
 //! and gateway route are a proxy router of its own, built with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
-//! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
-//! tenancy through a test-only constructor.
+//! PR 13 accepts it ([`crate::config::TenancySection::refuse_at_start`]); the tests build a
+//! server with tenancy through a test-only constructor, or run the real start with only that
+//! refusal skipped (`AppState::from_config_accepting_tenancy_for_tests`).
 
 pub(crate) mod access;
 pub(crate) mod admin;
@@ -210,8 +211,8 @@ impl Tenancy {
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
     /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
     /// nothing else waits. A reload reads them with deadlines
-    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `AppState::install_tenancy`,
-    /// which a real start reaches once plan PR 13 accepts `[tenancy] enabled = true`.
+    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `TenancyAtStart::prepare`, which
+    /// a start with tenancy on runs before the stores open.
     pub(crate) fn read_first_loads(
         &self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -221,7 +222,13 @@ impl Tenancy {
         keys::first_loads(old_keys, next)
             .into_iter()
             .map(|spec| {
-                let read = keys::read_key(&self.keys, &self.platform, &spec, metrics, true);
+                let read = keys::read_key(
+                    &self.keys,
+                    &self.platform,
+                    &spec,
+                    metrics,
+                    keys::Missing::Make,
+                );
                 (spec.id.as_str().to_owned(), read)
             })
             .collect()
@@ -417,6 +424,61 @@ impl Changes {
     }
 }
 
+/// Hold the tenants of `held`, whose chain the full rollback check could not judge under
+/// their keys at a reconnect (the reason of each): each that has keys loses them
+/// ([`keys::KeyLoadError::Unjudged`]), whatever the term (`Leadership::hold_memory`), and its
+/// workers stop; each, with keys or not, loses its chain's signer and trust. Its chain is judged under the keys read
+/// before they go in force again: a tenants reload, its keys reload, a takeover's re-read.
+#[cfg(feature = "postgres")]
+pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<TenantId, String>) {
+    let taken: Vec<String> = {
+        let _keyring = state.tenants().lock_keyring();
+        let mut next = (*state.tenants().keyring()).clone();
+        let mut taken = Vec::new();
+        for (tenant, why) in &held {
+            let name = tenant.as_str();
+            if let Some(k) = next.get(name).filter(|k| k.keys().is_ok()) {
+                let refused = k.replaced(
+                    k.issuer_url().to_owned(),
+                    Err(keys::KeyLoadError::Unjudged(format!(
+                        "its audit chain could not be judged against the rollback reference \
+                         under its keys when the node's database connection was opened again: \
+                         {why}; it has no keys until a reload judges it"
+                    ))),
+                );
+                next.insert(name.to_owned(), Arc::new(refused));
+                taken.push(name.to_owned());
+            }
+        }
+        if !taken.is_empty() {
+            state.leadership.hold_memory(|c| {
+                state.tenants().replace_keyring(c, Arc::new(next));
+            });
+        }
+        // Every held tenant's chain, with keys taken just now or none before: a chain that
+        // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
+        // the check's next run finds it with no keys.
+        for tenant in held.keys() {
+            crate::state::install_chain_key(state, tenant.as_str(), None);
+        }
+        taken
+    };
+    for (tenant, why) in held
+        .iter()
+        .filter(|(t, _)| taken.iter().any(|n| n == t.as_str()))
+    {
+        tracing::error!(
+            tenant = %tenant,
+            reason = %why,
+            "the full rollback check could not judge a tenant's chain under its keys when the \
+             database connection was opened again: the tenant is held with no keys"
+        );
+    }
+    if !taken.is_empty() {
+        forget_unserved(state);
+    }
+}
+
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
@@ -496,6 +558,18 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
         registry.built(tenant.id().as_str(), &spec, &keys, app.now()),
         Some(Some(s)) if std::ptr::eq(Arc::as_ptr(&s), tenant)
     )
+}
+
+/// Every tenant of `tenants` that was loaded (enabled or not): the tenants the full rollback
+/// check judges besides the chains the database lists.
+#[cfg(feature = "postgres")]
+pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
+    tenants
+        .entries
+        .iter()
+        .filter(|(_, e)| e.spec.is_some())
+        .filter_map(|(n, _)| attenuo_core::TenantId::parse(n).ok())
+        .collect()
 }
 
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.

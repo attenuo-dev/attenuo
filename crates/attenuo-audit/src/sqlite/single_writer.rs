@@ -504,40 +504,72 @@ impl super::log::Inner {
             self.single.set_ack_pending(false);
             return Ok(());
         }
-        let records = acks
-            .iter()
-            .map(latch_marker::acknowledgement_record)
-            .collect();
-        let appended = chain_engine::append_in(
-            &mut super::log::SqliteTx {
-                conn: &tx,
-                log: None,
-            },
-            records,
-            None,
-            false,
-        )
-        .map_err(|(e, _)| e)?;
-        self.check_single_writer(&appended)?;
+        // One record per acknowledgement, in the chain it names: the default chain's first,
+        // then each tenant's (ADR-0039 section 6), all in this transaction.
+        let mut groups: Vec<(crate::ChainRef, Vec<attenuo_core::DecisionRecord>)> = Vec::new();
+        for info in &acks {
+            let chain = match &info.chain {
+                None => crate::ChainRef::default_chain(),
+                Some(t) => crate::ChainRef::of(&attenuo_core::TenantId::parse(t).map_err(|e| {
+                    AuditError::Storage(format!(
+                        "an acknowledgement names the chain `{t}`, which is not a tenant's \
+                         name ({e}); the file was changed outside attenuo"
+                    ))
+                })?),
+            };
+            let record = chain
+                .stamp(latch_marker::acknowledgement_record(info))
+                .map_err(AuditError::Storage)?;
+            match groups.iter_mut().find(|(c, _)| *c == chain) {
+                Some((_, records)) => records.push(record),
+                None => groups.push((chain, vec![record])),
+            }
+        }
+        groups.sort_by_key(|(c, _)| c.tenant().is_some());
+        let mut done = Vec::with_capacity(groups.len());
+        for (chain, records) in groups {
+            let appended = chain_engine::append_in(
+                &mut super::tenant_chain::AnyTx::new(&tx, &chain),
+                records,
+                None,
+                false,
+            )
+            .map_err(|(e, _)| e)?;
+            match chain.tenant() {
+                None => self.check_single_writer(&appended)?,
+                Some(t) => {
+                    if let Some(first) = appended.entries.first() {
+                        self.single
+                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
+                    }
+                }
+            }
+            done.push((chain, appended));
+        }
         latch_marker::remove_acknowledgements(&tx)?;
         if let Err(e) = tx.commit() {
             drop(gate);
-            if let Some((from, to)) = super::log::batch_links(&appended) {
-                self.single.unsettled(from, to);
+            for (chain, appended) in &done {
+                if let Some((from, to)) = super::log::batch_links(appended) {
+                    match chain.tenant() {
+                        None => self.single.unsettled(from, to),
+                        Some(t) => self.single.unsettled_chain(t, from, to),
+                    }
+                }
             }
             return Err(e.into());
         }
         drop(gate);
         self.single.set_ack_pending(false);
-        if let Some((_, to)) = super::log::batch_links(&appended) {
-            self.single.committed(to.clone());
-            if self.checkpointing.is_some() {
-                self.signer.hand_off(to, None);
+        let mut records = 0;
+        for (chain, appended) in &done {
+            records += appended.entries.len();
+            if !appended.entries.is_empty() {
+                self.after_commit(conn, chain, appended);
             }
         }
         tracing::warn!(
-            records = appended.entries.len(),
-            head = appended.head,
+            records,
             "attenuo-audit: an operator's acknowledgement of a single-writer latch is written \
              into the audit log; the log goes on from the acknowledged head, and its next \
              checkpoint signs the other writer's rows with this server's key"
