@@ -199,7 +199,9 @@ impl Tenancy {
         &self.caps
     }
 
-    /// What all tenants other than the default may hold together of each shared pool.
+    /// Tests: what all tenants other than the default may hold together of each shared pool,
+    /// as the fit check counts it.
+    #[cfg(test)]
     pub(crate) fn totals(&self) -> &crate::config::TenantTotals {
         &self.totals
     }
@@ -644,75 +646,77 @@ pub(crate) fn tenant_operators_in(
     taken
 }
 
-/// The caps of each tenant `tenants` serves (loaded and enabled).
-pub(crate) fn served_caps(tenants: &Tenants) -> Vec<TenantCaps> {
-    tenants
-        .entries
-        .values()
-        .filter_map(|e| e.spec.as_ref().filter(|s| s.enabled).map(|s| s.caps))
-        .collect()
+/// Part of the reason a tenants reload gives a directory it refuses because it does not fit
+/// ([`refuse_unfit_dirs`]): such a directory is checked again at each reload.
+pub(crate) const DOES_NOT_FIT: &str = "the tenant directory does not fit in the tenants' shares";
+
+/// Whether `e` is a directory a tenants reload refused because it did not fit: never loaded,
+/// and refused for that.
+fn refused_for_fit(e: &TenantEntry) -> bool {
+    e.spec.is_none()
+        && e.last_error
+            .as_deref()
+            .is_some_and(|r| r.contains(DOES_NOT_FIT))
 }
 
-/// Refuse, in `scan`, each tenant that would leave a tenant with a default share no place of
-/// its own ([`crate::config::default_shares_fit`]), before [`merge`], so default shares never
-/// add up to more than a tenants' total. The tenants `old` serves come first and keep being
-/// served: one whose shares as loaded take no more than before is served with them; one whose
-/// shares grew is served with them if they fit, else refused, and keeps what it had (which
-/// fit). Then each tenant not served before (added, or enabled again), in name order: served
-/// if it fits, else refused and not served. The reason names the pool's key.
-pub(crate) fn refuse_unfit_shares(
-    scan: &mut Scan,
-    old: &Tenants,
-    totals: &crate::config::TenantTotals,
-) {
-    let before: BTreeMap<&str, TenantCaps> = old
-        .entries
-        .iter()
-        .filter_map(|(n, e)| {
-            let s = e.spec.as_ref().filter(|s| s.enabled)?;
-            Some((n.as_str(), s.caps))
-        })
+impl Tenancy {
+    /// The caps the platform gives the tenant `name`, whatever its own files say: its
+    /// `[tenancy.overrides.<name>]` when it has one, else `[tenancy]`'s.
+    pub(crate) fn platform_caps_of(&self, name: &str) -> &TenantCaps {
+        self.overrides.get(name).unwrap_or(&self.caps)
+    }
+
+    /// Whether the default shares fit for the tenant directories `names`
+    /// ([`crate::config::default_shares_fit`]), each counted at the platform's value: its
+    /// override, or one place for a default share. Every directory counts, enabled or not,
+    /// loaded or refused, so nothing in a tenant's own files (`enabled`, `[limits]`) changes
+    /// the answer: only the platform's directories, overrides and totals do.
+    ///
+    /// # Errors
+    ///
+    /// The first pool that does not fit.
+    pub(crate) fn dirs_fit<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), crate::config::Unfit> {
+        let caps: Vec<TenantCaps> = names
+            .into_iter()
+            .map(|n| *self.platform_caps_of(n))
+            .collect();
+        crate::config::default_shares_fit(&self.totals, &caps)
+    }
+}
+
+/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, or
+/// refused by an earlier reload because it did not fit) and does not fit
+/// ([`Tenancy::dirs_fit`]), before [`merge`]. The directories counted before stay counted,
+/// whatever their tenants' files now say; the new ones are taken in name order, each refused
+/// (and so not served) if it does not fit beside those counted. A directory gone from the
+/// disk is no longer counted. Nothing else changes: no tenant served is refused here.
+pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenancy) {
+    let counted_before = |name: &str| old.entries.get(name).is_some_and(|e| !refused_for_fit(e));
+    let mut counted: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| counted_before(n))
+        .cloned()
         .collect();
-    let grew = |now: &TenantCaps, then: &TenantCaps| (0..4).any(|i| now.demand(i) > then.demand(i));
-    // What each entry of the scan would serve: its new caps, or, refused, the caps it keeps.
-    let mut kept: Vec<TenantCaps> = Vec::new();
-    let mut grown: Vec<(String, TenantCaps, TenantCaps)> = Vec::new();
-    let mut new: Vec<(String, TenantCaps)> = Vec::new();
-    for (name, slot) in &scan.tenants {
-        let then = before.get(name.as_str()).copied();
-        let now = match slot {
-            Ok(spec) if spec.enabled => Some(spec.caps),
-            Ok(_) => None,
-            Err(_) => then,
-        };
-        match (now, then) {
-            (None, _) => {}
-            (Some(now), Some(then)) if !grew(&now, &then) => kept.push(now),
-            (Some(now), Some(then)) => grown.push((name.clone(), now, then)),
-            (Some(now), None) => new.push((name.clone(), now)),
-        }
-    }
-    let refuse = |scan: &mut Scan, name: &str, why: &crate::config::Unfit| {
-        if let Some(slot) = scan.tenants.get_mut(name) {
-            *slot = Err(format!(
-                "tenant `{name}` is not served with these caps: {why}; give it, or another \
-                 tenant, a smaller override, or remove one"
-            ));
-        }
-    };
-    for (name, now, then) in grown {
-        kept.push(now);
-        if let Err(why) = crate::config::default_shares_fit(totals, &kept) {
-            kept.pop();
-            kept.push(then);
-            refuse(scan, &name, &why);
-        }
-    }
-    for (name, now) in new {
-        kept.push(now);
-        if let Err(why) = crate::config::default_shares_fit(totals, &kept) {
-            kept.pop();
-            refuse(scan, &name, &why);
+    let new: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| !counted_before(n))
+        .cloned()
+        .collect();
+    for name in new {
+        counted.push(name.clone());
+        if let Err(why) = tenancy.dirs_fit(counted.iter().map(String::as_str)) {
+            counted.pop();
+            if let Some(slot) = scan.tenants.get_mut(&name) {
+                *slot = Err(format!(
+                    "tenant `{name}`: {DOES_NOT_FIT}: {why}; give a tenant a smaller \
+                     override, or remove a tenant directory"
+                ));
+            }
         }
     }
 }

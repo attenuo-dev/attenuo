@@ -1650,10 +1650,17 @@ impl TenancyAtStart {
         for r in &changes.refused {
             tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
         }
-        // The overrides must leave each tenant served with a default share at least one place
-        // of each pool: otherwise the start is refused, naming the key.
-        crate::config::default_shares_fit(tenancy.totals(), &crate::tenancy::served_caps(&tenants))
-            .map_err(|why| anyhow::anyhow!("{why}; give a tenant a smaller override"))?;
+        // The overrides must leave each tenant directory with a default share at least one
+        // place of each pool, every directory counted at the platform's value whatever its
+        // own files say: otherwise the start is refused, naming the key. A tenant's own
+        // `enabled` or `[limits]` never changes this.
+        tenancy
+            .dirs_fit(tenants.entries.keys().map(String::as_str))
+            .map_err(|why| {
+                anyhow::anyhow!(
+                    "{why}; give a tenant a smaller override, or remove a tenant directory"
+                )
+            })?;
         let none = crate::tenancy::keys::Keyring::new();
         let read = tenancy.read_first_loads(metrics, &none, &tenants);
         Ok(Self {

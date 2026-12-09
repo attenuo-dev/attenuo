@@ -1220,13 +1220,14 @@ pub fn maintenance_timer_wanted(state: &AppState) -> bool {
         || prune_deleting()
 }
 
-/// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
-/// the sweep of the proxies' expired sessions (tenancy on), then [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
-/// [`prune_user_windows`], then [`prune_console_sessions`], then [`prune_audit_log`] (each
-/// does nothing when its retention is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose chain is about
-/// to be pruned is counted as a session; run state goes last, since it is only pruned once
-/// its leases are gone. Dropping the handle does not stop it; abort it to stop. [`run`] stops
-/// its own ticker between runs instead.
+/// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`, the
+/// sweep of the proxies' expired sessions (tenancy on), then [`prune_session_bindings`], then
+/// [`prune_lease_registry`], then [`prune_run_state`], then [`prune_user_windows`], then
+/// [`prune_console_sessions`], then [`prune_audit_log`] (each does nothing when its retention
+/// is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose
+/// chain is about to be pruned is counted as a session; run state goes last, since it is only
+/// pruned once its leases are gone. Dropping the handle does not stop it; abort it to stop.
+/// [`run`] stops its own ticker between runs instead.
 pub fn spawn_lease_maintenance(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(maintenance_ticks(state, std::future::pending()))
 }

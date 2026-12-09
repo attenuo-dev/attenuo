@@ -319,7 +319,7 @@ pub struct Unfit {
     pub key: &'static str,
     /// The shares set by hand, added up.
     pub set: u64,
-    /// The tenants served with a default share of the pool.
+    /// The tenants counted with a default share of the pool.
     pub defaults: usize,
     /// The tenants' total of the pool.
     pub total: u64,
@@ -329,7 +329,9 @@ impl std::fmt::Display for Unfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "[tenancy.overrides] {key}: the overrides served add up to {set} of the tenants'              total of {total}, which leaves {left} for the {defaults} tenant(s) served with a              default share of {key}; each needs at least 1",
+            "[tenancy.overrides] {key}: the overrides add up to {set} of the tenants' total of \
+             {total}, which leaves {left} for the {defaults} tenant(s) with a default share of \
+             {key}; each needs at least 1",
             key = self.key,
             set = self.set,
             total = self.total,
@@ -339,8 +341,9 @@ impl std::fmt::Display for Unfit {
     }
 }
 
-/// Whether the default shares of the tenants served (`served`, their caps as loaded) all fit:
-/// for each pool where a tenant served has a default share, the shares set by hand and one
+/// Whether the default shares of the tenants counted (`served`: the server counts every tenant
+/// directory at the caps the platform gives it) all fit: for each pool where a tenant counted
+/// has a default share, the shares set by hand and one
 /// place for each default share add up to at most the tenants' total of the pool. Then each
 /// default share is at least 1 and all of them fit in what the shares set by hand leave
 /// ([`TenantCaps::in_force_among`]), so default shares never make the shares add up to more
@@ -471,15 +474,6 @@ impl TenantCaps {
             (self.explicit.audit_queue_max, self.audit_queue_max),
             (self.explicit.max_sessions, self.max_sessions),
         ][i]
-    }
-
-    /// How much of the pool `i` the share takes from what default shares may use: its value
-    /// when it was set by hand, else the one place a default share has at least.
-    pub(crate) fn demand(&self, i: usize) -> u64 {
-        match self.share(i) {
-            (true, v) => v,
-            (false, _) => 1,
-        }
     }
 
     /// The caps in force for one of `served` tenants: a share that was set is kept as written;
@@ -1619,8 +1613,12 @@ mod tests {
             }
         );
         let text = e.to_string();
-        assert!(text.contains("[tenancy.overrides] max_sessions"), "{text}");
-        assert!(text.contains("leaves 0 for the 1 tenant(s)"), "{text}");
+        assert_eq!(
+            text,
+            "[tenancy.overrides] max_sessions: the overrides add up to 700 of the tenants' total \
+             of 700, which leaves 0 for the 1 tenant(s) with a default share of max_sessions; \
+             each needs at least 1"
+        );
         // 699 of 700: one place left for c, its default share is 1, and the sum fits.
         let s: TenancySection = toml::from_str(
             "[overrides.a]\nmax_sessions = 400\n[overrides.b]\nmax_sessions = 299\n",

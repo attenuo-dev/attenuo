@@ -2762,24 +2762,49 @@ fn session_overrides(f: &mut Fixture, set: &[(&str, u64)]) {
     }
 }
 
-/// Overrides that would leave a tenant served with a default share no place of its own refuse
-/// the start, naming the key: alpha 7 and beta 7 of a tenants' total of 14 leave nothing for
-/// `nokey`. With beta at 6, `nokey` gets the one place left.
+/// Overrides that would leave a tenant directory with a default share no place of its own
+/// refuse the start, naming the key in the whole message. Every directory counts, `off`
+/// (disabled) too: alpha 7 and beta 6 of a tenants' total of 14 leave 1 for `nokey` and `off`.
+/// With beta at 5 each gets its place; `nokey`, the one served, gets what is left.
 #[tokio::test]
 async fn overrides_that_leave_a_default_share_no_place_refuse_the_start() {
     let mut f = Fixture::new();
     f.config.proxy.max_sessions = 16;
-    session_overrides(&mut f, &[("alpha", 7), ("beta", 7)]);
+    session_overrides(&mut f, &[("alpha", 7), ("beta", 6)]);
     let Err(e) = AppState::from_config_with_tenancy_for_tests(&f.config) else {
         panic!("the start is refused");
     };
     let text = format!("{e:#}");
-    assert!(text.contains("[tenancy.overrides] max_sessions"), "{text}");
-    assert!(text.contains("leaves 0 for the 1 tenant(s)"), "{text}");
-    session_overrides(&mut f, &[("beta", 6)]);
+    assert!(
+        text.contains(
+            "[tenancy.overrides] max_sessions: the overrides add up to 13 of the tenants' total \
+             of 14, which leaves 1 for the 2 tenant(s) with a default share of max_sessions; \
+             each needs at least 1; give a tenant a smaller override, or remove a tenant \
+             directory"
+        ),
+        "{text}"
+    );
+    session_overrides(&mut f, &[("beta", 5)]);
+    // A directory whose files are refused still counts: with it, the two
+    // places left are too few for three default shares.
+    let broken = f.tenant_dir("broken");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(
+        broken.join(crate::tenancy::spec::TENANT_FILE),
+        "not = [valid",
+    )
+    .unwrap();
+    let Err(e) = AppState::from_config_with_tenancy_for_tests(&f.config) else {
+        panic!("a directory whose files are refused still counts");
+    };
+    assert!(
+        format!("{e:#}").contains("which leaves 2 for the 3 tenant(s)"),
+        "{e:#}"
+    );
+    std::fs::remove_dir_all(&broken).unwrap();
     let (_app, state) = f.server();
     let shares = &state.session_shares;
-    assert_eq!(shares.share_size("nokey"), Some((1, 0)));
+    assert_eq!(shares.share_size("nokey"), Some((2, 0)));
     let sum: usize = ["alpha", "beta", "nokey"]
         .iter()
         .map(|n| shares.share_size(n).unwrap().0)
@@ -2787,98 +2812,151 @@ async fn overrides_that_leave_a_default_share_no_place_refuse_the_start() {
     assert_eq!(sum, 14);
 }
 
-/// At a tenants reload, a tenant that would leave a default share no place is not served with
-/// what it loaded: it is refused in the reload's answer, naming the key, as a tenant whose
-/// files are refused; one served before keeps what it had, one not served before (added, or
-/// enabled again) is not served; the others are put in force as loaded. So the default shares
-/// never add up to more than the tenants' total.
-#[tokio::test]
-async fn a_tenant_that_does_not_fit_is_not_served_at_a_reload() {
-    let mut f = Fixture::new();
-    f.config.proxy.max_sessions = 16;
-    session_overrides(&mut f, &[("alpha", 6), ("beta", 8)]);
-    // Alpha lowers its share to 4: 4 + 8 + 1 for nokey of 14.
-    f.edit_tenant("alpha", |t| format!("{t}[limits]\nmax_sessions = 4\n"));
-    let (_app, state) = f.server();
-    let shares = &state.session_shares;
-    let reload_json = || async {
-        crate::tenancy::admin::reload_tenants(
-            axum::extract::State(state.clone()),
-            axum::Extension(crate::takeover::who()),
-        )
-        .await
+/// The reload's answer, refused entries as `(name, reason, kept_previous)`.
+async fn reload_refusals(state: &Arc<AppState>) -> (Value, Vec<(String, String, bool)>) {
+    let body = crate::tenancy::admin::reload_tenants(
+        axum::extract::State(state.clone()),
+        axum::Extension(crate::takeover::who()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let refused = body["changes"]["refused"]
+        .as_array()
         .unwrap()
-        .0
-    };
-    let refused = |body: &Value| -> Vec<(String, String, bool)> {
-        body["changes"]["refused"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| {
-                (
-                    r["name"].as_str().unwrap().to_owned(),
-                    r["reason"].as_str().unwrap().to_owned(),
-                    r["kept_previous"].as_bool().unwrap(),
-                )
-            })
-            .collect()
-    };
-    // A tenant added that fits (14 of 14): served.
-    let gamma = f.tenant_dir("gamma");
-    std::fs::create_dir(&gamma).unwrap();
-    for file in [crate::tenancy::spec::TENANT_FILE, "policies.cedar"] {
-        std::fs::copy(f.tenant_dir("alpha").join(file), gamma.join(file)).unwrap();
-    }
-    let body = reload_json().await;
-    assert!(refused(&body).is_empty(), "{body}");
-    assert_eq!(shares.share_size("gamma"), Some((1, 0)));
-    // Alpha raises its share back to its override of 6, and `off` is enabled again: neither
-    // fits (6 + 8 + 2 and 4 + 8 + 3, of 14). Alpha keeps its share of 4; `off` stays out.
-    f.edit_tenant("alpha", |t| t.replace("[limits]\nmax_sessions = 4\n", ""));
-    f.edit_tenant("off", |t| t.replace("enabled = false\n", ""));
-    let body = reload_json().await;
-    let got = refused(&body);
-    assert_eq!(
-        got.iter()
-            .map(|(n, _, kept)| (n.as_str(), *kept))
-            .collect::<Vec<_>>(),
-        [("alpha", true), ("off", true)],
-        "{body}"
-    );
-    for (name, reason, _) in &got {
-        assert!(
-            reason.contains("[tenancy.overrides] max_sessions"),
-            "{name}: {reason}"
-        );
-    }
-    assert_eq!(body["complete"], false);
-    let others = state.tenants().others();
-    assert_eq!(
-        others.entries["alpha"]
-            .spec
-            .as_ref()
-            .unwrap()
-            .caps
-            .max_sessions,
-        4,
-        "alpha keeps what it had"
-    );
-    assert!(!others.entries["off"].enabled(), "off is not served");
-    assert_eq!(shares.share_size("alpha"), Some((4, 0)));
-    assert_eq!(shares.share_size("off"), None);
-    let sum: usize = ["alpha", "beta", "nokey", "gamma"]
         .iter()
-        .map(|n| shares.share_size(n).unwrap().0)
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_owned(),
+                r["reason"].as_str().unwrap().to_owned(),
+                r["kept_previous"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    (body, refused)
+}
+
+/// The tenants served, by name.
+fn served_names(state: &AppState) -> Vec<String> {
+    state
+        .tenants()
+        .others()
+        .entries
+        .iter()
+        .filter(|(_, e)| e.enabled())
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// A new tenant directory, a copy of alpha's files.
+fn add_tenant_dir(f: &Fixture, name: &str) {
+    let dir = f.tenant_dir(name);
+    std::fs::create_dir(&dir).unwrap();
+    for file in [crate::tenancy::spec::TENANT_FILE, "policies.cedar"] {
+        std::fs::copy(f.tenant_dir("alpha").join(file), dir.join(file)).unwrap();
+    }
+}
+
+/// Whether the default shares fit depends only on the platform: its tenant directories, its
+/// overrides and its totals, never on a tenant's own `enabled` or `[limits]`. Of a total of
+/// 700, alpha 400 and beta 297 leave 3 places, one for each directory with a default share.
+/// `off` enabling itself and alpha lowering its share and raising it back change nothing, and
+/// a restart then serves the same tenants. A new directory that fits (gamma) is served; one
+/// that does not (delta) is refused alone at each reload, not served, and the others are as
+/// they were; while it is there a restart is refused, naming the key. A directory removed
+/// stops counting, and delta then fits.
+#[tokio::test]
+async fn whether_the_shares_fit_depends_on_the_platform_only() {
+    let mut f = Fixture::new();
+    f.config.proxy.max_sessions = 800;
+    session_overrides(&mut f, &[("alpha", 400), ("beta", 297)]);
+    let (app, state) = f.server();
+    assert_eq!(served_names(&state), ["alpha", "beta", "nokey"]);
+    // A tenant enables itself, another lowers its share: no refusal.
+    f.edit_tenant("off", |t| t.replace("enabled = false\n", ""));
+    f.edit_tenant("alpha", |t| format!("{t}[limits]\nmax_sessions = 1\n"));
+    let (body, refused) = reload_refusals(&state).await;
+    assert!(refused.is_empty(), "{body}");
+    assert_eq!(served_names(&state), ["alpha", "beta", "nokey", "off"]);
+    // The platform adds a directory that fits: 400 + 297 + 3 of 700.
+    add_tenant_dir(&f, "gamma");
+    let (body, refused) = reload_refusals(&state).await;
+    assert!(refused.is_empty(), "{body}");
+    // Alpha raises its share back to its override: still no refusal, whatever the order.
+    f.edit_tenant("alpha", |t| t.replace("[limits]\nmax_sessions = 1\n", ""));
+    let (body, refused) = reload_refusals(&state).await;
+    assert!(refused.is_empty(), "{body}");
+    assert_eq!(body["changes"]["changed"], json!(["alpha"]), "{body}");
+    let served = served_names(&state);
+    assert_eq!(served, ["alpha", "beta", "gamma", "nokey", "off"]);
+    let sum: usize = served
+        .iter()
+        .map(|n| state.session_shares.share_size(n).unwrap().0)
         .sum();
-    assert!(sum <= shares.tenants_total(), "{sum}");
+    assert!(sum <= 700, "{sum}");
+    // A restart serves the same tenants.
+    drop((app, state));
+    let (app, state) = f.server();
+    assert_eq!(served_names(&state), served);
+    // A directory that does not fit: refused alone, at each reload, and not served.
+    add_tenant_dir(&f, "delta");
+    for _ in 0..2 {
+        let (body, refused) = reload_refusals(&state).await;
+        assert_eq!(refused.len(), 1, "{body}");
+        let (name, reason, kept) = &refused[0];
+        assert_eq!((name.as_str(), *kept), ("delta", false), "{body}");
+        assert!(
+            reason.contains(crate::tenancy::DOES_NOT_FIT)
+                && reason.contains("[tenancy.overrides] max_sessions"),
+            "{reason}"
+        );
+        assert_eq!(served_names(&state), served);
+        assert_eq!(state.session_shares.share_size("delta"), None);
+    }
+    // While it is there, a restart is refused, naming the key.
+    drop((app, state));
+    let Err(e) = AppState::from_config_with_tenancy_for_tests(&f.config) else {
+        panic!("the start is refused");
+    };
     assert!(
-        state
-            .metrics
-            .render()
-            .contains("tenant_shares_oversubscribed{pool=\"max_sessions\"} 0"),
-        "default shares never oversubscribe"
+        format!("{e:#}").contains("[tenancy.overrides] max_sessions"),
+        "{e:#}"
     );
+    std::fs::remove_dir_all(f.tenant_dir("delta")).unwrap();
+    let (_app, state) = f.server();
+    assert_eq!(served_names(&state), served);
+    // Gamma's directory removed: it stops counting, and delta, added again, fits.
+    std::fs::remove_dir_all(f.tenant_dir("gamma")).unwrap();
+    add_tenant_dir(&f, "delta");
+    let (body, refused) = reload_refusals(&state).await;
+    assert!(refused.is_empty(), "{body}");
+    assert_eq!(body["changes"]["removed"], json!(["gamma"]), "{body}");
+    assert_eq!(
+        served_names(&state),
+        ["alpha", "beta", "delta", "nokey", "off"]
+    );
+}
+
+/// The totals the start's and the reload's fit check use (`TenantTotals::of` the platform
+/// config) are the totals of the pools in force, with the global in-flight cap off or set,
+/// another audit queue and another number of sessions.
+#[tokio::test]
+async fn the_fit_check_uses_the_totals_in_force() {
+    for (in_flight, queue, sessions) in [(0, 0, 0), (0, 100, 9), (17, 0, 0), (1000, 333, 800)] {
+        let mut f = Fixture::new();
+        f.config.limits.max_in_flight = in_flight;
+        if queue > 0 {
+            f.config.audit.append_queue_max = queue;
+        }
+        if sessions > 0 {
+            f.config.proxy.max_sessions = sessions;
+        }
+        let (_app, state) = f.server();
+        let in_force = state.caps_in_force(&state.tenants().others()).totals;
+        let of = crate::config::TenantTotals::of(&f.config);
+        assert_eq!(in_force, of, "{in_flight} {queue} {sessions}");
+        assert_eq!(*state.tenancy().unwrap().totals(), of);
+    }
 }
 
 /// A log line sink for one test: what the subscriber `logs` makes writes here.
