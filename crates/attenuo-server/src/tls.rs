@@ -1685,12 +1685,7 @@ mod tests {
     fn a_fifo_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo.pem");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        crate::test_mkfifo(&fifo);
         for secret in [false, true] {
             assert_eq!(
                 read_file(&fifo, 1024, secret).unwrap_err(),

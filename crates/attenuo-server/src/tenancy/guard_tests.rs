@@ -1294,14 +1294,7 @@ async fn a_guard_path_that_names_a_fifo_is_refused_without_blocking() {
     let (_, state) = f.server();
     let before = state.tenants().guard_in_force();
     let fifo = f.root.join("guard.fifo");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    crate::test_mkfifo(&fifo);
     std::fs::remove_file(f.guard_file()).unwrap();
     std::os::unix::fs::symlink(&fifo, f.guard_file()).unwrap();
     let within = std::time::Duration::from_secs(10);
