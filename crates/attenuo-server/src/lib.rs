@@ -2170,3 +2170,17 @@ mod maintenance_tests {
         }
     }
 }
+
+/// Makes a FIFO at `path`, readable and writable by its owner only, for the tests that prove
+/// an open refuses one without blocking. It runs the system's `mkfifo`, present on Linux and
+/// macOS alike: `rustix` has no `mknodat` or `mkfifoat` on Apple targets, and this crate
+/// denies `unsafe`, which a direct `libc::mkfifo` call would need.
+#[cfg(all(test, unix))]
+pub(crate) fn test_mkfifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo {}: {status}", path.display());
+}

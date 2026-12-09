@@ -520,6 +520,9 @@ fn a_key_naming_an_environment_variable_is_refused() {
 
 /// Every entry of the directory is a tenant directory with a valid name, or starts with `.`:
 /// reserved and malformed names, files and links are refused by name; the others load.
+/// `Beta` is an upper-case name; `Acme` is also the upper-case twin of a tenant, which a
+/// case-insensitive file system (macOS by default) keeps as the one directory `acme`, so
+/// it is refused as an entry of its own only where the file system lists it apart.
 #[test]
 fn reserved_and_malformed_names_are_refused() {
     let f = Fixture::new();
@@ -529,6 +532,7 @@ fn reserved_and_malformed_names_are_refused() {
         "platform",
         "attenuo-x",
         "Acme",
+        "Beta",
         "1abc",
         "a_b",
         "-a",
@@ -537,27 +541,34 @@ fn reserved_and_malformed_names_are_refused() {
     }
     std::fs::write(f.dir.join("README"), "notes").unwrap();
     std::fs::create_dir(f.dir.join(".git")).unwrap();
+    let case_twin_apart = std::fs::read_dir(&f.dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "Acme");
     let scan = f.scan();
     assert_eq!(scan.tenants.keys().collect::<Vec<_>>(), ["acme"]);
     assert!(scan.tenants["acme"].is_ok());
     let refused: Vec<&str> = scan.refused.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-        refused,
-        [
-            "-a",
-            "1abc",
-            "Acme",
-            "README",
-            "a_b",
-            "attenuo-x",
-            "default",
-            "platform"
-        ]
-    );
+    let mut want = vec![
+        "-a",
+        "1abc",
+        "Beta",
+        "README",
+        "a_b",
+        "attenuo-x",
+        "default",
+        "platform",
+    ];
+    if case_twin_apart {
+        want.insert(2, "Acme");
+    }
+    assert_eq!(refused, want);
     let why = |n: &str| scan.refused.iter().find(|(x, _)| x == n).unwrap().1.clone();
     assert!(why("default").contains("reserved"), "{}", why("default"));
     assert!(why("attenuo-x").contains("reserved"));
-    assert!(why("Acme").contains("not a tenant name"));
+    assert!(why("Beta").contains("not a tenant name"), "{}", why("Beta"));
+    if case_twin_apart {
+        assert!(why("Acme").contains("not a tenant name"), "{}", why("Acme"));
+    }
     // A file with a valid name is read as a tenant, and refused there.
     std::fs::write(f.dir.join("notes"), "x").unwrap();
     assert!(f.refused("notes").contains("not a directory"));
