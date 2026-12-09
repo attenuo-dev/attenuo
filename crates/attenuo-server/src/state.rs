@@ -165,13 +165,33 @@ pub struct AppState {
     /// marker or accept a proof after that, and then joins the thread, so no write is under
     /// way once the next server may open the file.
     dpop_heartbeat: Option<crate::dpop::LivenessHeartbeat>,
-    /// The single-writer fence on `<sqlite_path>.lock`, held for as long as the state lives
-    /// (the OS releases it when the process exits); `None` for `:memory:`. Declared last, so
-    /// it is released after the stores above.
-    store_fence: Option<attenuo_audit::WriterFence>,
-    /// Never sent on; dropped with the state, after the fence, which is what
-    /// [`AppState::released`] waits for.
+    /// The single-writer fence and what [`AppState::released`] waits for, shared with the
+    /// SQLite stores of a file ([`StoreRelease`]). Declared last.
+    release: Arc<StoreRelease>,
+}
+
+/// What a server's SQLite stores on a file keep until the last of them is closed, and the
+/// state with them: the single-writer fence on `<sqlite_path>.lock` (the OS releases it when
+/// the process exits), then the sender [`AppState::released`] waits for. The stores are held
+/// by more than the state (each tenant's pipeline, a router's copies of them, a request), and
+/// whichever drops last runs the store's close (its threads joined, its connections closed,
+/// the last close's WAL checkpoint): until then the file is still written, so neither the
+/// fence nor `released` may go before it. For `:memory:` and Postgres there is no fence,
+/// and only the state holds this.
+struct StoreRelease {
+    /// `None` for `:memory:` and Postgres.
+    fence: Option<attenuo_audit::WriterFence>,
+    /// Never sent on: dropped after the fence.
     released: tokio::sync::watch::Sender<()>,
+}
+
+impl StoreRelease {
+    fn new(fence: Option<attenuo_audit::WriterFence>) -> Arc<Self> {
+        Arc::new(Self {
+            fence,
+            released: tokio::sync::watch::Sender::new(()),
+        })
+    }
 }
 
 impl AppState {
@@ -559,7 +579,7 @@ impl AppState {
             )?),
             None => None,
         };
-        let (audit, leases, recorded, store_fence, leadership) = open_storage(
+        let (audit, leases, recorded, release, leadership) = open_storage(
             &config.audit,
             signer,
             metrics.clone(),
@@ -623,7 +643,7 @@ impl AppState {
         // The DPoP restart fence, from the liveness marker in the same file; none in memory.
         // On Postgres each takeover reads the marker and fences what the old leader may have
         // accepted (`crate::cluster::takeover`); the heartbeat writes only while the node serves.
-        let (dpop, dpop_heartbeat) = if store_fence.is_some() {
+        let (dpop, dpop_heartbeat) = if release.fence.is_some() {
             let (dpop, heartbeat) = restart_fence(dpop, &leases, clock.clone())?;
             (dpop, Some(heartbeat))
         } else if let Some(gate) = &workers {
@@ -828,8 +848,7 @@ impl AppState {
             leadership,
             console_oidc,
             dpop_heartbeat,
-            store_fence,
-            released: tokio::sync::watch::Sender::new(()),
+            release,
         };
         // What is kept per tenant other than the default follows the tenants served
         // (`crate::tenancy::forget_unserved`).
@@ -1065,21 +1084,25 @@ impl AppState {
     /// The lock file of the single-writer fence this state holds (`<sqlite_path>.lock`);
     /// `None` for an in-memory store, which takes no fence.
     pub fn store_fence(&self) -> Option<&Path> {
-        self.store_fence
+        self.release
+            .fence
             .as_ref()
             .map(attenuo_audit::WriterFence::path)
     }
 
-    /// Resolves once this state has been dropped: its stores are closed and its single-writer
-    /// fence is released, so another server can open the same database. The state lives as
-    /// long as anything holds it (the router and every copy of it, a request still running,
-    /// a background task), so this is how a caller that stopped a server in this process
+    /// Resolves once this state has been dropped and, for a file, its SQLite stores closed
+    /// (their threads joined, their connections closed, the last WAL checkpoint written) and
+    /// its single-writer fence released, so another server can open the same database and
+    /// nothing in this process writes the file any more. The state lives as long as anything
+    /// holds it (the router and every copy of it, a request still running, a background
+    /// task), and the stores as long as anything holds them (each tenant's pipeline in a
+    /// router's copy, too), so this is how a caller that stopped a server in this process
     /// knows the file is free, rather than trying the lock until it is.
     pub fn released(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let mut rx = self.released.subscribe();
+        let mut rx = self.release.released.subscribe();
         async move {
-            // Nothing is ever sent: `changed` fails once the sender, a field of the state,
-            // is dropped.
+            // Nothing is ever sent: `changed` fails once the sender is dropped, with the
+            // state and the stores of a file ([`StoreRelease`]).
             while rx.changed().await.is_ok() {}
         }
     }
@@ -2288,13 +2311,13 @@ fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     metrics.set_db_size_source(move || weak.upgrade().and_then(|a| a.try_db_size().ok().flatten()));
 }
 
-/// What [`open_storage`] opens: the audit log, the lease store, for a file the single-writer
-/// fence, and the node's leadership.
+/// What [`open_storage`] opens: the audit log, the lease store, what the state and the stores
+/// of a file keep until they are closed (the single-writer fence), and the node's leadership.
 type OpenedStores = (
     Arc<dyn AuditStore>,
     Arc<dyn ServerStore>,
     Arc<dyn attenuo_audit::RecordedChangesIn>,
-    Option<attenuo_audit::WriterFence>,
+    Arc<StoreRelease>,
     crate::cluster::Leadership,
 );
 
@@ -2537,7 +2560,7 @@ fn open_storage(
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
         let audit: Arc<dyn AuditStore> = audit;
         let recorded = two_step(&audit, &leases);
-        return Ok((audit, leases, recorded, None, leadership));
+        return Ok((audit, leases, recorded, StoreRelease::new(None), leadership));
     }
     let p = Path::new(path);
     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -2559,6 +2582,8 @@ fn open_storage(
     let fence = attenuo_audit::WriterFence::acquire(p)
         .with_context(|| format!("taking the single-writer fence of {path}"))?;
     tracing::info!(lock = %fence.path().display(), "single-writer fence held");
+    // Each store keeps the fence until it is closed, whoever drops it last.
+    let release = StoreRelease::new(Some(fence));
     let wal_interval = std::time::Duration::from_secs(cfg.wal_checkpoint_seconds);
     let audit = Arc::new(
         SqliteAudit::open_with(p, cfg.durability)
@@ -2572,7 +2597,8 @@ fn open_storage(
             // The one store this server writes the log through: another process's append
             // latches it (ADR-0038). After the fence, so the head it takes is this server's.
             .with_single_writer()
-            .with_context(|| format!("reading the audit log head of {path}"))?,
+            .with_context(|| format!("reading the audit log head of {path}"))?
+            .hold_until_closed(release.clone()),
     );
     // A tenant's chain is signed by its own key only (plan PR 7): never by this signer, and
     // this signer's keys count for none of it.
@@ -2591,7 +2617,8 @@ fn open_storage(
     watch_append_shedding(&wal_metrics, &audit);
     watch_db_size(&wal_metrics, &audit);
     let mut leases = SqliteLeaseStore::open_with(p, cfg.durability)
-        .with_context(|| format!("opening lease store {path}"))?;
+        .with_context(|| format!("opening lease store {path}"))?
+        .hold_until_closed(release.clone());
     if !wal_interval.is_zero() {
         // Same file: the audit store's checkpointer covers it.
         leases = leases.without_wal_autocheckpoint()?;
@@ -2611,7 +2638,7 @@ fn open_storage(
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
     let audit: Arc<dyn AuditStore> = audit;
     let recorded = two_step(&audit, &leases);
-    Ok((audit, leases, recorded, Some(fence), leadership))
+    Ok((audit, leases, recorded, release, leadership))
 }
 
 /// The Postgres stores of a node with a leader lease of `leader` (ADR-0037 section 2): the
@@ -2791,7 +2818,7 @@ fn open_postgres(
     let recorded: Arc<dyn attenuo_audit::RecordedChangesIn> = audit.clone();
     let audit: Arc<dyn AuditStore> = audit;
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
-    Ok((audit, leases, recorded, None, leadership))
+    Ok((audit, leases, recorded, StoreRelease::new(None), leadership))
 }
 
 /// Refuse a database whose directory is on a network filesystem, unless `allow` (the
@@ -3443,6 +3470,78 @@ mod tests {
         assert_eq!(version, newer, "the refused file is left as it was");
         // The failed start released the fence.
         drop(attenuo_audit::WriterFence::acquire(&db).unwrap());
+    }
+
+    /// The stores of a file outlive the state when something else holds them: a router's
+    /// copy of the default tenant's pipeline (the proxy's authorizer) is dropped after the
+    /// server's routes, and with it the stores, whose close still writes the file (the last
+    /// WAL checkpoint). Until the last of them (the audit log, the lease store) is closed the
+    /// fence is held and `released` waits; then the file is closed, its WAL checkpointed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn released_waits_for_the_stores_a_tenant_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.sqlite");
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = db.to_string_lossy().into_owned();
+        let open_files = || -> Vec<std::path::PathBuf> {
+            if cfg!(target_os = "linux") {
+                std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                    .filter(|p| p.starts_with(dir.path()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let fenced = || {
+            matches!(
+                attenuo_audit::WriterFence::acquire(&db),
+                Err(attenuo_audit::AuditError::Fenced { .. })
+            )
+        };
+        let wait = std::time::Duration::from_millis(300);
+        for audit_last in [true, false] {
+            let (router, state) = crate::build(&cfg).unwrap();
+            drop(router);
+            let tenant = Arc::clone(state.tenants().default_tenant());
+            let leases = Arc::clone(&tenant.stores.leases);
+            let audit = Arc::clone(&tenant.stores.audit);
+            drop(tenant);
+            let mut released = Box::pin(state.released());
+            drop(state);
+            let (first, last): (Box<dyn std::any::Any>, Box<dyn std::any::Any>) = if audit_last {
+                (Box::new(leases), Box::new(audit))
+            } else {
+                (Box::new(audit), Box::new(leases))
+            };
+            for held in [Some(first), None] {
+                assert!(
+                    tokio::time::timeout(wait, &mut released).await.is_err(),
+                    "released while a store is held (audit last: {audit_last})"
+                );
+                assert!(fenced(), "the fence is held while a store is open");
+                if cfg!(target_os = "linux") {
+                    assert!(open_files().contains(&db), "a store is still open");
+                }
+                drop(held);
+            }
+            drop(last);
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut released)
+                .await
+                .expect("released once the stores are closed");
+            // Closed: the last checkpoint emptied the WAL, and no file of the store is open.
+            assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+            assert!(
+                open_files().is_empty(),
+                "open after the release: {:?}",
+                open_files()
+            );
+            assert!(!fenced(), "the fence is released");
+        }
     }
 
     /// An in-memory store is private to its process: no fence, and any number of them.
