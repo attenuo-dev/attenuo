@@ -49,6 +49,7 @@
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
 - [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
 - [Multi-tenancy and console SSO plan (proposed)](design/multi-tenancy-plan.md)
+  - [Enabling tenancy and importing a tenant (proposed)](design/tenancy-enable-and-import.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
