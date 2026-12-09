@@ -49,6 +49,7 @@
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
 - [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
 - [Multi-tenancy and console SSO plan (proposed)](design/multi-tenancy-plan.md)
+- [Customer-held encryption keys plan (proposed)](design/byok-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -124,6 +125,7 @@
   - [ADR-0037: Postgres and high availability](decisions/0037-postgres-and-high-availability.md)
   - [ADR-0038: Single-writer latch](decisions/0038-single-writer-latch.md)
   - [ADR-0039: Multi-tenancy and console SSO](decisions/0039-multi-tenancy-and-console-sso.md)
+  - [ADR-0040: Customer-held encryption keys](decisions/0040-customer-held-encryption-keys.md)
 
 # Research
 
