@@ -1,0 +1,60 @@
+//! Key wrapping for customer-held encryption keys (ADR-0040,
+//! `docs/decisions/0040-customer-held-encryption-keys.md`).
+//!
+//! Stored content is sealed under data keys (DEKs) that attenuo makes. A key encryption key
+//! (KEK), held in a local file or in the customer's key management service, wraps each DEK.
+//! This crate holds the parts that talk to the KEK, and nothing in attenuo uses it yet:
+//!
+//! - [`KeyWrapper`]: wrap, unwrap and rewrap a 32-byte key under a KEK, bound to a
+//!   [`WrapContext`] (tenant, key id, purpose). Every failure is a [`WrapError`] of one of three
+//!   classes ([`ErrorClass`]): the service could not be used, attenuo's own credential was
+//!   refused, or this tenant's key was refused. Only the last withdraws keys.
+//! - [`FileWrapper`]: the `file` backend. The KEK is 32 random bytes in base64 in a file
+//!   owned by the server's account and open to nobody else, or owned by root and readable
+//!   only by its group. The file is read again at every call; a file that is
+//!   gone or holds another key is a key-class error. Replace the file atomically (rename).
+//! - [`KeyCache`]: unwrapped keys per tenant. A key is used without a call for `cache_seconds`
+//!   after its last good call, kept through an outage or a refused credential for at most
+//!   `max_unavailable_seconds`, and dropped at once, with every other key of its tenant, on a
+//!   key-class error. Both times are measured on a clock that counts while the host is
+//!   suspended, and a move of the wall clock by more than the bound drops a key too
+//!   ([`Clock`]). The bounds hold only for keys the cache gives out: a caller that keeps a
+//!   [`KeyHandle`], or anything derived from its key, across requests uses the key through
+//!   [`KeyCache::with_key`], or checks [`KeyCache::is_current`] before each use.
+//! - [`process::mark_not_dumpable`]: on Linux, keeps the process's memory out of core dumps
+//!   and away from debuggers of the same account. The program calls it once at start.
+//!
+//! No key is printed: `Debug` shows `[redacted]`, and no error message holds key bytes or the
+//! contents of a key file. The heap buffers this crate keeps keys in (the file backend's KEK,
+//! the cache's keys) are zeroed when dropped. Other copies are not: a key returned by value
+//! (the `Zeroizing` array `unwrap` returns) is zeroed where it ends up but may leave copies
+//! where it was moved from, `ring`'s key objects and its HKDF intermediate key are not
+//! zeroed, and the base64 decoding of the key file does not run in constant time.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![warn(unreachable_pub)]
+#![warn(clippy::missing_errors_doc)]
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+mod cache;
+mod clock;
+mod file;
+pub mod process;
+#[cfg(feature = "testing")]
+pub mod testing;
+mod wrapper;
+
+pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey};
+pub use clock::{Clock, ClockReading, SystemClock};
+#[cfg(feature = "testing")]
+pub use file::BeforeRead;
+pub use file::{FileWrapper, MAX_KEY_FILE_BYTES};
+pub use wrapper::{
+    ContextError, ErrorClass, KeyPurpose, KeyWrapper, WrapContext, WrapError, WrapErrorKind,
+    Wrapped, KEY_LEN, WRAP_AAD_V1,
+};
