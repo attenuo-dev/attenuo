@@ -252,7 +252,7 @@ fn migration_17_keeps_every_notice_and_rewrites_no_table() {
         ))
     };
     let before = filenode();
-    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    let done = PostgresLeaseStore::migrate_to_for_tests(&config, 17).unwrap();
     assert_eq!((done.version, done.migrated_from), (17, Some(16)));
     assert_eq!(filenode(), before, "migration 17 rewrote the outbox");
     assert_eq!(
@@ -282,7 +282,9 @@ fn migration_17_keeps_every_notice_and_rewrites_no_table() {
             "{table} is under row-level security"
         );
     }
-    // The notices read as the default tenant's, and as no other tenant's.
+    // The notices read as the default tenant's, and as no other tenant's, once the schema
+    // is current (a store opens only then).
+    PostgresLeaseStore::migrate(&config).unwrap();
     let store = PostgresLeaseStore::open(
         &config,
         &attenuo_audit::postgres::lead_for_tests(&config).unwrap(),
@@ -298,6 +300,128 @@ fn migration_17_keeps_every_notice_and_rewrites_no_table() {
         store.outbox_open_count_of(&t("acme"), "approval.").unwrap(),
         0
     );
+    drop(store);
+    drop_schema(admin, &config);
+}
+
+/// A schema at version 17 with rows in `audit_meta` (and the large tables next to it):
+/// migration 18 replaces the guard of `audit_meta`, adds the empty `tenant_names` (with its
+/// guard and its platform policy) and the format gate of both audit chains, and rewrites no
+/// table; `min_reader_version` stays 1, every key keeps its value, and the new
+/// guard holds the markers.
+#[test]
+fn migration_18_adds_the_tenant_names_and_rewrites_no_table() {
+    let Some(base) = base("migration_18_adds_the_tenant_names_and_rewrites_no_table") else {
+        return;
+    };
+    let schema = Schema::new(base.clone());
+    let mut config = base;
+    config.schema = fresh("pgnames");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 17).unwrap();
+    assert_eq!(at.version, 17);
+    let s = config.schema.clone();
+    let admin = &schema.admin;
+    admin
+        .execute_batch(&format!(
+            "SET search_path TO {s};
+             SELECT pg_catalog.set_config('attenuo.scope', 'platform', false);
+             INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '7');
+             INSERT INTO notice_outbox (event_id, kind, approval_id, body, created_at) \
+                 SELECT 'event-' || g, 'approval.pending', 'about-' || g, \
+                 decode('00', 'hex'), 0 FROM generate_series(1, 2000) g;
+             INSERT INTO leases (id, parent, expires_at) \
+                 SELECT 'l' || g, NULL, '2030-01-01T00:00:00Z' FROM generate_series(1, 2000) g;
+             RESET search_path;"
+        ))
+        .unwrap();
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let text = |sql: &str| admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+    let meta = || {
+        text(&format!(
+            "SELECT string_agg(key || '=' || value, ',' ORDER BY key) FROM {s}.audit_meta"
+        ))
+    };
+    let tables = [
+        "audit_meta",
+        "audit",
+        "audit_head",
+        "notice_outbox",
+        "leases",
+    ];
+    let filenodes = || -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let meta_before = meta();
+    assert!(
+        meta_before.contains("min_reader_version=1"),
+        "{meta_before}"
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_class WHERE oid = to_regclass('{s}.tenant_names')"
+        )),
+        0
+    );
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!((done.version, done.migrated_from), (18, Some(17)));
+    assert_eq!(filenodes(), before, "migration 18 rewrote a table");
+    assert_eq!(meta(), meta_before);
+    assert_eq!(int(&format!("SELECT count(*) FROM {s}.tenant_names")), 0);
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgname IN \
+             ('tenant_names_guard', 'tenant_names_no_delete', 'tenant_names_no_truncate') \
+             AND t.tgrelid = '{s}.tenant_names'::regclass"
+        )),
+        3
+    );
+    // The format gate on both audit chains.
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND \
+             ((t.tgname = 'audit_format_gate' AND t.tgrelid = '{s}.audit'::regclass) OR \
+              (t.tgname = 'tenant_audit_format_gate' \
+               AND t.tgrelid = '{s}.tenant_audit'::regclass))"
+        )),
+        2
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_class c WHERE c.oid = '{s}.tenant_names'::regclass \
+             AND c.relrowsecurity AND c.relforcerowsecurity"
+        )),
+        1,
+        "tenant_names is a platform table, read and written in platform scope only"
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_policy WHERE polrelid = '{s}.tenant_names'::regclass"
+        )),
+        1
+    );
+    // The replaced guard holds a marker once written.
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.audit_meta (key, value) VALUES ('tenancy', '{{}}')"
+        ))
+        .unwrap();
+    let err = admin
+        .execute_batch(&format!(
+            "UPDATE {s}.audit_meta SET value = 'x' WHERE key = 'tenancy'"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("never changed"), "{err}");
+    // The store opens at version 18 with its expected triggers.
+    let store = PostgresLeaseStore::open(
+        &config,
+        &attenuo_audit::postgres::lead_for_tests(&config).unwrap(),
+    )
+    .unwrap();
     drop(store);
     drop_schema(admin, &config);
 }

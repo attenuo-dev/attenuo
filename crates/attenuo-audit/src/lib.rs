@@ -97,9 +97,13 @@ pub use lease::{
     IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
     RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use log::TENANCY_READER_VERSION;
 pub use log::{
-    canonical_record_json, compute_entry_hash, entry_hash_from_json, verify_entries,
-    verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
+    canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,
+    verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION,
+    GENESIS_HASH, READER_VERSION,
 };
 pub use memory::MemoryAudit;
 pub use pending::{
