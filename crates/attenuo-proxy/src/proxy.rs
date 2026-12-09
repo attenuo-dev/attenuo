@@ -382,8 +382,11 @@ pub fn router_with_clock(
         ),
     };
     let response_timeout = config.upstream_response_timeout;
-    let sessions = SessionRegistry::new(config.session_ttl, config.max_sessions)
+    let mut sessions = SessionRegistry::new(config.session_ttl, config.max_sessions)
         .with_max_per_principal(config.max_sessions_per_principal);
+    if let Some(pool) = config.session_pool.clone() {
+        sessions = sessions.with_pool(pool);
+    }
     let credentials = config.credentials;
     let upstreams = config
         .upstreams

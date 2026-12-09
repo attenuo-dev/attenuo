@@ -55,7 +55,7 @@ pub struct AppState {
     /// that two changes never interleave and the last one applies the tenants in force last.
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
-    pub(crate) shares_lock: std::sync::Mutex<[bool; 3]>,
+    pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
     /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
     /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
     /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
@@ -136,6 +136,9 @@ pub struct AppState {
     pub trace: Option<Arc<crate::telemetry::ServerTrace>>,
     /// `[limits]`: the in-flight cap, the deadlines and the rate limits ([`crate::limits`]).
     pub(crate) limits: Arc<crate::limits::Limits>,
+    /// Each tenant's share of `[proxy] max_sessions` ([`crate::session_shares`]). Used only
+    /// with tenancy on.
+    pub(crate) session_shares: Arc<crate::session_shares::SessionShares>,
     /// `[server.tls]`: the TLS configuration of the main listener, read at startup and swapped
     /// by `POST /admin/tls/reload` ([`crate::tls`]); `None` for plain HTTP. [`crate::run`]
     /// serves `[server] listen` with it.
@@ -807,7 +810,7 @@ impl AppState {
             ),
             append_timeout: config.audit.append_limits()?.1,
             append_queue_max: config.audit.append_limits()?.0,
-            shares_lock: std::sync::Mutex::new([false; 3]),
+            shares_lock: std::sync::Mutex::new([false; 4]),
             leases,
             recorded,
             session_retention: config.leases.session_retention(),
@@ -840,6 +843,9 @@ impl AppState {
             limits: Arc::new(crate::limits::Limits::new(
                 &config.limits,
                 metrics_for_limits,
+            )),
+            session_shares: Arc::new(crate::session_shares::SessionShares::new(
+                config.proxy.max_sessions,
             )),
             main_tls,
             console_tls,
@@ -1157,7 +1163,7 @@ impl AppState {
     pub(crate) fn serve_tenant_shares(
         &self,
         others: &crate::tenancy::Tenants,
-        oversubscribed: &mut [bool; 3],
+        oversubscribed: &mut [bool; 4],
     ) {
         let configured: Vec<(TenantId, crate::config::TenantCaps)> = others
             .entries
@@ -1173,13 +1179,16 @@ impl AppState {
             max_in_flight: self.limits.tenants_in_flight_total() as u64,
             replay_capacity: self.replay.tenants_total() as u64,
             audit_queue_max: crate::config::tenants_total(self.append_queue_max as u64),
+            max_sessions: self.session_shares.tenants_total() as u64,
         };
-        // A share left to its default is an even part of each total, so the tenants served
-        // can all hold their default shares at once; one set by hand is kept as written.
-        let n = configured.len();
+        // A share left to its default is an even part of each total, and of what the shares
+        // set by hand leave of it, so the tenants served can all hold their shares at once
+        // when the shares set by hand fit; one set by hand is kept as written.
+        let all: Vec<crate::config::TenantCaps> = configured.iter().map(|(_, c)| *c).collect();
+        let split = crate::config::DefaultSplit::of(&totals, &all);
         let served: Vec<(TenantId, crate::config::TenantCaps)> = configured
             .iter()
-            .map(|(id, caps)| (id.clone(), caps.in_force(&totals, n)))
+            .map(|(id, caps)| (id.clone(), caps.in_force_among(&totals, &split)))
             .collect();
         let named: Vec<(String, crate::config::TenantCaps)> = served
             .iter()
@@ -1198,11 +1207,19 @@ impl AppState {
         // A tenant served before its share is set (the next change) gets the default shares
         // in force for one more tenant, worked out as every default share is.
         if let Some(platform) = self.tenancy.as_ref().map(|t| *t.caps()) {
-            let next = platform.in_force(&totals, n + 1);
+            let next = platform.in_force_among(&totals, &split.with_one_more());
             self.limits.set_default_share(next.max_in_flight);
             self.replay.set_default_share(next.replay_capacity);
             writer.set_default_cap(to_usize(next.audit_queue_max));
+            self.session_shares.set_default_share(next.max_sessions);
         }
+        // Each tenant's share of the proxy's session bindings, set in place: a lower one ends
+        // no live session and admits no new one above it.
+        let sessions: Vec<(String, u64)> = named
+            .iter()
+            .map(|(n, caps)| (n.clone(), caps.max_sessions))
+            .collect();
+        self.session_shares.serve_shares(&sessions);
         writer.retain(&|t| served.iter().any(|(id, _)| id == t));
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
@@ -1235,6 +1252,7 @@ impl AppState {
             (sum(|c| c.max_in_flight), totals.max_in_flight),
             (sum(|c| c.replay_capacity), totals.replay_capacity),
             (sum(|c| c.audit_queue_max), totals.audit_queue_max),
+            (sum(|c| c.max_sessions), totals.max_sessions),
         ];
         for (i, (shares, together)) in pools.into_iter().enumerate() {
             let pool = crate::metrics::SHARE_POOLS[i];

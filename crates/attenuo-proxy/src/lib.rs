@@ -251,7 +251,7 @@ pub use proxy::{
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
-pub use session::{SessionOwner, SessionRegistry};
+pub use session::{SessionOwner, SessionPlace, SessionPool, SessionRegistry};
 pub use stage::Stage;
 pub use subject_log::{LoggedSubject, SubjectLog};
 pub use traceparent::{otel_int, TraceHook, TraceParent, OTEL_TARGET};

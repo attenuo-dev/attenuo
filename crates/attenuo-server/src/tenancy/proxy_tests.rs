@@ -2381,3 +2381,255 @@ async fn a_late_tenants_default_share_keeps_a_value_set_by_hand() {
     assert_eq!(state.limits.default_share(), 1);
     assert_eq!(state.replay.default_share(), 2);
 }
+
+/// Open a new MCP session at `path` with `token`: the answer, `200` with a session id, or a
+/// refusal.
+async fn open_session(app: &axum::Router, path: &str, token: &str) -> Mcp {
+    mcp(
+        app,
+        "POST",
+        path,
+        Some(token),
+        None,
+        &[],
+        Some(initialize()),
+    )
+    .await
+}
+
+/// The refusal of a session past a share or a whole: `503 session_registry_full`.
+fn assert_sessions_full(r: &Mcp, what: &str) {
+    assert_eq!(
+        r.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: {:?}",
+        r.body
+    );
+    assert_eq!(r.code(), "session_registry_full", "{what}");
+    assert!(r.headers.get("mcp-session-id").is_none(), "{what}");
+}
+
+/// A tenant at its share of `[proxy] max_sessions` is refused alone: another tenant still
+/// opens every session of its own share, the default tenant opens its sessions beside them,
+/// and the sessions already open go on. Shares set by the platform's overrides, of a whole of
+/// 16 (the tenants may hold 14 together); `nokey`'s default share is what the overrides
+/// leave, at most an even part.
+#[tokio::test]
+async fn a_tenant_at_its_session_share_leaves_others_their_sessions() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_sessions = 16;
+    let t = f.config.tenancy.as_mut().unwrap();
+    for (name, n) in [("alpha", 3), ("beta", 4)] {
+        t.overrides.insert(
+            name.into(),
+            crate::config::TenantOverride {
+                max_sessions: Some(n),
+                ..Default::default()
+            },
+        );
+    }
+    let (app, state) = f.server();
+    let shares = &state.session_shares;
+    assert_eq!(shares.tenants_total(), 14);
+    assert_eq!(shares.share_size("alpha"), Some((3, 0)));
+    assert_eq!(shares.share_size("beta"), Some((4, 0)));
+    assert_eq!(
+        shares.share_size("nokey"),
+        Some((4, 0)),
+        "min(14 / 3, 14 - 7)"
+    );
+    let (alpha, beta) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    let default = tenant(&state, "default").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let (b, _) = mint_root(&state, &beta);
+    let (d, _) = mint_root(&state, &default);
+    let (pa, pb) = ("/t/alpha/mcp/github", "/t/beta/mcp/github");
+    let mut alpha_sessions = Vec::new();
+    for _ in 0..3 {
+        alpha_sessions.push(open_session(&app, pa, &a).await.session());
+    }
+    assert_sessions_full(&open_session(&app, pa, &a).await, "alpha past its share");
+    // Beta, with alpha at its share: every session of its own share.
+    for i in 0..4 {
+        let r = open_session(&app, pb, &b).await;
+        assert_eq!(r.status, StatusCode::OK, "beta's session {i}: {:?}", r.body);
+    }
+    assert_sessions_full(&open_session(&app, pb, &b).await, "beta past its share");
+    // The default tenant, beside both: the whole less what the tenants hold.
+    for i in 0..5 {
+        let r = open_session(&app, "/mcp/github", &d).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "default's session {i}: {:?}",
+            r.body
+        );
+    }
+    assert_eq!(shares.held(), (7, 12));
+    // Alpha's sessions go on; one it ends gives its place back.
+    for s in &alpha_sessions {
+        let r = mcp(&app, "POST", pa, Some(&a), Some(s), &[], Some(tools_list())).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    }
+    let r = mcp(
+        &app,
+        "DELETE",
+        pa,
+        Some(&a),
+        Some(&alpha_sessions[0]),
+        &[],
+        None,
+    )
+    .await;
+    assert!(r.status.is_success(), "{:?}", r.status);
+    assert_eq!(shares.share_size("alpha"), Some((3, 2)));
+    assert_eq!(open_session(&app, pa, &a).await.status, StatusCode::OK);
+    assert_sessions_full(
+        &open_session(&app, pa, &a).await,
+        "alpha at its share again",
+    );
+}
+
+/// A change of the tenants that lowers a tenant's default share ends none of its live
+/// sessions, and admits no new one until it holds fewer than the new share. The tenant is not
+/// rebuilt; its share is set in place.
+#[tokio::test]
+async fn a_lowered_session_share_keeps_live_sessions_and_admits_none_above_it() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_sessions = 16;
+    let (app, state) = f.server();
+    let shares = &state.session_shares;
+    // alpha, beta and nokey are served: 14 / 3 each.
+    assert_eq!(shares.share_size("alpha"), Some((4, 0)));
+    let alpha = tenant(&state, "alpha").await;
+    let (a, _) = mint_root(&state, &alpha);
+    let pa = "/t/alpha/mcp/github";
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(open_session(&app, pa, &a).await.session());
+    }
+    assert_sessions_full(&open_session(&app, pa, &a).await, "alpha at 4 of 4");
+    // A fourth tenant: every default share is now 14 / 4.
+    let gamma = f.tenant_dir("gamma");
+    std::fs::create_dir(&gamma).unwrap();
+    for file in [crate::tenancy::spec::TENANT_FILE, "policies.cedar"] {
+        std::fs::copy(f.tenant_dir("alpha").join(file), gamma.join(file)).unwrap();
+    }
+    reload(&state).await;
+    assert_eq!(shares.share_size("gamma"), Some((3, 0)));
+    assert_eq!(
+        shares.share_size("alpha"),
+        Some((3, 4)),
+        "4 held above the new 3"
+    );
+    assert!(
+        Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await),
+        "alpha was not rebuilt"
+    );
+    for s in &open {
+        let r = mcp(&app, "POST", pa, Some(&a), Some(s), &[], Some(tools_list())).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "a live session goes on: {:?}",
+            r.body
+        );
+    }
+    assert_sessions_full(&open_session(&app, pa, &a).await, "4 held of 3");
+    let end = |s: String| {
+        let app = app.clone();
+        let a = a.clone();
+        async move {
+            let r = mcp(&app, "DELETE", pa, Some(&a), Some(&s), &[], None).await;
+            assert!(r.status.is_success(), "{:?}", r.status);
+        }
+    };
+    end(open.pop().unwrap()).await;
+    assert_sessions_full(&open_session(&app, pa, &a).await, "3 held of 3");
+    end(open.pop().unwrap()).await;
+    assert_eq!(open_session(&app, pa, &a).await.status, StatusCode::OK);
+    assert_eq!(shares.share_size("alpha"), Some((3, 3)));
+}
+
+/// A tenant whose state is rebuilt keeps one share: the old proxy's sessions (which no
+/// request reaches any more) count in it for as long as that proxy lives, so the new state
+/// gets only what they leave, and give their places back, in the share, the tenants' total
+/// and the whole, once it is dropped.
+#[tokio::test]
+async fn a_rebuilt_tenants_old_sessions_give_their_places_back() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_sessions = 16;
+    let (app, state) = f.server();
+    let shares = &state.session_shares;
+    let pa = "/t/alpha/mcp/github";
+    let first = tenant(&state, "alpha").await;
+    let a = mint_root(&state, &first).0;
+    for _ in 0..2 {
+        assert_eq!(open_session(&app, pa, &a).await.status, StatusCode::OK);
+    }
+    assert_eq!(shares.share_size("alpha"), Some((4, 2)));
+    assert_eq!(shares.held(), (2, 2));
+    f.edit_tenant("alpha", |t| format!("display_name = \"Alpha\"\n{t}"));
+    reload(&state).await;
+    let second = tenant(&state, "alpha").await;
+    assert!(!Arc::ptr_eq(&first, &second), "a new state");
+    let a = mint_root(&state, &second).0;
+    // The old proxy lives (this test holds its state): its two sessions still count.
+    for _ in 0..2 {
+        assert_eq!(open_session(&app, pa, &a).await.status, StatusCode::OK);
+    }
+    assert_sessions_full(&open_session(&app, pa, &a).await, "2 old and 2 new of 4");
+    assert_eq!(shares.share_size("alpha"), Some((4, 4)));
+    // The old state and its proxy gone: their places come back.
+    drop(first);
+    assert_eq!(shares.share_size("alpha"), Some((4, 2)));
+    assert_eq!(shares.held(), (2, 2));
+    for _ in 0..2 {
+        assert_eq!(open_session(&app, pa, &a).await.status, StatusCode::OK);
+    }
+    assert_sessions_full(&open_session(&app, pa, &a).await, "the new state's share");
+    assert_eq!(
+        shares.tenants_with_shares(),
+        ["alpha", "beta", "nokey"],
+        "one share per tenant"
+    );
+}
+
+/// With `[tenancy]` absent nothing of this changes: the proxy's sessions are bounded by
+/// `[proxy] max_sessions` alone, as before, no pool counts them, and no tenant series is
+/// written.
+#[tokio::test]
+async fn with_tenancy_absent_the_session_limit_is_unchanged() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_sessions = 3;
+    let mut plain = f.config.clone();
+    plain.tenancy = None;
+    let state = Arc::new(AppState::from_config(&plain).unwrap());
+    assert!(state.tenancy().is_none());
+    let app = crate::router(Arc::clone(&state), plain.upstreams.clone(), &plain);
+    let default = tenant(&state, "default").await;
+    let (d, _) = mint_root(&state, &default);
+    for i in 0..3 {
+        let r = open_session(&app, "/mcp/github", &d).await;
+        assert_eq!(r.status, StatusCode::OK, "session {i}: {:?}", r.body);
+    }
+    // Refused at the whole of 3 as before, though the tenants' total would be 2.
+    assert_sessions_full(&open_session(&app, "/mcp/github", &d).await, "the fourth");
+    assert_eq!(state.session_shares.held(), (0, 0), "no pool is used");
+    assert!(state.session_shares.tenants_with_shares().is_empty());
+    // No series of a tenant or of the tenants' shares (the share pools gauge included).
+    let text = state.metrics.render();
+    let tenant_series: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("tenant=\"") || l.contains("tenant_shares_oversubscribed"))
+        .collect();
+    assert!(tenant_series.is_empty(), "{tenant_series:?}");
+}

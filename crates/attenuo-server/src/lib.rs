@@ -134,6 +134,8 @@ pub(crate) mod resources;
 pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
+// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
+pub(crate) mod session_shares;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
@@ -646,11 +648,18 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .with_clients(tenant.clone())
         .with_leadership(state.leadership.clone()),
     );
+    // Validated in `AppState::from_config`.
+    let mut proxy_config = config
+        .proxy
+        .apply(ProxyConfig::new(config.server.listen, upstreams));
+    // With tenancy on, the default tenant's sessions count in the whole of `[proxy]
+    // max_sessions` that the tenants' shares are part of ([`session_shares`]). Off, nothing
+    // changes: `max_sessions` alone bounds them.
+    if state.tenancy().is_some() {
+        proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
+    }
     let proxy = attenuo_proxy::router_with_clock(
-        // Validated in `AppState::from_config`.
-        config
-            .proxy
-            .apply(ProxyConfig::new(config.server.listen, upstreams))
+        proxy_config
             .with_ext_authz(config.ext_authz.clone())
             // RFC 9728 §5.1 `resource_metadata`, and RFC 9449 §7.2 `DPoP` beside `Bearer`
             // on a request with no token whenever new tokens can be bound to a DPoP key.

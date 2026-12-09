@@ -61,6 +61,8 @@ pub struct Tenancy {
     egress: egress::Egress,
     keys: keys::KeySource,
     caps: TenantCaps,
+    /// The caps of each tenant `[tenancy.overrides]` names, in place of `caps`.
+    overrides: BTreeMap<String, TenantCaps>,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
@@ -137,6 +139,7 @@ impl Tenancy {
             egress: egress::Egress::new(allow),
             keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
+            overrides: section.override_caps(config)?,
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -191,6 +194,12 @@ impl Tenancy {
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
     pub fn caps(&self) -> &TenantCaps {
         &self.caps
+    }
+
+    /// The caps the platform gives the tenant `name`: its `[tenancy.overrides.<name>]` in
+    /// place of [`caps`](Self::caps) when it has one (a `tenant.toml` may lower them).
+    pub fn caps_of(&self, name: &str) -> &TenantCaps {
+        self.overrides.get(name).unwrap_or(&self.caps)
     }
 
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
@@ -285,6 +294,7 @@ impl Tenancy {
             platform: &self.platform,
             egress: self.egress.allow(),
             caps: self.caps,
+            overrides: &self.overrides,
             now,
             guard,
         }

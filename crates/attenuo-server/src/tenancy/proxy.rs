@@ -4,7 +4,9 @@
 //! **One proxy per state of a tenant.** [`mount`] builds it right after the tenant's state
 //! ([`crate::tenancy::runtime::build`]) and before the state is kept for requests, and sets it
 //! in the state ([`TenantState::proxy`]). Everything the proxy holds in memory is then the
-//! tenant's alone: the session table (`Mcp-Session-Id` bindings and the per-principal caps),
+//! tenant's alone: the session table (`Mcp-Session-Id` bindings and the per-principal caps;
+//! its bindings count in the tenant's share of `[proxy] max_sessions`,
+//! [`crate::session_shares`]),
 //! the tool names each upstream listed, the answers awaited on listen streams with their
 //! labels, the bounded record windows, and the upstreams themselves, by the tenant's server
 //! names. Nothing is keyed by a server name or a session id across tenants, because no table
@@ -123,6 +125,10 @@ fn mount_checked(
         .limits
         .tables_of(tenant.id())
         .ok_or_else(|| anyhow::anyhow!("the tenant is no longer served"))?;
+    // The tenant's share of `[proxy] max_sessions`, inside what all tenants may hold
+    // together, inside the whole ([`crate::session_shares`]). Kept by name, so a rebuilt
+    // state's proxy counts in the same share as the one it replaces.
+    let config = config.with_session_pool(state.session_shares.share_of(tenant.id().as_str()));
     let authorizer = crate::authz::ServerAuthorizer::new(
         tenant.keys.clone(),
         tenant.pipeline.clone(),

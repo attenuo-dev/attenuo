@@ -59,7 +59,12 @@ const APPROVER_KINDS: [&str; 2] = ["user", "operator"];
 
 /// The pools the tenants share, as the `pool` label of `tenant_shares_oversubscribed` names
 /// them.
-pub(crate) const SHARE_POOLS: [&str; 3] = ["max_in_flight", "replay_capacity", "audit_queue_max"];
+pub(crate) const SHARE_POOLS: [&str; 4] = [
+    "max_in_flight",
+    "replay_capacity",
+    "audit_queue_max",
+    "max_sessions",
+];
 
 fn approver_index(by: &str) -> Option<usize> {
     APPROVER_KINDS.iter().position(|k| *k == by)

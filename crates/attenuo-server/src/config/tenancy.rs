@@ -22,6 +22,11 @@
 //!   `audit_queue_max` by each tenant's shares (PR 11, `AppState::serve_tenant_shares`);
 //!   `max_live_leases` and `max_pending_approvals` by the store, in the transaction of each
 //!   write that adds one (`attenuo_audit::TenantQuotas`, set by `serve_tenant_shares`).
+//!   `max_sessions` is each tenant's share of `[proxy] max_sessions`, the MCP session
+//!   bindings of its proxy (`crate::session_shares`).
+//! - `[tenancy.overrides.<tenant>]`: the same caps for one tenant, set by the platform and
+//!   never by the tenant's own files. An override may lower or raise what `[tenancy]` sets,
+//!   within the same platform bounds ([`TenancySection::caps_of`]).
 
 use std::path::{Path, PathBuf};
 
@@ -111,6 +116,51 @@ pub struct TenancySection {
     /// only; PR 9 enforces it.
     #[serde(default = "default_max_policy_bytes")]
     pub max_policy_bytes: u64,
+    /// MCP session bindings one tenant's proxy may hold at once, a share of `[proxy]
+    /// max_sessions`. Default: an even part of what all tenants may use together
+    /// ([`tenants_total`] of `[proxy] max_sessions`); at most that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u64>,
+    /// `[tenancy.overrides.<tenant>]`: caps for one tenant, in place of the ones above. Set by
+    /// the platform only: a tenant's own file cannot hold them. Each names a tenant whose
+    /// directory is in `directory`, never `default`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overrides: std::collections::BTreeMap<String, TenantOverride>,
+}
+
+/// `[tenancy.overrides.<tenant>]`: the caps the platform sets for one tenant, each in place of
+/// the `[tenancy]` key of the same name (ADR-0039 section 8: "the platform may lower or raise
+/// them per tenant"). A key left out keeps the `[tenancy]` value. Each is checked against the
+/// same platform bound as the `[tenancy]` key, and the shares the overrides set for one pool
+/// must fit together in what all tenants may use of it. The tenant's own `[limits]` may still
+/// lower each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantOverride {
+    /// Requests in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<u64>,
+    /// Callers per rate-limit table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_max_keys: Option<u64>,
+    /// Replay markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_capacity: Option<u64>,
+    /// Audit records waiting for the writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_queue_max: Option<u64>,
+    /// Live leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_live_leases: Option<u64>,
+    /// Pending approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pending_approvals: Option<u64>,
+    /// Bytes of the policy file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_policy_bytes: Option<u64>,
+    /// MCP session bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u64>,
 }
 
 fn default_max_policy_bytes() -> u64 {
@@ -134,6 +184,8 @@ impl Default for TenancySection {
             max_live_leases: None,
             max_pending_approvals: None,
             max_policy_bytes: DEFAULT_MAX_POLICY_BYTES,
+            max_sessions: None,
+            overrides: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -196,7 +248,9 @@ pub struct TenantCaps {
     pub max_pending_approvals: Option<u64>,
     /// Bytes of the policy file.
     pub max_policy_bytes: u64,
-    /// Which of the three shares were set (in `[tenancy]` or the tenant's `[limits]`). A share
+    /// MCP session bindings of the tenant's proxy.
+    pub max_sessions: u64,
+    /// Which of the four shares were set (in `[tenancy]` or the tenant's `[limits]`). A share
     /// not set is a default: its value above is only its upper bound, and the server gives
     /// the tenant an even part of the tenants' total ([`TenantCaps::in_force`]). Not part of
     /// any digest: the values above are.
@@ -213,9 +267,11 @@ pub struct ExplicitShares {
     pub replay_capacity: bool,
     /// `audit_queue_max`.
     pub audit_queue_max: bool,
+    /// `max_sessions`.
+    pub max_sessions: bool,
 }
 
-/// The tenants' totals of the three shared pools: what all tenants other than the default may
+/// The tenants' totals of the four shared pools: what all tenants other than the default may
 /// use together of each ([`tenants_total`] of each whole).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantTotals {
@@ -225,6 +281,76 @@ pub struct TenantTotals {
     pub replay_capacity: u64,
     /// Of the audit writer's queue.
     pub audit_queue_max: u64,
+    /// Of the proxy's session bindings.
+    pub max_sessions: u64,
+}
+
+/// How many of the tenants served have each share left to its default, and what the shares
+/// set by hand leave of each total ([`TenantCaps::in_force_among`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultSplit {
+    /// The tenants served.
+    pub served: usize,
+    /// What the shares set by hand leave of each total (0 when they use it all).
+    pub left: TenantTotals,
+    /// The tenants whose share of each pool is a default one, in the order of
+    /// [`TenantTotals`]'s fields.
+    pub defaults: [usize; 4],
+}
+
+impl DefaultSplit {
+    /// The split of `totals` among `served`, the caps of the tenants served.
+    pub fn of(totals: &TenantTotals, served: &[TenantCaps]) -> Self {
+        let mut left = *totals;
+        let mut defaults = [0usize; 4];
+        for c in served {
+            let pools = [
+                (
+                    c.explicit.max_in_flight,
+                    c.max_in_flight,
+                    &mut left.max_in_flight,
+                ),
+                (
+                    c.explicit.replay_capacity,
+                    c.replay_capacity,
+                    &mut left.replay_capacity,
+                ),
+                (
+                    c.explicit.audit_queue_max,
+                    c.audit_queue_max,
+                    &mut left.audit_queue_max,
+                ),
+                (
+                    c.explicit.max_sessions,
+                    c.max_sessions,
+                    &mut left.max_sessions,
+                ),
+            ];
+            for (i, (explicit, value, l)) in pools.into_iter().enumerate() {
+                if explicit {
+                    *l = l.saturating_sub(value);
+                } else {
+                    defaults[i] += 1;
+                }
+            }
+        }
+        Self {
+            served: served.len(),
+            left,
+            defaults,
+        }
+    }
+
+    /// The same split with one more tenant served whose shares are all defaults: what a tenant
+    /// served before its own share is set gets.
+    pub fn with_one_more(&self) -> Self {
+        let mut next = *self;
+        next.served += 1;
+        for d in &mut next.defaults {
+            *d += 1;
+        }
+        next
+    }
 }
 
 /// One share in force for one of `served` tenants ([`TenantCaps::in_force`]): `value` as
@@ -244,27 +370,130 @@ impl TenantCaps {
     /// never above its upper bound. So with default shares the tenants served can all hold
     /// their shares at once; a share set by hand can make the shares add up to more.
     pub fn in_force(&self, totals: &TenantTotals, served: usize) -> Self {
-        let part =
-            |explicit: bool, value: u64, total: u64| share_part(explicit, value, total, served);
+        let split = DefaultSplit {
+            served,
+            left: *totals,
+            defaults: [served; 4],
+        };
+        self.in_force_among(totals, &split)
+    }
+
+    /// The caps in force for one of the tenants `split` counts: a share that was set is kept
+    /// as written; a default one is the smaller of an even part of the tenants' total
+    /// (`total / served`) and an even part of what the shares set by hand leave of it
+    /// (`left / defaults`), at least 1 and never above its upper bound. So the default shares
+    /// fit in what the shares set by hand leave, and are never larger than with no share set
+    /// by hand.
+    pub fn in_force_among(&self, totals: &TenantTotals, split: &DefaultSplit) -> Self {
+        let part = |i: usize, explicit: bool, value: u64, total: u64, left: u64| {
+            if explicit {
+                return value;
+            }
+            let even = share_part(false, value, total, split.served);
+            even.min(share_part(false, value, left, split.defaults[i]))
+        };
         Self {
             max_in_flight: part(
+                0,
                 self.explicit.max_in_flight,
                 self.max_in_flight,
                 totals.max_in_flight,
+                split.left.max_in_flight,
             ),
             replay_capacity: part(
+                1,
                 self.explicit.replay_capacity,
                 self.replay_capacity,
                 totals.replay_capacity,
+                split.left.replay_capacity,
             ),
             audit_queue_max: part(
+                2,
                 self.explicit.audit_queue_max,
                 self.audit_queue_max,
                 totals.audit_queue_max,
+                split.left.audit_queue_max,
+            ),
+            max_sessions: part(
+                3,
+                self.explicit.max_sessions,
+                self.max_sessions,
+                totals.max_sessions,
+                split.left.max_sessions,
             ),
             ..*self
         }
     }
+}
+
+/// The platform's bounds of each cap of one tenant: the most a tenant may have of each
+/// whole, and the wholes they come from.
+struct Bounds {
+    in_flight_whole: u64,
+    keys: u64,
+    replay_whole: u64,
+    queue_whole: u64,
+    sessions_whole: u64,
+}
+
+impl Bounds {
+    fn of(platform: &super::Config) -> Self {
+        // `[limits] max_in_flight = 0` turns the global cap off; a tenant then gets no bound
+        // from it.
+        let in_flight_whole = if platform.limits.max_in_flight == 0 {
+            super::MAX_LIMITS_COUNT
+        } else {
+            platform.limits.max_in_flight
+        };
+        Self {
+            in_flight_whole,
+            keys: platform.limits.rate_limit_max_keys,
+            replay_whole: crate::replay::DEFAULT_REPLAY_CAPACITY as u64,
+            queue_whole: platform.audit.append_queue_max,
+            sessions_whole: u64::try_from(platform.proxy.max_sessions).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// The share pools, in the order of [`TenantTotals`]'s fields: the key, the whole and what
+/// the whole is called in a message.
+fn pools(b: &Bounds) -> [(&'static str, u64, &'static str); 4] {
+    [
+        ("max_in_flight", b.in_flight_whole, "[limits] max_in_flight"),
+        (
+            "replay_capacity",
+            b.replay_whole,
+            "the server's replay capacity",
+        ),
+        ("audit_queue_max", b.queue_whole, "[audit] append_queue_max"),
+        ("max_sessions", b.sessions_whole, "[proxy] max_sessions"),
+    ]
+}
+
+/// `value` as a cap named `key` (in `section`): at least 1 and at most `max`.
+fn bounded(section: &str, key: &str, v: u64, max: u64, of: &str) -> anyhow::Result<u64> {
+    if v == 0 {
+        anyhow::bail!("{section} {key} must be at least 1");
+    }
+    if v > max {
+        anyhow::bail!(
+            "{section} {key} = {v} is above {max}, the most a tenant may have of {of}: all \
+             tenants together keep one eighth of the platform's whole for the default tenant \
+             and the platform's own routes"
+        );
+    }
+    Ok(v)
+}
+
+/// The most one tenant may have of a `whole` every tenant draws from (`key` in `section`).
+fn share_bound(section: &str, key: &str, whole: u64, of: &str) -> anyhow::Result<u64> {
+    if whole < 2 {
+        anyhow::bail!(
+            "{section} {key}: {of} is {whole}, too small to share between tenants; set it to at \
+             least 2"
+        );
+    }
+    Ok(tenants_total(whole))
 }
 
 impl TenancySection {
@@ -275,82 +504,61 @@ impl TenancySection {
     /// When a cap is 0 or above the platform limit it is bounded by; the message names the key
     /// and the bound.
     pub fn caps(&self, platform: &super::Config) -> anyhow::Result<TenantCaps> {
-        let global_in_flight = platform.limits.max_in_flight;
-        let global_keys = platform.limits.rate_limit_max_keys;
-        let global_replay = crate::replay::DEFAULT_REPLAY_CAPACITY as u64;
-        let global_queue = platform.audit.append_queue_max;
-        let bounded = |key: &str, value: Option<u64>, default: u64, max: u64, of: &str| {
-            let v = value.unwrap_or(default);
-            if v == 0 {
-                anyhow::bail!("[tenancy] {key} must be at least 1");
-            }
-            if v > max {
-                anyhow::bail!(
-                    "[tenancy] {key} = {v} is above {max}, the most a tenant may have of {of}: \
-                     all tenants together keep one eighth of the platform's whole for the \
-                     default tenant and the platform's own routes"
-                );
-            }
-            Ok(v)
-        };
+        const S: &str = "[tenancy]";
+        let b = Bounds::of(platform);
         // A share of something every tenant draws from: at most what all tenants may use
         // together, which keeps a reserve for the default tenant and the platform's own
         // routes (ADR-0039 section 8). Unset, the value is the default's upper bound; the
         // share in force is then an even part of the total (`TenantCaps::in_force`).
         let share = |key: &str, value: Option<u64>, whole: u64, default: u64, of: &str| {
-            if whole < 2 {
-                anyhow::bail!(
-                    "[tenancy] {key}: {of} is {whole}, too small to share between tenants; \
-                     set it to at least 2"
-                );
-            }
-            let most = tenants_total(whole);
-            bounded(key, value, default.min(most), most, of)
-        };
-        // `[limits] max_in_flight = 0` turns the global cap off; a tenant then gets no bound
-        // from it.
-        let in_flight_whole = if global_in_flight == 0 {
-            super::MAX_LIMITS_COUNT
-        } else {
-            global_in_flight
+            let most = share_bound(S, key, whole, of)?;
+            bounded(S, key, value.unwrap_or(default.min(most)), most, of)
         };
         let caps = TenantCaps {
             max_in_flight: share(
                 "max_in_flight",
                 self.max_in_flight,
-                in_flight_whole,
-                tenants_total(in_flight_whole),
+                b.in_flight_whole,
+                tenants_total(b.in_flight_whole),
                 "[limits] max_in_flight",
             )?,
             // Each tenant has rate tables of its own, so its share is a size, not a part.
             rate_limit_max_keys: bounded(
+                S,
                 "rate_limit_max_keys",
-                self.rate_limit_max_keys,
-                global_keys,
-                global_keys,
+                self.rate_limit_max_keys.unwrap_or(b.keys),
+                b.keys,
                 "[limits] rate_limit_max_keys",
             )?,
             replay_capacity: share(
                 "replay_capacity",
                 self.replay_capacity,
-                global_replay,
-                tenants_total(global_replay),
+                b.replay_whole,
+                tenants_total(b.replay_whole),
                 "the server's replay capacity",
             )?,
             audit_queue_max: share(
                 "audit_queue_max",
                 self.audit_queue_max,
-                global_queue,
+                b.queue_whole,
                 DEFAULT_TENANT_AUDIT_QUEUE,
                 "[audit] append_queue_max",
             )?,
             max_live_leases: self.max_live_leases,
             max_pending_approvals: self.max_pending_approvals,
             max_policy_bytes: self.max_policy_bytes,
+            max_sessions: share(
+                "max_sessions",
+                self.max_sessions,
+                b.sessions_whole,
+                tenants_total(b.sessions_whole),
+                "[proxy] max_sessions",
+            )?,
             explicit: ExplicitShares {
                 max_in_flight: self.max_in_flight.is_some(),
                 replay_capacity: self.replay_capacity.is_some(),
                 audit_queue_max: self.audit_queue_max.is_some(),
+                max_sessions: self.max_sessions.is_some(),
             },
         };
         for (key, v) in [
@@ -368,6 +576,128 @@ impl TenancySection {
             );
         }
         Ok(caps)
+    }
+
+    /// The caps of the tenant `name` before its own `[limits]`: those of [`caps`](Self::caps)
+    /// with its `[tenancy.overrides.<name>]` in place, each override a share set by hand.
+    ///
+    /// # Errors
+    ///
+    /// As [`caps`](Self::caps), and when an override is 0 or above the platform bound of its
+    /// key; the message names the tenant and the key.
+    pub fn caps_of(&self, platform: &super::Config, name: &str) -> anyhow::Result<TenantCaps> {
+        let mut caps = self.caps(platform)?;
+        let Some(o) = self.overrides.get(name) else {
+            return Ok(caps);
+        };
+        let section = format!("[tenancy.overrides.{name}]");
+        let s = section.as_str();
+        let b = Bounds::of(platform);
+        let [in_flight, replay, queue, sessions] = pools(&b);
+        let share = |v: Option<u64>, (key, whole, of): (&str, u64, &str)| -> anyhow::Result<_> {
+            v.map(|v| bounded(s, key, v, share_bound(s, key, whole, of)?, of))
+                .transpose()
+        };
+        if let Some(v) = share(o.max_in_flight, in_flight)? {
+            caps.max_in_flight = v;
+            caps.explicit.max_in_flight = true;
+        }
+        if let Some(v) = share(o.replay_capacity, replay)? {
+            caps.replay_capacity = v;
+            caps.explicit.replay_capacity = true;
+        }
+        if let Some(v) = share(o.audit_queue_max, queue)? {
+            caps.audit_queue_max = v;
+            caps.explicit.audit_queue_max = true;
+        }
+        if let Some(v) = share(o.max_sessions, sessions)? {
+            caps.max_sessions = v;
+            caps.explicit.max_sessions = true;
+        }
+        if let Some(v) = o.rate_limit_max_keys {
+            caps.rate_limit_max_keys = bounded(
+                s,
+                "rate_limit_max_keys",
+                v,
+                b.keys,
+                "[limits] rate_limit_max_keys",
+            )?;
+        }
+        for (key, v, cap) in [
+            (
+                "max_live_leases",
+                o.max_live_leases,
+                &mut caps.max_live_leases,
+            ),
+            (
+                "max_pending_approvals",
+                o.max_pending_approvals,
+                &mut caps.max_pending_approvals,
+            ),
+        ] {
+            match v {
+                Some(0) => anyhow::bail!("{s} {key} must be at least 1"),
+                Some(v) => *cap = Some(v),
+                None => {}
+            }
+        }
+        if let Some(v) = o.max_policy_bytes {
+            if !(1..=MAX_POLICY_BYTES).contains(&v) {
+                anyhow::bail!(
+                    "{s} max_policy_bytes must be between 1 and {MAX_POLICY_BYTES}, not {v}"
+                );
+            }
+            caps.max_policy_bytes = v;
+        }
+        Ok(caps)
+    }
+
+    /// The caps of every tenant `[tenancy.overrides]` names ([`caps_of`](Self::caps_of)), by
+    /// name, checked: each name a tenant name other than `default`, each override within its
+    /// bound, and the shares the overrides set for one pool together within what all tenants
+    /// may use of it, so the tenants with an override can all hold their shares at once.
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken; the message names the tenant or the key.
+    pub fn override_caps(
+        &self,
+        platform: &super::Config,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, TenantCaps>> {
+        let mut out = std::collections::BTreeMap::new();
+        for name in self.overrides.keys() {
+            // `default` and `platform` are reserved and refused here: the default tenant has
+            // no share to override (its limits are `[limits]` and `[proxy]`).
+            attenuo_core::TenantId::parse(name).map_err(|e| {
+                anyhow::anyhow!("[tenancy.overrides] `{name}` is not a tenant name: {e}")
+            })?;
+            out.insert(name.clone(), self.caps_of(platform, name)?);
+        }
+        let b = Bounds::of(platform);
+        for (i, (key, whole, of)) in pools(&b).into_iter().enumerate() {
+            let set = |o: &TenantOverride| -> Option<u64> {
+                [
+                    o.max_in_flight,
+                    o.replay_capacity,
+                    o.audit_queue_max,
+                    o.max_sessions,
+                ][i]
+            };
+            let sum = self
+                .overrides
+                .values()
+                .filter_map(set)
+                .fold(0u64, u64::saturating_add);
+            let most = tenants_total(whole);
+            if sum > most {
+                anyhow::bail!(
+                    "[tenancy.overrides] {key}: the overrides add up to {sum}, above {most}, what \
+                     all tenants may use together of {of}; lower them so that each tenant can \
+                     hold its share at the same time"
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// The start-up check: `enabled = true` is refused until PR 13 of the multi-tenancy plan
@@ -493,6 +823,15 @@ impl TenancySection {
             }
         }
         self.caps(platform)?;
+        self.override_caps(platform)?;
+        for name in self.overrides.keys() {
+            if !dir.join(name).is_dir() {
+                anyhow::bail!(
+                    "[tenancy.overrides.{name}] names no tenant: there is no directory `{name}` \
+                     in [tenancy] directory"
+                );
+            }
+        }
         Ok(dir)
     }
 }
@@ -722,6 +1061,7 @@ mod tests {
             max_in_flight: 896,
             replay_capacity: 87_500,
             audit_queue_max: 896,
+            max_sessions: 87_500,
         };
         // One tenant: the whole total (the writer's at most 64); two: half each; three: a
         // third each. So the tenants served can all hold their default shares at once.
@@ -844,5 +1184,289 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("too small to share"), "{e}");
+    }
+
+    /// `[tenancy] max_sessions` is a share of `[proxy] max_sessions`: unset, its bound is what
+    /// all tenants may hold together; 0, above that, or a whole too small to share are
+    /// refused, each naming the key.
+    #[test]
+    fn the_session_share_stays_within_the_proxys_sessions() {
+        let mut platform = Config::default();
+        platform.proxy.max_sessions = 800;
+        let caps = TenancySection::default().caps(&platform).unwrap();
+        assert_eq!(caps.max_sessions, 700);
+        assert!(!caps.explicit.max_sessions);
+        let set = TenancySection {
+            max_sessions: Some(700),
+            ..TenancySection::default()
+        }
+        .caps(&platform)
+        .unwrap();
+        assert!(set.explicit.max_sessions);
+        for (v, want) in [
+            (0, "[tenancy] max_sessions must be at least 1"),
+            (701, "[tenancy] max_sessions = 701 is above 700"),
+            (800, "[proxy] max_sessions"),
+        ] {
+            let e = TenancySection {
+                max_sessions: Some(v),
+                ..TenancySection::default()
+            }
+            .caps(&platform)
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains(want), "{v}: {e}");
+        }
+        platform.proxy.max_sessions = 1;
+        let e = TenancySection::default()
+            .caps(&platform)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("max_sessions") && e.contains("too small to share"),
+            "{e}"
+        );
+        // Default shares split the tenants' total evenly, as the other shares do.
+        let totals = TenantTotals {
+            max_in_flight: 896,
+            replay_capacity: 87_500,
+            audit_queue_max: 896,
+            max_sessions: 700,
+        };
+        assert_eq!(caps.in_force(&totals, 2).max_sessions, 350);
+    }
+
+    /// An override sets one tenant's caps in place of `[tenancy]`'s: up or down, within the
+    /// same platform bounds. A tenant with none gets `[tenancy]`'s. Each share an override
+    /// sets is a share set by hand.
+    #[test]
+    fn an_override_raises_or_lowers_one_tenants_caps() {
+        let platform = Config::default();
+        let s: TenancySection = toml::from_str(
+            "enabled = false\nmax_in_flight = 10\nmax_sessions = 20\nmax_live_leases = 5\n\
+             [overrides.acme]\nmax_in_flight = 100\nmax_sessions = 4\nrate_limit_max_keys = 7\n\
+             max_live_leases = 50\nmax_pending_approvals = 3\nmax_policy_bytes = 2048\n\
+             replay_capacity = 9\naudit_queue_max = 2\n",
+        )
+        .unwrap();
+        let base = s.caps(&platform).unwrap();
+        let acme = s.caps_of(&platform, "acme").unwrap();
+        assert_eq!(s.caps_of(&platform, "other").unwrap(), base);
+        assert_eq!(
+            (
+                acme.max_in_flight,
+                acme.max_sessions,
+                acme.rate_limit_max_keys
+            ),
+            (100, 4, 7),
+            "raised and lowered"
+        );
+        assert_eq!(
+            (acme.max_live_leases, acme.max_pending_approvals),
+            (Some(50), Some(3))
+        );
+        assert_eq!(
+            (
+                acme.max_policy_bytes,
+                acme.replay_capacity,
+                acme.audit_queue_max
+            ),
+            (2048, 9, 2)
+        );
+        assert!(
+            acme.explicit.max_in_flight
+                && acme.explicit.max_sessions
+                && acme.explicit.replay_capacity
+                && acme.explicit.audit_queue_max
+        );
+        let all = s.override_caps(&platform).unwrap();
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["acme"]);
+        assert_eq!(all["acme"], acme);
+        // A key the override does not know is refused when the file is read.
+        let e = toml::from_str::<TenancySection>("[overrides.acme]\nmax_sesions = 4\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("max_sesions"), "{e}");
+    }
+
+    /// Overrides that make no sense are refused, each with a message naming the tenant and
+    /// the key: 0, above the platform bound of the key, a name that is not a tenant's or is
+    /// the default tenant's, and shares of one pool that add up to more than all tenants may
+    /// use together.
+    #[test]
+    fn nonsense_overrides_are_refused_naming_the_key() {
+        let mut platform = Config::default();
+        platform.proxy.max_sessions = 800;
+        platform.limits.max_in_flight = 1024;
+        let o = |toml_text: &str| -> TenancySection {
+            toml::from_str(&format!("enabled = false\n{toml_text}")).unwrap()
+        };
+        let cases = [
+            (
+                "[overrides.acme]\nmax_sessions = 0\n",
+                "[tenancy.overrides.acme] max_sessions must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nmax_in_flight = 0\n",
+                "[tenancy.overrides.acme] max_in_flight must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nreplay_capacity = 0\n",
+                "[tenancy.overrides.acme] replay_capacity must be at least 1",
+            ),
+            (
+                "[overrides.acme]\naudit_queue_max = 0\n",
+                "[tenancy.overrides.acme] audit_queue_max must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nrate_limit_max_keys = 0\n",
+                "[tenancy.overrides.acme] rate_limit_max_keys must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nmax_live_leases = 0\n",
+                "[tenancy.overrides.acme] max_live_leases must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nmax_pending_approvals = 0\n",
+                "[tenancy.overrides.acme] max_pending_approvals must be at least 1",
+            ),
+            (
+                "[overrides.acme]\nmax_policy_bytes = 0\n",
+                "[tenancy.overrides.acme] max_policy_bytes must be between",
+            ),
+            (
+                "[overrides.acme]\nmax_sessions = 701\n",
+                "[tenancy.overrides.acme] max_sessions = 701 is above 700",
+            ),
+            (
+                "[overrides.acme]\nmax_in_flight = 897\n",
+                "[tenancy.overrides.acme] max_in_flight = 897 is above 896",
+            ),
+            (
+                "[overrides.acme]\nreplay_capacity = 100000\n",
+                "[tenancy.overrides.acme] replay_capacity = 100000 is above",
+            ),
+            (
+                "[overrides.acme]\naudit_queue_max = 999999\n",
+                "[tenancy.overrides.acme] audit_queue_max = 999999 is above",
+            ),
+            (
+                "[overrides.acme]\nrate_limit_max_keys = 999999999\n",
+                "[tenancy.overrides.acme] rate_limit_max_keys = 999999999 is above",
+            ),
+            (
+                "[overrides.acme]\nmax_policy_bytes = 67108865\n",
+                "[tenancy.overrides.acme] max_policy_bytes must be between",
+            ),
+            (
+                "[overrides.Acme]\nmax_sessions = 1\n",
+                "[tenancy.overrides] `Acme` is not a tenant name",
+            ),
+            (
+                "[overrides.platform]\nmax_sessions = 1\n",
+                "[tenancy.overrides] `platform` is not a tenant name",
+            ),
+            (
+                "[overrides.default]\nmax_sessions = 1\n",
+                "[tenancy.overrides] `default` is not a tenant name",
+            ),
+            (
+                "[overrides.a]\nmax_sessions = 400\n[overrides.b]\nmax_sessions = 301\n",
+                "[tenancy.overrides] max_sessions: the overrides add up to 701, above 700",
+            ),
+            (
+                "[overrides.a]\nmax_in_flight = 500\n[overrides.b]\nmax_in_flight = 397\n",
+                "[tenancy.overrides] max_in_flight: the overrides add up to 897, above 896",
+            ),
+            (
+                "[overrides.a]\nreplay_capacity = 50000\n[overrides.b]\nreplay_capacity = 40000\n",
+                "[tenancy.overrides] replay_capacity: the overrides add up to 90000",
+            ),
+            (
+                "[overrides.a]\naudit_queue_max = 500\n[overrides.b]\naudit_queue_max = 400\n",
+                "[tenancy.overrides] audit_queue_max: the overrides add up to 900",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = o(text).override_caps(&platform).unwrap_err().to_string();
+            assert!(e.contains(want), "{text}: {e}");
+        }
+        // At the bounds, and adding up to exactly the total, is accepted.
+        o("[overrides.a]\nmax_sessions = 400\nmax_in_flight = 448\n\
+           [overrides.b]\nmax_sessions = 300\nmax_in_flight = 448\n")
+        .override_caps(&platform)
+        .unwrap();
+        // The tenants' own bound is not one an override can pass: an override within it,
+        // with `[tenancy]` lower, is a raise.
+        let raised = o("max_sessions = 10\n[overrides.a]\nmax_sessions = 700\n");
+        assert_eq!(raised.caps_of(&platform, "a").unwrap().max_sessions, 700);
+    }
+
+    /// With tenancy on, an override must name a tenant whose directory is in `directory`.
+    #[test]
+    fn an_override_for_an_unknown_tenant_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = platform();
+        let mut s = section(tmp.path());
+        s.overrides.insert(
+            "ghost".into(),
+            TenantOverride {
+                max_sessions: Some(5),
+                ..TenantOverride::default()
+            },
+        );
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(
+            e.contains("[tenancy.overrides.ghost] names no tenant"),
+            "{e}"
+        );
+        std::fs::create_dir(tmp.path().join("ghost")).unwrap();
+        s.check_enabled(&platform).unwrap();
+        // A file of that name is not a tenant directory.
+        s.overrides
+            .insert("plain".into(), TenantOverride::default());
+        std::fs::write(tmp.path().join("plain"), "").unwrap();
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(
+            e.contains("[tenancy.overrides.plain] names no tenant"),
+            "{e}"
+        );
+    }
+
+    /// Default shares fit in what the shares set by hand leave of each total, and are never
+    /// larger than with no share set by hand.
+    #[test]
+    fn default_shares_fit_in_what_the_shares_set_by_hand_leave() {
+        let platform = Config::default();
+        let s: TenancySection =
+            toml::from_str("[overrides.big]\nmax_sessions = 600\nmax_in_flight = 100\n").unwrap();
+        let totals = TenantTotals {
+            max_in_flight: 896,
+            replay_capacity: 87_500,
+            audit_queue_max: 896,
+            max_sessions: 700,
+        };
+        let big = s.caps_of(&platform, "big").unwrap();
+        let plain = s.caps_of(&platform, "plain").unwrap();
+        let served = [big, plain, plain];
+        let split = DefaultSplit::of(&totals, &served);
+        assert_eq!(split.defaults, [2, 3, 3, 2]);
+        let p = plain.in_force_among(&totals, &split);
+        // Sessions: (700 - 600) / 2 = 50, below 700 / 3.
+        assert_eq!(p.max_sessions, 50);
+        // In flight: (896 - 100) / 2 = 398, above 896 / 3 = 298: the even part holds.
+        assert_eq!(p.max_in_flight, 298);
+        assert_eq!(big.in_force_among(&totals, &split).max_sessions, 600);
+        let sum = 600 + 2 * p.max_sessions;
+        assert!(sum <= totals.max_sessions, "{sum}");
+        // One more tenant, as one served before its share is set.
+        let next = plain.in_force_among(&totals, &split.with_one_more());
+        assert_eq!(next.max_sessions, 33);
+        // No share set by hand: as before, an even part of the total.
+        let even = DefaultSplit::of(&totals, &[plain, plain]);
+        assert_eq!(
+            plain.in_force_among(&totals, &even),
+            plain.in_force(&totals, 2)
+        );
     }
 }
