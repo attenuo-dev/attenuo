@@ -1,0 +1,416 @@
+---
+status: proposed
+date: 2026-12-09
+decision-makers: []
+consulted: []
+informed: []
+---
+
+# ADR-0040. Customer-held encryption keys: stored content sealed with AES-256-GCM under data keys that a key the customer holds wraps, one key per tenant, the audit chain hashed over the sealed envelope so it still verifies after the key is destroyed
+
+## Context and Problem Statement
+
+attenuo stores everything it knows in clear: the audit log, the lease store, the approvals with the arguments of each gated call, the notice outbox. Whoever reads the database file, a backup of it, a volume snapshot or a Postgres replica reads all of it. The [backup guide](../guides/backup-restore.md#what-to-back-up) says so: "a backup holds user subjects, the arguments of calls that asked for an approval, the run-limit HMAC keys and the whole lease registry".
+
+The owner wants two things from one design:
+
+1. **Encryption at rest** for self-hosted deployments: what is on disk, in backups and in replicas is ciphertext, and the key is somewhere else.
+2. **Customer-held keys (BYOK) with crypto-shredding**, needed before a hosted version: the key that protects a tenant's data is held in the customer's own KMS. When the customer destroys the key or withdraws attenuo's access to it, nobody can read that tenant's stored data any more, including the operator of the service and anyone holding a backup.
+
+The audit log makes this harder than "encrypt the database". The log is the evidence attenuo exists to keep: it is hash-chained, checkpoints over it are signed, it is pruned behind signed anchors, exported to SIEMs and checked by `attenuo audit verify` and by auditors with no access to the server. Encryption must not take that away, and it must be clear what an auditor can still prove once a key is gone.
+
+How is stored data encrypted, under which keys, how does the chain stay verifiable, and what exactly does destroying a key destroy?
+
+The build plan is in the [customer-held keys plan](../design/byok-plan.md). Five questions need the owner; they are in section 11, each with a recommendation. A cryptography and storage review of the first draft changed sections 1 to 8; the changes are listed under More Information.
+
+### What the code does today
+
+Read from `main` at a5861082 (schema 17).
+
+- **The audit row.** `audit` and `tenant_audit` hold `seq`, `prev_hash`, `entry_hash`, `record_json` (the RFC 8785 canonical JSON of the `DecisionRecord`) and copies of record fields for queries: `at`, `decision`, `reason`, `originating_subject`, `agents`, `chain_depth`, `chain_digest`, `leases`, `server`, `tool`, `arguments_digest`, `session_id`, `policy_ids`, `kind`, `chain_id` (`crates/attenuo-audit/src/sqlite/schema.rs` lines 11 to 38). Postgres adds `record_id` and `epoch`; `record_id` has an index, not a unique constraint (`crates/attenuo-audit/src/postgres/migrations.rs` lines 216 to 243; `tenant_audit_record_id_idx` in `crates/attenuo-audit/src/postgres/tenant_chains.sql` line 63).
+- **What the hash covers.** `entry_hash` is SHA-256 of the canonical JSON array `["attenuo-audit-entry-v2", seq, prev_hash, record]` (`crates/attenuo-audit/src/log.rs` lines 60 to 95). The copied columns are not hashed; `entry_from_columns` refuses a row whose columns disagree with `record_json` (`log.rs` lines 120 to 200). On Postgres two insert triggers recompute the same hash in SQL: `audit_chain_check` on `audit` (`crates/attenuo-audit/src/postgres/triggers.sql` lines 154 to 215) and its twin on `tenant_audit`, which also refuses a row whose `record_json` does not name the row's tenant (`tenant_chains.sql` lines 205 to 230). `audit_meta.entry_hash` is `attenuo-audit-entry-v2`, written only by a migration and never changed (`migrations.rs` line 256, `audit_meta_guard` in `triggers.sql` lines 390 to 420), and read at open and takeover (`crates/attenuo-audit/src/postgres/log.rs` line 345). Other `audit_meta` keys can be inserted and updated by the runtime role. ADR-0037 left room for this ADR in one sentence: "the hash covers the canonical plaintext" ([ADR-0037](0037-postgres-and-high-availability.md) section 8).
+- **Pending records** (Postgres). `audit_pending` holds whole records before they are chained. Its insert check requires the record to name the row's tenant, and its delete guard lets a row go only when a row with the same `record_id` and the same `record_json`, byte for byte, is in the tenant's chain (`crates/attenuo-audit/src/postgres/tenant_prune.sql` lines 36 to 66, which replace the first versions in `triggers.sql`).
+- **What the record holds.** The arguments are only a digest (`arguments_digest`, an unsalted SHA-256), but the record names the user, every agent, the server and tool, the chain digest, labels, approvals, budgets, usage and more (`crates/attenuo-core/src/decision.rs` lines 131 to 260). An unsalted hash of a record lets anyone who holds it test guesses at what it hides; the SIEM export blinds its hashes for that reason when it omits arguments (`crates/attenuo-server/src/audit_export/wire.rs` lines 10 to 15).
+- **Checkpoints and anchors** sign `(seq, head_hash, at, kid)` or the version 2 payload that names the tenant, and nothing of the content (`crates/attenuo-audit/src/checkpoint.rs`, `crates/attenuo-audit/src/chain.rs` lines 1 to 20). Before it signs, the signer re-checks that each entry decodes and re-hashes (ADR-0035 amendment, item 13).
+- **Clear content outside the log.** `approvals` keeps `arguments`, `untrusted_args`, the delegation `chain`, `labels`, `server`, `tool`, `approver_subject` (`sqlite/schema.rs` lines 117 to 138). `notice_outbox.body` holds the notice sent to webhooks, with the user's subject and issuer, the agent, server and tool (`crates/attenuo-server/src/notify.rs` around line 980). `lease_subjects` holds each lease's subject and issuer, `hop_limits` the issued limits, `leases.revoke_reason` an operator's text, `console_sessions` the SSO subject, display name and claims (`migrations.rs` lines 445 to 458).
+- **Keys stored next to the data.** The HMAC keys of run limits, the span index and per-user windows are rows of `budget_meta`, made by SQL in clear (`sqlite/schema.rs` lines 171, 188 and 216); the runtime role may only read them on Postgres (`migrations.rs` around line 1561). Each export sink's blind key is `BYTEA CHECK (length(blind_key) = 32)` in its cursor row, and a trigger refuses any change to it (`migrations.rs` lines 352 to 374 and 590 to 613). Per-user window digests hash `[tenant, issuer, subject]` for tenants other than the default (multi-tenancy plan, PR 3), so one subject in two tenants gives two digests.
+- **Copies that leave.** SIEM sinks get records in clear (ADR-0036). Prune archives are ordinary export files, and automatic prune requires that the archive of a range can be made again byte for byte (`crates/attenuo-server/src/auto_prune.rs` lines 30 to 45). OpenTelemetry spans carry server, tool, decision, reason, chain id and a keyed subject digest (`crates/attenuo-server/src/telemetry.rs` lines 460 to 570). `attenuo audit backup` copies every page, free pages included, through SQLite's backup API (`crates/attenuo-audit/src/sqlite/backup.rs` around line 312).
+- **An external key service exists.** ADR-0035 put the issuer key in Vault Transit behind `ExternalSigner` (`crates/attenuo-token/src/signer.rs` line 29), through `crates/attenuo-server/src/vault_signer.rs`: a token from a file or a variable, a private CA, no redirects, a bounded wait per call, a fail-fast window, pinned keys, a fake Vault in `crates/attenuo-server/tests/fake_vault/`. Tenant signing keys come from `[tenancy] keys_directory` or `[tenancy.vault] key_prefix`, never from a tenant's own file (`crates/attenuo-server/src/tenancy/keys.rs` lines 13 to 22).
+- **Crypto in the tree.** `ring` 0.17 (AES-256-GCM, HMAC, HKDF, a system random source) and `zeroize` 1 are workspace dependencies (`Cargo.toml` lines 60 and 63); `rustix` 1.1 with the `fs` feature (line 66). `deny.toml` allows Apache-2.0, MIT, BSD and ISC licences. `ring` has no AES-GCM-SIV and no XChaCha20.
+- **The CLI** does not depend on `attenuo-server` (`crates/attenuo-cli/Cargo.toml`), so it cannot reach the Vault client today.
+
+## Decision Drivers
+
+- After a key is destroyed, the data it protected cannot be read from the database, a backup, a replica or an archive, by anyone, within a stated time bound.
+- The chain still verifies after a key is destroyed, with today's checkpoints and anchors, by `attenuo audit verify` and by an auditor who never had the key; what that verification proves is stated exactly.
+- One tenant's key can be destroyed without touching any other tenant.
+- With encryption off, nothing changes: the same rows, hashes, exports and verifiers, byte for byte.
+- Standard constructions only: AES-256-GCM, HKDF and HMAC from `ring`, keys wrapped by a KMS's own encrypt call.
+- The first steps are useful alone: encryption at rest with a local key file, before any KMS.
+- Fail closed: no content is written in clear where it should be sealed; a withdrawn key stops reads and writes within the bound; a denial is still recorded.
+- What stays in clear, and what each clear field leaks, is written down, field by field.
+
+## Considered Options
+
+What the chain hashes (Owner decision 1): **H1. the sealed envelope (entry hash v3)**; H2. the plaintext record (v2), ciphertext stored; H3. a salted commitment to the plaintext.
+
+Where encryption happens: **E1. in attenuo, per value, before the row is written**; E2. transparent database encryption (an SQLite extension, Postgres TDE, an encrypted volume); E3. whole files and backups only.
+
+Key hierarchy: **K1. random data keys (DEKs) made by attenuo, wrapped by the customer's key (KEK), one KEK per tenant**; K2. the KMS encrypts every value; K3. data keys derived from a KEK held in attenuo's memory.
+
+AEAD and nonces: **N1. AES-256-GCM from `ring`, random 96-bit nonces, a DEK used for encryption by one process only and at most 2^28 times**; N2. counter nonces; N3. AES-GCM-SIV or XChaCha20-Poly1305 from a new crate.
+
+Search on sealed fields (Owner decision 2): **S1. a small clear header and keyed tags (blind indexes)**; S2. only seq, time and id clear, every filter decrypts and scans; S3. everything a filter uses stays clear.
+
+## Decision Outcome
+
+H1, E1, K1, N1 and S1. Encryption is off by default: `[encryption]` absent means today's behaviour exactly.
+
+### 1. What is sealed and what stays clear
+
+The rule: **content and identities are sealed; structure, times, random ids, fixed codes and keyed digests stay clear.** Each clear field is there because something that runs without the key needs it: the chain, verification, pruning, retention by age, the triggers, or a lookup on the request path.
+
+**The audit record.** A sealed record is stored as an envelope in `record_json`: canonical JSON with a clear header and the ciphertext of the whole canonical record. **Every clear field is in the envelope, so every clear field is hashed.**
+
+```json
+{"agents":["t1:<hex>"],"at":"2026-12-09T10:00:00Z","chain_id":"<lease uuid>","ct":"<base64url>",
+ "decision":"deny","dek":"<dek id>","id":"<record uuid>","ix":"<index key id>","kind":"decision",
+ "leases":["<lease uuid>"],"nonce":"<base64url>","reason":"policy_deny",
+ "sealed":"attenuo-sealed-record-v1","server":"t1:<hex>","subject":"t1:<hex>",
+ "tenant":"acme","tool":"t1:<hex>"}
+```
+
+`tenant` is present exactly when a record of that chain carries it today (absent in the default chain), so the `tenant_audit` trigger's tenant check and the pending insert check read it from the envelope unchanged.
+
+| Field | Clear or sealed | Why |
+|---|---|---|
+| `seq`, `prev_hash`, `entry_hash` | clear (columns) | The chain. |
+| `id`, `at`, `tenant` | clear, hashed | Lookup by record id, retention by age, the `since`/`until` filters, the checkpoint's `at`, the triggers' checks. |
+| `kind`, `decision`, `reason` | clear, hashed | Fixed codes. The filters of `GET /admin/audit` and the lookup of admin records by kind and decision use them (section 6). They show how much was allowed and denied, and when (Owner decision 2). |
+| `chain_id`, `leases` | clear, hashed | Random lease UUIDs, clear in `leases` anyway; the run view and the lease tree read issuance records by chain (`crates/attenuo-audit/src/sqlite/log.rs` around line 2647). |
+| `subject`, `agents`, `server`, `tool` | **keyed tags**, hashed; the values sealed | Filters (section 6). `ix` names the index key the tags were made under. |
+| everything else (`chain_digest`, `chain_depth`, `arguments_digest`, `session_id`, `policy_ids`, `policy_source`, labels, approval, budget, usage, result, search, ceiling, credential kind, single-writer info, binding flags) | **sealed** | Content. `arguments_digest` in clear would let a reader test guesses at arguments. |
+
+The query columns of a sealed row hold copies of the header's tags (or `''` for a sealed-only field), so the existing indexes and SQL keep working. `entry_from_columns` checks the columns against the header without the key, and the record against the header with it.
+
+**The lease store and other tables.** A sealed column value is a small envelope (`attenuo-sealed-value-v1`, a DEK id, a nonce, the ciphertext) in the same column.
+
+| Table | Sealed | Clear, and why | Tagged |
+|---|---|---|---|
+| `approvals` | `arguments`, `untrusted_args`, `chain`, `labels`, `server`, `tool`, `approver_subject` | ids, `chain_id`, `lease`, `state`, times, `jkt`, `x5t_s256`: lookups, expiry, holder binding | `call_hash` (the identical-retry lookup, `approvals_call_idx`) |
+| `notice_outbox` | `body` | ids, kind, approval id, delivery times | |
+| `lease_subjects` | `subject`, `issuer` | `id` | `subject` (revoke by user, lease tree) |
+| `hop_limits` | `limits` | `lease` | |
+| `leases` | `revoke_reason` | ids, parent, times: enforcement on every call | |
+| `audit_pending` (Postgres) | `record_json` is the record's envelope | `record_id`, `slack`, `created_at`, `tenant` | |
+| `console_sessions` | `display`, `claims` | digests, role, times | `subject` (platform index key) |
+| `lease_sessions`, `lease_cnf`, `lease_resources`, `lease_bindings`, `run_labels`, `run_spans`, `run_span_counts`, `budget_*`, `user_windows*`, `used_credentials`, cluster tables | nothing | digests, HMACs, random ids, thumbprints, counters, configured names (capability patterns, resource URLs, upstream names) read on every call | |
+| `checkpoints`, `audit_anchors`, `chain_meta`, export cursors | nothing | hashes, signatures, positions | |
+
+**Rollback of a sealed cell.** The associated data of a value names its tenant, table, column and row key, so a value cannot be moved to another cell. It does not carry a version, so someone who can write the table can put back an older ciphertext of the same cell (an earlier `approver_subject`, `claims` or `limits`). That is a rollback of enforcement state, which the database writer can already do to any clear row (the database is inside the trust boundary for integrity, ADR-0037 section 8; attacker A11 with write access, section 9). A version in the associated data would not stop it either: the writer rolls back the version column with the value, and nothing outside the database holds the current version. The audit chain, which is hashed and signed, is where the evidence of each change lives.
+
+**Keys stored in the database** are in section 7.
+
+### 2. The chain: hash the envelope (H1)
+
+**Owner decision 1. Recommended: H1.**
+
+A sealed entry's hash is SHA-256 of the canonical JSON array `["attenuo-audit-entry-v3", seq, prev_hash, envelope]`: the version 2 framing with a new tag, over the envelope. Links, genesis hashes, checkpoints, anchors, `audit_head`, the single-writer latch and the export cursors work on `entry_hash` values and do not change. A verifier picks the construction from the stored JSON (an object with `sealed` is an envelope); the tag is inside the hash, so a row cannot verify under both. `audit_meta.entry_hash` keeps `attenuo-audit-entry-v2`, which now means "the default construction"; a new migration-only key, `entry_hash_sealed = attenuo-audit-entry-v3`, says the schema accepts envelopes, and open and takeover compare both keys for equality as they compare the first.
+
+| | H1: hash the envelope | H2: hash the plaintext | H3: salted commitment |
+|---|---|---|---|
+| Verify without the key | Links, hashes, checkpoints, anchors, the clear header | Links and signed heads only; no entry hash can be recomputed | As H1 |
+| After the key is destroyed | Same | Rows between checkpoints could be replaced by any hashes that link | As H1 |
+| Guess testing by whoever holds a row | None: the hash covers a random nonce and ciphertext | Yes (the reason `wire.rs` blinds hashes) | None while the salt is secret |
+| Postgres triggers | A v3 branch in both | Cannot check the hash at all | A v3 branch |
+| Re-encrypting a row later | Changes its hash, so sealed rows are never re-encrypted | Possible | Possible |
+
+H2 is what ADR-0037 left room for. It loses because the log would stop being checkable by anyone without the key, and an auditor is exactly that person after a shred. H3 adds a commitment scheme whose only gain is re-encryption, which K1 does not need.
+
+**The header is bound to the ciphertext.** The associated data of a record is the canonical JSON of `["attenuo-seal-record-v1", header]`, where the header is the envelope without `nonce` and `ct`. So no header field can be changed, and no ciphertext reused under another header, without the key. The seq is not in it: a pending record is sealed before it has one (section 3), and the hash chain fixes position.
+
+**The signer opens what it signs.** A runtime-role writer outside attenuo can append an envelope with any header and a ciphertext that does not open, or a copy of an earlier envelope (the `record_id` index is not unique), and the triggers, which have no key, accept it. So before the checkpoint signer signs a range of a sealed chain, it opens every sealed entry in the range with the tenant's keys, checks that the record matches the header (and tags recompute), that the DEK's commitment matches the chain (section 3), and that the record id appears once in the chain (an indexed lookup; the schema PR also makes `record_id` unique per chain). An entry that fails latches the signer as a changed row does today (ADR-0035 amendment, item 13). When the tenant's keys are unavailable, the signer does not sign that chain's sealed entries; the tail waits within the tamper bound, and the chain stops at the bound as it does when the issuer's signer is down.
+
+**What an auditor can prove without the key**, from the chain alone: the number of entries, their order, that none was added, removed, changed or reordered since the checkpoints and anchors that cover it were signed; the clear header of each entry (time, kind, decision, reason, tenant, chain and lease ids, and which entries share a tag); which DEK each entry names and that DEK's commitment (section 3); when encryption was turned on; which entries were pruned. And one statement about content: **every sealed entry covered by a signed checkpoint was opened by the server before it signed, and its record matched its header.** That is an attestation by the server, not something the auditor checks.
+
+**What they cannot prove without the key:** what the sealed part says; that an entry in the unsigned tail (past the newest checkpoint) holds a valid ciphertext or matches its header; anything about a sealed entry beyond the server's attestation. This is less than a clear chain gives: with v2 the auditor re-checks the content and its columns; with v3 they re-check the envelope and trust the signer for the rest. An auditor who needs the content checks it before the key is destroyed (`attenuo audit verify --open`, section 8).
+
+**Which entries may be clear.** A chain that has a sealed entry has no clear entry after it, with exactly two exceptions, each with a fixed schema that the verifier checks member by member:
+
+1. **Key records**: `kind = admin`, `server = attenuo`, `decision = allow`, `reason = admin_action`, a `tool` in the fixed list `encryption.enable`, `encryption.dek_created`, `encryption.rewrap`, `encryption.index_key_created`, `encryption.key_unreachable`, `encryption.key_restored`, `encryption.key_withdrawn`, `encryption.forget`, and only the members that tool's schema names (key ids, references, versions, commitments, node, epoch, counts, the subject `urn:attenuo:admin` or `urn:attenuo:admin:<name>`).
+2. **Header-only records** (section 4): the record's clear header fields, every content field at its empty value, and either `decision = deny` with `reason = encryption_key_unavailable`, or `kind = lease_revoke` with `tool = admin.lease.revoke`.
+
+This rule needs no stored "sealed from" position, so it survives a prune (the first draft kept that position in `audit_meta`, which the runtime role can write, and in the `encryption.enable` record, which a prune removes). Encryption cannot be turned off for a chain once it has a sealed entry.
+
+**The configuration decides, not the store.** With `[encryption]` present the server never writes a clear entry except the two kinds above. With `[encryption]` absent, a store that has a sealed entry or a row in `encryption_keys` refuses to start, naming the tenant. So a lost config section cannot downgrade the log silently.
+
+### 3. Key hierarchy (K1)
+
+```
+customer KMS        attenuo database                          attenuo memory
+KEK per tenant --wraps--> DEK rows and index key rows --unwrap--> key cache (zeroized)
+                          commitments --hashed into--> the tenant's audit chain
+```
+
+- **KEK**: the key encryption key, in the customer's KMS (Vault Transit first) or, for self-hosted encryption at rest, a local key file. attenuo never holds a KMS KEK. One per tenant; the default tenant and the platform use the top-level `[encryption]` key.
+- **DEK**: 32 random bytes from `ring::rand::SystemRandom`, wrapped by the KEK, stored in `encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, state, claimed_by, claimed_epoch, created_at, retired_at)`. Two keys are derived from it with HKDF-SHA256 (`ring::hkdf`, salt empty, info `attenuo-dek-aead-v1` and `attenuo-dek-commit-v1`, with the tenant and DEK id): the AEAD key, and a commitment key. No key is used for two purposes.
+- **Key commitment.** AES-GCM does not commit to its key: someone who chooses keys can make one ciphertext open to two plaintexts under two keys. `encryption_keys` is not hashed, so a key holder could swap a DEK row and claim another plaintext for a signed ciphertext. So each DEK's commitment, HMAC-SHA256 under the commitment key of `["attenuo-dek-commit-v1", tenant, dek_id]`, is written in the clear `encryption.dek_created` record of the tenant's chain before the first entry sealed with it. `--open`, the signer and every read check an unwrapped DEK against the commitment in the chain (cached once per DEK). To pass, a swapped key would need an HMAC preimage. The same value is stored in the DEK row so a wrong unwrap is found before the chain is read.
+- **One DEK per tenant per writer process**, made lazily, at the first seal of that tenant in that process; a process that seals nothing for a tenant makes no DEK and writes no record. A DEK is retired after 2^28 encryptions or `dek_max_age_seconds` (default 86400). The next DEK is made and wrapped at half use or half age.
+- **The invariant behind the use count.** A process never encrypts under a DEK it did not make or claim itself in this process life. A DEK read back from a row is an open-only key in the type system: it has no seal method. So the in-memory count is the DEK's whole count, and no nonce space is shared. Offline jobs (`seal-existing`) make their own DEK.
+- **Pre-claimed DEKs for restarts and takeovers.** A running node, while the KMS answers, keeps one spare DEK per tenant it serves: made, wrapped, committed with state `spare` and claimed by that node, and held unwrapped in its memory. On a Postgres takeover the standby uses its spare at once, with no KMS call; its row moves to `active` and its `dek_created` record is appended with the first sealed entry. A spare is used by the node that made it or by nobody (a restarted process cannot use it: the invariant above), and an unused spare is retired after `dek_max_age_seconds`.
+- **Bounding the records.** One `dek_created` record per DEK actually used, and a DEK is used only once something is sealed, so a crash loop adds at most one key record per sealed entry it manages to write. Spares are made at most once per `dek_max_age_seconds / 2` per node and tenant, whatever the restarts. The metric `encryption_deks_created_total` and a warning when one node makes more than 10 in an hour show a loop.
+- **The index key**: 32 random bytes per tenant per index epoch, wrapped by the KEK (`purpose = 'index'`), with a commitment in an `encryption.index_key_created` record. A new index key is made every `index_key_max_age_seconds` (default 30 days). Tags are made under the current index key and name it (`ix`); a filter computes the tag of its value under each index key whose epoch overlaps the time range asked for. Rotation limits how long two entries stay linkable by tag, and tags never have to be recomputed (they are hashed).
+- **No re-encryption of sealed rows.** Rotating a DEK changes only which key new rows use. Rotating the KEK re-wraps key rows only.
+- **KEK rotation.** Rotate in the KMS, then `attenuo store rewrap-keys [--tenant]` or `POST /admin/encryption/rewrap` re-wraps every key row under the newest KEK version (Vault Transit's rewrap never shows attenuo a plaintext key), appending `encryption.rewrap`. Only then may old KEK versions be disabled.
+
+**The cache.** Unwrapped keys live in `Zeroizing` buffers and in `ring` key objects.
+
+- A key is kept for `cache_seconds` (default 300) after its last successful KMS call, then unwrapped again. Each DEK in use costs one KMS call per `cache_seconds`, which the customer sees in their KMS log.
+- A key-level refusal (section 5) drops every cached key of that tenant at once.
+- When the KMS cannot be reached, or attenuo's own credential is refused, cached keys are kept up to `max_unavailable_seconds` (default 900) after the last successful call, then dropped. attenuo cannot tell an outage from a withdrawal it was not told about, so this is also the worst-case time from a withdrawal to the last read (Owner decision 3).
+- Both bounds are measured on a clock that keeps counting while the host is suspended (`CLOCK_BOOTTIME` on Linux, through `rustix`; `Instant` does not count suspend there), and a key is also dropped when the wall clock has moved more than the bound. A paused virtual machine is not covered: its memory holds the keys while it is paused, and a snapshot of it holds them for ever.
+- `ring`'s AES key objects hold the expanded key schedule and do not zeroize it on drop; attenuo zeroizes its own copies. Swap, hibernation images, core dumps and VM memory snapshots can hold keys; the guide says to run with encrypted or no swap, no hibernation and a core limit of zero, and the plan checks whether `rustix` can mark the process not dumpable without `unsafe`.
+
+### 4. Availability: what a KMS outage does
+
+Once a tenant's keys are dropped (the bound above, or a refusal):
+
+- **Writes that seal** are refused. Every decision of that tenant is denied, and **the denial is still recorded**: as a header-only record (section 2, exception 2) with the record id, time, kind, `decision = deny`, `reason = encryption_key_unavailable`, the chain id, lease ids and tenant, and nothing else. It carries no subject, agent, server or tool, not even as tags (the index key is gone too). The answer to the caller is the same as today's audit refusal, with `reason` `encryption_key_unavailable`. Token requests answer `503 encryption_key_unavailable`.
+- **Revocations** still take effect (they need only clear state). Their record is a header-only `lease_revoke` record with the lease ids and the operator's subject.
+- **Reads that need content** answer `503 encryption_key_unavailable`. `GET /admin/audit` lists entries with their clear header and `"content": "key_unavailable"`. `attenuo audit verify` without `--open` is unaffected.
+- **Checkpoints** of sealed entries wait (section 2), so a long outage stops that tenant's chain at the tamper bound, as with a signer outage. Header-only and key records do not need opening and are signed.
+- Other tenants are not affected.
+
+**Restarts and takeovers during an outage.** A Postgres standby that takes over writes with its spare DEK (section 3), within its own `max_unavailable_seconds` from its last KMS call. A process that starts while the KMS is unreachable has no keys. For a tenant other than the default, the tenant loads in a degraded state: its routes answer as above. For the default tenant the server also starts degraded rather than refusing to start: `/readyz` is not ready, decisions are denied with header-only records, revocation works, and the keys are fetched as soon as the KMS answers. This applies only to "unreachable" and to a refused credential. A key-level refusal, a wrong key (a commitment that does not match) or a misconfiguration stops the start for the default tenant, as before.
+
+**Withdrawal is recoverable unless the key is destroyed.** When access comes back (the customer restores a policy or re-enables the key), the next KMS call succeeds and the tenant resumes; `encryption.key_restored` is appended. Only destroying the key in the KMS, or a platform shred (section 7), is final.
+
+### 5. The AEAD and the KMS interface
+
+**AEAD (N1).** AES-256-GCM from `ring::aead`, 96-bit nonce, 128-bit tag, key from HKDF (section 3).
+
+- **Nonces**: 96 random bits per encryption. At 2^28 encryptions per DEK the chance that two nonces collide is about 2^-41, far below NIST's 2^-32 target. Each DEK encrypts in one process only (section 3), so HA pairs, restarts and takeovers share no nonce space and no counter is kept in the database.
+- **Associated data**, canonical JSON: a record, `["attenuo-seal-record-v1", header]` (section 2); a column value, `["attenuo-seal-value-v1", tenant, table, column, primary key values..., dek_id]`; a wrapped key (file backend), `["attenuo-dek-wrap-v1", tenant, dek_id, purpose]`.
+- **No trial decryption.** Every envelope names its DEK, and a DEK is checked against its commitment before use, so attenuo never tries several keys on one ciphertext.
+- **Why not N2 (counter nonces):** one bug that resumes a DEK repeats nonces, and a repeated GCM nonce leaks the authentication key. **Why not N3:** `ring` has neither; a RustCrypto crate would fit `deny.toml`'s licences but adds a second AES implementation to review, for a margin N1 has by capping DEK use.
+
+**KMS interface.** One trait, in a new crate `attenuo-kms` that the server and the CLI share (Owner decision 5):
+
+```rust
+pub trait KeyWrapper: Send + Sync {
+    fn backend(&self) -> &'static str;               // "file", "vault"; later "aws-kms", "gcp-kms"
+    fn key_ref(&self) -> &str;                       // printable, no secret
+    fn wrap(&self, key: &[u8; 32], ctx: &WrapContext, deadline: Instant) -> Result<Wrapped, WrapError>;
+    fn unwrap(&self, w: &Wrapped, ctx: &WrapContext, deadline: Instant)
+        -> Result<Zeroizing<[u8; 32]>, WrapError>;
+    fn rewrap(&self, w: &Wrapped, ctx: &WrapContext, deadline: Instant) -> Result<Wrapped, WrapError>;
+}
+```
+
+`WrapError` kinds come in three classes, and only one withdraws keys:
+
+- **service** (`unavailable`, `timeout`, `bad_response`): the KMS could not be used. Keep cached keys within the bound.
+- **credential** (`credential_refused`): attenuo's own identity at the KMS was refused (an expired or revoked Vault token). This hits every tenant that uses that credential, so it is treated like an outage, not a withdrawal: keys kept within the bound, a loud error, `/readyz` degraded. Otherwise one expired shared token would shred every tenant's cache at once.
+- **key** (`key_denied`, `key_not_found`, `key_disabled`): the credential works but this tenant's key is refused, gone or disabled. Drop that tenant's keys now.
+
+A backend must tell the classes apart. For Vault, where a policy refusal, a missing key and a dead token may all answer `403` (ADR-0035 fact 7), the backend asks `auth/token/lookup-self` after a `403`: a token that does not look up is `credential_refused`; a token that does is `key_denied`.
+
+**Backends.**
+
+1. **`file`**: 32 random bytes in base64, mode `0600`, owned by the server's user; wrapping with AES-256-GCM in process. The key is in memory for the process's life. The start refuses a key file in the database's directory. Shredding is deleting the file and every copy.
+2. **`vault`**: Vault Transit with an `aes256-gcm96` key, through `encrypt`, `decrypt` and `rewrap`. The connection settings and rules are those of `[issuer.vault]` (ADR-0035). The client moves from `vault_signer.rs` into `attenuo-kms` so the signer and the wrapper share it.
+3. **Later: `aws-kms` and `gcp-kms`.** ADR-0041 (a cloud KMS signer, written in parallel) adds the cloud clients to `attenuo-kms`; the wrappers reuse them. Config sections follow the Vault pattern (`[encryption.aws_kms]`) with the same names for the shared connection settings; if ADR-0041 introduces named connections, `[encryption]` takes `connection = "<name>"`.
+
+**Config.**
+
+```toml
+[encryption]                     # the default tenant and the platform
+backend = "vault"                # "file" or "vault"
+cache_seconds = 300
+max_unavailable_seconds = 900
+dek_max_age_seconds = 86400
+index_key_max_age_seconds = 2592000
+# key_path = "/etc/attenuo/kek/kek.b64"     # backend = "file"
+
+[encryption.vault]
+address = "https://vault.internal.example:8200"
+mount = "transit"
+key = "attenuo-kek"
+token_path = "/vault/secrets/token"
+ca_pem_path = "/etc/attenuo/vault-ca.pem"
+
+[tenancy.encryption]             # every other tenant; platform config only
+backend = "vault"
+key_prefix = "kek-"              # Transit key "kek-<tenant>"
+# [tenancy.encryption.tenants.acme]
+# namespace = "acme"
+# key = "attenuo"
+```
+
+A `tenant.toml` cannot set or name its key (ADR-0039 section 2). With tenancy on, every tenant is encrypted or none is.
+
+**Start-up checks**, per tenant: the KMS key's type (`aes256-gcm96`) and that it is not exportable; unwrap the newest DEK and index key and check them against their commitments in the chain; wrap and unwrap a fresh key. A failure names the tenant, backend, key reference and kind, never a token or key, and leads to the degraded start of section 4 or a refusal.
+
+**What is logged and audited.**
+
+| Event | Server log | Metric | Audit record (clear key record) | KMS log |
+|---|---|---|---|---|
+| DEK made or spare claimed | info | `encryption_deks_created_total` | `encryption.dek_created` (dek id, commitment, KEK ref and version, node, epoch) | one wrap |
+| Key unwrapped | debug | `encryption_kms_requests_total{backend,op,result}`, duration | none | one decrypt |
+| KMS unreachable or credential refused | warn at start and end | `encryption_kms_failing{tenant}`, `encryption_keys_cached{tenant}` | `encryption.key_unreachable` when the bound is reached, `encryption.key_restored` after | |
+| Key-level refusal | error | same | `encryption.key_withdrawn` | the refused call |
+| Rewrap, index key, forget, enable | info or warn | | `encryption.rewrap`, `encryption.index_key_created`, `encryption.forget`, `encryption.enable` | |
+
+### 6. Search and indexes
+
+Keyed tags: `HMAC-SHA256(index key, ["attenuo-tag-v1", field, value])`, the first 32 hex characters, prefixed `t1:`. They are in the hashed header and copied into the column each filter reads, so the SQL does not change. `matches` in Rust stays the authoritative check once the record is open (`crates/attenuo-audit/src/query.rs` lines 50 to 80).
+
+| Query | Where | Field | With encryption | Leak |
+|---|---|---|---|---|
+| `?subject=`, `?agent=`, `?server=`, `?tool=` | `entries_matching` (`sqlite/log.rs` around line 2484), `by_subject` | tagged fields | tag under each index key of the range | equality within one index epoch |
+| `?lease=`, `?chain_id=`, `?kind=`, `?decision=`, `?reason=`, `since`, `until` | equality, time | clear | clear | ids, counts and times |
+| admin record by kind, tool, decision (`first_entry_after`) | `sqlite/log.rs` around line 2627 | `tool` | tag | as above |
+| issuance records of a run | by `chain_id`, `kind` | | clear | |
+| identical-retry approval | `approvals_call_idx` | `call_hash` | tag | equality within a run |
+| revoke by user, lease tree by user | `lease_subjects (subject)` | `subject` | tag | equality |
+| console sessions of a subject | `console_sessions (issuer, subject)` | `subject` | tag (platform key) | equality |
+
+S2 (decrypt and scan) stays the fallback for fields with no tag; it does not scale to a month of a busy log. S3 leaks exactly what BYOK customers ask to hide.
+
+**Tags can be reversed by joining.** A tag says nothing alone, but an opened copy of the same entry, kept elsewhere, names it: an OpenTelemetry span or a log line with the same `chain_id` and time, or an `opened` SIEM line with the same record id, tells whoever holds both which server or tool a tag stands for, and then every entry with that tag in the same index epoch. This works after a shred too. Keeping spans, logs and SIEM copies is the operator's choice; the guide says that each of them undoes part of the shred for whoever holds it.
+
+### 7. Crypto-shredding
+
+**What "destroyed" means.** A tenant's data is shredded when no copy of its KEK can be used and no unwrapped key exists anywhere. Any one of these starts it:
+
+1. the customer destroys the KEK in the KMS (Vault: allow deletion and delete, or trim every version; a cloud KMS: schedule deletion, final after its waiting period);
+2. the customer withdraws attenuo's access to the key or disables it (recoverable, section 4);
+3. the platform runs `attenuo tenant shred <tenant>` or `POST /admin/tenants/{tenant}/shred` (platform admin, step-up): forget the tenant's keys on every node, delete its `encryption_keys` rows, and disable the tenant. This also defeats a KEK later restored from a KMS backup, for this database but not for older database backups.
+
+attenuo learns of 1 and 2 at its next KMS call, at most `cache_seconds` later, or `max_unavailable_seconds` while the KMS is unreachable. `POST /admin/tenants/{tenant}/encryption/forget` drops keys at once: on the node that answers, and on every other node at its next cache check through a marker row.
+
+**Complete shredding needs the KMS side.** A KMS keeps backups and snapshots (Vault storage snapshots hold Transit keys). Destroying a key is final only when those are gone; that is the customer's or KMS operator's job.
+
+**Losing a key by accident is the same event as shredding.** There is no recovery inside attenuo: no escrow, no second wrap. The runbook (plan PR 7) says what to keep: the KMS's own backups, an optional second KEK the customer holds and wraps the same DEKs under (a customer choice, off by default, since it is a second key to destroy), and what is lost for good without them.
+
+**What remains readable after a shred**, by anyone holding the database or a backup: the clear header of every entry (times, kinds, decisions, reasons, tenant, chain and lease ids, tags as equality labels within an index epoch), lease and approval structure, expiry times, counters, HMACs, configured names in the lease tables, the KEK reference, DEK ids and commitments, and every row written before encryption was enabled.
+
+**What shredding does not reach**, stated plainly:
+
+- **Copies exported in the clear**: `opened` SIEM lines, `attenuo audit export --open`, approval and lease notices sent to webhooks, OpenTelemetry spans, server log lines. A sink can be set to `content = "sealed"` (the envelope, with the v3 hashes) or `"both"`; the default stays `"opened"` (Owner decision 4). These copies also allow the tag joins of section 6.
+- **Clear history** from before encryption was enabled. It stays clear in the database, in its prune archives and in backups. attenuo does not seal it (the first draft proposed sealed archives of clear history; they could not be verified without the key, and automatic prune needs archives it can make again byte for byte, which fresh nonces prevent). The way to remove it is to prune it and destroy those archives.
+- **Old copies inside the database files.** SQLite keeps freed pages and the WAL; Postgres keeps dead row versions until `VACUUM`, WAL segments and base backups. With encryption on, SQLite runs with `secure_delete = ON`, and `attenuo audit backup` writes the copy with `VACUUM INTO`, which leaves free pages out, instead of the page-copy API. Rows sealed late by `seal-existing` were clear before: their old versions may survive in WAL archives and older backups.
+- **Platform HMAC keys.** `budget_meta`'s keys were made by SQL in clear and are in every backup and possibly in free pages; wrapping them later does not reach those copies. Per-user window digests survive a tenant shred, and whoever has `user_key` can test a guessed subject against them for that tenant (the tenant is in the digest's input, so they do not link one subject across tenants). A tenant created with encryption on gets its own HMAC keys, made in process and wrapped by its KEK, so its windows, spans and budget values are shredded with it. An existing tenant that turns encryption on keeps the platform keys, since new keys would restart its per-user windows and give every user a fresh allowance.
+- **Sink blind keys.** A sink created after encryption is enabled stores its blind key wrapped by its tenant's KEK (a new column; the clear column becomes optional). An existing sink keeps its clear key: the key cannot change (a trigger refuses it, so that blinded hashes stay linkable for the receiver).
+- **Process memory, swap, hibernation images and VM snapshots** (section 3).
+- **Checkpoints and anchors** sent to `[audit.sink]`: no content.
+- **Backups** taken while encryption was on hold ciphertext and wrapped keys: shredded with the KEK.
+
+**Reading after a shred.** Content routes answer `410 encryption_key_withdrawn`; the audit list shows the clear header with `"content": "key_withdrawn"`; `audit verify` without `--open` passes. A shredded tenant is disabled. The unsigned tail of its chain at the time of the shred stays unsigned (the signer cannot open it), bounded by the tamper bound.
+
+### 8. Migration, schema, reading and cost
+
+**Schema.** All the DDL in one migration (the next free number when the work lands; main is at 17), after the multi-tenancy plan's own schema work, on SQLite and Postgres:
+
+- `encryption_keys` and `encryption_state (tenant, values_sealed_at)`, row-level security on Postgres; grants: the runtime role inserts key rows and updates only `state`, `claimed_*` and `retired_at`; deleting is a `SECURITY DEFINER` function used only by a platform shred;
+- a forget marker table (tenant, generation);
+- `record_id` unique per chain (`audit`, `tenant_audit`; an expression index on SQLite);
+- the v3 branch in both chain trigger functions and the envelope reading in the pending insert check; the pending delete guard unchanged (the same envelope moves into the chain);
+- `audit_meta.entry_hash_sealed`, migration-only, in the guard's list;
+- `blind_key` made optional with a `blind_key_wrapped` column (exactly one set) on both cursor tables, and the guards changed to keep either immutable;
+- the record format gate (`min_reader_version`, ADR-0037 section 9) is raised by `attenuo store enable-encryption`, which runs as the schema owner, so an older binary refuses the store; SQLite's schema version does that there.
+
+**Turning it on.** `attenuo store enable-encryption [--tenant]`, offline on SQLite and with the leader stopped on Postgres, run as the schema owner: checks the KMS, makes the first index key, appends `encryption.enable` and `encryption.index_key_created`, wraps the platform HMAC keys (on enabling the default tenant), and raises the gate. Rows after it are sealed; rows before it stay clear and keep verifying as v2. `attenuo store seal-existing` (online, batched, resumable) then seals the clear values of the lease-store and console tables and sets `values_sealed_at`; after that a clear value in a sealed column is refused on read.
+
+**Downgrade.** One-way for the audit chain. `attenuo audit export --open` makes a plaintext copy for anyone who has to leave.
+
+**Exports and archives.** `attenuo audit export` and prune archives write envelopes as stored (reproducible: no new nonce), so automatic prune keeps working. Key rows are exported apart as a key bundle (`attenuo encryption export-keys`: the wrapped DEK and index key rows with their commitments, no plaintext key). **An auditor without the server's config** opens an export with `attenuo audit verify --open --keys <bundle>`, using a KMS identity the customer gives them; the commitments are checked against the export's own `dek_created` records.
+
+**Import.** `attenuo store import` and `attenuo tenant import` copy envelopes and key rows as stored, verify the source chain without the key, and check that the target's KEK unwraps every copied key and that each matches its commitment before they commit.
+
+**Cost to measure** (plan PR 14): an append with one seal, four tag HMACs and the envelope; the signer opening every entry it signs; row size (about a third more for base64, plus about 200 bytes of header and tags); `GET /admin/audit` with opening; **long reads over many DEKs** (a year of history with one DEK per process per day is several hundred DEKs, each one KMS unwrap at first use: the cache holds at most `max_cached_keys`, default 1024, unwraps run in parallel up to 8, and a read that needs more than `max_unwraps_per_request`, default 64, answers what it opened and a cursor); start-up with many tenants; the capacity benchmark with and without encryption.
+
+### 9. Threat model
+
+New attacker capabilities, after A9 and A10 of ADR-0039, added to the [threat model](../spec/threat-model.md#attacker-capabilities) when the first sealing PR lands:
+
+- **A11. A database credential holder**: the runtime login, a read replica, a SQL injection, a DBA.
+- **A12. A backup or disk thief**: a database backup, volume snapshot, WAL archive, prune archive or disk, offline.
+- **A13. The host operator**: root on the attenuo host, its memory, files and environment.
+- **A14. The KMS operator**: the customer's KMS, or the platform's Vault.
+
+| | Covered | Not covered |
+|---|---|---|
+| A11 | Sealed content after enabling; tags not reversible without the index key; appended garbage or replayed envelopes stop the signer (section 2) | Clear headers and tag equality; clear history; rollback of a sealed cell (section 1); enforcement-state integrity; appended entries in the unsigned tail until the signer reaches them |
+| A12 | Everything sealed, if the KEK is not in the same backup; after a shred, for good | Clear history, platform HMAC keys, freed pages and WAL of late-sealed rows, backups from before enabling |
+| A13 | Nothing while the server runs; every unwrap is in the KMS log, a withdrawal ends their access within the bound, and they never hold a KMS KEK | Whatever they copied, including memory snapshots |
+| A14 | Alone, nothing to read; a KMS that answers with another key fails the commitments | With the database too, everything; destroying the key is a denial of service by design |
+
+**For a hosted service**, say it plainly: BYOK gives the customer a kill switch, a log of every use of their key, and protection of everything at rest. It does not hide the data from the running service (A13).
+
+## Consequences
+
+- Good, because databases, backups, replicas and archives hold ciphertext, and one tenant's key can be destroyed alone.
+- Good, because the chain verifies without the key, and every checkpointed sealed entry carries the server's check of its content.
+- Good, because only `ring`'s AES-256-GCM, HKDF, HMAC and random source are used, and the KMS only wraps keys.
+- Good, because encryption at rest with a key file comes first and is useful alone.
+- Bad, because keyless verification proves less than it does for a clear chain (section 2), and some metadata stays clear by design.
+- Bad, because copies exported in clear, spans and logs are not recalled, and clear history stays clear.
+- Bad, because the KMS joins the availability path: past the bound, a tenant's decisions are denied (and recorded as header-only denials).
+- Neutral, because an entry hash v3 and an envelope format must be added to `attenuo audit verify`, both SDK verifiers and both Postgres chain triggers.
+
+### Confirmation
+
+Published test vectors for the envelope, the associated data, the tags, the commitment and the v3 hash, used by the Rust, Python and TypeScript verifiers; a property test that Rust and both Postgres triggers agree; the conformance suite with encryption on; a golden clear log byte for byte after every PR; a sealed log that verifies with no key and after its key file is deleted; a signer that refuses an appended envelope that does not open, a duplicate record id and a swapped DEK row; cross-tenant cases; tests against the fake Vault for every error class and both cache bounds with an injected clock; the plan's mutations, each caught by a named test.
+
+## Pros and Cons of the Options
+
+- **H1** verifies without the key, no guess testing, content attested by the signer; sealed rows never re-encrypted. **H2** no new format; unverifiable without the key, open to guess testing. **H3** allows re-encryption; a commitment scheme for a gain K1 does not need.
+- **E1** per tenant, shreddable alone, verifiable; changes every store write path. **E2** no code; one key for everything, no per-tenant shredding; still recommended under E1 as defence in depth. **E3** nothing protects the live database or replicas.
+- **K1** one KMS call per key per cache period. **K2** a KMS round trip per value. **K3** the KEK in memory: no kill switch, no KMS log.
+- **N1** robust to restarts and HA, with a use cap. **N2** one resumption bug repeats nonces. **N3** a new crypto crate.
+- **S1** filters work, equality leaks within an epoch. **S2** no leak, scans that do not scale. **S3** names stay clear.
+
+## More Information
+
+Related: [ADR-0015](0015-audit-retention.md), [ADR-0030](0030-upstream-credentials.md), [ADR-0035](0035-external-signer.md), [ADR-0036](0036-audit-export-to-siem.md), [ADR-0037](0037-postgres-and-high-availability.md), [ADR-0038](0038-single-writer-latch.md), [ADR-0039](0039-multi-tenancy-and-console-sso.md), [customer-held keys plan](../design/byok-plan.md), [backup and restore](../guides/backup-restore.md), [threat model](../spec/threat-model.md). ADR-0041 (cloud KMS signer) shares `attenuo-kms` (section 5).
+
+### Changes after review (2026-12-09)
+
+1. Every clear field (tenant, lease ids, tags) is in the hashed envelope; the tenant trigger reads `tenant` from it.
+2. HKDF splits each DEK into an AEAD key and a commitment key; commitments are in the hashed `dek_created` records and checked on every open.
+3. The whole header is associated data; the signer opens what it signs and refuses duplicate record ids; what keyless verification proves is restated.
+4. No stored "sealed from" position: no clear entry after a sealed one, with two exceptions of fixed schema; the configuration decides; encryption cannot be turned off for a chain.
+5. Denials during an outage are recorded as header-only records; credential refusals are not withdrawals; spare DEKs for takeovers; degraded start; key records bounded.
+6. Sealed archives of clear history dropped; exports and archives stay reproducible; keys travel as a separate bundle.
+7. Shredding gaps stated: tag joins, platform HMAC keys, backups' free pages (`VACUUM INTO`), swap and snapshots, suspend-aware clocks; index keys rotate by epoch; new tenants get their own HMAC keys.
+8. The one-process invariant behind the nonce count is stated and enforced by an open-only key type.
+9. Rollback of a sealed cell is stated as a limit, with why a version would not help.
+10. Code references corrected; one schema migration.
+
+### 10. Out of scope
+
+- Encrypting configuration, policy or key files (the issuer key has ADR-0035).
+- Search beyond equality tags.
+- Hiding access patterns, counts or timing from the database.
+- Protecting data from the running service (A13).
+- Sealing clear history.
+- Per-user keys inside a tenant.
+
+### 11. Owner decisions
+
+1. **What the chain hashes.** Recommended: **H1** (section 2). It revises ADR-0037's "the hash covers the canonical plaintext" for sealed chains, and keyless verification then proves less about content (the signer's attestation stands in).
+2. **The clear set.** Recommended: `kind`, `decision`, `reason`, `at`, `chain_id`, `leases` clear; subject, agents, server and tool tagged. The stricter choice seals `decision` and `reason` too and filters them by scanning.
+3. **The cache bounds.** Recommended: `cache_seconds = 300`, `max_unavailable_seconds = 900`, configurable from 30 seconds to one hour.
+4. **What SIEM sinks get.** Recommended: `content = "opened"` by default, a start-up warning per such sink, `"sealed"` and `"both"` available.
+5. **Where KMS clients live.** Recommended: a new crate `attenuo-kms` (amending ADR-0004), so the CLI can open sealed data offline.
+
+### Facts used from memory, not verified
+
+1. Vault Transit `aes256-gcm96` keys support `encrypt`, `decrypt` and `rewrap` on `<mount>/<op>/<key>`, ciphertext `vault:v<n>:<base64>`; whether they take `associated_data` is not known and the design does not depend on it.
+2. Vault answers `403` for a dead token, a policy refusal and a missing key alike; `auth/token/lookup-self` fails for a dead token. A Transit key is deleted only after `deletion_allowed`; Vault snapshots hold Transit keys.
+3. AWS KMS `Encrypt`/`Decrypt`/`ReEncrypt` bind an encryption context; `ScheduleKeyDeletion` waits 7 to 30 days. Google Cloud KMS binds `additionalAuthenticatedData` and schedules version destruction.
+4. `ring` 0.17's `aead::LessSafeKey` does not zeroize its key schedule; `ring::hkdf` implements RFC 5869.
+5. With random 96-bit nonces, n encryptions collide with probability about n^2 / 2^97.
+6. On Linux, Rust's `Instant` uses `CLOCK_MONOTONIC`, which stops during suspend; `CLOCK_BOOTTIME` does not; `rustix` exposes it.
+7. SQLite's `secure_delete` overwrites freed content in the main file but not in a WAL already written; `VACUUM INTO` writes a copy without free pages. Postgres keeps dead tuples until `VACUUM`.
