@@ -132,8 +132,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
 /// under its keys when the lease's connection is opened again, rather than keep the node from
-/// renewing or taking over (`FullCheck::hold_at_reconnect`): the hold runs on a task of its
-/// own (`crate::tenancy::hold_tenants`), since the check runs on the lease's thread.
+/// renewing for good (`FullCheck::hold_at_reconnect`): the hold runs on a task of its own
+/// (`crate::tenancy::hold_tenants`), since the check runs on the lease's thread, and the check
+/// passes at a later run, once the hold has taken the keys.
 fn install_reconnect_hold(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
@@ -147,14 +148,13 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
         let weak = Arc::downgrade(state);
         check.hold_at_reconnect(Box::new(move |held| {
             let Some(state) = weak.upgrade() else {
-                return false;
+                return;
             };
             runtime.spawn(async move {
                 state
                     .blocking(move |s| crate::tenancy::hold_tenants(s, held))
                     .await;
             });
-            true
         }));
     }
     #[cfg(not(feature = "postgres"))]

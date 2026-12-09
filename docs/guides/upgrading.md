@@ -162,6 +162,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - Each tenant's notifiers and export sinks: a store you implement implements `NoticeOutboxIn` (each method takes the tenant first; `NoticeOutbox` is then implemented for it, as the default tenant's) in place of `NoticeOutbox` for `ServerStore` and `TenantServerStore`, and `AuditChainsIn::chain_export_cursors` (required); `BackgroundJob` has the variants `Notify` and `Export` (add the arms to a `match` without a wildcard); `TenantState::audit_export`, `approval_notifier` and `lease_notifier` hold an `Arc`; `NotifySection::secret_path` and `TransportParts::egress` are new fields (set them to `None`); `Prepared::start` takes the log as an `Arc<dyn TenantAuditStore>`.
 - `SingleWriterInfo::chain` (`Option<String>`, set it to `None` for the default chain).
 - `attenuo_server::tenancy::keys::KeyLoadError::Unjudged` (add the arm to a `match` without a wildcard; its code is `tenant_chain_unjudged`).
+- `attenuo_server::tenancy::key_reload::TenantKeysReloadBody::allow_hold_unjudged` (`bool`, set it to `false`, or keep `..Default::default()`).
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

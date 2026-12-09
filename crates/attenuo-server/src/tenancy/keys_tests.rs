@@ -545,6 +545,7 @@ async fn a_tenant_keys_reload_refuses_what_the_default_one_refuses() {
         TenantKeysReloadBody {
             allow_drop_current: true,
             allow_drop_audit_key: true,
+            ..Default::default()
         },
     )
     .await
@@ -583,6 +584,7 @@ async fn a_tenant_keys_reload_with_a_drop_flag_needs_its_record() {
         TenantKeysReloadBody {
             allow_drop_current: true,
             allow_drop_audit_key: true,
+            ..Default::default()
         },
     )
     .await
@@ -1397,6 +1399,51 @@ async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key()
     assert_eq!(audit.chain_signer_kid(&ta), Some(alpha));
 }
 
+/// A reconnect's hold clears the chain key of every tenant it holds, one whose keyring entry
+/// already had no keys included: a chain left with a signer and a trust its tenant's keys no
+/// longer back would be judged under them again at the check's next run, and would sign.
+/// A held tenant with keys loses them; a tenant not held keeps its own.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnects_hold_clears_the_chain_key_of_a_tenant_with_no_keys_too() {
+    let f = Fixture::new(&["alpha", "beta", "gamma"]);
+    let state = f.state();
+    let [ta, tb, tg] = ["alpha", "beta", "gamma"].map(|t| TenantId::parse(t).unwrap());
+    let gamma = keys_of(&state, "gamma").issuer.key_id();
+    // alpha's entry loses its keys while its chain keeps its signer and trust.
+    let mut next = (*state.tenants().keyring()).clone();
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    next.insert(
+        "alpha".to_owned(),
+        Arc::new(entry.replaced(
+            entry.issuer_url().to_owned(),
+            Err(crate::tenancy::keys::KeyLoadError::Unjudged("held".into())),
+        )),
+    );
+    state
+        .tenants()
+        .replace_keyring(&crate::cluster::Changing::for_tests(), Arc::new(next));
+    assert!(state.unscoped_audit().chain_signer_kid(&ta).is_some());
+
+    let held = [ta.clone(), tb.clone()]
+        .into_iter()
+        .map(|t| (t, "a checkpoint that does not verify".to_owned()))
+        .collect();
+    let s = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || crate::tenancy::hold_tenants(&s, held))
+        .await
+        .unwrap();
+    let audit = state.unscoped_audit();
+    for t in [&ta, &tb] {
+        assert_eq!(audit.chain_signer_kid(t), None, "{t}");
+        assert_eq!(audit.chain_trust(t).kids().count(), 0, "{t}");
+    }
+    let err = state.tenants().tenant_keys("beta").unwrap();
+    assert_eq!(err.keys().unwrap_err().code(), "tenant_chain_unjudged");
+    assert_eq!(keys_of(&state, "gamma").issuer.key_id(), gamma);
+    assert_eq!(audit.chain_signer_kid(&tg), Some(gamma));
+}
+
 /// All of one reading of tenants' keys is bounded too ([`crate::tenancy::key_reload::KEY_READS_TOTAL`]):
 /// a read still running at the bound, even inside its own deadline, fails its tenant closed,
 /// logged and counted, and the takeover's re-read ends with the others in force.
@@ -1897,6 +1944,41 @@ fn acme_and_a_keyless_zeta() -> (Fixture, Arc<AppState>, Issuer) {
         .tenant_keys("zeta")
         .is_some_and(|e| e.keys().is_err()));
     (f, state, ka)
+}
+
+/// A tenant's keys reload refused for a `kid` it lists that another tenant signs with names
+/// that `kid`, not one of its keys a keyless tenant lists: acme signs ky and lists kz; beta,
+/// with no keys, lists ky; zeta signs kz. The answer names kz.
+#[tokio::test]
+async fn a_keys_reload_refused_for_a_contested_kid_names_that_kid() {
+    let f = Fixture::new(&[]);
+    same_tenants(&f, &["acme", "beta", "zeta"]);
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let [ka, ky, kz] = [(); 3].map(|()| Issuer::generate(platform.clone()));
+    for (t, k) in [("acme", &ka), ("zeta", &kz)] {
+        std::fs::create_dir_all(f.key_dir(t)).unwrap();
+        std::fs::write(f.key_dir(t).join(SIGNING_FILE), k.private_key_pem()).unwrap();
+    }
+    std::fs::create_dir_all(f.key_dir("beta")).unwrap();
+    std::fs::write(f.key_dir("beta").join(SIGNING_FILE), b"not a key").unwrap();
+    let state = f.state();
+    assert!(state
+        .tenants()
+        .tenant_keys("beta")
+        .is_some_and(|e| e.keys().is_err()));
+    std::fs::remove_file(f.key_dir("beta").join(SIGNING_FILE)).unwrap();
+    plant(&f, "beta", "y.pem", &ky);
+    rotate_to(&f, "acme", &ky);
+    plant(&f, "acme", "z.pem", &kz);
+    let e = reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_key_shared", "{e:?}");
+    let text = format!("{e:?}");
+    assert!(text.contains(&format!("`{}`", kz.key_id())), "{text}");
+    assert!(!text.contains(&ky.key_id()), "{text}");
+    assert_eq!(keys_of(&state, "acme").issuer.key_id(), ka.key_id());
+    assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kz.key_id());
 }
 
 /// A tenant's keys reload claims for a keyless tenant what a tenants reload would read: zeta

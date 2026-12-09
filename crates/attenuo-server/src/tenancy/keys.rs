@@ -714,13 +714,21 @@ impl Claim {
 /// Only the platform writes keys, so a shared `kid` is the platform's mistake; see the module
 /// docs for what each mistake costs.
 pub(crate) fn contest(claims: &[Claim]) -> BTreeMap<String, KeyLoadError> {
+    contest_kids(claims)
+        .into_iter()
+        .map(|(name, (_, e))| (name, e))
+        .collect()
+}
+
+/// [`contest`], with the `kid` each refused tenant is refused for (its first in `kid` order).
+pub(crate) fn contest_kids(claims: &[Claim]) -> BTreeMap<String, (String, KeyLoadError)> {
     let mut by_kid: BTreeMap<&str, Vec<&Claim>> = BTreeMap::new();
     for c in claims {
         for kid in &c.kids {
             by_kid.entry(kid.as_str()).or_default().push(c);
         }
     }
-    let mut refused: BTreeMap<String, KeyLoadError> = BTreeMap::new();
+    let mut refused: BTreeMap<String, (String, KeyLoadError)> = BTreeMap::new();
     for (kid, claimants) in by_kid {
         if claimants.len() < 2 {
             continue;
@@ -753,10 +761,14 @@ pub(crate) fn contest(claims: &[Claim]) -> BTreeMap<String, KeyLoadError> {
                 ),
             };
             refused.entry(c.name.clone()).or_insert_with(|| {
-                KeyLoadError::Shared(format!(
-                    "tenant `{}`: {why}; a tenant signs and verifies with keys of its own only",
-                    c.name
-                ))
+                (
+                    kid.to_owned(),
+                    KeyLoadError::Shared(format!(
+                        "tenant `{}`: {why}; a tenant signs and verifies with keys of its own \
+                         only",
+                        c.name
+                    )),
+                )
             });
         }
     }

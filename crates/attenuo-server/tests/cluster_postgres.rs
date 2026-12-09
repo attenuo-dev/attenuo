@@ -6794,6 +6794,50 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             "required {required}"
         );
     }
+    // At a reconnect the run starts the hold and still fails, every run, until the hold has
+    // taken acme's keys: a hold that does nothing leaves the check owed and the node renewing
+    // nothing (the lease's gate turns the failure into no renewal).
+    for required in [true, false] {
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("acme".to_owned()), signed_for("beta", 3))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![acme.clone()];
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let outs = tokio::task::spawn_blocking(move || {
+            let check = FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                SharedFacts::default(),
+                registered,
+            )
+            .holding(true);
+            check.hold_at_reconnect(Box::new(move |held| {
+                assert_eq!(
+                    held.keys().map(TenantId::as_str).collect::<Vec<_>>(),
+                    ["acme"]
+                );
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+            [check.run(When::Reconnect), check.run(When::Reconnect)]
+        })
+        .await
+        .unwrap();
+        for out in outs {
+            let Err(RollbackVerdict::Unavailable(why)) = &out else {
+                panic!("required {required}: {out:?}");
+            };
+            assert!(why.contains("tenant `acme`"), "{why}");
+            assert!(why.contains("held with no keys"), "{why}");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
     // A checkpoint of acme's chain signed by the platform's key, which the node trusts for
     // the default chain, is no reference for acme either (plan PR 7).
     for required in [true, false] {

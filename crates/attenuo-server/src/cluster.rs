@@ -3375,7 +3375,7 @@ mod tests {
             ("tenancy/admin.rs", ".replace_others(", 1, GUARDED),
             ("tenancy/admin.rs", ".replace_keyring(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
-            ("tenancy/key_reload.rs", ".replace_keyring(", 4, GUARDED),
+            ("tenancy/key_reload.rs", ".replace_keyring(", 5, GUARDED),
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
             ("tenancy/guard.rs", ".swap(", 1, GUARDED),

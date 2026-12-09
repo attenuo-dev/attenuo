@@ -214,12 +214,11 @@ pub struct FullCheck {
     holds: bool,
 }
 
-/// What holds the tenants a reconnect's run of the check held: it takes their keys and their
-/// chains' signers away and has their workers follow (`crate::tenancy::hold_tenants`), on a
-/// task of its own, so the lease's thread that runs the check never waits on a lock of the
-/// server. Answers whether it could (the server is not stopping).
-pub type ReconnectHold =
-    Box<dyn Fn(std::collections::BTreeMap<TenantId, String>) -> bool + Send + Sync>;
+/// What holds the tenants a reconnect's run of the check held: it starts taking their keys and
+/// their chains' signers away and having their workers follow (`crate::tenancy::hold_tenants`),
+/// on a task of its own, so the lease's thread that runs the check never waits on a lock of the
+/// server. The run that starts it fails; a later run passes once the keys are gone.
+pub type ReconnectHold = Box<dyn Fn(std::collections::BTreeMap<TenantId, String>) + Send + Sync>;
 
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
 pub type RegisteredNow = Arc<dyn Fn() -> Vec<TenantId> + Send + Sync>;
@@ -287,10 +286,11 @@ impl FullCheck {
     }
 
     /// From now on, a reconnect's run holds a tenant whose chain it cannot judge under its
-    /// keys (`hold` takes them away) rather than failing, as a start's and a takeover's do, in
-    /// a check that holds ([`FullCheck::holding`]): one tenant's chain, or one object in the
-    /// sink at one tenant's place, never keeps the node from renewing or taking over. Set
-    /// once; a second call changes nothing. Without it a reconnect fails on such a chain.
+    /// keys (`hold` takes them away), as a start's and a takeover's do, in a check that holds
+    /// ([`FullCheck::holding`]): one tenant's chain, or one object in the sink at one tenant's
+    /// place, never keeps the node from renewing for good. The run that starts the hold still
+    /// fails, so the check stays owed; the next run finds the chain with no keys and passes.
+    /// Set once; a second call changes nothing. Without it a reconnect fails on such a chain.
     pub fn hold_at_reconnect(&self, hold: ReconnectHold) {
         let _ = self.reconnect_hold.set(hold);
     }
@@ -419,15 +419,23 @@ impl FullCheck {
             out.map_err(|v| named(&t, v))?;
         }
         if when == When::Reconnect {
-            // The node goes on only once its hold of each such tenant is under way.
+            // The hold runs on a task of its own, so this run cannot tell when it is done: the
+            // run starts it and fails, the check stays owed, and the node renews nothing until
+            // a later run finds each such chain with no keys (the hold took them,
+            // [`FullCheck::pass_unjudged`]). A hold that never lands leaves the node not
+            // renewing, never serving the tenant on keys that were not judged. Until it lands
+            // the tenant's chain may still take an append under its old key: the node's lease
+            // has not run out yet, as with any other failed reconnect check.
             if let Some((t, why)) = held.first_key_value() {
-                let given = self
-                    .reconnect_hold
-                    .get()
-                    .is_some_and(|hold| hold(held.clone()));
-                if !given {
-                    return Err(named(t, RollbackVerdict::Unavailable(why.clone())));
+                if let Some(hold) = self.reconnect_hold.get() {
+                    hold(held.clone());
                 }
+                return Err(named(
+                    t,
+                    RollbackVerdict::Unavailable(format!(
+                        "{why}; the tenant is being held with no keys, and the check runs again"
+                    )),
+                ));
             }
         } else {
             *self.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
@@ -435,15 +443,24 @@ impl FullCheck {
         Ok(seq)
     }
 
-    /// Whether the newest checkpoint of `tenant`'s chain in the sink verifies under `keys`,
-    /// the keys a reload would put in force: `Ok` when it does, when the sink holds none, or
-    /// when the node has no reference it can read back; why not otherwise, a sink that cannot
-    /// be read included. A reload that drops a key asks it: keys that do not verify the sink's
+    /// Whether what of `tenant`'s chain the sink holds or may yet receive verifies under
+    /// `keys`, the keys a reload would put in force: the newest checkpoint of the chain in the
+    /// sink, and each checkpoint of the chain above the newest delivery recorded, which the
+    /// sink's queue may still ship with the signature it was made with, whatever key signs
+    /// the chain by then. `Ok` when they all do, when there are none, or when the node has no
+    /// reference it can read back; why not otherwise, a sink or a database that cannot be read
+    /// included. A reload that drops a key asks it: keys that do not verify the sink's newest
     /// checkpoint leave the chain unjudged at the next takeover, restart or reconnect.
+    ///
+    /// A checkpoint the timer signs with the old key after this answer and before the reload
+    /// puts the new keys in force is not seen: the drop is refused again only once it is
+    /// delivered, and the chain is held, with no keys, until it is judged.
     ///
     /// # Errors
     ///
-    /// Why the checkpoint does not verify, or why the sink could not be read.
+    /// Why a checkpoint does not verify, or that the sink or the database could not be read.
+    /// The text is fixed for a read that failed (it goes into an answer, and the error may
+    /// name a bucket or a host): the detail is logged.
     pub fn reference_verifies(
         &self,
         tenant: &TenantId,
@@ -453,23 +470,44 @@ impl FullCheck {
             return Ok(());
         };
         let chain = ChainRef::of(tenant);
-        let hint = self
-            .audit
-            .delivered_through_in(&chain)
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        match reference.newest_in(Some(tenant.as_str()), hint) {
-            Ok(None) => Ok(()),
+        let delivered = self.audit.delivered_through_in(&chain).map_err(|e| {
+            tracing::warn!(tenant = %tenant, error = %e, "the deliveries of a tenant's checkpoints could not be read");
+            "the deliveries of its checkpoints could not be read".to_owned()
+        })?;
+        match reference.newest_in(Some(tenant.as_str()), delivered.unwrap_or(0)) {
+            Ok(None) => {}
             Ok(Some(s)) => keys.verify_in(&chain, &s.checkpoint).map_err(|why| {
                 format!(
                     "the newest checkpoint of its chain in the sink (seq {}) does not verify \
                      under the new keys: {why}",
                     s.checkpoint.seq
                 )
-            }),
-            Err(e) => Err(format!("the sink could not be read: {e}")),
+            })?,
+            Err(e) => {
+                tracing::warn!(tenant = %tenant, error = %e, "the sink could not be read");
+                return Err("the sink could not be read".to_owned());
+            }
         }
+        let owed = attenuo_audit::AuditChainsIn::chain_checkpoints_between(
+            &*self.audit,
+            tenant,
+            delivered.map_or(0, |d| d.saturating_add(1)),
+            u64::MAX,
+        )
+        .map_err(|e| {
+            tracing::warn!(tenant = %tenant, error = %e, "the checkpoints of a tenant's chain could not be read");
+            "the checkpoints of its chain could not be read".to_owned()
+        })?;
+        for cp in &owed {
+            keys.verify_in(&chain, cp).map_err(|why| {
+                format!(
+                    "a checkpoint of its chain not yet delivered to the sink (seq {}) does not \
+                     verify under the new keys, and would be shipped as it was signed: {why}",
+                    cp.seq
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Why `chain`'s newest checkpoint in the sink does not verify under `keys`, when the sink

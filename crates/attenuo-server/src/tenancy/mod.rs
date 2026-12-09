@@ -426,8 +426,8 @@ impl Changes {
 
 /// Hold the tenants of `held`, whose chain the full rollback check could not judge under
 /// their keys at a reconnect (the reason of each): each that has keys loses them
-/// ([`keys::KeyLoadError::Unjudged`]) and its chain's signer and trust, whatever the term
-/// (`Leadership::hold_memory`), and its workers stop. Its chain is judged under the keys read
+/// ([`keys::KeyLoadError::Unjudged`]), whatever the term (`Leadership::hold_memory`), and its
+/// workers stop; each, with keys or not, loses its chain's signer and trust. Its chain is judged under the keys read
 /// before they go in force again: a tenants reload, its keys reload, a takeover's re-read.
 #[cfg(feature = "postgres")]
 pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<TenantId, String>) {
@@ -454,9 +454,12 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
             state.leadership.hold_memory(|c| {
                 state.tenants().replace_keyring(c, Arc::new(next));
             });
-            for name in &taken {
-                crate::state::install_chain_key(state, name, None);
-            }
+        }
+        // Every held tenant's chain, with keys taken just now or none before: a chain that
+        // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
+        // the check's next run finds it with no keys.
+        for tenant in held.keys() {
+            crate::state::install_chain_key(state, tenant.as_str(), None);
         }
         taken
     };
