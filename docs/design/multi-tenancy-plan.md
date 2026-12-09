@@ -687,6 +687,11 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
 - **Scope.** `attenuo store enable-tenancy` (platform chain, `tenancy.enable` record, record format gate). `attenuo tenant import --from --as` (ADR-0039 section 7), with a dry run. The server accepts `[tenancy] enabled = true`.
 - **Tests.** Enable on a pruned log; an older binary refuses afterwards. Import of a pruned single-tenant store verifies under its original key; a UUID collision is refused; the dry run writes nothing. Import into Postgres and into SQLite.
 - **Must not break.** `store import` of ADR-0037.
+- **Design of parts two and three.** [Enabling tenancy and importing a tenant](tenancy-enable-and-import.md): the platform chain, `store enable-tenancy`, `tenant import`, the items still owed, the config accepted, and their split into pull requests 13b-1 to 13c-10 with schema 18 to 20.
+- **Deviations (proposed).**
+  - `tenant import` moves history, not live state, and the source's tokens do not keep verifying: the source's keys verify the imported chain only, and agents get new tokens. Proposed as a dated amendment of ADR-0039 section 7 ([text](tenancy-enable-and-import.md#8-proposed-amendment-of-adr-0039)).
+  - The platform chain is signed with a key of its own, not the `[issuer]` key (ADR-0039 section 6 point 5).
+  - The two parts of PR 11 and PR 12 still owed (per-tenant overrides and `[proxy] max_sessions` shares; the route that marks a removed tenant's export cursors inactive) are done in 13c-9 and 13c-4, before the config is accepted.
 - **Owed by PR 10, before tenancy can be turned on.**
   - The tenants' keys have the shape the operators' tokens had: `keys::add_checked` settles a `kid` two tenants claim by who held it in the keyring before, and at start that keyring is empty (`install_tenancy` passes an empty one to `keyring_for`). So a tenant that lists another tenant's public key among its retired keys leaves both without keys after a restart, where at a reload only the newcomer is refused. The rule must need no history.
   - A tenant with no keys cannot be recovered by a reload: it has no routes, so its own keys reload answers `404 tenant_unknown`, and a tenants reload keeps its refused keys entry as it is. Only a tenants reload that disables it followed by one that enables it again, a takeover, or a restart reads its keys again.
