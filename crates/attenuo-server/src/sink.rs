@@ -188,6 +188,14 @@ pub trait Settle<T>: Send + Sync + std::fmt::Debug {
         Vec::new()
     }
 
+    /// After a [`refill`](Settle::refill) that returned nothing: `Some(wait)` when items do
+    /// wait elsewhere but could not be read for now (a busy store), so the delivery thread
+    /// asks again after `wait` even with nothing pushed. Called with the queue locked, so it
+    /// must answer at once. Default: `None`, ask again only when something is pushed.
+    fn refill_again(&self) -> Option<Duration> {
+        None
+    }
+
     /// A gated queue ([`Queue::gate`]) entered the term `term`: the items queued in an earlier
     /// term are no longer this node's to deliver. `clear` drops them from the queue, and the
     /// hook rebuilds what is owed from where it keeps the items (the outbox, the log), under
@@ -332,6 +340,18 @@ pub struct QueueOwner {
     /// The queue sets no depth gauge: a tenant chain's lane of the checkpoint sink, whose
     /// depth is not the sink's (`audit_sink_queue_depth` is the default chain's lane).
     pub quiet: bool,
+    /// The tenant the queue delivers for (`None` for the platform's): every line its delivery
+    /// thread logs carries it, in a `tenant` span (`tenant_span`).
+    pub tenant: Option<String>,
+}
+
+/// The span a tenant's thread runs in, so that each line it logs names the tenant
+/// (`tenant=<name>`); none for the platform's threads.
+pub(crate) fn tenant_span(tenant: Option<&str>) -> tracing::Span {
+    match tenant {
+        Some(t) => tracing::info_span!("tenant", tenant = %t),
+        None => tracing::Span::none(),
+    }
 }
 
 /// Exponential backoff with jitter: attempt `n` (from 0) waits a uniformly random time
@@ -485,6 +505,11 @@ impl<T> Shared<T> {
             .map_or_else(Vec::new, |s| s.refill(refill_room(self.limits.capacity)))
     }
 
+    /// The hook's wait before it is asked again after an empty refill ([`Settle::refill_again`]).
+    fn refill_again(&self) -> Option<Duration> {
+        self.settle.as_ref().and_then(|s| s.refill_again())
+    }
+
     fn oldest(st: &State<T>) -> Option<(Instant, SystemTime)> {
         st.in_flight
             .or_else(|| st.queue.front().map(|q| (q.since, q.since_wall)))
@@ -599,6 +624,30 @@ impl<T: QueueItem> QueueHandle<T> {
         }
     }
 
+    /// Items of `term` that go before everything queued, oldest first (what a new term owes,
+    /// as [`Settle::begin_term`] puts them). Never dropped for room: each is kept (anchors) or
+    /// the newest of its chain at the time it was owed.
+    pub(crate) fn push_front_in(&self, items: Vec<T>, term: Option<(u64, u64)>) {
+        if items.is_empty() {
+            return;
+        }
+        let Ok(mut st) = self.shared.state.lock() else {
+            return;
+        };
+        let (since, since_wall) = (Instant::now(), SystemTime::now());
+        for item in items.into_iter().rev() {
+            st.queue.push_front(Queued {
+                item,
+                since,
+                since_wall,
+                term,
+            });
+        }
+        self.shared.gauges(&st);
+        drop(st);
+        self.shared.wake.notify_all();
+    }
+
     /// How the queue is keeping up now.
     pub fn status(&self) -> SinkStatus {
         self.status_at(Instant::now())
@@ -627,6 +676,14 @@ impl<T: QueueItem> QueueHandle<T> {
     pub fn delivered(&self) -> u64 {
         self.shared.delivered.load(Ordering::Relaxed)
     }
+
+    /// Record a failure outside a delivery (a thread that cannot be started), as a failed
+    /// delivery would: [`SinkStatus::last_error`], and degraded once it lasts.
+    pub(crate) fn note_failure(&self, e: String) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.failing_since.get_or_insert_with(Instant::now);
+        st.last_error = Some(e);
+    }
 }
 
 /// A running queue: its items plus the delivery thread. Dropping it stops the thread without
@@ -635,6 +692,34 @@ impl<T: QueueItem> QueueHandle<T> {
 pub struct Queue<T> {
     handle: QueueHandle<T>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The kind of background work the delivery thread runs as ([`QueueOwner::job`]).
+    job: Option<attenuo_audit::BackgroundJob>,
+    /// The tenant it delivers for ([`QueueOwner::tenant`]).
+    tenant: Option<String>,
+}
+
+/// Wait for `thread` to end until `until`; true when it ended (and was joined). A thread
+/// still busy then is left to end on its own: a request in flight ends by its own timeout.
+pub(crate) fn join_by(thread: std::thread::JoinHandle<()>, until: Instant) -> bool {
+    loop {
+        if thread.is_finished() {
+            let _ = thread.join();
+            return true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(left.min(Duration::from_millis(5)));
+    }
+}
+
+/// `now` plus `d`, or a time far ahead when that cannot be told (a setting too large for
+/// the clock): never a panic.
+pub(crate) fn instant_after(now: Instant, d: Duration) -> Instant {
+    now.checked_add(d)
+        .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 86_400)))
+        .unwrap_or(now)
 }
 
 impl<T: QueueItem> Queue<T> {
@@ -689,6 +774,21 @@ impl<T: QueueItem> Queue<T> {
         settle: Option<Box<dyn Settle<T>>>,
         owner: QueueOwner,
     ) -> anyhow::Result<Self> {
+        let q = Self::unstarted(limits, role, metrics, settle, owner);
+        q.start_thread(deliver)?;
+        Ok(q)
+    }
+
+    /// A queue that takes items and delivers none until [`start_thread`](Self::start_thread)
+    /// succeeds: the lane of a tenant's chain holds its items in its own queue while its
+    /// thread cannot be started.
+    pub(crate) fn unstarted(
+        limits: SinkLimits,
+        role: QueueRole,
+        metrics: Arc<Metrics>,
+        settle: Option<Box<dyn Settle<T>>>,
+        owner: QueueOwner,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
@@ -701,20 +801,67 @@ impl<T: QueueItem> Queue<T> {
             delivered: AtomicU64::new(0),
             gate: std::sync::OnceLock::new(),
         });
-        let worker = shared.clone();
-        let job = owner.job;
+        Self {
+            handle: QueueHandle { shared },
+            thread: Mutex::new(None),
+            job: owner.job,
+            tenant: owner.tenant,
+        }
+    }
+
+    /// Start the delivery thread, delivering with `deliver`. Does nothing when it runs, or
+    /// when it ended after a stop; one that ended on its own (a panic) is started again, and
+    /// the item it had in flight is lost.
+    ///
+    /// # Errors
+    ///
+    /// When the thread cannot be spawned; the queue keeps its items.
+    pub(crate) fn start_thread(&self, deliver: Box<dyn Deliver<T>>) -> anyhow::Result<()> {
+        let mut slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = slot.as_ref() {
+            let mut st = self
+                .handle
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !t.is_finished() || st.stop_at.is_some() {
+                return Ok(());
+            }
+            st.in_flight = None;
+            tracing::warn!(
+                "{} the delivery thread ended on its own: started again",
+                self.handle.shared.role.section()
+            );
+        }
+        let worker = self.handle.shared.clone();
+        let job = self.job;
+        let span = tenant_span(self.tenant.as_deref());
+        // The thread logs where the thread that starts it does (the process's subscriber).
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = std::thread::Builder::new()
-            .name(role.thread_name().into())
+            .name(self.handle.shared.role.thread_name().into())
             // The server's own thread: once gated, each delivery and what it settles in a
             // store runs in the term its item was queued in (`crate::cluster::Workers`).
-            .spawn(move || match job {
-                Some(job) => job.run(|| run(worker, deliver)),
-                None => run(worker, deliver),
+            .spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let _span = span.entered();
+                    match job {
+                        Some(job) => job.run(|| run(worker, deliver)),
+                        None => run(worker, deliver),
+                    }
+                });
             })?;
-        Ok(Self {
-            handle: QueueHandle { shared },
-            thread: Mutex::new(Some(thread)),
-        })
+        *slot = Some(thread);
+        Ok(())
+    }
+
+    /// Whether the delivery thread was started.
+    pub(crate) fn started(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// A producer end of this queue.
@@ -738,13 +885,25 @@ impl<T: QueueItem> Queue<T> {
         self.handle.status()
     }
 
-    /// Stop after delivering what is queued, giving up at `grace`. Blocks (call it from a
-    /// blocking context); a request already in flight can add its timeout.
+    /// Stop after delivering what is queued, giving up at `grace`, and return by then. Blocks
+    /// (call it from a blocking context). A request still in flight at `grace` is not waited
+    /// for: the thread ends on its own when the request's timeout ends it.
     pub fn shutdown(&self, grace: Duration) {
-        self.stop(Instant::now() + grace);
+        self.shutdown_by(instant_after(Instant::now(), grace));
+    }
+
+    /// [`shutdown`](Self::shutdown) by `until`.
+    pub(crate) fn shutdown_by(&self, until: Instant) {
+        self.stop(until);
         let thread = self.thread.lock().ok().and_then(|mut t| t.take());
         if let Some(t) = thread {
-            let _ = t.join();
+            if !join_by(t, until) {
+                tracing::warn!(
+                    "{} a delivery is still in flight at the end of the shutdown's grace: not \
+                     waited for (it ends by its own timeout)",
+                    self.handle.shared.role.section()
+                );
+            }
         }
     }
 
@@ -752,6 +911,15 @@ impl<T: QueueItem> Queue<T> {
     /// in flight ends by its own timeout. The thread ends on its own.
     pub fn stop_now(&self) {
         self.stop(Instant::now());
+    }
+
+    /// Whether the delivery thread was started and has ended.
+    fn ended(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
     }
 
     /// Tests: whether the delivery thread has ended.
@@ -762,6 +930,11 @@ impl<T: QueueItem> Queue<T> {
             .unwrap()
             .as_ref()
             .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Begin a stop at `at`: deliver what is queued until then, then end. Waits for nothing.
+    pub(crate) fn stop_at(&self, at: Instant) {
+        self.stop(at);
     }
 
     fn stop(&self, at: Instant) {
@@ -795,13 +968,57 @@ pub struct SinkHandle {
 
 /// Makes a deliverer for one lane of the sink. Each lane has its own: an HTTP client keeps
 /// its connections on the runtime that opened them, and each lane's thread runs its own.
-type MakeDeliver = Box<dyn Fn() -> anyhow::Result<Box<dyn Deliver>> + Send + Sync>;
+type MakeDeliver = Arc<dyn Fn() -> anyhow::Result<Box<dyn Deliver>> + Send + Sync>;
+
+/// How long a lane whose tenant is no longer served goes on delivering what it holds
+/// ([`CheckpointSink::retire_lane`]).
+const RETIRE_GRACE: Duration = Duration::from_secs(60);
+
+/// A deliverer made on first use, on the lane's own thread: making one (an HTTP client, a
+/// file checked) never runs on the thread that pushes. One that cannot be made is a failed
+/// delivery, retried with the queue's backoff.
+struct LazyDeliver {
+    make: MakeDeliver,
+    built: std::sync::OnceLock<Box<dyn Deliver>>,
+}
+
+#[async_trait]
+impl Deliver for LazyDeliver {
+    async fn deliver(&self, item: &Shipped) -> Result<(), String> {
+        let d = match self.built.get() {
+            Some(d) => d,
+            None => {
+                let d =
+                    (self.make)().map_err(|e| format!("cannot start the sink's client: {e:#}"))?;
+                self.built.get_or_init(|| d)
+            }
+        };
+        d.deliver(item).await
+    }
+}
+
+/// One tenant chain's lane: its queue, and when its thread may be tried again while it
+/// cannot be started.
+struct Lane {
+    queue: Queue<Shipped>,
+    tries: u32,
+    next_try: Instant,
+}
+
+/// The lanes, and the lanes of tenants no longer served that still deliver what they hold.
+#[derive(Default)]
+struct LaneSet {
+    lanes: std::collections::BTreeMap<String, Lane>,
+    retired: Vec<Queue<Shipped>>,
+}
 
 /// The lanes of the tenants' chains (ADR-0039 section 7): each tenant chain's checkpoints and
 /// anchors go through a queue and a delivery thread of their own, so a receiver that keeps
 /// refusing one chain's items holds up that chain only, never the default chain or another
-/// tenant's. A lane starts at the first item of its chain and runs until the sink stops; it
-/// has the sink's limits, and its depth is not in the sink's depth gauge.
+/// tenant's. A tenant chain's items never go to the default chain's queue. A lane starts at
+/// the first item of its chain, with the sink's limits, and its depth is not in the sink's
+/// depth gauge. While its thread cannot be started its items wait in its own queue, and the
+/// start is tried again, with the sink's backoff, at the next push or status read.
 struct Lanes {
     make: MakeDeliver,
     limits: SinkLimits,
@@ -812,8 +1029,8 @@ struct Lanes {
     on_delivered: Arc<DeliveredHook>,
     /// The sink's gate, once set: each lane started after it is gated too.
     gate: std::sync::OnceLock<crate::cluster::Workers>,
-    /// The running lanes, by tenant.
-    tenants: Mutex<std::collections::BTreeMap<String, Queue<Shipped>>>,
+    /// The lanes, by tenant.
+    tenants: Mutex<LaneSet>,
 }
 
 impl std::fmt::Debug for Lanes {
@@ -825,114 +1042,218 @@ impl std::fmt::Debug for Lanes {
 }
 
 impl Lanes {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Queue<Shipped>>> {
-        self.tenants.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, LaneSet> {
+        let mut set = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        set.retired.retain(|q| !q.ended());
+        set
     }
 
-    /// Queue `item` of `tenant`'s chain in its lane, starting the lane first if need be;
-    /// `term` names the term of a gated item (`None`: the lane's own, as a push takes it).
-    /// Gives the item back when the lane cannot start: the caller queues it in the default
-    /// lane, so it is still delivered. `None` when it was queued in its lane.
-    fn push(&self, tenant: &str, item: Shipped, term: Option<Term>) -> Option<Shipped> {
-        let mut lanes = self.lock();
-        if !lanes.contains_key(tenant) {
-            match self.start(tenant) {
-                Ok(q) => {
-                    lanes.insert(tenant.to_owned(), q);
-                }
-                Err(e) => {
-                    tracing::error!(
-                        tenant,
-                        error = %e,
-                        "[audit.sink] cannot start the lane of a tenant's chain; its items go \
-                         through the default chain's queue"
-                    );
-                    return Some(item);
-                }
+    /// Queue `item` of `tenant`'s chain in its lane, making the lane first if need be. Never
+    /// blocks on the network or on disk: the lane's deliverer is made on its own thread.
+    fn push(&self, tenant: &str, item: Shipped) {
+        let mut set = self.lock();
+        let lane = self.lane(&mut set, tenant);
+        lane.queue.handle.push(item);
+        self.try_start(tenant, lane);
+    }
+
+    /// What a new term owes on `tenant`'s chain, oldest first: before everything its lane
+    /// holds, as the default chain's queue puts its own.
+    fn push_owed(&self, tenant: &str, items: Vec<Shipped>, term: Term) {
+        let mut set = self.lock();
+        let lane = self.lane(&mut set, tenant);
+        lane.queue.handle.push_front_in(items, Some(term));
+        self.try_start(tenant, lane);
+    }
+
+    /// The lane of `tenant`, made (not started) when it has none, gated when the sink is.
+    fn lane<'a>(&self, set: &'a mut LaneSet, tenant: &str) -> &'a mut Lane {
+        set.lanes.entry(tenant.to_owned()).or_insert_with(|| {
+            let queue = Queue::unstarted(
+                self.limits,
+                QueueRole::Checkpoints,
+                self.metrics.clone(),
+                None,
+                QueueOwner {
+                    quiet: true,
+                    tenant: Some(tenant.to_owned()),
+                    ..QueueOwner::default()
+                },
+            );
+            if let Some(g) = self.gate.get() {
+                queue.gate(g.clone());
             }
-        }
-        let Some(q) = lanes.get(tenant) else {
-            return Some(item);
-        };
-        match term {
-            Some(t) => q.handle.push_in(item, Some(t)),
-            None => q.handle.push(item),
-        }
-        None
+            Lane {
+                queue,
+                tries: 0,
+                next_try: Instant::now(),
+            }
+        })
     }
 
-    /// Start the lane of `tenant`, gated when the sink is. Called with the lanes locked.
-    fn start(&self, tenant: &str) -> anyhow::Result<Queue<Shipped>> {
+    /// Start the lane's thread unless it runs, or its last try was too recent. Called with
+    /// the lanes locked; spawning a thread is all it does.
+    fn try_start(&self, tenant: &str, lane: &mut Lane) {
+        let runs = lane.queue.started() && !lane.queue.ended();
+        if runs || Instant::now() < lane.next_try {
+            return;
+        }
         let deliver = Box::new(Tracked {
-            inner: (self.make)()?,
+            inner: Box::new(LazyDeliver {
+                make: self.make.clone(),
+                built: std::sync::OnceLock::new(),
+            }),
             delivered_through: self.delivered_through.clone(),
             tenants_delivered: self.tenants_delivered.clone(),
             anchors: self.anchors.clone(),
             on_delivered: self.on_delivered.clone(),
         });
-        let q = Queue::start_owned(
-            deliver,
-            self.limits,
-            QueueRole::Checkpoints,
-            self.metrics.clone(),
-            None,
-            QueueOwner {
-                quiet: true,
-                ..QueueOwner::default()
-            },
-        )?;
-        if let Some(g) = self.gate.get() {
-            q.gate(g.clone());
+        match lane.queue.start_thread(deliver) {
+            Ok(()) => {
+                lane.tries = 0;
+                tracing::info!(
+                    tenant,
+                    "[audit.sink] a lane of its own for a tenant's chain"
+                );
+            }
+            Err(e) => {
+                let wait = self.limits.backoff.ceiling(lane.tries);
+                lane.tries = lane.tries.saturating_add(1);
+                lane.next_try = instant_after(Instant::now(), wait);
+                lane.queue
+                    .handle
+                    .note_failure(format!("the lane's thread cannot be started: {e}"));
+                tracing::error!(
+                    tenant,
+                    error = %e,
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "[audit.sink] cannot start the lane of a tenant's chain; its items wait in \
+                     its own queue"
+                );
+            }
         }
-        tracing::info!(
-            tenant,
-            "[audit.sink] a lane of its own for a tenant's chain"
-        );
-        Ok(q)
     }
 
     /// Gate every lane, running and to come ([`Queue::gate`]). The first call wins.
     fn gate(&self, gate: &crate::cluster::Workers) {
-        let lanes = self.lock();
+        let set = self.lock();
         if self.gate.set(gate.clone()).is_ok() {
-            for q in lanes.values() {
-                q.gate(gate.clone());
+            for lane in set.lanes.values() {
+                lane.queue.gate(gate.clone());
             }
         }
     }
 
     /// Items the lanes delivered since start.
     fn delivered(&self) -> u64 {
-        self.lock().values().map(|q| q.handle.delivered()).sum()
-    }
-
-    /// Some lane is degraded ([`SinkStatus::degraded`]).
-    fn degraded(&self) -> bool {
-        self.lock().values().any(|q| q.status().degraded)
-    }
-
-    /// Stop every lane at `at` after delivering what it can, and wait for their threads
-    /// outside the lock, so a push meanwhile never waits on a delivery.
-    fn shutdown_by(&self, at: Instant) {
-        let threads: Vec<_> = self
-            .lock()
+        let set = self.lock();
+        set.lanes
             .values()
-            .filter_map(|q| {
-                q.stop(at);
-                q.thread.lock().ok().and_then(|mut t| t.take())
-            })
+            .map(|l| l.queue.handle.delivered())
+            .chain(set.retired.iter().map(|q| q.handle.delivered()))
+            .sum()
+    }
+
+    /// The tenants whose lanes are degraded ([`SinkStatus::degraded`]), by name. A lane whose
+    /// thread could not be started is tried again first.
+    fn degraded(&self) -> Vec<String> {
+        let mut set = self.lock();
+        let names: Vec<String> = set.lanes.keys().cloned().collect();
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(lane) = set.lanes.get_mut(&name) {
+                self.try_start(&name, lane);
+                if lane.queue.status().degraded {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// [`retire`](Self::retire) the lane of every tenant `served` does not name.
+    fn retire_except(&self, served: impl Fn(&str) -> bool) {
+        let names: Vec<String> = self
+            .lock()
+            .lanes
+            .keys()
+            .filter(|n| !served(n))
+            .cloned()
             .collect();
-        for t in threads {
-            let _ = t.join();
+        for n in names {
+            self.retire(&n);
         }
     }
 
-    /// Tests: the tenants whose lanes run.
+    /// The tenant is no longer served: its lane leaves the set, delivers what it holds for
+    /// at most [`RETIRE_GRACE`] and ends. A later item of its chain starts a new lane.
+    fn retire(&self, tenant: &str) {
+        let mut set = self.lock();
+        if let Some(lane) = set.lanes.remove(tenant) {
+            lane.queue.stop(instant_after(Instant::now(), RETIRE_GRACE));
+            if lane.queue.started() {
+                set.retired.push(lane.queue);
+            }
+            tracing::info!(
+                tenant,
+                "[audit.sink] the lane of a tenant no longer served stops"
+            );
+        }
+    }
+
+    /// Stop every lane at `at` after delivering what it can, and wait for their threads
+    /// until then, outside the lock, so a push meanwhile never waits on a delivery.
+    fn shutdown_by(&self, at: Instant) {
+        let threads: Vec<_> = {
+            let set = self.lock();
+            set.lanes
+                .values()
+                .map(|l| &l.queue)
+                .chain(set.retired.iter())
+                .filter_map(|q| {
+                    q.stop(at);
+                    q.thread.lock().ok().and_then(|mut t| t.take())
+                })
+                .collect()
+        };
+        for t in threads {
+            if !join_by(t, at) {
+                tracing::warn!(
+                    "[audit.sink] a lane's delivery is still in flight at the end of the \
+                     shutdown's grace: not waited for (it ends by its own timeout)"
+                );
+            }
+        }
+    }
+
+    /// Tests: the tenants whose lanes run, or wait to.
     #[cfg(test)]
     fn running(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
+        self.lock().lanes.keys().cloned().collect()
+    }
+
+    /// Tests: what `tenant`'s lane holds, in order.
+    #[cfg(test)]
+    fn queued(&self, tenant: &str) -> Vec<String> {
+        let set = self.lock();
+        let Some(lane) = set.lanes.get(tenant) else {
+            return Vec::new();
+        };
+        let st = lane.queue.handle.shared.state.lock().unwrap();
+        st.queue.iter().map(|q| q.item.log_id()).collect()
+    }
+
+    /// Tests: a lane for `tenant` that is not started, nor tried before `next_try`.
+    #[cfg(test)]
+    fn idle_lane(&self, tenant: &str, next_try: Instant) {
+        let mut set = self.lock();
+        self.lane(&mut set, tenant).next_try = next_try;
+    }
+
+    /// Tests: the lanes stopped and not yet ended.
+    #[cfg(test)]
+    fn retired(&self) -> usize {
+        self.lock().retired.len()
     }
 }
 
@@ -1019,14 +1340,10 @@ impl SinkHandle {
     /// Queue `item` in the lane of its chain: the default chain's queue, or the tenant
     /// chain's own ([`Lanes`]).
     fn to_lane(&self, item: Shipped) {
-        let item = match item.tenant().map(str::to_owned) {
-            Some(t) => match self.lanes.push(&t, item, None) {
-                None => return,
-                Some(item) => item,
-            },
-            None => item,
-        };
-        self.queue.push(item);
+        match item.tenant().map(str::to_owned) {
+            Some(t) => self.lanes.push(&t, item),
+            None => self.queue.push(item),
+        }
     }
 
     /// Queue `cp` for delivery. Never blocks on the network or on disk.
@@ -1099,7 +1416,7 @@ impl SinkHandle {
     /// lane of a tenant's chain is.
     pub fn status(&self) -> SinkStatus {
         let mut s = self.queue.status();
-        s.degraded = s.degraded || self.lanes.degraded();
+        s.degraded = s.degraded || !self.lanes.degraded().is_empty();
         s
     }
 
@@ -1189,12 +1506,20 @@ impl Settle<Shipped> for Arc<SinkTerm> {
                 })
                 .collect()
         };
-        owed.into_iter()
-            .filter_map(|s| match s.tenant().map(str::to_owned) {
-                Some(t) => self.lanes.push(&t, s, Some(term)),
-                None => Some(s),
-            })
-            .collect()
+        // What a tenant's chain is owed goes before everything its lane holds, in order.
+        let mut by_tenant: std::collections::BTreeMap<String, Vec<Shipped>> =
+            std::collections::BTreeMap::new();
+        let mut default = Vec::new();
+        for s in owed {
+            match s.tenant().map(str::to_owned) {
+                Some(t) => by_tenant.entry(t).or_default().push(s),
+                None => default.push(s),
+            }
+        }
+        for (t, items) in by_tenant {
+            self.lanes.push_owed(&t, items, term);
+        }
+        default
     }
 }
 
@@ -1266,7 +1591,7 @@ impl CheckpointSink {
                     .bearer_token
                     .clone()
                     .or_else(|| std::env::var(SINK_TOKEN_ENV).ok().filter(|t| !t.is_empty()));
-                Box::new(move || {
+                Arc::new(move || {
                     Ok(Box::new(WebhookDeliver::new(
                         url.clone(),
                         bearer.clone(),
@@ -1277,11 +1602,11 @@ impl CheckpointSink {
             }
             SinkKind::File => {
                 let path = cfg.path.clone().unwrap_or_default();
-                Box::new(move || Ok(Box::new(FileDeliver::new(path.clone())?) as Box<dyn Deliver>))
+                Arc::new(move || Ok(Box::new(FileDeliver::new(path.clone())?) as Box<dyn Deliver>))
             }
             SinkKind::S3 => {
                 let first = S3Deliver::from_config(cfg, timeout, &roots)?;
-                Box::new(move || Ok(Box::new(first.again(timeout, &roots)?) as Box<dyn Deliver>))
+                Arc::new(move || Ok(Box::new(first.again(timeout, &roots)?) as Box<dyn Deliver>))
             }
         };
         let mut sink = Self::with_lanes(make, SinkLimits::from_config(cfg), public_url, metrics)?;
@@ -1303,7 +1628,7 @@ impl CheckpointSink {
     ) -> anyhow::Result<Self> {
         let shared: Arc<dyn Deliver> = Arc::from(deliver);
         Self::with_lanes(
-            Box::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
+            Arc::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
             limits,
             public_url,
             metrics,
@@ -1338,7 +1663,7 @@ impl CheckpointSink {
             anchors: anchors.clone(),
             on_delivered: on_delivered.clone(),
             gate: std::sync::OnceLock::new(),
-            tenants: Mutex::new(std::collections::BTreeMap::new()),
+            tenants: Mutex::new(LaneSet::default()),
         });
         let term = Arc::new(SinkTerm {
             anchors: anchors.clone(),
@@ -1427,6 +1752,29 @@ impl CheckpointSink {
         self.handle().delivered_through_in(tenant)
     }
 
+    /// The tenant `tenant` is no longer served: the lane of its chain delivers what it holds
+    /// for at most a minute and stops (`Lanes`). A later item of its chain starts a new one.
+    pub fn retire_lane(&self, tenant: &str) {
+        self.lanes.retire(tenant);
+    }
+
+    /// [`retire_lane`](Self::retire_lane) every lane of a tenant `served` does not name.
+    pub fn retire_lanes_except(&self, served: impl Fn(&str) -> bool) {
+        self.lanes.retire_except(served);
+    }
+
+    /// Tests: the tenants whose chains have a lane.
+    #[cfg(test)]
+    pub(crate) fn lane_tenants(&self) -> Vec<String> {
+        self.lanes.running()
+    }
+
+    /// The tenants whose lane of the sink is degraded (lagging, failing or full), by name:
+    /// which chain makes the sink read as degraded when the default chain's queue does not.
+    pub fn degraded_lanes(&self) -> Vec<String> {
+        self.lanes.degraded()
+    }
+
     /// The configured kind (`webhook`, `file` or `s3`).
     pub fn kind(&self) -> SinkKind {
         self.kind
@@ -1440,11 +1788,10 @@ impl CheckpointSink {
     /// Stop after delivering what is queued, in every lane, giving up at `grace`. Blocks
     /// (call it from a blocking context); a request already in flight can add its timeout.
     pub fn shutdown(&self, grace: Duration) {
-        let at = Instant::now() + grace;
+        let at = instant_after(Instant::now(), grace);
         self.queue.stop(at);
         self.lanes.shutdown_by(at);
-        self.queue
-            .shutdown(at.saturating_duration_since(Instant::now()));
+        self.queue.shutdown_by(at);
     }
 }
 
@@ -1461,17 +1808,10 @@ const GATE_POLL: Duration = Duration::from_millis(100);
 /// The delivery thread.
 fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
     let section = shared.role.section();
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!(error = %e, "{section} cannot start its runtime; nothing will be delivered");
-            return;
-        }
-    };
     let mut jitter = Jitter::new();
+    let Some(rt) = runtime(&shared, &mut jitter) else {
+        return;
+    };
     loop {
         // Next item, or stop.
         let Some((item, term)) = next_item(&shared) else {
@@ -1555,7 +1895,7 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
                         "{section} delivery failed; retrying"
                     );
                     st.last_error = Some(e);
-                    let until = Instant::now() + wait;
+                    let until = instant_after(Instant::now(), wait);
                     // Sleep, but wake for a shutdown whose deadline has passed, and (gated)
                     // look at the term again now and then.
                     loop {
@@ -1591,6 +1931,58 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The delivery thread's runtime. One that cannot be built is tried again with the queue's
+/// backoff, the failure shown in the queue's status, until it is built or the queue stops
+/// (`None`): the items stay queued meanwhile.
+fn runtime<T: QueueItem>(
+    shared: &Shared<T>,
+    jitter: &mut Jitter,
+) -> Option<tokio::runtime::Runtime> {
+    let section = shared.role.section();
+    let mut attempt: u32 = 0;
+    loop {
+        let e = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => {
+                if attempt > 0 {
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.failing_since = None;
+                    st.last_error = None;
+                }
+                return Some(rt);
+            }
+            Err(e) => e,
+        };
+        tracing::error!(error = %e, "{section} cannot start its runtime; trying again");
+        let wait = shared.limits.backoff.delay(attempt, jitter.unit());
+        attempt = attempt.saturating_add(1);
+        let until = instant_after(Instant::now(), wait);
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.failing_since.get_or_insert_with(Instant::now);
+        st.last_error = Some(format!("cannot start its runtime: {e}"));
+        loop {
+            let now = Instant::now();
+            if st.stop_at.is_some_and(|t| now >= t) {
+                return None;
+            }
+            if now >= until {
+                break;
+            }
+            let mut d = until - now;
+            if let Some(t) = st.stop_at {
+                d = d.min(t.saturating_duration_since(now));
+            }
+            st = shared
+                .wake
+                .wait_timeout(st, d)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -1678,7 +2070,21 @@ fn next_item<T: QueueItem>(shared: &Shared<T>) -> Option<(Queued<T>, Option<Term
             }
             continue;
         }
-        st = if shared.gate.get().is_some() {
+        st = if let Some(wait) = shared.refill_again() {
+            // Items wait elsewhere but could not be read: ask again after `wait` (gated, by
+            // the next look at the term at the latest).
+            let wait = if shared.gate.get().is_some() {
+                wait.min(GATE_POLL)
+            } else {
+                wait
+            };
+            let (st, _) = shared
+                .wake
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            refilled = false;
+            st
+        } else if shared.gate.get().is_some() {
             // Gated: wake now and then to see a new term even with nothing pushed.
             let (st, timeout) = shared
                 .wake
@@ -2794,6 +3200,232 @@ mod tests {
         assert_eq!(sink.lanes.running(), ["acme"]);
         assert_eq!(h.delivered_through_in(Some("acme")), Some(200));
         sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A sink whose deliverers cannot be made while `lanes_fail` is set (set it after the
+    /// start, which makes the default chain's).
+    fn sink_with_make(
+        fake: &Arc<Fake>,
+        lanes_fail: &Arc<std::sync::atomic::AtomicBool>,
+        max_lag: Duration,
+    ) -> CheckpointSink {
+        let (fake, fail) = (fake.clone(), lanes_fail.clone());
+        CheckpointSink::with_lanes(
+            Arc::new(move || {
+                if fail.load(Ordering::SeqCst) {
+                    anyhow::bail!("no client for this test");
+                }
+                Ok(Box::new(FakeRef(fake.clone())) as Box<dyn Deliver>)
+            }),
+            limits(16, max_lag),
+            None,
+            Metrics::new(),
+        )
+        .unwrap()
+    }
+
+    /// A lane whose deliverer cannot be made keeps its chain's items in its own queue, in
+    /// order, and never in the default chain's: the default chain is delivered meanwhile, the
+    /// lane reads as degraded by its tenant's name, and once a deliverer can be made the lane
+    /// delivers what it held, in order.
+    #[test]
+    fn a_lane_that_cannot_run_keeps_its_items_and_delays_no_other_chain() {
+        let fake = Arc::new(Fake::default());
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = sink_with_make(&fake, &fail, Duration::from_millis(50));
+        fail.store(true, Ordering::SeqCst);
+        let h = sink.handle();
+        let of = |t: &str, seq: u64| Checkpoint {
+            tenant: Some(t.into()),
+            ..cp(seq)
+        };
+        h.push(&of("acme", 101));
+        h.push(&cp(1));
+        h.push(&of("acme", 102));
+        h.push(&cp(2));
+        wait_until(|| fake.of("") == [1, 2]);
+        assert!(fake.of("acme").is_empty());
+        assert_eq!(
+            h.queue.status().queued,
+            0,
+            "no item of acme's in the default queue"
+        );
+        wait_until(|| sink.degraded_lanes() == ["acme"]);
+        assert!(h.status().degraded);
+        h.push(&cp(3));
+        wait_until(|| fake.of("") == [1, 2, 3]);
+        fail.store(false, Ordering::SeqCst);
+        wait_until(|| fake.of("acme").len() == 2);
+        assert_eq!(fake.of("acme"), [101, 102]);
+        wait_until(|| sink.degraded_lanes().is_empty());
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// What a new term owes on a tenant's chain goes before everything the lane holds, oldest
+    /// first, as the default queue puts its own; the default chain's owed items stay with
+    /// the default queue.
+    #[test]
+    fn a_new_terms_owed_items_go_before_what_a_lane_holds() {
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let of = |t: &str, seq: u64| {
+            Shipped::Checkpoint(ShippedCheckpoint::new(
+                &Checkpoint {
+                    tenant: Some(t.into()),
+                    ..cp(seq)
+                },
+                None,
+            ))
+        };
+        sink.on_new_term(move || {
+            vec![
+                of("acme", 300),
+                Shipped::Checkpoint(ShippedCheckpoint::new(&cp(100), None)),
+                of("acme", 301),
+            ]
+        });
+        // A lane that holds a later item of the new term, and is not started meanwhile.
+        sink.lanes
+            .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
+        sink.lanes.push("acme", of("acme", 302));
+        let default = sink.term.begin_term((2, 1), &|| {});
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].tenant(), None);
+        assert_eq!(
+            sink.lanes.queued("acme"),
+            [
+                "checkpoint seq 300 of tenant acme",
+                "checkpoint seq 301 of tenant acme",
+                "checkpoint seq 302 of tenant acme"
+            ]
+        );
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The lane of a tenant no longer served leaves the set and its thread ends; a served
+    /// tenant's lane goes on.
+    #[test]
+    fn the_lane_of_a_tenant_no_longer_served_stops() {
+        let fake = Arc::new(Fake::default());
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let of = |t: &str, seq: u64| Checkpoint {
+            tenant: Some(t.into()),
+            ..cp(seq)
+        };
+        h.push(&of("acme", 1));
+        h.push(&of("beta", 1));
+        wait_until(|| h.delivered() == 2);
+        assert_eq!(sink.lanes.running(), ["acme", "beta"]);
+        sink.retire_lanes_except(|t| t == "beta");
+        assert_eq!(sink.lanes.running(), ["beta"]);
+        wait_until(|| sink.lanes.retired() == 0);
+        h.push(&of("beta", 2));
+        wait_until(|| fake.of("beta") == [1, 2]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A lane whose thread ended on its own (a panic in a delivery) is started again at its
+    /// chain's next item.
+    #[test]
+    fn a_lane_whose_thread_ended_on_its_own_is_started_again() {
+        struct PanicsOnce(Arc<Fake>, std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl Deliver for PanicsOnce {
+            async fn deliver(&self, s: &Shipped) -> Result<(), String> {
+                if !self.1.swap(true, Ordering::SeqCst) && s.tenant().is_some() {
+                    panic!("a delivery that panics, for this test");
+                }
+                FakeRef(self.0.clone()).deliver(s).await
+            }
+        }
+        let fake = Arc::new(Fake::default());
+        let shared: Arc<dyn Deliver> = Arc::new(PanicsOnce(
+            fake.clone(),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let sink = CheckpointSink::with_lanes(
+            Arc::new(move || Ok(Box::new(SharedDeliver(shared.clone())) as Box<dyn Deliver>)),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let of = |seq: u64| Checkpoint {
+            tenant: Some("acme".into()),
+            ..cp(seq)
+        };
+        h.push(&of(1));
+        wait_until(|| {
+            let set = sink.lanes.lock();
+            set.lanes.get("acme").is_some_and(|l| l.queue.ended())
+        });
+        h.push(&of(2));
+        wait_until(|| fake.of("acme") == [2]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Each line a lane's delivery thread logs names its tenant (`tenant=acme`), the default
+    /// chain's none.
+    #[test]
+    fn a_lanes_log_lines_name_its_tenant() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let fake = Arc::new(Fake::default());
+        *fake.fail_tenant.lock().unwrap() = Some("acme".into());
+        tracing::subscriber::with_default(sub, || {
+            let sink = CheckpointSink::with_deliver(
+                Box::new(FakeRef(fake.clone())),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            let h = sink.handle();
+            h.push(&Checkpoint {
+                tenant: Some("acme".into()),
+                ..cp(7)
+            });
+            wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 2);
+            sink.shutdown(Duration::from_millis(100));
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let failed: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("delivery failed; retrying"))
+            .collect();
+        assert!(!failed.is_empty(), "{text}");
+        assert!(failed.iter().all(|l| l.contains("tenant=acme")), "{text}");
     }
 
     /// Plan PR 5, part 5c: a tenant's items go under a place of their own: the S3 prefix

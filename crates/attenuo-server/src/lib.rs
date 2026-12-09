@@ -1391,6 +1391,17 @@ pub async fn run(
             }),
         ));
     }
+    if state.tenancy().is_some() {
+        // A tenant's notifier that could not start is tried again now and then.
+        let ticks = tenancy::workers::retry_held_ticks(state.clone(), stopped());
+        tasks.push((
+            "tenant notifier retry",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
     if state.retention.prune == config::PruneMode::Auto {
         let ticks = auto_prune::auto_prune_ticks(state.clone(), stopped());
         tasks.push((

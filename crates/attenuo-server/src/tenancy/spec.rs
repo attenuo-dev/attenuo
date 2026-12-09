@@ -860,11 +860,11 @@ fn check_sections(
         // A tenant's notifier signs with the secret of its own file: required, and read now
         // (from the bytes the digest covers), so one too short is refused at load.
         if let Some(n) = &c.approvals.notify {
-            n.validate()?;
+            n.validate_for_tenant()?;
             tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         if let Some(n) = &c.leases.notify {
-            n.validate()?;
+            n.validate_for_tenant()?;
             tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         crate::audit_export::config::check(&c.audit.export)?;

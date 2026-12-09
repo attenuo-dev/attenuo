@@ -450,6 +450,23 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
             )
             .expect_err(table);
             assert!(e.to_string().contains("only moves forward"), "{table}: {e}");
+            // The trigger runs before the policy; with it off for a moment (as the owner, in
+            // this test's own schema), the policy's own check of an update refuses the move
+            // as well.
+            schema
+                .admin
+                .execute_batch(&format!("ALTER TABLE {table} DISABLE TRIGGER USER"))
+                .unwrap();
+            let moved = changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = 'bb' WHERE tenant = 'aa'"),
+            );
+            schema
+                .admin
+                .execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER"))
+                .unwrap();
+            refused_by_policy(moved, &format!("{table}: a row moved to another tenant"));
         } else if table != &"run_spans" {
             refused_by_policy(
                 changed(

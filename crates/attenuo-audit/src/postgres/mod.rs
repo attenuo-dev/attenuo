@@ -1157,7 +1157,11 @@ impl Writer for PostgresLeaseStore {
 /// ([`TenantConns::outside_default`]), so the default tenant and the platform always keep at
 /// least one, also while every kind of job runs during a flood. With a pool of 16 or more,
 /// one connection beyond the tenants' total is always left to the jobs; with a smaller pool a
-/// job may wait for a tenant's connection to come back.
+/// job may wait for a tenant's connection to come back, and the reverse: on a pool of 4 the
+/// tenants and the jobs together hold at most 3, so while three kinds of job hold their
+/// connection every tenant's call waits and may be refused `CONNECTIONS_FULL`. One connection
+/// per kind serves every tenant: a tenant's notices and export wait their turn behind the
+/// other tenants' (the server's notifiers read and settle again a call refused so).
 #[derive(Debug)]
 pub(crate) struct TenantConns {
     /// The bound of one tenant.

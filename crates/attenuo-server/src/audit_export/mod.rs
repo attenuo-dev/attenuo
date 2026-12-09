@@ -606,9 +606,11 @@ impl SinkHandle {
             None => format!("audit-export-{name}"),
             Some(t) => format!("export-{t}-{name}"),
         };
+        let span = crate::sink::tenant_span(tenant.as_ref().map(TenantId::as_str));
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                let _span = span.entered();
                 let body = move || {
                     #[cfg(test)]
                     let _ = watch.job.set(attenuo_audit::BackgroundJob::current());
@@ -720,11 +722,9 @@ impl AuditExport {
     /// request in flight is cut. Returns once every sink's thread has ended, or soon after
     /// `grace` (a thread still finishing its last statement is not waited for longer).
     pub fn shutdown(&self, grace: Duration) {
-        let until = Instant::now() + grace;
-        for s in &self.sinks {
-            s.stop(until);
-        }
-        let end = until + Duration::from_millis(500);
+        let until = crate::sink::instant_after(Instant::now(), grace);
+        self.stop_by(until);
+        let end = crate::sink::instant_after(until, Duration::from_millis(500));
         for s in &self.sinks {
             let rx = s
                 .done
@@ -734,6 +734,15 @@ impl AuditExport {
             if let Some(rx) = rx {
                 let _ = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
             }
+        }
+    }
+}
+
+impl AuditExport {
+    /// Begin a stop that delivers what was committed until `until`, without waiting.
+    pub(crate) fn stop_by(&self, until: Instant) {
+        for s in &self.sinks {
+            s.stop(until);
         }
     }
 }

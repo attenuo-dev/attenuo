@@ -625,7 +625,8 @@ impl TenantRegistry {
     }
 
     /// The map of every tenant's notifiers and export sinks, for
-    /// [`crate::tenancy::workers::reconcile`], which holds it while it starts and stops them.
+    /// [`crate::tenancy::workers::reconcile`], which copies it and puts the new map in place,
+    /// holding the lock for neither the reads nor the starts between.
     pub(crate) fn workers_lock(
         &self,
     ) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<crate::tenancy::workers::TenantWorkers>>>

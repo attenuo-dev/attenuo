@@ -2038,7 +2038,95 @@ impl<K: NotifyTarget> NotifySection<K> {
         }
         Ok(())
     }
+
+    /// [`validate`](Self::validate), and the bounds of a notifier in a `tenant.toml`
+    /// ([`TENANT_NOTIFY_BOUNDS`]): a tenant's settings may not hold a delivery thread on one
+    /// request, grow its queue or put off its retries past what the platform allows. The
+    /// platform's own sections keep their wider range. Its `url` is `https://`, or `http://`
+    /// to a literal loopback address, as an export sink's.
+    ///
+    /// # Errors
+    ///
+    /// As [`validate`](Self::validate), a `url` that is plain `http://` to another host, or a
+    /// key past its bound; the message names the key and the bounds.
+    pub fn validate_for_tenant(&self) -> anyhow::Result<()> {
+        self.validate()?;
+        let section = K::SECTION;
+        // A tenant's notices go out under the export rule: https://, or plain http:// to a
+        // literal loopback address only, so none crosses the network in cleartext.
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|e| anyhow::anyhow!("{section} url is not a URL ({e})"))?;
+        let host = url.host_str().unwrap_or_default();
+        let plain_ok =
+            url.scheme() == "http" && crate::audit_export::config::literal_loopback(host);
+        if url.scheme() != "https" && !plain_ok {
+            anyhow::bail!(
+                "{section} url must be https:// in a tenant's file, or http:// to a literal \
+                 loopback address (127.0.0.0/8 or [::1]; localhost is a name and does not \
+                 count), so that no notice crosses the network in cleartext"
+            );
+        }
+        let b = TENANT_NOTIFY_BOUNDS;
+        let queue = u64::try_from(self.queue_capacity).unwrap_or(u64::MAX);
+        for (key, value, (lo, hi)) in [
+            ("timeout_seconds", self.timeout_seconds, b.timeout_seconds),
+            ("queue_capacity", queue, b.queue_capacity),
+            ("max_attempts", u64::from(self.max_attempts), b.max_attempts),
+            (
+                "initial_backoff_ms",
+                self.initial_backoff_ms,
+                b.initial_backoff_ms,
+            ),
+            (
+                "max_backoff_seconds",
+                self.max_backoff_seconds,
+                b.max_backoff_seconds,
+            ),
+            ("max_lag_seconds", self.max_lag_seconds, b.max_lag_seconds),
+            (
+                "outbox_retention_seconds",
+                self.outbox_retention_seconds,
+                b.outbox_retention_seconds,
+            ),
+        ] {
+            if value < lo || value > hi {
+                anyhow::bail!("{section} {key} must be between {lo} and {hi} in a tenant's file");
+            }
+        }
+        Ok(())
+    }
 }
+
+/// The range of each setting of a notifier in a `tenant.toml`, both ends included
+/// ([`NotifySection::validate_for_tenant`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantNotifyBounds {
+    /// `timeout_seconds`: one request, at most as long as an `[[audit.export]]` request.
+    pub timeout_seconds: (u64, u64),
+    /// `queue_capacity`.
+    pub queue_capacity: (u64, u64),
+    /// `max_attempts`.
+    pub max_attempts: (u64, u64),
+    /// `initial_backoff_ms`.
+    pub initial_backoff_ms: (u64, u64),
+    /// `max_backoff_seconds`.
+    pub max_backoff_seconds: (u64, u64),
+    /// `max_lag_seconds`.
+    pub max_lag_seconds: (u64, u64),
+    /// `outbox_retention_seconds`.
+    pub outbox_retention_seconds: (u64, u64),
+}
+
+/// The bounds of a tenant's notifier settings.
+pub const TENANT_NOTIFY_BOUNDS: TenantNotifyBounds = TenantNotifyBounds {
+    timeout_seconds: (1, 300),
+    queue_capacity: (1, 4096),
+    max_attempts: (1, 100),
+    initial_backoff_ms: (1, 600_000),
+    max_backoff_seconds: (1, 3600),
+    max_lag_seconds: (1, 30 * 86_400),
+    outbox_retention_seconds: (1, 90 * 86_400),
+};
 
 /// What the server logs when a loaded policy asks for approvals and `[approvals] client_id`
 /// is unset (SR-64), at startup and after a policy reload.
@@ -4772,6 +4860,35 @@ fn check_archive_dir(dir: &std::path::Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A tenant's notifier follows the export rule: `https://`, or plain `http://` to a
+    /// literal loopback address only (a name, `localhost` included, can resolve anywhere).
+    /// The platform's keeps its rule (plain `http://` to another host is a warning).
+    #[test]
+    fn a_tenants_notifier_url_is_https_or_a_literal_loopback_address() {
+        use super::{ForApprovals, NotifySection};
+        for ok in [
+            "https://hook.example/n",
+            "http://127.0.0.1:8080/n",
+            "http://127.9.9.9/n",
+            "http://[::1]:9/n",
+        ] {
+            NotifySection::<ForApprovals>::with_url(ok)
+                .validate_for_tenant()
+                .unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for refused in [
+            "http://hook.example/n",
+            "HTTP://hook.example/n",
+            "http://localhost:8080/n",
+            "http://10.0.0.5/n",
+        ] {
+            let n = NotifySection::<ForApprovals>::with_url(refused);
+            let e = n.validate_for_tenant().unwrap_err().to_string();
+            assert!(e.contains("must be https://"), "{refused}: {e}");
+            n.validate().unwrap();
+        }
+    }
+
     #[test]
     fn prefix_on_a_path_argument_in_root_grants_is_a_warning_not_an_error() {
         let text = r#"

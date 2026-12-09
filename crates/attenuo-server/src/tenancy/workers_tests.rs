@@ -201,14 +201,14 @@ fn tenant_notify(f: &Fixture, name: &str, approvals: Option<&str>, leases: Optio
         secret_file(&dir, "approvals.secret", &signing(name, "approvals"));
         add.push_str(&format!(
             "[approvals.notify]\nurl = \"{url}\"\nsecret_path = \"approvals.secret\"\n\
-             initial_backoff_ms = 20\nmax_backoff_seconds = 1\nmax_attempts = 1000\n"
+             initial_backoff_ms = 20\nmax_backoff_seconds = 1\nmax_attempts = 100\n"
         ));
     }
     if let Some(url) = leases {
         secret_file(&dir, "leases.secret", &signing(name, "leases"));
         add.push_str(&format!(
             "[leases.notify]\nurl = \"{url}\"\nsecret_path = \"leases.secret\"\n\
-             initial_backoff_ms = 20\nmax_backoff_seconds = 1\nmax_attempts = 1000\n"
+             initial_backoff_ms = 20\nmax_backoff_seconds = 1\nmax_attempts = 100\n"
         ));
     }
     f.edit_tenant(name, |t| format!("{t}{add}"));
@@ -572,6 +572,202 @@ async fn a_slow_tenant_receiver_holds_up_no_other() {
     assert_eq!(open_notices(&state, "alpha"), 3);
 }
 
+/// A tenant's notifier settings are bounded (`TENANT_NOTIFY_BOUNDS`): each key past its
+/// bound refuses the tenant's load and names the key, and the bound itself is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_notifier_settings_past_their_bounds_refuse_the_load() {
+    let hook = Hook::new().await;
+    let b = crate::config::TENANT_NOTIFY_BOUNDS;
+    for (key, hi) in [
+        ("timeout_seconds", b.timeout_seconds.1),
+        ("queue_capacity", b.queue_capacity.1),
+        ("max_attempts", b.max_attempts.1),
+        ("initial_backoff_ms", b.initial_backoff_ms.1),
+        ("max_backoff_seconds", b.max_backoff_seconds.1),
+        ("max_lag_seconds", b.max_lag_seconds.1),
+        ("outbox_retention_seconds", b.outbox_retention_seconds.1),
+    ] {
+        for (value, loads) in [(hi, true), (hi + 1, false)] {
+            for section in ["approvals", "leases"] {
+                let f = fixture();
+                if section == "approvals" {
+                    tenant_notify(&f, "alpha", Some(&hook.url), None);
+                } else {
+                    tenant_notify(&f, "alpha", None, Some(&hook.url));
+                }
+                f.edit_tenant("alpha", |t| {
+                    // Each key once in the section: the helper's own value goes.
+                    let t = t
+                        .lines()
+                        .filter(|l| !l.starts_with(&format!("{key} =")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let at = format!("{section}.secret\"\n");
+                    t.replacen(&at, &format!("{at}{key} = {value}\n"), 1) + "\n"
+                });
+                let (_app, state) = f.server();
+                let entry = &state.tenants().others().entries["alpha"];
+                let error = entry.last_error.clone().unwrap_or_default();
+                if loads {
+                    assert!(entry.spec.is_some(), "{section} {key} = {value}: {error}");
+                } else {
+                    assert!(entry.spec.is_none(), "{section} {key} = {value}");
+                    assert!(
+                        error.contains(key) && error.contains("tenant's file"),
+                        "{section} {key} = {value}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    // The platform's own section keeps its range.
+    let mut f = fixture();
+    platform_notify(&mut f, &hook.url, &hook.url);
+    f.config.approvals.notify.as_mut().unwrap().timeout_seconds = b.timeout_seconds.1 + 1;
+    let (_app, state) = f.server();
+    assert!(tenant(&state, "default").await.approval_notifier.is_some());
+}
+
+/// A server's shutdown returns within its grace though a tenant's receiver never answers: the
+/// delivery thread, held on that request, is not waited for past the grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_returns_within_its_grace_though_a_tenant_receiver_never_answers() {
+    let hook = Hook::new().await;
+    hook.set(Mode::Hang);
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), Some(&hook.url));
+    f.edit_tenant("alpha", |t| {
+        t.replace(
+            "secret_path = \"approvals.secret\"\n",
+            "secret_path = \"approvals.secret\"\ntimeout_seconds = 300\n",
+        )
+    });
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    ask(&app, "alpha", &root).await;
+    until("the request that never ends", || {
+        hook.attempts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    let workers = state.tenants().all_workers();
+    assert_eq!(workers.len(), 1);
+    let started = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        for w in workers {
+            w.shutdown(Duration::from_millis(300));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the shutdown took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A tenant's notifier stopped by a reload while its request hangs ends its delivery thread by
+/// that request's timeout, which a tenant's file bounds: no thread is held past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_tenant_notifier_ends_its_thread_by_its_timeout() {
+    let hook = Hook::new().await;
+    hook.set(Mode::Hang);
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    f.edit_tenant("alpha", |t| {
+        t.replace(
+            "secret_path = \"approvals.secret\"\n",
+            "secret_path = \"approvals.secret\"\ntimeout_seconds = 1\n",
+        )
+    });
+    let (app, state) = f.server();
+    let id = TenantId::parse("alpha").unwrap();
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    ask(&app, "alpha", &root).await;
+    until("the request that never ends", || {
+        hook.attempts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    let running = crate::tenancy::workers::of(&state, &id)
+        .unwrap()
+        .approval_notifier()
+        .unwrap();
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    let stopped = Instant::now();
+    until("the delivery thread ends", || running.delivery_ended()).await;
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "ended after {:?}",
+        stopped.elapsed()
+    );
+}
+
+/// A tenant's request is served while a reconcile is held in its build: the reconcile reads
+/// and starts on a copy of the registry's map, so the lock a request takes to read the
+/// tenant's notifiers is never held meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_request_is_served_while_a_reconcile_builds() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    let (app, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let held_state = Arc::clone(&state);
+    let held = tokio::task::spawn_blocking(move || {
+        crate::tenancy::workers::WHILE_BUILDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                let _ = go_rx.recv();
+            }));
+        });
+        crate::tenancy::forget_unserved(&held_state);
+    });
+    until("the reconcile is held", || entered_rx.try_recv().is_ok()).await;
+    let request = tokio::spawn(async move { ask(&app, "alpha", &root).await });
+    let served = tokio::time::timeout(Duration::from_secs(5), request).await;
+    go_tx.send(()).unwrap();
+    held.await.unwrap();
+    assert!(served.is_ok(), "the request waited for the reconcile");
+}
+
+/// A tenant's notifier that could not start is held: its notices are stored in the outbox all
+/// the same, its status is degraded, and the notifier started by the next try delivers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_notifier_that_could_not_start_stores_its_notices_for_a_later_start() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), Some(&hook.url));
+    // The start of each of `alpha`'s two notifiers fails, on this thread.
+    crate::tenancy::workers::FAIL_NOTIFIER_STARTS.with(|n| n.set(2));
+    let (app, state) = f.server();
+    assert!(crate::tenancy::workers::any_held(&state));
+    let alpha = tenant(&state, "alpha").await;
+    let held = alpha.approval_notifier.clone().expect("a held notifier");
+    let status = held.status();
+    assert!(status.degraded, "{status:?}");
+    let (root, _) = mint_root(&state, &alpha);
+    let id = ask(&app, "alpha", &root).await;
+    assert_eq!(open_notices(&state, "alpha"), 1, "the notice is stored");
+    assert_eq!(hook.attempts.load(Ordering::SeqCst), 0);
+    // The next try starts them: the stored notice is delivered.
+    assert!(crate::tenancy::workers::retry_held(&state));
+    until("the stored notice", || hook.count() >= 1).await;
+    assert_eq!(approval_ids(&hook), [id]);
+    until("its row closed", || open_notices(&state, "alpha") == 0).await;
+    assert!(!crate::tenancy::workers::any_held(&state));
+    assert!(!crate::tenancy::workers::retry_held(&state), "nothing held");
+    let alpha = tenant(&state, "alpha").await;
+    let running = alpha.approval_notifier.clone().unwrap();
+    assert!(!running.is_held() && !running.status().degraded);
+    assert!(!held.status().last_error.unwrap().contains("alpha"));
+}
+
 /// Each tenant's export sink sends its own chain's records only: never one of `beta`'s or of
 /// the default chain, which the platform's sink sends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -650,7 +846,7 @@ async fn a_tenant_url_outside_egress_or_at_an_own_listener_refuses_the_load() {
     let admin = SocketAddr::from(([127, 0, 0, 1], 47_311));
     for (url, why) in [
         ("http://127.0.0.2:9/hook".to_owned(), "egress_allow"),
-        ("http://elsewhere.example/hook".to_owned(), "egress_allow"),
+        ("https://elsewhere.example/hook".to_owned(), "egress_allow"),
         (format!("http://{admin}/hook"), "own listeners"),
     ] {
         for section in ["approvals", "leases", "export"] {
@@ -706,7 +902,7 @@ impl reqwest::dns::Resolve for Table {
 async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request() {
     // The admin listener: keeps what each connection sent it. (A connection may be made: the
     // check sees the peer it reached, and drops the connection before a request is written.
-    // Over https:// the handshake comes first, so a TLS hello may arrive; never a request.)
+    // Over https:// the whole TLS handshake comes first; never a request.)
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = listener.local_addr().unwrap();
     let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -730,7 +926,7 @@ async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request()
     tenant_notify(
         &f,
         "alpha",
-        Some(&format!("http://hook.test:{port}/hook")),
+        Some(&format!("https://hook.test:{port}/hook")),
         None,
     );
     // An export sink to a name is https:// (plain http only to a literal loopback address).
@@ -777,10 +973,125 @@ async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request()
             !text.contains("POST ") && !text.contains("HTTP/1.1\r\n"),
             "the admin listener was sent a request: {text:?}"
         );
-        // The notifier's connections (plain http://) carry nothing at all.
+        // Nothing but the start of a TLS handshake, which this listener does not answer.
         assert!(bytes.is_empty() || bytes.first() == Some(&0x16), "{text:?}");
     }
     assert_eq!(open_notices(&state, "alpha"), 1, "the notice stays open");
+}
+
+/// Over `https://`, a listed name that resolves to an own listener that speaks TLS: the TLS
+/// handshake completes (the tenant's sink trusts the listener's certificate), and still no
+/// request is written on the connection. The check of the peer runs after the handshake and
+/// before any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_tls_an_own_listener_may_see_a_handshake_but_never_a_request() {
+    let now = time::OffsetDateTime::now_utc();
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "hook test CA");
+    ca_params.not_before = now - time::Duration::days(1);
+    ca_params.not_after = now + time::Duration::days(30);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["hook.test".to_owned()]).unwrap();
+    leaf_params.not_before = now - time::Duration::days(1);
+    leaf_params.not_after = now + time::Duration::days(30);
+    let leaf = leaf_params
+        .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
+        .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap(),
+    );
+    // The admin listener, over TLS: counts the handshakes that complete, and keeps what each
+    // connection sent after its handshake.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = listener.local_addr().unwrap();
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let (h, keep) = (Arc::clone(&handshakes), Arc::clone(&received));
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (h, keep) = (Arc::clone(&h), Arc::clone(&keep));
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut bytes).await;
+                keep.lock().unwrap().push(bytes);
+            });
+        }
+    });
+    let mut f = fixture();
+    f.config.admin.listen = Some(admin);
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("hook.test".into());
+    }
+    std::fs::write(f.tenant_dir("alpha").join("hook-ca.pem"), ca.pem()).unwrap();
+    tenant_export(
+        &f,
+        "alpha",
+        &format!("https://hook.test:{}/hook", admin.port()),
+    );
+    f.edit_tenant("alpha", |t| {
+        t.replace(
+            "poll_interval_ms = 20\n",
+            "poll_interval_ms = 20\ntimeout_seconds = 1\nca_pem_path = \"hook-ca.pem\"\n",
+        )
+    });
+    let resolver = Arc::new(Table(HashMap::from([(
+        "hook.test".to_owned(),
+        vec![IpAddr::from([127, 0, 0, 1])],
+    )])));
+    let mut base = f.config.clone();
+    base.tenancy = None;
+    let state = Arc::new(
+        AppState::from_config(&base)
+            .unwrap()
+            .with_tenancy_resolving_for_tests(&f.config, resolver)
+            .unwrap(),
+    );
+    let app = f.router(&state);
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    ask(&app, "alpha", &root).await;
+    until("a failed batch", || {
+        sample(
+            &state,
+            "attenuo_audit_export_failures_total{sink=\"siem\",tenant=\"alpha\"}",
+        ) >= 2
+    })
+    .await;
+    assert!(
+        handshakes.load(Ordering::SeqCst) >= 1,
+        "the handshake completes: the listener's certificate is trusted"
+    );
+    until("each connection closed", || {
+        received.lock().unwrap().len() >= handshakes.load(Ordering::SeqCst).min(1)
+    })
+    .await;
+    for bytes in received.lock().unwrap().iter() {
+        assert!(
+            bytes.is_empty(),
+            "the admin listener was sent a request over TLS: {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
 }
 
 /// A tenant's notifier signs with the secret of its own `secret_path` file: a file without
@@ -1022,4 +1333,34 @@ async fn a_tenants_reload_starts_changes_and_stops_its_notifier() {
     until("the kept notice", || second.count() >= 2).await;
     assert_eq!(approval_ids(&second).last(), Some(&three));
     until("settled", || open_notices(&state, "alpha") == 0).await;
+}
+
+/// A tenant no longer served has its lane of the checkpoint sink stopped at the reconcile;
+/// a served tenant's lane goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
+    let mut f = fixture();
+    f.config.audit.sink = Some(
+        toml::from_str(&format!(
+            "kind = \"file\"\npath = \"{}\"\n",
+            f._tmp.path().join("checkpoints.jsonl").display()
+        ))
+        .unwrap(),
+    );
+    let (_app, state) = f.server();
+    let sink = state.checkpoint_sink.as_ref().expect("a sink");
+    for (tenant, seq) in [("alpha", 1), ("beta", 1)] {
+        sink.handle().push(&attenuo_audit::Checkpoint {
+            seq,
+            head_hash: format!("{seq:064x}"),
+            at: "2026-10-23T00:00:00Z".into(),
+            kid: "k1".into(),
+            signature: "sig".into(),
+            tenant: Some(tenant.into()),
+        });
+    }
+    assert_eq!(sink.lane_tenants(), ["alpha", "beta"]);
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["beta"]);
 }

@@ -362,6 +362,8 @@ attenuo is an inline, fail-closed decision point: when it is down or swamped, ev
 
 Your reverse proxy or load balancer is still the place for connection limits per client address and for limits across replicas; attenuo does not read `X-Forwarded-For`.
 
+**Threads per tenant** (with tenancy on, which cannot be turned on yet). Each tenant's `[approvals.notify]` and `[leases.notify]` run two threads each, each `[[audit.export]]` sink one, and `[audit.sink]` one more per tenant chain once it had a checkpoint: up to seven for a tenant with both notifiers and two sinks, on every node, a standby included (there they wait and deliver nothing). Size the process's thread limit (`ulimit -u`, the container's `pids` limit) for the tenants you serve. A removed or disabled tenant's threads stop; its lane of `[audit.sink]` after at most 60 seconds ([tenant notifiers and export sinks](../reference/config.md#the-tenant-file-tenanttoml)).
+
 ## Admin operators
 
 Give each person who operates the server a token of their own, with the least role they need ([ADR-0016](../decisions/0016-admin-operators.md), [config](../reference/config.md#adminoperators)):

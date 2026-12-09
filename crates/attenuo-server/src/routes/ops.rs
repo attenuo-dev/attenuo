@@ -173,11 +173,15 @@ pub async fn readyz(
     if let Some(sink) = &state.checkpoint_sink {
         let status = sink.status();
         if status.degraded {
+            // Which tenants' lanes lag or fail, by name, in the log only: the probe is not
+            // authenticated, so its body says no more than `degraded`.
+            let lanes = sink.degraded_lanes().join(",");
             tracing::warn!(
                 queued = status.queued,
                 capacity = status.capacity,
                 lag_seconds = status.lag.as_secs(),
                 last_error = status.last_error.as_deref().unwrap_or(""),
+                tenant_lanes = %lanes,
                 "readiness: [audit.sink] is degraded"
             );
             if state.sink_fails_readiness {

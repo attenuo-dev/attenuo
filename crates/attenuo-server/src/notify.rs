@@ -58,13 +58,14 @@
 //! secret in the environment variable `secret_env` ([`signature`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, TenantServerStore,
+    Approval, ApprovalState, ApprovalStore, AuditError, NewNotice, NoticeOutbox, OutboxNotice,
+    TenantServerStore,
 };
 use attenuo_core::{Clock, LeaseId, TenantId};
 use serde_json::{json, Value};
@@ -357,22 +358,61 @@ impl QueueItem for Notice {
 }
 
 /// The queue's [`Settle`] hook: keeps each notice's outbox row in step with its delivery. A
-/// write that fails is logged and leaves the row open, so it is delivered again after the
-/// next restart (the receiver deduplicates by `event_id`).
+/// write the store refuses for a passing reason (`transient`: a busy pool or connection, a
+/// lost link) is tried again a few times (`SETTLE_WAITS`); one that still fails is logged
+/// and leaves the row open, so it is delivered again after the next restart (the receiver
+/// deduplicates by `event_id`).
 ///
 /// It also hands the delivery thread the rows a restart left open, and those stored while it
 /// works through them (`Backlog`), a batch at a time whenever the queue runs empty, so that
 /// none is dropped for lack of room (SR-93) and they go out in the order they were stored.
 /// It reads only the rows of its own notifier ([`NoticeStream::kind_prefix`]).
-#[derive(Debug)]
 pub struct OutboxSettle {
     stream: NoticeStream,
-    store: Arc<dyn TenantServerStore>,
+    store: Arc<dyn NoticeOutbox>,
     metrics: Arc<Metrics>,
     /// A tenant's notifier's own counters ([`NotifierOwner`]); `None` for the platform's.
     own: Option<Arc<NotifyCounters>>,
     backlog: Arc<Backlog>,
     clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for OutboxSettle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxSettle")
+            .field("stream", &self.stream)
+            .field("backlog", &self.backlog)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The waits before each new try of a settle write the store refused for a passing reason:
+/// three more tries, about a second in all, on the delivery thread.
+const SETTLE_WAITS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(800),
+];
+
+/// The longest wait before the backlog is read again after a read the store refused for a
+/// passing reason; the wait doubles from [`BACKLOG_RETRY_FIRST`] up to it.
+const BACKLOG_RETRY_MAX: Duration = Duration::from_secs(5);
+/// The first such wait.
+const BACKLOG_RETRY_FIRST: Duration = Duration::from_millis(100);
+
+/// Reads in a row refused for a passing reason after which the drain ends as for any other
+/// failure (the rows left stay open for the next restart): about ten minutes of tries.
+const BACKLOG_RETRY_TRIES: u32 = 125;
+
+/// A store error that may pass if tried again soon: the pool, a job's connection or a share
+/// was busy (`Overloaded`), or the database could not be reached or answered with an error
+/// (`Storage`, `Database`). On Postgres the notifiers of every tenant share one connection
+/// per kind of work, so a busy connection is an everyday event, not a fault.
+fn transient(e: &AuditError) -> bool {
+    matches!(
+        e,
+        AuditError::Overloaded(_) | AuditError::Storage(_) | AuditError::Database(_)
+    )
 }
 
 /// The outbox rows not yet handed to the queue after a restart: the open ones with a row id
@@ -400,6 +440,9 @@ pub struct OutboxSettle {
 struct Backlog {
     cursor: Mutex<Cursor>,
     draining: AtomicBool,
+    /// Reads in a row the store refused for a passing reason ([`transient`]); the drain goes
+    /// on, read again after a wait that grows with it ([`Settle::refill_again`]).
+    failed_reads: AtomicU32,
 }
 
 /// Where the backlog's reads are, and the term of the queue (`None` ungated, or before the
@@ -428,8 +471,11 @@ impl OutboxSettle {
     }
 
     /// The next open rows of the backlog, oldest first, at most `room`. A row of a type this
-    /// version does not know is skipped. A read that finds nothing ends the backlog; one that
-    /// fails ends it too, logged, and the rows left stay open for the next restart.
+    /// version does not know is skipped. A read that finds nothing ends the backlog. A read
+    /// the store refuses for a passing reason ([`transient`]) does not: it returns nothing,
+    /// and the queue asks again after a wait ([`Settle::refill_again`]), up to
+    /// [`BACKLOG_RETRY_TRIES`] times in a row. Any other failure, or one more, ends it,
+    /// logged, and the rows left stay open for the next restart.
     fn next_backlog(&self, room: usize) -> Vec<Notice> {
         let section = self.stream.section();
         let prefix = self.stream.kind_prefix();
@@ -439,8 +485,21 @@ impl OutboxSettle {
                 .store
                 .outbox_open_between_of(prefix, cursor.after, i64::MAX, room)
             {
-                Ok(rows) => rows,
+                Ok(rows) => {
+                    self.backlog.failed_reads.store(0, Ordering::Release);
+                    rows
+                }
+                Err(e)
+                    if transient(&e)
+                        && self.backlog.failed_reads.load(Ordering::Acquire)
+                            < BACKLOG_RETRY_TRIES =>
+                {
+                    let n = self.backlog.failed_reads.fetch_add(1, Ordering::AcqRel) + 1;
+                    tracing::warn!(error = %e, failed_reads = n, "{section} could not read the outbox for now: reading it again soon");
+                    break;
+                }
                 Err(e) => {
+                    self.backlog.failed_reads.store(0, Ordering::Release);
                     tracing::error!(error = %e, "{section} could not read the outbox: notices stored before the restart and not yet queued are left until the next one");
                     self.backlog.draining.store(false, Ordering::Release);
                     break;
@@ -469,21 +528,64 @@ impl OutboxSettle {
     }
 }
 
+/// The wait before the backlog is read again after `n` reads in a row the store refused for a
+/// passing reason: doubling from [`BACKLOG_RETRY_FIRST`], at most [`BACKLOG_RETRY_MAX`].
+fn backlog_retry_wait(n: u32) -> Duration {
+    BACKLOG_RETRY_FIRST
+        .saturating_mul(1u32 << n.saturating_sub(1).min(16))
+        .min(BACKLOG_RETRY_MAX)
+}
+
+/// `now` plus `d`, or the latest time the clock holds when that is past it: never a panic.
+fn utc_after(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
+    time::Duration::try_from(d)
+        .ok()
+        .and_then(|d| now.checked_add(d))
+        .unwrap_or_else(|| time::PrimitiveDateTime::MAX.assume_offset(now.offset()))
+}
+
+/// `now` less `d`, or the earliest time the clock holds when that is before it: never a
+/// panic (a retention that long keeps everything).
+fn utc_before(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
+    time::Duration::try_from(d)
+        .ok()
+        .and_then(|d| now.checked_sub(d))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
 impl Settle<Notice> for OutboxSettle {
     fn settled(&self, n: &Notice, how: Settled) {
         let Some(row) = n.row else {
             return;
         };
-        let now = self.clock.now_utc();
-        let closed = match how {
-            Settled::Delivered => self.store.outbox_delivered(row, now),
-            Settled::GaveUp { attempts } => self.store.outbox_given_up(row, attempts, now),
-            Settled::Dropped => self.store.outbox_given_up(row, n.attempts, now),
-            Settled::Retry { attempts, wait } => self
-                .store
-                .outbox_retry(row, attempts, now + wait)
-                .map(|()| false),
+        let write = || {
+            let now = self.clock.now_utc();
+            match how {
+                Settled::Delivered => self.store.outbox_delivered(row, now),
+                Settled::GaveUp { attempts } => self.store.outbox_given_up(row, attempts, now),
+                Settled::Dropped => self.store.outbox_given_up(row, n.attempts, now),
+                Settled::Retry { attempts, wait } => self
+                    .store
+                    .outbox_retry(row, attempts, utc_after(now, wait))
+                    .map(|()| false),
+            }
         };
+        let mut closed = write();
+        // A drop is told on the thread that pushed (a request's): no waits there.
+        let waits: &[Duration] = if how == Settled::Dropped {
+            &[]
+        } else {
+            &SETTLE_WAITS
+        };
+        for wait in waits {
+            match &closed {
+                Err(e) if transient(e) => {
+                    std::thread::sleep(*wait);
+                    closed = write();
+                }
+                _ => break,
+            }
+        }
         match closed {
             Ok(true) => self.counters().outbox_closed(),
             Ok(false) => {}
@@ -498,6 +600,11 @@ impl Settle<Notice> for OutboxSettle {
 
     fn refill(&self, room: usize) -> Vec<Notice> {
         self.next_backlog(room)
+    }
+
+    fn refill_again(&self) -> Option<Duration> {
+        let n = self.backlog.failed_reads.load(Ordering::Acquire);
+        (n > 0 && self.backlog.is_draining()).then(|| backlog_retry_wait(n))
     }
 
     /// A new term: drop what an earlier term queued, and read every open row again, oldest
@@ -641,6 +748,9 @@ impl Emitter {
     /// [`attenuo_audit::BackgroundJob::Notify`], so its store calls take that kind's
     /// connection and never a place of the tenant's requests; the platform's as it is.
     fn as_job<R>(&self, f: impl FnOnce() -> R) -> R {
+        // A tenant's: every line logged meanwhile names the tenant.
+        let _span =
+            crate::sink::tenant_span(self.owner.tenant.as_ref().map(TenantId::as_str)).entered();
         match self.owner.job() {
             Some(job) => job.run(f),
             None => f(),
@@ -964,7 +1074,8 @@ pub struct WebhookNotify {
     /// For log lines: the URL's host only, since a path or query may carry a credential.
     host: String,
     headers: reqwest::header::HeaderMap,
-    secret: Vec<u8>,
+    /// Zeroed when the notifier is dropped.
+    secret: zeroize::Zeroizing<Vec<u8>>,
     /// A tenant's notifier: the egress rule its client was built under, and that each
     /// request's URL is checked against first.
     egress: Option<Egress>,
@@ -1030,7 +1141,7 @@ impl WebhookNotify {
             url: url.to_string(),
             host,
             headers: map,
-            secret,
+            secret: zeroize::Zeroizing::new(secret),
             egress: None,
         })
     }
@@ -1047,7 +1158,7 @@ impl WebhookNotify {
     pub fn for_tenant(
         stream: NoticeStream,
         url: &str,
-        secret: Vec<u8>,
+        secret: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
         egress: Egress,
     ) -> anyhow::Result<Self> {
@@ -1220,7 +1331,7 @@ fn webhook_for_tenant<K: NotifyTarget>(
     let deliver = WebhookNotify::for_tenant(
         stream,
         &cfg.url,
-        t.secret.to_vec(),
+        t.secret.clone(),
         Duration::from_secs(cfg.timeout_seconds),
         t.egress.clone(),
     )?;
@@ -1257,11 +1368,11 @@ impl Channel {
         // it begins (`OutboxSettle::begin_term`).
         let backlog = Arc::new(match gate {
             Some(_) => Backlog::default(),
-            None => as_job(&|| backlog_at_start(stream, &*store)),
+            None => as_job(&|| backlog_at_start(stream, store.as_ref())),
         });
         let settle = OutboxSettle {
             stream,
-            store: store.clone(),
+            store: store.clone() as Arc<dyn NoticeOutbox>,
             metrics: metrics.clone(),
             own: owner.counters.clone(),
             backlog: backlog.clone(),
@@ -1277,6 +1388,7 @@ impl Channel {
                 counters: owner.counters.clone(),
                 job,
                 quiet: false,
+                tenant: owner.tenant.as_ref().map(ToString::to_string),
             },
         )?;
         if let Some(g) = gate {
@@ -1297,6 +1409,60 @@ impl Channel {
         }
         Ok(Self { queue, emit })
     }
+
+    /// The channel of a notifier that could not start: no thread, and its backlog drains for
+    /// good, so each notice is stored in the outbox and never queued. The notifier started
+    /// later reads every open row of its own ([`backlog_at_start`], or each term's read).
+    #[allow(clippy::too_many_arguments)]
+    fn held(
+        stream: NoticeStream,
+        limits: SinkLimits,
+        max_attempts: u32,
+        metrics: Arc<Metrics>,
+        store: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gated: bool,
+        owner: NotifierOwner,
+    ) -> Self {
+        let backlog = Arc::new(Backlog {
+            draining: AtomicBool::new(true),
+            ..Backlog::default()
+        });
+        let queue = Queue::unstarted(
+            limits,
+            stream.role(max_attempts),
+            metrics.clone(),
+            None,
+            QueueOwner {
+                counters: owner.counters.clone(),
+                job: owner.job(),
+                quiet: false,
+                tenant: owner.tenant.as_ref().map(ToString::to_string),
+            },
+        );
+        let emit = Emitter {
+            stream,
+            queue: queue.handle(),
+            store,
+            metrics,
+            clock,
+            backlog,
+            gated,
+            owner,
+        };
+        Self { queue, emit }
+    }
+}
+
+/// What `/readyz` and the status of a notifier that could not start say: no path, no error
+/// text, nothing of the tenant's files.
+const HELD_ERROR: &str = "not started: its notices are stored and wait for it to start";
+
+/// The status of a held notifier ([`Channel::held`]): degraded, at once.
+fn held_status(mut s: SinkStatus) -> SinkStatus {
+    s.degraded = true;
+    s.last_error = Some(HELD_ERROR.to_owned());
+    s
 }
 
 /// Pending approvals by when they expire.
@@ -1339,9 +1505,14 @@ impl Watch {
         self.wake.notify_all();
     }
 
-    /// Look at `id` again at `when`. `false` when the watcher is full.
+    /// Look at `id` again at `when`. `false` when the watcher is full. A stopped watcher
+    /// keeps nothing (a held or stopped notifier's: the next one reads the pending approvals
+    /// from the store).
     fn add(&self, id: &str, when: Instant) -> bool {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stop {
+            return true;
+        }
         if let Some(old) = st.at.remove(id) {
             st.due.remove(&(old, id.to_string()));
         } else if st.at.len() >= MAX_WATCHED {
@@ -1460,6 +1631,8 @@ pub struct ApprovalNotifier {
     emit: Emitter,
     watch: Arc<Watch>,
     watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// It could not start (`held`).
+    held: bool,
 }
 
 impl ApprovalNotifier {
@@ -1623,7 +1796,45 @@ impl ApprovalNotifier {
             emit,
             watch,
             watcher: Mutex::new(Some(watcher)),
+            held: false,
         })
+    }
+
+    /// A tenant's approval notifier that could not start: it runs no thread and delivers
+    /// nothing, but stores every notice in the outbox, so the notifier started later (the
+    /// next reconcile, [`crate::tenancy::workers`]) delivers them. Its status is degraded.
+    pub(crate) fn held(
+        cfg: &NotifySection<ForApprovals>,
+        metrics: Arc<Metrics>,
+        store: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gated: bool,
+        owner: NotifierOwner,
+    ) -> Self {
+        let Channel { queue, emit } = Channel::held(
+            NoticeStream::Approvals,
+            limits_of(cfg),
+            cfg.max_attempts,
+            metrics,
+            store,
+            clock.clone(),
+            gated,
+            owner,
+        );
+        let watch = Arc::new(Watch::new(clock));
+        watch.stop();
+        Self {
+            queue,
+            emit,
+            watch,
+            watcher: Mutex::new(None),
+            held: true,
+        }
+    }
+
+    /// Whether it could not start (`held`).
+    pub(crate) fn is_held(&self) -> bool {
+        self.held
     }
 
     /// A producer end for the pipeline and the approval routes.
@@ -1634,18 +1845,36 @@ impl ApprovalNotifier {
         }
     }
 
-    /// Queue depth, lag and failures of delivery, which `/readyz` reports.
+    /// Queue depth, lag and failures of delivery, which `/readyz` reports. Degraded when it
+    /// could not start (`held`).
     pub fn status(&self) -> SinkStatus {
-        self.queue.status()
+        let s = self.queue.status();
+        if self.held {
+            held_status(s)
+        } else {
+            s
+        }
     }
 
     /// Stop watching, then deliver what is queued until `grace` has passed. Blocks.
     pub fn shutdown(&self, grace: Duration) {
-        self.watch.stop();
+        self.shutdown_by(crate::sink::instant_after(Instant::now(), grace));
+    }
+
+    /// [`shutdown`](Self::shutdown) by `until`, returning by then: a thread still busy then
+    /// (a request in flight) is left to end on its own.
+    pub(crate) fn shutdown_by(&self, until: Instant) {
+        self.stop_by(until);
         if let Some(t) = self.watcher.lock().ok().and_then(|mut t| t.take()) {
-            let _ = t.join();
+            crate::sink::join_by(t, until);
         }
-        self.queue.shutdown(grace);
+        self.queue.shutdown_by(until);
+    }
+
+    /// Begin a stop that delivers what is queued until `until`, without waiting.
+    pub(crate) fn stop_by(&self, until: Instant) {
+        self.watch.stop();
+        self.queue.stop_at(until);
     }
 
     /// Stop at once, waiting for nothing (a tenant served no more, or whose section
@@ -1691,6 +1920,8 @@ pub struct LeaseNotifier {
     /// Never holds an id: its loop prunes the outbox and stops with it.
     watch: Arc<Watch>,
     pruner: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// It could not start (`held`).
+    held: bool,
 }
 
 impl LeaseNotifier {
@@ -1842,7 +2073,43 @@ impl LeaseNotifier {
             emit,
             watch,
             pruner: Mutex::new(Some(pruner)),
+            held: false,
         })
+    }
+
+    /// A tenant's revocation notifier that could not start, as [`ApprovalNotifier::held`].
+    pub(crate) fn held(
+        cfg: &LeaseNotifySection,
+        metrics: Arc<Metrics>,
+        store: Arc<dyn TenantServerStore>,
+        clock: Arc<dyn Clock>,
+        gated: bool,
+        owner: NotifierOwner,
+    ) -> Self {
+        let Channel { queue, emit } = Channel::held(
+            NoticeStream::Leases,
+            limits_of(cfg),
+            cfg.max_attempts,
+            metrics,
+            store,
+            clock.clone(),
+            gated,
+            owner,
+        );
+        let watch = Arc::new(Watch::new(clock));
+        watch.stop();
+        Self {
+            queue,
+            emit,
+            watch,
+            pruner: Mutex::new(None),
+            held: true,
+        }
+    }
+
+    /// Whether it could not start (`held`).
+    pub(crate) fn is_held(&self) -> bool {
+        self.held
     }
 
     /// The revocation `r` was just written, with its audit record: store and queue its
@@ -1856,9 +2123,15 @@ impl LeaseNotifier {
             .emit(Notice::lease_revoked_in(self.emit.owner.tenant.as_ref(), r));
     }
 
-    /// Queue depth, lag and failures of delivery, which `/readyz` reports.
+    /// Queue depth, lag and failures of delivery, which `/readyz` reports. Degraded when it
+    /// could not start (`held`).
     pub fn status(&self) -> SinkStatus {
-        self.queue.status()
+        let s = self.queue.status();
+        if self.held {
+            held_status(s)
+        } else {
+            s
+        }
     }
 
     /// Stop at once, waiting for nothing (a tenant served no more, or whose section
@@ -1871,11 +2144,23 @@ impl LeaseNotifier {
 
     /// Stop pruning, then deliver what is queued until `grace` has passed. Blocks.
     pub fn shutdown(&self, grace: Duration) {
-        self.watch.stop();
+        self.shutdown_by(crate::sink::instant_after(Instant::now(), grace));
+    }
+
+    /// [`shutdown`](Self::shutdown) by `until`, returning by then: a thread still busy then
+    /// (a request in flight) is left to end on its own.
+    pub(crate) fn shutdown_by(&self, until: Instant) {
+        self.stop_by(until);
         if let Some(t) = self.pruner.lock().ok().and_then(|mut t| t.take()) {
-            let _ = t.join();
+            crate::sink::join_by(t, until);
         }
-        self.queue.shutdown(grace);
+        self.queue.shutdown_by(until);
+    }
+
+    /// Begin a stop that delivers what is queued until `until`, without waiting.
+    pub(crate) fn stop_by(&self, until: Instant) {
+        self.watch.stop();
+        self.queue.stop_at(until);
     }
 }
 
@@ -1888,18 +2173,21 @@ impl Drop for LeaseNotifier {
 /// Whether a restart left outbox rows of `stream` open, for [`OutboxSettle`] to hand to the
 /// queue a batch at a time (SR-93), with new notices waiting behind them ([`Backlog`]). Read
 /// before the queue starts, so before any new notice is stored. A read that fails is logged
-/// and leaves the backlog empty: those rows wait for the next restart.
-fn backlog_at_start(stream: NoticeStream, store: &dyn TenantServerStore) -> Backlog {
+/// and the backlog is drained anyway: the delivery thread reads the rows, if any.
+fn backlog_at_start(stream: NoticeStream, store: &dyn NoticeOutbox) -> Backlog {
     let draining = match store.outbox_last_open_id_of(stream.kind_prefix()) {
         Ok(last) => last.is_some(),
         Err(e) => {
-            tracing::error!(error = %e, "{} could not read the outbox: notices stored before the restart are not delivered now", stream.section());
-            false
+            // Not known: drain, so that the rows are read in their turn (a read that finds
+            // none ends it at once).
+            tracing::warn!(error = %e, "{} could not read the outbox at start: reading it from the delivery thread", stream.section());
+            true
         }
     };
     Backlog {
         cursor: Mutex::new(Cursor::default()),
         draining: AtomicBool::new(draining),
+        failed_reads: AtomicU32::new(0),
     }
 }
 
@@ -1925,7 +2213,7 @@ fn count_open(emit: &Emitter) {
 /// expiry is within `retention` (the watcher queues `approval.expired` at once for one that
 /// expired while the server was down). Errors are logged: the notifier starts anyway.
 fn watch_pending(emit: &Emitter, watch: &Watch, retention: Duration) {
-    let oldest = emit.clock.now_utc() - retention;
+    let oldest = utc_before(emit.clock.now_utc(), retention);
     match emit.store.pending_approvals(MAX_WATCHED) {
         Ok(pending) => {
             for a in pending.iter().filter(|a| a.expires_at > oldest) {
@@ -1941,10 +2229,10 @@ fn watch_pending(emit: &Emitter, watch: &Watch, retention: Duration) {
 /// Delete this notifier's outbox rows settled longer than `retention` ago.
 fn prune_outbox(emit: &Emitter, retention: Duration) {
     let section = emit.stream.section();
-    match emit
-        .store
-        .outbox_prune_of(emit.stream.kind_prefix(), emit.clock.now_utc() - retention)
-    {
+    match emit.store.outbox_prune_of(
+        emit.stream.kind_prefix(),
+        utc_before(emit.clock.now_utc(), retention),
+    ) {
         Ok(0) => {}
         Ok(n) => tracing::debug!(rows = n, "{section} pruned the outbox"),
         Err(e) => tracing::warn!(error = %e, "{section} pruning the outbox failed"),
@@ -2417,6 +2705,188 @@ mod tests {
             text.contains("attenuo_approval_notify_delivered_total 23\n"),
             "{text}"
         );
+    }
+
+    /// An outbox that refuses its first `fail_reads` backlog reads and its first
+    /// `fail_settles` settle writes with `Overloaded`, as a busy shared job connection does.
+    #[derive(Debug)]
+    struct BusyOutbox {
+        inner: Arc<SqliteLeaseStore>,
+        fail_reads: std::sync::atomic::AtomicU32,
+        fail_settles: std::sync::atomic::AtomicU32,
+        fail_last: std::sync::atomic::AtomicU32,
+    }
+
+    impl BusyOutbox {
+        fn refuse(n: &std::sync::atomic::AtomicU32) -> Result<(), AuditError> {
+            let left = n.load(Ordering::Acquire);
+            if left > 0 {
+                n.store(left - 1, Ordering::Release);
+                return Err(AuditError::Overloaded("busy for this test"));
+            }
+            Ok(())
+        }
+    }
+
+    impl NoticeOutbox for BusyOutbox {
+        fn outbox_insert(
+            &self,
+            n: NewNotice<'_>,
+            now: OffsetDateTime,
+        ) -> Result<Option<i64>, AuditError> {
+            self.inner.outbox_insert(n, now)
+        }
+        fn outbox_open_between_of(
+            &self,
+            prefix: &str,
+            after: i64,
+            through: i64,
+            limit: usize,
+        ) -> Result<Vec<OutboxNotice>, AuditError> {
+            Self::refuse(&self.fail_reads)?;
+            self.inner
+                .outbox_open_between_of(prefix, after, through, limit)
+        }
+        fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
+            Self::refuse(&self.fail_last)?;
+            self.inner.outbox_last_open_id_of(prefix)
+        }
+        fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
+            self.inner.outbox_open_count_of(prefix)
+        }
+        fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
+            Self::refuse(&self.fail_settles)?;
+            self.inner.outbox_delivered(id, now)
+        }
+        fn outbox_given_up(
+            &self,
+            id: i64,
+            attempts: u32,
+            now: OffsetDateTime,
+        ) -> Result<bool, AuditError> {
+            Self::refuse(&self.fail_settles)?;
+            self.inner.outbox_given_up(id, attempts, now)
+        }
+        fn outbox_retry(
+            &self,
+            id: i64,
+            attempts: u32,
+            next: OffsetDateTime,
+        ) -> Result<(), AuditError> {
+            Self::refuse(&self.fail_settles)?;
+            self.inner.outbox_retry(id, attempts, next)
+        }
+        fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
+            self.inner.outbox_prune_of(prefix, before)
+        }
+    }
+
+    fn busy_settle(
+        store: &Arc<SqliteLeaseStore>,
+        fail_reads: u32,
+        fail_settles: u32,
+    ) -> (OutboxSettle, Arc<BusyOutbox>) {
+        let busy = Arc::new(BusyOutbox {
+            inner: store.clone(),
+            fail_reads: fail_reads.into(),
+            fail_settles: fail_settles.into(),
+            fail_last: 0.into(),
+        });
+        let settle = OutboxSettle {
+            stream: NoticeStream::Approvals,
+            store: busy.clone(),
+            metrics: Metrics::new(),
+            own: None,
+            backlog: Arc::new(backlog_at_start(NoticeStream::Approvals, &**store)),
+            clock: attenuo_core::clock::system_clock(),
+        };
+        (settle, busy)
+    }
+
+    /// A backlog read the store refuses for now (a busy shared connection) does not end the
+    /// drain: the delivery thread reads again after a wait, with nothing pushed meanwhile,
+    /// and every row is delivered in order.
+    #[test]
+    fn a_backlog_read_refused_for_now_is_read_again_and_the_drain_goes_on() {
+        let (store, events) = store_with_open_rows(6);
+        let (settle, busy) = busy_settle(&store, 3, 0);
+        let recorder = Arc::new(Recorder::default());
+        let limits = SinkLimits {
+            capacity: 4,
+            max_lag: Duration::from_secs(3600),
+            backoff: Backoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(5),
+            },
+        };
+        let queue = Queue::start_owned(
+            Box::new(RecorderRef(recorder.clone())),
+            limits,
+            NoticeStream::Approvals.role(3),
+            Metrics::new(),
+            Some(Box::new(settle)),
+            QueueOwner::default(),
+        )
+        .unwrap();
+        wait_until(|| recorder.got.lock().unwrap().len() >= events.len());
+        queue.shutdown(Duration::from_secs(5));
+        assert_eq!(busy.fail_reads.load(Ordering::Acquire), 0);
+        assert_eq!(*recorder.got.lock().unwrap(), events);
+        assert_eq!(store.outbox_open_count().unwrap(), 0);
+    }
+
+    /// A read refused for now keeps the drain; past the cap of tries in a row, it ends it.
+    #[test]
+    fn a_backlog_refused_read_past_the_cap_of_tries_ends_the_drain() {
+        let (store, _) = store_with_open_rows(2);
+        let (settle, _busy) = busy_settle(&store, 2, 0);
+        assert!(settle.next_backlog(4).is_empty());
+        assert!(settle.backlog.is_draining());
+        assert_eq!(settle.refill_again(), Some(BACKLOG_RETRY_FIRST));
+        settle
+            .backlog
+            .failed_reads
+            .store(BACKLOG_RETRY_TRIES, Ordering::Release);
+        assert!(settle.next_backlog(4).is_empty());
+        assert!(!settle.backlog.is_draining());
+        assert_eq!(settle.refill_again(), None);
+    }
+
+    /// A read at start that fails does not skip the backlog: the delivery thread drains it,
+    /// and a read that finds no row ends the drain at once.
+    #[test]
+    fn a_failed_read_at_start_leaves_the_backlog_to_the_delivery_thread() {
+        let (store, _) = store_with_open_rows(1);
+        let (_, busy) = busy_settle(&store, 0, 0);
+        busy.fail_last.store(1, Ordering::Release);
+        assert!(backlog_at_start(NoticeStream::Approvals, &*busy).is_draining());
+        assert!(!backlog_at_start(NoticeStream::Leases, &*busy).is_draining());
+    }
+
+    /// The wait before the backlog is read again doubles, and is capped.
+    #[test]
+    fn the_backlog_read_again_waits_longer_each_time_up_to_a_cap() {
+        assert_eq!(backlog_retry_wait(1), BACKLOG_RETRY_FIRST);
+        assert_eq!(backlog_retry_wait(2), BACKLOG_RETRY_FIRST * 2);
+        assert_eq!(backlog_retry_wait(40), BACKLOG_RETRY_MAX);
+        assert_eq!(backlog_retry_wait(u32::MAX), BACKLOG_RETRY_MAX);
+    }
+
+    /// A settle write the store refuses for now is written again, so a delivered notice's row
+    /// is closed and not delivered a second time after a restart. A drop is told on the
+    /// pushing thread, which does not wait: its row stays open.
+    #[test]
+    fn a_settle_refused_for_now_is_written_again() {
+        let (store, _) = store_with_open_rows(2);
+        let rows = store.outbox_open_between(0, i64::MAX, 10).unwrap();
+        let notices: Vec<Notice> = rows.into_iter().filter_map(Notice::from_outbox).collect();
+        let (settle, busy) = busy_settle(&store, 0, 2);
+        settle.settled(&notices[0], Settled::Delivered);
+        assert_eq!(busy.fail_settles.load(Ordering::Acquire), 0);
+        assert_eq!(store.outbox_open_count().unwrap(), 1);
+        busy.fail_settles.store(1, Ordering::Release);
+        settle.settled(&notices[1], Settled::Dropped);
+        assert_eq!(store.outbox_open_count().unwrap(), 1);
     }
 
     /// SR-93: a notice stored while the backlog drains is delivered once, read from the outbox
@@ -3147,11 +3617,13 @@ mod tests {
         let w = WebhookNotify::for_tenant(
             NoticeStream::Approvals,
             &format!("http://{addr}/hook"),
-            vec![b's'; NOTIFY_SECRET_MIN_LEN],
+            zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),
             Duration::from_secs(5),
             Egress::new(allow),
         )
         .unwrap();
+        // The secret is held where it is zeroed when the notifier is dropped.
+        let _: &zeroize::Zeroizing<Vec<u8>> = &w.secret;
         let notice = Notice::new(NoticeKind::Pending, &approval(ApprovalState::Pending));
         let why = w.deliver(&notice).await.unwrap_err();
         assert!(why.contains("egress_allow"), "{why}");
