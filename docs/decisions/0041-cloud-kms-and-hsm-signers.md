@@ -1,0 +1,324 @@
+---
+status: proposed
+date: 2026-12-09
+decision-makers: []
+consulted: []
+informed: []
+---
+
+# ADR-0041. Cloud KMS and HSM signers: the KMS signs the audit chain directly and certifies short-lived token keys; AWS KMS and Google Cloud KMS with Ed25519, PKCS#11 behind a build feature, no second signature algorithm yet
+
+## Context and Problem Statement
+
+[ADR-0035](0035-external-signer.md) made the issuer key pluggable and shipped one backend, HashiCorp Vault Transit (`[issuer.vault]`), which is asked for every signature. Enterprises that run on AWS or Google Cloud, or that hold keys in a hardware security module, ask for their own key service: AWS KMS, Google Cloud KMS, and HSMs through PKCS#11. Some also ask for Azure Key Vault.
+
+Which of these can hold attenuo's key, what should the key service sign (every token, or the audit chain and something less frequent), how attenuo authenticates without a long-lived secret, and what changes for tenants, HA, testing, cost and the threat model?
+
+This revision follows an architecture review of the first draft. The review found that the AWS message limit bites ordinary tokens, not only deep chains, that checkpoints share the quota and the fail-fast window with tokens, and several errors about the code. Each point was checked against the code; where this ADR now differs from the first draft, it says why.
+
+### What exists today (read from the code)
+
+- **One key signs everything.** The issuer key signs access tokens (JWS, `alg` `EdDSA`: `Header::new(Algorithm::EdDSA)` in `crates/attenuo-token/src/issuer.rs`), the originating-user signature `ou_sig`, approval tokens, audit checkpoints and prune anchors. The audit chain is signed through `issuer.detached_signer()`, handed to `open_storage` in `crates/attenuo-server/src/state.rs` (around line 484): that is the seam where a separate audit key would go.
+- **A token carries every hop's full capability set.** `Hop` in `crates/attenuo-core/src/chain.rs` holds `agent`, `capabilities`, `issued_at`, `expires_at` and `lease`; `Claims` in `crates/attenuo-token/src/claims.rs` adds `iss`, `aud`, `resources`, `sub`, a nested `act` per hop, `jti`, `iat`, `exp`, `typ`, `ou_sig`, `ou_sig_v`, `ou_kid` and `cnf`. A hop may hold up to `MAX_CAPABILITIES` = 1,024 capabilities (`crates/attenuo-core/src/capability.rs`). `[issuer] max_depth` defaults to 8 and has no upper bound in `config.rs`. The verified-token cache already allows 16 KiB entries ([performance](../design/performance.md)).
+- **The signer trait.** `ExternalSigner` in `crates/attenuo-token/src/signer.rs`: `backend()`, `public_key() -> [u8; 32]`, `sign(message)`, `sign_by(message, deadline)`. `IssuerKey::sign_raw_by` checks every returned signature against the public key with `ring` before use. `SignerErrorKind` has five kinds.
+- **Determinism is relied on.** `Issuer::self_test` signs one message twice and requires equal signatures; `Issuer::secret_material` keys the DPoP nonces and subject digests with one signature of a reserved context (`issuer.rs`, around lines 195 to 231). Pure Ed25519 as RFC 8032 specifies it is deterministic, but a verifier cannot tell a deterministic signature from one made with a random nonce, so an HSM that hedges its nonce produces valid signatures that fail the self-test.
+- **The Vault backend.** `crates/attenuo-server/src/vault_signer.rs` holds, mixed with the Vault calls, the `Runner` (a thread with its own runtime), the fail-fast window (2 s, one probe), the bound on one signature (2,500 ms, equal to `attenuo_audit::SIGNING_BUDGET`), the pin rules (`pinned_versions`, which read Vault's whole key listing, resolve `"latest"`, and name every listed version in their messages), the weak-key refusal, cleartext only to a loopback address written as one (names such as `localhost` refused, around lines 94 to 100), no redirects, a 256 KiB answer cap, and the metrics. Vault's `429` maps to `Unavailable` and opens the fail-fast window (around line 981).
+- **Tenants do not share a connection.** `tenancy/keys.rs` (`vault_section`, around lines 225 to 266) clones `[issuer.vault]` per tenant, and `vault_signer::connect` builds a new HTTP client, runner thread and fail-fast window for each.
+- **Checkpoints gate every decision.** An ordinary audit append is refused once the log holds `checkpoint_every + min(64, checkpoint_every)` entries past its newest checkpoint, 1,063 at the default (`ordinary_tail_limit` in `crates/attenuo-audit/src/chain_engine.rs`). Every tool call writes a record, so a signer that cannot sign checkpoints stops every tool call within about a thousand calls.
+- **The audit key check skips file keys.** `check_external_audit_kids` (`state.rs`, around line 1401) returns early when the signing key is a file, so a move back from an external key to a file key that forgets the old public key starts cleanly and leaves `audit verify` failing.
+- **AWS request signing exists.** The S3 checkpoint sink signs with hand-written SigV4 (`sigv4_authorization` in `crates/attenuo-server/src/sink.rs`), tested against AWS's examples. Its static credentials are read in `S3Deliver::from_config` and never refreshed. No AWS or Google SDK is in `Cargo.lock`; `deny.toml` bans `openssl`, `openssl-sys` and `native-tls`; there is no XML parser, CRC32C crate or PKCS#11 crate.
+- **Throughput.** [Capacity](../guides/capacity.md): token exchange did 630 to 860 per second on the SQLite file store (1,700 to 1,900 at 8 clients only with the tests-only memory store); proxied calls did 1,000 to 1,250 per second on the file store. An exchange signs once, a root mint twice.
+
+## Decision Drivers
+
+- The private key that the organisation controls never exists on the host.
+- Every signature the key service returns is checked against a key pinned by `kid`. Fail closed.
+- No change for token verifiers (both SDKs, third-party JOSE libraries, the proxy) and none for `attenuo audit verify` beyond which key set it is given.
+- Token load, throttling or an outage of token signing must not stop the audit chain, since that stops every tool call.
+- No heavy SDK trees; no long-lived cloud secret on the host by default.
+- Every cloud API fact used is checked against vendor documentation (with its URL) or marked unverified, and the unverified facts that could overturn a decision are listed with that decision.
+
+## 1. The algorithm question
+
+### Which services can sign Ed25519 today
+
+Checked against vendor documentation on 2026-12-09 unless marked otherwise.
+
+| Service | Ed25519 | Variant and limits | Where | Source |
+| --- | --- | --- | --- | --- |
+| AWS KMS | Yes. Key spec `ECC_NIST_EDWARDS25519` | `ED25519_SHA_512` with `MessageType` `RAW`: EdDSA per FIPS 186-5 section 7.6 (pure). `ED25519_PH_SHA_512` with `DIGEST`: HashEdDSA, which attenuo's verifiers do not accept. `Message` 1 to 4,096 bytes | All Regions, GovCloud (US) and China (announced 2025-11-07) | [Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html), [key specs](https://docs.aws.amazon.com/us_en/kms/latest/developerguide/symm-asymm-choose-key-spec.html), [announcement](https://aws.amazon.com/about-aws/whats-new/2025/11/aws-kms-edwards-curve-digital-signature-algorithm) |
+| Google Cloud KMS | Yes. `EC_SIGN_ED25519` | "PureEdDSA mode, which takes raw data as input" (RFC 8032 section 4). Size limit of `data`: not documented that we found | SOFTWARE protection only; not HSM, HSM single-tenant or EXTERNAL | [Algorithms](https://docs.cloud.google.com/kms/docs/algorithms), [asymmetricSign](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/asymmetricSign) |
+| Azure Key Vault and Managed HSM | No. RSA, EC P-256, P-256K, P-384, P-521, AES; EC signing ES256, ES256K, ES384, ES512. Neither page names Ed25519, EdDSA or OKP | n/a | n/a | [About keys](https://learn.microsoft.com/azure/key-vault/keys/about-keys), [Managed HSM keys](https://learn.microsoft.com/en-us/azure/key-vault/managed-hsm/about-keys-details) |
+| PKCS#11 3.0 | The standard defines `CKK_EC_EDWARDS` and `CKM_EDDSA` (section titles seen; parameter text not retrieved) | Thales Luna: `CKM_EDDSA` without parameters is pure Ed25519 per RFC 8032 | Depends on the HSM | [PKCS#11 3.0](https://docs.oasis-open.org/pkcs11/pkcs11-curr/v3.0/pkcs11-curr-v3.0.html), [Luna](https://thalesdocs.com/gphsm/luna/7.7.0/docs/network/Content/sdk/mechanisms/CKM_EDDSA.htm) |
+| AWS CloudHSM (Client SDK 5) | Through a vendor mechanism `CKM_CLOUDHSM_EDDSA`, not `CKM_EDDSA` | PureEdDSA with NULL parameters, single-part, at most 16,000 bytes; only `hsm2m.medium` in non-FIPS mode | n/a | [CloudHSM mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html) |
+
+### Options for services without Ed25519
+
+- **E1. Add ES256 end to end** (Azure, GCP HSM protection, HSMs without EdDSA).
+- **E2. Support only services that sign pure Ed25519 now.**
+
+E1 costs: a second `alg` and JWK type with the algorithm bound to the key; an algorithm field or `kid` rule for `ou_sig`, checkpoints and anchors, which is a checkpoint format change behind `min_reader_version` ([ADR-0037](0037-postgres-and-high-availability.md)); DER-to-JOSE conversion of KMS ECDSA signatures (AWS documents DER for `ECDSA_SHA_256`); a new design for the self-test and the secret material, since KMS ECDSA is not known to be deterministic (unverified); P-256 token and checkpoint verification in both SDKs and `audit verify`. The Lean proof is not affected: it models the covering rule, not signatures ([Lean proof](../design/lean-proof.md)). E2 costs Azure and HSM-protected GCP keys.
+
+**Decision: E2.** ES256 is a separate ADR, started when a customer needs Azure or HSM-protected GCP keys. The delegated design below makes it smaller than it was: with token keys made in memory, only the certification and the audit signatures would need ES256 from the KMS, and tokens could stay Ed25519.
+
+## 2. What the key service signs
+
+### How large is a token's signing input
+
+The JWS signing input is `base64url(header) "." base64url(claims)`. An estimate from the claim shapes, not a measurement (nothing was built for this ADR): a header of about 55 bytes; about 650 bytes of claims that do not depend on the chain (issuer, audience, subject, `jti`, times, `ou_sig`, `ou_kid`, the user block, `cnf`); about 160 bytes per hop (agent, two RFC 3339 times, lease id, the nested `act`); and per capability about 45 bytes plain (`{"server":"github","tool":"create_issue"}`) or about 105 bytes with one `one_of` constraint. Base64url adds a third. Signing input in bytes:
+
+| Depth | 1 cap | 5 caps | 10 caps | 20 caps | 50 caps |
+| --- | --- | --- | --- | --- | --- |
+| 1, plain | 1,218 | 1,463 | 1,770 | 2,383 | 4,223 |
+| 1, constrained | 1,298 | 1,863 | 2,570 | 3,983 | 8,223 |
+| 2, constrained | 1,652 | 2,783 | **4,196** | 7,023 | 15,503 |
+| 3, constrained | 2,007 | 3,703 | 5,823 | 10,063 | 22,783 |
+| 8, plain | 3,140 | 5,103 | 7,556 | 12,463 | 27,183 |
+| 8, constrained | 3,780 | 8,303 | 13,956 | 25,263 | 59,183 |
+
+Under AWS's 4,096-byte limit the estimate allows at depth 2 only 9 constrained capabilities, at depth 3 only 5, at depth 8 only 1. An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. **Plan PR 1 replaces this table with a measured one, and that table gates the decision below**: if measured realistic tokens fit in 4,096 bytes with margin, option A stays possible on AWS.
+
+### Options
+
+- **A. The key service signs every token** (ADR-0035 option A, what Vault does).
+- **B. Delegated token keys.** Each node makes a short-lived Ed25519 key in memory, has the KMS key sign a statement certifying it, publishes it as an ordinary JWKS entry ahead of use, and signs tokens, `ou_sig` and approval tokens with it locally. The KMS key signs the certifications and the audit chain.
+- **S. Make tokens smaller** so they fit every backend: for example a hop whose set equals its parent's written as a marker instead of the full set, or capability sets by reference.
+- **K. A separate KMS key for the audit chain**, which can be combined with A or B.
+
+### A against B, honestly
+
+What B removes: the size limit (signing is local), the quota (one KMS signature per key lifetime per node, plus checkpoints), per-token latency, per-signature cost, and the coupling of token load to the audit chain. What it changes for verifiers: nothing; the delegated key is an ordinary `OKP` entry, and revocation is already bounded by token lifetime and leases.
+
+What B costs: a usable signing key in memory for its lifetime. What an attacker who reads the host's memory gains under each:
+
+- **Under A**: while on the host, the ability to ask the KMS to sign anything (as under B). The cloud credentials (temporary, an hour by default for STS and GKE tokens), usable off the host until they expire unless the key policy restricts where they may be used; every use logged by the KMS. The DPoP nonce and subject digest keys. While on the host, it can also serve a JWKS of its choosing to verifiers that fetch it.
+- **Under B**: all of that, plus the delegated private key, usable offline and unlogged until the key leaves the JWKS (its lifetime plus the longest token lifetime plus verifiers' JWKS cache time).
+- **In both**, a token minted outside attenuo carries a lease id the lease store does not hold, so attenuo's own enforcement points refuse it (`lease_unknown`, `crates/attenuo-server/src/authz/pipeline.rs`) unless the attacker also writes the store. The gap between A and B is at verifiers that check only the JWKS.
+
+So B gives up "every token is in the KMS log" and "nothing signs offline after eviction", for a window of about one key lifetime. With a key policy that pins the credentials to a network source, A is clearly stronger; without one, the two are close, and A is still logged.
+
+Cost (unverified estimates from the vendors' pricing pages on 2026-12-09): AWS KMS bills $1 per key per month and its pricing example prices ECC signing at $0.15 per 10,000 requests, with no free tier for asymmetric calls ([AWS KMS pricing](https://aws.amazon.com/kms/pricing/)); Google Cloud KMS bills about $0.06 per software key version per month and $0.03 per 10,000 cryptographic operations ([Cloud KMS pricing](https://cloud.google.com/kms/pricing)). At a sustained 100 exchanges per second, A costs about $3,900 a month on AWS and $780 on GCP; at 1,000 per second, ten times that. B costs a few signatures an hour. The audit chain at 1,000 calls per second and `checkpoint_every` 1,000 is one signature a second: about $39 a month on AWS.
+
+### S, honestly
+
+S helps every backend and every verifier (smaller headers, less to parse) and would let A carry ordinary tokens on AWS. But the chain's covering check needs each hop's set, so S changes the token format for both SDKs, third-party verifiers that read `chain`, the proxy's cache and the Lean differential cases' inputs, and a format change is a one-way door. It is not rejected for "suiting one backend": it is a real option whose value does not depend on KMS. It is kept out of this ADR because B solves the KMS problem without touching verifiers, and S should be judged on its own merits with the PR 1 measurements in hand (open question 2).
+
+### K, honestly
+
+A separate KMS key for the audit chain gives: a key policy and even an account of its own (the team that owns audit integrity need not be the one that runs the token service), a KMS log whose count of `Sign` calls is exactly the count of checkpoints and anchors, and independence from token load. It costs one more key and one thing verifiers must learn: **the audit key must not be published in the token JWKS**, or anyone allowed to sign with the audit key could mint tokens that any JWKS-only verifier accepts. So it is published in its own set (`/.well-known/attenuo-audit-keys.json`). `attenuo audit verify --jwks` and the Python SDK's `verify_export(checkpoint_public_keys=...)` already take any JWKS or `kid` map, so they need no code change, only the right set; the server's `CheckpointKeys` and `check_external_audit_kids` read the audit set.
+
+### Decision
+
+- **The audit chain is signed directly by a KMS key (A) on every backend.** Checkpoints and anchors are small (under 256 bytes) and about one a second at full load. A separate audit key (K) is recommended and optional; without it the issuer's KMS key signs the chain.
+- **Tokens use delegated keys (B) on AWS KMS and GCP KMS**, subject to the PR 1 gate on AWS. On AWS, A for tokens is refused: whether a token can be signed would depend on its size. On GCP and PKCS#11, A for tokens stays available as `token_signing = "direct"` for deployments that want every token in the KMS log and have a low token rate; the default is `"delegated"`.
+- **Vault keeps A** as it is. Delegated keys may be offered for Vault later with no new design.
+
+### The delegated key
+
+- Made by `ring` at start and at each rotation; lifetime `delegated_key_lifetime_seconds`, default 3,600, at most 86,400.
+- Certified by the KMS key: the KMS signs the framed statement `attenuo-delegation-v1 || kid || public key || not_before || not_after || node id` (a reserved context, refused to other callers as `attenuo-signer-` contexts are). The statement and its signature go into the audit log as a record (`kind` `admin`, tool `issuer.delegated_key`) and into a published list (`/.well-known/attenuo-key-certificates.json`). Verifiers do not check it; auditors can confirm every key in the JWKS was certified by the KMS key, and an SDK option to require it can come later.
+- Published before use: the next key is made, certified and listed at least `jwks_publish_ahead_seconds` (default 300) before it signs, so verifiers with a cached JWKS have it. A key stays listed until its `not_after` plus the longest token lifetime.
+- Held in the store, not only in memory: the listed public keys and certifications are a table of the lease store, so the JWKS survives a restart and a failover shows the old leader's keys. A new leader makes and certifies its own key at takeover and signs with it at once (verifiers that do not refetch on an unknown `kid` may refuse its first tokens: a cost of failover, stated in the guide).
+- The DPoP nonce key and the subject digest key keep coming from one KMS signature (`secret_material`), which needs determinism (section 5). Fallback when the backend is not deterministic: `secret_material_path`, a 32-byte random secret in a file (0600), the same on every node.
+
+## 3. The backend interface
+
+### The trait stays; a core is extracted
+
+`ExternalSigner` is enough for every backend. The parts of `vault_signer.rs` that are not about Vault move into `external_signer/core.rs`, in two steps (plan PR 2a and 2b): first a pure move with no behaviour change, then the behaviour changes below. The first draft claimed "no behaviour change for Vault" while also changing Vault's `429`; that was a contradiction, and the split resolves it.
+
+```rust
+trait Backend: Send + Sync + 'static {
+    const NAME: &'static str;
+    type Version: Clone + Eq + Display;
+    /// What the backend can say about the key: every version it lists (Vault), or the
+    /// versions the config names (AWS, GCP, PKCS#11), with "latest" resolved where the
+    /// backend has one, for the pin rules and their messages.
+    fn read_listing(&self, wanted: &Wanted<Self::Version>, by: Instant)
+        -> Result<Listing<Self::Version>, SignerError>;
+    fn sign_once(&self, version: &Self::Version, message: &[u8], by: Instant)
+        -> Result<Vec<u8>, SignerError>;
+    fn max_message(&self) -> Option<usize>;
+}
+```
+
+`Wanted` is `Latest` or a list of named versions; `Listing` holds every version the backend reported and the latest, so Vault's messages ("Vault lists version 1 kid ..., version 2 kid ...") and `"latest"` keep working. The first draft's `read_versions(wanted)` could not express either.
+
+### Rate limiting and priority classes
+
+Every signature has a class: **audit** (checkpoints and anchors, on which every decision and every operator record depends, and the delegated-key certifications) or **token** (tokens and approval tokens in direct mode, the self-test, the secret material at start).
+
+- **A client-side rate limiter** in the core: a token bucket at `max_signatures_per_second` (required for AWS and GCP, default none for Vault and PKCS#11), set below the account's quota, with a reserved share for the audit class (default 20 percent, at least 2 per second). A token-class request that finds the bucket empty fails at once with `throttled`, `503 signer_unavailable` and `Retry-After: 1`; it never waits for the bucket.
+- **Per-tenant rate shares**, not only concurrency: each tenant's token class gets `max_signatures_per_second / tenants` at least, with unused share lent out, as the in-flight shares work ([config](../reference/config.md)). One tenant cannot throttle the others or the audit class.
+- **The fail-fast window is per class.** A failure in the token class opens the token window only; checkpoints keep being asked. The audit class has its own window and probe.
+- **`throttled` opens the window of its class.** The first draft said it should not; the review was right that this brings back the pile-up the window exists to stop (every queued caller waiting the full bound). With the client-side limiter, a throttle from the KMS means the account's quota is shared or the limiter is set too high; failing that class fast for 2 s and probing is the safer answer, and the audit class is not affected by a token-class throttle.
+- **A message over the backend's limit** (`signer_message_too_large`; on AWS only certifications and checkpoints reach the KMS, both far below 4,096 bytes, so it should never fire) is refused before the call, is not a backend failure, and never opens a window.
+- Vault's `429` becomes `throttled` in PR 2b, a behaviour change listed in the CHANGELOG.
+
+### Health and `/readyz`
+
+No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` keeps `checks.signer`, now one value per class, without changing `ready`, and gains `checks.signer_credentials` (`ok`, `expiring`, `failing`) from the background credential refresh. `audit_unsigned_tail` already shows how close the log is to its bound.
+
+### Per-backend mapping
+
+**AWS KMS** (`[issuer.aws_kms]`):
+
+- A "version" is a KMS key. Asymmetric KMS keys support neither automatic nor on-demand rotation; rotation is a new key ([rotate keys](https://docs.aws.amazon.com/kms/latest/developerguide//rotate-keys.html)). The config names keys by full ARN; aliases are refused. Multi-Region keys are refused: their replicas in other Regions sign with the same material under other key policies. They are recognised by the `mrk-` prefix of the key id (unverified; the live probe checks it).
+- `region` must match `^[a-z]{2}(-[a-z]+)+-[0-9]+$`. The partition is taken from the ARN (`aws`, `aws-us-gov`, `aws-cn`), the ARN's Region must equal `region`, and the endpoint is derived from both (`https://kms.<region>.amazonaws.com`, and the China domain for `aws-cn`, unverified) unless `endpoint` is set.
+- `GetPublicKey` returns a DER `SubjectPublicKeyInfo`, `KeySpec`, `KeyUsage` and `SigningAlgorithms` ([GetPublicKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GetPublicKey.html)). Required: `ECC_NIST_EDWARDS25519`, `SIGN_VERIFY`, `ED25519_SHA_512`, and exactly the 44-byte Ed25519 SPKI (prefix `302a300506032b6570032100`).
+- `Sign` with the ARN, `RAW`, `ED25519_SHA_512`; the answer's `KeyId` must equal the ARN, its `SigningAlgorithm` must be `ED25519_SHA_512`, and `Signature` 64 bytes. A message over 4,096 bytes is refused before the call.
+- Errors: `DependencyTimeoutException`, `KeyUnavailableException`, `KMSInternalException` (500, documented retryable) are `unavailable`; `DisabledException`, `KMSInvalidStateException`, `NotFoundException`, `InvalidKeyUsageException`, `InvalidGrantTokenException` and access denial are not retried. Unverified: the throttling error's type name and the JSON protocol headers (`X-Amz-Target: TrentService.Sign`, `application/x-amz-json-1.1`).
+
+**Google Cloud KMS** (`[issuer.gcp_kms]`):
+
+- A version is a `cryptoKeyVersion` number in the path: `key` = `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`, `key_version` a number (no `"latest"`), `verify_versions`. attenuo does not list versions, so it needs `viewPublicKey` and `useToSign` only.
+- `endpoint` (default `https://cloudkms.googleapis.com`): the client forwards a bearer token, so only `https://` to a host under `googleapis.com` or a loopback address written as one (the fake) is accepted.
+- `getPublicKey`: `algorithm` `EC_SIGN_ED25519`, `name` equal to the version, `pemCrc32c` correct, exactly the Ed25519 SPKI ([getPublicKey](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/getPublicKey)). `protectionLevel` logged; `protection_level` optionally pinned.
+- `asymmetricSign` with `data` and `dataCrc32c`; `verifiedDataCrc32c` must be true, `name` equal to the version, `signatureCrc32c` matching ([asymmetricSign](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/asymmetricSign)). CRC32C by hand with RFC 3720 vectors.
+
+**PKCS#11** (`[issuer.pkcs11]`, cargo feature `pkcs11`, off by default, Linux only):
+
+- The vendor library is code loaded into the process. attenuo opens `module_path` once, checks the open file (regular, owned by root or the server's user, not writable by others), hashes it **from that descriptor** against `module_sha256`, and loads **that descriptor** (`/proc/self/fd/<n>`), so the file checked is the file loaded. A check by path followed by a load by path is refused as a design. Other platforms have no portable way to do this, hence Linux only.
+- The key: `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false; public key from `CKA_EC_POINT` (32 raw bytes or a DER OCTET STRING of 32) and `CKA_EC_PARAMS` (edwards25519 OID or name; encodings unverified). `CKM_EDDSA` without parameters. PIN from `pin_path`. A session pool; a call stuck in the library is abandoned at the bound and counted. Adds `cryptoki` (and `libloading`) only with the feature.
+
+### Pins, rotation, signature checks
+
+Unchanged from ADR-0035: `expected_kids` required for every KMS key, unpinned keys left out, weak keys refused, each signature checked by the core and again by the issuer. Pins cover the KMS keys (token-certifying, audit); delegated keys are not pinned by the operator, they are made by attenuo and certified.
+
+### Retries, timeouts, failing closed
+
+The bound stays 2,500 ms per signature. Retried within it: connection errors, timeouts, `5xx`, the documented retryable KMS errors, one CRC mismatch (GCP). Not retried: other `4xx`, a bad signature, a message too large, a throttle (the window decides). A `403` triggers one credential refresh, then one attempt. Everything else fails closed as with Vault.
+
+## 4. Authentication without long-lived secrets
+
+Credentials come from a source named in the config, with every path, role and URL in a named key. Nothing is guessed from `AWS_*` environment variables: an SDK-style chain can pick up a developer's static key where a role was meant. The core's credential provider is **one object per configured connection, shared** by the token signer, the audit signer and every tenant key on it, with one background refresh (single-flight: concurrent callers wait for the one refresh in progress). Today's Vault code builds a client, thread and window per tenant; the KMS backends do not, and the per-tenant rate shares sit on the shared limiter.
+
+### AWS
+
+`credentials = "web_identity" | "container" | "static"`, required.
+
+- **`web_identity`** (IRSA and any OIDC workload identity): `web_identity_token_path`, `role_arn` and `sts_endpoint` (default `https://sts.<region>.amazonaws.com`; unverified for every partition) are config keys. The token file is read again at each refresh (projected tokens rotate). The call is `AssumeRoleWithWebIdentity`, which "does not require the use of AWS security credentials", answering `AccessKeyId`, `SecretAccessKey`, `SessionToken` and `Expiration`, default 3,600 s, minimum 900 ([AssumeRoleWithWebIdentity](https://docs.aws.amazon.com//STS/latest/APIReference/API_AssumeRoleWithWebIdentity)). It is sent as a `POST` with the parameters in the form body, so the token never sits in a URL. The documented answer is XML: a strict extractor of the four elements (one of each, no entities, bounded), fuzzed.
+- **`container`** (EKS Pod Identity, ECS): `credentials_url` and `authorization_token_path` are config keys (EKS sets `http://169.254.170.23/v1/credentials` and a token file under `/var/run/secrets/pods.eks.amazonaws.com/serviceaccount/`, per [Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html) and the [container provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html)). Plain `http://` only to a loopback address or `169.254.170.2` and `169.254.170.23`, written as addresses. The answer's JSON field names are unverified.
+- **`static`**: from files (`access_key_id_path`, `secret_access_key_path`), never the config file, with a start-up warning. For on-premises hosts.
+- Refresh at two thirds of the lifetime in the background; `/readyz` `expiring` within 5 minutes of expiry, `failing` after.
+- SigV4, its request type and the credential type move from `sink.rs` to `cloud/aws/sigv4.rs` and are shared with the S3 sink.
+
+### Google Cloud
+
+`credentials = "metadata"` (GKE Workload Identity Federation, Compute Engine, Cloud Run): `GET http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token` at the **literal address** only, as the Vault code refuses names for cleartext; the GKE metadata server answers there and tokens live an hour by default ([Workload Identity Federation for GKE](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity)). The `Metadata-Flavor: Google` header and the answer fields are unverified. `external_account` (federation from outside GCP) is a later PR. Service account key files are refused.
+
+### Egress now carries weight
+
+The credential endpoints are link-local addresses, and the credentials they hand out can sign with the organisation's KMS key. A tenant's URLs (webhooks, JWKS URLs, upstreams) are held by `tenancy/egress.rs`, whose `is_public` treats `169.254.0.0/16` as non-public, so a tenant cannot reach them unless the operator lists that range in `egress_allow`. With a cloud signer configured, the server refuses to start when `egress_allow` covers `169.254.169.254`, `169.254.170.2` or `169.254.170.23`. The platform's own URLs are not held by egress (the default tenant's config is the operator's), which the guide states.
+
+## 5. Determinism, checked first
+
+The self-test and `secret_material` need the backend to sign deterministically. Per backend, unverified: AWS KMS `ED25519_SHA_512`, GCP `EC_SIGN_ED25519`, and each HSM's `CKM_EDDSA` (an HSM may hedge its nonce, which RFC 8032 does not allow but a verifier cannot see). It is the first check of the live probe (plan PR 0). When a backend is not deterministic: the self-test's equality check is replaced by "both verify" for that backend, and `secret_material_path` becomes required, so nonce and digest keys come from a file. A backend that hedges is still usable for signing.
+
+## 6. Configuration
+
+```toml
+[issuer.aws_kms]
+region          = "eu-west-1"
+key_arn         = "arn:aws:kms:eu-west-1:<account>:key/<key id>"   # certifies token keys
+audit_key_arn   = "arn:aws:kms:eu-west-1:<account>:key/<key id>"   # optional; else key_arn
+verify_key_arns = []                         # retired KMS keys still trusted
+expected_kids   = ["<kid>", "<kid>"]         # every KMS key above, required
+token_signing   = "delegated"                # the only value on AWS
+delegated_key_lifetime_seconds = 3600
+max_signatures_per_second      = 50
+credentials     = "web_identity"
+role_arn        = "arn:aws:iam::<account>:role/<role>"
+web_identity_token_path = "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+# sts_endpoint, endpoint, ca_pem_path, timeout_ms, max_attempts
+
+[issuer.gcp_kms]
+key             = "projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>"
+key_version     = 1
+audit_key       = "projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<audit>"   # optional
+audit_key_version = 1
+verify_versions = []
+expected_kids   = ["<kid>"]
+token_signing   = "delegated"                # or "direct"
+max_signatures_per_second = 50
+credentials     = "metadata"
+
+[issuer.pkcs11]                              # Linux, `pkcs11` feature only
+module_path     = "/usr/lib/vendor/libhsm.so"
+module_sha256   = "<hex digest>"
+slot_label      = "attenuo"
+key_label       = "attenuo-issuer"
+pin_path        = "/etc/attenuo/hsm-pin"
+expected_kids   = ["<kid>"]
+```
+
+Exactly one key source. Typed tables, not one `[issuer.external]` with a `backend` key: the keys differ per backend, and typed tables give exact parser errors and reference-config coverage.
+
+**Tenants.** `[tenancy.aws_kms.tenants.<tenant>]` (`key_arn`, optional `audit_key_arn`, `expected_kids`), `[tenancy.gcp_kms]` (`key_ring`, `key_prefix`, per-tenant versions and pins), `[tenancy.pkcs11.tenants.<tenant>]`. They use the platform's credential provider and limiter (shared, above). `[issuer.aws_kms]` and `[issuer.gcp_kms]` are refused with tenancy on until their tenant PRs land.
+
+**HA.** Every node needs `kms:Sign` (or `useToSign`) on the keys; they share the quota and the limiter's setting should be divided by the number of nodes that sign (one, with active-passive). Nonces survive a failover only when both nodes derived the same nonce key: with a deterministic backend and the same KMS key version, yes; across a rotation of that version, no, as [ADR-0035](0035-external-signer.md) and [ADR-0037](0037-postgres-and-high-availability.md) already say. The first draft overclaimed this.
+
+## 7. Moving to a KMS, moving back, rotating on AWS
+
+- **From a file key to a KMS key.** Put the file key's public key in `previous_key_paths` (so tokens and the audit chain it signed keep verifying), configure the KMS section, start or reload; the first delegated key is published ahead of use. The old public key stays as long as the audit log holds checkpoints it signed. Tested end to end with the fakes (plan PR 6).
+- **Back to a file key.** Today `check_external_audit_kids` skips file keys, so a rollback that forgets the KMS public keys starts and breaks `audit verify` silently. Fix: a key history in the store (each `kid` that signed a checkpoint or anchor, with its source), and the start and reload refuse, for every key source, when a `kid` that signed as an external key is no longer trusted. A `kid` that only ever signed as a file key keeps today's behaviour (no check), so existing deployments are not refused.
+- **Rotating on AWS.** Create a new key; add its ARN to `verify_key_arns` and its `kid` to `expected_kids`; reload every node; swap `key_arn` (and `audit_key_arn`); reload; put the old key's public key in `previous_key_paths`; only then disable the old key, since whether `GetPublicKey` answers for a disabled key is unverified. Delegated keys need no runbook: they rotate themselves.
+
+## 8. Testing
+
+- **Fakes** in the test tree (`tests/fake_aws_kms`, `tests/fake_gcp_kms`, with STS, container and metadata endpoints), over real HTTP and HTTPS with run-time keys; the AWS fake recomputes SigV4. They answer wrong signatures, wrong `KeyId` or `name`, wrong CRCs, throttling, `5xx`, slowness, expiry, redirects, and optionally hedged (non-deterministic) signatures.
+- **A live probe (plan PR 0)** before the core is built, and **live smoke scripts** per backend after; both skip without credentials.
+- **PKCS#11 in CI**: a software token. Whether SoftHSM2 or `kryoptic` ([kryoptic-lib](https://docs.rs/crate/kryoptic-lib/1.4.0/source/src/ossl/eddsa.rs)) supports Ed25519 in a form CI can build is unverified; if neither does, the PKCS#11 PR is testable only by its live script, and that decides whether it ships (open question 5).
+- **Emulators**: LocalStack's Ed25519 support is unverified and Google ships no KMS emulator that we know of. Neither is relied on.
+
+## 9. Threats
+
+Covered: the organisation's KMS key never on the host; revoking the role ends KMS signing at once; every KMS signature checked against a pinned key; weak keys refused; the audit chain signed only by the KMS key and independent of token load.
+
+Not covered, plainly:
+
+- **A compromised host can ask the KMS to sign while it runs**: certifications for keys of its choosing, checkpoints over a rewritten log. And it can serve any JWKS to verifiers that fetch from it.
+- **Under delegated keys, a memory dump gives an offline, unlogged token key** for about one key lifetime plus token lifetime plus JWKS cache time. Tokens it mints fail attenuo's own lease check, not JWKS-only verifiers.
+- **Cloud credentials are on the host**, usable off the host until they expire unless the key policy restricts the source (the condition keys to use are unverified here).
+- **Who controls the cloud account controls the key**; pins stop a substituted key from being trusted, not from being asked.
+- **Disabling or deleting a KMS key** stops certification and the audit chain, and stops every tool call once the log reaches its bound.
+- **GCP Ed25519 keys are software-protected.** **PKCS#11 loads vendor code.**
+
+What the KMS logs add: one entry per KMS signature, so with a separate audit key the count of `Sign` calls equals the count of checkpoints and anchors, and with delegated keys every token key's certification is visible. Whether GCP logs `asymmetricSign` without data access logging turned on is unverified (below).
+
+## 10. Unverified facts that can overturn a decision
+
+| Fact | Threatens |
+| --- | --- |
+| Measured token signing-input sizes (PR 1) | B for tokens on AWS: if realistic tokens fit with margin, A becomes possible |
+| Determinism of AWS `ED25519_SHA_512`, GCP `EC_SIGN_ED25519`, each HSM's `CKM_EDDSA` | The self-test and `secret_material` as designed; the fallback is ready |
+| GCP `asymmetricSign` size limit | `token_signing = "direct"` on GCP |
+| Whether GCP logs `asymmetricSign` by default or needs data access audit logs | The claim that every KMS signature is logged on GCP; the guide's setup steps |
+| AWS Ed25519 `Sign` counted under the ECC quota of 1,000 per second (our reading of [request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)), and its latency | The limiter defaults; whether direct mode is ever worth offering on AWS |
+| GCP quotas: since 2026-02-16 (in force now) software usage is 6,000,000 tokens per minute per project and Region, 100 tokens per software `asymmetricSign` ([quotas](https://docs.cloud.google.com/kms/quotas)): verified; the per-Region scope for our projects is not | The limiter defaults on GCP |
+| `GetPublicKey` on a disabled AWS key | The rotation runbook's order (kept safe by moving the public key first) |
+| SoftHSM2 or `kryoptic` Ed25519 support | Whether the PKCS#11 PR is testable in CI |
+| `mrk-` prefix of multi-Region key ids, STS endpoints per partition, KMS JSON headers, throttling error name, container and metadata answer shapes | Validation rules; caught by the probe and the fakes would be wrong |
+
+## Consequences
+
+- Good, because the KMS signs the audit chain and the token keys with no change for token verifiers, and the audit chain no longer competes with token load.
+- Good, because the AWS message limit, the quota, per-token latency and per-token cost no longer bound minting.
+- Good, because the pin, fail-fast and wait rules are moved once into a core, with priority classes and a rate limiter every backend inherits.
+- Bad, because a delegated token key lives in memory for about an hour, and tokens are no longer individually in the KMS log on AWS (and on GCP by default).
+- Bad, because a checkpoint that cannot be signed still stops every tool call within about a thousand calls: the audit class is protected from token load and throttling, not from a KMS outage or a disabled key.
+- Bad, because Azure and HSM-protected GCP keys wait for ES256.
+- Bad, because delegated keys add a store table, a JWKS built from it, and a certification record.
+- Neutral, because `SignerErrorKind` gains `throttled` and Vault's `429` maps to it (unreleased).
+
+### Confirmation
+
+Each plan PR lists its tests and mutation checks ([plan](../design/kms-signer-plan.md)). Before acceptance, the PR 0 probe and PR 1 measurement must have run and their results replaced the matching rows of section 10.
+
+## Open questions for the owner
+
+1. **Delegated token keys.** Accept a key in memory for up to an hour (default) in exchange for no size limit, quota or per-token cost? Recommendation: yes on AWS and GCP, with direct mode kept for GCP and PKCS#11.
+2. **Smaller tokens (S).** Take up a token format change on its own merits after PR 1? Recommendation: only if PR 1 shows tokens near the 16 KiB cache limit or HTTP header limits; not for KMS.
+3. **Separate audit key published apart from the JWKS.** Recommend it in the guide as the default setup? Recommendation: yes; it gives the audit chain its own policy, account and log count.
+4. **ES256.** Start now? Recommendation: no; when a customer needs Azure or HSM-protected GCP keys. Delegated keys make it smaller.
+5. **PKCS#11.** Ship it if no software token in CI supports Ed25519? Recommendation: ship only with a CI-testable token; otherwise keep the PR open until one is found or a customer provides test hardware.

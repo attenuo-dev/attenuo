@@ -578,7 +578,7 @@ part one --> 13b-1 (18) --> 13b-2 --> 13b-3 --> 13b-4 --> 13b-5 (also needs PR 1
 
 **Can merge before a release without a release note:** 13b-1 to 13b-5, 13c-1, 13c-3 to 13c-7, 13c-9 (nothing is reachable; with `[tenancy]` absent nothing changes; 13c-5's egress change and 13c-9's limits touch only tenant code, which no running server reaches). 13c-2's CLI answers `not_available` until 13c-8, as `enable-tenancy` does. 13c-10 ships with the SDKs' own release notes.
 
-**Gates for every PR.** The brief's gate; the golden logs; `store import` of ADR-0037; a test that with `[tenancy]` absent the records, routes and metrics are unchanged; new store trait methods (`tenancy_state`, `enable_mark`, `chain_import`, `begin_change_in`) with conformance cases; each new HTTP route in `ROUTE_ROLES` and the reference; no new HTTP error code unless a PR finds it needs one, then listed in `ERROR_CODES` and the docs table.
+**Gates for every PR.** The full gate (rustfmt, clippy, every test on SQLite and Postgres); the golden logs; `store import` of ADR-0037; a test that with `[tenancy]` absent the records, routes and metrics are unchanged; new store trait methods (`tenancy_state`, `enable_mark`, `chain_import`, `begin_change_in`) with conformance cases; each new HTTP route in `ROUTE_ROLES` and the reference; no new HTTP error code unless a PR finds it needs one, then listed in `ERROR_CODES` and the docs table.
 
 ## 7. Questions for the owner
 
