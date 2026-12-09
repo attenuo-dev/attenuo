@@ -341,6 +341,7 @@ client_id = "attenuo-console"
 client_secret_file = "$TEN/client-secret"
 redirect_uri = "http://localhost:$TEN_UI_PORT/admin/ui/callback"
 scopes = ["openid", "profile", "groups"]
+tenant_claims = ["groups"]
 
 [[admin_ui.oidc.roles]]
 claim = "groups"
@@ -486,6 +487,7 @@ CONSOLE_SMOKE_TEN_IDP="http://127.0.0.1:$TEN_IDP_PORT" \
 CONSOLE_SMOKE_TEN_USER_IDP="$USER_IDP" \
 CONSOLE_SMOKE_TEN_AGENT_SECRET="$TEN_AGENT_SECRET" \
 CONSOLE_SMOKE_TEN_OPERATOR_TOKENS="$TEN_OPERATOR_TOKENS" \
+CONSOLE_SMOKE_TEN_DIR="$TEN/tenants" \
   node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs" \
     "$ROOT/tests/console/signin.test.cjs" "$ROOT/tests/console/tenants.test.cjs"
 echo "console browser smoke test passed in $(( $(date +%s) - start ))s; screenshots in $SHOTS" >&2

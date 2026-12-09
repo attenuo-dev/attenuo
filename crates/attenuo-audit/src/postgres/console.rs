@@ -347,6 +347,28 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         })
     }
 
+    fn console_peek_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleSession>, AuditError> {
+        let id = id_sha256.to_vec();
+        let found = self.fenced_snapshot(|tx| {
+            let Some(row) = tx.query_opt(
+                "SELECT id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
+                 auth_time, acr, created_at, last_seen, expires_at FROM console_sessions \
+                 WHERE id_sha256 = $1",
+                &[&id],
+            )?
+            else {
+                return Ok(None);
+            };
+            session_row(&row).map(Some)
+        })?;
+        Ok(found.filter(|s| !limits.session_ended(s, now)))
+    }
+
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
         let id = id_sha256.to_vec();
         self.write(|tx| {

@@ -142,6 +142,10 @@ jobs:
       # `testing` feature, which `--all-targets` turns on (a call to a test-only method builds
       # there and fails here).
       - run: cargo check -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres --locked
+      # The server's test-only `testing` feature (the tenancy constructor of the console's
+      # browser test, `build_with_tenancy_for_tests`, and `examples/console_tenants.rs`), which
+      # `--all-targets` above leaves out: the library and that one example only.
+      - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
   # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.

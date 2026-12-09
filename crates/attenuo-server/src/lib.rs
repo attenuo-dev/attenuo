@@ -535,9 +535,10 @@ pub fn build_with_clock(
     Ok((router, state))
 }
 
-/// Tests only (the `testing` feature, never in a release build): [`build`] with `config`'s
-/// `[tenancy]` turned on, as a later release will at start; a real start refuses `[tenancy]
-/// enabled = true`. For the console's browser test of the tenant views
+/// Tests only: [`build`] with `config`'s `[tenancy]` turned on, as a later release will at
+/// start. It bypasses the start refusal: a real start refuses `[tenancy] enabled = true`,
+/// and this does not. Behind the `testing` feature, which must never be enabled in a release
+/// build or any build you run; it exists for the console's browser test of the tenant views
 /// (`examples/console_tenants.rs`).
 ///
 /// # Errors

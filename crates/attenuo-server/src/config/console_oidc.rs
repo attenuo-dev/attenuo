@@ -33,6 +33,19 @@ pub const MAX_SESSION_HOURS: u64 = 7 * 24;
 /// Longest `step_up_max_age_seconds`: one day.
 pub const MAX_STEP_UP_SECONDS: u64 = 24 * 60 * 60;
 
+/// ID token claims that identify the provider or the token, not the person or the groups the
+/// person is in: never in `tenant_claims`, since a tenant mapping on one would let every
+/// account of the provider sign in.
+pub(super) const REGISTERED_CLAIMS: &[&str] = &[
+    "iss", "aud", "exp", "iat", "nbf", "nonce", "azp", "at_hash", "sid",
+];
+
+/// Most entries of `tenant_claims`.
+pub(super) const MAX_TENANT_CLAIMS: usize = 16;
+
+/// Longest entry of `tenant_claims`, in bytes.
+const MAX_CLAIM_NAME_BYTES: usize = 128;
+
 /// Longest `step_up_acr`.
 pub(super) const MAX_ACR_BYTES: usize = 256;
 
@@ -79,6 +92,14 @@ pub struct ConsoleOidcSection {
     /// and the CLI are not affected.
     #[serde(default = "default_true")]
     pub allow_token_login: bool,
+    /// With tenancy on: the ID token claims a tenant's `[[console_roles]]` may map. Default
+    /// empty: no tenant gives a console role. A mapping lets every account whose claim matches
+    /// sign in to the console and see that tenant, so the platform decides which claims
+    /// tenants may use; claims that name the provider or the token rather than the person
+    /// (`iss`, `aud`, `exp`, `iat`, `nbf`, `nonce`, `azp`, `at_hash`, `sid`) can never be
+    /// listed. At most 16.
+    #[serde(default)]
+    pub tenant_claims: Vec<String>,
     /// `[[admin_ui.oidc.roles]]`: which claim values give which role. A sign-in that maps to
     /// no role is refused.
     #[serde(default)]
@@ -123,6 +144,40 @@ fn default_step_up() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+
+/// `tenant_claims`: at most [`MAX_TENANT_CLAIMS`] distinct names, none empty, none longer
+/// than 128 bytes, none of [`REGISTERED_CLAIMS`].
+///
+/// # Errors
+///
+/// The first entry that breaks a rule.
+pub(super) fn check_tenant_claims(claims: &[String]) -> anyhow::Result<()> {
+    if claims.len() > MAX_TENANT_CLAIMS {
+        anyhow::bail!(
+            "[admin_ui.oidc] tenant_claims has {} entries; at most {MAX_TENANT_CLAIMS} are \
+             allowed",
+            claims.len()
+        );
+    }
+    for (i, c) in claims.iter().enumerate() {
+        if c.is_empty() || c.len() > MAX_CLAIM_NAME_BYTES || c.chars().any(char::is_control) {
+            anyhow::bail!(
+                "[admin_ui.oidc] tenant_claims entry {i}: a claim name of 1 to \
+                 {MAX_CLAIM_NAME_BYTES} bytes with no control character"
+            );
+        }
+        if REGISTERED_CLAIMS.contains(&c.as_str()) {
+            anyhow::bail!(
+                "[admin_ui.oidc] tenant_claims entry {i}: `{c}` names the provider or the \
+                 token, not the person, and cannot be mapped by a tenant"
+            );
+        }
+        if claims[..i].contains(c) {
+            anyhow::bail!("[admin_ui.oidc] tenant_claims entry {i}: `{c}` is listed twice");
+        }
+    }
+    Ok(())
 }
 
 /// The rules of `[[admin_ui.oidc.roles]]`, at start and on a reload: at least one entry, each
@@ -282,6 +337,7 @@ impl ConsoleOidcSection {
             }
         }
         check_roles(&self.roles)?;
+        check_tenant_claims(&self.tenant_claims)?;
         self.check_transport(listen, console_tls)
     }
 
@@ -380,6 +436,7 @@ mod tests {
         assert_eq!(s.step_up_max_age_seconds, 300);
         assert_eq!(s.step_up_acr, None);
         assert!(s.allow_token_login);
+        assert!(s.tenant_claims.is_empty());
         let c = s.check(public(), false).unwrap();
         assert_eq!(c.origin, "https://console.example.com");
         assert_eq!(c.ui_path, "/admin/ui/");
@@ -561,6 +618,32 @@ mod tests {
             "step_up_acr must be",
         );
         fails(&|s| s.roles.clear(), "nobody could sign in");
+        for claim in REGISTERED_CLAIMS {
+            fails(
+                &|s| s.tenant_claims = vec!["groups".into(), (*claim).into()],
+                &format!("entry 1: `{claim}` names the provider or the token"),
+            );
+        }
+        fails(
+            &|s| s.tenant_claims = vec!["groups".into(), "groups".into()],
+            "entry 1: `groups` is listed twice",
+        );
+        fails(
+            &|s| s.tenant_claims = vec![String::new()],
+            "entry 0: a claim name of 1 to 128 bytes",
+        );
+        fails(
+            &|s| s.tenant_claims = vec!["a".repeat(129)],
+            "entry 0: a claim name of 1 to 128 bytes",
+        );
+        fails(
+            &|s| s.tenant_claims = vec!["gr\noups".into()],
+            "entry 0: a claim name of 1 to 128 bytes",
+        );
+        fails(
+            &|s| s.tenant_claims = (0..17).map(|i| format!("c{i}")).collect(),
+            "tenant_claims has 17 entries; at most 16",
+        );
         fails(&|s| s.roles[0].value = String::new(), "claim and value");
         fails(
             &|s| s.roles[0].scope = Some("tenant-a".into()),

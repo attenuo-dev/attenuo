@@ -2040,6 +2040,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::IdTokenInvalid("bad_signature"),
         Refusal::NoRole,
         Refusal::SessionsFull,
+        Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,

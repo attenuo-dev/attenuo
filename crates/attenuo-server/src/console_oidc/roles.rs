@@ -71,6 +71,15 @@ impl SessionRoles {
             .max()
     }
 
+    /// Whether a role comes from the platform's own config: on the platform, or in the default
+    /// tenant (`[[admin_ui.oidc.roles]]`), or without tenancy. Otherwise every role is from a
+    /// tenant's `[[console_roles]]`.
+    pub fn from_platform_config(&self) -> bool {
+        self.unscoped.is_some()
+            || self.platform.is_some()
+            || self.tenants.contains_key(crate::tenant::DEFAULT_TENANT)
+    }
+
     /// The role in `tenant`, if one.
     pub fn in_tenant(&self, tenant: &str) -> Option<AdminRole> {
         self.tenants.get(tenant).copied()
@@ -173,7 +182,8 @@ pub fn session_credential(id_sha256: &[u8; 32]) -> CredentialId {
 ///   tenant and a lower role there acts as the platform's admin (so the access applies);
 ///   with no role in the tenant, the platform's role (which reaches the tenant only with a
 ///   live access); else no scope;
-/// - `GET /admin/whoami` without a prefix: the highest role anywhere.
+/// - `GET /admin/whoami` without a prefix: the platform's role, else the default tenant's,
+///   else the first tenant's, with the scope of that same place.
 ///
 /// No scope ([`AdminScope::Unscoped`]) reaches nothing with tenancy on.
 #[allow(clippy::too_many_arguments)]
@@ -201,16 +211,26 @@ pub fn identity_for(
                 platform(&mut who, role);
             }
         }
+        // The role and the scope come from one place: the platform's role when there is one,
+        // else the default tenant's, else the first tenant's (by name). `roles` in the answer
+        // lists every place.
         (ScopeKind::Caller, false) => {
-            if let Some(role) = roles.highest() {
-                who.role = role;
-                who.scope = match (roles.platform, roles.tenants.keys().next()) {
-                    (Some(_), _) => AdminScope::Platform,
-                    (None, Some(t)) => TenantId::parse(t)
-                        .map(AdminScope::Tenant)
-                        .unwrap_or_else(|_| AdminScope::Tenant(TenantId::default_tenant())),
-                    (None, None) => AdminScope::Unscoped,
+            if let Some(role) = roles.platform {
+                platform(&mut who, role);
+            } else if let Some((t, role)) = roles
+                .tenants
+                .get_key_value(crate::tenant::DEFAULT_TENANT)
+                .or_else(|| roles.tenants.iter().next())
+            {
+                let id = if t == crate::tenant::DEFAULT_TENANT {
+                    Some(TenantId::default_tenant())
+                } else {
+                    TenantId::parse(t).ok()
                 };
+                if let Some(id) = id {
+                    who.scope = AdminScope::Tenant(id);
+                    who.role = *role;
+                }
             }
         }
         // A platform route under a prefix is never reached: leave no scope.

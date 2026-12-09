@@ -263,6 +263,10 @@ pub struct TenantSpec {
     /// ([`crate::operators::AdminCredentials::of_tenant`]). The admin routes authenticate them
     /// while the tenant is enabled.
     pub operators: std::sync::Arc<crate::operators::AdminCredentials>,
+    /// Why the file's `[[console_roles]]` give no role, when they map a claim the platform's
+    /// `[admin_ui.oidc] tenant_claims` does not list ([`console_roles_refusal`]): the tenant is
+    /// served all the same, with no console role, and `GET /admin/tenants` shows the reason.
+    pub console_roles_refused: Option<String>,
 }
 
 /// What [`load`] needs from the platform.
@@ -382,6 +386,11 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         }
     }
     check_console_roles(&file.console_roles)?;
+    let console_roles_refused = console_roles_refusal(&file.console_roles, cx.platform);
+    if let Some(why) = &console_roles_refused {
+        tracing::warn!(tenant = %id, "{why}");
+        file.console_roles.clear();
+    }
     let caps = tenant_caps(&cx.caps, &file.limits)?;
     let written = check_paths(&mut dir, &mut file)?;
     for (field, url) in urls(&file) {
@@ -413,7 +422,34 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         file,
         caps,
         operators: std::sync::Arc::new(operators),
+        console_roles_refused,
     })
+}
+
+/// Why `roles` give no console role in this tenant: one maps a claim that the platform's
+/// `[admin_ui.oidc] tenant_claims` does not list (none is listed without `[admin_ui.oidc]`).
+/// A tenant's mapping lets every account whose claim matches sign in to the console, so only
+/// the claims the platform chose may be mapped. `None` when every mapping's claim is listed.
+pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> Option<String> {
+    let listed: &[String] = platform
+        .admin_ui
+        .oidc
+        .as_ref()
+        .map_or(&[], |o| o.tenant_claims.as_slice());
+    let (i, m) = roles
+        .iter()
+        .enumerate()
+        .find(|(_, m)| !listed.contains(&m.claim))?;
+    Some(format!(
+        "[[console_roles]] entry {i}: the claim `{}` is not in the platform's [admin_ui.oidc] \
+         tenant_claims ({}); this tenant's console roles give no role until it is",
+        m.claim,
+        if listed.is_empty() {
+            "which lists none".to_owned()
+        } else {
+            listed.join(", ")
+        }
+    ))
 }
 
 /// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.

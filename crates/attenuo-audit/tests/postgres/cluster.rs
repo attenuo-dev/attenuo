@@ -777,6 +777,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_create_session", Write),
         ("ConsoleSessionStore", "console_finish_sign_in", Write),
         ("ConsoleSessionStore", "console_touch_session", Write),
+        ("ConsoleSessionStore", "console_peek_session", Read),
         ("ConsoleSessionStore", "console_delete_session", Write),
         ("ConsoleSessionStore", "console_step_up_session", Write),
         ("ConsoleSessionStore", "console_undo_step_up", Write),
@@ -1261,6 +1262,9 @@ fn call(
         }
         ("ConsoleSessionStore", "console_touch_session") => {
             unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_peek_session") => {
+            unit(s.console_peek_session(&[1; 32], &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_delete_session") => {
             unit(s.console_delete_session(&[1; 32]))

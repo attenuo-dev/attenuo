@@ -383,12 +383,63 @@ fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
     f.write("acme", &entry.repeat(33));
     assert!(f.refused("acme").contains("at most 32"));
     f.write("acme", &entry.repeat(32));
+    let mut f = f;
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
     let spec = f.load("acme").unwrap();
     assert_eq!(spec.file.console_roles.len(), 32);
+    assert_eq!(spec.console_roles_refused, None);
     assert_eq!(
         spec.file.console_roles[0].role,
         crate::operators::AdminRole::Admin
     );
+}
+
+/// The platform's `[admin_ui.oidc] tenant_claims` names the claims a tenant may map: a tenant
+/// whose `[[console_roles]]` read another claim (or any, when the platform lists none) is
+/// still served, with no console role and the reason on its spec; listing the claim gives the
+/// roles back.
+#[test]
+fn a_tenant_mapping_a_claim_the_platform_does_not_list_has_no_console_role() {
+    let mut f = Fixture::new();
+    f.write(
+        "acme",
+        "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n\
+         [[console_roles]]\nclaim = \"email\"\nvalue = \"a@example.com\"\nrole = \"viewer\"\n",
+    );
+    // No sign-in section at all, so no claim is listed.
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 0") && why.contains("`groups`") && why.contains("which lists none"),
+        "{why}"
+    );
+    // One of the two claims listed: the first unlisted one is named, and nothing is kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 1") && why.contains("`email`") && why.contains("(groups)"),
+        "{why}"
+    );
+    // Both listed: both kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups", "email"]));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 2);
+    assert_eq!(spec.console_roles_refused, None);
+}
+
+/// A sign-in section that lists `claims` in `tenant_claims`.
+fn oidc_listing(claims: &[&str]) -> crate::config::ConsoleOidcSection {
+    serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example.com",
+        "client_id": "attenuo",
+        "client_secret_file": "/nonexistent",
+        "redirect_uri": "https://attenuo.example/console/callback",
+        "tenant_claims": claims,
+    }))
+    .unwrap()
 }
 
 /// `[issuer]` holds lifetimes only: no issuer, audience or key location.
