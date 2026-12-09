@@ -622,6 +622,10 @@ pub struct ImportOptions {
     /// Tests: reading the source's leases for the report fails.
     #[cfg(any(test, feature = "testing"))]
     fail_lease_read: bool,
+    /// Tests: the record format the import reads, in place of
+    /// [`READER_VERSION`](crate::READER_VERSION).
+    #[cfg(any(test, feature = "testing"))]
+    reader: Option<u32>,
 }
 
 impl Default for ImportOptions {
@@ -637,6 +641,8 @@ impl Default for ImportOptions {
             commit_held: false,
             #[cfg(any(test, feature = "testing"))]
             fail_lease_read: false,
+            #[cfg(any(test, feature = "testing"))]
+            reader: None,
         }
     }
 }
@@ -651,6 +657,25 @@ impl std::fmt::Debug for ImportOptions {
 }
 
 impl ImportOptions {
+    /// Tests: import as a build that reads records up to the format `reader` (the test
+    /// reader of format 2, [`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reading_for_tests(mut self, reader: u32) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+
+    /// The record format this import reads.
+    fn reader(&self) -> u32 {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(r) = self.reader {
+            return r;
+        }
+        crate::READER_VERSION
+    }
+
     /// Do every step and every check, then roll the copy back: the target is not changed
     /// (no marker either), and the report's time is how long the copy took.
     pub fn dry_run(mut self, on: bool) -> Self {
@@ -1233,7 +1258,7 @@ pub fn import_sqlite(
     keys: &CheckpointKeys,
     mut options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
-    let source = Source::open(source)?;
+    let source = Source::open(source, options.reader())?;
     let report = source.verify(keys)?;
     if !report.ok {
         let mut why = Vec::new();
@@ -1637,6 +1662,20 @@ fn copy(
                 &[&seq, hash],
             )?;
         }
+        // The record format gate: the target's is the migration's, raised to the source's
+        // when that is higher (never past this build's reader version: the source's check
+        // refused such a file). Raised before any audit row is copied, in the same
+        // transaction, so that the gate's trigger on `audit` takes the source's records of
+        // the format the source allows.
+        let target_reader = super::log::min_reader_version_in(&mut tx)?;
+        let reader = copied_reader_version(source.min_reader_version, target_reader);
+        if reader != target_reader {
+            let value = reader.to_string();
+            tx.execute(
+                "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
+                &[&value],
+            )?;
+        }
         let (early, late): (Vec<&Checkpoint>, Vec<&Checkpoint>) = source
             .checkpoints
             .iter()
@@ -1788,18 +1827,6 @@ fn copy(
             tx.execute(
                 "INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', $1)",
                 &[v],
-            )?;
-        }
-        // The record format gate: the target's is the migration's, raised to the source's
-        // when that is higher (never past this build's reader version: the source's check
-        // refused such a file).
-        let target_reader = super::log::min_reader_version_in(&mut tx)?;
-        let reader = copied_reader_version(source.min_reader_version, target_reader);
-        if reader != target_reader {
-            let value = reader.to_string();
-            tx.execute(
-                "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
-                &[&value],
             )?;
         }
         options.step(ImportStep::LeaseTables, pid)?;

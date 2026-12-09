@@ -670,7 +670,10 @@ const FIRST_READER_VERSION: &str = "1";
 /// statement can make one is closed before SQLite resolves the conflict: an insert of a guarded
 /// key already there (`audit_meta_markers_insert`), an insert that names the rowid of a
 /// guarded row (`audit_meta_rowid_insert`), and an update that moves any row to another rowid
-/// (`audit_meta_rowid_update`). `INSERT ... ON CONFLICT (key) DO UPDATE` of an unguarded key
+/// (`audit_meta_rowid_update`). A guarded row is never stored at a rowid below 1
+/// (`audit_meta_rowid_positive`, after the insert, when the rowid is known): before an insert
+/// that names no rowid, SQLite gives `NEW.rowid` as -1, so a guarded row at -1 would make
+/// `audit_meta_rowid_insert` refuse every later insert. `INSERT ... ON CONFLICT (key) DO UPDATE` of an unguarded key
 /// (the DPoP marker) keeps working: it changes no rowid.
 ///
 /// SQLite has no roles: whoever can write the file can drop the triggers too, so the checks
@@ -721,6 +724,12 @@ WHEN NEW.rowid IS NOT OLD.rowid
 BEGIN
     SELECT RAISE(ABORT, 'attenuo: audit_meta rows never change their rowid');
 END;
+CREATE TRIGGER audit_meta_rowid_positive AFTER INSERT ON audit_meta
+WHEN NEW.rowid < 1
+  AND (NEW.key IN ('tenancy', 'min_reader_version') OR substr(NEW.key, 1, 14) = 'tenant_import:')
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: audit_meta min_reader_version and the tenancy markers are stored at a rowid from 1');
+END;
 CREATE TRIGGER audit_meta_markers_delete BEFORE DELETE ON audit_meta
 WHEN OLD.key IN ('tenancy', 'min_reader_version') OR substr(OLD.key, 1, 14) = 'tenant_import:'
 BEGIN
@@ -733,7 +742,10 @@ END;
 /// `served` or `retired`, when that last changed and the record that says so. A row is never
 /// deleted, renamed or replaced; its state, time and record change. SQLite has no roles, so
 /// unlike the Postgres store it does not limit who moves a name between `served` and
-/// `retired`. The table is `WITHOUT ROWID`, so the insert guard covers every `REPLACE`.
+/// `retired`: on Postgres serving a retired name again, or repairing a row, is a step of the
+/// schema's owner, in the platform scope (`attenuo.scope` = `platform`), since the table's
+/// row-level security is forced there. The table is `WITHOUT ROWID`, so the insert guard
+/// covers every `REPLACE`.
 pub(super) const TENANT_NAMES_SCHEMA: &str = r#"
 CREATE TABLE tenant_names (
     tenant     TEXT NOT NULL PRIMARY KEY
@@ -763,17 +775,27 @@ END;
 /// `WITHOUT ROWID`, but a `REPLACE` that meets a primary key or a unique key removes the row
 /// there without running its delete guard, which migrations 14 and 15 did not stop:
 ///
-/// - `chain_meta`: a second row for a tenant (a new genesis) is ignored, as the store's own
-///   `INSERT OR IGNORE` of it always was;
+/// - `chain_meta`: a second row for a tenant that is the same row is ignored, as the store's
+///   own `INSERT OR IGNORE` of it always was (the store writes the same row every time); one
+///   that differs (another genesis) is refused;
 /// - `tenant_audit`: a row whose `entry_hash` its tenant already holds is refused (the next
 ///   seq is already held to the head by `tenant_audit_chain`);
 /// - `tenant_checkpoints`: a second checkpoint at a seq is ignored, as the signer's own
-///   `INSERT OR IGNORE` of it always was;
+///   `INSERT OR IGNORE` of it always was, whether or not it is the same row: two signers that
+///   race sign the same head at different times, and the store reads the stored row back and
+///   reports one that names another head (`store_checkpoint`), which an abort here would turn
+///   into a plain storage error;
 /// - `tenant_audit_anchors`: an anchor whose `prune_seq` its tenant already holds is refused.
 pub(super) const TENANT_CHAIN_REPLACE_GUARDS: &str = r#"
 CREATE TRIGGER chain_meta_once BEFORE INSERT ON chain_meta
 WHEN EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant)
 BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant''s chain_meta row is written once and never replaced')
+        WHERE NOT EXISTS (SELECT 1 FROM chain_meta m
+                          WHERE m.tenant = NEW.tenant
+                            AND m.genesis_version IS NEW.genesis_version
+                            AND m.v2_from_seq IS NEW.v2_from_seq
+                            AND m.genesis_hash IS NEW.genesis_hash);
     SELECT RAISE(IGNORE);
 END;
 CREATE TRIGGER tenant_audit_entry_hash_once BEFORE INSERT ON tenant_audit
@@ -899,7 +921,7 @@ macro_rules! undo_tenancy_gate {
         "DROP TABLE tenant_names; DROP TRIGGER audit_meta_markers_insert; \
          DROP TRIGGER audit_meta_markers_update; DROP TRIGGER audit_meta_markers_delete; \
          DROP TRIGGER audit_meta_rowid_insert; DROP TRIGGER audit_meta_rowid_update; \
-         DROP TRIGGER chain_meta_once; DROP TRIGGER tenant_audit_entry_hash_once; \
+         DROP TRIGGER audit_meta_rowid_positive; DROP TRIGGER chain_meta_once; DROP TRIGGER tenant_audit_entry_hash_once; \
          DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_anchors_prune_once; \
          DROP TRIGGER audit_format_gate; DROP TRIGGER tenant_audit_format_gate; \
          DELETE FROM audit_meta WHERE key = 'min_reader_version'; "
@@ -1093,6 +1115,7 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
          DROP TRIGGER IF EXISTS audit_meta_markers_delete; \
          DROP TRIGGER IF EXISTS audit_meta_rowid_insert; \
          DROP TRIGGER IF EXISTS audit_meta_rowid_update; \
+         DROP TRIGGER IF EXISTS audit_meta_rowid_positive; \
          DROP TRIGGER IF EXISTS chain_meta_once; \
          DROP TRIGGER IF EXISTS tenant_audit_entry_hash_once; \
          DROP TRIGGER IF EXISTS tenant_checkpoints_once; \
@@ -1804,6 +1827,45 @@ mod tests {
         assert_eq!(meta(&conn, "dpop_max_iat").as_deref(), Some("6"));
     }
 
+    /// A guarded row is never stored at a rowid below 1: before an insert that names no rowid
+    /// SQLite gives `NEW.rowid` as -1, so a guarded row there would make every later insert
+    /// look like a replace of it. Ordinary inserts, at any rowid, still work.
+    #[test]
+    fn a_guarded_row_is_never_stored_below_rowid_1() {
+        let conn = migrated();
+        for key in ["tenancy", "tenant_import:acme"] {
+            for rowid in [-1, 0, -9] {
+                refused(
+                    &conn,
+                    &format!(
+                        "INSERT INTO audit_meta (rowid, key, value) VALUES ({rowid}, '{key}', 'x')"
+                    ),
+                    "stored at a rowid from 1",
+                );
+            }
+        }
+        // Unguarded rows below 1 are not the guards' business, and every later insert still
+        // goes through, a marker's included.
+        conn.execute_batch(
+            "INSERT INTO audit_meta (rowid, key, value) VALUES (-1, 'scratch', 'x');
+             INSERT INTO audit_meta (key, value) VALUES ('scratch2', 'y');
+             INSERT INTO audit_meta (key, value) VALUES ('tenancy', 'first');
+             INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '5')
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+        )
+        .unwrap();
+        assert_eq!(meta(&conn, "tenancy").as_deref(), Some("first"));
+        assert_eq!(meta(&conn, "scratch2").as_deref(), Some("y"));
+        let at: i64 = conn
+            .query_row(
+                "SELECT rowid FROM audit_meta WHERE key = 'tenancy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(at >= 1, "{at}");
+    }
+
     /// Keys are text: a blob spelling of a marker's key is refused, so it cannot make a second
     /// `tenancy` row next to the text one; so is a tenant name that is not text. (A number is
     /// stored as text by the column's affinity.)
@@ -1849,7 +1911,7 @@ mod tests {
         conn.execute_batch(
             "DROP TRIGGER audit_meta_markers_insert; DROP TRIGGER audit_meta_markers_update; \
              DROP TRIGGER audit_meta_markers_delete; DROP TRIGGER audit_meta_rowid_insert; \
-             DROP TRIGGER audit_meta_rowid_update; \
+             DROP TRIGGER audit_meta_rowid_update; DROP TRIGGER audit_meta_rowid_positive; \
              DELETE FROM audit_meta WHERE key = 'min_reader_version';",
         )
         .unwrap();
@@ -1871,8 +1933,8 @@ mod tests {
     }
 
     /// A row of a tenant's chain is not removed by a `REPLACE` on one of its keys: a second
-    /// genesis or a second checkpoint at a seq is ignored, a repeated entry hash or prune
-    /// record is refused, and every row stays as it was.
+    /// genesis is refused and the same one ignored, a second checkpoint at a seq is ignored, a
+    /// repeated entry hash or prune record is refused, and every row stays as it was.
     #[test]
     fn the_tenant_chain_rows_cannot_be_replaced() {
         let conn = migrated();
@@ -1907,12 +1969,22 @@ mod tests {
         ))
         .unwrap();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        // A second genesis is ignored.
-        conn.execute_batch(&format!(
-            "INSERT OR REPLACE INTO chain_meta VALUES ('acme', 2, 1, '{}')",
-            h(9)
-        ))
-        .unwrap();
+        // A second genesis is refused; the same row again is ignored, as the store's own
+        // `INSERT OR IGNORE` writes it.
+        refused(
+            &conn,
+            &format!(
+                "INSERT OR REPLACE INTO chain_meta VALUES ('acme', 2, 1, '{}')",
+                h(9)
+            ),
+            "written once and never replaced",
+        );
+        for verb in ["INSERT OR REPLACE", "INSERT OR IGNORE"] {
+            conn.execute_batch(&format!(
+                "{verb} INTO chain_meta VALUES ('acme', 2, 1, '{g}')"
+            ))
+            .unwrap();
+        }
         assert_eq!(
             count(&format!(
                 "SELECT count(*) FROM chain_meta WHERE tenant = 'acme' AND genesis_hash = '{g}'"

@@ -82,6 +82,9 @@ pub(crate) struct Source {
     /// The `audit_meta` value `min_reader_version` (schema 18): at most this build's
     /// [`READER_VERSION`](crate::READER_VERSION). The target gets the same.
     pub(crate) min_reader_version: u32,
+    /// The record format this build reads: a file whose `min_reader_version` is higher is
+    /// refused.
+    reader: u32,
     /// The highest `approvals.position` SQLite ever gave (`sqlite_sequence`), when it has one.
     pub(crate) approvals_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
@@ -213,8 +216,9 @@ fn u64_of(v: &Value, table: &str, column: &str) -> Result<u64, ImportError> {
 }
 
 impl Source {
-    /// Open and check `path` (see the module docs).
-    pub(crate) fn open(path: &Path) -> Result<Self, ImportError> {
+    /// Open and check `path` (see the module docs), for a build that reads records up to the
+    /// format `reader` ([`READER_VERSION`](crate::READER_VERSION) outside the tests).
+    pub(crate) fn open(path: &Path, reader: u32) -> Result<Self, ImportError> {
         let path = super::fence::resolve(path);
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {}
@@ -285,6 +289,7 @@ impl Source {
             checkpoints: Vec::new(),
             dpop_max_iat: None,
             min_reader_version: 0,
+            reader,
             approvals_sequence: None,
             file_bytes,
         };
@@ -477,13 +482,13 @@ impl Source {
                             "audit_meta min_reader_version is not a decimal integer from 1",
                         ));
                     };
-                    if v > crate::READER_VERSION {
+                    if v > self.reader {
                         return Err(refuse(
                             "unknown_schema",
                             format!(
                                 "audit_meta min_reader_version is {v}: the file holds records \
                                  only a newer attenuo reads (this one reads version {})",
-                                crate::READER_VERSION
+                                self.reader
                             ),
                         ));
                     }

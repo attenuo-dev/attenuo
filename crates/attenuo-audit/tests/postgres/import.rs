@@ -1825,8 +1825,11 @@ fn the_version_gates() {
         .unwrap();
 
     // A record format above this build's reader version (as a newer build activates it).
-    // The lead is taken first: once the version is raised, a take-over is refused.
+    // A node leads and has its cluster store open before the version is raised (once it is
+    // raised, a take-over and the open of that store are refused).
     let fence = lead_for_tests(&target.config).unwrap();
+    let node = ClusterStore::open(&target.config, &fence, "node-b").unwrap();
+    node.check_versions().unwrap();
     target
         .batch(&format!(
             "UPDATE audit_meta SET value = '{}' WHERE key = 'min_reader_version'",
@@ -1844,13 +1847,67 @@ fn the_version_gates() {
     let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
     assert_eq!(target.marker(), "done", "the import did not touch it");
-    // A node that took over before the version was raised is refused before it writes
-    // anything: its store refuses to open (and its version check would refuse after).
-    let err = ClusterStore::open(&target.config, &fence, "node-b")
-        .and_then(|c| c.check_versions())
-        .map(|_| ())
-        .unwrap_err();
+    // That node checks again before it writes anything, and is refused.
+    let err = node.check_versions().unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
+}
+
+/// A source whose `min_reader_version` is 2 and that holds a record of format 2, imported by a
+/// build that reads format 2 (the test reader): the target's value is raised before any audit
+/// row is copied, so the record format gate of the target's `audit` takes the record, and the
+/// copy ends with the target at 2 and the record as it was. A build that reads format 1
+/// refuses the same file.
+#[test]
+fn a_source_at_reader_version_2_is_copied_with_its_records() {
+    let Some((config, issuer, dir)) =
+        setup("a_source_at_reader_version_2_is_copied_with_its_records")
+    else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 30, 0);
+    tamper(
+        &path,
+        "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+    );
+    let mut r = record(91);
+    r.access = Some(attenuo_core::AccessInfo {
+        tenant: "acme".into(),
+        reason: "support case".into(),
+        expires_at: now(),
+        tenant_record_id: uuid::Uuid::from_u128(1),
+        platform_record_id: uuid::Uuid::from_u128(2),
+    });
+    let seq = {
+        let log = SqliteAudit::open_reading_for_tests(&path, attenuo_audit::TENANCY_READER_VERSION)
+            .unwrap();
+        log.append(r.clone()).unwrap().seq
+    };
+    let target = Target::new(&config);
+    refused(
+        import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "unknown_schema",
+    );
+    assert_eq!(target.marker(), "none");
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().reading_for_tests(attenuo_audit::TENANCY_READER_VERSION),
+    )
+    .unwrap();
+    assert_eq!(target.marker(), "done");
+    assert_eq!(
+        target.text("SELECT value FROM audit_meta WHERE key = 'min_reader_version'"),
+        "2"
+    );
+    let json = target.text(&format!("SELECT record_json FROM audit WHERE seq = {seq}"));
+    let copied: attenuo_core::DecisionRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(copied, r);
 }
 
 /// Tens of thousands of audit rows copy within a bound, a batch at a time; the time and the

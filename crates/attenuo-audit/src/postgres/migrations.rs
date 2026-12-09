@@ -638,6 +638,9 @@ CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_exp
 /// a member of record format 2 (`tenancy` or `access`, not `null`) is refused while
 /// `min_reader_version` is below 2, whatever statement inserts it. A record that names
 /// neither key, and has no escape that could spell one, is passed without being parsed.
+/// The escape is looked for as `chr(92) || 'u'`, not as a quoted backslash, so the text does
+/// not depend on `standard_conforming_strings`; the cost is one concatenation for each row,
+/// small beside the parse it saves.
 ///
 /// `tenant_names` keeps every name a tenant was served under, and whether it is retired, so
 /// that a name is not given to another party by mistake. A platform table: row-level security
@@ -646,7 +649,9 @@ CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_exp
 /// (`audit_refuse`, and no truncate) and never renamed. A role that is not a member of the
 /// owner inserts a name as `served` and may only move it from `served` to `retired`, with its
 /// time and record: it never serves a retired name again or changes a retired row. Serving a
-/// retired name again needs the owner. It starts empty.
+/// retired name again, or repairing a row, needs the owner, and since the row-level security
+/// is forced the owner's transaction sets `attenuo.scope` to `platform` too, or its update
+/// changes 0 rows. It starts empty.
 ///
 /// Three functions made or made again, one table, its policy, five triggers: no row is read
 /// or written.
@@ -708,7 +713,7 @@ DECLARE
 BEGIN
     IF pg_catalog.strpos(NEW.record_json, 'tenancy') = 0
        AND pg_catalog.strpos(NEW.record_json, 'access') = 0
-       AND pg_catalog.strpos(NEW.record_json, '\u') = 0 THEN
+       AND pg_catalog.strpos(NEW.record_json, pg_catalog.chr(92) || 'u') = 0 THEN
         RETURN NEW;
     END IF;
     r := NEW.record_json::jsonb;
@@ -1524,13 +1529,15 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditErro
     Ok(())
 }
 
-/// The trigger functions of version 18 whose body the start-up check compares with the
-/// migration's: a trigger that is there and fires is not enough if its function was replaced
-/// by one that passes everything.
-const V18_GUARDS: &[&str] = &[
-    "audit_meta_guard",
-    "audit_format_guard",
-    "tenant_names_guard",
+/// The trigger functions of version 18 that the start-up check compares with the
+/// migration's, each with the table whose owner must own it: a trigger that is there and
+/// fires is not enough if its function was replaced by one that passes everything, or made
+/// to run as its owner (`SECURITY DEFINER`, which makes the owner check of the guards true for
+/// every role), or to look names up on another path.
+const V18_GUARDS: &[(&str, &str)] = &[
+    ("audit_meta_guard", "audit_meta"),
+    ("audit_format_guard", "audit"),
+    ("tenant_names_guard", "tenant_names"),
 ];
 
 /// The body (between its `$$`) of the function `name` in `sql`, with the schema named.
@@ -1542,29 +1549,83 @@ fn function_body(sql: &str, name: &str, schema: &str) -> Option<String> {
     Some(rest[open..close].replace("{schema}", schema))
 }
 
+/// The `search_path` the function `name` of `sql` sets (`SET search_path = ...` before its
+/// body), with the schema named, as `pg_proc.proconfig` holds it.
+fn function_search_path(sql: &str, name: &str, schema: &str) -> Option<String> {
+    let at = sql.find(&format!("FUNCTION {name}()"))?;
+    let rest = &sql[at..];
+    let head = &rest[..rest.find("$$")?];
+    let set = head.find("SET search_path = ")? + "SET search_path = ".len();
+    let value = head[set..].split(" AS").next()?.trim();
+    Some(format!("search_path={}", value.replace("{schema}", schema)))
+}
+
+/// One function of the schema as the catalogue holds it, for [`guard_verdict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuardRow {
+    source: String,
+    security_definer: bool,
+    config: Option<Vec<String>>,
+    args: i32,
+    language: String,
+    owned_by_table_owner: bool,
+}
+
+/// Whether the functions named `name` in the schema (`rows`) are exactly the one the
+/// migration made: one function, no arguments, `plpgsql`, `SECURITY INVOKER`, the body and
+/// the `search_path` the migration wrote, owned by the owner of the table it guards.
+fn guard_verdict(rows: &[GuardRow], body: Option<&str>, search_path: Option<&str>) -> bool {
+    let [row] = rows else {
+        return false;
+    };
+    let (Some(body), Some(search_path)) = (body, search_path) else {
+        return false;
+    };
+    row.source == body
+        && !row.security_definer
+        && row.config.as_deref() == Some(&[search_path.to_string()][..])
+        && row.args == 0
+        && row.language == "plpgsql"
+        && row.owned_by_table_owner
+}
+
 /// Refuse a schema whose version 18 guards ([`V18_GUARDS`]) are not the migration's.
 fn guard_bodies_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
     let schema: String = get(
         &tx.query_one("SELECT pg_catalog.current_schema()::text", &[])?,
         0,
     )?;
-    for name in V18_GUARDS {
-        let want = function_body(V18, name, &schema);
-        let found: Option<String> = tx
-            .query_opt(
-                "SELECT p.prosrc FROM pg_catalog.pg_proc p \
-                 WHERE p.proname = $1 \
-                   AND p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema())",
-                &[name],
-            )?
-            .map(|r| get(&r, 0))
-            .transpose()?;
-        if want.is_none() || found != want {
+    for (name, table) in V18_GUARDS {
+        let mut rows = Vec::new();
+        for r in tx.query(
+            "SELECT p.prosrc, p.prosecdef, p.proconfig::text[], p.pronargs::int4, \
+             l.lanname::text, \
+             p.proowner = (SELECT c.relowner FROM pg_catalog.pg_class c \
+                           WHERE c.relname = $2 AND c.relnamespace = \
+                           pg_catalog.to_regnamespace(pg_catalog.current_schema())) \
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+             WHERE p.proname = $1 \
+               AND p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema())",
+            &[name, table],
+        )? {
+            rows.push(GuardRow {
+                source: get(&r, 0)?,
+                security_definer: get(&r, 1)?,
+                config: get(&r, 2)?,
+                args: get(&r, 3)?,
+                language: get(&r, 4)?,
+                owned_by_table_owner: get::<Option<bool>>(&r, 5)?.unwrap_or(false),
+            });
+        }
+        let body = function_body(V18, name, &schema);
+        let search_path = function_search_path(V18, name, &schema);
+        if !guard_verdict(&rows, body.as_deref(), search_path.as_deref()) {
             return Err(AuditError::Storage(format!(
                 "the Postgres schema's function {name} is missing or not the one migration 18 \
-                 made: a guard of the audit tables could pass what it must refuse; the schema \
-                 was changed outside attenuo, so find out who changed it and restore it from a \
-                 backup"
+                 made (its body, its search_path, SECURITY INVOKER, its language, its owner, or \
+                 a second function of that name): a guard of the audit tables could pass what \
+                 it must refuse; the schema was changed outside attenuo, so find out who \
+                 changed it and restore it from a backup"
             )));
         }
     }

@@ -290,7 +290,14 @@ fn the_guards_refuse_each_change_they_are_for() {
             "repeats an entry hash",
         );
     }
-    exec(&log, "DROP TRIGGER tenant_audit_entry_hash_once").unwrap();
+    // Migration 18's guards of the chain tables are dropped for the check and made again
+    // from the migration's own SQL.
+    exec(
+        &log,
+        "DROP TRIGGER chain_meta_once; DROP TRIGGER tenant_audit_entry_hash_once; \
+         DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_anchors_prune_once;",
+    )
+    .unwrap();
     refused(
         &log,
         &copy_row("chain-a", 2, "chain-a", 4, &format!("'{a2}'")),
@@ -301,15 +308,7 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 2, "chain-a", 3, &format!("'{a1}'")),
         "does not link",
     );
-    exec(
-        &log,
-        "CREATE TRIGGER tenant_audit_entry_hash_once BEFORE INSERT ON tenant_audit \
-         WHEN EXISTS (SELECT 1 FROM tenant_audit a \
-                      WHERE a.tenant = NEW.tenant AND a.entry_hash = NEW.entry_hash) \
-         BEGIN SELECT RAISE(ABORT, 'attenuo: a tenant chain row repeats an entry hash of its \
-         tenant'); END;",
-    )
-    .unwrap();
+    exec(&log, super::migrations::TENANT_CHAIN_REPLACE_GUARDS).unwrap();
     refused(
         &log,
         "UPDATE tenant_audit SET tool = 'x' WHERE tenant = 'chain-a'",

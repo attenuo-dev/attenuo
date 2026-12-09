@@ -761,12 +761,37 @@ fn the_runtime_role_keeps_the_tenant_names() {
         "P0001",
         "attenuo: tenant_names rows are never renamed",
     );
-    // The owner may serve a retired name again.
+    // The owner may serve a retired name again, in platform scope only: the row-level
+    // security is forced, so an owner that is not a superuser sees no row without it and its
+    // update changes 0 rows with no error. The table is given to such a role here.
     sql(
         &schema,
-        "UPDATE tenant_names SET state = 'served', changed_at = now() WHERE tenant = 'acme'",
+        &format!(
+            "GRANT USAGE ON SCHEMA \"{s}\" TO attenuo_migrate; \
+             ALTER TABLE tenant_names OWNER TO attenuo_migrate",
+            s = schema.config.schema
+        ),
     )
     .unwrap();
+    let owner = |scope: &str| {
+        as_role(
+            &schema,
+            "attenuo_migrate",
+            &format!(
+                "{scope} DO $$ DECLARE n bigint; BEGIN \
+                 UPDATE tenant_names SET state = 'served', changed_at = now() \
+                 WHERE tenant = 'acme'; \
+                 GET DIAGNOSTICS n = ROW_COUNT; \
+                 IF n <> 1 THEN RAISE EXCEPTION 'attenuo-test: % rows changed', n; END IF; \
+                 END $$"
+            ),
+        )
+    };
+    refused_with(owner(""), "P0001", "attenuo-test: 0 rows changed");
+    owner("SET LOCAL attenuo.scope = 'platform';").unwrap();
+    // Served again: the runtime role may retire it once more.
+    runtime("UPDATE tenant_names SET state = 'retired', changed_at = now() WHERE tenant = 'acme'")
+        .unwrap();
     for stmt in ["DELETE FROM tenant_names", "TRUNCATE tenant_names"] {
         refused_with(runtime(stmt), "42501", "permission denied");
     }
@@ -938,6 +963,23 @@ fn the_database_refuses_a_format_2_record_below_reader_version_2() {
         runtime(&row(seq, extra)).unwrap();
         runtime(&tenant_row(extra)).unwrap();
     }
+    // The gate does not depend on `standard_conforming_strings`: on a new connection, whose
+    // functions are compiled with it off, a record of format 1 is taken and an escaped key
+    // is still refused.
+    let fresh = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
+    let old_strings = |stmt: &str| {
+        fresh.with_write_tx(|_, tx| {
+            tx.batch(&format!(
+                "SET LOCAL standard_conforming_strings = off; \
+                 SET LOCAL ROLE attenuo_runtime; {stmt}"
+            ))
+        })
+    };
+    seq += 1;
+    old_strings(&row(seq, "")).unwrap();
+    old_strings(&tenant_row("")).unwrap();
+    refused_with(old_strings(&row(seq + 1, v2[2])), "P0001", gate);
+    refused_with(old_strings(&tenant_row(v2[2])), "P0001", gate);
     sql(
         &schema,
         "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
@@ -1020,13 +1062,22 @@ fn the_reader_version_is_a_short_decimal_integer() {
     set("999999999").unwrap();
 }
 
-/// A guard function of schema 18 whose body was replaced (here by one that passes every row)
-/// is refused at open, each of the three; put back as it was, the schema opens again.
+/// A guard function of schema 18 that is not the one the migration made is refused at open,
+/// each of the three: its body replaced (here by one that passes every row), made `SECURITY
+/// DEFINER` (its owner check would then be true for every role) with its body kept, its
+/// `search_path` removed, or a second function of the same name added. Put back as it was,
+/// the schema opens again.
 #[test]
 fn a_replaced_guard_function_is_refused_at_open() {
-    let Some(schema) = setup("a_replaced_guard_function_is_refused_at_open") else {
+    const TEST: &str = "a_replaced_guard_function_is_refused_at_open";
+    let Some(config) = base(TEST) else {
         return;
     };
+    // The owner case gives a function to another role of `roles.sql`.
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
     let open = || PostgresLeaseStore::open(&schema.config, &schema.fence).map(|_| ());
     open().unwrap();
     for name in [
@@ -1040,20 +1091,43 @@ fn a_replaced_guard_function_is_refused_at_open() {
                 tx.value_text(&format!("SELECT pg_get_functiondef('{name}'::regproc)"))
             })
             .unwrap();
-        schema
-            .admin
-            .execute_batch(&format!(
-                "CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN RETURN NEW; END $$"
-            ))
-            .unwrap();
-        let err = open().unwrap_err().to_string();
-        assert!(
-            err.contains(&format!("function {name} is missing or not the one")),
-            "{name}: {err}"
-        );
-        schema.admin.execute_batch(&made).unwrap();
-        open().unwrap();
+        for (weaken, undo) in [
+            (
+                format!(
+                    "CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RETURN NEW; END $$"
+                ),
+                made.clone(),
+            ),
+            (
+                format!("ALTER FUNCTION {name}() SECURITY DEFINER"),
+                format!("ALTER FUNCTION {name}() SECURITY INVOKER"),
+            ),
+            (
+                format!("ALTER FUNCTION {name}() RESET search_path"),
+                made.clone(),
+            ),
+            (
+                format!(
+                    "CREATE FUNCTION {name}(integer) RETURNS integer LANGUAGE sql AS \
+                     'SELECT 1'"
+                ),
+                format!("DROP FUNCTION {name}(integer)"),
+            ),
+            (
+                format!("ALTER FUNCTION {name}() OWNER TO attenuo_migrate"),
+                format!("ALTER FUNCTION {name}() OWNER TO CURRENT_USER"),
+            ),
+        ] {
+            schema.admin.execute_batch(&weaken).unwrap();
+            let err = open().unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("function {name} is missing or not the one")),
+                "{name}: {weaken}: {err}"
+            );
+            schema.admin.execute_batch(&undo).unwrap();
+            open().unwrap_or_else(|e| panic!("{name}: put back after {weaken}: {e}"));
+        }
     }
 }
 
