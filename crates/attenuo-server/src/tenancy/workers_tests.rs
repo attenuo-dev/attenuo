@@ -1497,3 +1497,71 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
     reload(&state).await;
     assert_eq!(sink.lane_tenants(), ["beta"]);
 }
+
+/// A tenant held with no keys (here its key cannot be read) has no notifiers and no export
+/// sinks, though its file names them and it is enabled: nothing reads or ships its chain or
+/// its notices. Once a tenants reload, or its own keys reload, gives it keys, they start;
+/// `alpha`, with keys, has them from the start. Both files name the same receiver and sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_held_with_no_keys_runs_no_notifier_or_export_until_it_has_keys() {
+    for by_keys_reload in [false, true] {
+        held_runs_nothing(by_keys_reload).await;
+    }
+}
+
+async fn held_runs_nothing(by_keys_reload: bool) {
+    let hook = Hook::new().await;
+    let f = fixture();
+    for name in ["alpha", "nokey"] {
+        tenant_notify(&f, name, Some(&hook.url), Some(&hook.url));
+        tenant_export(&f, name, &hook.url);
+    }
+    let (_app, state) = f.server();
+    assert!(state.tenants().workers_of("alpha").is_some());
+    assert!(state
+        .tenants()
+        .tenant_keys("nokey")
+        .unwrap()
+        .keys()
+        .is_err());
+    assert!(
+        state.tenants().workers_of("nokey").is_none(),
+        "a tenant with no keys runs workers"
+    );
+    // Its key made readable: the tenants reload reads it, and its workers start.
+    let keys = f
+        .config
+        .tenancy
+        .as_ref()
+        .and_then(|t| t.keys_directory.clone())
+        .unwrap();
+    std::fs::remove_dir_all(keys.join("nokey").join(crate::tenancy::keys::SIGNING_FILE)).unwrap();
+    let key = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::write(
+        keys.join("nokey").join(crate::tenancy::keys::SIGNING_FILE),
+        key.private_key_pem(),
+    )
+    .unwrap();
+    if by_keys_reload {
+        crate::tenancy::key_reload::reload_tenant_keys(
+            &state,
+            "nokey",
+            crate::operators::AdminIdentity::legacy(),
+            crate::tenancy::key_reload::TenantKeysReloadBody::default(),
+        )
+        .await
+        .unwrap();
+    } else {
+        super::reload(&state).await;
+    }
+    assert!(state.tenants().tenant_keys("nokey").unwrap().keys().is_ok());
+    let w = state
+        .tenants()
+        .workers_of("nokey")
+        .expect("its workers start");
+    let shown = format!("{w:?}");
+    assert!(
+        shown.contains("approval: true") && shown.contains("export: true"),
+        "{shown}"
+    );
+}

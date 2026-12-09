@@ -201,6 +201,14 @@ pub struct FullCheck {
     /// ([`FullCheck::follow_registry`]): a takeover judges the tenants in force then, not
     /// those of the start.
     registry: std::sync::OnceLock<RegisteredNow>,
+    /// The tenants whose chain the last start or takeover run could not judge under their
+    /// keys (the sink holds a checkpoint of the chain that does not verify under them), and
+    /// why: they are held, with no keys, until their chain is judged
+    /// ([`FullCheck::take_held`]).
+    held: Mutex<std::collections::BTreeMap<TenantId, String>>,
+    /// Whether a tenant this check cannot judge under its keys is held rather than failing
+    /// the run ([`FullCheck::holding`]): only where the caller takes its keys away.
+    holds: bool,
 }
 
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
@@ -243,13 +251,34 @@ impl FullCheck {
             facts,
             registered,
             registry: std::sync::OnceLock::new(),
+            held: Mutex::new(std::collections::BTreeMap::new()),
+            holds: false,
         }
+    }
+
+    /// The same check, holding a tenant whose chain it cannot judge under its keys at a start
+    /// or a takeover ([`FullCheck::take_held`]) when `on`, rather than failing the run. Only a
+    /// start with tenancy on sets it: there the start takes a held tenant's keys away, and a
+    /// takeover judges its chain again before its keys go in force. Without it (tenancy off,
+    /// where nothing would take the keys away) such a chain fails the run as
+    /// [`RollbackVerdict::Unavailable`], with a reference required or not.
+    #[must_use]
+    pub fn holding(mut self, on: bool) -> Self {
+        self.holds = on;
+        self
     }
 
     /// From now on, judge the tenants `now` names (the registry in force at each run) in place
     /// of those given to [`FullCheck::new`]. Set once; a second call changes nothing.
     pub fn follow_registry(&self, now: RegisteredNow) {
         let _ = self.registry.set(now);
+    }
+
+    /// The tenants the last start or takeover run held, and why, taken: the caller takes their
+    /// keys away (at a start) or judges their chain again under the keys it reads (at a
+    /// takeover), so none of them is served with a chain that was not judged.
+    pub fn take_held(&self) -> std::collections::BTreeMap<TenantId, String> {
+        std::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The tenants registered from outside the database, now.
@@ -284,7 +313,7 @@ impl FullCheck {
     /// [`RollbackVerdict::Unavailable`] when the check could not be made and the node may not
     /// go on without it.
     pub fn run(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
-        let out = self.judge();
+        let out = self.judge(when);
         if let Err(RollbackVerdict::Rollback(why)) = &out {
             self.facts.rollback(why);
         }
@@ -307,7 +336,8 @@ impl FullCheck {
     /// rolled back while the others stay is found. The tenants are those the database lists
     /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]). Answers the
     /// default chain's reference seq.
-    fn judge(&self) -> Result<Option<u64>, RollbackVerdict> {
+    fn judge(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
+        let mut held = std::collections::BTreeMap::new();
         let seq = self.judge_chain(&ChainRef::default_chain(), &self.keys)?;
         let listed = self.audit.tenant_chains().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
@@ -321,24 +351,77 @@ impl FullCheck {
             }
             let chain = ChainRef::of(&t);
             let keys = self.keys_for(&chain);
-            let out = if keys.is_empty() {
+            if keys.is_empty() {
                 self.pass_unjudged(&chain, in_database)
-            } else if in_database {
+                    .map_err(|v| named(&t, v))?;
+                continue;
+            }
+            // A checkpoint of the chain in the sink that its keys do not verify: whether the
+            // chain was lost cannot be told, required reference or not (optional means only
+            // that a sink holding nothing is fine). At a start or a takeover of a check that
+            // holds ([`FullCheck::holding`]) the tenant is held, with no keys; otherwise, and
+            // at a reconnect, which cannot take keys away, the run fails.
+            if let Some(why) = self.unverified(&chain, &keys) {
+                if when == When::Reconnect || !self.holds {
+                    return Err(named(&t, RollbackVerdict::Unavailable(why)));
+                }
+                tracing::error!(
+                    tenant = %t,
+                    reason = %why,
+                    "the full rollback check could not judge a tenant's chain under its keys: \
+                     the tenant is held with no keys and fails closed until its chain is judged"
+                );
+                self.facts
+                    .1
+                    .rollback_unjudged
+                    .fetch_add(1, Ordering::Relaxed);
+                held.insert(t, why);
+                continue;
+            }
+            let out = if in_database {
                 self.judge_chain(&chain, &keys).map(|_| ())
             } else {
                 self.judge_unborn(&chain, &keys)
             };
             out.map_err(|v| named(&t, v))?;
         }
+        if when != When::Reconnect {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        }
         Ok(seq)
+    }
+
+    /// Why `chain`'s newest checkpoint in the sink does not verify under `keys`, when the sink
+    /// holds one that does not; `None` when it holds none, it verifies, or the sink cannot be
+    /// read (the check proper answers that). A tenant's chain only.
+    fn unverified(&self, chain: &ChainRef, keys: &CheckpointKeys) -> Option<String> {
+        let reference = self.reference.as_ref()?;
+        let hint = self
+            .audit
+            .delivered_through_in(chain)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        match reference.newest_in(chain.tenant().map(TenantId::as_str), hint) {
+            Ok(Some(s)) => keys.verify_in(chain, &s.checkpoint).err().map(|why| {
+                format!(
+                    "the newest checkpoint of its chain in the sink (seq {}) does not verify \
+                     under the tenant's keys: {why}",
+                    s.checkpoint.seq
+                )
+            }),
+            _ => None,
+        }
     }
 
     /// Judge the chain of `tenant` under `keys`, the keys it is about to be given, before they
     /// go in force: the hold of a tenant whose chain the full check could not judge, since the
     /// store held no key of it (`FullCheck::pass_unjudged`). A tenant's keys are put in force
     /// only when this passes, so no chain is served before it was judged under the keys it is
-    /// served with. A rollback found here is kept, as by [`FullCheck::run`]: the node never
-    /// leads again. Blocks: it reads the sink and the database.
+    /// served with. A checkpoint of the chain in the sink that `keys` do not verify leaves it
+    /// unjudged, required reference or not. A rollback found here is kept in the facts; the
+    /// caller also has the lease give the lead up (`crate::cluster::Leadership::found_rollback`),
+    /// as a takeover's check does. Blocks: it reads the sink and the database.
     ///
     /// # Errors
     ///
@@ -360,6 +443,8 @@ impl FullCheck {
                     Err(RollbackVerdict::Unavailable(
                         "there is no key to judge it by".into(),
                     ))
+                } else if let Some(why) = self.unverified(&chain, keys) {
+                    Err(RollbackVerdict::Unavailable(why))
                 } else if listed.contains(tenant) {
                     self.judge_chain(&chain, keys).map(|_| ())
                 } else {

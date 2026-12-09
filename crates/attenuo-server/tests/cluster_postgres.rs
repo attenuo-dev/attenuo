@@ -6610,7 +6610,8 @@ fn keys_of(db: &Db, file: &str) -> attenuo_audit::CheckpointKeys {
 /// The full check judges the registered tenants too, not only the chains the database lists
 /// (plan PR 5, part 5c): a database restored from before a tenant's chain was born holds no
 /// row of it. A checkpoint of that chain in the sink that verifies is a rollback; a sink that
-/// holds nothing for it passes; a checkpoint that does not verify for it is no reference.
+/// holds nothing for it passes; a checkpoint that does not verify for it is no reference, and
+/// the run fails, required or not, unless the check holds the tenant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
     use attenuo_audit::{ChainRef, Checkpoint, RollbackVerdict, ShippedCheckpoint};
@@ -6697,47 +6698,66 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         check(vec![("acme", signed_for("acme", 3))], vec![], true).await,
         Ok(None)
     );
-    // A checkpoint in acme's place that is beta's does not verify for acme: no reference.
-    let out = check(
-        vec![("acme", signed_for("beta", 3))],
-        vec![acme.clone()],
-        true,
-    )
-    .await;
-    assert!(
-        matches!(out, Err(RollbackVerdict::Unavailable(_))),
-        "{out:?}"
-    );
-    assert_eq!(
-        check(
+    // A checkpoint in acme's place that is beta's does not verify for acme: whether acme's
+    // chain was lost cannot be told, with a reference required or not.
+    for required in [true, false] {
+        let out = check(
             vec![("acme", signed_for("beta", 3))],
             vec![acme.clone()],
-            false
+            required,
         )
-        .await,
-        Ok(None)
-    );
+        .await;
+        assert!(
+            matches!(out, Err(RollbackVerdict::Unavailable(_))),
+            "required {required}: {out:?}"
+        );
+    }
+    // A check that holds (a start with tenancy on) holds acme instead, for the start to take
+    // its keys away, and the run passes.
+    for required in [true, false] {
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("acme".to_owned()), signed_for("beta", 3))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![acme.clone()];
+        let (out, held) = tokio::task::spawn_blocking(move || {
+            let check = FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                SharedFacts::default(),
+                registered,
+            )
+            .holding(true);
+            (check.run(When::Start), check.take_held())
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, Ok(None), "required {required}");
+        assert_eq!(
+            held.keys().cloned().collect::<Vec<_>>(),
+            vec![acme.clone()],
+            "required {required}"
+        );
+    }
     // A checkpoint of acme's chain signed by the platform's key, which the node trusts for
     // the default chain, is no reference for acme either (plan PR 7).
-    let out = check(
-        vec![("acme", signed_with("k1.pem", "acme", 3))],
-        vec![acme.clone()],
-        true,
-    )
-    .await;
-    assert!(
-        matches!(out, Err(RollbackVerdict::Unavailable(_))),
-        "{out:?}"
-    );
-    assert_eq!(
-        check(
+    for required in [true, false] {
+        let out = check(
             vec![("acme", signed_with("k1.pem", "acme", 3))],
-            vec![acme],
-            false
+            vec![acme.clone()],
+            required,
         )
-        .await,
-        Ok(None)
-    );
+        .await;
+        assert!(
+            matches!(out, Err(RollbackVerdict::Unavailable(_))),
+            "required {required}: {out:?}"
+        );
+    }
     // Beta is registered with no key (its key could not be read: its chain trusts nothing),
     // and the sink holds a checkpoint of its chain: there is no key to judge it by, so it is
     // not judged here, with a reference required or not. Beta has no keys and fails closed,

@@ -134,19 +134,61 @@ pub(crate) fn lock_for_platform_keys<'a>(
     (guard, clash)
 }
 
-/// Settle the keys `new` of `tenant` against the platform's keys and every other tenant's
-/// keys in force: a `kid` of the platform's refuses the tenant; a `kid` another tenant claims
-/// too is settled by [`contest`], the rule of a start, a tenants reload and a takeover.
+/// The claims of the enabled tenants other than `except` that have no keys in force: their
+/// keys read now from where the platform keeps them (none made), as a tenants reload, a
+/// takeover and a start read them. A tenant's keys reload contests over these too, so it
+/// settles a `kid` the way the next tenants reload, takeover or start will: the claim set is
+/// every registered tenant's keys, keyless ones included. A read that fails, or holds a key of
+/// the platform's, is no claim, as there.
+async fn keyless_claims(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    except: &str,
+) -> Vec<Claim> {
+    let keyring = state.tenants().keyring();
+    let others = state.tenants().others();
+    let specs: Vec<Arc<crate::tenancy::spec::TenantSpec>> = keyring
+        .iter()
+        .filter(|(name, entry)| name.as_str() != except && entry.keys().is_err())
+        .filter_map(|(name, _)| {
+            others
+                .entries
+                .get(name)
+                .filter(|e| e.enabled())
+                .and_then(|e| e.spec.clone())
+        })
+        .collect();
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let platform = platform_kids(state);
+    read_keys(state, tenancy, specs, false)
+        .await
+        .into_iter()
+        .filter_map(|(name, (_, keys))| {
+            let k = keys.ok()?;
+            let kids = kids_of(&k);
+            kids.is_disjoint(&platform).then(|| Claim::of(&name, &k))
+        })
+        .collect()
+}
+
+/// Settle the keys `new` of `tenant` against the platform's keys and every other registered
+/// tenant's keys: those in force, and `keyless` (the keys read now of the tenants with none in
+/// force, [`keyless_claims`]; one that has keys in force by now is taken as in force). A `kid`
+/// of the platform's refuses the tenant; a `kid` another tenant claims too is settled by
+/// [`contest`], the rule of a start, a tenants reload and a takeover, over the same claims.
 ///
 /// # Errors
 ///
-/// Why `tenant` is refused the keys ([`KeyLoadError::Shared`]). Otherwise answers the other
-/// tenants that lose a key to it (each lists among its retired keys a key `tenant` signs
-/// with), with why.
+/// Why `tenant` is refused the keys ([`KeyLoadError::Shared`]): the answer names no other
+/// tenant (the log does, and the refusal is counted). Otherwise answers the other tenants that
+/// lose a key to it (each lists among its retired keys a key `tenant` signs with), with why.
 fn settle_against(
     state: &AppState,
     tenant: &str,
     new: &IssuerKeys,
+    keyless: &[Claim],
 ) -> Result<BTreeMap<String, KeyLoadError>, KeyLoadError> {
     if let Some(e) = shared_kid(
         tenant,
@@ -157,15 +199,44 @@ fn settle_against(
         return Err(e);
     }
     let keyring = state.tenants().keyring();
-    let claims: Vec<Claim> = keyring
+    let in_force: Vec<Claim> = keyring
         .iter()
         .filter(|(n, _)| n.as_str() != tenant)
         .filter_map(|(n, k)| k.keys().ok().map(|k| Claim::of(n, &k)))
-        .chain(std::iter::once(Claim::of(tenant, new)))
+        .collect();
+    let mut others: Vec<Claim> = keyless
+        .iter()
+        .filter(|c| c.name != tenant && !in_force.iter().any(|f| f.name == c.name))
+        .cloned()
+        .collect();
+    others.extend(in_force);
+    let mine = Claim::of(tenant, new);
+    let claims: Vec<Claim> = others
+        .iter()
+        .cloned()
+        .chain(std::iter::once(mine.clone()))
         .collect();
     let mut refused = contest(&claims);
     match refused.remove(tenant) {
-        Some(e) => Err(e),
+        Some(e) => {
+            tracing::warn!(
+                tenant = %tenant,
+                error = %e,
+                "a tenant's keys reload is refused a key another tenant claims too"
+            );
+            state.metrics.tenant_key_shared();
+            let kid = mine
+                .kids
+                .iter()
+                .find(|k| others.iter().any(|o| o.kids.contains(*k)))
+                .cloned()
+                .unwrap_or_default();
+            Err(KeyLoadError::Shared(format!(
+                "tenant `{tenant}`: the key `{kid}` is claimed by another tenant too, and a \
+                 `kid` belongs only to the one tenant that signs with it, so these keys are \
+                 refused; a tenant signs and verifies with keys of its own only"
+            )))
+        }
         None => Ok(refused),
     }
 }
@@ -265,6 +336,7 @@ pub async fn reload_tenant_keys(
             [(tenant.to_owned(), (String::new(), read))]
                 .into_iter()
                 .collect(),
+            Judge::Keyless,
         )
         .await;
         judged
@@ -303,8 +375,10 @@ pub async fn reload_tenant_keys(
         })
     };
     // Never a key of the platform's, and a `kid` another tenant claims too goes to the one
-    // that signs with it ([`contest`]). Checked again under the keyring lock.
-    if let Err(e) = settle_against(state, tenant, &new) {
+    // that signs with it ([`contest`]), over the keys of every registered tenant, those with
+    // none in force included. Checked again under the keyring lock.
+    let keyless = keyless_claims(state, &tenancy, tenant).await;
+    if let Err(e) = settle_against(state, tenant, &new, &keyless) {
         let refusal = shared_refusal(&e);
         return Err(refused(state, &id, who, kid_args(), refusal, now).await);
     }
@@ -403,7 +477,8 @@ pub async fn reload_tenant_keys(
     });
     let name = tenant.to_owned();
     let answer_signing = new_signing.clone();
-    let swapped = changed || config_changed || current.is_none();
+    let was_keyless = current.is_none();
+    let swapped = changed || config_changed || was_keyless;
     let drops = !removed.is_empty();
     // A reload sent with a flag that waives a refusal (`allow_drop_current`,
     // `allow_drop_audit_key`) overrides a check that guards the tenant's trust: it is applied
@@ -494,6 +569,7 @@ pub async fn reload_tenant_keys(
                 s.tenants().note_reload();
                 return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)));
             }
+            let mut holders_changed = was_keyless;
             let refusal = {
                 // From the checks to the swap, under the keyring lock: every other change of a
                 // tenant's keys or the platform's waits, so the checks hold when the keys go in
@@ -503,7 +579,7 @@ pub async fn reload_tenant_keys(
                     // Checked again against the keys in force now: another tenant's keys
                     // reload, a tenants reload, or the platform's keys reload may have put the
                     // same key in force since the first check.
-                    settle_against(s, &name, &new).map_err(|e| shared_refusal(&e))
+                    settle_against(s, &name, &new, &keyless).map_err(|e| shared_refusal(&e))
                 } else {
                     Err(gone())
                 };
@@ -539,6 +615,7 @@ pub async fn reload_tenant_keys(
                             }
                         }
                     })?;
+                    holders_changed |= !losers.is_empty();
                     for (lost, why) in &losers {
                         tracing::warn!(
                             tenant = %lost,
@@ -569,6 +646,10 @@ pub async fn reload_tenant_keys(
                 deny_args["allow_audit_id"] = json!(audit_id);
                 write_refusal(s, &id, who, deny_args, &refusal, now);
                 return Ok(Err(refusal));
+            }
+            if holders_changed {
+                // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
+                crate::tenancy::forget_unserved(s);
             }
             tracing::info!(
                 tenant = %name,
@@ -800,16 +881,34 @@ pub(crate) async fn read_keys(
     out
 }
 
-/// The hold of a tenant whose chain the full rollback check could not judge (it held no key
-/// of the chain: `crate::rollback::FullCheck::judge_tenant`): each read of `read` that holds
-/// keys, for a tenant whose chain has no key in the store now, has its chain judged under the
-/// keys read before they can go in force. A chain that is not judged (rolled back, or the
-/// check cannot be made) leaves the tenant with no keys ([`KeyLoadError::Unjudged`]): it fails
-/// closed, and a later reload judges it again. Only on Postgres with a full check; elsewhere
-/// `read` as it is. Called with no lock held: it reads the sink and the database.
+/// Which tenants' chains [`judge_before_keys`] judges.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Judge {
+    /// Those whose chain has no key in the store now (a tenants reload's first loads, the
+    /// keys reload of a tenant with no keys).
+    #[default]
+    Keyless,
+    /// At a takeover's re-read: those whose chain has no key, those whose keys read differ
+    /// from the keys their chain holds now (the keys the takeover's full check judged it
+    /// under), and the tenants that check held (`crate::rollback::FullCheck::take_held`).
+    /// Read only on Postgres, the one store with a full check.
+    Takeover(#[cfg_attr(not(feature = "postgres"), allow(dead_code))] BTreeSet<String>),
+}
+
+/// The hold of a tenant whose chain the full rollback check did not judge under the keys it
+/// is about to be given: each read of `read` that holds keys, for a tenant `which` names, has
+/// its chain judged under the keys read before they can go in force
+/// (`crate::rollback::FullCheck::judge_tenant`). A chain that is not judged (rolled back, its
+/// checkpoint in the sink does not verify under those keys, or the check cannot be made)
+/// leaves the tenant with no keys ([`KeyLoadError::Unjudged`]): it fails closed, and a later
+/// reload judges it again. A rollback found here is kept and the lease gives the lead up
+/// (`crate::cluster::Leadership::found_rollback`), as at a takeover's check. Only on Postgres
+/// with a full check; elsewhere `read` as it is. Called with no lock held: it reads the sink
+/// and the database.
 pub(crate) async fn judge_before_keys(
     state: &Arc<AppState>,
     read: BTreeMap<String, KeyRead>,
+    which: Judge,
 ) -> BTreeMap<String, KeyRead> {
     #[cfg(feature = "postgres")]
     {
@@ -819,13 +918,36 @@ pub(crate) async fn judge_before_keys(
         state
             .blocking(move |s| {
                 let audit = s.unscoped_audit();
+                let due = |name: &str, t: &TenantId, k: &IssuerKeys| {
+                    let trust: BTreeSet<String> =
+                        audit.chain_trust(t).kids().map(str::to_owned).collect();
+                    match &which {
+                        Judge::Keyless => trust.is_empty(),
+                        Judge::Takeover(held) => {
+                            trust.is_empty()
+                                || held.contains(name)
+                                || trust
+                                    != k.checkpoint_keys
+                                        .kids()
+                                        .map(str::to_owned)
+                                        .collect::<BTreeSet<_>>()
+                        }
+                    }
+                };
                 read.into_iter()
                     .map(|(name, (url, keys))| {
                         let keys = keys.and_then(|k| match TenantId::parse(&name) {
-                            Ok(t) if audit.chain_trust(&t).kids().next().is_none() => check
-                                .judge_tenant(&t, &k.checkpoint_keys)
-                                .map(|()| k)
-                                .map_err(|v| KeyLoadError::Unjudged(unjudged(&v))),
+                            Ok(t) if due(&name, &t, &k) => {
+                                match check.judge_tenant(&t, &k.checkpoint_keys) {
+                                    Ok(()) => Ok(k),
+                                    Err(v) => {
+                                        if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
+                                            s.leadership.found_rollback(why);
+                                        }
+                                        Err(KeyLoadError::Unjudged(unjudged(&v)))
+                                    }
+                                }
+                            }
                             _ => Ok(k),
                         });
                         (name, (url, keys))
@@ -836,7 +958,7 @@ pub(crate) async fn judge_before_keys(
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = state;
+        let _ = (state, which);
         read
     }
 }
@@ -912,9 +1034,21 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
         })
         .collect();
     let read = read_keys(state, &tenancy, specs, false).await;
-    // A tenant whose chain had no key at the takeover's full check is judged under the keys
-    // read before they go in force.
-    let mut read = judge_before_keys(state, read).await;
+    // A tenant whose chain the takeover's full check did not judge under the keys read (it
+    // had none, they changed since, or the check held it) is judged under them before they
+    // go in force.
+    let held_by_check = held_at_takeover(state);
+    let mut read = judge_before_keys(state, read, Judge::Takeover(held_by_check)).await;
+    // A rollback found while judging gives the lease up: this takeover serves nothing.
+    #[cfg(feature = "postgres")]
+    if let Some(why) = state.leadership.rollback_detected() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            format!("a tenant's chain was found rolled back: {why}"),
+        )
+        .with_description(crate::cluster::ROLLBACK_DETECTED));
+    }
     state
         .blocking(move |s| {
             let _held = held;
@@ -946,6 +1080,8 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 s.tenants().replace_keyring(c, Arc::clone(&next));
             })?;
             crate::state::install_chain_keys(s, &next, &before);
+            // Each tenant's workers follow who has keys now.
+            crate::tenancy::forget_unserved(s);
             tracing::info!(
                 tenants = next.len(),
                 "takeover: every tenant's keys were read again"
@@ -953,6 +1089,21 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
             Ok::<_, ApiError>(())
         })
         .await
+}
+
+/// The tenants the takeover's full check held (`crate::rollback::FullCheck::take_held`),
+/// taken.
+fn held_at_takeover(state: &AppState) -> BTreeSet<String> {
+    #[cfg(feature = "postgres")]
+    if let Some(check) = state.leadership.full_check() {
+        return check
+            .take_held()
+            .into_keys()
+            .map(|t| t.as_str().to_owned())
+            .collect();
+    }
+    let _ = state;
+    BTreeSet::new()
 }
 
 /// At a takeover, the platform's keys win over a tenant's stale ones: every tenant whose keys,

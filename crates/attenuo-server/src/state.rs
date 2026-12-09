@@ -1633,6 +1633,42 @@ impl TenancyAtStart {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keyring);
     }
+
+    /// Hold the tenants of `held`, whose chain the full rollback check at start could not
+    /// judge under their keys (`crate::rollback::FullCheck::take_held`): each has no keys
+    /// (`tenant_chain_unjudged`), so no routes and no workers, and its chain in `audit` is
+    /// signed by nothing, until a reload judges it under the keys it reads.
+    #[cfg(feature = "postgres")]
+    fn hold<A: attenuo_audit::AuditChainsIn + ?Sized>(
+        &self,
+        audit: &A,
+        held: std::collections::BTreeMap<TenantId, String>,
+    ) {
+        if held.is_empty() {
+            return;
+        }
+        let mut slot = self
+            .keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(keyring) = slot.as_ref() else { return };
+        let mut next = (**keyring).clone();
+        for (tenant, why) in held {
+            let name = tenant.as_str();
+            if let Some(k) = next.get(name) {
+                let refused = k.replaced(
+                    k.issuer_url().to_owned(),
+                    Err(crate::tenancy::keys::KeyLoadError::Unjudged(format!(
+                        "its audit chain could not be judged against the rollback reference \
+                         under its keys at start: {why}; it has no keys until a reload judges it"
+                    ))),
+                );
+                next.insert(name.to_owned(), Arc::new(refused));
+            }
+            install_chain_key_on(audit, name, None);
+        }
+        *slot = Some(Arc::new(next));
+    }
 }
 
 /// [`install_chain_keys_on`] the state's own audit log.
@@ -2679,13 +2715,21 @@ fn open_postgres(
         // The tenants registered from files, with tenancy on: a chain the database lost has
         // no row to list it, and the sink is then its only witness.
         at_start.map(TenancyAtStart::registered).unwrap_or_default(),
-    );
+    )
+    // With tenancy on, a tenant whose chain cannot be judged under its keys is held, with no
+    // keys, rather than failing the start (`TenancyAtStart::hold`).
+    .holding(at_start.is_some());
     match start_check.run(crate::rollback::When::Start) {
-        Ok(seq) => tracing::info!(
-            reference = reference_kind.unwrap_or("none"),
-            reference_seq = seq,
-            "the full rollback check passed at start"
-        ),
+        Ok(seq) => {
+            tracing::info!(
+                reference = reference_kind.unwrap_or("none"),
+                reference_seq = seq,
+                "the full rollback check passed at start"
+            );
+            if let Some(t) = at_start {
+                t.hold(&*audit, start_check.take_held());
+            }
+        }
         Err(attenuo_audit::RollbackVerdict::Rollback(why)) => anyhow::bail!(
             "{}: {why}; the server does not start. Follow the recovery steps in the Postgres \
              durability guide",

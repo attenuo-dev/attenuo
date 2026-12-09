@@ -2,7 +2,8 @@
 //! `[approvals.notify]`, `[leases.notify]` and `[[audit.export]]` of a `tenant.toml`, run for
 //! that tenant alone.
 //!
-//! **What runs.** For each tenant served (loaded and enabled) whose file names any of them, the
+//! **What runs.** For each tenant served (loaded and enabled) with keys in force ([`runs`]: a
+//! tenant held with no keys has none) whose file names any of them, the
 //! registry keeps a [`TenantWorkers`]: an approval notifier, a revocation notifier and the
 //! export sinks, each started from the tenant's file as its last tenants reload checked it.
 //! Each has threads and a bounded queue of its own, so a slow or failing receiver of one tenant
@@ -22,7 +23,8 @@
 //! an audit record or a status, and no admin route shows one.
 //!
 //! **When they change** ([`reconcile`]). After every change of the tenants in force (a tenants
-//! reload, a tenant's policy reload, a takeover's put-back, the start), under the lock of
+//! reload, a tenant's policy reload, a tenant's keys reload that changes who has keys, a
+//! takeover's re-read of the keys and its put-back, the start), under the lock of
 //! [`crate::tenancy::forget_unserved`]: a tenant newly served whose file names them gets them
 //! started; a tenant whose sections or the files they name changed gets the changed ones
 //! stopped and started again; and a tenant removed or disabled, or whose file no longer names
@@ -328,6 +330,19 @@ fn wanted(spec: &TenantSpec) -> Wanted {
     }
 }
 
+/// Whether the tenant `name` has workers: it is served (enabled), and it has keys in force. A
+/// tenant held with no keys (its key could not be read or was refused, or its chain was not
+/// judged under its keys against the rollback reference) has none: nothing reads or ships its
+/// chain or its notices until it has keys, and a reconcile after its keys go in force starts
+/// them.
+pub(crate) fn runs(state: &AppState, others: &crate::tenancy::Tenants, name: &str) -> bool {
+    crate::tenancy::serves(others, name)
+        && state
+            .tenants()
+            .tenant_keys(name)
+            .is_some_and(|k| k.keys().is_ok())
+}
+
 /// Bring the notifiers and export sinks of every tenant other than the default in line with the
 /// tenants in force (see the module docs). Called by [`crate::tenancy::forget_unserved`], under
 /// its lock, after every change of the tenants in force, so one reconcile runs at a time.
@@ -377,7 +392,7 @@ fn reconcile_in(
     // their rows kept.
     let ended: Vec<String> = map
         .keys()
-        .filter(|n| picked(n) && !crate::tenancy::serves(others, n))
+        .filter(|n| picked(n) && !runs(state, others, n))
         .cloned()
         .collect();
     let mut stop = Vec::new();
@@ -401,6 +416,9 @@ fn reconcile_in(
         let Some(spec) = entry.spec.as_ref().filter(|s| s.enabled) else {
             continue;
         };
+        if !runs(state, others, name) {
+            continue;
+        }
         #[cfg(test)]
         READ_FOR.with(|r| r.borrow_mut().push(name.clone()));
         let current = map.get(name).cloned();
@@ -460,7 +478,7 @@ fn reconcile_in(
     // The checkpoint sink's lanes of the tenants no longer served stop too.
     if only.is_none() {
         if let Some(sink) = &state.checkpoint_sink {
-            sink.retire_lanes_except(|n| crate::tenancy::serves(others, n));
+            sink.retire_lanes_except(|n| runs(state, others, n));
         }
     }
 }

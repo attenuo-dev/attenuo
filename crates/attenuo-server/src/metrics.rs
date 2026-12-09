@@ -2112,11 +2112,12 @@ impl Metrics {
         header_lines(
             out,
             "cluster_rollback_unjudged_total",
-            "Full rollback checks that found a checkpoint in the sink for a registered tenant \
-             whose chain the database does not hold and whose keys this node does not have, and \
-             passed it unjudged, with a rollback reference required or not (Postgres): that \
-             tenant has no keys, and its chain is judged under its keys before they go in \
-             force. Always 0 on SQLite.",
+            "Tenant chains a full rollback check could not judge against the sink, counted once \
+             per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
+             node holds no key of it (whether or not the database holds the chain), or, at a \
+             start or a takeover, the checkpoint does not verify under the tenant's keys. The \
+             tenant is held with no keys, and its chain is judged under its keys before they go \
+             in force. A required reference changes nothing here. Always 0 on SQLite.",
             "counter",
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));

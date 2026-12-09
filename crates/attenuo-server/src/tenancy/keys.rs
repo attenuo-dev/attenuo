@@ -26,11 +26,27 @@
 //! nothing, and the reason is kept. The other tenants and the default tenant are not
 //! affected. A tenant whose keys share a `kid` with the platform's keys is refused the same
 //! way. When two tenants name the same `kid`, the one tenant that signs with it keeps it and
-//! every other is refused; when none or several sign with it, all of them are refused
-//! (`contest`; each refusal is logged and counted in `attenuo_tenant_keys_shared_total`). The
-//! rule needs no history, so a start, a tenants reload, a takeover and a tenant's keys reload
-//! settle the same keys the same way, and a public key planted among one tenant's retired keys
-//! cannot take another tenant's signing key away. The platform's keys here are its verifying
+//! every tenant that only lists it among its retired keys is refused; when none or several
+//! sign with it, all of them are refused (`contest`; each refusal is logged and counted in
+//! `attenuo_tenant_keys_shared_total`, and a keys reload's answer names no other tenant). A
+//! refused tenant loses all its keys, not only the contested one: its chain is signed by
+//! nothing and it serves nothing. The claims are the same on every path: the keys of every
+//! enabled tenant, those with keys in force as they are in force and those with none as read
+//! now, so a start, a tenants reload, a takeover and a tenant's keys reload settle the same
+//! claims the same way. A start has nothing in force and reads every tenant's files, so after
+//! a refused keys reload whose files were left as they are, a restart settles what the files
+//! hold.
+//!
+//! What the rule gives, and what it does not. No tenant writes key files or Vault pins, only
+//! the platform does, so every shared `kid` is the platform's mistake, and the rule says who
+//! pays for it. A public key planted among tenant A's retired keys refuses A, never the tenant
+//! that signs with it. A retired key two tenants list and none signs with refuses both. The
+//! private key A signs with, copied into tenant C's place, refuses both (two signers). A key A
+//! only lists (one it retired), copied into C's place as C's signing key, goes to C, and A
+//! loses all its keys while it still lists it. A keys reload that would leave a `kid` with no
+//! single signer is refused, and the tenant keeps what it has in force.
+//!
+//! The platform's keys here are its verifying
 //! keys and every key the store's own chain signs with or trusts, a dropped key under a
 //! ceiling among them (`key_reload::platform_kids`); the default tenant's keys reload refuses
 //! a tenant's key in turn, and the store itself refuses a key given to two chains
@@ -44,7 +60,8 @@
 //! every tenant's keys again, failing closed). A tenants reload never changes the keys of a
 //! tenant that has them, even when its files changed: a changed `[issuer]` lifetime takes
 //! effect at its keys reload. It can only take them away, when a newcomer signs with a key the
-//! tenant lists among its retired keys (`contest`).
+//! tenant lists among its retired keys (`contest`). A tenant's keys reload also reads the
+//! keys of every tenant with none in force, to contest over them.
 //!
 //! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
 //! and the checkpoint keys, swapped whole by its keys reload
@@ -647,11 +664,10 @@ impl Claim {
 /// `kid` order, so the answer does not depend on the order of the claims or on a refusal made
 /// for another `kid`. Answers each refused tenant with the reason of its first refused `kid`.
 ///
-/// What this means for a tenant that would knock another's keys out: it cannot take another
-/// tenant's signing key (it would need the private half), and listing that key among its own
-/// retired keys only refuses itself. It can collide with another tenant's retired key, which
-/// refuses both; only the platform writes the keys directory, so such a key is the platform's
-/// own mistake, logged and counted with both names.
+/// Who loses: a tenant that only lists a key another signs with (even when it held the key
+/// first, as one it retired); every claimant of a key no one signs with, or two sign with.
+/// Only the platform writes keys, so a shared `kid` is the platform's mistake; see the module
+/// docs for what each mistake costs.
 pub(crate) fn contest(claims: &[Claim]) -> BTreeMap<String, KeyLoadError> {
     let mut by_kid: BTreeMap<&str, Vec<&Claim>> = BTreeMap::new();
     for c in claims {

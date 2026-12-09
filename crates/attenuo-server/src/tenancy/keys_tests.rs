@@ -1739,3 +1739,154 @@ async fn a_keys_reload_takes_its_signing_key_from_a_tenant_that_lists_it() {
     assert_eq!(e.stable_code(), "tenant_key_shared", "{e:?}");
     assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kn.key_id());
 }
+
+/// Who has which keys: each tenant's signing `kid` or the code of its refusal, and its chain's
+/// signer.
+fn keys_state(
+    state: &AppState,
+    names: &[&str],
+) -> Vec<(String, Result<String, String>, Option<String>)> {
+    names
+        .iter()
+        .map(|n| {
+            let keys = state
+                .tenants()
+                .tenant_keys(n)
+                .map(|e| {
+                    e.keys()
+                        .map(|k| k.issuer.key_id())
+                        .map_err(|e| e.code().to_owned())
+                })
+                .unwrap_or_else(|| Err("none".into()));
+            let signer = state
+                .unscoped_audit()
+                .chain_signer_kid(&TenantId::parse(n).unwrap());
+            ((*n).to_owned(), keys, signer)
+        })
+        .collect()
+}
+
+/// acme signs ka; zeta lists ka among its retired keys (the platform's mistake), so zeta has
+/// no keys; then acme's rotation is put on disk (k2 signs, ka retired). Answers the fixture,
+/// ka and k2.
+fn rotation_against_a_keyless_lister() -> (Fixture, Issuer, Issuer) {
+    let f = Fixture::new(&[]);
+    same_tenants(&f, &["acme", "zeta"]);
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let ka = Issuer::generate(platform.clone());
+    std::fs::create_dir_all(f.key_dir("acme")).unwrap();
+    std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
+    plant(&f, "zeta", "listed.pem", &ka);
+    let k2 = Issuer::generate(platform);
+    (f, ka, k2)
+}
+
+/// A tenant's keys reload contests over the keys of every registered tenant, those with none
+/// in force included, as a tenants reload, a takeover and a start do: acme's rotation, which
+/// would leave ka listed by acme and by the keyless zeta with no tenant signing it, is refused
+/// (`tenant_key_shared`), and acme keeps what it has in force. The answer names no other
+/// tenant. A keys reload then a tenants reload ends as the reverse order does. A restart
+/// reads acme's files as they are: with the refused rotation still on disk both are refused
+/// (no tenant signs ka); with acme's files as in force, the same state as before it.
+#[tokio::test]
+async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_does() {
+    let names = ["acme", "zeta"];
+    // Each order ends where it began: acme with ka in force, zeta refused.
+    for keys_reload_first in [true, false] {
+        let (f, ka, k2) = rotation_against_a_keyless_lister();
+        let state = f.state();
+        assert_eq!(keys_of(&state, "acme").issuer.key_id(), ka.key_id());
+        let before = keys_state(&state, &names);
+        assert_eq!(before[1].1, Err("tenant_key_shared".into()), "{before:?}");
+        rotate_to(&f, "acme", &k2);
+        let keys_reload = || async {
+            let e = reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(e.stable_code(), "tenant_key_shared", "{e:?}");
+            let text = format!("{e:?}");
+            assert!(!text.contains("zeta"), "{text}");
+            assert!(text.contains("another tenant"), "{text}");
+        };
+        if keys_reload_first {
+            keys_reload().await;
+            reload_tenants(&state).await;
+        } else {
+            reload_tenants(&state).await;
+            keys_reload().await;
+        }
+        let end = keys_state(&state, &names);
+        assert_eq!(end, before, "acme keeps what it has in force");
+
+        // A restart, through the real start: acme's files still hold the refused rotation.
+        drop(state);
+        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let both = keys_state(&restarted, &names);
+        assert_eq!(both[0].1, Err("tenant_key_shared".into()), "{both:?}");
+        assert_eq!(both[1].1, Err("tenant_key_shared".into()), "{both:?}");
+        drop(restarted);
+        // acme's files as in force again: the state before the rotation.
+        std::fs::remove_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
+        std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
+        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        assert_eq!(keys_state(&restarted, &names), before);
+    }
+}
+
+/// A tenant a tenants reload keeps can lose its keys there: acme signs ka and lists kr among
+/// its retired keys, and the platform puts kr's private key in a new tenant's place. The new
+/// tenant signs kr, so it gets it, and acme, which only lists it, is refused and loses all its
+/// keys, not only kr: its chain is signed by nothing.
+#[tokio::test]
+async fn a_tenants_reload_takes_its_keys_from_a_kept_tenant_that_only_lists_a_newcomers_key() {
+    let f = Fixture::new(&[]);
+    same_tenants(&f, &["acme"]);
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let (ka, kr) = (
+        Issuer::generate(platform.clone()),
+        Issuer::generate(platform),
+    );
+    std::fs::create_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
+    std::fs::write(
+        f.key_dir("acme").join(PREVIOUS_DIR).join("r.pem"),
+        kr.private_key_pem(),
+    )
+    .unwrap();
+    let state = f.state();
+    let kept = state.tenants().tenant_keys("acme").unwrap();
+    assert!(kids_of(&kept.keys().unwrap()).contains(&kr.key_id()));
+    same_tenants(&f, &["copy"]);
+    std::fs::create_dir_all(f.key_dir("copy")).unwrap();
+    std::fs::write(f.key_dir("copy").join(SIGNING_FILE), kr.private_key_pem()).unwrap();
+    reload_tenants(&state).await;
+    let end = keys_state(&state, &["acme", "copy"]);
+    assert_eq!(end[0].1, Err("tenant_key_shared".into()), "{end:?}");
+    assert_eq!(end[0].2, None, "{end:?}");
+    assert_eq!(end[1].1, Ok(kr.key_id()), "{end:?}");
+    assert_eq!(end[1].2, Some(kr.key_id()), "{end:?}");
+    // The entry kept its reload lock: it was replaced, not made anew.
+    let now = state.tenants().tenant_keys("acme").unwrap();
+    assert!(Arc::ptr_eq(&now.reload, &kept.reload));
+}
+
+/// The full rollback check judges every tenant loaded from the files, the disabled ones
+/// included: a disabled tenant's chain still exists, and is checked within the database and
+/// logged and counted against the sink, though it has no keys.
+#[cfg(feature = "postgres")]
+#[test]
+fn the_registered_tenants_include_the_disabled_ones() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    std::fs::write(
+        f.tenants
+            .join("beta")
+            .join(crate::tenancy::spec::TENANT_FILE),
+        "enabled = false\n",
+    )
+    .unwrap();
+    let state = f.state();
+    let now = state.tenants().registered_check();
+    let names: Vec<String> = now().iter().map(|t| t.as_str().to_owned()).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    assert!(state.tenants().tenant_keys("beta").is_none());
+}
