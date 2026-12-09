@@ -2590,7 +2590,8 @@ fn a_backup_of_a_pruned_log_is_consistent() {
 }
 
 /// Partial files of a backup to the same name whose process died are removed; those of a
-/// live process and of other names are left.
+/// live process and of other names are left. Where it cannot be told whether a process runs
+/// (not Linux), all of them are left.
 #[test]
 fn a_backup_removes_stale_partial_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -2610,7 +2611,12 @@ fn a_backup_removes_stale_partial_files() {
         std::fs::write(p, b"x").unwrap();
     }
     let report = crate::sqlite::backup(&db, &dir.path().join("copy.sqlite")).unwrap();
-    let mut want = stale.to_vec();
+    // Only Linux can tell whether a process still runs; elsewhere nothing is removed.
+    let mut want = if cfg!(target_os = "linux") {
+        stale.to_vec()
+    } else {
+        Vec::new()
+    };
     want.sort();
     let want: Vec<PathBuf> = want.iter().map(|p| super::fence::resolve(p)).collect();
     let got: Vec<PathBuf> = report
@@ -2619,7 +2625,7 @@ fn a_backup_removes_stale_partial_files() {
         .map(|p| super::fence::resolve(p))
         .collect();
     assert_eq!(got, want);
-    assert!(stale.iter().all(|p| !p.exists()));
+    assert!(stale.iter().all(|p| p.exists() != cfg!(target_os = "linux")));
     assert!(kept.iter().all(|p| p.exists()));
 }
 
