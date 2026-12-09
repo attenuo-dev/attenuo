@@ -2926,6 +2926,8 @@ mod tests {
         fail_last: std::sync::atomic::AtomicU32,
         /// Backlog reads asked for so far, refused or not.
         reads: std::sync::atomic::AtomicU32,
+        /// When each backlog read was asked for, and the term it ran under (`None`: none).
+        read_at: Mutex<Vec<(Instant, Option<crate::cluster::Scope>)>>,
         /// When set, the next backlog read, once done, says so and waits to be let go.
         hold_read: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
@@ -2956,6 +2958,10 @@ mod tests {
             through: i64,
             limit: usize,
         ) -> Result<Vec<OutboxNotice>, AuditError> {
+            self.read_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), crate::cluster::Scope::current()));
             self.reads.fetch_add(1, Ordering::AcqRel);
             Self::refuse(&self.fail_reads)?;
             let rows = self
@@ -3013,6 +3019,7 @@ mod tests {
             fail_settles: fail_settles.into(),
             fail_last: 0.into(),
             reads: 0.into(),
+            read_at: Mutex::new(Vec::new()),
             hold_read: Mutex::new(None),
         });
         let settle = OutboxSettle {
@@ -3911,6 +3918,11 @@ mod tests {
 
     /// Gated (every node of a cluster), a backlog read refused for now waits out its backoff
     /// too: the term is looked at often, the store is not read again before the wait is over.
+    ///
+    /// The delivery thread starts before the queue is gated, and a notifier that drains at
+    /// start reads once ungated; the new term then reads at once, with its count of refused
+    /// reads started again (`OutboxSettle::begin_term`). The test makes that read happen
+    /// every time, and measures the waits between the reads of the term only.
     #[test]
     fn a_gated_backlog_read_refused_for_now_waits_out_its_backoff() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3931,17 +3943,31 @@ mod tests {
             QueueOwner::default(),
         )
         .unwrap();
-        queue.gate(crate::cluster::Workers::of(&l));
+        // The read before the gate, refused too.
         wait_until(|| busy.reads.load(Ordering::Acquire) >= 1);
-        let first = Instant::now();
-        // Three more reads: after 100, 200 and 400 ms, not one every look at the term.
-        wait_until(|| busy.reads.load(Ordering::Acquire) >= 4);
-        let took = first.elapsed();
+        queue.gate(crate::cluster::Workers::of(&l));
+        let in_term = || {
+            busy.read_at
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, scope)| scope.is_some())
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>()
+        };
+        // The term's first read, then three more: after 100, 200 and 400 ms, not one every
+        // look at the term.
+        wait_until(|| in_term().len() >= 4);
         queue.shutdown(Duration::from_secs(1));
-        assert!(
-            took >= Duration::from_millis(600),
-            "read again after {took:?}"
-        );
+        let at = in_term();
+        for (i, want) in [100, 200, 400].into_iter().enumerate() {
+            let gap = at[i + 1] - at[i];
+            assert!(
+                gap >= Duration::from_millis(want),
+                "read {} of the term came {gap:?} after the one before, not {want} ms",
+                i + 2
+            );
+        }
         assert!(recorder.got.lock().unwrap().is_empty());
     }
 
