@@ -1958,7 +1958,11 @@ async fn a_keys_reload_can_drop_a_key_and_hold_the_tenant_while_the_sink_is_down
     let e = reload_in_term(&a, "acme", opts(false)).await.unwrap_err();
     assert_eq!(e.stable_code(), "keys_reload_drops_reference_key", "{e:?}");
     let body = format!("{e:?}");
-    assert!(body.contains("the sink could not be read"), "{body}");
+    // Fixed text, with nothing of the sink's own error after it.
+    assert!(
+        body.contains("tenant `acme`: the sink could not be read. Keep"),
+        "{body}"
+    );
     assert!(body.contains("allow_hold_unjudged"), "{body}");
     let host = url.split('/').nth(2).unwrap();
     assert!(!body.contains(host), "{body}");

@@ -1966,7 +1966,18 @@ async fn a_keys_reload_refused_for_a_contested_kid_names_that_kid() {
     let f = Fixture::new(&[]);
     same_tenants(&f, &["acme", "beta", "zeta"]);
     let platform = crate::state::issuer_config(&f.config).unwrap();
-    let [ka, ky, kz] = [(); 3].map(|()| Issuer::generate(platform.clone()));
+    let ka = Issuer::generate(platform.clone());
+    // ky before kz in `kid` order, so a refusal that named the first `kid` acme shares with
+    // anyone would name ky.
+    let (ky, kz) = loop {
+        let (y, z) = (
+            Issuer::generate(platform.clone()),
+            Issuer::generate(platform.clone()),
+        );
+        if y.key_id() < z.key_id() {
+            break (y, z);
+        }
+    };
     for (t, k) in [("acme", &ka), ("zeta", &kz)] {
         std::fs::create_dir_all(f.key_dir(t)).unwrap();
         std::fs::write(f.key_dir(t).join(SIGNING_FILE), k.private_key_pem()).unwrap();
