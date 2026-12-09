@@ -21,6 +21,7 @@
 #                          and for this script's test
 #   ATTENUO_IMAGE, ATTENUO_HOST_PORT, KEEP   passed on to run-docker.sh; with KEEP=1 the
 #                          containers and the temporary directory are left in place
+#                          when the demo passes
 
 set -eu
 
@@ -52,7 +53,7 @@ main() {
         die "docker is installed but its daemon does not answer; start Docker and run this again"
 
     case "$REF" in
-        *[!A-Za-z0-9._-]* | "" | .*) die "ATTENUO_DEMO_REF must be a commit hash or a tag name" ;;
+        *[!A-Za-z0-9._-]* | .* | -*) die "ATTENUO_DEMO_REF must be a commit hash or a tag name" ;;
     esac
 
     dir=$(mktemp -d "${TMPDIR:-/tmp}/attenuo-demo.XXXXXX") || die "could not make a temporary directory"
@@ -60,7 +61,7 @@ main() {
     # shellcheck disable=SC2317  # reached through the trap
     cleanup() {
         rc=$?
-        if [ "$keep_dir" = 1 ]; then
+        if [ "$keep_dir" = 1 ] && [ "$rc" -eq 0 ]; then
             printf '\nThe demo files are in %s; remove the directory when you are done.\n' "$dir"
         else
             rm -rf "$dir"
@@ -73,7 +74,7 @@ main() {
 
     printf 'Fetching the demo files (%s) ...\n' "$REF"
     for f in $FILES; do
-        curl -fsSL --retry 2 -o "$dir/$f" "$BASE_URL/$REF/examples/github-leak-demo/$f" ||
+        curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$dir/$f" "$BASE_URL/$REF/examples/github-leak-demo/$f" ||
             die "could not download $f from $BASE_URL/$REF"
         [ -s "$dir/$f" ] || die "$f came back empty"
     done
