@@ -1,162 +1,164 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). Nothing here is built.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). Nothing here is built. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
-- Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3); keyed tags for filters; off by default.
+- Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
 
-Section 1 lists what each PR touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. The plan assumes the ADR's recommended answer to each owner decision; a different answer to decision 1 (what the chain hashes) changes PR 4, and to decision 5 (where KMS clients live) changes PR 2 and PR 8.
+Section 1 lists what each PR touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. The plan assumes the ADR's recommended answer to each owner decision; a different answer to decision 1 (what the chain hashes) changes PR 5, and to decision 5 (where KMS clients live) changes PR 2 and PR 9.
 
 ## 1. Inventory
 
-**Where today**: the code that holds or reads the value. **PR**: where it changes.
-
 | Value | Where today | Becomes | PR |
 |---|---|---|---|
-| Audit record | `record_json` of `audit` and `tenant_audit` (`crates/attenuo-audit/src/sqlite/schema.rs` lines 11 to 38) | the sealed envelope, hash v3 | 4 |
-| Entry hash | `compute_entry_hash`, `entry_hash_from_json` (`crates/attenuo-audit/src/log.rs` lines 60 to 95); `audit_entry_hash` in SQL (`crates/attenuo-audit/src/postgres/triggers.sql` lines 154 to 162) | a v3 branch in both | 4 |
-| Column cross-check | `entry_from_columns` (`log.rs` lines 120 to 200) | header against columns without the key; record and tags against the header with it | 4 |
-| Query columns | `originating_subject`, `agents`, `server`, `tool` | keyed tags (`t1:`) | 4 |
-| Filters | `EntryFilter` (`crates/attenuo-audit/src/query.rs`), `entries_matching`, `by_subject`, `first_entry_after` (`crates/attenuo-audit/src/sqlite/log.rs` around lines 2484, 2627 and 2934) and the Postgres equivalents | the filter value turned into a tag before the SQL | 4 |
-| Pending records (Postgres) | `audit_pending.record_json` (`crates/attenuo-audit/src/postgres/migrations.rs` lines 332 to 338) | the record's envelope, sealed when pending | 4 |
-| Approvals | `approvals` (`sqlite/schema.rs` lines 117 to 138) | sealed values; `call_hash` a tag | 5 |
-| Notices | `notice_outbox.body`; bodies built in `crates/attenuo-server/src/notify.rs` around line 980 | sealed | 5 |
-| Lease subjects | `lease_subjects (id, subject, issuer)` | sealed, `subject` tagged | 5 |
-| Hop limits, revoke reason | `hop_limits.limits`, `leases.revoke_reason` | sealed | 5 |
-| Console sessions | `console_sessions.display`, `claims`, `subject` (`postgres/migrations.rs` lines 445 to 458) | sealed, `subject` tagged with the platform index key | 5 |
-| HMAC keys in the store | `budget_meta` `value_key`, `span_key`, `user_key` (`sqlite/schema.rs` lines 171, 188, 216); `audit_export_cursors.blind_key` | wrapped by the platform KEK | 12 |
-| Vault client | `crates/attenuo-server/src/vault_signer.rs`, `VaultSignerSection` (`crates/attenuo-server/src/config.rs` line 906) | moved to `attenuo-kms`, shared with the wrapper | 8 |
-| Tenant key placement | `[tenancy] keys_directory`, `[tenancy.vault] key_prefix` (`crates/attenuo-server/src/tenancy/keys.rs` lines 13 to 22) | `[tenancy.encryption]` alongside | 10 |
-| SIEM lines | `crates/attenuo-server/src/audit_export/wire.rs` | `content` per sink: `opened`, `sealed` or `both` | 7 |
-| Export and archive files | `attenuo-audit-export-v2` (`crates/attenuo-audit/src/export.rs` line 51), ADR-0015 archives | envelopes as stored, wrapped DEKs in the file, `--open` | 7 |
-| Import | `crates/attenuo-audit/src/postgres/import.rs`, `attenuo tenant import` | copies envelopes and key rows, checks the target can unwrap | 7 |
-
-New tables: `encryption_keys` and `encryption_state` (PR 3).
+| Audit record | `record_json` of `audit` and `tenant_audit` (`crates/attenuo-audit/src/sqlite/schema.rs` lines 11 to 38) | the sealed envelope, hash v3 | 5 |
+| Entry hash | `compute_entry_hash`, `entry_hash_from_json` (`crates/attenuo-audit/src/log.rs` lines 60 to 95) | a v3 branch | 5 |
+| Chain triggers (Postgres) | `audit_chain_check` (`crates/attenuo-audit/src/postgres/triggers.sql` lines 154 to 215) and the `tenant_audit` trigger (`crates/attenuo-audit/src/postgres/tenant_chains.sql` lines 205 to 230) | a v3 branch in both | 3 (DDL), 5 (used) |
+| Pending checks (Postgres) | `audit_pending_check` and `audit_pending_delete_guard` (`crates/attenuo-audit/src/postgres/tenant_prune.sql` lines 36 to 66) | the insert check reads `tenant` and `id` from the envelope; the delete guard unchanged | 3, 5 |
+| Hash construction marker | `audit_meta.entry_hash` (`crates/attenuo-audit/src/postgres/migrations.rs` line 256), compared at open and takeover (`postgres/log.rs` line 345) | plus `entry_hash_sealed`, migration-only | 3 |
+| Record id | index, not unique (`migrations.rs` line 239; `tenant_chains.sql` line 63) | unique per chain | 3 |
+| Column cross-check | `entry_from_columns` (`log.rs` lines 120 to 200) | columns against the header without the key; record against the header with it | 5 |
+| Checkpoint signer | the signer pass (ADR-0035 amendment, items 5 and 13) | opens each sealed entry, checks commitment and id uniqueness | 5 |
+| Filters | `EntryFilter` (`crates/attenuo-audit/src/query.rs`), `entries_matching`, `by_subject`, `first_entry_after` (`crates/attenuo-audit/src/sqlite/log.rs` around lines 2484, 2627 and 2934) and the Postgres equivalents | filter values turned into tags under each index key of the range | 5 |
+| Approvals, notices, subjects, limits, revoke reason, console sessions | `sqlite/schema.rs` lines 77 to 138; `crates/attenuo-server/src/notify.rs` around line 980; `migrations.rs` lines 445 to 458 | sealed values, tags for `call_hash` and `subject` | 6 |
+| HMAC keys | `budget_meta` (`sqlite/schema.rs` lines 171, 188, 216), runtime role `SELECT` only (`migrations.rs` around line 1561) | wrapped by the platform KEK at enable (as the schema owner); per-tenant keys for new encrypted tenants | 7, 11 |
+| Sink blind keys | `blind_key BYTEA CHECK (length = 32)`, immutable by trigger (`migrations.rs` lines 352 to 374, 590 to 613) | optional, with `blind_key_wrapped` for sinks made after enabling | 3, 13 |
+| Backup | page-copy backup API (`crates/attenuo-audit/src/sqlite/backup.rs` around line 312) | `VACUUM INTO` when encryption is on | 13 |
+| Vault client | `crates/attenuo-server/src/vault_signer.rs` | moved to `attenuo-kms` | 9 |
+| Tenant key placement | `crates/attenuo-server/src/tenancy/keys.rs` lines 13 to 22 | `[tenancy.encryption]` alongside | 11 |
+| SIEM lines, exports, archives | `crates/attenuo-server/src/audit_export/wire.rs`; `crates/attenuo-audit/src/export.rs` line 51; `crates/attenuo-server/src/auto_prune.rs` lines 30 to 45 | envelopes as stored (reproducible); `content` per sink; key bundle apart | 8 |
 
 ## 2. Rules for every PR
 
 - Independently mergeable. With `[encryption]` absent, behaviour is unchanged and the existing suites pass with no edits other than added cases.
-- `[encryption]` and `[tenancy.encryption]` are refused at start until the PR that makes them work (PR 6 for the default tenant and the `file` backend, PR 8 for `vault`, PR 10 for tenants), so nothing half built is reachable. Tests turn sealing on through a test-only constructor.
+- **One schema PR.** All DDL is in PR 3, one migration. Only one schema-changing PR may be in flight in the repository, and the multi-tenancy plan's schema work goes first; PR 3 takes the next free number when it lands. A later need for DDL is a new, separately ordered PR, not an edit of PR 3.
+- `[encryption]` and `[tenancy.encryption]` are refused at start until the PR that makes them work (PR 7 for the default tenant and `file`, PR 9 for `vault`, PR 11 for tenants). Tests turn sealing on through a test-only constructor.
 - `Refs: ADR-0040` in each commit.
-- **Golden logs.** A golden SQLite log written by the current release, and a golden tenant chain, verify, read and export byte for byte after every PR. From PR 4 on, a golden sealed log (written by the PR's own code with a fixed key and fixed nonces through a test-only hook) is added and must verify with and without the key after every later PR.
-- **No sleeps.** Cache lifetimes and KMS bounds are tested with an injected clock and the fake KMS's hooks, never by waiting.
-- **No key-shaped literals.** Keys, tokens and ciphertexts in tests are made at run time.
-- **Mutation checks.** Each PR lists hand-made mutations. The PR description names, for each, the test that fails when it is applied. Applied and reverted locally, never committed. The standard set, used wherever it fits:
+- **Golden logs.** A golden SQLite log of the current release and a golden tenant chain verify, read and export byte for byte after every PR. From PR 5 on, a golden sealed log (fixed key and nonces through a `testing` hook) verifies with and without the key after every later PR.
+- **Published vectors.** From PR 1, `crates/attenuo-audit/tests/vectors/sealed-v1.json` holds envelopes, associated data, tags, commitments, HKDF outputs and v3 hashes for fixed inputs; the Rust tests, both SDK verifiers and the Postgres property test read the same file.
+- **No sleeps.** Cache and KMS bounds are tested with an injected clock and the fake KMS's hooks.
+- **No key-shaped literals.** Keys, tokens and ciphertexts in tests are made at run time; the vector file is generated by a test from seeds and checked, not hand written.
+- **Mutation checks.** Each PR lists hand-made mutations and the test each fails; applied and reverted locally, never committed. The standard set:
   1. write a value in clear where it should be sealed;
-  2. drop one element of the associated data (tenant, table, column, row key or DEK id);
+  2. drop one element of the associated data (a header field, tenant, table, column, row key or DEK id);
   3. reuse a fixed nonce;
-  4. accept a value without checking the tag (open with `ring`'s check skipped, or compare a header field and ignore the record);
+  4. accept a value without its tag check, or compare a header field and ignore the record;
   5. use the default tenant's key where the request's tenant's belongs;
-  6. keep a cached key after the KMS answered `denied`;
-  7. hash the record instead of the envelope (v2 tag on a sealed row).
-- **Security-critical PRs** (marked) get their own review pass, written up under `docs/research/` and linked from `docs/status.md`, as earlier passes are.
-- New store trait methods get a conformance case in `crates/attenuo-audit/tests/conformance/`; the coverage test fails otherwise.
+  6. keep a cached key after a key-level refusal;
+  7. hash the record instead of the envelope;
+  8. use the DEK itself as the AEAD key (skip HKDF), or skip the commitment check.
+- **Security-critical PRs** (marked) get their own review pass under `docs/research/`, linked from `docs/status.md`.
+- New store trait methods get a conformance case; the coverage test fails otherwise.
 
 ## 3. Phased plan
 
-Order (an arrow means "needs"):
-
 ```
-PR 1 --> PR 2 --> PR 3 --+--> PR 4 --+--> PR 6 --> PR 7
-                         +--> PR 5 --+      |
-                                            +--> PR 8 --> PR 9
-                                            +--> PR 10 --> PR 11
-                                            +--> PR 12
-PR 13 after PR 6 (and again after PR 8 and PR 10). PR 14 after PR 8 and ADR-0041.
+PR 1 --> PR 2 --+--> PR 4 --+--> PR 5 --+--> PR 7 --+--> PR 8
+PR 3 -----------+           +--> PR 6 --+           +--> PR 9 --> PR 10
+(PR 3 after the tenancy schema PRs)                 +--> PR 11 --> PR 12
+                                                    +--> PR 13
+PR 14 after PR 7, again after PR 9 and PR 11. PR 15 after PR 9 and ADR-0041.
 ```
 
-PR 1 to PR 6 give encryption at rest with a local key file for a single-tenant deployment, useful on its own. PR 8 adds Vault. PR 10 and PR 11 give per-tenant keys and shredding.
+PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant deployment, useful alone. PR 9 adds Vault; PR 11 and PR 12 give per-tenant keys and shredding. PR 6 needs only PR 1's tags and PR 4's key ring, not PR 5.
 
-### PR 1. Sealing primitives. Security review.
+### PR 1. Sealing primitives and test vectors. Security review.
 
-- **Scope.** A module `attenuo_audit::seal`: the record envelope (`attenuo-sealed-record-v1`) and the value envelope (`attenuo-sealed-value-v1`), their canonical JSON, AES-256-GCM through `ring::aead::LessSafeKey`, a random 96-bit nonce from `SystemRandom` per seal, the associated data of ADR-0040 section 4 as canonical JSON (`attenuo_core::jcs`), keyed tags (`HMAC-SHA256` under the index key, `t1:` and 32 hex characters), the DEK `check` value. A `Dek` type that holds its key in `Zeroizing`, prints `[redacted]`, and counts its encryptions, refusing past `2^28`. A test-only hook for fixed nonces, compiled only with `testing`. No store uses it yet.
-- **Tests.** Known answers for the envelope, the associated data and the tags, computed apart from the code under test (as `chain.rs` tests `genesis_v2`). Round trips. A value opened with another tenant, table, column, row key or DEK id fails. A flipped bit in the nonce, ciphertext or tag fails. A truncated envelope, an unknown version and non-canonical JSON fail. Two seals of one value differ. The use cap refuses at `2^28` (a counter set near it through the test hook). `Debug` of a `Dek` holds no key bytes.
-- **Mutations.** Standard 2 (each element in turn), 3, 4. Drop the cap check: the cap test fails. Tag without the field name: the test that tags of one value in two fields differ fails.
+- **Scope.** `attenuo_audit::seal`: the record envelope with its full header (`tenant`, `leases` and the four tags included), the value envelope, canonical JSON; HKDF-SHA256 (`ring::hkdf`) from a DEK to an AEAD key and a commitment key; the commitment; AES-256-GCM with a random 96-bit nonce from `SystemRandom`; the associated data of ADR-0040 sections 2 and 5 (the whole header for a record); keyed tags with the index key id. Two key types: `SealingDek` (made in this process, counts encryptions, refuses past 2^28, has `seal`) and `OpenOnlyDek` (from a row, no `seal`). Both zeroize, print `[redacted]`. The vector file and a `testing` hook for fixed nonces.
+- **Tests.** The vectors, computed apart from the code under test. Round trips. Opening fails after a change to any header field, the tenant, table, column, row key, DEK id, nonce, ciphertext or tag. A commitment of another key fails. The use cap refuses at 2^28. `OpenOnlyDek` has no way to seal (a compile-fail test).
+- **Mutations.** Standard 2 (each header field in turn), 3, 4, 8. Drop the cap: the cap test fails.
 - **Must not break.** Nothing uses it.
 
-### PR 2. The `attenuo-kms` crate, the `KeyWrapper` trait and the `file` backend. Security review.
+### PR 2. `attenuo-kms`, `KeyWrapper` and the `file` backend. Security review.
 
-- **Scope.** A new workspace crate `attenuo-kms` (ADR-0004 amended in the same PR) with `KeyWrapper`, `Wrapped`, `WrapContext` and `WrapError` (kinds `unavailable`, `timeout`, `bad_response`, `denied`, `not_found`, `disabled`). The `file` backend: a key file of 32 random bytes in base64, mode `0600` and owned by the server's user (the ADR-0030 file rules), wrapping with AES-256-GCM and the wrap associated data. A key cache per tenant (`KeyCache`): unwrapped keys with the time of their last good KMS call, `cache_seconds` and `max_unavailable_seconds`, dropped at once on a withdrawn kind, dropped after the bound on an unreachable kind, every drop zeroizing. An injected clock. For `file`, a re-read every `cache_seconds`, and a missing or changed file counts as withdrawn.
-- **Tests.** Wrap and unwrap round trip; a wrapped key with another context fails; a key file open to others, of the wrong length or not base64 is refused with a message that holds no key bytes. The cache: a hit inside `cache_seconds` makes no backend call; a refresh after it makes one; `denied` drops every key of the tenant and only that tenant; `unavailable` keeps keys until `max_unavailable_seconds` and drops them after; a good call after an outage restores. A file removed is withdrawn at the next refresh.
-- **Mutations.** Standard 6. Keep keys past `max_unavailable_seconds`: the bound test fails. Drop keys of every tenant on one tenant's `denied`: the isolation test fails. Accept a group-readable key file: the mode test fails.
-- **Must not break.** The workspace build, `cargo deny` (no new external dependency: the crate uses `ring`, `zeroize`, `base64`, `serde_json`).
+- **Scope.** New crate `attenuo-kms` (ADR-0004 amended in the PR) with `KeyWrapper` and `WrapError` in three classes (service, credential, key). The `file` backend (ADR-0030 file rules). `KeyCache` per tenant: `cache_seconds`, `max_unavailable_seconds`, measured on `CLOCK_BOOTTIME` through `rustix` and also on the wall clock, drop on key-class errors only, zeroize on drop, a bounded size (`max_cached_keys`). The `file` backend re-reads its file every `cache_seconds`; a missing or changed file is a key-class error. Check whether `rustix` can mark the process not dumpable without `unsafe`, and do it if so.
+- **Tests.** Round trip; wrong context fails; bad key files refused without key bytes in the message. Cache: a hit makes no call; a refresh makes one; key-class drops only that tenant; service- and credential-class keep keys until the bound; the bound holds across a simulated suspend (the boot clock moves, the monotonic one does not) and a wall-clock jump; a good call after an outage restores.
+- **Mutations.** Standard 6. Treat `credential_refused` as key-class: the shared-credential test (two tenants keep their keys) fails. Measure on `Instant`: the suspend test fails.
+- **Must not break.** `cargo deny`: no new external dependency.
 
-### PR 3. Key rows and the DEK lifecycle (schema S+1, both stores)
+### PR 3. The schema (all DDL, one migration)
 
-- **Scope.** Migration S+1 on SQLite and Postgres: `encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, check, created_at, node, epoch, retired_at)` and `encryption_state (tenant, enabled_from_seq, values_sealed_at, index_key_id)`, empty, with row-level security on Postgres as for the other tenant tables (multi-tenancy plan PR 4) and the runtime role's grants (insert and select; update of `retired_at` only; no delete outside the shred path of PR 11). A `KeyRing` per tenant in `attenuo-audit` that, given a `KeyWrapper` and the store: makes a DEK, wraps it, commits its row, and only then hands it out; makes the next DEK at half use or half age; unwraps old DEKs for reading through the cache and checks each `check`. Store trait methods for the key rows, with conformance cases. The `[encryption]` section parsed and checked, and refused at start with "not yet available".
-- **Tests.** Conformance: rows written and read per tenant; a row of tenant A is not readable or usable by B (`cases/tenants.rs`). A DEK is never handed out before its row commits (a hook fails the commit: no seal happens). Rotation at the cap and at the age, through the test hook and clock. A `check` that does not match refuses the DEK. Postgres: the runtime login cannot delete or rewrite a key row (`tests/postgres/privileges.rs`). Migration on a large store does not rewrite existing tables.
-- **Mutations.** Hand out the DEK before the commit: the commit-hook test fails. Skip the `check` comparison: the swapped-row test fails. Drop the tenant condition from the key row query: the cross-tenant case fails.
-- **Must not break.** Schema migration tests and `SchemaTooNew`; `attenuo audit backup`; `attenuo store import` of a store at S (the new tables copied, empty).
+- **Scope.** After the multi-tenancy plan's schema PRs. On SQLite and Postgres: `encryption_keys` (with `commitment`, `state`, `claimed_by`, `claimed_epoch`), `encryption_state`, the forget marker table; row-level security and grants on Postgres, the delete of key rows only through a `SECURITY DEFINER` shred function; `record_id` unique per chain; the v3 branch in `audit_chain_check` and in the `tenant_audit` trigger; the pending insert check reading the envelope; `audit_meta.entry_hash_sealed` in `audit_meta_guard`'s migration-only list; `blind_key` optional with `blind_key_wrapped` on both cursor tables and both guards changed to keep whichever is set immutable. Nothing writes the new forms yet.
+- **Tests.** Migration of a large store rewrites no table (`pg_relation_filenode`, as the tenancy plan's PR 3b test does). The v3 branch against the vectors, on both triggers. A duplicate record id is refused in each chain. The runtime role cannot delete key rows except through the function, nor set `entry_hash_sealed`. A cursor's blind key, clear or wrapped, cannot change. Existing triggers' tests pass.
+- **Mutations.** Drop the v3 branch from the `tenant_audit` trigger: its vector test fails. Leave `record_id` non-unique in `tenant_audit`: the duplicate test fails. Let the runtime role write `entry_hash_sealed`: the guard test fails.
+- **Must not break.** Migration tests, `SchemaTooNew`, `attenuo store import` of a store at the previous version, the Postgres fault suite.
 
-### PR 4. Sealed audit records and entry hash v3. Security review.
+### PR 4. Key rows, the key ring and the DEK lifecycle
 
-- **Scope.** `AuditEntry` learns sealed rows: `record_json` holds the envelope; the entry hash is `["attenuo-audit-entry-v3", seq, prev_hash, envelope]`; `walk_entries` and the signer's checks pick the construction from the stored JSON. `entry_from_columns`: without the key, the header against the clear columns and the tags' form; with the key, opens and compares record, header and tags. The writer seals in the append path (SQLite) and when a pending record is written (Postgres), with the tenant's current DEK. The Postgres trigger function gets the v3 branch; `record_id` and `at` checks unchanged. The query columns get tags; `EntryFilter` values are turned into tags in the store before the SQL. The "sealed from" rule: `audit_meta` and `chain_meta` hold the first sealed seq, and a clear entry after it is a break unless it is an `admin` record of a tool in `CLEAR_ENCRYPTION_TOOLS`. `attenuo audit verify --open` (key from `[encryption]`) opens every envelope. The Python and TypeScript verifiers learn v3 (verify without the key). Still not reachable from config.
-- **Tests.** A sealed log verifies without the key, with the key, and after the key is gone (key file deleted, then `verify` without `--open`). Every tamper kind of today's verify tests, on sealed rows. The property test that Rust and SQL compute the same hash covers v3. A clear row after the first sealed seq is reported at its seq; a clear `encryption.enable` record is accepted. A header field changed in the envelope breaks the hash; a column changed without the envelope is corrupt; an envelope copied to another seq breaks the chain; an envelope copied to another tenant's chain fails to open and breaks that chain. Filters by subject, agent, server and tool return the same entries as on a clear log with the same records. Pending records on Postgres drain sealed, and the pending delete guard still holds. The golden clear logs unchanged. Both SDK verifiers pass a sealed fixture.
-- **Mutations.** Standard 1 (one record kind written clear), 2, 4, 7. Accept a clear entry after the first sealed seq: the rule test fails. Compare tags without opening when the key is present: the column cross-check test fails. Drop the v3 branch in the trigger: the property test fails.
-- **Must not break.** The signer's checks and the tamper bound; the single-writer latch (it compares entry hashes only); prune, anchors and export cursors; the conformance suite on all stores; `scripts/backup-restore-smoke.sh`.
+- **Scope.** `KeyRing` per tenant: makes a DEK at the first seal of a process life, commits its row, appends `dek_created` (with the commitment) in the same batch as the first entry sealed with it, rotates at half use or half age, keeps one spare per node and tenant (state `spare`, claimed by the node, held unwrapped), makes the index key per epoch with `index_key_created`. Reads unwrap through the cache and check each key against the commitment in the chain (cached once per DEK). Store trait methods with conformance cases. `[encryption]` parsed and refused at start.
+- **Tests.** No seal before its DEK's row commits (a failing-commit hook). A process that seals nothing makes no DEK. A crash loop of N restarts that each seal one entry adds at most N key records; one that seals nothing adds none; spares are made at most once per half age. A spare is used only by the node that made it; a restarted process cannot use its old spare. A swapped DEK row (another tenant's, or another key with this id) fails its commitment. Cross-tenant cases.
+- **Mutations.** Load a `SealingDek` from a row: the invariant test fails (it does not compile without the mutation removing the type split, which is the point). Skip the commitment: the swap test fails. Write `dek_created` after the first sealed entry: the order test fails.
+- **Must not break.** Conformance on all stores.
 
-### PR 5. Sealed values in the lease store and the console tables. Security review.
+### PR 5. Sealed audit records and entry hash v3. Security review.
 
-- **Scope.** The values of ADR-0040 section 1's second table are sealed on write and opened on read, through the tenant-scoped store handle; `approvals.call_hash` and `lease_subjects.subject` get tags in their indexed columns, and the identical-retry lookup and revoke by user compute the tag first; `console_sessions` uses the platform key ring. A sealed column refuses a clear value once `encryption_state.values_sealed_at` is set, and accepts both before it (for PR 12's job).
-- **Tests.** Conformance with sealing on: every case passes with the same answers. Each sealed column holds no plaintext (scan the file for the plaintext of known values, in SQLite and through a raw Postgres query). A value copied between rows, columns or tenants fails. The identical-retry approval flow, revoke by user, the lease tree by user and ending every session of a subject work. A clear value after `values_sealed_at` is refused.
-- **Mutations.** Standard 1 per table, 2, 5. Look up approvals by the plain call hash: the retry test fails.
-- **Must not break.** Approval holder binding (ADR-0027, ADR-0033), twin-approval refusals, notice delivery order and retries, the Postgres fault suite.
+- **Scope.** The writer seals in the append path (SQLite) and when a pending record is written (Postgres). `AuditEntry` reads envelopes; `walk_entries` picks the construction; the rule "no clear entry after a sealed one" with the two fixed-schema exceptions, checked member by member. `entry_from_columns` for envelopes. The signer opens every sealed entry it is about to sign, checks the record against the header, recomputes the tags, checks the DEK's commitment and the record id's uniqueness, and latches on a failure; while a tenant's keys are unavailable it does not sign that chain's sealed entries. Filters through tags under each index key of the time range. `attenuo audit verify --open`. Both SDK verifiers learn v3 (keyless) from the vectors.
+- **Tests.** A sealed log verifies without the key, with it, and after its key file is deleted. Today's tamper tests on sealed rows. An envelope appended by a raw SQL insert with a valid hash but a ciphertext that does not open, a copy of an earlier envelope (refused by the unique id), and an envelope under a swapped DEK row: the signer latches and signs nothing past them. A clear entry after a sealed one is a break unless it matches an exception's schema exactly (an extra member, a wrong reason, a subject on a header-only record are breaks). Pending records drain sealed and the delete guard holds. Filters return the same entries as on a clear log, across an index epoch boundary.
+- **Mutations.** Standard 1, 2, 4, 7, 8. Let the signer sign without opening: the appended-garbage test fails. Accept any clear `admin` record: the exception-schema test fails.
+- **Must not break.** The tamper bound; the single-writer latch; prune, anchors, export cursors; conformance on all stores; `scripts/backup-restore-smoke.sh`.
 
-### PR 6. Turn it on: the default tenant with a key file
+### PR 6. Sealed values in the lease store and console tables. Security review.
 
-- **Scope.** `[encryption]` accepted with `backend = "file"`. `attenuo store enable-encryption` (offline on SQLite, leader stopped on Postgres): start-up checks, the first DEK and index key, the `encryption.enable` record, the record format gate raised. Start-up checks on every start (ADR-0040 section 5), including the refusal of a key file in the database's directory. Outage and withdrawal behaviour: the error codes `encryption_key_unavailable` (503) and `encryption_key_withdrawn` (410) in `ERROR_CODES` and the docs table; `GET /admin/audit` entries with `"content": "key_unavailable"` or `"key_withdrawn"`; decisions denied with `audit_error`. The `encryption.*` audit records and the metrics of section 5. `PRAGMA secure_delete = ON` when encryption is on (SQLite). A guide page, "Encrypting stored data", linked from the production checklist and the backup guide; A11 to A14 added to the threat model; config reference, CLI reference and HTTP reference entries; `CHANGELOG` entry (not breaking: off by default).
-- **Tests.** End to end on SQLite and Postgres: enable, run decisions, approvals and revocations, read them back in the console API, verify with and without the key. The key file removed: within `cache_seconds` (test clock) every content read answers 410 and decisions are refused; revocation by lease still works. Start refusals: key file next to the database, wrong mode, wrong key (a DEK `check` fails). An older build of the record format gate refuses the store (synthetic old reader, as ADR-0037 PR 7 did). Error-code, metric and config-key guard tests cover the new ones.
-- **Mutations.** Standard 6. Write a record in clear when the DEK is unavailable instead of refusing: the outage test fails. Skip the format gate: the old-reader test fails.
+- **Scope.** The values of ADR-0040 section 1's second table sealed on write and opened on read through the scoped store handle; tags for `approvals.call_hash`, `lease_subjects.subject`, `console_sessions.subject` (PR 1's tag code, PR 4's key ring); clear values refused once `values_sealed_at` is set.
+- **Tests.** Conformance with sealing on. No plaintext of known values in the files (SQLite scan, raw Postgres query). Values moved between cells or tenants fail. Identical-retry approvals, revoke by user, the lease tree and ending sessions by subject work. A rollback of a cell to an older ciphertext of the same cell opens: a test pins this documented limit.
+- **Mutations.** Standard 1 per table, 2, 5. Look approvals up by the plain call hash: the retry test fails.
+- **Must not break.** ADR-0027 and ADR-0033 holder binding, notice delivery, the Postgres fault suite.
+
+### PR 7. Turn it on: the default tenant with a key file
+
+- **Scope.** `[encryption]` with `backend = "file"` accepted. `attenuo store enable-encryption` (schema owner on Postgres): checks, first index key, `encryption.enable`, platform HMAC keys wrapped by the platform KEK, the format gate raised. Start rules: `[encryption]` absent with a sealed entry or key rows refuses; a key file in the database's directory refuses; unreachable KMS or a refused credential starts degraded (`/readyz` not ready). Outage behaviour: header-only denial and revocation records; `encryption_key_unavailable` (503) and `encryption_key_withdrawn` (410) in `ERROR_CODES` and the docs table; `"content"` markers in `GET /admin/audit`; metrics; `secure_delete = ON`. Docs: a guide "Encrypting stored data", A11 to A14 in the threat model, config, CLI and HTTP references, a `CHANGELOG` entry, and **a runbook for accidental KEK loss** (what the KMS backup must hold, the optional second KEK, what is unrecoverable without either).
+- **Tests.** End to end on SQLite and Postgres. Key file removed: within `cache_seconds` (test clock) content reads answer 410, decisions are denied and each denial is in the chain as a header-only record; revocation works and is recorded. Start: `[encryption]` removed with a sealed store refuses; degraded start, then recovery when the key comes back, with `key_restored`. A synthetic old reader refuses the store.
+- **Mutations.** Write a clear full record during an outage: the exception-schema check fails it. Start without `[encryption]` on a sealed store: the start test fails.
 - **Must not break.** Every suite with `[encryption]` absent; `scripts/console-smoke.sh`; the reference config test.
 
-### PR 7. Exports, archives, backups and imports
+### PR 8. Exports, archives, key bundles and imports
 
-- **Scope.** `attenuo audit export` writes envelopes as stored (export format version 3 for a log with sealed rows), with `--open` to write records opened, which warns that the file is outside shredding. SIEM sinks get `content = "opened" | "sealed" | "both"` (stream format v2 for `sealed` and `both`; `opened` lines name the hash construction so a receiver knows it cannot recompute a v3 hash from the record), and a start-up warning per `opened` sink. Prune archives of sealed rows carry the wrapped DEKs their entries use. `attenuo store import` and `attenuo tenant import` copy key rows and envelopes and check that the target's KEK unwraps every copied DEK before committing.
-- **Tests.** An export, an archive and a SIEM batch of a sealed log verify without the key, and open with it; with the key file deleted, the archive no longer opens. `omit_arguments` with `opened` keeps its blinding. Import to Postgres of a sealed SQLite store verifies and reads back; with a different KEK it is refused before anything is written.
-- **Mutations.** Leave the wrapped DEKs out of the archive: the archive-opens test fails. Send `opened` content to a `sealed` sink: the sink test fails.
-- **Must not break.** Export, archive and SIEM formats with encryption off, byte for byte; `export_behind` and the cursor rules of ADR-0036.
+- **Scope.** `attenuo audit export` and prune archives write envelopes as stored (export format version 3 when sealed entries are present), byte-reproducible; `--open` writes records opened, with a warning. `attenuo encryption export-keys` writes a key bundle (wrapped key rows and commitments). `attenuo audit verify --open --keys <bundle>` opens an export without server config, with a KMS identity given to the auditor, checking commitments against the export's own key records. SIEM `content` per sink (`opened`, `sealed`, `both`). Imports copy key rows and check that the target's KEK unwraps each and matches its commitment.
+- **Tests.** Automatic prune of a sealed log: an archive made twice is identical, and a retry after a failed prune does not fail `archive_exists`. An export plus bundle opens on a host with no server config. With the key file deleted, nothing opens. Import with another KEK is refused before writing.
+- **Mutations.** Make a fresh nonce when exporting: the reproducibility test fails.
+- **Must not break.** Export, archive and SIEM formats with encryption off, byte for byte; ADR-0036 cursor rules.
 
-### PR 8. The Vault Transit backend. Security review.
+### PR 9. The Vault Transit backend. Security review.
 
-- **Scope.** The Vault HTTP client, token handling, TLS rules, bounded waits and fail-fast window move from `vault_signer.rs` into `attenuo-kms` unchanged (the signer keeps its behaviour and tests). `VaultWrapper` implements `KeyWrapper` with `encrypt`, `decrypt` and `rewrap` on an `aes256-gcm96` key, maps Vault's answers to `WrapError` kinds (`403` and `400` "key not found" or "deletion" as withdrawn; connect errors, `429`, `5xx` as unavailable), and checks at start that the key's type is `aes256-gcm96` and that it is not exportable. `[encryption.vault]` accepted. The fake Vault (`crates/attenuo-server/tests/fake_vault/`) gets the three routes, a key that can be disabled, deleted or rotated, and hooks for slowness and failures. `scripts/live-vault-smoke.sh` gets the wrap steps (not run in CI). The ADR's facts from memory are checked against the Vault documentation and the fake corrected where they differ.
-- **Tests.** Against the fake, over real HTTP and HTTPS: enable, seal, read; a rotated key still unwraps old DEKs; a disabled or deleted key withdraws within `cache_seconds` (test clock); Vault down keeps keys until `max_unavailable_seconds`; a slow Vault times out within the bound; a token refused, then re-read from its file; redirects not followed; a key of the wrong type or exportable refused at start; a Vault answering with another key's ciphertext fails the `check`. The signer's tests pass unchanged after the move.
-- **Mutations.** Map `403` to `unavailable`: the withdrawal test fails. Skip the exportable check: the start test fails. Follow a redirect: the redirect test fails.
-- **Must not break.** `tests/vault_signer.rs` unchanged; ADR-0035's bounds.
+- **Scope.** The Vault client moves into `attenuo-kms` unchanged. `VaultWrapper` with `encrypt`, `decrypt`, `rewrap` on an `aes256-gcm96` key; after a `403`, `auth/token/lookup-self` decides credential-class or key-class; `400` for a missing or deleted key is key-class; connect errors, `429`, `5xx` service-class. Start checks key type and not exportable. The fake Vault gets the routes, `lookup-self`, disable, delete, rotate, and token expiry. `scripts/live-vault-smoke.sh` gains the wrap steps; the ADR's facts from memory are checked against the Vault documentation.
+- **Tests.** An expired shared token keeps every tenant's keys within the bound and does not withdraw any; a policy removed for one tenant's key withdraws that tenant only; restoring it resumes. Rotation, rewrap, slowness, redirects, wrong key type, a Vault answering another key's ciphertext (commitment fails). The signer's tests unchanged after the move.
+- **Mutations.** Map every `403` to key-class: the expired-token test fails.
+- **Must not break.** `tests/vault_signer.rs`; ADR-0035's bounds.
 
-### PR 9. Rotation
+### PR 10. Rotation
 
-- **Scope.** `attenuo store rewrap-keys [--tenant]` and `POST /admin/encryption/rewrap` (admin, step-up): every key row re-wrapped under the newest KEK version, in batches, resumable, with the `encryption.rewrap` record. `attenuo store reindex [--tenant]` (offline): a new index key and every tag recomputed in the query columns and the tagged lease-store columns. `dek_max_age_seconds` and the cap from PR 3 exposed in metrics (`encryption_dek_age_seconds`, `encryption_dek_uses`).
-- **Tests.** After a rewrap, the old KEK version disabled in the fake: everything still opens. A rewrap interrupted half way resumes. After a reindex, every filter returns what it did before and no old tag remains.
-- **Mutations.** Mark a row re-wrapped before its new blob is stored: the interruption test fails.
-- **Must not break.** Reads during a rewrap; the default tenant's chain.
+- **Scope.** `rewrap-keys` (CLI and `POST /admin/encryption/rewrap`, step-up), batched and resumable, with `encryption.rewrap`. Index key epochs exposed in metrics with DEK age and use.
+- **Tests.** Old KEK version disabled after a rewrap: everything opens. Interrupted rewrap resumes. Filters across three index epochs.
+- **Mutations.** Mark a row re-wrapped before storing its blob: the interruption test fails.
+- **Must not break.** Reads during a rewrap.
 
-### PR 10. One key per tenant. Security review.
+### PR 11. One key per tenant. Security review.
 
-- **Scope.** `[tenancy.encryption]` with `key_prefix` and per-tenant entries (namespace, key), platform config only; a `tenant.toml` that names a key or an `[encryption]` section is refused. Each tenant gets its own key ring and index key, through `TenantCtx` and the scoped store handle; the platform chain and console sessions use the top-level key. `attenuo store enable-encryption --tenant`. A tenant whose key fails at start is not loaded; the default tenant's failure stops the start. Metrics gain the `tenant` label when tenancy is on.
-- **Tests.** Two tenants with the same agent id, user subject, server and tool names, on two KEKs: their tags differ; A's values copied into B's rows fail to open; A's key withdrawn leaves B reading and writing; A's tenant chain verifies without either key. A `tenant.toml` naming a key is refused. The cross-tenant conformance cases run with sealing on.
-- **Mutations.** Standard 5. Share one index key across tenants: the tag test fails. Load a tenant whose key failed: the start test fails.
-- **Must not break.** The multi-tenancy plan's cross-tenant suite; the default tenant unchanged.
+- **Scope.** `[tenancy.encryption]` (platform only; a `tenant.toml` naming a key is refused). Per-tenant key rings and index keys through `TenantCtx`; the platform chain and console sessions on the top-level key. A tenant created with encryption on gets its own run-limit, span and window HMAC keys, made in process and wrapped by its KEK; an existing tenant keeps the platform keys (ADR-0040 section 7). Sinks of a tenant made after enabling store their blind key wrapped by the tenant's KEK. `enable-encryption --tenant`. `tenant` label on metrics when tenancy is on.
+- **Tests.** Two tenants with the same names on two KEKs: different tags; values moved between them fail; one withdrawn leaves the other working; each chain verifies without keys. A new encrypted tenant's window digests are not those of the platform key. Cross-tenant conformance with sealing on.
+- **Mutations.** Standard 5. Share an index key: the tag test fails. Give a new tenant the platform window key: the digest test fails.
+- **Must not break.** The tenancy plan's cross-tenant suite; the default tenant.
 
-### PR 11. Shredding. Security review.
+### PR 12. Shredding. Security review.
 
-- **Scope.** `POST /admin/tenants/{tenant}/encryption/forget` (platform admin) and its default-tenant form: drops cached keys on this node at once, and writes a marker the other nodes read at their next cache check, so every node drops them within `cache_seconds`. `attenuo tenant shred <tenant>` (offline) and `POST /admin/tenants/{tenant}/shred` (platform admin, step-up, with a typed confirmation): forget, delete the tenant's `encryption_keys` rows (the only delete path the runtime role gets for them, through a function owned by the migration role on Postgres), disable the tenant, append `encryption.forget` and a platform chain record. Every content route answers 410 for a shredded tenant. A runbook in the guide: what the customer does in the KMS, what the platform does, what stays (exports, logs, spans, older backups, KMS snapshots).
-- **Tests.** After a shred: no content of the tenant opens through any route or CLI command, with the KEK still present in the fake (the key rows are gone); its chain verifies without the key; other tenants unaffected. Forget on one node is seen by a second node within the bound (test clock). A database backup taken before the shred still opens while the KEK lives, and not after the KEK is deleted in the fake: the guide's statement is tested.
-- **Mutations.** Forget only on the local node: the two-node test fails. Delete the key rows of every tenant: the isolation test fails.
-- **Must not break.** Tenant disable semantics of ADR-0039; the platform chain.
+- **Scope.** `forget` (on this node now, other nodes through the marker at their next check); `tenant shred` (CLI offline and platform route with step-up and typed confirmation): forget, delete key rows through the PR 3 function, disable, `encryption.forget` and a platform record. 410 on every content route. The shred runbook in the guide.
+- **Tests.** After a shred no content opens through any route or command with the KEK still present; the chain verifies keyless; other tenants unaffected; a second node forgets within the bound. A backup from before the shred opens while the KEK lives and not after the fake deletes it.
+- **Mutations.** Forget locally only: the two-node test fails. Delete every tenant's rows: the isolation test fails.
+- **Must not break.** ADR-0039 disable semantics; the platform chain.
 
-### PR 12. History and the keys left in the store
+### PR 13. Lease-store history and backups
 
-- **Scope.** `attenuo store seal-existing [--tenant]` (online, batched, resumable): seals the clear values of the lease-store and console tables and sets `values_sealed_at`. `seal_archive = true` in `[audit.retention]`: an archive of clear history is written with each line sealed as a value, so `prune` up to `encryption.enable` puts history under the key. `budget_meta`'s HMAC keys and each sink's blind key are stored wrapped by the platform KEK (a one-time re-store; the key values do not change, so windows, spans and blinded hashes keep matching).
-- **Tests.** After `seal-existing`, a scan of the file finds none of the known plaintexts in live rows; with `secure_delete` none in the main file either (the WAL caveat documented, not tested as absent). A sealed archive of clear history verifies against its anchor and opens with the key only. Window digests and span lookups are the same before and after the key wrap.
-- **Mutations.** Set `values_sealed_at` before the last batch: the resume test fails. Change a budget key value while wrapping it: the window test fails.
-- **Must not break.** Run limits, per-user windows, span lookups, blinded SIEM hashes.
+- **Scope.** `attenuo store seal-existing [--tenant]` (online, batched, resumable, its own DEK) and `values_sealed_at`. `attenuo audit backup` uses `VACUUM INTO` when encryption is on. Wrapped blind keys for sinks made after enabling, for the default tenant. No sealing of audit history (dropped in review: ADR-0040 section 7).
+- **Tests.** After `seal-existing`, no known plaintext in live rows; with `secure_delete` none in the main file (the WAL caveat documented). A backup made with `VACUUM INTO` restores and verifies, and holds no free page with known plaintext deleted before it.
+- **Mutations.** Set `values_sealed_at` before the last batch: the resume test fails.
+- **Must not break.** `scripts/backup-restore-smoke.sh`; restores of backups made by the page-copy path.
 
-### PR 13. Measurements
+### PR 14. Measurements
 
-- **Scope.** A dated bench note under `docs/design/bench/`: append latency and throughput with and without sealing on SQLite and Postgres (capacity benchmark, one and 32 clients), row and file size, `GET /admin/audit` with opening at 100 and 1,000 rows, start-up time with 1, 50 and 500 tenants, KMS calls per minute at steady state against the fake Vault, and rewrap time per 1,000 key rows. Repeated after PR 8 and PR 10.
+- **Scope.** A dated bench note under `docs/design/bench/`: appends with and without sealing (SQLite and Postgres, 1 and 32 clients), the signer's opening cost, row and file size, `GET /admin/audit` with opening, **long reads over many DEKs** (a year of history at one DEK per process per day, cold cache: unwraps, time, `max_unwraps_per_request`), start-up with 1, 50 and 500 tenants, KMS calls per minute at steady state, rewrap per 1,000 rows. Repeated after PR 9 and PR 11.
 - **Must not break.** Older bench notes are not edited.
 
-### PR 14 (later). Cloud KMS wrappers
+### PR 15 (later). Cloud KMS wrappers
 
-- **Scope.** `aws-kms` and `gcp-kms` backends of `KeyWrapper`, on the clients and authentication that ADR-0041 adds to `attenuo-kms`, with the encryption context or additional authenticated data set to the wrap context. Not started before ADR-0041 is accepted.
-- **Tests.** Against fakes in the test tree, as for Vault; a live smoke script outside CI.
+- **Scope.** `aws-kms` and `gcp-kms` on the clients ADR-0041 adds to `attenuo-kms`, binding the wrap context as encryption context or additional authenticated data, with the same three error classes. Not started before ADR-0041 is accepted.
+- **Tests.** Against fakes in the test tree; a live smoke script outside CI.
