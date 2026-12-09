@@ -382,6 +382,13 @@ Risks:
 
 The conformance suite with a second tenant on all three backends and a cross-tenant negative case for every store method; a route-by-route cross-tenant suite at the HTTP level; the hand-made mutations of the plan, each caught by a named test; the default chain checked byte for byte against a golden log before and after the migration; a browser test of the SSO login, CSRF refusals from the main listener's origin, step-up and logout against a local IdP.
 
+### Update 2026-12-09: PR 16 as built
+
+Section 9 says a tenant's `[[console_roles]]` give roles "in that tenant only", so a team "cannot grant anything elsewhere". That holds for roles, but a tenant's entries also decide who gets a console session at all: an account whose claims match only a tenant's entry is admitted, with a session row on the platform's server and a role in that tenant alone. PR 16 limits that admission as follows; the plan's PR 16 lists it under its deviations.
+
+- The platform lists the claims a tenant may map, in `[admin_ui.oidc] tenant_claims` (empty by default, so no tenant's entry admits anyone until the platform lists a claim). A tenant whose entries read another claim is still served, and none of its entries gives a role; `GET /admin/tenants` shows why. The claims about the provider or the token (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `nonce`, `azp`, `auth_time`, `acr`, `amr`, `at_hash`, `c_hash`, `s_hash`, `sid`) cannot be listed.
+- Sessions whose roles all come from tenants' entries may hold at most seven eighths of the session table; the rest is kept for sign-ins with a role from the platform's own entries (`scope = "platform"` or `tenant = "default"`), so one tenant's broad mapping cannot lock the platform's administrators out.
+
 ## Pros and Cons of the Options
 
 - **M1** one fence, one migration, one pool, cheap tenants; isolation is in code. **M2** a forgotten filter fails safely; one pool, fence and migration run per tenant, shared roles anyway. **M3** full isolation; one deployment per team, as today.

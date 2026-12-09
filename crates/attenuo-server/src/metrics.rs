@@ -394,6 +394,9 @@ pub struct Metrics {
     console_sso: std::sync::atomic::AtomicBool,
     /// Logins to the console with an admin token while sign-in is on (break-glass).
     console_token_logins: AtomicU64,
+    /// Console sign-ins refused because sessions whose roles all come from tenant files had
+    /// their share of the session cap (tenancy on).
+    console_tenant_share_refusals: AtomicU64,
     /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
     /// 2 it failed (for `/readyz`).
     signer_last: std::sync::atomic::AtomicU8,
@@ -511,6 +514,7 @@ impl Default for Metrics {
             admin_actions_unaudited: Default::default(),
             console_sso: std::sync::atomic::AtomicBool::new(false),
             console_token_logins: AtomicU64::new(0),
+            console_tenant_share_refusals: AtomicU64::new(0),
             signer_last: std::sync::atomic::AtomicU8::new(0),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
@@ -980,6 +984,12 @@ impl Metrics {
     /// Count one console login with an admin token while sign-in is on.
     pub fn console_token_login(&self) {
         self.console_token_logins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one console sign-in refused at the tenant sessions' share of the cap.
+    pub fn console_tenant_share_refused(&self) {
+        self.console_tenant_share_refusals
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one signature refused in the external signer's fail-fast window.
@@ -1985,6 +1995,20 @@ impl Metrics {
             );
             let n = self.console_token_logins.load(Ordering::Relaxed);
             let _ = writeln!(out, "{PREFIX}_console_token_logins_total {n}");
+            // Only from the first refusal on: a server that never refused one (tenancy off
+            // among them) writes the series it always wrote.
+            let n = self.console_tenant_share_refusals.load(Ordering::Relaxed);
+            if n > 0 {
+                header_lines(
+                    &mut out,
+                    "console_tenant_sessions_refused_total",
+                    "Console sign-ins refused because sessions whose roles all come from \
+                     tenant files had their share of the session cap. Written from the first \
+                     refusal on.",
+                    "counter",
+                );
+                let _ = writeln!(out, "{PREFIX}_console_tenant_sessions_refused_total {n}");
+            }
         }
         out
     }

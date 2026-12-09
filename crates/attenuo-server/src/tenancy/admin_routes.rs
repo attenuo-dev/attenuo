@@ -11,7 +11,9 @@
 //! (`crate::operators::reaches`), and answers the same `404 tenant_unknown` when it does not.
 //!
 //! Mounted only with tenancy on, where the admin routes are: on the main listener, or on
-//! `[admin] listen` when that is set. Never on the forwarding listener.
+//! `[admin] listen` when that is set; and on the console listener (`[admin_ui]`), with the
+//! console's own handlers and gate (`crate::admin_ui::tenant_handlers`). Never on the
+//! forwarding listener.
 //!
 //! **What is mounted.** The routes that act only through the tenant's own context:
 //! `whoami`, leases, budget refunds, the audit log and its export, the policies and their dry
@@ -40,7 +42,14 @@ use crate::state::AppState;
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
 pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    let inner = Inner::Handlers(handlers(state));
+    routes_to(handlers(state))
+}
+
+/// The outer templates of the tenants' admin routes, each to [`dispatch`] with `handlers`, a
+/// router of the handlers at their unprefixed paths behind their gate: [`handlers`] on the
+/// admin API, `crate::admin_ui::tenant_handlers` on the console listener.
+pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
+    let inner = Inner::Handlers(handlers);
     let to = |inner: &Inner| {
         let inner = inner.clone();
         move |State(state): State<Arc<AppState>>, req: Request| {

@@ -283,6 +283,7 @@ macro_rules! with_cases {
             console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
             console_one_client_keeps_its_share => cases::console::one_client_keeps_its_share_and_a_full_table_makes_room, [];
             console_sessions_end_by_idle_absolute_and_a_clock_step => cases::console::sessions_end_by_idle_absolute_and_a_clock_step, [];
+            console_a_peek_writes_nothing => cases::console::a_peek_writes_nothing, [];
             console_account_and_total_caps => cases::console::the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses, [];
             console_the_prune_is_bounded => cases::console::the_prune_is_bounded, [];
             console_two_callbacks_with_one_state_have_one_winner => cases::console::two_callbacks_with_one_state_have_one_winner, [];

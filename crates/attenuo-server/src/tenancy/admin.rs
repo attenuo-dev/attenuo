@@ -67,6 +67,7 @@ fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
         }),
         "loaded_at": time_text(e.loaded_at),
         "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
+        "console_roles_refused": spec.and_then(|s| s.console_roles_refused.clone()),
     })
 }
 

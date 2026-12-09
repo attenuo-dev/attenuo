@@ -2947,6 +2947,15 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.touch_session(id_sha256, limits, now)
     }
 
+    fn console_peek_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<crate::console::ConsoleSession>, AuditError> {
+        self.console.peek_session(id_sha256, limits, now)
+    }
+
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
         self.console.delete_session(id_sha256)
     }

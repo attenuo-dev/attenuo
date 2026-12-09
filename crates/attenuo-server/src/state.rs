@@ -858,7 +858,7 @@ impl AppState {
     ///
     /// As [`AppState::from_config`]; a `[tenancy]` section its checks refuse; a tenants
     /// directory that cannot be read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_config_with_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
         let mut base = config.clone();
         base.tenancy = None;
@@ -873,7 +873,7 @@ impl AppState {
     /// # Errors
     ///
     /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_tenancy_for_tests(self, config: &Config) -> anyhow::Result<Self> {
         let tenancy = crate::tenancy::Tenancy::from_config(config)?
             .context("the test config has no [tenancy] with enabled = true")?;

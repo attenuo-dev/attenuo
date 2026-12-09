@@ -475,7 +475,7 @@ mod tests {
         let dir = work_dir("silent");
         let log = dir.join("child.log");
         let mut child = sh("sleep 60", &log);
-        let (_held, port) = taken_port();
+        let (_held, port) = refusing_port();
         let e = wait_started(
             "fake_mcp",
             &mut child,
@@ -548,7 +548,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_child_the_wait_reports_the_last_error() {
-        let (_held, port) = taken_port();
+        let (_held, port) = refusing_port();
         let n = wait_up(&Probe::Tcp(port), None, Duration::from_millis(200))
             .await
             .unwrap_err();
@@ -557,15 +557,29 @@ mod tests {
         assert!(n.last_error.unwrap_or_default().contains("refused"));
     }
 
-    /// A port bound by this process but not listening, as a client socket holds one: while
-    /// the socket is held, a bind of the port fails and a connect to it is refused, so no
-    /// other test can answer a probe of it. (A port from `free_port` could be handed to a
-    /// test running in parallel.)
+    /// A port bound by this process but not listening: while the socket is held, a bind of
+    /// the port fails, so no other test can answer a probe of it. (A port from `free_port`
+    /// could be handed to a test running in parallel.) A connect to it is refused on Linux
+    /// only: macOS drops the SYN without an answer, so the connect runs into its timeout.
+    /// A test that needs a refused connect takes [`refusing_port`].
     fn taken_port() -> (tokio::net::TcpSocket, u16) {
         let s = tokio::net::TcpSocket::new_v4().unwrap();
         s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = s.local_addr().unwrap().port();
         (s, port)
+    }
+
+    /// A port where a connect is refused at once, on Linux and macOS alike: the local port
+    /// of the client end of a connection this process holds open. Nothing listens on it, so
+    /// a SYN to it is answered with a reset, and while the connection lasts the system does
+    /// not hand the port out to another socket that binds port 0, as `free_port` does.
+    fn refusing_port() -> ((std::net::TcpStream, std::net::TcpStream), u16) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // Accepted and kept, so the connection stays established and keeps the port.
+        let (server, _) = listener.accept().unwrap();
+        let port = client.local_addr().unwrap().port();
+        ((client, server), port)
     }
 
     /// A child whose stderr goes to /dev/null, as `fake_mcp`'s does.

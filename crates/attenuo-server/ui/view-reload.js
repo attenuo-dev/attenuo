@@ -11,7 +11,7 @@
 'use strict';
 
 import { h, append, replace, link, mono, short, kv, table, time, modal } from './dom.js';
-import { api, showNotice, showError, needsRole, roleAllows, writesAllowed } from './api.js';
+import { api, showNotice, showError, needsRole, roleAllows, writesAllowed, routeAvailable } from './api.js';
 
 /** The reloads this page offers, in the order shown. */
 const RELOADS = [
@@ -98,7 +98,8 @@ export async function reloadView(root) {
         'Writes are disabled on this listener ([admin_ui] allow_write is off), so the console does not offer the reloads. Run them with the attenuo CLI against the admin API, or set allow_write = true.')
       : null,
     policyPanel(),
-    RELOADS.map((spec) => reloadPanel(spec, writes)),
+    // A tenant other than the default has only its own keys reload.
+    RELOADS.filter((spec) => routeAvailable(spec.path)).map((spec) => reloadPanel(spec, writes)),
   ]);
 }
 
@@ -133,8 +134,15 @@ function reloadPanel(spec, writes) {
     out);
 }
 
-/** The kinds of reload with a request in flight: one of each kind at a time. */
+/** The kinds of reload with a request in flight: one of each kind at a time. They are the
+ * selected tenant's: a switch of tenant drops the request (its promise never settles) and
+ * forgets them (forgetReloadsInFlight), and so does a lock. */
 export const inFlight = new Set();
+
+/** Forget the reloads in flight: at a switch of tenant or a lock, whose requests are dropped. */
+export function forgetReloadsInFlight() {
+  inFlight.clear();
+}
 
 /** The confirmation: what the reload does, its options (all off), then Reload or Cancel. */
 function openReload(spec, out, opener) {
