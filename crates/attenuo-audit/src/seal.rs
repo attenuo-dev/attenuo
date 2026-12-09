@@ -30,8 +30,14 @@
 //! Key types never print their key: `Debug` shows the tenant and id and `[redacted]`. Key
 //! bytes handed in or out are a [`KeyMaterial`]: zeroed when dropped, printed as
 //! `[redacted]`, never cloned or compared, read only through [`KeyMaterial::expose`].
-//! Opened plaintext is returned in [`Zeroizing`] buffers. `ring`'s own key objects do not
-//! zero their memory when dropped (ADR-0040 section 3).
+//! Plaintext is zeroed where this module holds it as bytes: the buffer a record or value
+//! opens into (on the refusal paths too, and returned as [`Zeroizing`] by `open_value`), the
+//! canonical JSON a record is sealed from, and the re-encoding that opening compares the
+//! plaintext with. Other copies are not zeroed: the [`DecisionRecord`] that `open_record`
+//! returns and the one a caller passes to `seal_record` (their strings are ordinary heap
+//! memory), the tree the canonical JSON encoder builds and any buffer it outgrows, and the
+//! JSON parser's scratch space. `ring`'s own key objects do not zero their memory when
+//! dropped either (ADR-0040 section 3).
 //!
 //! # Envelopes
 //!
@@ -492,10 +498,12 @@ impl DekKeys {
         )?;
         let record: DecisionRecord =
             serde_json::from_slice(&plaintext).map_err(|_| SealError::BadPlaintext)?;
-        if jcs::to_vec(&record).ok().as_deref() != Some(&plaintext[..]) {
+        let reencoded = Zeroizing::new(jcs::to_vec(&record).map_err(|_| SealError::BadPlaintext)?);
+        if reencoded[..] != plaintext[..] {
             return Err(SealError::BadPlaintext);
         }
-        let expected = RecordHeader::for_record(&record, &self.id, &self.tenant, index)?;
+        let expected =
+            RecordHeader::for_record(&record, &plaintext, &self.id, &self.tenant, index)?;
         if bool::from(expected.to_bytes().ct_eq(&header.to_bytes())) {
             Ok(record)
         } else {
@@ -634,12 +642,17 @@ impl SealingDek {
         Ok(nonce)
     }
 
+    /// Encrypt a copy of `plaintext`. The copy is made only once a nonce is taken and is
+    /// encrypted in place at once, in a buffer with room for the tag, so it never holds
+    /// plaintext past this call.
     fn seal_raw(
         &self,
         aad: &[u8],
-        mut buf: Vec<u8>,
+        plaintext: &[u8],
     ) -> Result<([u8; NONCE_LEN], Vec<u8>), SealError> {
         let nonce = self.next_nonce()?;
+        let mut buf = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
+        buf.extend_from_slice(plaintext);
         aead_seal(&self.keys.aead, nonce, aad, &mut buf);
         Ok((nonce, buf))
     }
@@ -659,9 +672,11 @@ impl SealingDek {
         if index.tenant != self.keys.tenant {
             return Err(SealError::WrongTenant);
         }
-        let header = RecordHeader::for_record(record, &self.keys.id, &self.keys.tenant, index)?;
-        let plaintext = jcs::to_vec(record).map_err(|_| SealError::Invalid("record"))?;
-        let (nonce, ct) = self.seal_raw(&header.associated_data(), plaintext)?;
+        let plaintext =
+            Zeroizing::new(jcs::to_vec(record).map_err(|_| SealError::Invalid("record"))?);
+        let header =
+            RecordHeader::for_record(record, &plaintext, &self.keys.id, &self.keys.tenant, index)?;
+        let (nonce, ct) = self.seal_raw(&header.associated_data(), &plaintext)?;
         Ok(RecordEnvelope { header, nonce, ct })
     }
 
@@ -681,8 +696,7 @@ impl SealingDek {
         if cell.tenant != self.keys.tenant {
             return Err(SealError::WrongTenant);
         }
-        let (nonce, ct) =
-            self.seal_raw(&cell.associated_data(&self.keys.id), plaintext.to_vec())?;
+        let (nonce, ct) = self.seal_raw(&cell.associated_data(&self.keys.id), plaintext)?;
         Ok(ValueEnvelope {
             dek: self.keys.id.clone(),
             nonce,
@@ -1032,26 +1046,28 @@ struct RecordEnvelopeIn {
 }
 
 impl RecordHeader {
-    /// The header `record` gets under a DEK and `index`.
+    /// The header `record` gets under a DEK and `index`. `canonical` is the record's
+    /// canonical JSON, which the caller already holds in a zeroed buffer; `id` and `at` are
+    /// read from it, so they are exactly as the record serializes them, without making
+    /// another copy of the whole record.
     fn for_record(
         record: &DecisionRecord,
+        canonical: &[u8],
         dek_id: &str,
         dek_tenant: &str,
         index: &IndexKey,
     ) -> Result<Self, SealError> {
+        #[derive(Deserialize)]
+        struct IdAt {
+            id: String,
+            at: String,
+        }
         check_record_tenant(record.tenant.as_deref(), dek_tenant)?;
-        // `id` and `at` exactly as the record serializes them.
-        let value = serde_json::to_value(record).map_err(|_| SealError::Invalid("record"))?;
-        let member = |name: &str| -> Result<String, SealError> {
-            value
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or(SealError::Invalid("record"))
-        };
+        let IdAt { id, at } =
+            serde_json::from_slice(canonical).map_err(|_| SealError::Invalid("record"))?;
         Ok(Self {
-            id: member("id")?,
-            at: member("at")?,
+            id,
+            at,
             kind: record.kind.as_str().to_owned(),
             decision: record.decision.as_str().to_owned(),
             reason: record.reason.clone(),

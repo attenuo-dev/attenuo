@@ -106,7 +106,7 @@ jobs:
             # The sealing code, its published vectors and the second implementation that checks
             # them (the `seal-vectors` job).
             seal:
-              - "{crates/attenuo-audit/src/seal.rs,crates/attenuo-audit/src/seal/**,crates/attenuo-audit/tests/seal_vectors.rs,crates/attenuo-audit/tests/vectors/**,scripts/check-seal-vectors.py,scripts/seal-vectors-requirements.txt,.github/workflows/ci.yml}"
+              - "{crates/attenuo-audit/src/seal.rs,crates/attenuo-audit/src/seal/**,crates/attenuo-audit/tests/seal_vectors.rs,crates/attenuo-audit/tests/vectors/**,scripts/check-seal-vectors.py,scripts/seal-vectors-requirements.in,scripts/seal-vectors-requirements.txt,.github/workflows/ci.yml}"
 
   fmt:
     name: rustfmt

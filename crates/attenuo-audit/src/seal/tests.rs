@@ -102,11 +102,11 @@ fn liar(edit: impl FnOnce(&mut RecordHeader)) -> Result<DecisionRecord, SealErro
     let (dek, _) = SealingDek::generate("acme", "d1").unwrap();
     let (ix, _) = IndexKey::generate("acme", "ix1").unwrap();
     let record = record();
-    let mut header = RecordHeader::for_record(&record, dek.id(), dek.tenant(), &ix).unwrap();
+    let plaintext = jcs::to_vec(&record).unwrap();
+    let mut header =
+        RecordHeader::for_record(&record, &plaintext, dek.id(), dek.tenant(), &ix).unwrap();
     edit(&mut header);
-    let (nonce, ct) = dek
-        .seal_raw(&header.associated_data(), jcs::to_vec(&record).unwrap())
-        .unwrap();
+    let (nonce, ct) = dek.seal_raw(&header.associated_data(), &plaintext).unwrap();
     dek.open_record(&ix, &RecordEnvelope { header, nonce, ct })
 }
 
@@ -149,11 +149,11 @@ fn a_ciphertext_that_is_not_a_canonical_record_is_refused() {
     let (dek, _) = SealingDek::generate("acme", "d1").unwrap();
     let (ix, _) = IndexKey::generate("acme", "ix1").unwrap();
     let record = record();
-    let header = RecordHeader::for_record(&record, dek.id(), dek.tenant(), &ix).unwrap();
-    // The same record with a space after the first brace: valid JSON, not canonical.
     let mut text = jcs::to_vec(&record).unwrap();
+    let header = RecordHeader::for_record(&record, &text, dek.id(), dek.tenant(), &ix).unwrap();
+    // The same record with a space after the first brace: valid JSON, not canonical.
     text.insert(1, b' ');
-    let (nonce, ct) = dek.seal_raw(&header.associated_data(), text).unwrap();
+    let (nonce, ct) = dek.seal_raw(&header.associated_data(), &text).unwrap();
     assert_eq!(
         dek.open_record(&ix, &RecordEnvelope { header, nonce, ct }),
         Err(SealError::BadPlaintext)

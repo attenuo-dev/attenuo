@@ -110,6 +110,69 @@ fn spec_seal(okm_aead: &[u8; 32], nonce: [u8; 12], aad: &str, plaintext: &[u8]) 
     buf
 }
 
+/// The clear header of the record `r` under `d` and `i`, from the ADR's table.
+fn spec_header(d: &DekIn, i: &IndexIn, r: &Value) -> Map<String, Value> {
+    let tag_key = spec_tag_key(&material(&seed(i.seed_of)), i.tenant, i.ix);
+    let mut header = Map::new();
+    for clear in [
+        "id", "at", "kind", "decision", "reason", "chain_id", "leases", "tenant",
+    ] {
+        if let Some(v) = r.get(clear) {
+            header.insert(clear.into(), v.clone());
+        }
+    }
+    header.insert("dek".into(), json!(d.dek_id));
+    header.insert("ix".into(), json!(i.ix));
+    header.insert("sealed".into(), json!("attenuo-sealed-record-v1"));
+    let s = |name: &str| r[name].as_str().unwrap().to_owned();
+    header.insert(
+        "subject".into(),
+        json!(spec_tag(&tag_key, "subject", &s("originating_subject"))),
+    );
+    header.insert(
+        "server".into(),
+        json!(spec_tag(&tag_key, "server", &s("server"))),
+    );
+    header.insert("tool".into(), json!(spec_tag(&tag_key, "tool", &s("tool"))));
+    let agents: Vec<String> = r["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| spec_tag(&tag_key, "agents", a.as_str().unwrap()))
+        .collect();
+    header.insert("agents".into(), json!(agents));
+    header
+}
+
+/// The associated data of a record with `header`.
+fn spec_record_aad(header: &Map<String, Value>) -> String {
+    canonical(&json!([
+        "attenuo-seal-record-v1",
+        Value::Object(header.clone())
+    ]))
+}
+
+/// A record envelope with `header` around `plaintext`, sealed under `d` as the ADR says, with
+/// no check that the plaintext is the record the header describes. The good vectors use it
+/// with the honest header and plaintext; the bad ones with a header or a plaintext that only
+/// a broken or hostile writer would produce.
+fn spec_record_envelope(
+    d: &DekIn,
+    header: &Map<String, Value>,
+    nonce: [u8; 12],
+    plaintext: &[u8],
+) -> String {
+    let okm_aead = spec_hkdf(
+        &material(&seed(d.seed_of)),
+        &canonical(&json!(["attenuo-dek-aead-v1", d.tenant, d.dek_id])),
+    );
+    let ct = spec_seal(&okm_aead, nonce, &spec_record_aad(header), plaintext);
+    let mut envelope = header.clone();
+    envelope.insert("nonce".into(), json!(URL_SAFE_NO_PAD.encode(nonce)));
+    envelope.insert("ct".into(), json!(URL_SAFE_NO_PAD.encode(&ct)));
+    canonical(&Value::Object(envelope))
+}
+
 // --- Inputs. --------------------------------------------------------------------------------
 
 struct DekIn {
@@ -280,6 +343,21 @@ fn values() -> Vec<ValueIn> {
             row_key: vec![json!("9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"), json!(3)],
             plaintext: "",
         },
+        // Integer row keys at the bounds, which open: only beyond them is refused.
+        ValueIn {
+            dek: "dek-acme",
+            table: "notice_outbox",
+            column: "body",
+            row_key: vec![json!(9_007_199_254_740_992_i64)],
+            plaintext: "at plus 2^53",
+        },
+        ValueIn {
+            dek: "dek-acme",
+            table: "notice_outbox",
+            column: "body",
+            row_key: vec![json!(-9_007_199_254_740_992_i64)],
+            plaintext: "at minus 2^53",
+        },
     ]
 }
 
@@ -388,50 +466,10 @@ fn build() -> Value {
         let record: DecisionRecord = serde_json::from_value(record_json.clone()).unwrap();
         let plaintext = canonical(&serde_json::to_value(&record).unwrap());
 
-        // The header, from the ADR's table.
-        let tag_key = spec_tag_key(&material(&seed(i.seed_of)), i.tenant, i.ix);
-        let r = &record_json;
-        let mut header = Map::new();
-        for clear in [
-            "id", "at", "kind", "decision", "reason", "chain_id", "leases", "tenant",
-        ] {
-            if let Some(v) = r.get(clear) {
-                header.insert(clear.into(), v.clone());
-            }
-        }
-        header.insert("dek".into(), json!(d.dek_id));
-        header.insert("ix".into(), json!(i.ix));
-        header.insert("sealed".into(), json!("attenuo-sealed-record-v1"));
-        let s = |name: &str| r[name].as_str().unwrap().to_owned();
-        header.insert(
-            "subject".into(),
-            json!(spec_tag(&tag_key, "subject", &s("originating_subject"))),
-        );
-        header.insert(
-            "server".into(),
-            json!(spec_tag(&tag_key, "server", &s("server"))),
-        );
-        header.insert("tool".into(), json!(spec_tag(&tag_key, "tool", &s("tool"))));
-        let agents: Vec<String> = r["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| spec_tag(&tag_key, "agents", a.as_str().unwrap()))
-            .collect();
-        header.insert("agents".into(), json!(agents));
-        let aad = canonical(&json!([
-            "attenuo-seal-record-v1",
-            Value::Object(header.clone())
-        ]));
-        let okm_aead = spec_hkdf(
-            &material(&seed(d.seed_of)),
-            &canonical(&json!(["attenuo-dek-aead-v1", d.tenant, d.dek_id])),
-        );
-        let ct = spec_seal(&okm_aead, nonce, &aad, plaintext.as_bytes());
-        let mut envelope = header.clone();
-        envelope.insert("nonce".into(), json!(URL_SAFE_NO_PAD.encode(nonce)));
-        envelope.insert("ct".into(), json!(URL_SAFE_NO_PAD.encode(&ct)));
-        let envelope = canonical(&Value::Object(envelope));
+        // The header, from the ADR's table, and the envelope around it.
+        let header = spec_header(d, i, &record_json);
+        let aad = spec_record_aad(&header);
+        let envelope = spec_record_envelope(d, &header, nonce, plaintext.as_bytes());
 
         // The module agrees.
         let module = module_dek(d, vec![nonce]);
@@ -527,7 +565,13 @@ fn build() -> Value {
     let value_acme = out_values[0]["envelope"].as_str().unwrap().to_owned();
     let value_empty = out_values[2]["envelope"].as_str().unwrap().to_owned();
     let must_not_parse = must_not_parse(&record_acme, &record_default, &value_acme, &value_empty);
-    let must_not_open = must_not_open(&record_acme, &record_default, &value_acme, &deks);
+    let must_not_open = must_not_open(
+        &record_acme,
+        &record_default,
+        &out_records[1]["record"],
+        &value_acme,
+        &deks,
+    );
 
     json!({
         "format": "attenuo-seal-vectors-v1",
@@ -782,6 +826,60 @@ fn must_not_parse(record: &str, record_default: &str, value: &str, value_empty: 
             "Malformed",
         ),
         (
+            "an escaped lone surrogate",
+            "record",
+            record.replacen("\"policy_allow\"", "\"\\ud800\"", 1),
+            "Malformed",
+        ),
+        (
+            "a byte order mark",
+            "record",
+            format!("\u{feff}{record}"),
+            "Malformed",
+        ),
+        (
+            "trailing bytes",
+            "record",
+            format!("{record}{{}}"),
+            "Malformed",
+        ),
+        (
+            "tenant with the reserved prefix",
+            "record",
+            edited(record, set("tenant", json!("attenuo-acme"))),
+            "Malformed",
+        ),
+        (
+            "tenant of 41 characters",
+            "record",
+            edited(record, set("tenant", json!("a".repeat(41)))),
+            "Malformed",
+        ),
+        (
+            "tenant starting with a digit",
+            "record",
+            edited(record, set("tenant", json!("1acme"))),
+            "Malformed",
+        ),
+        (
+            "a key id of 65 characters",
+            "record",
+            edited(record, set("dek", json!("a".repeat(65)))),
+            "Malformed",
+        ),
+        (
+            "an agent that is not a string",
+            "record",
+            edited(record, set("agents", json!([1]))),
+            "Malformed",
+        ),
+        (
+            "a lease that is not a string",
+            "record",
+            edited(record, set("leases", json!([1]))),
+            "Malformed",
+        ),
+        (
             "value: an extra member",
             "value",
             edited(value, set("x", json!(1))),
@@ -817,7 +915,13 @@ fn must_not_parse(record: &str, record_default: &str, value: &str, value_empty: 
     Value::Array(out)
 }
 
-fn must_not_open(record: &str, record_default: &str, value: &str, deks: &[Value]) -> Value {
+fn must_not_open(
+    record: &str,
+    record_default: &str,
+    record_json: &Value,
+    value: &str,
+    deks: &[Value],
+) -> Value {
     let commitment_of = |name: &str| {
         deks.iter().find(|d| d["name"] == name).unwrap()["commitment"]
             .as_str()
@@ -1069,6 +1173,125 @@ fn must_not_open(record: &str, record_default: &str, value: &str, deks: &[Value]
         commitment: Some(commitment_of("dek-acme-other")),
         want: "CommitmentMismatch",
     });
+    for (name, commitment) in [
+        ("a commitment not in hex", "z".repeat(64)),
+        (
+            "a commitment in uppercase hex",
+            commitment_of("dek-acme").to_uppercase(),
+        ),
+    ] {
+        cases.push(Case {
+            name,
+            envelope: record.to_owned(),
+            dek: "dek-acme",
+            index: "ix-acme",
+            commitment: Some(commitment),
+            want: "Invalid",
+        });
+    }
+
+    // Ciphertexts made with the right keys whose header or plaintext lies: only a broken or
+    // hostile writer makes them, and opening must find it after AES-GCM succeeds.
+    let liar_d = dek_in("dek-acme");
+    let liar_i = index_in("ix-acme");
+    let honest = spec_header(liar_d, liar_i, record_json);
+    let plaintext = canonical(record_json);
+    let liar = |name: &str, header: &Map<String, Value>, plaintext: &[u8]| {
+        spec_record_envelope(
+            liar_d,
+            header,
+            self::nonce(&format!("attenuo seal vector liar {name}")),
+            plaintext,
+        )
+    };
+    let lying_headers: Vec<(&'static str, &'static str, Value)> = vec![
+        (
+            "header lies: id",
+            "id",
+            json!("5e4d3c2b-1a09-4f8e-9d7c-6b5a49382717"),
+        ),
+        ("header lies: at", "at", json!("2026-12-09T10:00:02Z")),
+        ("header lies: kind", "kind", json!("admin")),
+        ("header lies: decision", "decision", json!("deny")),
+        ("header lies: reason", "reason", json!("policy_deny")),
+        (
+            "header lies: chain_id",
+            "chain_id",
+            json!("7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e"),
+        ),
+        (
+            "header lies: leases",
+            "leases",
+            json!(["7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e"]),
+        ),
+    ];
+    for (name, member, value) in lying_headers {
+        let mut header = honest.clone();
+        assert_ne!(header.get(member), Some(&value), "{name}");
+        header.insert(member.into(), value);
+        cases.push(rec(
+            name,
+            liar(name, &header, plaintext.as_bytes()),
+            "dek-acme",
+            "ix-acme",
+            "HeaderMismatch",
+        ));
+    }
+    let with = |edit: &dyn Fn(&mut Map<String, Value>)| {
+        let mut r = record_json.as_object().unwrap().clone();
+        edit(&mut r);
+        canonical(&Value::Object(r)).into_bytes()
+    };
+    let not_utf8 = {
+        let text = plaintext.replacen("\"files\"", "\"fi\u{ff}les\"", 1);
+        assert_ne!(text, plaintext);
+        let mut bytes = text.into_bytes();
+        let at = bytes.windows(2).position(|w| w == [0xc3, 0xbf]).unwrap();
+        bytes.splice(at..at + 2, [0xff]);
+        bytes
+    };
+    let bad_plaintexts: Vec<(&'static str, Vec<u8>)> = vec![
+        ("plaintext not UTF-8", not_utf8),
+        ("plaintext not JSON", b"not json".to_vec()),
+        ("plaintext not an object", b"[]".to_vec()),
+        (
+            "plaintext lacking originating_subject",
+            with(&|r| {
+                r.remove("originating_subject");
+            }),
+        ),
+        (
+            "plaintext with a member unknown to a record",
+            with(&|r| {
+                r.insert("extra".into(), json!(1));
+            }),
+        ),
+        ("plaintext not canonical", {
+            let mut b = plaintext.clone().into_bytes();
+            b.insert(1, b' ');
+            b
+        }),
+        (
+            "plaintext with a member repeated",
+            plaintext.replacen("{", "{\"agents\":[],", 1).into_bytes(),
+        ),
+        (
+            "plaintext with an escaped lone surrogate",
+            plaintext
+                .replacen("\"policy_allow\"", "\"\\ud800\"", 1)
+                .into_bytes(),
+        ),
+    ];
+    for (name, bytes) in bad_plaintexts {
+        assert_ne!(bytes, plaintext.as_bytes(), "{name}");
+        cases.push(rec(
+            name,
+            liar(name, &honest, &bytes),
+            "dek-acme",
+            "ix-acme",
+            "BadPlaintext",
+        ));
+    }
 
     let mut out = Vec::new();
     for c in cases {
@@ -1179,6 +1402,20 @@ fn must_not_open(record: &str, record_default: &str, value: &str, deks: &[Value]
                 "arguments",
                 json!([-9_007_199_254_740_993_i64]),
             ),
+            "Invalid",
+        ),
+        (
+            "value: a bad table name",
+            value.to_owned(),
+            "dek-acme",
+            cell("acme", "Approvals", "arguments", base_row.clone()),
+            "Invalid",
+        ),
+        (
+            "value: a bad column name",
+            value.to_owned(),
+            "dek-acme",
+            cell("acme", "approvals", "arguments-x", base_row.clone()),
             "Invalid",
         ),
         (
@@ -1334,13 +1571,13 @@ fn the_stored_vectors_open_or_fail_as_written() {
         assert_eq!(&plaintext[..], v["plaintext"].as_str().unwrap().as_bytes());
     }
     let bad_parse = file["must_not_parse"].as_array().unwrap();
-    assert!(bad_parse.len() >= 30);
+    assert!(bad_parse.len() >= 39);
     for c in bad_parse {
         let got = parse_error(c["kind"].as_str().unwrap(), c["text"].as_str().unwrap());
         assert_eq!(got, c["error"].as_str().unwrap(), "{}", c["name"]);
     }
     let bad_open = file["must_not_open"].as_array().unwrap();
-    assert!(bad_open.len() >= 39);
+    assert!(bad_open.len() >= 58);
     for c in bad_open {
         let s = |k: &str| c[k].as_str().unwrap();
         let got = if s("kind") == "record" {

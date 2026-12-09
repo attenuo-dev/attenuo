@@ -38,11 +38,11 @@ EXPECTED_COUNTS = {
     "deks": 5,
     "indexes": 5,
     "records": 2,
-    "values": 3,
-    "must_not_parse": 30,
-    "must_not_open": 39,
+    "values": 5,
+    "must_not_parse": 39,
+    "must_not_open": 58,
 }
-EXPECTED_CHECKS = 178
+EXPECTED_CHECKS = 216
 
 RECORD_VERSION = "attenuo-sealed-record-v1"
 VALUE_VERSION = "attenuo-sealed-value-v1"
@@ -167,8 +167,23 @@ def is_tag(text: str) -> bool:
     return re.fullmatch(r"t1:[0-9a-f]{32}", text) is not None
 
 
+def has_lone_surrogate(value) -> bool:
+    """A string, or a member name, holding an escaped half of a surrogate pair alone."""
+    if isinstance(value, str):
+        return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+    if isinstance(value, list):
+        return any(has_lone_surrogate(v) for v in value)
+    if isinstance(value, dict):
+        return any(has_lone_surrogate(k) or has_lone_surrogate(v) for k, v in value.items())
+    return False
+
+
 def load_json(text: str):
-    """JSON as serde_json reads it, noting repeated members (the later one wins there too)."""
+    """JSON as serde_json reads it, noting repeated members (the later one wins there too).
+
+    serde_json refuses an escaped lone surrogate (`\\ud800`) where Python's reader keeps it,
+    so it is refused here too.
+    """
     duplicate = False
 
     def pairs(items):
@@ -186,6 +201,8 @@ def load_json(text: str):
     try:
         value = json.loads(text, object_pairs_hook=pairs, parse_constant=refuse)
     except ValueError:
+        raise SealError("Malformed")
+    if has_lone_surrogate(value):
         raise SealError("Malformed")
     return value, duplicate
 
@@ -250,6 +267,45 @@ def parse(kind: str, text: str) -> dict:
 
 # --- Opening: the rules of OpenOnlyDek::open_record and open_value. ------------------------
 
+# The members of attenuo_core::DecisionRecord: those every record has, with their JSON types,
+# and the optional ones. A plaintext with another member, or without a required one, is not a
+# record (serde drops an unknown member, so the record no longer encodes to the same bytes).
+RECORD_REQUIRED = {
+    "id": str, "at": str, "kind": str, "decision": str, "reason": str,
+    "originating_subject": str, "agents": list, "chain_depth": int, "chain_digest": str,
+    "leases": list, "server": str, "tool": str, "arguments_digest": str,
+}
+RECORD_OPTIONAL_MEMBERS = {
+    "chain_id": str, "session_id": str, "policy_ids": list, "policy_source": str,
+    "dpop_bound": bool, "cert_bound": bool, "decision_id": str, "result": dict, "labels": dict,
+    "approval": dict, "budget": dict, "usage": dict, "search": dict, "id_jag_ceiling": dict,
+    "upstream_credential": str, "single_writer": dict, "tenant": str,
+}
+
+
+def record_of(plaintext: bytes) -> dict:
+    """The record in an opened plaintext: UTF-8, canonical JSON, a record's members."""
+    try:
+        text = plaintext.decode("utf-8")
+        record, duplicate = load_json(text)
+    except (UnicodeDecodeError, SealError):
+        raise SealError("BadPlaintext")
+    if duplicate or not isinstance(record, dict) or canonical(record) != text:
+        raise SealError("BadPlaintext")
+    known = RECORD_REQUIRED | RECORD_OPTIONAL_MEMBERS
+    if set(record) - set(known) or set(RECORD_REQUIRED) - set(record):
+        raise SealError("BadPlaintext")
+    for k, v in record.items():
+        if isinstance(v, bool) != (known[k] is bool) or not isinstance(v, known[k]):
+            raise SealError("BadPlaintext")
+    if record["chain_depth"] < 0:
+        raise SealError("BadPlaintext")
+    for k in ("agents", "leases", "policy_ids"):
+        if not all(isinstance(x, str) for x in record.get(k, [])):
+            raise SealError("BadPlaintext")
+    return record
+
+
 
 def header_of(env: dict) -> dict:
     return {k: v for k, v in env.items() if k not in ("nonce", "ct", "_nonce", "_ct")}
@@ -270,12 +326,10 @@ def open_record(env: dict, dek: Dek, index: Index) -> dict:
     header = header_of(env)
     aad = canonical(["attenuo-seal-record-v1", header])
     try:
-        plaintext = AESGCM(dek.okm_aead).decrypt(env["_nonce"], env["_ct"], aad.encode()).decode()
+        plaintext = AESGCM(dek.okm_aead).decrypt(env["_nonce"], env["_ct"], aad.encode())
     except InvalidTag:
         raise SealError("OpenFailed")
-    record, duplicate = load_json(plaintext)
-    if duplicate or not isinstance(record, dict) or canonical(record) != plaintext:
-        raise SealError("BadPlaintext")
+    record = record_of(plaintext)
     expected = {k: record[k] for k in ("id", "at", "kind", "decision", "reason", "chain_id", "leases", "tenant") if k in record}
     expected.update(
         dek=dek.dek_id,
