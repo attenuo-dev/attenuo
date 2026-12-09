@@ -2625,7 +2625,9 @@ fn a_backup_removes_stale_partial_files() {
         .map(|p| super::fence::resolve(p))
         .collect();
     assert_eq!(got, want);
-    assert!(stale.iter().all(|p| p.exists() != cfg!(target_os = "linux")));
+    assert!(stale
+        .iter()
+        .all(|p| p.exists() != cfg!(target_os = "linux")));
     assert!(kept.iter().all(|p| p.exists()));
 }
 
