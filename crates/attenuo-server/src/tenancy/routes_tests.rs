@@ -2210,6 +2210,9 @@ async fn every_file_a_build_reads_is_the_checked_one() {
 #[path = "proxy_tests.rs"]
 mod proxy_tests;
 
+#[path = "workers_tests.rs"]
+mod workers_tests;
+
 /// A tenant at its `max_live_leases` is refused alone: its next token is `429`
 /// `tenant_quota_exceeded`, with nothing written, and the refused exchange is a `deny`
 /// record of its chain (reason `tenant_quota_exceeded`) whose id the answer carries; `beta`

@@ -15,8 +15,8 @@
 //! - the live-run guard reads the tenant's own root leases and the first record of each of its
 //!   runs in its own chain (`tenant_audit_chain_id_idx`, migration 15);
 //! - the sink guards read the delivery rows of the tenant's chain (`checkpoint_deliveries.chain`);
-//! - `[[audit.export]]` cursors follow the default chain only, so no cursor holds a tenant's
-//!   prune back and none records a drop;
+//! - the tenant's own `[[audit.export]]` cursors (`tenant_export_cursors`, plan PR 12) hold
+//!   its prune back and record its drops, never the default chain's cursors;
 //! - the signer's hand-off is told of the tenant's head.
 //!
 //! The deletes run as the prune login when one is set, under the tenant's oldest anchor still
@@ -132,19 +132,27 @@ impl PruneTx for PgTenantTx<'_, '_> {
         live_run_seq(self.tx, self.tenant.as_str())
     }
 
-    /// No `[[audit.export]]` cursor follows a tenant's chain.
-    fn export_prune_bound(&mut self, _head: u64) -> Result<Option<(u64, String)>, AuditError> {
-        Ok(None)
+    /// The tenant's own `[[audit.export]]` sinks (plan PR 12), never the default chain's.
+    fn export_prune_bound(&mut self, head: u64) -> Result<Option<(u64, String)>, AuditError> {
+        self.flush()?;
+        super::tenant_export_cursor::prune_bound(self.tx, self.tenant, head)
     }
 
-    /// No cursor follows a tenant's chain, so no drop is recorded.
+    /// The tenant's own active sinks below the boundary move to it, counting a drop.
     fn record_prune_drops(
         &mut self,
-        _through: u64,
-        _through_hash: &str,
-        _now: OffsetDateTime,
+        through: u64,
+        through_hash: &str,
+        now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        Ok(())
+        self.flush()?;
+        super::tenant_export_cursor::record_prune_drops(
+            self.tx,
+            self.tenant,
+            through,
+            through_hash,
+            now,
+        )
     }
 
     /// An anchor that is not a version 2 anchor of this chain's tenant is refused before
@@ -234,6 +242,10 @@ impl PgTenantRetention<'_> {
                     s.delivered_through.unwrap_or(0)
                 };
                 limit(delivered, PruneGuard::SinkBehind.code(), &mut upper);
+            }
+            if let Some((b, _)) = super::tenant_export_cursor::prune_bound(tx, &self.tenant, head)?
+            {
+                limit(b, PruneGuard::ExportBehind.code(), &mut upper);
             }
             if let Some(l) = live {
                 limit(l.saturating_sub(1), PruneGuard::LiveRun.code(), &mut upper);

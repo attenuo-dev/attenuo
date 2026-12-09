@@ -103,6 +103,15 @@ macro_rules! pending_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of every table that got a `tenant` column in schema
+/// 17 (plan PR 12), so that the one list makes both [`NOTIFY_TENANT_TABLES`] and the
+/// row-level security statements of migration 17.
+macro_rules! notify_tenant_tables {
+    ($then:ident) => {
+        $then!("notice_outbox", "tenant_export_cursors")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -134,6 +143,7 @@ mod replication;
 mod retention;
 mod signer;
 mod tenant_chain;
+mod tenant_export_cursor;
 mod tenant_retention;
 mod tls;
 mod trust;
@@ -760,13 +770,24 @@ const LEASE_AND_CHAIN_TABLES: [&str; LEASE_TENANT_TABLES.len() + CHAIN_TENANT_TA
 /// The tenant tables of schema 14: the lease-store tables and the tenants' chains.
 pub(crate) const TENANT_TABLES_14: &[&str] = &LEASE_AND_CHAIN_TABLES;
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_14.len() + PENDING_TENANT_TABLES.len()] =
+const TABLES_15: [&str; TENANT_TABLES_14.len() + PENDING_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_14, PENDING_TENANT_TABLES);
+
+/// The tenant tables of schemas 15 and 16: those of schema 14 and the pending records.
+pub(crate) const TENANT_TABLES_15: &[&str] = &TABLES_15;
+
+/// The tables that got a `tenant` column in schema 17: the notices and the tenants' export
+/// cursors.
+pub(crate) const NOTIFY_TENANT_TABLES: &[&str] = notify_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_15.len() + NOTIFY_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_15, NOTIFY_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
-/// tenants' audit chains from schema 14, the pending records from schema 15). The start-up
-/// check refuses a schema where one of them differs.
+/// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
+/// the tenants' export cursors from schema 17). The start-up check refuses a schema where one
+/// of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
 /// The transaction setting that names the tenant whose rows a transaction may reach.
@@ -1130,13 +1151,17 @@ impl Writer for PostgresLeaseStore {
 /// on every path. With a pool of one connection no room is kept.
 ///
 /// Background work on tenant chains ([`BackgroundJob`]: the checkpoint signer with the drain,
-/// the record of a delivery) does not take the tenant's places: each kind has one connection
+/// the record of a delivery, a tenant's notices, a tenant's export) does not take the tenant's places: each kind has one connection
 /// of its own, for every tenant in turn, and waits for it up to the checkout timeout. The
 /// tenants and the jobs together never hold more than the pool less one connection
 /// ([`TenantConns::outside_default`]), so the default tenant and the platform always keep at
 /// least one, also while every kind of job runs during a flood. With a pool of 16 or more,
 /// one connection beyond the tenants' total is always left to the jobs; with a smaller pool a
-/// job may wait for a tenant's connection to come back.
+/// job may wait for a tenant's connection to come back, and the reverse: on a pool of 4 the
+/// tenants and the jobs together hold at most 3, so while three kinds of job hold their
+/// connection every tenant's call waits and may be refused `CONNECTIONS_FULL`. One connection
+/// per kind serves every tenant: a tenant's notices and export wait their turn behind the
+/// other tenants' (the server's notifiers read and settle again a call refused so).
 #[derive(Debug)]
 pub(crate) struct TenantConns {
     /// The bound of one tenant.
@@ -1414,14 +1439,16 @@ impl PostgresLeaseStore {
         config: &PostgresConfig,
         step: Duration,
     ) -> Result<SchemaVersion, AuditError> {
-        let connector = Connector::new(config)?;
+        let step = step.max(Duration::from_secs(1));
+        // The connection's own `statement_timeout` is the step's bound too: each step sets
+        // its bounds in its transaction, but the `BEGIN` and the `SET LOCAL` that set them run
+        // under the session's, which is for the server's short statements and may be shorter
+        // than they take on a busy server.
+        let mut session = config.clone();
+        session.statement_timeout = step;
+        let connector = Connector::new(&session)?;
         let mut conn = connector.connect()?;
-        migrations::migrate(
-            &mut conn,
-            &config.schema,
-            step.max(Duration::from_secs(1)),
-            config.lock_timeout,
-        )
+        migrations::migrate(&mut conn, &config.schema, step, config.lock_timeout)
     }
 
     /// Tests: [`migrate`](Self::migrate), stopping at schema `version`, to check a later step
@@ -1442,7 +1469,10 @@ impl PostgresLeaseStore {
                 "schema version {version} is past this build's {POSTGRES_SCHEMA_VERSION}"
             )));
         }
-        let connector = Connector::new(config)?;
+        // As `migrate_with_step_timeout`: the session's own bound is the step's.
+        let mut session = config.clone();
+        session.statement_timeout = MIGRATION_STEP_TIMEOUT;
+        let connector = Connector::new(&session)?;
         let mut conn = connector.connect()?;
         migrations::migrate_to(
             &mut conn,

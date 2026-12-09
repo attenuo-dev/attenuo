@@ -177,6 +177,8 @@ impl TenantDir {
     /// Read the file at `canonical` (a path [`file`](Self::file) returned, or the
     /// `tenant.toml`), without following a symbolic link at its last component, at most
     /// [`MAX_FILE_BYTES`]: its bytes, and the owner and mode of the open handle they came from.
+    /// A file with more than one name (a hard link, which may be a file outside the tenant's
+    /// directory) is refused, as the open handle shows it.
     ///
     /// The bytes are read into room for the whole file, sized from the open handle, so the
     /// buffer is never grown and no copy of its first bytes is left behind in freed memory; it
@@ -194,6 +196,20 @@ impl TenantDir {
             .map_err(|e| format!("cannot be read: {e}"))?;
         if !meta.is_file() {
             return Err("is not a regular file".into());
+        }
+        // A hard link names a file that may be outside the tenant's directory (a secret of
+        // the platform's, or another tenant's), which no path check can see: refused, on the
+        // open handle.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.nlink() > 1 {
+                return Err(
+                    "has more than one name (a hard link), which is refused: a tenant's file \
+                     must be its own"
+                        .into(),
+                );
+            }
         }
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
@@ -392,6 +408,31 @@ mod tests {
         // A missing file is refused.
         let e = t.file("f", Path::new("missing.cedar")).unwrap_err();
         assert!(e.contains("cannot be resolved"), "{e}");
+    }
+
+    /// A hard link passes every path check (it is a file of its own name, inside the tenant's
+    /// directory) but may be the platform's or another tenant's file: the read refuses it,
+    /// whichever of its names is read, and reads it again once it has one name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_hard_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = tenant(tmp.path(), "acme");
+        let platform = tmp.path().join("platform.secret");
+        std::fs::write(&platform, format!("platform-{}", "k".repeat(30))).unwrap();
+        std::fs::hard_link(&platform, t.root().join("notify.secret")).unwrap();
+        let got = t
+            .file("[approvals.notify] secret_path", Path::new("notify.secret"))
+            .unwrap();
+        let e = t.read(&got).unwrap_err();
+        assert!(e.contains("hard link"), "{e}");
+        // Within the directory too: two names for one file.
+        std::fs::write(t.root().join("a.cedar"), "").unwrap();
+        std::fs::hard_link(t.root().join("a.cedar"), t.root().join("b.cedar")).unwrap();
+        let a = t.file("f", Path::new("a.cedar")).unwrap();
+        assert!(t.read(&a).unwrap_err().contains("hard link"));
+        std::fs::remove_file(t.root().join("b.cedar")).unwrap();
+        assert!(t.read(&a).is_ok());
     }
 
     #[cfg(unix)]

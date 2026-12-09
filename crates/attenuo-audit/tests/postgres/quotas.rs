@@ -199,8 +199,12 @@ fn migration_16_builds_the_quota_indexes_and_rewrites_nothing() {
             .collect()
     };
     let before = filenodes();
+    // Up to the latest version: migration 17 rewrites none of these tables either.
     let done = PostgresLeaseStore::migrate(&config).unwrap();
-    assert_eq!((done.version, done.migrated_from), (16, Some(15)));
+    assert_eq!(
+        (done.version, done.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(15))
+    );
     assert_eq!(filenodes(), before, "migration 16 rewrote a table");
     assert_eq!(
         int(&format!(
@@ -489,7 +493,10 @@ fn a_migration_step_is_bounded_by_its_own_timeouts_not_the_sessions() {
     let mut tight = config.clone();
     tight.statement_timeout = std::time::Duration::from_millis(1);
     let done = PostgresLeaseStore::migrate(&tight).unwrap();
-    assert_eq!((done.version, done.migrated_from), (16, Some(15)));
+    assert_eq!(
+        (done.version, done.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(15))
+    );
     schema
         .admin
         .execute_batch(&format!("DROP SCHEMA {s} CASCADE"))

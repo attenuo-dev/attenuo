@@ -367,6 +367,7 @@ Risks:
 - N rollback references to read at takeover.
 - Tenant files that name internal URLs or files outside their directory (A10). Mitigated by `egress_allow` and the path rule of section 2.
 - A larger code surface in `require_admin` and the console, where a mistake is a privilege escalation. Each lands with its own security review.
+- A tenant name used again. Rows are kept by tenant name, not by an id of each time a tenant was added: a tenant removed and later added again under the same name takes over the notices left open in the outbox and the export cursors of its sinks, and sends them to its own receivers. The rule for operators: never give a removed tenant's name to another party; before adding a name again, let the old tenant's notices and records be delivered while it is still served. A guard (refuse a name whose rows remain without an explicit flag) is owed; a full id per incarnation is not planned.
 
 ### Consequences
 

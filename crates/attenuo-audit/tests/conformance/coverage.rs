@@ -26,6 +26,7 @@ const TRAITS: &[(&str, &[&str])] = &[
             "StoreRetention",
             "LeaseTree",
             "NoticeOutbox",
+            "NoticeOutboxIn",
             "NodeMarker",
         ],
     ),

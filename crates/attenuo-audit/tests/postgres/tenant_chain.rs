@@ -1041,7 +1041,7 @@ fn two_tenants_flooding_beside_every_job_leave_the_default_tenant_a_connection()
     };
     // (pool, whether the jobs run, the job connections that fit, the tenants' calls that get a
     // connection). Without jobs, the tenants together hold at most their total (14 of 16).
-    for (pool, run_jobs, jobs, tenants) in [(4, true, 2, 1), (16, true, 2, 13), (16, false, 0, 14)]
+    for (pool, run_jobs, jobs, tenants) in [(4, true, 3, 0), (16, true, 4, 11), (16, false, 0, 14)]
     {
         let mut config = schema.config.clone();
         config.pool_size = pool;

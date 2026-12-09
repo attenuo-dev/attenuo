@@ -156,7 +156,7 @@ pub use sqlite::{CommitFault, WalRound, WalTimings};
 pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use store::{
     ApprovalStore, ApprovalStoreIn, LeaseRegistry, LeaseRegistryIn, LeaseStore, LeaseTree,
-    LeaseTreeIn, NodeMarker, NoticeOutbox, RunLimits, RunLimitsIn, RunState, RunStateIn,
-    ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
+    LeaseTreeIn, NodeMarker, NoticeOutbox, NoticeOutboxIn, RunLimits, RunLimitsIn, RunState,
+    RunStateIn, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
 pub use window::{window_prunable, WindowPrune};

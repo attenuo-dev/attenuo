@@ -195,10 +195,12 @@ client_id = "approver"
 [approvals.notify]
 url = "https://notify.example/hook"
 headers = { X-Team = "ops" }
+secret_path = "notify.secret"
 
 [leases.notify]
 url = "https://notify.example/revoked"
 headers = { X-Team = "ops" }
+secret_path = "notify.secret"
 
 [[upstreams]]
 name = "github"

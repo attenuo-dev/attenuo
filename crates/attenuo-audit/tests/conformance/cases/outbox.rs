@@ -4,6 +4,7 @@
 //! and an open one never.
 
 use attenuo_audit::{NewNotice, NoticeOutbox};
+use attenuo_core::TenantId;
 use time::Duration;
 
 use crate::common::t0;
@@ -184,4 +185,112 @@ pub fn prune_by_age_per_namespace(f: &dyn Factory) {
         .outbox_insert(notice("a-old", "approval.pending"), later)
         .unwrap()
         .is_some());
+}
+
+/// Each tenant's notices are its own (plan PR 12): the notifier of one tenant reads, counts,
+/// settles, retries and prunes its own notices only, never another tenant's or the default
+/// tenant's (the platform's), though the ids are one sequence for the whole store. Run on
+/// Postgres as the test login (a superuser, which row-level security does not hold), so a
+/// statement that forgot its tenant shows here.
+pub fn two_tenants_keep_their_notices(f: &dyn Factory) {
+    let db = f.open();
+    let raw = db
+        .raw_outbox
+        .as_deref()
+        .expect("a case that uses the outbox needs Cap::Outbox");
+    let name = f.name();
+    let a = TenantId::parse("notify-a").unwrap();
+    let b = TenantId::parse("notify-b").unwrap();
+    let d = TenantId::default_tenant();
+    let mut rows = Vec::new();
+    for (t, e) in [
+        (&a, "a-1"),
+        (&b, "b-1"),
+        (&d, "d-1"),
+        (&a, "a-2"),
+        (&b, "b-2"),
+    ] {
+        rows.push(
+            raw.outbox_insert(t, notice(e, "approval.pending"), t0())
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let open = |t: &TenantId| -> Vec<String> {
+        raw.outbox_open_between_of(t, "approval.", 0, i64::MAX, 100)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.event_id)
+            .collect()
+    };
+    assert_eq!(open(&a), ["a-1", "a-2"], "{name}");
+    assert_eq!(open(&b), ["b-1", "b-2"], "{name}");
+    assert_eq!(open(&d), ["d-1"], "{name}");
+    assert_eq!(
+        raw.outbox_open_count_of(&a, "approval.").unwrap(),
+        2,
+        "{name}"
+    );
+    assert_eq!(
+        raw.outbox_open_count_of(&d, "approval.").unwrap(),
+        1,
+        "{name}"
+    );
+    assert_eq!(
+        raw.outbox_last_open_id_of(&a, "approval.").unwrap(),
+        Some(rows[3]),
+        "{name}"
+    );
+    assert_eq!(
+        raw.outbox_last_open_id_of(&d, "approval.").unwrap(),
+        Some(rows[2]),
+        "{name}"
+    );
+    // A's handle on B's and the default tenant's notices: nothing is settled or retried.
+    let (b1, d1) = (rows[1], rows[2]);
+    for theirs in [b1, d1] {
+        assert!(!raw.outbox_delivered(&a, theirs, t0()).unwrap(), "{name}");
+        assert!(!raw.outbox_given_up(&a, theirs, 3, t0()).unwrap(), "{name}");
+        raw.outbox_retry(&a, theirs, 7, t0() + Duration::seconds(5))
+            .unwrap();
+    }
+    let first = |t: &TenantId| {
+        raw.outbox_open_between_of(t, "approval.", 0, i64::MAX, 1)
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(first(&b).attempts, 0, "{name}");
+    assert_eq!(first(&d).attempts, 0, "{name}");
+    assert_eq!(open(&b), ["b-1", "b-2"], "{name}");
+    assert_eq!(open(&d), ["d-1"], "{name}");
+    // B's settled notice is B's to prune: A's prune leaves it.
+    assert!(raw.outbox_delivered(&b, b1, t0()).unwrap(), "{name}");
+    assert!(raw.outbox_delivered(&d, d1, t0()).unwrap(), "{name}");
+    let later = t0() + Duration::hours(1);
+    assert_eq!(
+        raw.outbox_prune_of(&a, "approval.", later).unwrap(),
+        0,
+        "{name}"
+    );
+    assert_eq!(
+        raw.outbox_prune_of(&b, "approval.", later).unwrap(),
+        1,
+        "{name}"
+    );
+    assert_eq!(
+        raw.outbox_prune_of(&d, "approval.", later).unwrap(),
+        1,
+        "{name}"
+    );
+    assert_eq!(open(&a), ["a-1", "a-2"], "{name}");
+    // The scoped handle is the tenant's: the default handle sees the platform's only.
+    assert_eq!(
+        ids(db.in_tenant("notify-a").outbox(), "approval."),
+        ["a-1", "a-2"],
+        "{name}"
+    );
+    assert!(
+        ids(db.in_default().outbox(), "approval.").is_empty(),
+        "{name}"
+    );
 }

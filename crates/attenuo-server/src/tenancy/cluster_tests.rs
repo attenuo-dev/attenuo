@@ -11,7 +11,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::{Fence, LeaderConfig, PasswordSource, PostgresConfig, PostgresLeaseStore};
+use attenuo_audit::{
+    Fence, LeaderConfig, NoticeOutbox as _, PasswordSource, PostgresConfig, PostgresLeaseStore,
+};
 use serde_json::{json, Value};
 
 use crate::cluster::Role;
@@ -137,7 +139,7 @@ impl Db {
         with.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(self.tenants()),
-            egress_allow: vec!["10.0.0.0/8".into()],
+            egress_allow: [vec!["10.0.0.0/8".into()], keys.egress_allow.clone()].concat(),
             max_live_leases: Some(1000),
             ..keys
         });
@@ -938,4 +940,141 @@ async fn a_unit_on_postgres_keeps_the_tenants_lease_quota() {
         ),
         "{refused:?}"
     );
+}
+
+/// On Postgres, the node that takes over delivers the notices left open, each by its own
+/// tenant's notifier and to its receiver only (`acme`'s never at `beta`'s, the default tenant's
+/// at neither), through the connections of the notify work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_receiver() {
+    use std::sync::Mutex;
+    let Some(db) =
+        Db::new("a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_receiver")
+            .await
+    else {
+        return;
+    };
+    // One receiver per tenant, keeping the event ids it takes.
+    let mut hooks = std::collections::BTreeMap::new();
+    for name in ["acme", "beta"] {
+        let got: Arc<Mutex<Vec<String>>> = Arc::default();
+        let keep = Arc::clone(&got);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |h: axum::http::HeaderMap| {
+            let keep = Arc::clone(&keep);
+            async move {
+                let id = h
+                    .get(crate::notify::EVENT_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                keep.lock().unwrap().push(id);
+                axum::http::StatusCode::OK
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = db.tenants().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("approvals.secret");
+        std::fs::write(
+            &secret,
+            format!("{name}-approvals-signing-{}", "q".repeat(24)),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        db.write_tenant(
+            name,
+            &format!(
+                "[approvals.notify]\nurl = \"{url}\"\nsecret_path = \"approvals.secret\"\n\
+                 initial_backoff_ms = 20\nmax_backoff_seconds = 1\n"
+            ),
+        );
+        hooks.insert(name, got);
+    }
+    let loopback = || TenancySection {
+        egress_allow: vec!["127.0.0.1/32".into()],
+        vault: Some(TenancyVaultSection {
+            key_prefix: "tenant-".into(),
+            ..TenancyVaultSection::default()
+        }),
+        ..TenancySection::default()
+    };
+    let a = db.node_in("a", loopback()).await;
+    let b = db.node_in("b", loopback()).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    // Rows left open by the leader (stored, never queued), `acme`'s first.
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(|s| {
+                    for (tenant, event) in [
+                        ("acme", "acme-open-1"),
+                        ("beta", "beta-open-1"),
+                        ("default", "default-open-1"),
+                        ("acme", "acme-open-2"),
+                    ] {
+                        let id = attenuo_core::TenantId::parse(tenant)
+                            .unwrap_or_else(|_| attenuo_core::TenantId::default_tenant());
+                        let store = s.stores_of(id).leases;
+                        store
+                            .outbox_insert(
+                                attenuo_audit::NewNotice {
+                                    event_id: event,
+                                    kind: "approval.pending",
+                                    approval_id: event,
+                                    body: b"{}",
+                                },
+                                s.now(),
+                            )
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .await;
+        },
+    )
+    .await;
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hooks["acme"].lock().unwrap().len() < 2 || hooks["beta"].lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "timed out: {hooks:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *hooks["acme"].lock().unwrap(),
+        ["acme-open-1", "acme-open-2"]
+    );
+    assert_eq!(*hooks["beta"].lock().unwrap(), ["beta-open-1"]);
+    // The default tenant's row is the platform's, which has no notifier here: still open.
+    let state = Arc::clone(b.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let open = crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(|s| {
+                    s.tenants()
+                        .default_tenant()
+                        .stores
+                        .leases
+                        .outbox_open_count_of("approval.")
+                        .unwrap()
+                })
+                .await
+        },
+    )
+    .await;
+    assert_eq!(open, 1);
 }

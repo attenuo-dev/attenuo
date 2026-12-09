@@ -1391,6 +1391,17 @@ pub async fn run(
             }),
         ));
     }
+    if state.tenancy().is_some() {
+        // A tenant's notifier that could not start is tried again now and then.
+        let ticks = tenancy::workers::retry_held_ticks(state.clone(), stopped());
+        tasks.push((
+            "tenant notifier retry",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
     if state.retention.prune == config::PruneMode::Auto {
         let ticks = auto_prune::auto_prune_ticks(state.clone(), stopped());
         tasks.push((
@@ -1519,6 +1530,15 @@ pub async fn run(
                 }
             }));
         }
+    }
+    // The notifiers and export sinks of the tenants other than the default, by the same
+    // deadline.
+    // A reconcile still running (a reload's, in a request the drain gave up on) starts
+    // nothing from here on.
+    for workers in state.tenants().close_workers() {
+        stopping.push(tokio::task::spawn_blocking(move || {
+            workers.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+        }));
     }
     for task in stopping {
         let _ = task.await;

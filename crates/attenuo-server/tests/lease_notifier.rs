@@ -621,7 +621,7 @@ async fn a_failing_receiver_is_retried_then_given_up_after_max_attempts() {
     assert_eq!(
         h.state
             .unscoped_leases()
-            .outbox_open_count_of("lease.")
+            .outbox_open_count_of(&attenuo_core::TenantId::default_tenant(), "lease.")
             .unwrap(),
         0
     );
@@ -1044,6 +1044,7 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
         h.state
             .unscoped_leases()
             .outbox_insert(
+                &attenuo_core::TenantId::default_tenant(),
                 NewNotice {
                     event_id: &event_id,
                     kind: "approval.pending",
@@ -1068,14 +1069,14 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
     assert_eq!(
         h.state
             .unscoped_leases()
-            .outbox_open_count_of("lease.")
+            .outbox_open_count_of(&attenuo_core::TenantId::default_tenant(), "lease.")
             .unwrap(),
         3
     );
     assert_eq!(
         h.state
             .unscoped_leases()
-            .outbox_open_count_of("approval.")
+            .outbox_open_count_of(&attenuo_core::TenantId::default_tenant(), "approval.")
             .unwrap(),
         3
     );

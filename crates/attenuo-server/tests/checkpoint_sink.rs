@@ -266,6 +266,57 @@ async fn a_failing_sink_degrades_readyz_and_counts_drops_sr21() {
     );
 }
 
+/// ADR-0039 section 7: each tenant chain's lane of the sink has an HTTP client of its own.
+/// Rounds of checkpoints of the default chain and of two tenants, each round sent once the
+/// last arrived, so that connections kept open between rounds are used again, all reach the
+/// receiver, each chain's in order and named by its header.
+#[tokio::test]
+async fn webhook_lanes_each_reach_the_receiver_round_after_round() {
+    let (rx, rx_server) = receiver(0).await;
+    let mut cfg = fast(SinkSection::new(SinkKind::Webhook));
+    cfg.url = Some(rx_server.url("/hook"));
+    cfg.timeout_seconds = 60;
+    let sink = attenuo_server::sink::CheckpointSink::start(
+        &cfg,
+        None,
+        attenuo_server::metrics::Metrics::new(),
+    )
+    .unwrap();
+    let h = sink.handle();
+    let chains = [None, Some("acme"), Some("beta")];
+    for round in 1..=4u64 {
+        for tenant in chains {
+            h.push(&attenuo_audit::Checkpoint {
+                seq: round,
+                head_hash: format!("{round:064x}"),
+                at: "2026-10-23T00:00:00Z".into(),
+                kid: "k1".into(),
+                signature: "sig".into(),
+                tenant: tenant.map(Into::into),
+            });
+        }
+        let want = 3 * usize::try_from(round).unwrap();
+        wait_for(|| rx.got.lock().unwrap().len() == want).await;
+    }
+    let got = rx.got.lock().unwrap().clone();
+    for tenant in chains {
+        let seqs: Vec<u64> = got
+            .iter()
+            .filter(|(_, headers, _)| {
+                headers.get("x-attenuo-tenant").map(|v| v.to_str().unwrap()) == tenant
+            })
+            .map(|(_, _, body)| {
+                serde_json::from_slice::<ShippedCheckpoint>(body)
+                    .unwrap()
+                    .checkpoint
+                    .seq
+            })
+            .collect();
+        assert_eq!(seqs, [1, 2, 3, 4], "{tenant:?}");
+    }
+    sink.shutdown(std::time::Duration::from_secs(1));
+}
+
 #[tokio::test]
 async fn file_sink_appends_jsonl_that_cross_checks_the_export_sr21() {
     let dir = tempfile::tempdir().unwrap();

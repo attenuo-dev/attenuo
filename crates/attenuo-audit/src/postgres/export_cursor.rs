@@ -32,6 +32,8 @@ macro_rules! cursor_columns {
     };
 }
 
+pub(super) use cursor_columns;
+
 fn u64_col(row: &Row, i: usize) -> Result<u64, AuditError> {
     seq_of(get(row, i)?)
 }
@@ -40,7 +42,7 @@ fn opt_u64_col(row: &Row, i: usize) -> Result<Option<u64>, AuditError> {
     get::<Option<i64>>(row, i)?.map(seq_of).transpose()
 }
 
-fn cursor_of(row: &Row) -> Result<ExportCursor, AuditError> {
+pub(super) fn cursor_of(row: &Row) -> Result<ExportCursor, AuditError> {
     let last_drop = match (opt_u64_col(row, 7)?, opt_u64_col(row, 8)?, get(row, 9)?) {
         (Some(from), Some(through), Some(at)) => Some(ExportDrop { from, through, at }),
         _ => None,
@@ -132,7 +134,7 @@ fn head_of(tx: &mut Tx<'_>) -> Result<(u64, String), AuditError> {
     Ok((seq_of(get(&r, 0)?)?, get(&r, 1)?))
 }
 
-fn allowed_through(c: &ExportCursor, head: u64) -> u64 {
+pub(super) fn allowed_through(c: &ExportCursor, head: u64) -> u64 {
     match c.max_lag_records {
         Some(lag) => c.delivered_seq.max(head.saturating_sub(lag)),
         None => c.delivered_seq,
@@ -391,6 +393,6 @@ impl AuditExportCursors for PostgresAudit {
     }
 }
 
-fn no_row(name: &str) -> AuditError {
+pub(super) fn no_row(name: &str) -> AuditError {
     AuditError::Storage(format!("audit export sink `{name}` has no cursor row"))
 }

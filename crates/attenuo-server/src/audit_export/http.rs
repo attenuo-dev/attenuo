@@ -90,6 +90,9 @@ pub struct Transport {
     /// `Authorization`, marked sensitive.
     authorization: Option<HeaderValue>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
+    /// A tenant's sink: the egress rule its client was built under, and that each request's
+    /// URL is checked against first ([`crate::tenancy::egress::Egress::check_target`]).
+    egress: Option<crate::tenancy::egress::Egress>,
 }
 
 impl std::fmt::Debug for Transport {
@@ -127,6 +130,9 @@ pub struct TransportParts {
     pub identity_pem: Option<Zeroizing<Vec<u8>>>,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// A tenant's sink: `[tenancy] egress_allow`, with the server's own listeners refused
+    /// (`crate::tenancy::egress`). `None` for the platform's sinks.
+    pub egress: Option<crate::tenancy::egress::Egress>,
 }
 
 impl Transport {
@@ -151,6 +157,9 @@ impl Transport {
             .user_agent(concat!("attenuo/", env!("CARGO_PKG_VERSION")));
         for c in p.roots {
             b = b.add_root_certificate(c);
+        }
+        if let Some(e) = &p.egress {
+            b = e.apply(b);
         }
         if let Some(pem) = &p.identity_pem {
             let id = reqwest::Identity::from_pem(pem).map_err(|_| {
@@ -195,6 +204,7 @@ impl Transport {
             sink: p.sink,
             authorization,
             hmac_key: p.hmac_key,
+            egress: p.egress,
         })
     }
 
@@ -236,6 +246,13 @@ impl Transport {
     /// [`Failure`]: the request failed, or the answer was a redirect, not 2xx, too long, or
     /// for Splunk HEC an answer that is not JSON with an integer `code` of 0.
     pub async fn send(&self, batch: &Batch, unix_now: u64) -> Result<(), Failure> {
+        if let Some(e) = &self.egress {
+            let url = reqwest::Url::parse(&self.url)
+                .map_err(|_| Failure::Request("the url does not parse".into()))?;
+            e.check_target(&url).map_err(|why| {
+                Failure::Request(format!("refused by [tenancy] egress_allow: {why}"))
+            })?;
+        }
         let resp = self
             .client
             .post(&self.url)
@@ -342,6 +359,7 @@ mod tests {
             roots: Vec::new(),
             identity_pem: None,
             timeout: Duration::from_secs(1),
+            egress: None,
         })
         .unwrap();
         let batch = Batch {
@@ -385,6 +403,7 @@ mod tests {
             roots: Vec::new(),
             identity_pem: None,
             timeout: Duration::from_secs(1),
+            egress: None,
         })
         .unwrap();
         let batch = Batch {
@@ -400,5 +419,44 @@ mod tests {
         assert!(!format!("{h:?}").contains(&token));
         assert!(!format!("{t:?}").contains(&token));
         assert_eq!(h.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    /// A tenant's sink checks each request's URL against `[tenancy] egress_allow` before it
+    /// sends: a literal address outside every range is refused, and its listener is never
+    /// connected to, though the client could reach it.
+    #[tokio::test]
+    async fn a_tenant_sink_sends_nothing_where_egress_does_not_allow() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
+        let t = Transport::new(TransportParts {
+            sink: "siem".into(),
+            url: format!("http://{addr}/hook"),
+            host: addr.ip().to_string(),
+            format: ExportFormat::Webhook,
+            token: None,
+            hmac_key: None,
+            roots: Vec::new(),
+            identity_pem: None,
+            timeout: Duration::from_secs(5),
+            egress: Some(crate::tenancy::egress::Egress::new(allow)),
+        })
+        .unwrap();
+        let batch = Batch {
+            body: b"{\"seq\":1}\n".to_vec(),
+            first_seq: 1,
+            last_seq: 1,
+            records: 1,
+        };
+        match t.send(&batch, 1_700_000_000).await {
+            Err(Failure::Request(why)) => assert!(why.contains("egress_allow"), "{why}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        assert_eq!(
+            listener.accept().map(drop).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the listener was connected to"
+        );
     }
 }

@@ -1929,3 +1929,92 @@ async fn a_takeover_with_a_real_clash_on_disk_refuses_the_tenant() {
     let (status, body) = get(&app, "/t/beta/admin/whoami", &tenant_op("beta", "admin")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// Each admin route with a path parameter of its own answers for the tenant at its own path
+/// as on the platform's: its parameter is read beside the route's `{tenant}`, never a `500`.
+/// A seq that is not a number is `400` on both.
+#[tokio::test]
+async fn a_tenants_admin_routes_with_a_path_parameter_answer_as_the_platforms() {
+    let f = Fixture::new();
+    let (app, _state) = f.server();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let cases: [(&str, String, Option<Value>, StatusCode); 7] = [
+        (
+            "GET",
+            format!("/admin/leases/{unknown}"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            format!("/admin/leases/{unknown}/revoke"),
+            Some(json!({"reason": "test"})),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "GET",
+            format!("/admin/leases/{unknown}/tree"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "GET",
+            format!("/admin/audit/records/{unknown}"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "GET",
+            "/admin/audit/entries/not-a-seq".to_owned(),
+            None,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "GET",
+            format!("/admin/approvals/{unknown}"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            format!("/admin/approvals/{unknown}"),
+            Some(json!({"decision": "decline"})),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (method, path, body, want) in cases {
+        for (prefix, token) in [
+            ("/t/alpha", tenant_op("alpha", "admin")),
+            // The default tenant's, with the admin token.
+            ("", legacy()),
+        ] {
+            let at = format!("{prefix}{path}");
+            let (status, got) = send(&app, method, &at, Some(&token), body.clone()).await;
+            assert_eq!(status, want, "{method} {at}: {got}");
+            let code = if want == StatusCode::NOT_FOUND {
+                "not_found"
+            } else {
+                "invalid_request"
+            };
+            assert_eq!(got["code"], code, "{method} {at}: {got}");
+        }
+    }
+    // An entry of the tenant's own chain, by its seq.
+    let (status, got) = post(
+        &app,
+        "/t/alpha/admin/policies/reload",
+        &tenant_op("alpha", "admin"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let (status, got) = get(
+        &app,
+        "/t/alpha/admin/audit/entries/1",
+        &tenant_op("alpha", "admin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["entry"]["seq"], 1, "{got}");
+    assert_eq!(got["entry"]["record"]["tenant"], "alpha", "{got}");
+}

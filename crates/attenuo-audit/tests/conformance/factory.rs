@@ -17,8 +17,8 @@ use std::sync::Arc;
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune,
     LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
-    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
-    SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
+    NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore,
+    RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
     TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
@@ -211,8 +211,11 @@ pub struct Db {
     pub raw: Arc<dyn RawLeases>,
     /// The tenant's handle on [`Db::raw`].
     pub leases: Arc<dyn Leases>,
-    /// `Some` exactly when the factory has [`Cap::Outbox`].
+    /// `Some` exactly when the factory has [`Cap::Outbox`]: the tenant's handle on
+    /// [`Db::raw_outbox`], made as [`Db::leases`] is.
     pub outbox: Option<Arc<dyn NoticeOutbox>>,
+    /// The unscoped outbox, every tenant's notices: for the cases that set up two tenants.
+    pub raw_outbox: Option<Arc<dyn NoticeOutboxIn>>,
     /// The tenant's chain ([`TenantScoped`] over [`Db::raw_log`], as the server makes a
     /// tenant's log): for a tenant other than the default, that tenant's own chain.
     pub log: Arc<dyn AuditSink>,
@@ -248,7 +251,7 @@ pub struct Db {
 /// The parts a factory opens, before they are bound to a tenant.
 struct Parts {
     raw: Arc<dyn RawLeases>,
-    outbox: Option<Arc<dyn NoticeOutbox>>,
+    outbox: Option<Arc<dyn NoticeOutboxIn>>,
     log: Arc<dyn RawLog>,
     audit: Option<Arc<dyn AuditStore>>,
     marker: Option<Arc<dyn NodeMarker>>,
@@ -285,7 +288,7 @@ impl Parts {
 /// The unscoped parts of a [`Db`], which [`bound`] scopes to a tenant.
 struct Bound {
     raw: Arc<dyn RawLeases>,
-    outbox: Option<Arc<dyn NoticeOutbox>>,
+    outbox: Option<Arc<dyn NoticeOutboxIn>>,
     raw_log: Arc<dyn RawLog>,
     raw_audit: Option<Arc<dyn AuditStore>>,
     marker: Option<Arc<dyn NodeMarker>>,
@@ -306,6 +309,10 @@ fn bound(tenant: TenantId, b: Bound) -> Db {
         let scoped: Arc<dyn TenantAuditStore> = Arc::new(TenantScoped::new(tenant.clone(), a));
         scoped
     });
+    let outbox = b.outbox.clone().map(|o| {
+        let scoped: Arc<dyn NoticeOutbox> = Arc::new(TenantScoped::new(tenant.clone(), o));
+        scoped
+    });
     Db {
         leases: Arc::new(TenantScoped::new(tenant.clone(), b.raw.clone())),
         tree: b.has_tree.then(|| {
@@ -320,7 +327,8 @@ fn bound(tenant: TenantId, b: Bound) -> Db {
         recorded: scoped_recorded,
         tenant,
         raw: b.raw,
-        outbox: b.outbox,
+        outbox,
+        raw_outbox: b.outbox,
         log,
         audit,
         raw_log: b.raw_log,
@@ -357,7 +365,7 @@ impl Db {
             tenant,
             Bound {
                 raw: self.raw.clone(),
-                outbox: self.outbox.clone(),
+                outbox: self.raw_outbox.clone(),
                 raw_log: self.raw_log.clone(),
                 raw_audit: self.raw_audit.clone(),
                 marker: self.marker.clone(),

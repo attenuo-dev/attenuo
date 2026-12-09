@@ -130,7 +130,8 @@ CREATE TABLE audit_export_cursors (
     blind_key         BLOB NOT NULL CHECK (length(blind_key) = 32)
 );";
 
-const COLUMNS: &str = "name, delivered_seq, delivered_hash, last_sent_seq, inflight_through, \
+pub(super) const COLUMNS: &str =
+    "name, delivered_seq, delivered_hash, last_sent_seq, inflight_through, \
      pending_dropped, dropped_total, last_drop_from, last_drop_through, last_drop_at, \
      max_lag_records, active, delivered_at, created_at";
 
@@ -144,7 +145,7 @@ fn opt_u64_col(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<u64>> {
     Ok(v.map(|v| u64::try_from(v).unwrap_or(0)))
 }
 
-fn cursor_from_row(row: &Row<'_>) -> rusqlite::Result<ExportCursor> {
+pub(super) fn cursor_from_row(row: &Row<'_>) -> rusqlite::Result<ExportCursor> {
     let last_drop = match (opt_u64_col(row, 7)?, opt_u64_col(row, 8)?, row.get(9)?) {
         (Some(from), Some(through), Some(at)) => Some(ExportDrop { from, through, at }),
         _ => None,
@@ -200,7 +201,7 @@ fn floor_of(conn: &Connection) -> Result<(u64, Option<String>), AuditError> {
 
 /// How far a sink lets a prune go with the log's head at `head`: its cursor, or, with
 /// `max_lag_records`, `head - max_lag_records` when that is further.
-fn allowed_through(c: &ExportCursor, head: u64) -> u64 {
+pub(super) fn allowed_through(c: &ExportCursor, head: u64) -> u64 {
     match c.max_lag_records {
         Some(lag) => c.delivered_seq.max(head.saturating_sub(lag)),
         None => c.delivered_seq,
@@ -472,7 +473,7 @@ impl SqliteAudit {
     /// Fails closed: with relaxed commits on a file, a store whose file is not known, a WAL
     /// file that is missing (an open store in WAL mode always has one) or that cannot be
     /// opened or synced is an error, and the batch is not sent.
-    fn export_sync(&self) -> Result<(), AuditError> {
+    pub(super) fn export_sync(&self) -> Result<(), AuditError> {
         if self.inner.relaxed_sync.is_none() {
             return Ok(());
         }
@@ -521,6 +522,6 @@ impl SqliteAudit {
     }
 }
 
-fn no_row(name: &str) -> AuditError {
+pub(super) fn no_row(name: &str) -> AuditError {
     AuditError::Storage(format!("audit export sink `{name}` has no cursor row"))
 }

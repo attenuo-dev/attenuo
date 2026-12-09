@@ -107,7 +107,26 @@ const TABLES: &[(&str, &str)] = &[
         "lease_prune_runs",
         "INSERT INTO lease_prune_runs (tenant, top, deleting) VALUES ('{t}', '{k}', false)",
     ),
+    (
+        "notice_outbox",
+        "INSERT INTO notice_outbox (tenant, event_id, kind, approval_id, body, created_at) \
+         VALUES ('{t}', '{k}', 'approval.requested', 'a', decode('00', 'hex'), 0)",
+    ),
+    (
+        "tenant_export_cursors",
+        "INSERT INTO tenant_export_cursors (tenant, name, delivered_seq, created_at, \
+         blind_key) VALUES ('{t}', '{k}', 0, '2030-01-01T00:00:00Z', \
+         decode(repeat('00', 32), 'hex'))",
+    ),
 ];
+
+/// The tables the runtime role may not delete from (no grant): a delete there is refused
+/// whatever the tenant, so the checks of a delete do not fit them.
+const NO_DELETE: &[&str] = &["tenant_export_cursors"];
+
+/// The tables whose guard trigger refuses a row moved to another tenant before the policy is
+/// checked (a `BEFORE` trigger runs first): the move is refused, by the trigger.
+const TENANT_KEPT_BY_TRIGGER: &[&str] = &["tenant_export_cursors"];
 
 /// The tables of the tenants' audit chains (schema 14). Their triggers keep them append-only
 /// and each row on its own tenant's chain, so the raw-SQL checks of [`TABLES`] do not fit
@@ -398,27 +417,57 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
             1,
             "{table}"
         );
-        assert_eq!(
-            changed(
-                store,
-                a,
-                &format!("DELETE FROM {table} WHERE tenant = 'bb'")
-            )
-            .unwrap(),
-            0,
-            "{table}"
-        );
-        assert_eq!(
-            changed(store, a, &format!("DELETE FROM {table}")).unwrap(),
-            1,
-            "{table}"
-        );
+        if NO_DELETE.contains(table) {
+            let e = changed(store, a, &format!("DELETE FROM {table}")).expect_err(table);
+            assert!(e.to_string().contains("permission denied"), "{table}: {e}");
+        } else {
+            assert_eq!(
+                changed(
+                    store,
+                    a,
+                    &format!("DELETE FROM {table} WHERE tenant = 'bb'")
+                )
+                .unwrap(),
+                0,
+                "{table}"
+            );
+            assert_eq!(
+                changed(store, a, &format!("DELETE FROM {table}")).unwrap(),
+                1,
+                "{table}"
+            );
+        }
         // A row for B cannot be written, and one of A's cannot be moved to B.
         refused_by_policy(
             changed(store, a, &insert(table, "bb", "kb2")),
             &format!("{table}: insert for another tenant"),
         );
-        if table != &"run_spans" {
+        if TENANT_KEPT_BY_TRIGGER.contains(table) {
+            let e = changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = 'bb' WHERE tenant = 'aa'"),
+            )
+            .expect_err(table);
+            assert!(e.to_string().contains("only moves forward"), "{table}: {e}");
+            // The trigger runs before the policy; with it off for a moment (as the owner, in
+            // this test's own schema), the policy's own check of an update refuses the move
+            // as well.
+            schema
+                .admin
+                .execute_batch(&format!("ALTER TABLE {table} DISABLE TRIGGER USER"))
+                .unwrap();
+            let moved = changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = 'bb' WHERE tenant = 'aa'"),
+            );
+            schema
+                .admin
+                .execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER"))
+                .unwrap();
+            refused_by_policy(moved, &format!("{table}: a row moved to another tenant"));
+        } else if table != &"run_spans" {
             refused_by_policy(
                 changed(
                     store,
@@ -447,11 +496,13 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
                 0,
                 "{table} {who:?}"
             );
-            assert_eq!(
-                changed(store, who, &format!("DELETE FROM {table}")).unwrap(),
-                0,
-                "{table} {who:?}"
-            );
+            if !NO_DELETE.contains(table) {
+                assert_eq!(
+                    changed(store, who, &format!("DELETE FROM {table}")).unwrap(),
+                    0,
+                    "{table} {who:?}"
+                );
+            }
             for t in ["default", "aa", ""] {
                 refused_by_policy(
                     changed(store, who, &insert(table, t, "kn")),
@@ -472,11 +523,13 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
             0,
             "{table}"
         );
-        assert_eq!(
-            changed(store, p, &format!("DELETE FROM {table}")).unwrap(),
-            0,
-            "{table}"
-        );
+        if !NO_DELETE.contains(table) {
+            assert_eq!(
+                changed(store, p, &format!("DELETE FROM {table}")).unwrap(),
+                0,
+                "{table}"
+            );
+        }
         for t in ["default", "aa"] {
             refused_by_policy(
                 changed(store, p, &insert(table, t, "kp")),

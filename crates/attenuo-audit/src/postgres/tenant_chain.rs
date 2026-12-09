@@ -32,7 +32,7 @@
 //! here: each reads in one fenced snapshot of its tenant, binds the tenant in its own `WHERE`
 //! (not only through row-level security), starts above the tenant's trusted anchor and stops
 //! at its head, and checks every row it answers is a record of the tenant. The export cursors
-//! of a tenant's chain are refused with [`AuditError::ChainNotServed`] (plan PR 12).
+//! of a tenant's chain are in `tenant_export_cursor.rs` (plan PR 12).
 
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
@@ -977,6 +977,20 @@ impl AuditChainsIn for PostgresAudit {
             chain,
             tenant: tenant.clone(),
         }))
+    }
+
+    fn chain_export_cursors<'a>(
+        &'a self,
+        tenant: &TenantId,
+    ) -> Result<Box<dyn crate::audit_store::AuditExportCursors + 'a>, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        Ok(Box::new(
+            super::tenant_export_cursor::PgTenantExportCursors {
+                audit: self,
+                chain,
+                tenant: tenant.clone(),
+            },
+        ))
     }
 
     fn chain_append(

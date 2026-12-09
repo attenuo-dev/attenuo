@@ -17,7 +17,13 @@
 //! gauge and retention, and a notifier that is not configured leaves the other's rows alone.
 //! The table needed no change for this: rows written before it are all `approval.*`. The
 //! column `approval_id` holds what the notice is about: an approval id, or for `lease.revoked`
-//! the first lease the revocation named. The methods without a prefix see every row.
+//! the first lease the revocation named.
+//!
+//! **One tenant's rows.** Each row names the tenant whose notifier stores it (`tenant`, schema
+//! 17; every row written before is the default tenant's). Every method of
+//! [`NoticeOutboxIn`](crate::NoticeOutboxIn) binds the tenant in its statement, so a tenant's notifier reads, counts,
+//! settles and prunes only its own rows (plan PR 12). The inherent methods below (tests and
+//! tooling) see every tenant's rows.
 //!
 //! Times are Unix milliseconds (`INTEGER`), so that the pruning cutoff is a plain comparison.
 
@@ -26,7 +32,7 @@ use time::OffsetDateTime;
 
 use super::SqliteLeaseStore;
 use crate::error::AuditError;
-use crate::store::NoticeOutbox;
+use attenuo_core::TenantId;
 
 /// Part of schema version 1 (migration 1, see `migrations.rs`).
 pub(super) const OUTBOX_SCHEMA: &str = r#"
@@ -64,7 +70,7 @@ pub struct OutboxNotice {
     pub attempts: u32,
 }
 
-/// What [`SqliteLeaseStore::outbox_insert`] stores.
+/// What [`NoticeOutboxIn::outbox_insert`](crate::store::NoticeOutboxIn::outbox_insert) stores.
 #[derive(Debug, Clone, Copy)]
 pub struct NewNotice<'a> {
     /// The notice's stable id, as [`OutboxNotice::event_id`].
@@ -101,27 +107,34 @@ fn of_kind(n: u8) -> String {
     format!("substr(kind, 1, length(?{n})) = ?{n}")
 }
 
-/// Every row: the prefix the methods without `_of` pass.
-const ALL_KINDS: &str = "";
-
-impl NoticeOutbox for SqliteLeaseStore {
+impl crate::store::NoticeOutboxIn for SqliteLeaseStore {
     fn outbox_insert(
         &self,
+        tenant: &TenantId,
         n: NewNotice<'_>,
         now: OffsetDateTime,
     ) -> Result<Option<i64>, AuditError> {
         let _gate = self.gate.hold();
         let conn = self.conn.lock()?;
         let added = conn.execute(
-            "INSERT OR IGNORE INTO notice_outbox (event_id, kind, approval_id, body, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![n.event_id, n.kind, n.approval_id, n.body, ms(now)],
+            "INSERT OR IGNORE INTO notice_outbox \
+             (event_id, kind, approval_id, body, created_at, tenant) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                n.event_id,
+                n.kind,
+                n.approval_id,
+                n.body,
+                ms(now),
+                tenant.as_str()
+            ],
         )?;
         Ok((added == 1).then(|| conn.last_insert_rowid()))
     }
 
     fn outbox_open_between_of(
         &self,
+        tenant: &TenantId,
         prefix: &str,
         after: i64,
         through: i64,
@@ -131,73 +144,99 @@ impl NoticeOutbox for SqliteLeaseStore {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
-             WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} ORDER BY id LIMIT ?3",
+             WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} AND tenant = ?5 \
+             ORDER BY id LIMIT ?3",
             of_kind(4)
         ))?;
-        let rows = stmt.query_map(params![after, through, limit, prefix], outbox_row)?;
+        let rows = stmt.query_map(
+            params![after, through, limit, prefix, tenant.as_str()],
+            outbox_row,
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
+    fn outbox_last_open_id_of(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+    ) -> Result<Option<i64>, AuditError> {
         let conn = self.conn.lock()?;
         Ok(conn.query_row(
             &format!(
-                "SELECT max(id) FROM notice_outbox WHERE {OPEN} AND {}",
+                "SELECT max(id) FROM notice_outbox WHERE {OPEN} AND {} AND tenant = ?2",
                 of_kind(1)
             ),
-            [prefix],
+            params![prefix, tenant.as_str()],
             |r| r.get(0),
         )?)
     }
 
-    fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
+    fn outbox_open_count_of(&self, tenant: &TenantId, prefix: &str) -> Result<u64, AuditError> {
         let conn = self.conn.lock()?;
         let n: i64 = conn.query_row(
             &format!(
-                "SELECT count(*) FROM notice_outbox WHERE {OPEN} AND {}",
+                "SELECT count(*) FROM notice_outbox WHERE {OPEN} AND {} AND tenant = ?2",
                 of_kind(1)
             ),
-            [prefix],
+            params![prefix, tenant.as_str()],
             |r| r.get(0),
         )?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
-        self.outbox_settle(id, "delivered_at", None, now)
+    fn outbox_delivered(
+        &self,
+        tenant: &TenantId,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        self.outbox_settle(tenant, id, "delivered_at", None, now)
     }
 
     fn outbox_given_up(
         &self,
+        tenant: &TenantId,
         id: i64,
         attempts: u32,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
-        self.outbox_settle(id, "given_up_at", Some(attempts), now)
+        self.outbox_settle(tenant, id, "given_up_at", Some(attempts), now)
     }
 
-    fn outbox_retry(&self, id: i64, attempts: u32, next: OffsetDateTime) -> Result<(), AuditError> {
+    fn outbox_retry(
+        &self,
+        tenant: &TenantId,
+        id: i64,
+        attempts: u32,
+        next: OffsetDateTime,
+    ) -> Result<(), AuditError> {
         let _gate = self.gate.hold();
         let conn = self.conn.lock()?;
         conn.execute(
             &format!(
                 "UPDATE notice_outbox SET attempts = ?2, next_attempt_at = ?3 \
-                 WHERE id = ?1 AND {OPEN}"
+                 WHERE id = ?1 AND tenant = ?4 AND {OPEN}"
             ),
-            params![id, attempts, ms(next)],
+            params![id, attempts, ms(next), tenant.as_str()],
         )?;
         Ok(())
     }
 
-    fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
+    fn outbox_prune_of(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        before: OffsetDateTime,
+    ) -> Result<u64, AuditError> {
         let _gate = self.gate.hold();
         let conn = self.conn.lock()?;
         let n = conn.execute(
             &format!(
-                "DELETE FROM notice_outbox WHERE coalesce(delivered_at, given_up_at) < ?1 AND {}",
+                "DELETE FROM notice_outbox WHERE coalesce(delivered_at, given_up_at) < ?1 \
+                 AND {} AND tenant = ?3",
                 of_kind(2)
             ),
-            params![ms(before), prefix],
+            params![ms(before), prefix, tenant.as_str()],
         )?;
         Ok(n as u64)
     }
@@ -230,7 +269,12 @@ impl SqliteLeaseStore {
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
     /// [`AuditError::Database`] when the query fails.
     pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
-        self.outbox_last_open_id_of(ALL_KINDS)
+        let conn = self.conn.lock()?;
+        Ok(conn.query_row(
+            &format!("SELECT max(id) FROM notice_outbox WHERE {OPEN}"),
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// How many notices are open.
@@ -240,7 +284,13 @@ impl SqliteLeaseStore {
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
     /// [`AuditError::Database`] when the query fails.
     pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
-        self.outbox_open_count_of(ALL_KINDS)
+        let conn = self.conn.lock()?;
+        let n: i64 = conn.query_row(
+            &format!("SELECT count(*) FROM notice_outbox WHERE {OPEN}"),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
     }
 
     /// The open notices with a row id in `(after, through]`, oldest first, at most `limit`.
@@ -259,11 +309,19 @@ impl SqliteLeaseStore {
         through: i64,
         limit: usize,
     ) -> Result<Vec<OutboxNotice>, AuditError> {
-        self.outbox_open_between_of(ALL_KINDS, after, through, limit)
+        let conn = self.conn.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+             WHERE {OPEN} AND id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![after, through, limit], outbox_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn outbox_settle(
         &self,
+        tenant: &TenantId,
         id: i64,
         column: &str,
         attempts: Option<u32>,
@@ -274,9 +332,9 @@ impl SqliteLeaseStore {
         let changed = conn.execute(
             &format!(
                 "UPDATE notice_outbox SET {column} = ?2, next_attempt_at = NULL, \
-                 attempts = coalesce(?3, attempts) WHERE id = ?1 AND {OPEN}"
+                 attempts = coalesce(?3, attempts) WHERE id = ?1 AND tenant = ?4 AND {OPEN}"
             ),
-            params![id, ms(now), attempts],
+            params![id, ms(now), attempts, tenant.as_str()],
         )?;
         Ok(changed == 1)
     }
@@ -288,7 +346,13 @@ impl SqliteLeaseStore {
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
     /// [`AuditError::Database`] when the delete fails.
     pub fn outbox_prune(&self, before: OffsetDateTime) -> Result<u64, AuditError> {
-        self.outbox_prune_of(ALL_KINDS, before)
+        let _gate = self.gate.hold();
+        let conn = self.conn.lock()?;
+        let n = conn.execute(
+            "DELETE FROM notice_outbox WHERE coalesce(delivered_at, given_up_at) < ?1",
+            params![ms(before)],
+        )?;
+        Ok(n as u64)
     }
 
     /// The `id` of the open notice with `event_id`, if any (tests and tooling).
@@ -313,6 +377,7 @@ impl SqliteLeaseStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::NoticeOutbox;
 
     fn notice<'a>(event_id: &'a str, body: &'a [u8]) -> NewNotice<'a> {
         NewNotice {

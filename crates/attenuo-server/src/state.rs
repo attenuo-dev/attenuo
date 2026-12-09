@@ -152,6 +152,10 @@ pub struct AppState {
     /// holder of the leader lease, or a standby, on Postgres. Every router's self-fence, the
     /// background jobs, the stream re-check and the probes read it.
     pub leadership: Arc<crate::cluster::Leadership>,
+    /// The admission of the server's own threads in the terms this node serves (Postgres), or
+    /// `None` for the only node: what the platform's notifiers and export sinks start with,
+    /// and the tenants' too (`tenancy::workers`).
+    pub(crate) worker_gate: Option<crate::cluster::Workers>,
     /// `[admin_ui.oidc]`: console sign-in, with its sign-ins and sessions in the store
     /// ([`crate::console_oidc`]); `None` when the section is absent.
     pub(crate) console_oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
@@ -510,10 +514,20 @@ impl AppState {
                 None => ship_unshipped_anchors(sink, &audit, clock.clone())?,
             }
         }
+        // The default tenant's handles on the stores: its requests, its pipeline, its notifiers
+        // and its export sinks reach the stores only through them (ADR-0039 section 7).
+        let stores = TenantStores::new(
+            TenantId::default_tenant(),
+            leases.clone(),
+            audit.clone(),
+            recorded.clone(),
+        );
         // A standby may not write the cursors' registration: with a gate, each term the node
-        // serves registers them when it begins.
+        // serves registers them when it begins. The default chain's handle is a plain way to
+        // the log's own cursors and chain, as before tenants.
+        let export_log: Arc<dyn attenuo_audit::TenantAuditStore> = stores.audit.clone();
         let audit_export = audit_export.start(
-            &audit,
+            &export_log,
             metrics.clone(),
             clock.clone(),
             workers.clone(),
@@ -548,14 +562,6 @@ impl AppState {
         let replay =
             crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY)
                 .with_metrics(metrics.clone());
-        // The default tenant's handles on the stores: its requests, its pipeline and its
-        // notifiers reach the stores only through them (ADR-0039 section 7).
-        let stores = TenantStores::new(
-            TenantId::default_tenant(),
-            leases.clone(),
-            audit.clone(),
-            recorded.clone(),
-        );
         let approval_notifier = match &config.approvals.notify {
             Some(cfg) => Some(crate::notify::ApprovalNotifier::start(
                 cfg,
@@ -688,10 +694,10 @@ impl AppState {
             oauth_discovery,
             resource_indicators,
             lease_interval: lease_interval(config)?,
-            audit_export,
+            audit_export: audit_export.map(Arc::new),
             approvals_client_id: config.approvals.client_id.clone(),
-            approval_notifier,
-            lease_notifier,
+            approval_notifier: approval_notifier.map(Arc::new),
+            lease_notifier: lease_notifier.map(Arc::new),
             upstream_credentials,
         });
 
@@ -743,6 +749,7 @@ impl AppState {
             main_tls,
             console_tls,
             forwarded,
+            worker_gate: workers.clone(),
             leadership,
             console_oidc,
             dpop_heartbeat,
