@@ -1,0 +1,225 @@
+{
+  "about": [
+    "Test vectors for sealed records and values (ADR-0040). Made by crates/attenuo-audit/tests/seal_vectors.rs; do not edit by hand.",
+    "Key bytes are SHA-256 of the UTF-8 seed. A nonce is the first 12 bytes of SHA-256 of the UTF-8 nonce seed.",
+    "Every JSON text below (infos, aad, plaintext, envelope) is RFC 8785 canonical JSON. Binary values are lowercase hex here and base64url without padding inside envelopes.",
+    "okm_aead and okm_commit are HKDF-SHA256 outputs (empty salt, 32 bytes) of the key bytes with the given info.",
+    "A commitment is HMAC-SHA256 under okm_commit of hkdf_info_commit. A tag is t1: and the first 16 bytes, in hex, of HMAC-SHA256 under the index key bytes of [\"attenuo-tag-v1\", field, value].",
+    "ct is AES-256-GCM under okm_aead with the nonce and aad, ciphertext then 16-byte tag. entry_hash is SHA-256 of [\"attenuo-audit-entry-v3\", seq, prev_hash, envelope]."
+  ],
+  "deks": [
+    {
+      "commitment": "ffb7cc71e06142e241635c3a01bde65753813a6bb23b6e0b74c7d475e2ad0643",
+      "dek_id": "0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b",
+      "hkdf_info_aead": "[\"attenuo-dek-aead-v1\",\"default\",\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\"]",
+      "hkdf_info_commit": "[\"attenuo-dek-commit-v1\",\"default\",\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\"]",
+      "name": "dek-default",
+      "okm_aead": "cd749b8e623564f6b15a256b84259561164186c4a319b9d823967ea3b6976282",
+      "okm_commit": "390ce73ab899922fca9db279b6f9cc6459295fd4f24935c1ec8b9e7c0f105d0d",
+      "seed": "attenuo seal vector dek-default",
+      "tenant": "default"
+    },
+    {
+      "commitment": "0446dd71e3241a7e4fcce8e29eac3951ab05cf18d6f8b5b4ac42bacf885ef312",
+      "dek_id": "6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5",
+      "hkdf_info_aead": "[\"attenuo-dek-aead-v1\",\"acme\",\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "hkdf_info_commit": "[\"attenuo-dek-commit-v1\",\"acme\",\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "name": "dek-acme",
+      "okm_aead": "32f42210dc89261cd510624cd62e9c3c3d7acbb7e7338c44b09df077351df724",
+      "okm_commit": "d34e48384a3867e91e1fca36e1e4b8ba650a341b4420e7de0acb554fa064f102",
+      "seed": "attenuo seal vector dek-acme",
+      "tenant": "acme"
+    }
+  ],
+  "format": "attenuo-seal-vectors-v1",
+  "indexes": [
+    {
+      "commitment": "4205f9b898546f2fdc2d768dc964b8843799dcf97591d72a9ed981aa27ff375d",
+      "hkdf_info_commit": "[\"attenuo-index-commit-v1\",\"default\",\"ix-2026-12\"]",
+      "ix": "ix-2026-12",
+      "name": "ix-default",
+      "okm_commit": "d9002c14206fa37946d9f681fb9c60e89babbc706a7f0c0425fa679af2e71eee",
+      "seed": "attenuo seal vector ix-default",
+      "tags": [
+        {
+          "field": "subject",
+          "tag": "t1:c3bbd475f96a33befb5f2e45c5a71a41",
+          "value": "user:alice"
+        },
+        {
+          "field": "agents",
+          "tag": "t1:11ce25a2cba9c037dc8a55d86faa5250",
+          "value": "spiffe://example.test/planner"
+        },
+        {
+          "field": "server",
+          "tag": "t1:859a51c1635dea4cac5e0b60f1d12b2b",
+          "value": "github"
+        },
+        {
+          "field": "tool",
+          "tag": "t1:8fc4d8cff04e9647a4c626e149ab7829",
+          "value": "résumé.read"
+        },
+        {
+          "field": "tool",
+          "tag": "t1:4caa5d7e8ec109e74876eb06ae05e507",
+          "value": ""
+        }
+      ],
+      "tenant": "default"
+    },
+    {
+      "commitment": "c91935eaef4012bf760a075a1e3df1c2d5250000ea096801b0dd38743c1f3189",
+      "hkdf_info_commit": "[\"attenuo-index-commit-v1\",\"acme\",\"ix-2026-12\"]",
+      "ix": "ix-2026-12",
+      "name": "ix-acme",
+      "okm_commit": "d010bab539788489417e983168dd3893e69d920b720722a1839d1c595fb5e309",
+      "seed": "attenuo seal vector ix-acme",
+      "tags": [
+        {
+          "field": "subject",
+          "tag": "t1:250263fd2489b730fd4a4df9aa8622cc",
+          "value": "user:alice"
+        },
+        {
+          "field": "agents",
+          "tag": "t1:87329abc43f8c7afe178be5052dd593e",
+          "value": "spiffe://example.test/planner"
+        },
+        {
+          "field": "server",
+          "tag": "t1:31234a6e1ad9ee4ecee6d15aa3489009",
+          "value": "github"
+        },
+        {
+          "field": "tool",
+          "tag": "t1:41b368ee9b76b75b170863fc2001228c",
+          "value": "résumé.read"
+        },
+        {
+          "field": "tool",
+          "tag": "t1:b54a360169958efba9286f7075bfcb42",
+          "value": ""
+        }
+      ],
+      "tenant": "acme"
+    }
+  ],
+  "records": [
+    {
+      "aad": "[\"attenuo-seal-record-v1\",{\"agents\":[\"t1:11ce25a2cba9c037dc8a55d86faa5250\",\"t1:dad79d7c50782a37cd740889edbfd8a2\"],\"at\":\"2026-12-09T10:00:00Z\",\"chain_id\":\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"decision\":\"deny\",\"dek\":\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\",\"id\":\"2f1d6c3e-8b4a-4e5f-9a1b-0c2d3e4f5a6b\",\"ix\":\"ix-2026-12\",\"kind\":\"decision\",\"leases\":[\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a\"],\"reason\":\"policy_deny\",\"sealed\":\"attenuo-sealed-record-v1\",\"server\":\"t1:859a51c1635dea4cac5e0b60f1d12b2b\",\"subject\":\"t1:c3bbd475f96a33befb5f2e45c5a71a41\",\"tool\":\"t1:36bf4a09c25990a62cd954e92f01331d\"}]",
+      "dek": "dek-default",
+      "entry_hash": "ddaf3c06e395a593c5e8cde04ef09811027266c82d0a9b5cf318202b38ea5110",
+      "envelope": "{\"agents\":[\"t1:11ce25a2cba9c037dc8a55d86faa5250\",\"t1:dad79d7c50782a37cd740889edbfd8a2\"],\"at\":\"2026-12-09T10:00:00Z\",\"chain_id\":\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"ct\":\"HcOIo1vcJbk5p72R8bDDjYj2L7-WVyUHxY4c5I8Hw6nxwnJHQPnQKaUfvYbj1PKZd62Gtytvs7sLlviZai4SEj3RU2-RuDxob5qitD5vAMrWZDu3qimbR5OOlsGMo_yuYl-bte6pRNe0c6c84_M3HQOOyTg01iypMS5gOTsD17wvtQ1pqRdlkT7METagU0XOTdkqARbNIs-WyPCb3j4YNG6Q9xpqY7CEIlgoahyoYmD7mENIWa8Aml_69fYfYAuCTkgzsLrTjOR7B8zW1gZJxjTRihIQltI89cNyRFCL5mgu0QOBYSlTNRjNtTbaFCLRhS-TJiTo8TpKjbmO_daiudNY9OEnqblxsmllgZkGMR_s87b8obC1RIGWCoj_309del_rImAyDZmgKffW5W21C877cTdUMcGqO1HvB7H7o2ScONyPuKno-n7O8rMHoP34ct323gn_PFrpB2ot6g_Zw--HHUKRBdCQQOOEqSy3xoWKF2MqCBtpSliIKYextuih67Z9zkMIA5nV4feOb0gHCDHkumA1f0aIwk77AEdovNRCDSElJR4tkD6cPIokhzoq89E2TaZ9cTx313dZ-YbNkPlj9JqWOpF82JMdwqRf7ofRzQvvqLCynS70xeQN3E21bK145DwY9bPLAgcgcNNrDddEUmhibNAyM4FWf86Xp-0uyjpxsOKO0bxU_6tehfNE0AerKRPwew3_TbHR3l6_ypX0wTLRvrIdkUOkYnWAWBIT6Tdn_NNJ2YeY4VsGxr26PxDfgITuAWX_kpfjmh_pWWS1SG2s05Dp6gVkajPh8IEjj5kPyOvkaxLBihPxEO7JmLTcQFHligrAMRacVJBe7H_mug7iVrmGUQMkseQjeXoebjIslpldJmwMrjUHWaMwIQ\",\"decision\":\"deny\",\"dek\":\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\",\"id\":\"2f1d6c3e-8b4a-4e5f-9a1b-0c2d3e4f5a6b\",\"ix\":\"ix-2026-12\",\"kind\":\"decision\",\"leases\":[\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a\"],\"nonce\":\"EFynJbXT8vviTpoa\",\"reason\":\"policy_deny\",\"sealed\":\"attenuo-sealed-record-v1\",\"server\":\"t1:859a51c1635dea4cac5e0b60f1d12b2b\",\"subject\":\"t1:c3bbd475f96a33befb5f2e45c5a71a41\",\"tool\":\"t1:36bf4a09c25990a62cd954e92f01331d\"}",
+      "index": "ix-default",
+      "nonce": "105ca725b5d3f2fbe24e9a1a",
+      "nonce_seed": "attenuo seal vector record 0",
+      "plaintext": "{\"agents\":[\"spiffe://example.test/planner\",\"spiffe://example.test/coder\"],\"arguments_digest\":\"893941179942e1c6b4515a2a9630ad6227e35383d5bcaaa0c5717ed4e23cfe61\",\"at\":\"2026-12-09T10:00:00Z\",\"chain_depth\":2,\"chain_digest\":\"31f0f4edb762d12beb1c1eafbfd9af642f014a73589d5d48ec367d7bc935b93b\",\"chain_id\":\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"decision\":\"deny\",\"id\":\"2f1d6c3e-8b4a-4e5f-9a1b-0c2d3e4f5a6b\",\"kind\":\"decision\",\"leases\":[\"7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e\",\"9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a\"],\"originating_subject\":\"user:alice\",\"policy_ids\":[\"deny-writes\"],\"reason\":\"policy_deny\",\"server\":\"github\",\"session_id\":\"session-1\",\"tool\":\"create_issue\"}",
+      "prev_hash": "b145f925c95904f60feb4c83d1ca06ac4521c1507b2e6a4ec93060da625ff4ef",
+      "record": {
+        "agents": [
+          "spiffe://example.test/planner",
+          "spiffe://example.test/coder"
+        ],
+        "arguments_digest": "893941179942e1c6b4515a2a9630ad6227e35383d5bcaaa0c5717ed4e23cfe61",
+        "at": "2026-12-09T10:00:00Z",
+        "chain_depth": 2,
+        "chain_digest": "31f0f4edb762d12beb1c1eafbfd9af642f014a73589d5d48ec367d7bc935b93b",
+        "chain_id": "7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e",
+        "decision": "deny",
+        "id": "2f1d6c3e-8b4a-4e5f-9a1b-0c2d3e4f5a6b",
+        "kind": "decision",
+        "leases": [
+          "7a0c9e1d-3b2f-4a5c-8d6e-1f2a3b4c5d6e",
+          "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
+        ],
+        "originating_subject": "user:alice",
+        "policy_ids": [
+          "deny-writes"
+        ],
+        "reason": "policy_deny",
+        "server": "github",
+        "session_id": "session-1",
+        "tool": "create_issue"
+      },
+      "seq": 7
+    },
+    {
+      "aad": "[\"attenuo-seal-record-v1\",{\"agents\":[\"t1:3ac7efb036ebe681968011052585e8bb\"],\"at\":\"2026-12-09T10:00:01.5Z\",\"decision\":\"allow\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"id\":\"5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716\",\"ix\":\"ix-2026-12\",\"kind\":\"decision\",\"leases\":[],\"reason\":\"policy_allow\",\"sealed\":\"attenuo-sealed-record-v1\",\"server\":\"t1:ea96d0ca660b38e75911dede810046d7\",\"subject\":\"t1:8648b8dde106dde623ebd20fd72f6b85\",\"tenant\":\"acme\",\"tool\":\"t1:41b368ee9b76b75b170863fc2001228c\"}]",
+      "dek": "dek-acme",
+      "entry_hash": "a96a73e496fb7bbe4e7387658c26a5d3848e4794875c2332ab90aacb3deba6cf",
+      "envelope": "{\"agents\":[\"t1:3ac7efb036ebe681968011052585e8bb\"],\"at\":\"2026-12-09T10:00:01.5Z\",\"ct\":\"UdgWIUsby10LnYXQiGC02fXRyRcEgQ_2AB50KqD94l9GPWZjK3-zbnfVfZPMcx1VZMSQRs2IuCD0GGaN0guiL8lZNsOlFjEpurqOMY9eV-m6ILDCnwQ2NIkd1nme2-at-oW_Pq3D_g2jHZ5gS6HYoJt9P84VlFjjxqZTV2-vXrkaQF80BUgPvlz8hrbMFV4knBKbd8aM1su1zJxBA2dARfSGDDbaO6Ls0W19jJWsxzuTryIQF6T0IqV_v8ScetKsWokBdzSyBkxd9x1yv-pvbXudEH5uzrjL0T6gfyqzewUCpwjEEknuteggx-1EmHBFZca9L1gTuB3_fw9am6X0qqzKKlhWRVPVDPwrIpQlK4sdT7DUE1QTmiLK8TezbwisiXFNkgyXUzEFar4s6jIfOgSIzY-XxhjarDp0n2j8VOP2-ZLHruAjX--WpSS5T3-T7VamOwwrlwUmMplED9swoOGbxGbpvzXFXEZ2MBgh7fOk7pGX3m41\",\"decision\":\"allow\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"id\":\"5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716\",\"ix\":\"ix-2026-12\",\"kind\":\"decision\",\"leases\":[],\"nonce\":\"qYHEPCJ2-4Y1zPty\",\"reason\":\"policy_allow\",\"sealed\":\"attenuo-sealed-record-v1\",\"server\":\"t1:ea96d0ca660b38e75911dede810046d7\",\"subject\":\"t1:8648b8dde106dde623ebd20fd72f6b85\",\"tenant\":\"acme\",\"tool\":\"t1:41b368ee9b76b75b170863fc2001228c\"}",
+      "index": "ix-acme",
+      "nonce": "a981c43c2276fb8635ccfb72",
+      "nonce_seed": "attenuo seal vector record 1",
+      "plaintext": "{\"agents\":[\"spiffe://example.test/reader\"],\"arguments_digest\":\"\",\"at\":\"2026-12-09T10:00:01.5Z\",\"chain_depth\":1,\"chain_digest\":\"\",\"decision\":\"allow\",\"id\":\"5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716\",\"kind\":\"decision\",\"leases\":[],\"originating_subject\":\"user:bob\",\"reason\":\"policy_allow\",\"server\":\"files\",\"session_id\":\"s\\u00071\",\"tenant\":\"acme\",\"tool\":\"résumé.read\"}",
+      "prev_hash": "1f20082a5294ecada96a79fb3af8594cdcd3dba9751e8005b7691bb9fce6a22e",
+      "record": {
+        "agents": [
+          "spiffe://example.test/reader"
+        ],
+        "arguments_digest": "",
+        "at": "2026-12-09T10:00:01.5Z",
+        "chain_depth": 1,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716",
+        "kind": "decision",
+        "leases": [],
+        "originating_subject": "user:bob",
+        "reason": "policy_allow",
+        "server": "files",
+        "session_id": "s\u00071",
+        "tenant": "acme",
+        "tool": "résumé.read"
+      },
+      "seq": 8
+    }
+  ],
+  "values": [
+    {
+      "aad": "[\"attenuo-seal-value-v1\",\"acme\",\"approvals\",\"arguments\",\"3c2b1a09-8f7e-4d6c-9b5a-493827161504\",\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "column": "arguments",
+      "dek": "dek-acme",
+      "envelope": "{\"ct\":\"QFODz1gGOze_pRvtOgCLoNr2gk29yWDWB6KKVOpslVLNeFge5VEORdpQov7eubTNPLA\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"nonce\":\"RZGCJg59N8S3oCRw\",\"sealed\":\"attenuo-sealed-value-v1\"}",
+      "nonce": "459182260e7d37c4b7a02470",
+      "nonce_seed": "attenuo seal vector value 0",
+      "plaintext": "{\"repo\":\"acme/site\",\"title\":\"fix\"}",
+      "row_key": [
+        "3c2b1a09-8f7e-4d6c-9b5a-493827161504"
+      ],
+      "table": "approvals",
+      "tenant": "acme"
+    },
+    {
+      "aad": "[\"attenuo-seal-value-v1\",\"default\",\"notice_outbox\",\"body\",42,\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\"]",
+      "column": "body",
+      "dek": "dek-default",
+      "envelope": "{\"ct\":\"AMpp0DMgxp7PioJ4LxkgKP51plqLBSHTGHc3\",\"dek\":\"0b7e3c2a-5f61-4d0e-8a43-9c1d2e3f4a5b\",\"nonce\":\"oqx8lh3l2V_VnSNK\",\"sealed\":\"attenuo-sealed-value-v1\"}",
+      "nonce": "a2ac7c961de5d95fd59d234a",
+      "nonce_seed": "attenuo seal vector value 1",
+      "plaintext": "notice body",
+      "row_key": [
+        42
+      ],
+      "table": "notice_outbox",
+      "tenant": "default"
+    },
+    {
+      "aad": "[\"attenuo-seal-value-v1\",\"acme\",\"hop_limits\",\"limits\",\"9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a\",3,\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "column": "limits",
+      "dek": "dek-acme",
+      "envelope": "{\"ct\":\"01iCzbi0qHAOK4BEirZesg\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"nonce\":\"lQYiZX2FcepsGN3f\",\"sealed\":\"attenuo-sealed-value-v1\"}",
+      "nonce": "950622657d8571ea6c18dddf",
+      "nonce_seed": "attenuo seal vector value 2",
+      "plaintext": "",
+      "row_key": [
+        "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a",
+        3
+      ],
+      "table": "hop_limits",
+      "tenant": "acme"
+    }
+  ]
+}

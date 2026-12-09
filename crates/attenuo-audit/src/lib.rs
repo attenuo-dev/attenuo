@@ -50,6 +50,7 @@ pub mod query;
 pub mod quota;
 pub mod replay;
 pub mod scoped;
+pub mod seal;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
