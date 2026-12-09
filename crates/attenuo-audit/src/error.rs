@@ -296,6 +296,22 @@ pub enum AuditError {
         /// The cap.
         max: u64,
     },
+    /// A record of a later format than the store's readers read
+    /// ([`DecisionRecord::format_version`](attenuo_core::DecisionRecord::format_version) above
+    /// the store's `min_reader_version`): appended, it would be read wrong or refused by a
+    /// build the store still lets open. Nothing was written. The server writes such a record
+    /// only on a store whose gate was raised first, so this is a fault, never an answer for a
+    /// client.
+    #[error(
+        "audit record of format {needed} refused: the store's min_reader_version is \
+         {min_reader_version}, so a build that reads only that version could open it"
+    )]
+    FormatGate {
+        /// The format the record needs its readers to read.
+        needed: u32,
+        /// The store's `min_reader_version`.
+        min_reader_version: u32,
+    },
 }
 
 impl AuditError {

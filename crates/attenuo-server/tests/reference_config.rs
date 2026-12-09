@@ -40,6 +40,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("policy.catalog", Some("<server>")),
     ("policy.catalog.*", Some("<tool>")),
     ("tenancy.vault.tenants", Some("<tenant>")),
+    ("tenancy.overrides", Some("<tenant>")),
     ("policy.catalog.*.*.inputs", None),
     ("policy.user_attributes", None),
     ("telemetry.resource_attributes", None),
@@ -323,6 +324,17 @@ audit_queue_max = 1000
 max_live_leases = 1000
 max_pending_approvals = 100
 max_policy_bytes = 1048576
+max_sessions = 1000
+
+[tenancy.overrides.acme]
+max_in_flight = 32
+rate_limit_max_keys = 500
+replay_capacity = 500
+audit_queue_max = 500
+max_live_leases = 2000
+max_pending_approvals = 50
+max_policy_bytes = 65536
+max_sessions = 500
 
 [tenancy.vault]
 key_prefix = "tenant-"

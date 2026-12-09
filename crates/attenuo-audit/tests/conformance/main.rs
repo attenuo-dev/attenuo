@@ -203,6 +203,7 @@ macro_rules! with_cases {
             audit_empty_log => cases::audit_chain::empty_log_verifies_and_checkpoints_at_genesis, [];
             audit_append_and_read_back => cases::audit_chain::append_links_entries_and_verifies, [];
             audit_head_and_range => cases::audit_chain::head_and_range, [];
+            audit_v2_member_refused_below_reader_version_2 => cases::audit_chain::a_v2_member_is_refused_below_reader_version_2, [];
             audit_gap_free_under_concurrent_appends => cases::two_handles::concurrent_appends_make_one_chain, [];
             audit_verify_detects_edited_deleted_and_reordered_rows => cases::signed_log::verify_detects_edited_deleted_and_reordered_rows, [RawEdit];
             audit_checkpoints_at_boundaries => cases::signed_log::checkpoints_at_boundaries, [SignedLog];

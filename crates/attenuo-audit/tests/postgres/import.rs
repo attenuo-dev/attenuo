@@ -1072,6 +1072,103 @@ fn a_source_this_build_cannot_read_is_refused() {
         );
         assert!(why.contains(table) && why.contains("tenant"), "{why}");
     }
+    // The tenancy markers: a store that turned tenancy on, or imported a tenant, is not
+    // copied by this build (its chains need the keys of each chain).
+    let why = try_copy(
+        "tenancy.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}')"),
+        "tenancy_enabled",
+    );
+    assert!(why.contains("tenancy"), "{why}");
+    // With a tenant's row too, the marker is the reason given.
+    try_copy(
+        "tenancy-and-names.db",
+        Some(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
+             INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)",
+        ),
+        "tenancy_enabled",
+    );
+    let why = try_copy(
+        "names.db",
+        Some("INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)"),
+        "tenant_chains",
+    );
+    assert!(why.contains("tenant_names"), "{why}");
+    try_copy(
+        "tenant-import.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{}')"),
+        "tenant_chains",
+    );
+    // The record format gate of the file: above this build's reader, missing, or not a
+    // version (the last two with the file's guards dropped, as only a hand edit can).
+    let why = try_copy(
+        "reader-2.db",
+        Some("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'"),
+        "unknown_schema",
+    );
+    assert!(why.contains("min_reader_version"), "{why}");
+    try_copy(
+        "reader-missing.db",
+        Some(
+            "DROP TRIGGER audit_meta_markers_delete; \
+             DELETE FROM audit_meta WHERE key = 'min_reader_version'",
+        ),
+        "unknown_schema",
+    );
+    try_copy(
+        "reader-junk.db",
+        Some(
+            "DROP TRIGGER audit_meta_markers_update; \
+             UPDATE audit_meta SET value = 'one' WHERE key = 'min_reader_version'",
+        ),
+        "bad_value",
+    );
+    // A record past the file's format gate: a source whose `min_reader_version` is 1 but
+    // holds a record of format 2 (built by hand: the record appended while the file said 2,
+    // then the value lowered with its guard dropped). Its chain verifies; the record is
+    // refused, and nothing reaches the target.
+    {
+        let copy = dir.path().join("format-2-record.db");
+        std::fs::copy(&clean, &copy).unwrap();
+        tamper(
+            &copy,
+            "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+        );
+        {
+            let log =
+                SqliteAudit::open_reading_for_tests(&copy, attenuo_audit::TENANCY_READER_VERSION)
+                    .unwrap();
+            let mut r = record(90);
+            r.access = Some(attenuo_core::AccessInfo {
+                tenant: "acme".into(),
+                reason: "support case".into(),
+                expires_at: now(),
+                tenant_record_id: uuid::Uuid::from_u128(1),
+                platform_record_id: uuid::Uuid::from_u128(2),
+            });
+            log.append(r).unwrap();
+        }
+        tamper(
+            &copy,
+            "DROP TRIGGER audit_meta_markers_update; \
+             UPDATE audit_meta SET value = '1' WHERE key = 'min_reader_version'",
+        );
+        let why = refused(
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            "bad_value",
+        );
+        assert!(
+            why.contains("format 2") && why.contains("min_reader_version 1"),
+            "{why}"
+        );
+        assert_eq!(target.marker(), "none");
+    }
     try_copy(
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
@@ -1728,6 +1825,11 @@ fn the_version_gates() {
         .unwrap();
 
     // A record format above this build's reader version (as a newer build activates it).
+    // A node leads and has its cluster store open before the version is raised (once it is
+    // raised, a take-over and the open of that store are refused).
+    let fence = lead_for_tests(&target.config).unwrap();
+    let node = ClusterStore::open(&target.config, &fence, "node-b").unwrap();
+    node.check_versions().unwrap();
     target
         .batch(&format!(
             "UPDATE audit_meta SET value = '{}' WHERE key = 'min_reader_version'",
@@ -1738,16 +1840,74 @@ fn the_version_gates() {
     assert!(err.to_string().contains("min_reader_version"), "{err}");
     let err = PostgresAudit::open(&target.config, &Fence::new()).unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
+    let err = PostgresLeaseStore::open(&target.config, &Fence::new())
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.to_string().contains("min_reader_version"), "{err}");
     let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
     assert_eq!(target.marker(), "done", "the import did not touch it");
-    // A node that takes over checks again before it writes anything.
-    let fence = lead_for_tests(&target.config).unwrap();
-    let err = ClusterStore::open(&target.config, &fence, "node-b")
-        .unwrap()
-        .check_versions()
-        .unwrap_err();
+    // That node checks again before it writes anything, and is refused.
+    let err = node.check_versions().unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
+}
+
+/// A source whose `min_reader_version` is 2 and that holds a record of format 2, imported by a
+/// build that reads format 2 (the test reader): the target's value is raised before any audit
+/// row is copied, so the record format gate of the target's `audit` takes the record, and the
+/// copy ends with the target at 2 and the record as it was. A build that reads format 1
+/// refuses the same file.
+#[test]
+fn a_source_at_reader_version_2_is_copied_with_its_records() {
+    let Some((config, issuer, dir)) =
+        setup("a_source_at_reader_version_2_is_copied_with_its_records")
+    else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 30, 0);
+    tamper(
+        &path,
+        "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+    );
+    let mut r = record(91);
+    r.access = Some(attenuo_core::AccessInfo {
+        tenant: "acme".into(),
+        reason: "support case".into(),
+        expires_at: now(),
+        tenant_record_id: uuid::Uuid::from_u128(1),
+        platform_record_id: uuid::Uuid::from_u128(2),
+    });
+    let seq = {
+        let log = SqliteAudit::open_reading_for_tests(&path, attenuo_audit::TENANCY_READER_VERSION)
+            .unwrap();
+        log.append(r.clone()).unwrap().seq
+    };
+    let target = Target::new(&config);
+    refused(
+        import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "unknown_schema",
+    );
+    assert_eq!(target.marker(), "none");
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().reading_for_tests(attenuo_audit::TENANCY_READER_VERSION),
+    )
+    .unwrap();
+    assert_eq!(target.marker(), "done");
+    assert_eq!(
+        target.text("SELECT value FROM audit_meta WHERE key = 'min_reader_version'"),
+        "2"
+    );
+    let json = target.text(&format!("SELECT record_json FROM audit WHERE seq = {seq}"));
+    let copied: attenuo_core::DecisionRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(copied, r);
 }
 
 /// Tens of thousands of audit rows copy within a bound, a batch at a time; the time and the

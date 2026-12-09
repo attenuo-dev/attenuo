@@ -487,6 +487,16 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
                 "tenant_audit",
                 "tenant_checkpoints",
                 "tenant_audit_anchors",
+                "tenant_names",
+            ],
+        );
+        // The names of tenants (schema 18): only the state, time and record of a row change.
+        add(
+            &["UPDATE"],
+            &[
+                "tenant_names(state)",
+                "tenant_names(changed_at)",
+                "tenant_names(record_id)",
             ],
         );
     }

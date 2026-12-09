@@ -12,9 +12,15 @@ use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
-use crate::log::{verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport};
+use crate::log::{
+    check_format_gate, verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport,
+};
 use crate::pending::ChainOptions;
 use crate::query::{EntryFilter, Order};
+
+/// The `min_reader_version` of every memory log: it is never raised, so tenancy is never on
+/// for one and a record of a later format is never taken.
+const MEMORY_MIN_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_FIRST;
 
 /// A `Mutex<Vec<AuditEntry>>`. Appends are serialized by the lock, so the chain never forks.
 /// The chains of tenants other than the default ([`AuditChainsIn`]) are kept apart, one
@@ -66,7 +72,10 @@ impl MemoryAudit {
 }
 
 impl AuditSink for MemoryAudit {
+    /// The memory log's readers read the first record format only: a record of a later one is
+    /// refused ([`check_format_gate`]), as a store at `min_reader_version` 1 refuses it.
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let mut entries = self.entries.lock()?;
         let entry = AuditEntry::next(entries.last(), record);
         entries.push(entry.clone());
@@ -113,6 +122,7 @@ impl AuditChainsIn for MemoryAudit {
         opts: ChainOptions,
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let record = stamped(&chain, record)?;
         let _share = self.shares.hold(&chain, opts.slack)?;
         let mut tenants = self.tenants.lock()?;
@@ -388,5 +398,78 @@ impl AuditChainsIn for MemoryAudit {
             })
             .collect();
         Ok(issuance_of(own_entries(tenant, rows)?, leases))
+    }
+}
+
+#[cfg(test)]
+mod format_gate_tests {
+    use attenuo_core::{AccessInfo, Decision, DecisionRecord, RecordKind, TenantId};
+    use time::OffsetDateTime;
+
+    use super::MemoryAudit;
+    use crate::chains::AuditChainsIn;
+    use crate::error::AuditError;
+    use crate::log::AuditSink;
+    use crate::pending::ChainOptions;
+
+    fn record(i: u128, access: bool) -> DecisionRecord {
+        let chain = attenuo_core::DelegationChain {
+            originating_user: attenuo_core::OriginatingUser {
+                subject: "urn:attenuo:admin".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: OffsetDateTime::UNIX_EPOCH,
+                attributes: Default::default(),
+            },
+            hops: Vec::new(),
+        };
+        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit", serde_json::json!({}));
+        let mut r = DecisionRecord::new(
+            OffsetDateTime::UNIX_EPOCH,
+            Decision::Allow,
+            "admin_action",
+            &chain,
+            &call,
+            Vec::new(),
+        )
+        .with_kind(RecordKind::Admin);
+        r.id = uuid::Uuid::from_u128(i);
+        if access {
+            r.access = Some(AccessInfo {
+                tenant: "acme".into(),
+                reason: "support case".into(),
+                expires_at: OffsetDateTime::UNIX_EPOCH,
+                tenant_record_id: uuid::Uuid::from_u128(100 + i),
+                platform_record_id: uuid::Uuid::from_u128(200 + i),
+            });
+        }
+        r
+    }
+
+    fn gated<T: std::fmt::Debug>(r: Result<T, AuditError>) {
+        match r {
+            Err(AuditError::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            }) => {}
+            other => panic!("expected the format gate, got {other:?}"),
+        }
+    }
+
+    /// The memory log reads the first record format only: a record of format 2 is refused on
+    /// the default chain and on a tenant's chain, and nothing is written to either.
+    #[test]
+    fn a_format_2_record_is_refused_on_every_chain() {
+        let log = MemoryAudit::default();
+        gated(log.append(record(1, true)));
+        assert!(log.head().unwrap().is_none());
+        log.append(record(2, false)).unwrap();
+
+        let acme = TenantId::parse("acme").unwrap();
+        gated(log.chain_append(&acme, record(3, true), ChainOptions::default()));
+        assert!(log.chain_entries(&acme).unwrap().is_empty());
+        let e = log
+            .chain_append(&acme, record(4, false), ChainOptions::default())
+            .unwrap();
+        assert_eq!(e.seq, 1);
     }
 }

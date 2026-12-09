@@ -17,7 +17,7 @@ A second round of review on the same branch found thirteen more (SR-213 to SR-22
 
 A third round (SR-226 to SR-233) reviewed the second round's fixes: the NAT64 reading of SR-218 had leaked into `egress_allow`, the single read per tenant of SR-216 answered a healthy tenant's second probe with a false `503`, and the snapshot of SR-213 could still fail open at start or after its thread stopped. It also reworded SR-213 and SR-215 (fixed in part) and added what stays open to SR-210, SR-212 and SR-221.
 
-Twenty-seven findings. The numbers start at SR-207. That is a range set aside for this pass while other review passes are open on other branches, so they may be renumbered when the passes are merged. Nineteen are fixed on this branch, one of them (SR-215) in part; eight are accepted.
+Twenty-seven findings. They are SR-207 to SR-233. Nineteen are fixed on this branch, one of them (SR-215) in part; eight are accepted.
 
 ## Summary
 

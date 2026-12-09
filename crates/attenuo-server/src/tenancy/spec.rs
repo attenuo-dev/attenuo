@@ -175,6 +175,9 @@ pub struct TenantLimits {
     /// Bytes of the policy file.
     #[serde(default)]
     pub max_policy_bytes: Option<u64>,
+    /// MCP session bindings of the tenant's proxy.
+    #[serde(default)]
+    pub max_sessions: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -277,6 +280,9 @@ pub struct LoadContext<'a> {
     pub egress: &'a EgressAllow,
     /// The caps of `[tenancy]`.
     pub caps: TenantCaps,
+    /// The caps of the tenants `[tenancy.overrides]` names, by name, each in place of
+    /// [`caps`](Self::caps) for its tenant ([`crate::config::TenancySection::caps_of`]).
+    pub overrides: &'a std::collections::BTreeMap<String, TenantCaps>,
     /// The time the checks of time-bound files (CRLs) use.
     pub now: time::OffsetDateTime,
     /// The platform guard in force (plan PR 9): the tenant's policies are checked with it, so
@@ -400,7 +406,10 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         tracing::warn!(tenant = %id, "{why}");
         file.console_roles.clear();
     }
-    let caps = tenant_caps(&cx.caps, &file.limits)?;
+    // The platform's caps for this tenant: its override when the platform config has one.
+    // Never from the tenant's own files, which may only lower them below.
+    let platform_caps = cx.overrides.get(id.as_str()).unwrap_or(&cx.caps);
+    let caps = tenant_caps(platform_caps, &file.limits)?;
     let written = check_paths(&mut dir, &mut file)?;
     for (field, url) in urls(&file) {
         cx.egress
@@ -702,12 +711,11 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
             limits.max_policy_bytes,
             platform.max_policy_bytes,
         )?,
-        // A share the tenant lowers is set, as one `[tenancy]` sets for every tenant.
-        explicit: crate::config::ExplicitShares {
-            max_in_flight: platform.explicit.max_in_flight || limits.max_in_flight.is_some(),
-            replay_capacity: platform.explicit.replay_capacity || limits.replay_capacity.is_some(),
-            audit_queue_max: platform.explicit.audit_queue_max || limits.audit_queue_max.is_some(),
-        },
+        max_sessions: lower("max_sessions", limits.max_sessions, platform.max_sessions)?,
+        // Only the platform sets a share by hand. A tenant's own value is an upper bound on
+        // its share and nothing else: counting it as set would let one tenant write the whole
+        // tenants' total into its own file and take it from the others.
+        explicit: platform.explicit,
     })
 }
 

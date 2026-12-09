@@ -188,6 +188,16 @@ pub(crate) trait ChainTx {
     ///
     /// A store fault.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError>;
+
+    /// The store's `min_reader_version` (`audit_meta`), read in this transaction: the record
+    /// format every build that may open the store reads. [`append_in`] asks for it only when a
+    /// record of the batch needs a later format than the first, so an ordinary append reads
+    /// nothing more.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or [`AuditError::Storage`] for a value that is missing or not a version.
+    fn min_reader_version(&mut self) -> Result<u32, AuditError>;
 }
 
 /// What the signer needs beyond [`ChainTx`]: the entries it signs and the newest anchor.
@@ -369,15 +379,24 @@ pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
 /// past the prefix come back in [`Appended::rest`], unwritten. Without `every` nothing is
 /// bounded.
 ///
-/// In order: the head link is read, then the newest checkpoint seq (only with `every`); each
-/// record taken is serialized once, canonically (the same text is hashed and stored), chained
-/// and inserted. The first error ends the batch.
+/// The record format gate comes first: when a record needs readers of a later format than the
+/// first ([`DecisionRecord::format_version`]), the store's `min_reader_version` is read and a
+/// record above it refuses the whole batch ([`AuditError::FormatGate`]), before anything is
+/// read or written for it. So no store holds a record that a build it still lets open cannot
+/// read.
+///
+/// Then, in order: the head link is read, then the newest checkpoint seq (only with `every`);
+/// each record taken is serialized once, canonically (the same text is hashed and stored),
+/// chained and inserted. The first error ends the batch.
 pub(crate) fn append_in<T: ChainTx + ?Sized>(
     tx: &mut T,
     mut records: Vec<DecisionRecord>,
     every: Option<u64>,
     slack: bool,
 ) -> Result<Appended, AppendFailure> {
+    if let Err(e) = format_gate(tx, &records) {
+        return Err((e, records));
+    }
     let (mut seq, mut prev_hash) = match tx.head_link() {
         Ok(h) => h,
         Err(e) => return Err((e, records)),
@@ -445,6 +464,24 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         last,
         boundary,
     })
+}
+
+/// The format gate of [`append_in`]: nothing is read for a batch of records of the first
+/// format.
+fn format_gate<T: ChainTx + ?Sized>(
+    tx: &mut T,
+    records: &[DecisionRecord],
+) -> Result<(), AuditError> {
+    if records
+        .iter()
+        .all(|r| r.format_version() <= attenuo_core::RECORD_FORMAT_FIRST)
+    {
+        return Ok(());
+    }
+    let min = tx.min_reader_version()?;
+    records
+        .iter()
+        .try_for_each(|r| crate::log::check_format_gate(r, min))
 }
 
 fn records_of(entries: Vec<AuditEntry>) -> Vec<DecisionRecord> {

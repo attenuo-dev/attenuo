@@ -823,6 +823,16 @@ async fn admin_actions_are_audited() {
         .unwrap();
     assert_eq!(revoke["record"]["leases"], json!([root.lease]));
     assert_eq!(revoke["record"]["server"], "attenuo");
+    // Without `[tenancy]` every record keeps the first record format: neither member of the
+    // second (`tenancy`, `access`) is written.
+    assert!(!entries.is_empty());
+    for e in &entries {
+        let r = e["record"].as_object().unwrap();
+        assert!(
+            !r.contains_key("tenancy") && !r.contains_key("access"),
+            "{e}"
+        );
+    }
     let report = h.admin_get("/admin/audit/verify").await;
     assert_eq!(report["ok"], true);
 }
@@ -3131,6 +3141,8 @@ fn append_synthetic(h: &Harness, n: usize) {
             upstream_credential: None,
             single_writer: None,
             tenant: None,
+            tenancy: None,
+            access: None,
         };
         h.state.unscoped_audit().append(record).unwrap();
     }

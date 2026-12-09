@@ -208,11 +208,15 @@ impl SqliteLeaseStore {
     ///
     /// [`AuditError::SchemaTooNew`] when a newer attenuo wrote the file;
     /// [`AuditError::Storage`] when a migration fails or the file holds an audit log this
-    /// version refuses to adopt, or a stored budget or span key is not hex;
+    /// version refuses to adopt, its `min_reader_version` is above what this build reads, or a
+    /// stored budget or span key is not hex;
     /// [`AuditError::Database`] when the schema cannot be read or written on `conn` (a read-only
     /// or foreign database, for example).
     pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
+        // A file that may hold records of a format this build does not read is not opened,
+        // by the lease store either.
+        super::migrations::check_reader_version(&conn, crate::READER_VERSION)?;
         let key: String = conn.query_row(
             "SELECT value FROM budget_meta WHERE key = 'value_key'",
             [],

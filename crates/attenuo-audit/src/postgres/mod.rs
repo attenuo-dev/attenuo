@@ -826,9 +826,14 @@ pub(crate) enum Scope<'a> {
     None,
     /// The rows of one tenant, to read and write.
     Tenant(&'a TenantId),
-    /// Every tenant's rows, to read only (the policies let no write through): the audit
-    /// retention floor, which counts the leases of every tenant, since the audit chain is
-    /// shared. `attenuo store import` sets it in its own transactions (`import.rs`).
+    /// Every tenant's rows, to read only (the policies of the tenant tables let no write
+    /// through): the audit retention floor, which counts the leases of every tenant, since
+    /// the audit chain is shared. `attenuo store import` sets it in its own transactions
+    /// (`import.rs`). It is also the only scope in which the platform table `tenant_names`
+    /// is read or written, by any role: its row-level security is forced, so the schema's
+    /// owner too must set it, or the owner's update of a name (serving a retired name again,
+    /// repairing a row) changes 0 rows with no error. Those two changes are the owner's alone
+    /// (`tenant_names_guard`); the runtime role only inserts a served name and retires one.
     Platform,
 }
 
@@ -1584,6 +1589,18 @@ impl PostgresLeaseStore {
                     None => None,
                 };
                 log::import_verdict(marker.as_deref())?;
+                // A schema that may hold records of a format this build does not read is not
+                // opened, by the lease store either.
+                let reader = conn.query(
+                    "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+                    &[],
+                    deadline,
+                )?;
+                let reader: Option<String> = match reader.first() {
+                    Some(r) => Some(r.try_get(0).map_err(db_error)?),
+                    None => None,
+                };
+                crate::log::check_reader_version(reader.as_deref(), crate::READER_VERSION)?;
                 let rows = conn.query(
                     "SELECT key, value FROM budget_meta \
                      WHERE key IN ('value_key', 'span_key', 'user_key')",
