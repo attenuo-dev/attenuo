@@ -118,7 +118,8 @@ fn an_honest_header_opens() {
 #[test]
 fn every_header_member_is_checked_against_the_record() {
     let other_tag = |t: &mut String| *t = format!("{TAG_PREFIX}{}", "0".repeat(TAG_HEX_LEN));
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut RecordHeader)>)> = vec![
+    type Edit = Box<dyn FnOnce(&mut RecordHeader)>;
+    let cases: Vec<(&str, Edit)> = vec![
         (
             "id",
             Box::new(|h| h.id = "4f5c1f53-3b0f-4d55-9f43-1c2a8e6b7d11".into()),
