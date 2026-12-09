@@ -54,3 +54,18 @@ updates:
       release-tooling:
         patterns: ["*"]
     labels: ["dependencies", "python"]
+
+  # The hash-pinned `cryptography` that CI's `seal-vectors` job checks the sealing vectors with:
+  # scripts/seal-vectors-requirements.txt, compiled from seal-vectors-requirements.in with the
+  # command in its header.
+  - package-ecosystem: pip
+    directory: "/scripts"
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      seal-vectors:
+        patterns: ["*"]
+    labels: ["dependencies", "python"]

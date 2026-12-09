@@ -61,6 +61,7 @@ jobs:
       lean: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lean == 'true' }}
       install: ${{ github.event_name != 'pull_request' || steps.filter.outputs.install == 'true' }}
       helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' }}
+      seal: ${{ github.event_name != 'pull_request' || steps.filter.outputs.seal == 'true' }}
     steps:
       - id: filter
         if: github.event_name == 'pull_request'
@@ -102,6 +103,10 @@ jobs:
             # The Helm chart, its test, and the fake upstream and policy the test deploys.
             helm:
               - "{deploy/helm/**,scripts/helm-smoke.sh,examples/github-leak-demo/fake_github_mcp.py,examples/github-leak-demo/policy.cedar,.github/workflows/ci.yml}"
+            # The sealing code, its published vectors and the second implementation that checks
+            # them (the `seal-vectors` job).
+            seal:
+              - "{crates/attenuo-audit/src/seal.rs,crates/attenuo-audit/src/seal/**,crates/attenuo-audit/tests/seal_vectors.rs,crates/attenuo-audit/tests/vectors/**,scripts/check-seal-vectors.py,scripts/seal-vectors-requirements.in,scripts/seal-vectors-requirements.txt,.github/workflows/ci.yml}"
 
   fmt:
     name: rustfmt
@@ -660,6 +665,31 @@ jobs:
           save-if: false
       - run: bash scripts/check-lean-differential.sh
 
+  # The published sealing vectors (ADR-0040) checked by a second implementation that shares no
+  # code with the Rust side: Python, the `cryptography` package (OpenSSL) at a version pinned
+  # with hashes, and the checker's own strict parser. Runs when the sealing code, the vectors
+  # or the checker change, and on every push to main.
+  seal-vectors:
+    name: sealing vectors (second implementation)
+    needs: changes
+    if: needs.changes.outputs.seal == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the pinned cryptography package
+        run: |
+          python -m venv "$RUNNER_TEMP/seal-venv"
+          "$RUNNER_TEMP/seal-venv/bin/python" -m pip install --no-cache-dir \
+            --require-hashes --only-binary :all: -r scripts/seal-vectors-requirements.txt
+      - name: Check the vectors
+        run: '"$RUNNER_TEMP/seal-venv/bin/python" scripts/check-seal-vectors.py'
+
   # The Markdown link check runs on every pull request, documentation-only ones included;
   # rustdoc runs when Rust can have changed.
   docs:
@@ -696,7 +726,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, docs]
+    needs: [changes, fmt, clippy, test, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). Nothing here is built. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives) is built; nothing else is. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -68,6 +68,20 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 - **Tests.** The vectors, computed apart from the code under test. Round trips. Opening fails after a change to any header field, the tenant, table, column, row key, DEK id, nonce, ciphertext or tag. A commitment of another key fails. The use cap refuses at 2^28. `OpenOnlyDek` has no way to seal (a compile-fail test).
 - **Mutations.** Standard 2 (each header field in turn), 3, 4, 8. Drop the cap: the cap test fails.
 - **Must not break.** Nothing uses it.
+- **As built.** `crates/attenuo-audit/src/seal.rs`; the vectors in `crates/attenuo-audit/tests/vectors/sealed-v1.json`, made by `tests/seal_vectors.rs`, with envelopes that must not parse and envelopes that must not open, each with its error; and `scripts/check-seal-vectors.py`, which checks the whole file again with another AES-GCM and HKDF implementation and its own strict parser. CI runs it (job `seal-vectors`, with `cryptography` pinned by hash in `scripts/seal-vectors-requirements.txt`) when the sealing code, the vectors or the script change, and on every push to main. The written pass is [security review pass 21](../research/security-review-2026-12-09-pass21.md). Where the ADR left a detail open, the stricter reading was taken (the ADR's amendment of 2026-12-09 records the ones that change its text):
+  1. HKDF info is the canonical JSON of `[label, tenant, id]`, as the committed message is; salt empty; each output 32 bytes.
+  2. A commitment is a `Commitment` (64 lowercase hex characters when written), checked in constant time. `OpenOnlyDek` and `IndexKey` are only built by checking one, so a key read from a row cannot be used unchecked.
+  3. The index key is never used as a key itself. HKDF gives it a tag key (`["attenuo-index-tag-v1", tenant, ix]`) and a commitment key (`["attenuo-index-commit-v1", tenant, ix]`), so the same bytes under another tenant or epoch give other tags and another commitment.
+  4. The `field` of a tag is the header member's name: `subject` (the record's `originating_subject`), `agents` (one tag per agent), `server`, `tool`.
+  5. A record with no `tenant` is sealed and opened only under keys of the tenant `default`; a record that names `default` is refused when sealing, and an envelope whose `tenant` is `default` or not a tenant name is refused when parsing; the record, the DEK and the index key must name the same tenant.
+  6. Envelopes are parsed strictly: exactly their members, canonical bytes, base64url without padding that encodes back to the same text, a 12-byte nonce, `ct` (ciphertext, then the 16-byte tag) of at least 16 bytes, and lowercase tags. `chain_id` and `tenant` are present only when the record has them.
+  7. The value envelope is the object `{"ct", "dek", "nonce", "sealed"}`. Row key values keep their type in the associated data: text as JSON strings, integers as JSON numbers, so `"1"` and `1` are different cells. Integers are limited to plus or minus 2^53.
+  8. DEK and index key ids are 1 to 64 of `A-Z a-z 0-9 - _`; tenants are valid tenant names, `default` or `platform`; table and column names are `a-z 0-9 _`.
+  9. The opened plaintext must be the record's canonical JSON, as clear rows must be today. The module zeroes the plaintext it holds as bytes: the buffer a record or value opens into (on the refusal paths too; `open_value` returns it as `Zeroizing`), the canonical JSON a record is sealed from, and the re-encoding that opening compares with. It does not zero the `DecisionRecord` that `open_record` returns or the one passed to `seal_record`, the canonical JSON encoder's intermediate tree and any buffer it outgrows, or the JSON parser's scratch space; those are ordinary heap memory.
+  10. Key bytes go in and out as `KeyMaterial`: on the heap, zeroed when dropped, printed as `[redacted]`, with no `Clone`, comparison, `Display` or serialization, read only through `expose()`.
+  11. An encryption is counted before its nonce is drawn. So a failure of the random source still uses up one count, and an encryption refused at the limit is not counted. `seals_used` is there for rotation at half use.
+  12. `entry_hash_sealed` (hash v3) is a function of the module so that the vectors hold v3 hashes from the start (section 2); nothing calls it yet.
+  13. There is no fuzz target; a property test checks that no one-byte change to a stored envelope opens.
 
 ### PR 2. `attenuo-kms`, `KeyWrapper` and the `file` backend. Security review.
 
