@@ -398,6 +398,14 @@ The first code (plan PR 1, `crates/attenuo-audit/src/seal.rs`, vectors in `crate
 4. **Integer row keys** in a value's associated data are limited to plus or minus 2^53, the range in which every RFC 8785 encoder writes the same digits.
 5. **The chain depth shows.** `chain_depth` is sealed, but `leases` is clear (section 1) and `agents` holds one tag per agent, so the lengths of both give the depth of every entry. This is a known limit, not changed: the lease ids are clear because enforcement and the run view need them, and hiding the count of agent tags alone would hide nothing.
 
+### Amendment (2026-12-09): the key wrapper as built
+
+The second step (plan PR 2, `crates/attenuo-kms`) fixed these details of section 5.
+
+1. **One more key-class kind, `unwrap_refused`**: the wrapped key does not unwrap under this KEK and context (another tenant, id or purpose, another KEK, changed bytes). It withdraws the tenant's keys like the other key-class kinds.
+2. **The `file` backend wraps under a key derived from the KEK**: HKDF-SHA256, salt empty, info `attenuo-kek-file-wrap-v1`. The KEK is never used as a key itself, as with DEKs and index keys.
+3. **A key file that is gone or holds another key** is a key-class error at the next read (every `cache_seconds`). A new key is not taken up until a restart.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).
