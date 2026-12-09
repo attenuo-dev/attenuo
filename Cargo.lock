@@ -267,6 +267,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "attenuo-kms"
+version = "0.2.1"
+dependencies = [
+ "attenuo-core",
+ "attenuo-kms",
+ "base64 0.23.1",
+ "ring",
+ "rustix",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "attenuo-policy"
 version = "0.2.1"
 dependencies = [
