@@ -20,16 +20,22 @@
 # from its config file like the others, with a fake identity provider of its own
 # (examples/console_sso.rs). One allows the token form as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
 # a page on another origin cannot write, steps up once (the provider is told to make its
-# sign-ins old, so a reload needs a step-up), and signs out. All servers are stopped on exit, pass
-# or fail.
+# sign-ins old, so a reload needs a step-up), and signs out. One more server runs with tenancy on
+# (examples/console_tenants.rs: a real start still refuses `[tenancy] enabled = true`, so the
+# example turns it on through the test-only constructor) and sign-in, with three tenants that
+# use the same agent id, user, identity provider and upstream name, filled through
+# examples/mock_idp.rs and each tenant's routes; tests/console/tenants.test.cjs signs in with
+# roles in two of them and checks the tenant picker and every page for each tenant. All
+# servers are stopped on exit, pass or fail.
 #
 # Needs Node 20 or later and Playwright with its Chromium: `npm ci` in tests/console, then
 # `npx playwright install --with-deps chromium` (CI does both). A machine with Playwright
 # installed globally works without the `npm ci`.
 #
 # Environment:
-#   ATTENUO_BIN_DIR=DIR      use prebuilt attenuo-server, attenuo, examples/fake_mcp and
-#                            examples/console_sso from DIR
+#   ATTENUO_BIN_DIR=DIR      use prebuilt attenuo-server, attenuo, examples/fake_mcp,
+#                            examples/console_sso, examples/mock_idp and
+#                            examples/console_tenants (built with --features testing) from DIR
 #   CONSOLE_SMOKE_SHOTS=DIR  write the screenshots (one per page per theme) to DIR; by default
 #                            they go to a temp dir that is removed unless KEEP=1
 #   KEEP=1                   keep the temp dir (config, logs, screenshots) after the run
@@ -67,7 +73,8 @@ else
   echo "building attenuo-server, attenuo and fake_mcp..." >&2
   cargo build --locked -q -p attenuo-server -p attenuo-cli
   cargo build --locked -q -p attenuo-proxy --features testing --example fake_mcp
-  cargo build --locked -q -p attenuo-server --example console_sso
+  cargo build --locked -q -p attenuo-server --example console_sso --example mock_idp
+  cargo build --locked -q -p attenuo-server --features testing --example console_tenants
   BIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 fi
 SERVER_BIN="$BIN/attenuo-server"
@@ -76,12 +83,17 @@ FAKE_BIN="$BIN/examples/fake_mcp"
 [ -x "$FAKE_BIN" ] || FAKE_BIN="$BIN/fake_mcp"
 SSO_BIN="$BIN/examples/console_sso"
 [ -x "$SSO_BIN" ] || SSO_BIN="$BIN/console_sso"
+USER_IDP_BIN="$BIN/examples/mock_idp"
+[ -x "$USER_IDP_BIN" ] || USER_IDP_BIN="$BIN/mock_idp"
+TENANTS_BIN="$BIN/examples/console_tenants"
+[ -x "$TENANTS_BIN" ] || TENANTS_BIN="$BIN/console_tenants"
 
-# Thirteen distinct free ports: main, upstream, console, the read-only server's main and
-# console, the auto server's main and console, and the two sign-in servers' console, identity
-# provider and main.
+# Seventeen distinct free ports: main, upstream, console, the read-only server's main and
+# console, the auto server's main and console, the two sign-in servers' console, identity
+# provider and main, and the tenancy server's main, console, sign-in provider and users'
+# identity provider.
 PORTS=()
-while [ "${#PORTS[@]}" -lt 13 ]; do
+while [ "${#PORTS[@]}" -lt 17 ]; do
   p="$(free_port)"
   case " ${PORTS[*]:-} " in *" $p "*) ;; *) PORTS+=("$p") ;; esac
 done
@@ -98,6 +110,10 @@ SSO_OFF_UI_PORT="${PORTS[9]}"
 SSO_OFF_IDP_PORT="${PORTS[10]}"
 SSO_MAIN_PORT="${PORTS[11]}"
 SSO_OFF_MAIN_PORT="${PORTS[12]}"
+TEN_MAIN_PORT="${PORTS[13]}"
+TEN_UI_PORT="${PORTS[14]}"
+TEN_IDP_PORT="${PORTS[15]}"
+TEN_USER_IDP_PORT="${PORTS[16]}"
 
 # The demo policy plus a destructive tool the policy allows outright and asks about once the
 # run is tainted unless the call carries an approval, which the policy page's dry runs with
@@ -275,6 +291,122 @@ EOF
 sso_config "$WORK/sso" "$SSO_UI_PORT" "$SSO_IDP_PORT" true "$SSO_MAIN_PORT"
 sso_config "$WORK/sso-off" "$SSO_OFF_UI_PORT" "$SSO_OFF_IDP_PORT" false "$SSO_OFF_MAIN_PORT"
 
+# The tenancy server (tests/console/tenants.test.cjs): sign-in on, with the platform's mappings
+# (console-admins: the platform's admin; staff: the default tenant's operator) and three
+# tenants, each mapping its own group in its tenant.toml: alpha gives admin to team-alpha, beta
+# gives viewer to team-beta, gamma gives admin to team-gamma, which the user is not in. The
+# provider's user starts in staff, team-alpha and team-beta; the test adds console-admins
+# through the provider's control route for the platform pages. Every
+# tenant has the agent `planner` with the same secret, the users of the same identity provider
+# (examples/mock_idp.rs, user alice), the upstream `github`, and an operator token of its own,
+# which the test uses to fill and read the tenant over its routes. Each policy has ids of its
+# own tenant and asks for an approval before delete_repo. The display names hold markup, which
+# the page must show as text.
+TEN="$WORK/tenancy"
+mkdir -p "$TEN/tenants" "$TEN/keys"
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TEN/client-secret"
+chmod 600 "$TEN/client-secret"
+TEN_AGENT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+TEN_AGENT_DIGEST="$(printf '%s' "$TEN_AGENT_SECRET" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+USER_IDP="http://127.0.0.1:$TEN_USER_IDP_PORT"
+cat > "$TEN/config.toml" <<EOF
+[server]
+listen = "127.0.0.1:$TEN_MAIN_PORT"
+public_url = "http://127.0.0.1:$TEN_MAIN_PORT"
+
+[issuer]
+issuer = "http://127.0.0.1:$TEN_MAIN_PORT"
+audience = "attenuo"
+
+[audit]
+sqlite_path = "$TEN/audit.sqlite"
+
+[admin]
+token = "demo-admin-token"
+
+[tenancy]
+enabled = true
+directory = "$TEN/tenants"
+keys_directory = "$TEN/keys"
+egress_allow = ["mcp.example.com", "127.0.0.1/32"]
+
+[admin_ui]
+enabled = true
+listen = "127.0.0.1:$TEN_UI_PORT"
+allow_write = true
+
+[admin_ui.oidc]
+issuer = "http://127.0.0.1:$TEN_IDP_PORT"
+client_id = "attenuo-console"
+client_secret_file = "$TEN/client-secret"
+redirect_uri = "http://localhost:$TEN_UI_PORT/admin/ui/callback"
+scopes = ["openid", "profile", "groups"]
+tenant_claims = ["groups"]
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "console-admins"
+scope = "platform"
+role = "admin"
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "staff"
+tenant = "default"
+role = "operator"
+EOF
+TEN_OPERATOR_TOKENS=""
+for t in alpha beta gamma; do
+  case "$t" in beta) role=viewer ;; *) role=admin ;; esac
+  token="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  TEN_OPERATOR_TOKENS="$TEN_OPERATOR_TOKENS $t=$token"
+  mkdir -p "$TEN/tenants/$t"
+  cat > "$TEN/tenants/$t/policies.cedar" <<EOF
+@id("$t-permit")
+permit (principal, action, resource);
+
+@id("$t-ask")
+@obligation("approval")
+forbid (principal, action, resource)
+when { resource.name == "delete_repo" && !context.approval.present };
+EOF
+  cat > "$TEN/tenants/$t/tenant.toml" <<EOF
+display_name = "Team $t <b>bold</b>"
+
+[policy]
+policies_path = "policies.cedar"
+unknown_tools = "allow"
+
+[[agents]]
+id = "planner"
+secret_sha256 = "$TEN_AGENT_DIGEST"
+
+[[idps]]
+issuer = "$USER_IDP"
+client_ids = { planner = "agent-platform" }
+allowed_algs = ["ES256"]
+
+[[root_grants]]
+issuer = "$USER_IDP"
+agent = "planner"
+capabilities = ["github:*"]
+
+[[upstreams]]
+name = "github"
+url = "https://mcp.example.com/github"
+
+[[operators]]
+name = "ops"
+role = "admin"
+token_sha256 = "$(printf '%s\n' "$token" | "$CLI_BIN" admin operator hash)"
+
+[[console_roles]]
+claim = "groups"
+value = "team-$t"
+role = "$role"
+EOF
+done
+
 "$FAKE_BIN" --port "$MCP_PORT" > "$WORK/fake-mcp.out" 2> "$WORK/fake-mcp.log" &
 PIDS+=($!)
 RUST_LOG=warn "$SERVER_BIN" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
@@ -293,6 +425,18 @@ RUST_LOG=warn "$SERVER_BIN" --config "$WORK/sso/config.toml" > "$WORK/server-sso
 PIDS+=($!)
 RUST_LOG=warn "$SERVER_BIN" --config "$WORK/sso-off/config.toml" > "$WORK/server-sso-off.log" 2>&1 &
 PIDS+=($!)
+"$USER_IDP_BIN" --port "$TEN_USER_IDP_PORT" > "$WORK/user-idp.out" 2> "$WORK/user-idp.log" &
+PIDS+=($!)
+"$SSO_BIN" --config "$TEN/config.toml" --idp-port "$TEN_IDP_PORT" \
+    --name "Tess <i>Tenant</i>" --group staff --group team-alpha \
+    --group team-beta > "$WORK/idp-tenancy.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 100); do
+  grep -q listening "$WORK/user-idp.out" 2>/dev/null && break
+  sleep 0.1
+done
+RUST_LOG=warn "$TENANTS_BIN" --config "$TEN/config.toml" > "$WORK/server-tenancy.log" 2>&1 &
+PIDS+=($!)
 
 for _ in $(seq 1 100); do
   curl -sf -o /dev/null "http://127.0.0.1:$MAIN_PORT/healthz" \
@@ -301,10 +445,11 @@ for _ in $(seq 1 100); do
     && curl -sf -o /dev/null "http://127.0.0.1:$AUTO_UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$SSO_UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$SSO_OFF_UI_PORT/admin/ui/" \
+    && curl -sf -o /dev/null "http://127.0.0.1:$TEN_UI_PORT/admin/ui/" \
     && grep -q listening "$WORK/fake-mcp.out" 2>/dev/null && break
   sleep 0.1
 done
-for port in "$UI_PORT" "$RO_UI_PORT" "$AUTO_UI_PORT" "$SSO_UI_PORT" "$SSO_OFF_UI_PORT"; do
+for port in "$UI_PORT" "$RO_UI_PORT" "$AUTO_UI_PORT" "$SSO_UI_PORT" "$SSO_OFF_UI_PORT" "$TEN_UI_PORT"; do
   curl -sf -o /dev/null "http://127.0.0.1:$port/admin/ui/" || { echo "server on $port did not start" >&2; exit 1; }
 done
 
@@ -336,6 +481,13 @@ CONSOLE_SMOKE_SSO_SERVER="http://127.0.0.1:$SSO_MAIN_PORT" \
 CONSOLE_SMOKE_SSO_OFF_UI="http://localhost:$SSO_OFF_UI_PORT" \
 CONSOLE_SMOKE_SSO_NAME="$SSO_NAME" \
 CONSOLE_SMOKE_SSO_IDP="http://127.0.0.1:$SSO_IDP_PORT" \
+CONSOLE_SMOKE_TEN_UI="http://localhost:$TEN_UI_PORT" \
+CONSOLE_SMOKE_TEN_SERVER="http://127.0.0.1:$TEN_MAIN_PORT" \
+CONSOLE_SMOKE_TEN_IDP="http://127.0.0.1:$TEN_IDP_PORT" \
+CONSOLE_SMOKE_TEN_USER_IDP="$USER_IDP" \
+CONSOLE_SMOKE_TEN_AGENT_SECRET="$TEN_AGENT_SECRET" \
+CONSOLE_SMOKE_TEN_OPERATOR_TOKENS="$TEN_OPERATOR_TOKENS" \
+CONSOLE_SMOKE_TEN_DIR="$TEN/tenants" \
   node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs" \
-    "$ROOT/tests/console/signin.test.cjs"
+    "$ROOT/tests/console/signin.test.cjs" "$ROOT/tests/console/tenants.test.cjs"
 echo "console browser smoke test passed in $(( $(date +%s) - start ))s; screenshots in $SHOTS" >&2

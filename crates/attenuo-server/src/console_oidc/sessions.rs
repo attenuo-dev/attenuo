@@ -17,6 +17,14 @@ use attenuo_audit::{
 };
 use serde_json::{Map, Value};
 
+/// How many live sessions a sign-in whose roles all come from tenant files may find (seven
+/// eighths of `max_sessions`, at least one): the rest of the cap is kept for sign-ins with a
+/// role from the platform's own config (on the platform or in the default tenant), so that a
+/// tenant whose mapping matches many accounts cannot fill the session table.
+pub fn tenant_share(max_sessions: usize) -> usize {
+    (max_sessions / 8 * 7).max(1)
+}
+
 /// Why a store call did not do what was asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionStoreError {
@@ -30,6 +38,10 @@ pub enum SessionStoreError {
     /// The callback's taken sign-in is gone: a revocation cancelled every sign-in in progress.
     #[error("the sign-in was cancelled")]
     SignInGone,
+    /// The sign-in's roles all come from tenant files, and such sessions are at their share of
+    /// [`ConsoleLimits::max_sessions`] ([`tenant_share`]).
+    #[error("too many console sessions of tenant roles are live")]
+    TenantShareFull,
     /// The store failed, or this node does not lead (Postgres).
     #[error("the session store failed: {0}")]
     Store(String),
@@ -156,20 +168,30 @@ impl Sessions {
     /// # Errors
     ///
     /// [`SessionStoreError::SignInGone`] when a revocation cancelled the sign-in;
-    /// [`SessionStoreError::SessionsFull`] at the total cap; [`SessionStoreError::Store`].
+    /// [`SessionStoreError::SessionsFull`] at the total cap;
+    /// [`SessionStoreError::TenantShareFull`] when `tenant_only` (the session's roles all come
+    /// from tenant files) and [`tenant_share`] sessions are live; [`SessionStoreError::Store`].
     pub async fn finish(
         &self,
         login_state: [u8; 32],
         session: ConsoleSession,
         now: i64,
+        tenant_only: bool,
     ) -> Result<usize, SessionStoreError> {
         let put = self
-            .run(move |s, l| s.console_finish_sign_in(&login_state, &session, l, now))
+            .run(move |s, l| {
+                let mut l = *l;
+                if tenant_only {
+                    l.max_sessions = tenant_share(l.max_sessions);
+                }
+                s.console_finish_sign_in(&login_state, &session, &l, now)
+            })
             .await?;
         #[cfg(test)]
         self.fault("finish")?;
         match put {
             SessionPut::Created { ended } => Ok(ended),
+            SessionPut::Full if tenant_only => Err(SessionStoreError::TenantShareFull),
             SessionPut::Full => Err(SessionStoreError::SessionsFull),
             SessionPut::SignInGone => Err(SessionStoreError::SignInGone),
         }
@@ -186,6 +208,21 @@ impl Sessions {
         now: i64,
     ) -> Result<Option<ConsoleSession>, SessionStoreError> {
         self.run(move |s, l| s.console_touch_session(&id_sha256, l, now))
+            .await
+    }
+
+    /// The live session keyed by `id_sha256`, read only: nothing is written
+    /// ([`ConsoleSessionStore::console_peek_session`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionStoreError::Store`].
+    pub async fn peek(
+        &self,
+        id_sha256: [u8; 32],
+        now: i64,
+    ) -> Result<Option<ConsoleSession>, SessionStoreError> {
+        self.run(move |s, l| s.console_peek_session(&id_sha256, l, now))
             .await
     }
 
@@ -310,5 +347,104 @@ impl Sessions {
     ) -> Result<ConsolePrune, SessionStoreError> {
         self.run(move |s, l| s.console_prune(l, now, max_rows))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sessions(max_sessions: usize) -> Sessions {
+        Sessions::new(
+            Arc::new(attenuo_audit::MemoryLeaseStore::new()),
+            ConsoleLimits {
+                idle_seconds: 900,
+                touch_every_seconds: 60,
+                clock_step_seconds: 30,
+                max_sessions,
+                max_sessions_per_subject: 8,
+                max_pending_logins: 64,
+                max_pending_logins_per_client: 64,
+            },
+        )
+    }
+
+    /// A sign-in of number `n` taken, and its session, for the account `sub-{n}`.
+    async fn begin(s: &Sessions, n: u8, now: i64) -> ([u8; 32], ConsoleSession) {
+        let state = [n; 32];
+        s.put_login(
+            ConsoleLogin {
+                state_sha256: state,
+                binding_sha256: [n ^ 0xff; 32],
+                client: "127.0.0.1".into(),
+                created_at: now,
+                expires_at: now + 600,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(s.take_login(state, now).await.unwrap().is_some());
+        let mut claims = Map::new();
+        claims.insert("groups".into(), json!(["staff"]));
+        let session = ConsoleSession {
+            id_sha256: [n.wrapping_add(0x80); 32],
+            issuer: "https://idp.example".into(),
+            subject: format!("sub-{n}"),
+            display: format!("user {n}"),
+            claims,
+            role: "viewer".into(),
+            csrf_sha256: [n.wrapping_add(0x40); 32],
+            auth_time: Some(now),
+            acr: None,
+            created_at: now,
+            last_seen: now,
+            expires_at: now + 3600,
+        };
+        (state, session)
+    }
+
+    /// Seven eighths of the cap, never zero.
+    #[test]
+    fn the_tenant_share_is_seven_eighths_of_the_cap() {
+        assert_eq!(tenant_share(4096), 3584);
+        assert_eq!(tenant_share(16), 14);
+        assert_eq!(tenant_share(8), 7);
+        assert_eq!(tenant_share(7), 1);
+        assert_eq!(tenant_share(1), 1);
+    }
+
+    /// With a cap of 16, sessions whose roles all come from tenant files stop at 14 live with
+    /// their own error; a session with a platform role still gets the last two places, and
+    /// then the cap's own error.
+    #[tokio::test]
+    async fn tenant_only_sessions_leave_the_last_eighth_to_the_platform() {
+        let s = sessions(16);
+        let now = 1_800_000_000;
+        for n in 0..14 {
+            let (state, session) = begin(&s, n, now).await;
+            s.finish(state, session, now, true).await.unwrap();
+        }
+        let (state, session) = begin(&s, 14, now).await;
+        assert_eq!(
+            s.finish(state, session, now, true).await,
+            Err(SessionStoreError::TenantShareFull)
+        );
+        for n in 15..17 {
+            let (state, session) = begin(&s, n, now).await;
+            s.finish(state, session, now, false).await.unwrap();
+        }
+        assert_eq!(s.live(now).await.unwrap(), 16);
+        let (state, session) = begin(&s, 17, now).await;
+        assert_eq!(
+            s.finish(state, session, now, false).await,
+            Err(SessionStoreError::SessionsFull)
+        );
+        let (state, session) = begin(&s, 18, now).await;
+        assert_eq!(
+            s.finish(state, session, now, true).await,
+            Err(SessionStoreError::TenantShareFull)
+        );
     }
 }

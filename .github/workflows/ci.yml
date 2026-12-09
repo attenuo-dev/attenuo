@@ -142,6 +142,10 @@ jobs:
       # `testing` feature, which `--all-targets` turns on (a call to a test-only method builds
       # there and fails here).
       - run: cargo check -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres --locked
+      # The server's test-only `testing` feature (the tenancy constructor of the console's
+      # browser test, `build_with_tenancy_for_tests`, and `examples/console_tenants.rs`), which
+      # `--all-targets` above leaves out: the library and that one example only.
+      - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
   # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
@@ -528,7 +532,9 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
       # The script also builds examples/console_sso, the fake identity provider of the console
-      # sign-in tests (tests/console/signin.test.cjs), whose consoles are real servers.
+      # sign-in tests (tests/console/signin.test.cjs), whose consoles are real servers, and
+      # examples/mock_idp and examples/console_tenants (the tenancy server of
+      # tests/console/tenants.test.cjs, with the test-only `testing` feature).
       - name: Console browser smoke test
         env:
           CONSOLE_SMOKE_SHOTS: ${{ runner.temp }}/console-screenshots

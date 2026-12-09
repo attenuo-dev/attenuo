@@ -32,6 +32,10 @@ otel = [
 ]
 # Wrappers over crate-private ceiling code for the cargo-fuzz targets in `fuzz/`. Not an API.
 fuzzing = []
+# Test-only constructors for the console's browser test of the tenant views
+# (`examples/console_tenants.rs`, `scripts/console-smoke.sh`): a server with `[tenancy]` on,
+# which a real start still refuses. Release builds and the image never turn it on.
+testing = []
 # The experimental Postgres store with its leader lease (ADR-0037): `[store] backend =
 # "postgres"`. Off in a default build (which refuses that config); the release binaries and
 # the image are built with it.
@@ -122,3 +126,7 @@ harness = false
 [[bench]]
 name = "token_cache"
 harness = false
+
+[[example]]
+name = "console_tenants"
+required-features = ["testing"]

@@ -21,8 +21,10 @@
 //! The ID token's `sub` is `--subject`, its `name` is `--name` and its `groups` claim holds
 //! each `--group`. Its `auth_time` is now for an authorization request with `prompt=login` (a
 //! step-up), and otherwise now less the sign-in age, 0 at start: `POST /control/auth-age`
-//! with the body `{"seconds": N}` sets it, so a test makes an old sign-in without waiting. It
-//! prints `listening` once its listener is bound.
+//! with the body `{"seconds": N}` sets it, so a test makes an old sign-in without waiting.
+//! `POST /control/groups` with the body `{"groups": [..]}` sets the `groups` of the next sign-ins,
+//! so a test signs in as a user of other groups. It prints `listening` once its listener is
+//! bound.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -84,7 +86,7 @@ struct Idp {
     console_origin: String,
     subject: String,
     name: String,
-    groups: Vec<String>,
+    groups: Mutex<Vec<String>>,
     key: EncodingKey,
     x: String,
     grants: Mutex<HashMap<String, Grant>>,
@@ -208,7 +210,7 @@ async fn token(State(s): State<Shared>, headers: HeaderMap, body: String) -> Res
     let claims = json!({
         "iss": s.issuer, "aud": s.client_id, "sub": s.subject,
         "iat": now, "exp": now + 300, "auth_time": auth_time,
-        "nonce": nonce, "name": s.name, "groups": s.groups,
+        "nonce": nonce, "name": s.name, "groups": s.groups.lock().expect("groups lock").clone(),
     });
     let mut h = Header::new(Algorithm::EdDSA);
     h.kid = Some(KID.into());
@@ -227,6 +229,27 @@ async fn auth_age(State(s): State<Shared>, Json(body): Json<Value>) -> Response 
         Some(n) if (0..=86_400).contains(&n) => {
             s.auth_age.store(n, Ordering::SeqCst);
             Json(json!({ "seconds": n })).into_response()
+        }
+        _ => refuse("invalid_request"),
+    }
+}
+
+/// `POST /control/groups`, body `{"groups": ["..", ..]}` (at most 16 short strings): the
+/// `groups` claim of the next sign-ins. A test control, as the rest of this provider.
+async fn groups(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
+    let list: Option<Vec<String>> = body.get("groups").and_then(Value::as_array).and_then(|a| {
+        a.iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|g| !g.is_empty() && g.len() <= 64)
+                    .map(str::to_owned)
+            })
+            .collect()
+    });
+    match list {
+        Some(list) if list.len() <= 16 => {
+            *s.groups.lock().expect("groups lock") = list.clone();
+            Json(json!({ "groups": list })).into_response()
         }
         _ => refuse("invalid_request"),
     }
@@ -284,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
         console_origin,
         subject: args.subject,
         name: args.name,
-        groups: args.groups,
+        groups: Mutex::new(args.groups),
         key: EncodingKey::from_ed_der(pkcs8.as_ref()),
         x: URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
         grants: Mutex::default(),
@@ -297,6 +320,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/jwks", get(jwks))
         .route("/logout", get(logout))
         .route("/control/auth-age", post(auth_age))
+        .route("/control/groups", post(groups))
         .with_state(idp);
     let idp_listener = tokio::net::TcpListener::bind(("127.0.0.1", args.idp_port)).await?;
 

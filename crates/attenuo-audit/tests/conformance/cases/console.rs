@@ -317,6 +317,51 @@ pub fn sessions_end_by_idle_absolute_and_a_clock_step(f: &dyn Factory) {
         .is_none());
 }
 
+/// A peek reads a live session and writes nothing: `last_seen` stays, and a session that
+/// ended is `None` but still there (a touch then ends it).
+pub fn a_peek_writes_nothing(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let id = key(0x5e, 7);
+    assert!(
+        s(&db)
+            .console_peek_session(&id, &LIMITS, NOW)
+            .unwrap()
+            .is_none(),
+        "{name}: no such session"
+    );
+    s(&db)
+        .console_create_session(&session(7, "alice", NOW), &LIMITS, NOW)
+        .unwrap();
+    // A minute on, a touch would move last_seen; a peek does not.
+    let got = s(&db).console_peek_session(&id, &LIMITS, NOW + 60).unwrap();
+    assert_eq!(got, Some(session(7, "alice", NOW)), "{name}");
+    let got = s(&db)
+        .console_touch_session(&id, &LIMITS, NOW + 61)
+        .unwrap();
+    assert_eq!(
+        got.unwrap().last_seen,
+        NOW + 61,
+        "{name}: the peek moved nothing"
+    );
+    // Ended (idle): `None`, and the row is still there for the live count to skip.
+    let idle = NOW + 61 + 900;
+    assert!(
+        s(&db)
+            .console_peek_session(&id, &LIMITS, idle)
+            .unwrap()
+            .is_none(),
+        "{name}: ended"
+    );
+    assert!(
+        s(&db)
+            .console_peek_session(&id, &LIMITS, NOW + 62)
+            .unwrap()
+            .is_some(),
+        "{name}: a peek of an ended session deleted it"
+    );
+}
+
 pub fn the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
