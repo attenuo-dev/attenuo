@@ -134,8 +134,15 @@ function reloadPanel(spec, writes) {
     out);
 }
 
-/** The kinds of reload with a request in flight: one of each kind at a time. */
+/** The kinds of reload with a request in flight: one of each kind at a time. They are the
+ * selected tenant's: a switch of tenant drops the request (its promise never settles) and
+ * forgets them (forgetReloadsInFlight), and so does a lock. */
 export const inFlight = new Set();
+
+/** Forget the reloads in flight: at a switch of tenant or a lock, whose requests are dropped. */
+export function forgetReloadsInFlight() {
+  inFlight.clear();
+}
 
 /** The confirmation: what the reload does, its options (all off), then Reload or Cancel. */
 function openReload(spec, out, opener) {

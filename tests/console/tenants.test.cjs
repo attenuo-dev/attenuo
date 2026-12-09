@@ -17,8 +17,17 @@
 // lands after a switch to beta is dropped; an approval grant in alpha
 // with an old sign-in steps up and is retried in alpha; then the platform's admin (a second
 // sign-in with the platform's group) lists the tenants and opens an access to gamma, which the
-// picker then lists with its end. Every page is checked in both themes.
+// picker then lists with its end. Then: a reload in flight at a switch does not block the next
+// one; a download is aborted at a switch; selecting the same tenant aborts nothing, a platform
+// read survives a switch and the picker is inert while an access is opened; a path with a `.`
+// or `..` segment is never sent; the step-up's kept action is checked against whoami; the URL
+// builder refuses what it must; a lock and a sign-out drop what is in flight; a tenant's own
+// operator logs in with its token and sees its tenant only; and an access that ends moves the
+// page off the tenant, its cached policies forgotten. Every page is checked in both themes.
 'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -36,6 +45,9 @@ const IDP = need('CONSOLE_SMOKE_TEN_IDP');
 const USER_IDP = need('CONSOLE_SMOKE_TEN_USER_IDP');
 const AGENT_SECRET = need('CONSOLE_SMOKE_TEN_AGENT_SECRET');
 const OPERATORS = Object.fromEntries(need('CONSOLE_SMOKE_TEN_OPERATOR_TOKENS').trim().split(/\s+/).map((p) => p.split('=')));
+const TENANTS_DIR = need('CONSOLE_SMOKE_TEN_DIR');
+/** The tenancy server's `[admin] token` (scripts/console-smoke.sh). */
+const PLATFORM_TOKEN = 'demo-admin-token';
 const SHOTS = process.env.CONSOLE_SMOKE_SHOTS;
 const NAME = 'Tess <i>Tenant</i>';
 const TENANTS = ['alpha', 'beta', 'gamma'];
@@ -466,6 +478,339 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     assert.ok(!text.includes(data.alpha.tool) && !text.includes(data.beta.tool), 'another tenant\'s data on gamma\'s page');
     await noStorage(p);
     assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
+  } finally {
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+/** Hold the requests whose path `match` accepts until `release()`; `seen` resolves at the first. */
+async function holdRequests(page, match) {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  let seen;
+  const asked = new Promise((r) => { seen = r; });
+  const handler = async (route) => {
+    seen(route.request());
+    await held;
+    try { await route.continue(); } catch { /* the page aborted it */ }
+  };
+  const pred = (u) => match(u.pathname);
+  await page.route(pred, handler);
+  return {
+    asked,
+    release: async () => {
+      release();
+      await page.unroute(pred, handler);
+    },
+  };
+}
+
+/** Wait until the page aborts a request whose path `match` accepts. */
+function abortOf(page, match) {
+  return page.waitForEvent('requestfailed', {
+    predicate: (r) => match(new URL(r.url()).pathname) && /ERR_ABORTED/.test(r.failure()?.errorText || ''),
+    timeout: 5000,
+  });
+}
+
+test('a reload in flight when the tenant changes does not block the next one', async () => {
+  // The step-up test above leaves its expected 401s.
+  c.problems.length = 0;
+  await select(c, 'alpha');
+  await c.go('#/reload');
+  await c.page.locator('#reload-keys button.primary').click();
+  const hold = await holdRequests(c.page, (p) => p === '/t/alpha/admin/keys/reload');
+  try {
+    await c.page.locator('dialog[open] button[type="submit"]').click();
+    await hold.asked;
+    const aborted = abortOf(c.page, (p) => p === '/t/alpha/admin/keys/reload');
+    await select(c, 'beta');
+    await aborted;
+    assert.equal(await c.page.locator('dialog').count(), 0, 'the dialog outlived the switch');
+    await select(c, 'alpha');
+    await c.go('#/reload');
+    await c.page.locator('#reload-keys button.primary').click();
+    // The kind is free again: the confirmation opens.
+    await c.page.locator('#reload-keys-title').waitFor({ timeout: 5000 });
+    await c.page.locator('dialog[open] button', { hasText: 'Cancel' }).click();
+  } finally {
+    await hold.release();
+  }
+  assert.deepEqual(await problemsBut(c, [/request failed: POST .*\/t\/alpha\/admin\/keys\/reload/]), []);
+  c.problems.length = 0;
+});
+
+test('a download is aborted when the tenant changes, and nothing is saved', async () => {
+  await select(c, 'alpha');
+  await c.go('#/audit');
+  await c.page.locator('#main table tbody tr').first().waitFor();
+  const downloads = [];
+  const onDownload = (d) => downloads.push(d.suggestedFilename());
+  c.page.on('download', onDownload);
+  const hold = await holdRequests(c.page, (p) => p === '/t/alpha/admin/audit/export');
+  try {
+    await c.page.getByRole('button', { name: 'Export this range' }).click();
+    await hold.asked;
+    const aborted = abortOf(c.page, (p) => p === '/t/alpha/admin/audit/export');
+    await select(c, 'beta');
+    await aborted;
+  } finally {
+    await hold.release();
+  }
+  await c.go('#/policy');
+  await c.page.locator('#main', { hasText: 'beta-permit' }).waitFor();
+  c.page.off('download', onDownload);
+  assert.deepEqual(downloads, [], 'alpha\'s export was saved after the switch');
+  assert.equal((await c.page.locator('#status').innerText()).trim(), '');
+  assert.deepEqual(await problemsBut(c, [/request failed: GET .*\/t\/alpha\/admin\/audit\/export/]), []);
+  c.problems.length = 0;
+});
+
+test('selecting the selected tenant again aborts nothing', async () => {
+  await select(c, 'alpha');
+  await c.go('#/policy');
+  await c.page.locator('#main', { hasText: 'alpha-permit' }).waitFor();
+  const hold = await holdRequests(c.page, (p) => p === '/t/alpha/admin/audit');
+  try {
+    await c.go('#/audit');
+    await hold.asked;
+    assert.equal(await c.page.evaluate(async () => (await import('/admin/ui/api.js')).selectTenant('alpha')), true);
+  } finally {
+    await hold.release();
+  }
+  await c.page.locator('#main', { hasText: data.alpha.tool }).waitFor({ timeout: 5000 });
+  assert.deepEqual(await problemsBut(c, []), []);
+  c.problems.length = 0;
+});
+
+test('a path with an empty, "." or ".." segment is never sent', async () => {
+  await select(c, 'alpha');
+  await c.go('#/audit');
+  await c.page.locator('#main table tbody tr').first().waitFor();
+  const requests = recordAdminRequests(c.page);
+  for (const hash of ['#/approval/.', '#/lease/..', '#/lease/%2e%2E', '#/entry/..']) {
+    await c.go(hash);
+    await c.page.locator('#status', { hasText: 'segment, so it is not sent' }).waitFor({ timeout: 5000 });
+  }
+  assert.deepEqual(requests, [], 'a path with a dot segment was sent');
+  const urls = await c.page.evaluate(async () => {
+    const { tenantUrl } = await import('/admin/ui/api.js');
+    return [
+      tenantUrl('/admin/approvals/.', false, 'alpha'),
+      tenantUrl('/admin/leases/../tree', false, 'alpha'),
+      tenantUrl('/admin/leases/%2E%2e/tree', false, 'alpha'),
+      tenantUrl('/admin//audit', false, 'alpha'),
+      tenantUrl('/admin/tenants/./access', true),
+    ];
+  });
+  assert.deepEqual(urls, [null, null, null, null, null]);
+  c.problems.length = 0;
+});
+
+test('the URL builder takes a tenant route and a well-formed name only', async () => {
+  const urls = await c.page.evaluate(async () => {
+    const { tenantUrl, isTenantRoute } = await import('/admin/ui/api.js');
+    return {
+      routes: ['/admin/audit', '/admin/leases/x/tree', '/admin/tenants', '/admin/operators/reload', '/admin/audit/prune'].map(isTenantRoute),
+      urls: [
+        tenantUrl('/admin/audit?limit=1', false, 'alpha'),
+        tenantUrl('/admin/audit', false, 'default'),
+        tenantUrl('/admin/operators/reload', false, 'alpha'),
+        tenantUrl('/admin/operators/reload', false, 'default'),
+        tenantUrl('/admin/audit', false, '../x'),
+        tenantUrl('/admin/audit', false, 'attenuo-x'),
+        tenantUrl('/admin/audit', false, 'platform'),
+        tenantUrl('/admin/audit', false, 'Alpha'),
+        tenantUrl('/admin/audit', false, null),
+        tenantUrl('/admin/tenants', true),
+      ],
+    };
+  });
+  assert.deepEqual(urls.routes, [true, true, false, false, false]);
+  assert.deepEqual(urls.urls, [
+    '/t/alpha/admin/audit?limit=1', '/admin/audit', null, '/admin/operators/reload',
+    null, null, null, null, null, '/admin/tenants',
+  ]);
+});
+
+test('the step-up\'s kept action is checked: a malformed tenant is dropped, one whoami no longer lists is not sent', async () => {
+  const kept = (tenant) => ({
+    method: 'POST', path: `/admin/approvals/${data.gamma.approval}`, body: { decision: 'grant' },
+    hash: '#/approvals', at: Date.now(), tenant, platform: false,
+  });
+  const taken = await c.page.evaluate(async (actions) => {
+    const { takeStepUpAction } = await import('/admin/ui/api.js');
+    const out = [];
+    for (const a of actions) {
+      sessionStorage.setItem('attenuo-console-step-up', JSON.stringify(a));
+      const t = takeStepUpAction();
+      out.push(t && t.tenant);
+    }
+    return out;
+  }, [kept('../x'), kept('Gamma'), kept('attenuo-x'), kept('gamma'), kept(null)]);
+  assert.deepEqual(taken, [null, null, null, 'gamma', null]);
+  // Back from a step-up with an action for gamma, where whoami lists no role: nothing is sent.
+  await c.page.evaluate((a) => sessionStorage.setItem('attenuo-console-step-up', JSON.stringify(a)), kept('gamma'));
+  const requests = recordAdminRequests(c.page);
+  await c.page.goto(`${UI}/admin/ui/?step_up=done`);
+  await c.page.locator('#status', { hasText: 'was not sent: you have no role in that tenant now' }).waitFor();
+  assert.deepEqual(requests.filter((r) => r.method === 'POST'), [], 'the kept action was sent');
+  assert.equal((await asOperator('gamma', `/admin/approvals/${data.gamma.approval}`)).state, 'pending');
+  await noStorage(c);
+  c.problems.length = 0;
+});
+
+test('a sign-out drops the requests in flight, a platform read\'s too', async () => {
+  await setGroups([...BASE_GROUPS, 'console-admins']);
+  const p = await Console.open(UI);
+  try {
+    await signIn(p);
+    await select(p, 'alpha');
+    await p.go('#/policy');
+    await p.page.locator('#main', { hasText: 'alpha-permit' }).waitFor();
+    // A platform read survives a switch of tenant.
+    const tenantsRead = await holdRequests(p.page, (x) => x === '/admin/tenants');
+    try {
+      await p.go('#/platform');
+      await tenantsRead.asked;
+      await select(p, 'beta');
+    } finally {
+      await tenantsRead.release();
+    }
+    await p.page.locator('#platform-tenants tbody tr').first().waitFor({ timeout: 5000 });
+    // The picker is inert while an access is opened.
+    const access = await holdRequests(p.page, (x) => x === '/admin/tenants/gamma/access');
+    try {
+      await p.page.locator('#access-tenant').selectOption('gamma');
+      await p.page.locator('#access-reason').fill('smoke test: the picker waits');
+      await p.page.locator('#access-open').click();
+      await access.asked;
+      assert.equal(await p.page.locator('#tenant-select').isDisabled(), true, 'the picker is live during an access');
+      await p.page.evaluate(() => {
+        const s = document.getElementById('tenant-select');
+        s.value = 'alpha';
+        s.dispatchEvent(new Event('change'));
+      });
+      assert.equal(await p.page.locator('#tenant-select').inputValue(), 'beta');
+    } finally {
+      await access.release();
+    }
+    await p.page.locator('#access-result .callout.ok').waitFor();
+    assert.equal(await p.page.locator('#tenant-select').isDisabled(), false);
+    assert.equal(await p.page.locator('#tenant-select').inputValue(), 'beta');
+    // A tenant read and a platform read in flight at a sign-out: both aborted.
+    await p.go('#/policy');
+    await p.page.locator('#main', { hasText: 'beta-permit' }).waitFor();
+    const tenantHold = await holdRequests(p.page, (x) => x === '/t/beta/admin/audit');
+    const platformHold = await holdRequests(p.page, (x) => x === '/admin/tenants');
+    try {
+      await p.go('#/audit');
+      await tenantHold.asked;
+      // The tenants list, read by the page's own api() as the Platform page does.
+      p.page.evaluate(async () => {
+        const { api } = await import('/admin/ui/api.js');
+        api('/admin/tenants', { platform: true }).catch(() => {});
+      }).catch(() => {});
+      await platformHold.asked;
+      const aborted = Promise.all([
+        abortOf(p.page, (x) => x === '/t/beta/admin/audit'),
+        abortOf(p.page, (x) => x === '/admin/tenants'),
+      ]);
+      await p.page.locator('#lock').click();
+      await aborted;
+      await p.page.locator('#sign-in').waitFor();
+    } finally {
+      await tenantHold.release();
+      await platformHold.release();
+    }
+  } finally {
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+test('a tenant\'s own operator logs in with its token and sees its tenant only; Lock drops what is in flight', async () => {
+  const p = await Console.open(UI);
+  try {
+    const requests = recordAdminRequests(p.page);
+    await p.page.locator('#sign-in').waitFor();
+    await p.page.locator('#token-tenant summary').click();
+    await p.page.locator('#admin-token-tenant').fill('alpha');
+    await p.page.locator('#admin-token').fill(OPERATORS.alpha);
+    await p.page.getByRole('button', { name: 'Log in' }).click();
+    await p.page.locator('#nav:not([hidden])').waitFor();
+    assert.deepEqual(await pickerOptions(p), [['alpha', 'alpha']]);
+    assert.equal(await p.page.locator('#nav-platform').isHidden(), true, 'a Platform link for a tenant operator');
+    assert.equal(await p.page.locator('#whoami').innerText(), 'ops · admin');
+    await p.page.locator('#main', { hasText: data.alpha.tool }).waitFor();
+    await p.go('#/platform');
+    await p.page.locator('#main h1', { hasText: 'Not found' }).waitFor();
+    await p.go('#/policy');
+    await p.page.locator('#main', { hasText: 'alpha-permit' }).waitFor();
+    const text = await pageText(p);
+    for (const t of ['beta', 'gamma']) assert.ok(!text.includes(data[t].tool) && !text.includes(`${t}-permit`), `${t} shows`);
+    for (const r of requests) assert.ok(r.path.startsWith('/t/alpha/admin/'), `a request outside alpha: ${r.path}`);
+    // Lock with a read in flight: it is aborted.
+    const hold = await holdRequests(p.page, (x) => x === '/t/alpha/admin/audit');
+    try {
+      await p.go('#/audit');
+      await hold.asked;
+      const aborted = abortOf(p.page, (x) => x === '/t/alpha/admin/audit');
+      await p.page.locator('#lock').click();
+      await aborted;
+    } finally {
+      await hold.release();
+    }
+    await p.page.locator('#sign-in').waitFor();
+    // Another tenant's name with alpha's token: refused, nothing kept.
+    await p.page.locator('#token-tenant summary').click();
+    await p.page.locator('#admin-token-tenant').fill('beta');
+    await p.page.locator('#admin-token').fill(OPERATORS.alpha);
+    await p.page.getByRole('button', { name: 'Log in' }).click();
+    await p.page.locator('.login .callout.bad', { hasText: 'That token was refused for that tenant.' }).waitFor();
+    await noStorage(p);
+  } finally {
+    await p.close();
+  }
+});
+
+test('an access that ends moves the page off the tenant, its cached policies forgotten', async () => {
+  await setGroups([...BASE_GROUPS, 'console-admins']);
+  const p = await Console.open(UI);
+  try {
+    await signIn(p);
+    await p.go('#/platform');
+    await p.page.locator('#access-tenant').selectOption('gamma');
+    await p.page.locator('#access-reason').fill('smoke test: an access that ends');
+    await p.page.locator('#access-open').click();
+    await p.page.locator('#access-result .callout.ok').waitFor();
+    await select(p, 'gamma');
+    await p.go('#/policy');
+    await p.page.locator('#main', { hasText: 'gamma-permit' }).waitFor();
+    await p.go('#/audit');
+    await p.page.locator('#main', { hasText: data.gamma.tool }).waitFor();
+    // A tenants reload that loads gamma with other files ends every access to it.
+    const file = path.join(TENANTS_DIR, 'gamma', 'tenant.toml');
+    fs.appendFileSync(file, '\n# changed by the browser test\n');
+    const resp = await fetch(`${SERVER}/admin/tenants/reload`, {
+      method: 'POST', headers: { Authorization: `Bearer ${PLATFORM_TOKEN}`, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(resp.status, 200, await resp.text());
+    // The next page of gamma answers as a tenant that does not exist: the page reads whoami
+    // again and moves to the default tenant, whose policy page is its own (gamma's policies,
+    // which the page had read, are not shown).
+    await p.go('#/approvals');
+    await p.page.locator('#status', { hasText: 'You no longer have a role in gamma; showing default.' }).waitFor({ timeout: 5000 });
+    assert.equal(await p.page.locator('#tenant-select').inputValue(), 'default');
+    assert.deepEqual((await pickerOptions(p)).map(([v]) => v), ['alpha', 'beta', 'default']);
+    await p.page.locator('#main section, #main .empty, #main table').first().waitFor();
+    await p.go('#/policy');
+    await p.page.locator('#main .policy-item, #main .empty').first().waitFor();
+    const text = await p.page.locator('#main').innerText();
+    assert.ok(!text.includes('gamma-permit'), 'gamma\'s cached policies were shown for the default tenant');
+    assert.equal(await p.page.locator('#whoami').innerText(), `${NAME} · operator`);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /404.*\/t\/gamma\/admin\/approvals/]), []);
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);

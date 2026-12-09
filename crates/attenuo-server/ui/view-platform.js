@@ -18,7 +18,7 @@ import {
 /** The longest reason the server takes, in characters. */
 const MAX_REASON = 500;
 
-export async function platformView(root, refreshIdentity) {
+export async function platformView(root, refreshIdentity, setBusy = () => {}) {
   let held = accessHeld();
   append(root, [
     h('div', { class: 'page-head' }, h('h1', null, 'Platform'),
@@ -65,7 +65,7 @@ export async function platformView(root, refreshIdentity) {
       h('td', null, time(typeof t.loaded_at === 'string' ? t.loaded_at : null)),
       h('td', { class: 'wrap' }, typeof t.last_error === 'string' ? t.last_error : h('span', { class: 'muted' }, 'none')))))
     : empty('No tenant other than the default.'));
-  replace(accessBox, accessForm([DEFAULT_TENANT, ...tenants.filter((t) => t.enabled).map((t) => t.name)], afterAccess));
+  replace(accessBox, accessForm([DEFAULT_TENANT, ...tenants.filter((t) => t.enabled).map((t) => t.name)], afterAccess, setBusy));
 }
 
 /** The accesses `whoami` says the caller holds now, each with its end. */
@@ -78,8 +78,9 @@ function accessHeld() {
       : h('p', { class: 'muted' }, 'None. An access opens one tenant for one hour; the tenant picker then lists it.'));
 }
 
-/** The form of an access: the tenant, the reason, and the outcome with its end. */
-function accessForm(names, afterAccess) {
+/** The form of an access: the tenant, the reason, and the outcome with its end. `setBusy`
+ * makes the tenant picker inert while the access is being opened. */
+function accessForm(names, afterAccess, setBusy) {
   if (writesAllowed() === false) return h('p', { class: 'callout', id: 'access-writes-off' }, WRITES_OFF);
   const select = h('select', { id: 'access-tenant', name: 'tenant' }, names.map((n) => h('option', { value: n }, n)));
   const reason = h('textarea', { id: 'access-reason', name: 'reason', rows: 2, maxlength: MAX_REASON, required: true });
@@ -94,6 +95,7 @@ function accessForm(names, afterAccess) {
         const name = select.value;
         if (!names.includes(name) || !tenantNameOk(name)) return;
         go.disabled = true;
+        setBusy(true);
         replace(out);
         try {
           const r = await api(`/admin/tenants/${encodeURIComponent(name)}/access`, {
@@ -109,6 +111,7 @@ function accessForm(names, afterAccess) {
           replace(out, h('p', { class: 'callout bad', role: 'alert' }, 'No access was opened: ', mono(e.code), ` ${e.message}`));
         } finally {
           go.disabled = false;
+          setBusy(false);
         }
       },
     },
