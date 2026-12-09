@@ -616,6 +616,21 @@ impl Leadership {
         }
     }
 
+    /// Run `hold`, a change that only takes keys away (a tenant held because the full
+    /// rollback check could not judge its chain under its keys at a reconnect,
+    /// `crate::tenancy::hold_tenants`), whatever the term: a hold never adds a key or a
+    /// tenant, so a request of another term cannot loosen what the node enforces through it,
+    /// and the node must hold the tenant whether it leads or not. One change at a time, as
+    /// [`change_memory`](Self::change_memory).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn hold_memory<R>(&self, hold: impl FnOnce(&Changing<'_>) -> R) -> R {
+        let _one = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hold(&Changing::new())
+    }
+
     /// Run `change`, a change of what this node enforces from memory (a reload's swap of
     /// policies, operators, agents and peps, keys and the audit signer, the TLS
     /// certificate), only when the work on this thread may still act: a request in the
@@ -3341,6 +3356,7 @@ mod tests {
             ".replace_guard(",
             "chain_set_signer(",
             "chain_apply_trust(",
+            "hold_memory(",
         ];
         // (file, mutator, how many, why it may run)
         const CALLS: &[(&str, &str, usize, &str)] = &[
@@ -3366,6 +3382,21 @@ mod tests {
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
+            (
+                "tenancy/mod.rs",
+                "hold_memory(",
+                1,
+                "hold_tenants: a reconnect's hold of tenants whose chain the full rollback check \
+                 could not judge, which only takes keys away, so a request of another term \
+                 cannot loosen what the node enforces through it",
+            ),
+            (
+                "tenancy/mod.rs",
+                ".replace_keyring(",
+                1,
+                "inside Leadership::hold_memory (hold_tenants above): the held tenants' entries \
+                 lose their keys, nothing else changes",
+            ),
             ("state.rs", ".swap(", 2, INSTALL),
             ("state.rs", ".loaded_policies.replace(", 1, INSTALL),
             ("state.rs", ".replace_guard(", 1, INSTALL),
@@ -3378,7 +3409,9 @@ mod tests {
                  through change_memory (a tenants or tenant keys reload, which return first when \
                  it refuses, or a takeover's re-read and its platform keys step), \
                  put_back_memory (a failed takeover, which also puts the tenants' chain keys \
-                 back just before, after the stores' admission was withdrawn), or \
+                 back just before, after the stores' admission was withdrawn), hold_memory (a \
+                 reconnect's hold, which installs no key: the held chains' signer and trust \
+                 taken away), or \
                  AppState::install_tenancy before the state serves; \
                  open_postgres: the tests' chain keys, given before the store starts and before \
                  the node can lead",
@@ -3453,7 +3486,7 @@ mod tests {
             ),
             ("sink.rs", 17, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
             ("state.rs", 4, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys and the keyring installed on the store), held by the start alone before any state serves and consumed by install_tenancy"),
-            ("rollback.rs", 2, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory)"),
+            ("rollback.rs", 3, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory)"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/mod.rs", 9, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),

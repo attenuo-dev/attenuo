@@ -5489,6 +5489,56 @@ async fn a_reference_url_that_ignores_the_tenant_is_no_reference_for_a_tenant_ch
     assert!(!err.contains("audit_rollback_detected"), "{err}");
 }
 
+/// A tenant chain whose checkpoint in the sink cannot be judged under its keys is still
+/// checked within the database: a recorded delivery of its checkpoints above its head is a
+/// rollback, whatever the sink holds at its place, as for a chain with no key. Here the
+/// receiver answers the default chain's checkpoint at acme's place (no reference for acme),
+/// and the database lost acme's newest entries after they were shipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_the_sink_cannot_judge_is_still_checked_within_the_database() {
+    let Some(mut db) =
+        Db::new("a_chain_the_sink_cannot_judge_is_still_checked_within_the_database").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    db.tenant_key("acme");
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    assert_eq!(three_entries_in(&a, &["acme"]).await, vec![3]);
+    let shipped = || {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter(|v| v["checkpoint"]["tenant"].as_str() == Some("acme"))
+            .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        eventually(|| shipped() == 3).await,
+        "acme's checkpoint was not shipped: {:?}",
+        hook.accepted()
+    );
+    drop(a);
+    db.admin
+        .execute_batch(
+            "SET session_replication_role = replica; \
+             DELETE FROM tenant_checkpoints WHERE tenant = 'acme' AND seq > 1; \
+             DELETE FROM tenant_audit WHERE tenant = 'acme' AND seq > 1; \
+             UPDATE tenant_audit_heads SET seq = 1, entry_hash = (SELECT entry_hash FROM \
+             tenant_audit WHERE tenant = 'acme' AND seq = 1) WHERE tenant = 'acme'; \
+             SET session_replication_role = origin",
+        )
+        .unwrap();
+    hook.ignore_tenant();
+    let err = db.try_node("d").await.err().expect("d must not start");
+    assert!(err.contains("audit_rollback_detected"), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+}
+
 /// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread
 /// steps down. Here the lease thread is stalled, so the fence still admits the term; the
 /// node serves nothing all the same and answers `503 audit_rollback_detected`.

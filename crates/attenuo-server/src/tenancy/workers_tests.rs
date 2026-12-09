@@ -1498,6 +1498,57 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
     assert_eq!(sink.lane_tenants(), ["beta"]);
 }
 
+/// A tenant that loses its keys to another tenant's keys reload (it lists among its retired
+/// keys the key the other now signs with) stops its notifiers and export sinks at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_that_loses_its_keys_to_a_keys_reload_stops_its_workers() {
+    use crate::tenancy::keys::{PREVIOUS_DIR, SIGNING_FILE};
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "beta", Some(&hook.url), Some(&hook.url));
+    tenant_export(&f, "beta", &hook.url);
+    let keys = f
+        .config
+        .tenancy
+        .as_ref()
+        .and_then(|t| t.keys_directory.clone())
+        .unwrap();
+    let k = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::create_dir_all(keys.join("beta").join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(
+        keys.join("beta").join(PREVIOUS_DIR).join("k.pem"),
+        k.public_key_pem(),
+    )
+    .unwrap();
+    let (_app, state) = f.server();
+    assert!(state.tenants().workers_of("beta").is_some());
+    // alpha now signs k, its old key retired.
+    let alpha = keys.join("alpha");
+    std::fs::create_dir_all(alpha.join(PREVIOUS_DIR)).unwrap();
+    std::fs::rename(
+        alpha.join(SIGNING_FILE),
+        alpha.join(PREVIOUS_DIR).join("0.pem"),
+    )
+    .unwrap();
+    std::fs::write(alpha.join(SIGNING_FILE), k.private_key_pem()).unwrap();
+    crate::tenancy::key_reload::reload_tenant_keys(
+        &state,
+        "alpha",
+        crate::operators::AdminIdentity::legacy(),
+        crate::tenancy::key_reload::TenantKeysReloadBody::default(),
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .tenants()
+        .tenant_keys("beta")
+        .is_some_and(|e| e.keys().is_err()));
+    assert!(
+        state.tenants().workers_of("beta").is_none(),
+        "a tenant with no keys runs workers"
+    );
+}
+
 /// A tenant held with no keys (here its key cannot be read) has no notifiers and no export
 /// sinks, though its file names them and it is enabled: nothing reads or ships its chain or
 /// its notices. Once a tenants reload, or its own keys reload, gives it keys, they start;

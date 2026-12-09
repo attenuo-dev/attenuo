@@ -488,7 +488,7 @@ pub async fn read_previous_key_files(
     on_blocking_pool(move || trust_key_files(issuer, Vec::new(), &p), &at).await
 }
 
-fn trust_key_files(
+pub(crate) fn trust_key_files(
     mut issuer: Issuer,
     mut seen: Vec<(String, PathBuf)>,
     previous: &[PathBuf],

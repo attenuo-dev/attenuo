@@ -32,10 +32,14 @@
 //! refused tenant loses all its keys, not only the contested one: its chain is signed by
 //! nothing and it serves nothing. The claims are the same on every path: the keys of every
 //! enabled tenant, those with keys in force as they are in force and those with none as read
-//! now, so a start, a tenants reload, a takeover and a tenant's keys reload settle the same
-//! claims the same way. A start has nothing in force and reads every tenant's files, so after
-//! a refused keys reload whose files were left as they are, a restart settles what the files
-//! hold.
+//! now (a missing signing key made in memory only, as a tenants reload would make it, so a
+//! tenant with only retired keys claims them), so a start, a tenants reload, a takeover and a
+//! tenant's keys reload settle the same claims the same way. A keys reload that cannot read a
+//! keyless tenant's key in time is refused for now rather than settled without its claim. A
+//! tenant's keys reload changes only that tenant and the tenants with keys in force that list
+//! the key it signs with; a `kid` two other tenants share is settled by the next tenants
+//! reload, takeover or start. A start and a takeover read every tenant's files, so after a
+//! refused keys reload whose files were left as they are, they settle what the files hold.
 //!
 //! What the rule gives, and what it does not. No tenant writes key files or Vault pins, only
 //! the platform does, so every shared `kid` is the platform's mistake, and the rule says who
@@ -61,7 +65,7 @@
 //! tenant that has them, even when its files changed: a changed `[issuer]` lifetime takes
 //! effect at its keys reload. It can only take them away, when a newcomer signs with a key the
 //! tenant lists among its retired keys (`contest`). A tenant's keys reload also reads the
-//! keys of every tenant with none in force, to contest over them.
+//! keys of every tenant with none in force, to contest over them, and makes no key file.
 //!
 //! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
 //! and the checkpoint keys, swapped whole by its keys reload
@@ -297,6 +301,30 @@ impl KeySource {
         }
     }
 
+    /// [`load`](Self::load) for a claim ([`Missing::Claim`]): a key file source whose signing
+    /// key file is missing answers a key made in memory, with the tenant's retired keys.
+    pub(crate) fn load_for_claim(
+        &self,
+        tenant: &TenantId,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<Issuer, KeyLoadError> {
+        let Some(dir) = self.dir_of(tenant) else {
+            return self.load(tenant, config, metrics, false);
+        };
+        if dir.join(SIGNING_FILE).exists() {
+            return self.load_files(&dir, config, false);
+        }
+        let file_error = |e: KeyFileError| {
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
+        let issuer = Issuer::generate(config);
+        let seen = vec![(issuer.key_id(), dir.join(SIGNING_FILE))];
+        crate::issuer_keys::trust_key_files(issuer, seen, &previous).map_err(file_error)
+    }
+
     fn load_files(
         &self,
         dir: &Path,
@@ -524,28 +552,45 @@ pub fn shared_kid<'a>(
     None
 }
 
+/// What a read of a tenant's key does when its signing key file is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    /// The read fails: a keys reload and a takeover make no key.
+    Fail,
+    /// A key is made and written: a tenant's first load, at a start or a tenants reload.
+    Make,
+    /// A key is made in memory, never written and never put in force, with the tenant's
+    /// retired keys read as they are: what a tenants reload would read, for the claims a
+    /// tenant's keys reload settles against (`key_reload::keyless_claims`). The made key's
+    /// `kid` is new, so it never meets another claim.
+    Claim,
+}
+
 /// What reading one tenant's key gives: its issuer URL (empty when its issuer config could
 /// not be made) and its keys.
 pub(crate) type KeyRead = (String, Result<IssuerKeys, KeyLoadError>);
 
-/// Read the key of the tenant of `spec` from `source`, made when missing with `generate`.
-/// Blocking: it reads files or asks Vault.
+/// Read the key of the tenant of `spec` from `source`; a missing signing key file is
+/// answered as `missing` says. Blocking: it reads files or asks Vault.
 pub(crate) fn read_key(
     source: &KeySource,
     platform: &Config,
     spec: &TenantSpec,
     metrics: &Arc<Metrics>,
-    generate: bool,
+    missing: Missing,
 ) -> KeyRead {
     match issuer_config(platform, spec) {
         Err(e) => (String::new(), Err(KeyLoadError::Signer(format!("{e:#}")))),
         Ok(ic) => {
             let url = ic.issuer.clone();
-            let keys = source
-                .load(&spec.id, ic, metrics, generate)
-                .and_then(|issuer| {
-                    IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
-                });
+            let loaded = if missing == Missing::Claim {
+                source.load_for_claim(&spec.id, ic, metrics)
+            } else {
+                source.load(&spec.id, ic, metrics, missing == Missing::Make)
+            };
+            let keys = loaded.and_then(|issuer| {
+                IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            });
             (url, keys)
         }
     }

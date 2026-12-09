@@ -1833,6 +1833,126 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
     }
 }
 
+/// A tenant's keys reload changes only that tenant and the tenants that lose a key to it.
+/// cret signs kc and lists k among its retired keys; bkey has no keys (its key file is not a
+/// key) and its files are then made to sign k, with no tenants reload. acme then reloads a key
+/// that has nothing to do with k: it gets it, cret keeps its keys and bkey gains none, though
+/// the claims of the reload hold k signed by bkey and listed by cret. The next tenants reload,
+/// which reads every tenant's files, settles k: bkey signs it and cret loses its keys.
+#[tokio::test]
+async fn a_keys_reload_takes_no_keys_from_a_tenant_it_takes_no_key_from() {
+    let f = Fixture::new(&[]);
+    same_tenants(&f, &["acme", "bkey", "cret"]);
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let key = || Issuer::generate(platform.clone());
+    let (ka, kc, k, k2) = (key(), key(), key(), key());
+    for (tenant, signs) in [("acme", &ka), ("cret", &kc)] {
+        std::fs::create_dir_all(f.key_dir(tenant)).unwrap();
+        std::fs::write(
+            f.key_dir(tenant).join(SIGNING_FILE),
+            signs.private_key_pem(),
+        )
+        .unwrap();
+    }
+    plant(&f, "cret", "k.pem", &k);
+    std::fs::create_dir_all(f.key_dir("bkey")).unwrap();
+    std::fs::write(f.key_dir("bkey").join(SIGNING_FILE), b"not a key").unwrap();
+    let state = f.state();
+    let names = ["acme", "bkey", "cret"];
+    let before = keys_state(&state, &names);
+    assert_eq!(before[0].1, Ok(ka.key_id()), "{before:?}");
+    assert!(before[1].1.is_err(), "{before:?}");
+    assert_eq!(before[2].1, Ok(kc.key_id()), "{before:?}");
+    std::fs::write(f.key_dir("bkey").join(SIGNING_FILE), k.private_key_pem()).unwrap();
+
+    rotate_to(&f, "acme", &k2);
+    reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    let end = keys_state(&state, &names);
+    assert_eq!(end[0].1, Ok(k2.key_id()), "{end:?}");
+    assert_eq!(end[1], before[1], "bkey gains nothing");
+    assert_eq!(end[2], before[2], "cret keeps its keys");
+
+    reload_tenants(&state).await;
+    let settled = keys_state(&state, &names);
+    assert_eq!(settled[0].1, Ok(k2.key_id()), "{settled:?}");
+    assert_eq!(settled[1].1, Ok(k.key_id()), "{settled:?}");
+    assert_eq!(settled[2].1, Err("tenant_key_shared".into()), "{settled:?}");
+}
+
+/// acme signs ka; zeta has no keys (its key file holds no key). Answers the fixture, its
+/// state and ka.
+fn acme_and_a_keyless_zeta() -> (Fixture, Arc<AppState>, Issuer) {
+    let f = Fixture::new(&[]);
+    same_tenants(&f, &["acme", "zeta"]);
+    let ka = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::create_dir_all(f.key_dir("acme")).unwrap();
+    std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
+    std::fs::create_dir_all(f.key_dir("zeta")).unwrap();
+    std::fs::write(f.key_dir("zeta").join(SIGNING_FILE), b"not a key").unwrap();
+    let state = f.state();
+    assert!(state
+        .tenants()
+        .tenant_keys("zeta")
+        .is_some_and(|e| e.keys().is_err()));
+    (f, state, ka)
+}
+
+/// A tenant's keys reload claims for a keyless tenant what a tenants reload would read: zeta
+/// has only retired keys on disk now (a tenants reload would make it a signing key and claim
+/// them), among them kx, which acme's rotation lists too with no tenant signing it. acme's
+/// reload is refused, as the next tenants reload would refuse both; no key file is made for
+/// zeta.
+#[tokio::test]
+async fn a_keys_reload_claims_a_keyless_tenants_retired_keys_as_a_tenants_reload_would() {
+    let (f, state, ka) = acme_and_a_keyless_zeta();
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let (k2, kx) = (
+        Issuer::generate(platform.clone()),
+        Issuer::generate(platform),
+    );
+    std::fs::remove_file(f.key_dir("zeta").join(SIGNING_FILE)).unwrap();
+    plant(&f, "zeta", "x.pem", &kx);
+    rotate_to(&f, "acme", &k2);
+    plant(&f, "acme", "x.pem", &kx);
+    let e = reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_key_shared", "{e:?}");
+    assert_eq!(keys_of(&state, "acme").issuer.key_id(), ka.key_id());
+    assert!(!f.key_dir("zeta").join(SIGNING_FILE).exists());
+}
+
+/// A keys reload that cannot read a keyless tenant's key in time (a slow Vault) is refused
+/// for now (`tenant_keys_unsettled`), not settled without that tenant's claim, which a
+/// tenants reload might read; the answer does not name the other tenant. Once the read is in
+/// time again, the reload goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_is_refused_while_a_keyless_tenants_key_is_late() {
+    let (f, state, ka) = acme_and_a_keyless_zeta();
+    let platform = crate::state::issuer_config(&f.config).unwrap();
+    let (k2, kz) = (
+        Issuer::generate(platform.clone()),
+        Issuer::generate(platform),
+    );
+    std::fs::write(f.key_dir("zeta").join(SIGNING_FILE), kz.private_key_pem()).unwrap();
+    rotate_to(&f, "acme", &k2);
+    let (release, _) = hold_key_read(&state, "zeta");
+    let e = reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "tenant_keys_unsettled", "{e:?}");
+    assert!(!format!("{e:?}").contains("zeta"), "{e:?}");
+    assert_eq!(keys_of(&state, "acme").issuer.key_id(), ka.key_id());
+    drop(release);
+    *state.tenancy().unwrap().before_key_read.lock().unwrap() = None;
+    let answer = reload_tenant_keys(&state, "acme", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["signing_kid"], json!(k2.key_id()));
+}
+
 /// A tenant a tenants reload keeps can lose its keys there: acme signs ka and lists kr among
 /// its retired keys, and the platform puts kr's private key in a new tenant's place. The new
 /// tenant signs kr, so it gets it, and acme, which only lists it, is refused and loses all its

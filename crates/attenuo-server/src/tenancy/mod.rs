@@ -222,7 +222,13 @@ impl Tenancy {
         keys::first_loads(old_keys, next)
             .into_iter()
             .map(|spec| {
-                let read = keys::read_key(&self.keys, &self.platform, &spec, metrics, true);
+                let read = keys::read_key(
+                    &self.keys,
+                    &self.platform,
+                    &spec,
+                    metrics,
+                    keys::Missing::Make,
+                );
                 (spec.id.as_str().to_owned(), read)
             })
             .collect()
@@ -415,6 +421,58 @@ impl Changes {
     /// Whether nothing was refused.
     pub fn complete(&self) -> bool {
         self.refused.is_empty()
+    }
+}
+
+/// Hold the tenants of `held`, whose chain the full rollback check could not judge under
+/// their keys at a reconnect (the reason of each): each that has keys loses them
+/// ([`keys::KeyLoadError::Unjudged`]) and its chain's signer and trust, whatever the term
+/// (`Leadership::hold_memory`), and its workers stop. Its chain is judged under the keys read
+/// before they go in force again: a tenants reload, its keys reload, a takeover's re-read.
+#[cfg(feature = "postgres")]
+pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<TenantId, String>) {
+    let taken: Vec<String> = {
+        let _keyring = state.tenants().lock_keyring();
+        let mut next = (*state.tenants().keyring()).clone();
+        let mut taken = Vec::new();
+        for (tenant, why) in &held {
+            let name = tenant.as_str();
+            if let Some(k) = next.get(name).filter(|k| k.keys().is_ok()) {
+                let refused = k.replaced(
+                    k.issuer_url().to_owned(),
+                    Err(keys::KeyLoadError::Unjudged(format!(
+                        "its audit chain could not be judged against the rollback reference \
+                         under its keys when the node's database connection was opened again: \
+                         {why}; it has no keys until a reload judges it"
+                    ))),
+                );
+                next.insert(name.to_owned(), Arc::new(refused));
+                taken.push(name.to_owned());
+            }
+        }
+        if !taken.is_empty() {
+            state.leadership.hold_memory(|c| {
+                state.tenants().replace_keyring(c, Arc::new(next));
+            });
+            for name in &taken {
+                crate::state::install_chain_key(state, name, None);
+            }
+        }
+        taken
+    };
+    for (tenant, why) in held
+        .iter()
+        .filter(|(t, _)| taken.iter().any(|n| n == t.as_str()))
+    {
+        tracing::error!(
+            tenant = %tenant,
+            reason = %why,
+            "the full rollback check could not judge a tenant's chain under its keys when the \
+             database connection was opened again: the tenant is held with no keys"
+        );
+    }
+    if !taken.is_empty() {
+        forget_unserved(state);
     }
 }
 
