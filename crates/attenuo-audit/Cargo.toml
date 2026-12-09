@@ -41,6 +41,10 @@ time = { workspace = true }
 rusqlite = { workspace = true }
 ring = { workspace = true }
 tracing = { workspace = true }
+# The sealing primitives (`seal`, ADR-0040): key material is zeroed when dropped, and values
+# derived from a key are compared in constant time.
+zeroize = { workspace = true }
+subtle = { workspace = true }
 # A fresh id for the record of a single-writer acknowledgement (`sqlite/latch_marker.rs`).
 uuid = { workspace = true }
 # The `postgres` feature only.

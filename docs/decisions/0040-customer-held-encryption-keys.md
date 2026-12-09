@@ -159,7 +159,7 @@ KEK per tenant --wraps--> DEK rows and index key rows --unwrap--> key cache (zer
 - **The invariant behind the use count.** A process never encrypts under a DEK it did not make or claim itself in this process life. A DEK read back from a row is an open-only key in the type system: it has no seal method. So the in-memory count is the DEK's whole count, and no nonce space is shared. Offline jobs (`seal-existing`) make their own DEK.
 - **Pre-claimed DEKs for restarts and takeovers.** A running node, while the KMS answers, keeps one spare DEK per tenant it serves: made, wrapped, committed with state `spare` and claimed by that node, and held unwrapped in its memory. On a Postgres takeover the standby uses its spare at once, with no KMS call; its row moves to `active` and its `dek_created` record is appended with the first sealed entry. A spare is used by the node that made it or by nobody (a restarted process cannot use it: the invariant above), and an unused spare is retired after `dek_max_age_seconds`.
 - **Bounding the records.** One `dek_created` record per DEK actually used, and a DEK is used only once something is sealed, so a crash loop adds at most one key record per sealed entry it manages to write. Spares are made at most once per `dek_max_age_seconds / 2` per node and tenant, whatever the restarts. The metric `encryption_deks_created_total` and a warning when one node makes more than 10 in an hour show a loop.
-- **The index key**: 32 random bytes per tenant per index epoch, wrapped by the KEK (`purpose = 'index'`), with a commitment in an `encryption.index_key_created` record. A new index key is made every `index_key_max_age_seconds` (default 30 days). Tags are made under the current index key and name it (`ix`); a filter computes the tag of its value under each index key whose epoch overlaps the time range asked for. Rotation limits how long two entries stay linkable by tag, and tags never have to be recomputed (they are hashed).
+- **The index key**: 32 random bytes per tenant per index epoch, wrapped by the KEK (`purpose = 'index'`), with a commitment in an `encryption.index_key_created` record. Like a DEK, it is never used as a key itself: HKDF-SHA256 (salt empty) gives a tag key (info `["attenuo-index-tag-v1", tenant, ix]`) and a commitment key (info `["attenuo-index-commit-v1", tenant, ix]`), and the commitment is HMAC-SHA256 under the commitment key of `["attenuo-index-commit-v1", tenant, ix]` (amendment below). A new index key is made every `index_key_max_age_seconds` (default 30 days). Tags are made under the current index key and name it (`ix`); a filter computes the tag of its value under each index key whose epoch overlaps the time range asked for. Rotation limits how long two entries stay linkable by tag, and tags never have to be recomputed (they are hashed).
 - **No re-encryption of sealed rows.** Rotating a DEK changes only which key new rows use. Rotating the KEK re-wraps key rows only.
 - **KEK rotation.** Rotate in the KMS, then `attenuo store rewrap-keys [--tenant]` or `POST /admin/encryption/rewrap` re-wraps every key row under the newest KEK version (Vault Transit's rewrap never shows attenuo a plaintext key), appending `encryption.rewrap`. Only then may old KEK versions be disabled.
 
@@ -263,7 +263,7 @@ A `tenant.toml` cannot set or name its key (ADR-0039 section 2). With tenancy on
 
 ### 6. Search and indexes
 
-Keyed tags: `HMAC-SHA256(index key, ["attenuo-tag-v1", field, value])`, the first 32 hex characters, prefixed `t1:`. They are in the hashed header and copied into the column each filter reads, so the SQL does not change. `matches` in Rust stays the authoritative check once the record is open (`crates/attenuo-audit/src/query.rs` lines 50 to 80).
+Keyed tags: `HMAC-SHA256(tag key, ["attenuo-tag-v1", field, value])`, the first 32 hex characters, prefixed `t1:`, where the tag key is HKDF-SHA256 of the index key with info `["attenuo-index-tag-v1", tenant, ix]` (section 3). So the same index key bytes under another tenant or epoch give unrelated tags, and tags cannot be joined across tenants or epochs even if bytes were reused. They are in the hashed header and copied into the column each filter reads, so the SQL does not change. `matches` in Rust stays the authoritative check once the record is open (`crates/attenuo-audit/src/query.rs` lines 50 to 80).
 
 | Query | Where | Field | With encryption | Leak |
 |---|---|---|---|---|
@@ -387,6 +387,16 @@ Related: [ADR-0015](0015-audit-retention.md), [ADR-0030](0030-upstream-credentia
 8. The one-process invariant behind the nonce count is stated and enforced by an open-only key type.
 9. Rollback of a sealed cell is stated as a limit, with why a version would not help.
 10. Code references corrected; one schema migration.
+
+### Amendment (2026-12-09): the sealing primitives as built
+
+The first code (plan PR 1, `crates/attenuo-audit/src/seal.rs`, vectors in `crates/attenuo-audit/tests/vectors/sealed-v1.json`) fixed these details, which the text above left open or stated too loosely. The ADR is still proposed, so they are amended here rather than in a new ADR.
+
+1. **Tags are made under a key derived from the index key**, bound to the tenant and the index key id (`["attenuo-index-tag-v1", tenant, ix]`), not under the index key bytes. With the bytes used directly, the same bytes under two tenants or two epochs would give equal tags, which a reader could join. The index key's commitment uses its own derived key (section 3).
+2. **HKDF info and committed messages** are the canonical JSON of `[label, tenant, id]`.
+3. **A default-chain record never carries `tenant`.** An envelope whose `tenant` is `default`, or not a tenant name, is refused when it is parsed, so a verifier without the key and a reader with it agree on what is valid.
+4. **Integer row keys** in a value's associated data are limited to plus or minus 2^53, the range in which every RFC 8785 encoder writes the same digits.
+5. **The chain depth shows.** `chain_depth` is sealed, but `leases` is clear (section 1) and `agents` holds one tag per agent, so the lengths of both give the depth of every entry. This is a known limit, not changed: the lease ids are clear because enforcement and the run view need them, and hiding the count of agent tags alone would hide nothing.
 
 ### 10. Out of scope
 
