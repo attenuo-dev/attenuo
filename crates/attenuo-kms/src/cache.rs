@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::clock::{Clock, ClockReading};
 use ring::digest;
+use subtle::ConstantTimeEq;
 
 use crate::wrapper::{
     KeyPurpose, KeyWrapper, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
@@ -131,22 +133,26 @@ impl CacheConfig {
     }
 }
 
-/// A key of the cache: what a caller gets from [`KeyCache::unwrap`]. It names the tenant
-/// and the tenant's generation when it was given out.
+/// A key of the cache: what a caller gets from [`KeyCache::unwrap`].
 ///
 /// The cache's bounds hold for what the cache gives out, not for copies kept elsewhere. A
-/// holder that keeps a handle, or a key object built from it, across requests must check
-/// [`KeyCache::is_current`] before each use and drop both when it says no: the tenant's
-/// keys were withdrawn, forgotten or past their bound since the handle was given out.
+/// caller that keeps a handle across requests uses the key through [`KeyCache::with_key`],
+/// which runs only while the handle is current, or checks [`KeyCache::is_current`] before
+/// each use and drops the handle, and anything built from its key, when it says no.
+/// [`KeyHandle::expose`] is for immediate use in the request that got the handle.
 #[derive(Clone)]
 pub struct KeyHandle {
     key: Arc<UnwrappedKey>,
+    cache: u64,
     tenant: String,
+    id: EntryKey,
     generation: u64,
+    serial: u64,
 }
 
 impl KeyHandle {
-    /// The key's bytes.
+    /// The key's bytes, for immediate use in the same request. To use a key kept across
+    /// requests, use [`KeyCache::with_key`].
     pub fn expose(&self) -> &[u8; KEY_LEN] {
         self.key.expose()
     }
@@ -160,18 +166,14 @@ impl KeyHandle {
     pub fn tenant(&self) -> &str {
         &self.tenant
     }
-
-    /// The tenant's generation when the handle was given out.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
 }
 
 impl fmt::Debug for KeyHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyHandle")
             .field("tenant", &self.tenant)
-            .field("generation", &self.generation)
+            .field("key_id", &self.id.0)
+            .field("serial", &self.serial)
             .field("key", &format_args!("[redacted]"))
             .finish()
     }
@@ -179,24 +181,46 @@ impl fmt::Debug for KeyHandle {
 
 type EntryKey = (String, KeyPurpose);
 
+/// The most wrapped keys one cached key is known by: its row before and after rewraps.
+const MAX_SOURCES: usize = 4;
+
 struct Entry {
     key: Arc<UnwrappedKey>,
-    /// SHA-256 of the backend, KEK reference and version and wrapped bytes the key came
-    /// from, so that another wrapped key under the same id is a miss.
-    source: [u8; 32],
+    /// SHA-256 of the backend, KEK reference and version and wrapped bytes of each wrapped
+    /// key this key is known to come from, newest last; another wrapped key is a miss.
+    sources: Vec<[u8; 32]>,
+    /// Given when the key enters the cache, never reused; kept while the same key is
+    /// refreshed. A handle names it, so a handle to a key that was dropped, replaced or
+    /// pushed out is not current.
+    serial: u64,
     /// When the last good call that gave this key started.
     good_at: ClockReading,
     /// Order of last use, for dropping the least recently used.
     used: u64,
 }
 
+impl Entry {
+    fn knows(&self, source: &[u8; 32]) -> bool {
+        self.sources.iter().any(|s| s == source)
+    }
+
+    fn add_source(&mut self, source: [u8; 32]) {
+        if !self.knows(&source) {
+            if self.sources.len() == MAX_SOURCES {
+                self.sources.remove(0);
+            }
+            self.sources.push(source);
+        }
+    }
+}
+
 struct TenantState {
     keys: HashMap<EntryKey, Entry>,
-    /// Changed each time keys of the tenant are dropped (a withdrawal, a forget, a bound
-    /// reached), to a value never used before: handles given out earlier stop being current,
-    /// and a call that started before the drop does not put its key back.
+    /// Changed when the tenant's keys are withdrawn (a key-class error) or forgotten, to a
+    /// value never used before, so that a call that started before does not put its key
+    /// back.
     generation: u64,
-    /// The kind of the last failed call, until a call succeeds.
+    /// The kind of the last failed call, until a call succeeds or the tenant is forgotten.
     failing: Option<WrapErrorKind>,
     /// Calls to the backend under way for this tenant.
     in_flight: usize,
@@ -206,7 +230,8 @@ struct TenantState {
 struct Inner {
     tenants: HashMap<String, TenantState>,
     uses: u64,
-    generations: u64,
+    /// The source of generations and serials: every value is used once.
+    counter: u64,
 }
 
 fn next(counter: &mut u64) -> u64 {
@@ -217,12 +242,12 @@ fn next(counter: &mut u64) -> u64 {
 impl Inner {
     /// The tenant's state, made with a fresh generation if it has none.
     fn tenant(&mut self, tenant: &str) -> &mut TenantState {
-        let generations = &mut self.generations;
+        let counter = &mut self.counter;
         self.tenants
             .entry(tenant.to_owned())
             .or_insert_with(|| TenantState {
                 keys: HashMap::new(),
-                generation: next(generations),
+                generation: next(counter),
                 failing: None,
                 in_flight: 0,
             })
@@ -230,7 +255,7 @@ impl Inner {
 
     /// Drop every key of `tenant` and move it to a new generation.
     fn drop_tenant(&mut self, tenant: &str) -> usize {
-        let g = next(&mut self.generations);
+        let g = next(&mut self.counter);
         let st = self.tenant(tenant);
         let n = st.keys.len();
         st.keys.clear();
@@ -238,19 +263,14 @@ impl Inner {
         n
     }
 
-    /// Drop `tenant`'s keys that reached `bound`; a new generation if any did.
+    /// Drop `tenant`'s keys that reached `bound`.
     fn sweep_tenant(&mut self, tenant: &str, now: &ClockReading, bound: Duration) -> usize {
-        let g = next(&mut self.generations);
         let Some(st) = self.tenants.get_mut(tenant) else {
             return 0;
         };
         let before = st.keys.len();
         st.keys.retain(|_, e| now.since(&e.good_at) < bound);
-        let n = before - st.keys.len();
-        if n > 0 {
-            st.generation = g;
-        }
-        n
+        before - st.keys.len()
     }
 
     /// Forget a tenant's state when it holds nothing: no key, no failure, no call under way.
@@ -280,14 +300,19 @@ fn source_digest(wrapper: &dyn KeyWrapper, wrapped: &Wrapped) -> [u8; 32] {
         .expect("SHA-256 gives 32 bytes")
 }
 
+/// Ids of caches, so that a handle of one cache is never current in another.
+static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
+
 /// Unwrapped keys, per tenant (ADR-0040 section 3).
 ///
 /// - A key unwrapped by a good call is used without another call for `cache_seconds`. A
-///   hit must match the tenant, the key id, the purpose and the wrapped key it came from
-///   (backend, KEK reference and version, bytes): another wrapped key under the same id is
-///   a miss.
-/// - After that, the next [`KeyCache::unwrap`] calls the backend again. A good call replaces
-///   the key and starts the time again from when the call started.
+///   hit must match the tenant, the key id, the purpose and one of the wrapped keys it is
+///   known to come from (backend, KEK reference and version, bytes). Another wrapped key is
+///   a miss; if its call gives the same key bytes, the entry learns the new wrapped key and
+///   keeps its handles current. [`KeyCache::adopt`] teaches it a rewrapped key without a
+///   call.
+/// - After that, the next [`KeyCache::unwrap`] calls the backend again. A good call
+///   refreshes the key and starts the time again from when the call started.
 /// - A key-class error drops every key of that tenant at once, and no other tenant's.
 /// - A service- or credential-class error keeps the key, and returns it, until
 ///   `max_unavailable_seconds` after its last good call; then the key is dropped and the
@@ -297,15 +322,18 @@ fn source_digest(wrapper: &dyn KeyWrapper, wrapped: &Wrapped) -> [u8; 32] {
 /// - At most `max_cached_keys` keys are held per tenant; the tenant's least recently used
 ///   goes first, so one tenant's reads never push out another's keys.
 ///
-/// **The bounds hold only for keys the cache gives out.** A caller that keeps a
-/// [`KeyHandle`], or anything derived from its key, across requests must check
-/// [`KeyCache::is_current`] before each use. Without that check a withdrawn key stays usable
-/// in the caller's hands for as long as the caller keeps it.
+/// **The bounds hold only for keys the cache gives out.** A [`KeyHandle`] is current while
+/// its own key is still in the cache, inside its bound, and its tenant has not been withdrawn
+/// or forgotten since. A caller that keeps a handle, or anything derived from its key,
+/// across requests uses it through [`KeyCache::with_key`] or checks [`KeyCache::is_current`]
+/// before each use. Without that a withdrawn key stays usable in the caller's hands for as
+/// long as the caller keeps it.
 ///
 /// The backend is called without the cache's lock held, so a slow key service holds up only
 /// the calls that need it. Several requests that find the same key due at once each call
 /// the backend. Keys are zeroed when the last holder drops them.
 pub struct KeyCache {
+    id: u64,
     config: CacheConfig,
     clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
@@ -326,10 +354,30 @@ enum Log {
     Kept,
 }
 
+/// Takes back a call's place in `in_flight` if the backend panics.
+struct InFlight<'a> {
+    cache: &'a KeyCache,
+    tenant: &'a str,
+    armed: bool,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.cache.lock();
+            if let Some(st) = inner.tenants.get_mut(self.tenant) {
+                st.in_flight = st.in_flight.saturating_sub(1);
+            }
+            inner.prune(self.tenant);
+        }
+    }
+}
+
 impl KeyCache {
     /// An empty cache with `config`, measuring on `clock`.
     pub fn new(config: CacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
+            id: CACHE_IDS.fetch_add(1, Ordering::Relaxed) + 1,
             config,
             clock,
             inner: Mutex::new(Inner::default()),
@@ -343,6 +391,17 @@ impl KeyCache {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn handle(&self, tenant: &str, id: &EntryKey, generation: u64, e: &Entry) -> KeyHandle {
+        KeyHandle {
+            key: Arc::clone(&e.key),
+            cache: self.id,
+            tenant: tenant.to_owned(),
+            id: id.clone(),
+            generation,
+            serial: e.serial,
+        }
     }
 
     /// The key of `ctx`, from the cache or unwrapped from `wrapped` by `wrapper`.
@@ -362,11 +421,6 @@ impl KeyCache {
         let tenant = ctx.tenant();
         let id: EntryKey = (ctx.key_id().to_owned(), ctx.purpose());
         let source = source_digest(wrapper, wrapped);
-        let handle = |key: &Arc<UnwrappedKey>, generation: u64| KeyHandle {
-            key: Arc::clone(key),
-            tenant: tenant.to_owned(),
-            generation,
-        };
         let started = self.clock.now();
         let generation = {
             let mut guard = self.lock();
@@ -374,43 +428,78 @@ impl KeyCache {
             inner.sweep_tenant(tenant, &started, self.config.max_unavailable);
             let used = next(&mut inner.uses);
             let st = inner.tenant(tenant);
+            let generation = st.generation;
             if let Some(e) = st.keys.get_mut(&id) {
-                if e.source == source && started.since(&e.good_at) < self.config.cache_for {
+                if e.knows(&source) && started.since(&e.good_at) < self.config.cache_for {
                     e.used = used;
-                    return Ok(handle(&e.key, st.generation));
+                    return Ok(self.handle(tenant, &id, generation, e));
                 }
             }
             st.in_flight += 1;
-            st.generation
+            generation
         };
 
+        let mut in_flight = InFlight {
+            cache: self,
+            tenant,
+            armed: true,
+        };
         let result = wrapper.unwrap(wrapped, ctx, deadline);
+        in_flight.armed = false;
 
         let now = self.clock.now();
         let mut log = None;
         let out = {
             let mut guard = self.lock();
             let inner = &mut *guard;
-            inner.tenant(tenant).in_flight -= 1;
+            {
+                let st = inner.tenant(tenant);
+                st.in_flight = st.in_flight.saturating_sub(1);
+            }
             let out = match result {
                 Ok(bytes) => {
-                    let key = Arc::new(UnwrappedKey::from_bytes(&bytes));
                     let used = next(&mut inner.uses);
+                    let serial = next(&mut inner.counter);
                     let st = inner.tenant(tenant);
                     if st.generation == generation {
                         st.failing = None;
-                        st.keys.insert(
-                            id,
-                            Entry {
-                                key: Arc::clone(&key),
-                                source,
-                                good_at: started,
-                                used,
-                            },
-                        );
-                        self.evict(st);
+                        let same = st
+                            .keys
+                            .get(&id)
+                            .is_some_and(|e| bool::from(e.key.expose()[..].ct_eq(&bytes[..])));
+                        if same {
+                            // The same key: refresh it, and know it by this wrapped key too.
+                            let e = st.keys.get_mut(&id).expect("present");
+                            e.add_source(source);
+                            e.good_at = started;
+                            e.used = used;
+                        } else {
+                            st.keys.insert(
+                                id.clone(),
+                                Entry {
+                                    key: Arc::new(UnwrappedKey::from_bytes(&bytes)),
+                                    sources: vec![source],
+                                    serial,
+                                    good_at: started,
+                                    used,
+                                },
+                            );
+                            self.evict(st);
+                        }
+                        let e = st.keys.get(&id).expect("just stored");
+                        Ok(self.handle(tenant, &id, generation, e))
+                    } else {
+                        // A call from before a withdrawal or a forget: the caller gets its
+                        // key, in a handle that is not current, and the cache keeps nothing.
+                        Ok(KeyHandle {
+                            key: Arc::new(UnwrappedKey::from_bytes(&bytes)),
+                            cache: self.id,
+                            tenant: tenant.to_owned(),
+                            id: id.clone(),
+                            generation,
+                            serial,
+                        })
                     }
-                    Ok(handle(&key, generation))
                 }
                 Err(e) if e.class().withdraws_keys() => {
                     let dropped = inner.drop_tenant(tenant);
@@ -425,10 +514,10 @@ impl KeyCache {
                     st.failing = Some(e.kind());
                     let generation = st.generation;
                     match st.keys.get_mut(&id) {
-                        Some(entry) if entry.source == source => {
+                        Some(entry) if entry.knows(&source) => {
                             entry.used = used;
                             log = Some((Log::Kept, e.kind()));
-                            Ok(handle(&entry.key, generation))
+                            Ok(self.handle(tenant, &id, generation, entry))
                         }
                         _ => Err(e),
                     }
@@ -459,6 +548,35 @@ impl KeyCache {
         out
     }
 
+    /// After `old` was rewrapped into `new` by `wrapper` for `ctx`: if the cache holds the
+    /// key of `old`, it is known by `new` too, so a lookup with the new row is a hit (and,
+    /// during an outage, still served within the bound). Returns whether a key was found.
+    /// A node that is not told finds the new row a miss and makes one call; during an
+    /// outage it refuses the new row until the key service answers.
+    pub fn adopt(
+        &self,
+        ctx: &WrapContext,
+        old: &Wrapped,
+        new: &Wrapped,
+        wrapper: &dyn KeyWrapper,
+    ) -> bool {
+        let old = source_digest(wrapper, old);
+        let new = source_digest(wrapper, new);
+        let id: EntryKey = (ctx.key_id().to_owned(), ctx.purpose());
+        let mut inner = self.lock();
+        match inner
+            .tenants
+            .get_mut(ctx.tenant())
+            .and_then(|st| st.keys.get_mut(&id))
+        {
+            Some(e) if e.knows(&old) => {
+                e.add_source(new);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drop the tenant's least recently used keys above `max_cached_keys`.
     fn evict(&self, st: &mut TenantState) {
         while st.keys.len() > self.config.max_cached_keys {
@@ -472,20 +590,48 @@ impl KeyCache {
         }
     }
 
-    /// Whether `handle` may still be used: its tenant's keys have not been withdrawn,
-    /// forgotten or dropped at their bound since it was given out. Drops keys past
-    /// `max_unavailable_seconds` first. It makes no call and does not refresh: a caller asks
-    /// [`KeyCache::unwrap`] again at least once per request.
+    /// Whether `handle` is current, with the lock held.
+    fn current_in(&self, inner: &mut Inner, handle: &KeyHandle, now: &ClockReading) -> bool {
+        if handle.cache != self.id {
+            return false;
+        }
+        inner.sweep_tenant(&handle.tenant, now, self.config.max_unavailable);
+        let current = inner.tenants.get(&handle.tenant).is_some_and(|s| {
+            s.generation == handle.generation
+                && s.keys
+                    .get(&handle.id)
+                    .is_some_and(|e| e.serial == handle.serial)
+        });
+        inner.prune(&handle.tenant);
+        current
+    }
+
+    /// Whether `handle` may still be used: it comes from this cache, its own key is still
+    /// held (not dropped at its bound, replaced by another key under the same id, or pushed
+    /// out), and its tenant's keys have not been withdrawn or forgotten since it was given
+    /// out. It makes no call and does not refresh: a caller asks [`KeyCache::unwrap`] again
+    /// at least once per request.
     pub fn is_current(&self, handle: &KeyHandle) -> bool {
         let now = self.clock.now();
         let mut inner = self.lock();
-        inner.sweep_tenant(&handle.tenant, &now, self.config.max_unavailable);
-        let current = inner
-            .tenants
-            .get(&handle.tenant)
-            .is_some_and(|s| s.generation == handle.generation);
-        inner.prune(&handle.tenant);
-        current
+        self.current_in(&mut inner, handle, &now)
+    }
+
+    /// Run `f` on the key of `handle` if, and only if, the handle is current
+    /// ([`KeyCache::is_current`]); `None` otherwise. This is how a caller uses a key it kept
+    /// across requests. `f` runs with the cache's lock held, so it must not call this cache.
+    pub fn with_key<R>(
+        &self,
+        handle: &KeyHandle,
+        f: impl FnOnce(&[u8; KEY_LEN]) -> R,
+    ) -> Option<R> {
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        if self.current_in(&mut inner, handle, &now) {
+            Some(f(handle.key.expose()))
+        } else {
+            None
+        }
     }
 
     /// Drop every key past `max_unavailable_seconds`, without a call. Returns how many were
@@ -503,10 +649,12 @@ impl KeyCache {
         n
     }
 
-    /// Drop every key of `tenant` now. Returns how many were dropped.
+    /// Drop every key of `tenant` now and clear its failing state. Returns how many keys
+    /// were dropped.
     pub fn forget_tenant(&self, tenant: &str) -> usize {
         let mut inner = self.lock();
         let n = inner.drop_tenant(tenant);
+        inner.tenant(tenant).failing = None;
         inner.prune(tenant);
         n
     }

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -130,11 +131,16 @@ fn the_time_starts_when_the_good_call_starts() {
     f.kms
         .on_unwrap(Some(Box::new(move || clock.advance(100 * SEC))));
     f.ok(&k);
-    f.kms.on_unwrap(None);
-    // 200 more seconds: cache_seconds from the start of the call, so a refresh.
+    // 200 more seconds: cache_seconds from the start of the call, so a refresh, which
+    // takes 100 seconds too.
     f.clock.advance(200 * SEC);
     f.ok(&k);
     assert_eq!(f.kms.unwraps(), 2);
+    f.kms.on_unwrap(None);
+    // The refresh's time also starts when its call started: 200 seconds on, due again.
+    f.clock.advance(200 * SEC);
+    f.ok(&k);
+    assert_eq!(f.kms.unwraps(), 3);
 }
 
 #[test]
@@ -612,4 +618,382 @@ fn the_bounds_are_checked() {
         CacheConfig::new(300, 900, 0),
         Err(CacheConfigError::MaxCachedKeys)
     );
+}
+
+#[test]
+fn a_rewrapped_row_is_learned_by_its_first_good_call() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let h = f.ok(&k);
+    let new = Key {
+        ctx: k.ctx.clone(),
+        wrapped: f.kms.rewrap(&k.wrapped, &k.ctx, soon()).unwrap(),
+        bytes: k.bytes,
+    };
+    // (The fake's rewrap is an unwrap and a wrap; count from here.)
+    let calls = f.kms.unwraps();
+    // The new row is a miss: one call, which gives the same key.
+    f.ok(&new);
+    assert_eq!(f.kms.unwraps(), calls + 1);
+    assert!(
+        f.cache.is_current(&h),
+        "the same key keeps its handles current"
+    );
+    // Both rows are hits now.
+    f.ok(&k);
+    f.ok(&new);
+    assert_eq!(f.kms.unwraps(), calls + 1);
+    // And both are served during an outage, within the bound.
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&new);
+    f.ok(&k);
+}
+
+#[test]
+fn adopt_teaches_the_cache_a_rewrapped_row() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    f.ok(&k);
+    let rewrapped = |from: &Wrapped| f.kms.rewrap(from, &k.ctx, soon()).unwrap();
+    let new = rewrapped(&k.wrapped);
+    let calls = f.kms.unwraps();
+    assert!(f.cache.adopt(&k.ctx, &k.wrapped, &new, &f.kms));
+    let as_new = Key {
+        ctx: k.ctx.clone(),
+        wrapped: new.clone(),
+        bytes: k.bytes,
+    };
+    f.ok(&as_new);
+    assert_eq!(f.kms.unwraps(), calls, "adopted: a hit");
+    // Rewrap, then an outage: the adopted row is served within the bound.
+    f.clock.advance(CACHE);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&as_new);
+    // A row the cache was not told about is refused until the service answers.
+    let untold = Key {
+        ctx: k.ctx.clone(),
+        wrapped: {
+            f.kms.fail_all(None);
+            let w = rewrapped(&new);
+            f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+            w
+        },
+        bytes: k.bytes,
+    };
+    assert!(f.get(&untold).is_err());
+    // A row the entry does not know teaches it nothing.
+    f.kms.fail_all(None);
+    let stray = Key {
+        ctx: k.ctx.clone(),
+        wrapped: rewrapped(&untold.wrapped),
+        bytes: k.bytes,
+    };
+    assert!(!f
+        .cache
+        .adopt(&k.ctx, &untold.wrapped, &stray.wrapped, &f.kms));
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    assert!(f.get(&stray).is_err());
+    // Nor does a key the cache does not hold.
+    f.kms.fail_all(None);
+    let other = f.key("acme", "dek-2");
+    assert!(!f.cache.adopt(&other.ctx, &other.wrapped, &new, &f.kms));
+}
+
+#[test]
+fn an_entry_remembers_a_few_rows_only() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    f.ok(&k);
+    let mut rows = vec![k.wrapped.clone()];
+    for _ in 0..4 {
+        let next = f.kms.rewrap(rows.last().unwrap(), &k.ctx, soon()).unwrap();
+        assert!(f.cache.adopt(&k.ctx, rows.last().unwrap(), &next, &f.kms));
+        rows.push(next);
+    }
+    // Five rows, four remembered: the newest four are hits, the first is a miss.
+    let calls = f.kms.unwraps();
+    for w in &rows[1..] {
+        f.cache.unwrap(&f.kms, w, &k.ctx, soon()).unwrap();
+    }
+    assert_eq!(f.kms.unwraps(), calls);
+    f.cache.unwrap(&f.kms, &rows[0], &k.ctx, soon()).unwrap();
+    assert_eq!(f.kms.unwraps(), calls + 1);
+}
+
+/// The fake key service under another backend name and key reference.
+struct Renamed<'a> {
+    inner: &'a FakeWrapper,
+    backend: &'static str,
+    key_ref: &'static str,
+}
+
+impl KeyWrapper for Renamed<'_> {
+    fn backend(&self) -> &'static str {
+        self.backend
+    }
+    fn key_ref(&self) -> &str {
+        self.key_ref
+    }
+    fn wrap(
+        &self,
+        key: &[u8; KEY_LEN],
+        ctx: &WrapContext,
+        deadline: Instant,
+    ) -> Result<Wrapped, WrapError> {
+        self.inner.wrap(key, ctx, deadline)
+    }
+    fn unwrap(
+        &self,
+        w: &Wrapped,
+        ctx: &WrapContext,
+        deadline: Instant,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, WrapError> {
+        // The fake finds its keys by the wrapped bytes alone.
+        self.inner
+            .unwrap(&Wrapped::new(1, w.as_bytes().to_vec()), ctx, deadline)
+    }
+    fn rewrap(
+        &self,
+        w: &Wrapped,
+        ctx: &WrapContext,
+        deadline: Instant,
+    ) -> Result<Wrapped, WrapError> {
+        self.inner.rewrap(w, ctx, deadline)
+    }
+}
+
+#[test]
+fn a_row_is_known_by_backend_key_reference_and_version() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    f.ok(&k);
+    let other_backend = Renamed {
+        inner: &f.kms,
+        backend: "other",
+        key_ref: "fake-kek",
+    };
+    let other_ref = Renamed {
+        inner: &f.kms,
+        backend: "fake",
+        key_ref: "another-kek",
+    };
+    let other_version = Renamed {
+        inner: &f.kms,
+        backend: "fake",
+        key_ref: "fake-kek",
+    };
+    let v2 = Wrapped::new(2, k.wrapped.as_bytes().to_vec());
+    let mut calls = 1;
+    for (w, wrapped, what) in [
+        (&other_backend, &k.wrapped, "backend"),
+        (&other_ref, &k.wrapped, "key reference"),
+        (&other_version, &v2, "KEK version"),
+    ] {
+        f.cache.unwrap(w, wrapped, &k.ctx, soon()).unwrap();
+        calls += 1;
+        assert_eq!(f.kms.unwraps(), calls, "another {what} is a miss");
+    }
+}
+
+#[test]
+fn old_keys_reaching_their_bound_leave_the_active_key_alone() {
+    let clock = Arc::new(ManualClock::default());
+    let cache = KeyCache::new(CacheConfig::default(), clock.clone());
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Gate {
+        inner: FakeWrapper::default(),
+        started: started_tx,
+        go: std::sync::Mutex::new(go_rx),
+    };
+    let fake = FakeWrapper::default();
+    let wrap = |w: &dyn KeyWrapper, id: &str| {
+        let ctx = WrapContext::new("acme", id, KeyPurpose::Dek).unwrap();
+        let wrapped = w.wrap(&random_key(), &ctx, soon()).unwrap();
+        (ctx, wrapped)
+    };
+    let old: Vec<_> = (0..300).map(|i| wrap(&fake, &format!("old-{i}"))).collect();
+    for (c, w) in &old {
+        cache.unwrap(&fake, w, c, soon()).unwrap();
+    }
+    clock.advance(BOUND - 100 * SEC);
+    let active = wrap(&fake, "active");
+    let h = cache.unwrap(&fake, &active.1, &active.0, soon()).unwrap();
+    let refreshing = wrap(&gate.inner, "refreshing");
+    assert!(cache.is_current(&h));
+
+    let swept = std::thread::scope(|s| {
+        let t = s.spawn(|| cache.unwrap(&gate, &refreshing.1, &refreshing.0, soon()));
+        started_rx.recv().unwrap();
+        // The 300 old keys reach their bound while the call is under way.
+        clock.advance(100 * SEC);
+        let swept = cache.sweep();
+        go_tx.send(()).unwrap();
+        let got = t.join().unwrap().unwrap();
+        assert!(cache.is_current(&got), "the refresh is kept");
+        swept
+    });
+    assert_eq!(swept, 300);
+    assert!(
+        cache.is_current(&h),
+        "the active key's handle stays current"
+    );
+    assert_eq!(cache.cached_keys("acme"), 2);
+}
+
+#[test]
+fn a_handle_to_an_evicted_or_replaced_key_is_not_current() {
+    let f = Fixture::with(CacheConfig::new(300, 900, 1).unwrap());
+    let a = f.key("acme", "dek-a");
+    let b = f.key("acme", "dek-b");
+    let ha = f.ok(&a);
+    f.ok(&b);
+    assert!(!f.cache.is_current(&ha), "pushed out");
+
+    let f = Fixture::new();
+    let first = f.key("acme", "dek-1");
+    let h1 = f.ok(&first);
+    let second = f.key("acme", "dek-1");
+    let h2 = f.ok(&second);
+    assert!(
+        !f.cache.is_current(&h1),
+        "replaced by another key under the same id"
+    );
+    assert!(f.cache.is_current(&h2));
+}
+
+#[test]
+fn a_handle_from_another_cache_is_never_current() {
+    let f = Fixture::new();
+    let other = KeyCache::new(CacheConfig::default(), f.clock.clone());
+    let k = f.key("acme", "dek-1");
+    let h = f.ok(&k);
+    let theirs = other.unwrap(&f.kms, &k.wrapped, &k.ctx, soon()).unwrap();
+    assert!(other.is_current(&theirs));
+    assert!(!other.is_current(&h));
+    assert!(!f.cache.is_current(&theirs));
+    assert!(other.with_key(&h, |_| ()).is_none());
+}
+
+#[test]
+fn with_key_runs_only_while_the_handle_is_current() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let h = f.ok(&k);
+    assert_eq!(f.cache.with_key(&h, |key| *key), Some(k.bytes));
+    f.cache.forget_tenant("acme");
+    let mut ran = false;
+    assert!(f.cache.with_key(&h, |_| ran = true).is_none());
+    assert!(!ran);
+}
+
+#[test]
+fn an_old_handle_stays_stale_after_a_forget_and_a_fresh_unwrap() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let h = f.ok(&k);
+    f.cache.forget_tenant("acme");
+    assert_eq!(f.cache.tenants(), 0);
+    let fresh = f.ok(&k);
+    assert!(f.cache.is_current(&fresh));
+    assert!(!f.cache.is_current(&h));
+}
+
+#[test]
+fn forget_clears_the_failing_state() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    f.kms.fail_tenant("acme", Some(WrapErrorKind::KeyDisabled));
+    assert!(f.get(&k).is_err());
+    assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::KeyDisabled));
+    assert_eq!(f.cache.tenants(), 1);
+    f.cache.forget_tenant("acme");
+    assert_eq!(f.cache.failing("acme"), None);
+    assert_eq!(f.cache.tenants(), 0);
+}
+
+/// A key service that panics.
+struct Panics;
+
+impl KeyWrapper for Panics {
+    fn backend(&self) -> &'static str {
+        "panics"
+    }
+    fn key_ref(&self) -> &str {
+        "panics"
+    }
+    fn wrap(&self, _: &[u8; KEY_LEN], _: &WrapContext, _: Instant) -> Result<Wrapped, WrapError> {
+        panic!("the backend failed")
+    }
+    fn unwrap(
+        &self,
+        _: &Wrapped,
+        _: &WrapContext,
+        _: Instant,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, WrapError> {
+        panic!("the backend failed")
+    }
+    fn rewrap(&self, _: &Wrapped, _: &WrapContext, _: Instant) -> Result<Wrapped, WrapError> {
+        panic!("the backend failed")
+    }
+}
+
+#[test]
+fn a_backend_panic_leaves_no_call_under_way() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        f.cache.unwrap(&Panics, &k.wrapped, &k.ctx, soon())
+    }));
+    assert!(r.is_err());
+    assert_eq!(
+        f.cache.tenants(),
+        0,
+        "the tenant has nothing and no call under way"
+    );
+    f.ok(&k);
+}
+
+/// Run `during` while a first call of the gate for `acme` waits; returns its result.
+fn while_a_call_waits(cache: &KeyCache, during: impl FnOnce()) -> (KeyHandle, [u8; KEY_LEN]) {
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Gate {
+        inner: FakeWrapper::default(),
+        started: started_tx,
+        go: std::sync::Mutex::new(go_rx),
+    };
+    let ctx = WrapContext::new("acme", "dek-1", KeyPurpose::Dek).unwrap();
+    let bytes = random_key();
+    let wrapped = gate.wrap(&bytes, &ctx, soon()).unwrap();
+    let got = std::thread::scope(|s| {
+        let t = s.spawn(|| cache.unwrap(&gate, &wrapped, &ctx, soon()));
+        started_rx.recv().unwrap();
+        during();
+        go_tx.send(()).unwrap();
+        t.join().unwrap().unwrap()
+    });
+    (got, bytes)
+}
+
+#[test]
+fn a_forget_during_a_call_keeps_its_key_out() {
+    let cache = KeyCache::new(CacheConfig::default(), Arc::new(ManualClock::default()));
+    let (got, bytes) = while_a_call_waits(&cache, || {
+        cache.forget_tenant("acme");
+    });
+    assert_eq!(got.expose(), &bytes);
+    assert!(!cache.is_current(&got));
+    assert_eq!(cache.cached_keys("acme"), 0);
+}
+
+#[test]
+fn a_sweep_during_a_first_call_keeps_the_tenant() {
+    let cache = KeyCache::new(CacheConfig::default(), Arc::new(ManualClock::default()));
+    let (got, _) = while_a_call_waits(&cache, || {
+        cache.sweep();
+    });
+    assert!(cache.is_current(&got));
+    assert_eq!(cache.cached_keys("acme"), 1);
 }

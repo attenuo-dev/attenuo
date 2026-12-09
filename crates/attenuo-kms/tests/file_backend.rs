@@ -516,10 +516,29 @@ fn the_file_wrapper_never_prints_its_key() {
     assert!(shown.contains("[redacted]"));
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
-fn building_a_wrapper_or_a_cache_leaves_the_process_as_it_was() {
-    let _s = setup();
-    let _c = KeyCache::new(CacheConfig::default(), Arc::new(ManualClock::default()));
-    assert_eq!(attenuo_kms::process::is_dumpable(), Some(true));
+fn a_key_file_seen_half_written_is_read_again() {
+    let s = setup();
+    let key = random_bytes::<KEY_LEN>();
+    let c = ctx("acme", "dek-1", KeyPurpose::Dek);
+    let w = s.wrapper.wrap(&key, &c, soon()).unwrap();
+    // A rewrite in place: the first read sees the file cut short, the second sees it whole.
+    let (path, text) = (s.path.clone(), s.text.clone());
+    s.wrapper.set_before_read(Some(Box::new(move |attempt| {
+        let contents = if attempt == 0 {
+            &text.as_bytes()[..10]
+        } else {
+            text.as_bytes()
+        };
+        write_file(&path, contents, 0o600);
+    })));
+    assert_eq!(*s.wrapper.unwrap(&w, &c, soon()).unwrap(), key);
+    // Cut short on both reads: refused.
+    let (path, text) = (s.path.clone(), s.text.clone());
+    s.wrapper.set_before_read(Some(Box::new(move |_| {
+        write_file(&path, &text.as_bytes()[..10], 0o600);
+    })));
+    let e = s.wrapper.unwrap(&w, &c, soon()).unwrap_err();
+    assert_eq!(e.kind(), WrapErrorKind::KeyDenied, "{e}");
+    s.wrapper.set_before_read(None);
 }

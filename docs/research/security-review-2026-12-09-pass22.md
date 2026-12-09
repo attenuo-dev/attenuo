@@ -10,7 +10,7 @@ The second step of customer-held encryption keys: the new crate `crates/attenuo-
 
 The code was read against ADR-0040 sections 3, 4 and 5 and the file rules of ADR-0030. The attackers are A11 (writes the database, here the wrapped key rows), A13 (the running service, out of scope) and an operator's mistakes (a key file open to others, a key file replaced or removed). Time is moved by a test clock that has a boot clock, an `Instant` clock and a wall clock, so a suspend, a wall clock set forward or back, and the end of each bound are tested without sleeping.
 
-The review was done in two readings. The first found SR-146 to SR-150 and checked seventeen guards by mutation. The second, a reading of the cryptography and the cache against the ADR's bounds, found SR-151 to SR-161 and more guards that no test pinned: removing any of them left every test green. Each of those now has a named test, and the whole table below (forty mutations) was run again on the final code: each was applied by hand, the named test run and seen to fail, and the change reverted. Guards not in the table were not checked by mutation. Sixteen findings, numbered from SR-146. Twelve are fixed on this branch; four are accepted with their reasons.
+The review was done in three readings. The first found SR-146 to SR-150 and checked seventeen guards by mutation. The second, a reading of the cryptography and the cache against the ADR's bounds, found SR-151 to SR-161 and more guards that no test pinned: removing any of them left every test green. The third, a reading of the cache's handles against rewraps, bound expiry and failures inside the backend, found SR-162 to SR-167. Each guard now has a named test, and the whole table below was run again on the final code: each change was applied, the crate's whole test suite run and the named test seen to fail, and the change reverted. Guards not in the table were not checked by mutation. Twenty-two findings, numbered from SR-146. Eighteen are fixed on this branch; four are accepted with their reasons.
 
 ## Summary
 
@@ -19,9 +19,9 @@ The review was done in two readings. The first found SR-146 to SR-150 and checke
 | Critical | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 |
 | Medium | 0 | 0 | 0 | 0 |
-| Low | 4 | 4 (SR-146, SR-151 to SR-153) | 0 | 0 |
-| Info | 12 | 8 (SR-147, SR-154 to SR-156, SR-158 to SR-161) | 0 | 4 (SR-148 to SR-150, SR-157) |
-| **Total** | **16** | **12** | **0** | **4** |
+| Low | 6 | 6 (SR-146, SR-151 to SR-153, SR-162, SR-163) | 0 | 0 |
+| Info | 16 | 12 (SR-147, SR-154 to SR-156, SR-158 to SR-161, SR-164 to SR-167) | 0 | 4 (SR-148 to SR-150, SR-157) |
+| **Total** | **22** | **18** | **0** | **4** |
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -31,7 +31,7 @@ The review was done in two readings. The first found SR-146 to SR-150 and checke
 | SR-149 | Info | `KeyCache::unwrap` | During an outage every use of a key past `cache_seconds` calls the key service again | Accepted for the `file` backend; a pause between tries is in plan PR 9 |
 | SR-150 | Info | `FileWrapper`, `KeyCache` | Copies of keys outside attenuo's own heap buffers are not zeroed | Accepted, as ADR-0040 section 3 says |
 | SR-151 | Low | `FileWrapper`, `KeyCache` | A removed key file could leave keys usable for almost twice `cache_seconds` | Fixed: the file is read at every call |
-| SR-152 | Low | `KeyCache` | A caller that kept an unwrapped key kept it past a withdrawal | Fixed: `KeyHandle` and `KeyCache::is_current`; the rule is stated and is in plan PR 4 and PR 7 |
+| SR-152 | Low | `KeyCache` | A caller that kept an unwrapped key kept it past a withdrawal | Fixed in the cache as mechanism and rule (`KeyHandle`, `KeyCache::with_key`, `KeyCache::is_current`), enforced by the consumers in later steps (plan PR 4 and PR 7) |
 | SR-153 | Low | `KeyCache` | The size bound was global, so one tenant's reads could push out another's keys | Fixed: `max_cached_keys` is per tenant |
 | SR-154 | Info | `KeyCache` | A hit ignored the wrapped key it was asked for | Fixed: a hit must match a digest of the wrapped key |
 | SR-155 | Info | `FileWrapper` | File reads and AES ran under a lock, and the deadline was checked only on entry | Fixed: no lock; the deadline is checked after the read too |
@@ -41,6 +41,12 @@ The review was done in two readings. The first found SR-146 to SR-150 and checke
 | SR-159 | Info | docs, non-Unix | The text said only the server's account could read the key file, but root-owned group-readable files pass; on non-Unix no owner or mode was checked | Fixed: the text states the rule; the backend is refused without Unix owners and modes |
 | SR-160 | Info | `WrapContext::associated_data` | The backend and the KEK version were not bound to a wrapped key | Fixed: both are in the associated data |
 | SR-161 | Info | `FileWrapper` | Error kinds and texts: a path through a non-directory or a link loop was `unavailable`; the "another key" error advised a restart step that does not exist | Fixed |
+| SR-162 | Low | `KeyCache::unwrap` | After a rewrap every lookup missed, and during an outage the cached key was refused although it was inside its bound | Fixed: an entry knows up to four wrapped rows; a good call that gives the same key bytes adds its row; `KeyCache::adopt` for the rewrap command |
+| SR-163 | Low | `KeyCache` | The bound expiry of any key of a tenant made every handle of that tenant stale and kept an in-flight refresh out of the cache | Fixed: a serial per entry; the tenant generation changes only on a withdrawal or a forget |
+| SR-164 | Info | `KeyHandle` | A handle from another cache could read as current, and there was no guarded way to use a kept key | Fixed: a cache id in the handle; `KeyCache::with_key` |
+| SR-165 | Info | `FileWrapper` | A key file rewritten in place could be read half written, giving `key_denied` and dropping the tenant's keys | Fixed: the file is read once more at once before a content or rule refusal; the docs say to replace it with a rename |
+| SR-166 | Info | `KeyCache` | A tenant with a failing state and no keys was never forgotten, and a panic in the backend left its call counted as under way | Fixed: `forget_tenant` clears the failing state; a guard takes the call back on a panic |
+| SR-167 | Info | docs, tests | The key file rule named the group as the server's; the `timeout` kind did not say a read that hangs in the OS is not interrupted; two tests failed when the process started not dumpable | Fixed |
 
 ## Findings
 
@@ -80,7 +86,7 @@ The heap buffers the crate keeps keys in are zeroed when dropped: the file backe
 ### SR-152: a kept key outlived its withdrawal (Low, fixed)
 
 - **What it was.** A withdrawal dropped the cache's own reference; a caller holding the key, or a key object built from it, kept it as long as it liked.
-- **Fix.** `unwrap` returns a `KeyHandle` with its tenant's generation, which changes on every withdrawal, forget and bound expiry; `KeyCache::is_current` says whether a handle may still be used. The type documentation, the crate documentation and ADR-0040's amendment say the bounds hold only if a caller that keeps a key, or anything derived from it, across requests checks this before each use. Plan PR 4 (the key ring) and PR 7 (the server) carry the check and a test.
+- **Fix.** The cache gives the mechanism and states the rule; the consumers enforce it in later steps. `unwrap` returns a `KeyHandle`; `KeyCache::with_key` runs a closure on its key only while the handle is current, and `KeyCache::is_current` says whether it is (SR-163 says what current means). The type documentation, the crate documentation and ADR-0040's amendment say the bounds hold only if a caller that keeps a key, or anything derived from it, across requests uses it through `with_key` or checks `is_current` before each use; `KeyHandle::expose` is for immediate use in the same request. Plan PR 4 (the key ring) and PR 7 (the server) carry the rule and a test.
 - **Tests.** `a_key_class_error_drops_only_that_tenant` (a held handle stops being current; the other tenant's stays current), `service_errors_keep_keys_until_the_bound`, `a_sweep_drops_keys_past_the_bound_without_a_call`.
 
 ### SR-153: one tenant could push out another's keys (Low, fixed)
@@ -107,7 +113,7 @@ Requests that find the same key due at one moment each call the key service. ADR
 
 ### SR-158: a process-wide side effect in constructors (Info, fixed)
 
-`KeyCache::new` and `FileWrapper::open` marked the whole process not dumpable, so any test or program that built one changed how the process can be debugged, and a failure was only logged. `process::mark_not_dumpable` now returns its outcome and nothing in the crate calls it; plan PR 7 has the server call it once at start and refuse to start or report a failure. Its test is in a test binary of its own (`tests/not_dumpable.rs`), and `building_a_wrapper_or_a_cache_leaves_the_process_as_it_was` checks the constructors.
+`KeyCache::new` and `FileWrapper::open` marked the whole process not dumpable, so any test or program that built one changed how the process can be debugged, and a failure was only logged. `process::mark_not_dumpable` now returns its outcome and nothing in the crate calls it; plan PR 7 has the server call it once at start and refuse to start or report a failure. Its test is in a test binary of its own (`tests/not_dumpable.rs`), and `building_a_wrapper_or_a_cache_leaves_the_process_as_it_was` (`tests/constructors.rs`) checks the constructors.
 
 ### SR-159: the key file rule as written (Info, fixed)
 
@@ -121,9 +127,37 @@ The associated data of a wrapped key was `["attenuo-dek-wrap-v1", tenant, key_id
 
 A path through a regular file (`ENOTDIR`) or a link loop (`ELOOP`) was `unavailable`, which keeps keys; it is now `key_not_found`, as a missing file is. The "another key" error advised restarting with the new key once every wrapped key was under it, a step nothing supports; the advice is gone. The trait's rewrap documentation now says what the file backend does (unwrap and wrap again under the same key with a new nonce).
 
+### SR-162: a rewrap made the cached key unknown (Low, fixed)
+
+- **What it was.** A hit, and the use of a cached key during an outage, needed the entry's one wrapped-row digest to match. A rewrap gives every key row a new blob with the same key inside, so after it every lookup missed and made a call, and if the key service was down the cached key was refused although it was inside `max_unavailable_seconds`.
+- **Fix.** An entry knows up to four rows (the oldest is forgotten first). On a miss by row alone, a good call whose key bytes are equal to the cached ones (compared in constant time) adds the new row to the entry instead of replacing it: the time starts again and the entry keeps its serial, so its handles stay current. `KeyCache::adopt(ctx, old, new, wrapper)` lets the rewrap command teach the cache the new row without a call (plan PR 10). A node that was not told finds the new row a miss and makes one call; during an outage it refuses the new row until the key service answers.
+- **Tests.** `a_rewrapped_row_is_learned_by_its_first_good_call` (then an outage: both rows served), `adopt_teaches_the_cache_a_rewrapped_row` (rewrap, adopt, outage: served; a row not adopted is refused), `an_entry_remembers_a_few_rows_only`, `a_row_is_known_by_backend_key_reference_and_version`.
+
+### SR-163: one key's expiry made every handle of its tenant stale (Low, fixed)
+
+- **What it was.** Dropping any key at its bound moved the tenant to a new generation. A tenant with many old keys reaching their bound one by one made the handle of its active key stale again and again, and a refresh of the active key in flight at that moment returned a key that was not cached, so the next request called the service again.
+- **Fix.** The tenant generation changes only on a withdrawal (key-class error) or a forget. Each entry has its own serial, from the same counter, given when the key enters the cache and kept while the same key is refreshed. A handle carries both; it is current while the generation is unchanged and the entry with its serial is still held and inside its bound. A key dropped at its bound, pushed out by the size bound or replaced by another key under the same id ends only its own handles.
+- **Tests.** `old_keys_reaching_their_bound_leave_the_active_key_alone` (300 old keys reach their bound while a call for another key of the tenant is in flight: the active key's handle stays current and the call's key is cached), `a_handle_to_an_evicted_or_replaced_key_is_not_current`, `an_old_handle_stays_stale_after_a_forget_and_a_fresh_unwrap`, `a_forget_during_a_call_keeps_its_key_out`.
+
+### SR-164: handles of another cache, and no guarded use (Info, fixed)
+
+Generations and serials are counted per cache, so a handle given by one cache could match a key of another. Each cache has its own id, and a handle with another id is never current there (`a_handle_from_another_cache_is_never_current`). The id is unique within the process (a counter), not random: handles do not leave the process. `KeyCache::with_key(&handle, f)` runs `f` on the key only while the handle is current and returns `None` otherwise; it is the documented way to use a kept key (`with_key_runs_only_while_the_handle_is_current`). `f` runs with the cache's lock held, so it must be short and must not call the cache.
+
+### SR-165: a key file read half written (Info, fixed)
+
+A key file rewritten in place (not replaced by a rename) can be read short for a moment. That read is `key_denied`, which is key-class, so every tenant whose call saw it lost its cached keys. The backend now reads the file once more, at once and without a pause, before it refuses for the file's contents or a file rule. The crate README and the plan say to replace the key file with a rename. Test `a_key_file_seen_half_written_is_read_again` (a hook in the reader writes a short file before the first read and the whole file before the second; with a short file both times the refusal stands).
+
+### SR-166: tenant state that was never forgotten (Info, fixed)
+
+A tenant's state is forgotten when it holds no key, no failure and no call under way. A tenant with a failing state and no keys stayed until a call for it succeeded, and `forget_tenant` did not clear the failing state. A panic inside the backend's `unwrap` left the call counted as under way, so the tenant was never forgotten. `forget_tenant` now clears the failing state, and a guard takes the call back when the backend panics. Tests `forget_clears_the_failing_state`, `a_backend_panic_leaves_no_call_under_way`, `a_sweep_during_a_first_call_keeps_the_tenant`.
+
+### SR-167: texts and tests (Info, fixed)
+
+The key file rule called the reading group "the server's"; the rule checks only that a group-readable file is owned by root, so the text now says that. The `timeout` kind now says that a read that hangs in the OS is not interrupted: the deadline is checked before and after it. `building_a_wrapper_or_a_cache_leaves_the_process_as_it_was` and `marking_the_process_not_dumpable` failed when the process started not dumpable; they now skip with a printed reason. The first is in a test binary of its own (`tests/constructors.rs`), so another test that builds a cache first cannot make it skip.
+
 ## Mutations
 
-Each was applied by hand to the final code, the named test run and seen to fail, and the change reverted.
+Each was applied to the final code, the crate's whole test suite run and the named test seen to fail (other tests often fail too), and the change reverted. Two changes are not in the table because no test can tell them apart from the code: they are listed after it.
 
 | Mutation | Test that fails |
 |---|---|
@@ -150,11 +184,34 @@ Each was applied by hand to the final code, the named test run and seen to fail,
 | No sweep after a failed call | `a_call_that_outlives_the_bound_does_not_serve_the_key` |
 | Count a key's time from the end of its good call | `the_time_starts_when_the_good_call_starts` |
 | No recent-use mark for a key served during an outage | `a_key_used_during_an_outage_counts_as_recently_used` |
-| `is_current` ignores the generation | `a_key_class_error_drops_only_that_tenant` |
 | `Debug` of an unwrapped key prints its bytes | `keys_never_print_their_bytes` |
-| A constructor marks the process not dumpable | `building_a_wrapper_or_a_cache_leaves_the_process_as_it_was` |
+| A constructor marks the process not dumpable | `building_a_wrapper_or_a_cache_leaves_the_process_as_it_was` (a test binary of its own) |
 | `mark_not_dumpable` does nothing | `marking_the_process_not_dumpable` |
 | Key ids limited to 63 characters | `the_context_is_checked_and_bound` |
+| On Linux, read the boot clock with another id than the one named | `on_linux_the_bounds_are_measured_on_boottime` (it records the id the clock is read with) |
+| A good call with a new row and the same key bytes does not add the row; or replaces the entry | `a_rewrapped_row_is_learned_by_its_first_good_call` |
+| A refresh of a known key keeps its old start time | `a_refresh_makes_one_call` |
+| A refresh counts from the end of its call | `the_time_starts_when_the_good_call_starts` |
+| `adopt` does nothing; `adopt` accepts a row the entry does not know | `adopt_teaches_the_cache_a_rewrapped_row` |
+| No bound on the rows an entry knows | `an_entry_remembers_a_few_rows_only` |
+| The outage path serves a cached key for a row it does not know | `another_wrapped_key_under_the_same_id_is_a_miss` |
+| Leave the backend, the KEK reference or the KEK version out of the row digest (each) | `a_row_is_known_by_backend_key_reference_and_version` |
+| A key reaching its bound moves the tenant to a new generation | `old_keys_reaching_their_bound_leave_the_active_key_alone` |
+| `is_current` ignores the serial; eviction removed | `a_handle_to_an_evicted_or_replaced_key_is_not_current` |
+| `is_current` ignores the cache id | `a_handle_from_another_cache_is_never_current` |
+| `with_key` runs whether or not the handle is current | `with_key_runs_only_while_the_handle_is_current` |
+| `forget_tenant` without a new generation | `a_forget_during_a_call_keeps_its_key_out` |
+| `forget_tenant` keeps the failing state | `forget_clears_the_failing_state` |
+| A tenant is forgotten with a call under way | `a_sweep_during_a_first_call_keeps_the_tenant` |
+| No guard for a call when the backend panics | `a_backend_panic_leaves_no_call_under_way` |
+| A failed service call sets no failing state | `service_errors_keep_keys_until_the_bound` |
+| No second read of a key file refused for its contents | `a_key_file_seen_half_written_is_read_again` |
+| The refusal without Unix owners and modes has another kind | `without_owner_and_mode_the_backend_is_refused` (a unit test of the refusal; the choice of it on such a system is made at compile time and runs only there) |
+
+Not told apart by any test, and why:
+
+- **`is_current` ignores the generation.** A withdrawal or a forget empties the tenant's keys, and every key cached after it has a new serial, so a handle from before never matches a held key's serial; the serial check alone already says no. The generation check is kept: the generation is what keeps a call from before a withdrawal out of the cache (the mutation above that lets it in fails), and checking it here costs nothing.
+- **Each tenant's generation starts at the same value.** A tenant forgotten and made again would reuse its first generation, so an old handle could carry the new generation; but its serial is never given again, so it is still not current (`an_old_handle_stays_stale_after_a_forget_and_a_fresh_unwrap` checks that outcome). A tenant with a call under way is never forgotten, so a call from before a forget always sees the changed generation.
 
 ## Tried and held
 
@@ -170,6 +227,6 @@ Each was applied by hand to the final code, the named test run and seen to fail,
 - **Nothing uses the crate yet.** The key ring, the start-up checks (including the refusal of a key file in the database's directory and the call of `mark_not_dumpable`), the metrics and the outage records come with later steps of the plan and get their own passes.
 - **The mode rule is written twice.** `attenuo-kms` has its own copy of the key file rule of `attenuo-server/src/tls.rs`, since the crate cannot depend on the server.
 - **Running as root.** The test host ran as root, so "group may read, owned by the server's account" ran only in the unit test of the rule; the other-owner case ran with a file given to another uid.
-- **The deadline after the file read** is checked but has no test: a file read cannot be made slow in a test without a hook in the reader.
+- **The deadline after the file read** is checked but has no test: the deadline is on the real clock, and a test would have to sleep past it.
 - **Side effects of not dumpable.** With the mark set, `/proc/<pid>` entries belong to root and a debugger of the same account cannot attach; checked again when the server first sets it (plan PR 7).
 - **Memory beyond attenuo's buffers**: swap, hibernation images and memory snapshots of a virtual machine (ADR-0040 section 3).

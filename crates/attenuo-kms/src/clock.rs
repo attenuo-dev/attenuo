@@ -89,7 +89,18 @@ const BOOT_CLOCK: rustix::time::ClockId = rustix::time::ClockId::Monotonic;
     target_os = "ios"
 ))]
 fn boot_clock() -> Duration {
-    timespec(rustix::time::clock_gettime(BOOT_CLOCK))
+    read_boot_clock(rustix::time::clock_gettime)
+}
+
+/// The boot clock through `read`, which is given the clock to read.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn read_boot_clock(read: impl FnOnce(rustix::time::ClockId) -> rustix::time::Timespec) -> Duration {
+    timespec(read(BOOT_CLOCK))
 }
 
 #[cfg(not(any(
@@ -128,8 +139,14 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn on_linux_the_bounds_are_measured_on_boottime() {
-        // A real suspend cannot be made in a test; this pins the clock that is read.
-        assert_eq!(BOOT_CLOCK, rustix::time::ClockId::Boottime);
+        // A real suspend cannot be made in a test; this checks the clock that is read.
+        let mut asked = None;
+        let d = read_boot_clock(|id| {
+            asked = Some(id);
+            rustix::time::clock_gettime(id)
+        });
+        assert_eq!(asked, Some(rustix::time::ClockId::Boottime));
+        assert!(d > Duration::ZERO);
     }
 
     #[test]

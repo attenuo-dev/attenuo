@@ -191,7 +191,9 @@ pub enum WrapErrorKind {
     /// Service class: the key service cannot be reached or did not answer usefully, or the
     /// `file` backend cannot read its file for another reason than one of the key class.
     Unavailable,
-    /// Service class: the deadline passed.
+    /// Service class: the deadline passed. A backend checks the deadline between steps; a
+    /// read that hangs in the operating system (a stuck network filesystem) is not
+    /// interrupted.
     Timeout,
     /// Service class: the key service answered something that is not a valid answer.
     BadResponse,

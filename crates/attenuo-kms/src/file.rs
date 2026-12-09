@@ -1,6 +1,7 @@
-//! The `file` backend: a KEK of 32 random bytes in base64, in a file that only the server's
-//! account can read (or root, with read for the server's group), wrapping keys with
-//! AES-256-GCM in this process.
+//! The `file` backend: a KEK of 32 random bytes in base64, in a file owned by the server's
+//! account and closed to everyone else, or owned by root and readable only by its group,
+//! wrapping keys with AES-256-GCM in this process. Replace the file atomically (write a new
+//! file, then rename it over the old one): a file rewritten in place can be read half written.
 
 use std::fmt;
 #[cfg(unix)]
@@ -53,7 +54,7 @@ const KEY_TEXT_LEN: usize = 44;
 /// (ADR-0030): a regular file of at most [`MAX_KEY_FILE_BYTES`], opened without blocking,
 /// and either owned by the server's account with no bit for its group or others (mode
 /// `0600` or `0400`), or owned by root with at most read for its group and nothing for
-/// others (mode `0640` or `0440`, the group being the server's); no setuid, setgid or sticky
+/// others (mode `0640` or `0440`); no setuid, setgid or sticky
 /// bit. It holds the base64 (standard alphabet, with padding) of 32 bytes, and may end with
 /// one newline. A key of 32 zero bytes is refused. On a system without Unix owners and
 /// modes the backend is refused, since these rules cannot be checked there.
@@ -73,7 +74,14 @@ pub struct FileWrapper {
     kek: Box<Zeroizing<[u8; KEY_LEN]>>,
     /// The AES-256-GCM key derived from it.
     wrap_key: aead::LessSafeKey,
+    /// Runs before each read of the file, with the attempt number (0 or 1).
+    #[cfg(feature = "testing")]
+    before_read: std::sync::Mutex<Option<BeforeRead>>,
 }
+
+/// A test hook run before each read of the key file.
+#[cfg(feature = "testing")]
+pub type BeforeRead = Box<dyn Fn(usize) + Send + Sync>;
 
 impl fmt::Debug for FileWrapper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,7 +105,7 @@ impl FileWrapper {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WrapError> {
         let path = path.as_ref().to_path_buf();
         let key_ref = path.display().to_string();
-        let kek = read_key_file(&path)?;
+        let kek = read_with_retry(&path, &|_| {})?;
         let wrap_key = wrap_key(&kek);
         Ok(Self {
             path,
@@ -105,7 +113,34 @@ impl FileWrapper {
             rng: SystemRandom::new(),
             kek,
             wrap_key,
+            #[cfg(feature = "testing")]
+            before_read: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Run `hook` before each read of the key file from now on, with the attempt number
+    /// (0, and 1 for the read again after a refusal). Tests only.
+    #[cfg(feature = "testing")]
+    pub fn set_before_read(&self, hook: Option<BeforeRead>) {
+        *self
+            .before_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Read the key file, with the test hook if there is one.
+    fn read(&self) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
+        #[cfg(feature = "testing")]
+        {
+            let hook = self
+                .before_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(h) = hook.as_ref() {
+                return read_with_retry(&self.path, h.as_ref());
+            }
+        }
+        read_with_retry(&self.path, &|_| {})
     }
 
     /// The path of the key file.
@@ -117,7 +152,7 @@ impl FileWrapper {
     /// deadline again. No lock is held: nothing here changes the wrapper.
     fn check(&self, deadline: Instant) -> Result<(), WrapError> {
         self.check_deadline(deadline)?;
-        let again = read_key_file(&self.path)?;
+        let again = self.read()?;
         if !bool::from(again[..].ct_eq(&self.kek[..])) {
             return Err(WrapError::new(
                 WrapErrorKind::KeyNotFound,
@@ -335,14 +370,38 @@ fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError
 /// backend is refused.
 #[cfg(not(unix))]
 fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
-    Err(WrapError::new(
+    Err(no_owner_and_mode(path))
+}
+
+/// The refusal of the backend on a system without Unix owners and modes.
+#[cfg_attr(unix, allow(dead_code))]
+fn no_owner_and_mode(path: &Path) -> WrapError {
+    WrapError::new(
         WrapErrorKind::KeyDenied,
         format!(
             "the key file {} cannot be used: the file backend needs Unix file owners and modes \
              to check who can read the key, and this system has none",
             path.display()
         ),
-    ))
+    )
+}
+
+/// Read the key file, and once more at once if the first read is refused for its contents
+/// or a file rule: a key file rewritten in place (not replaced by a rename) can be seen
+/// half written for a moment, and that must not withdraw every key of the file. `hook`
+/// runs before each read with the attempt number.
+fn read_with_retry(
+    path: &Path,
+    hook: &dyn Fn(usize),
+) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
+    hook(0);
+    match read_key_file(path) {
+        Err(e) if e.kind() == WrapErrorKind::KeyDenied => {
+            hook(1);
+            read_key_file(path)
+        }
+        other => other,
+    }
 }
 
 /// The key in a key file's text: the base64 of 32 bytes that are not all zero, with one
@@ -446,6 +505,14 @@ mod tests {
         assert!(key_mode_ok(0, 0o660, me).is_err());
         assert!(key_mode_ok(me, 0o4600, me).is_err());
         assert!(key_mode_ok(1001, 0o600, me).is_err());
+    }
+
+    #[test]
+    fn without_owner_and_mode_the_backend_is_refused() {
+        let e = no_owner_and_mode(Path::new("kek.b64"));
+        assert_eq!(e.kind(), WrapErrorKind::KeyDenied);
+        assert!(e.detail().contains("kek.b64"));
+        assert!(e.detail().contains("Unix file owners and modes"));
     }
 
     #[test]
