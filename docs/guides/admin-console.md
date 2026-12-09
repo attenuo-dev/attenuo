@@ -147,6 +147,24 @@ A failed freshness, strength or account check leaves the session as it was. So d
 - The provider must send `auth_time` in its ID tokens. One that does not cannot do step-up: these actions are then refused to every console session. Use the CLI with an admin token for them; check with a test sign-in, as `GET /admin/whoami` shows `sso.auth_time`.
 - An admin token (the CLI, or the console's token form) never needs a step-up.
 
+### Tenants
+
+Multi-tenancy cannot be turned on in this release (`[tenancy] enabled = true` refuses to start). What follows is how the console behaves once it can; with tenancy off the console is exactly as described in the rest of this guide.
+
+With tenancy on, a sign-in has a role per place: on the platform, in the default tenant, and in each other tenant. The platform's own `[[admin_ui.oidc.roles]]` give the first two (`scope = "platform"` or `tenant = "default"` on each entry; an entry with neither gives nothing), and each tenant's `[[console_roles]]` in its `tenant.toml` give that tenant's ([config reference](../reference/config.md#the-tenant-file-tenanttoml)):
+
+```toml
+# tenants/acme/tenant.toml
+[[console_roles]]
+claim = "groups"
+value = "acme-admins"
+role = "admin"
+```
+
+The top bar then has a **Tenant** picker. It lists the tenants you have a role in, from `GET /admin/whoami`, and no other: a tenant you have no role in is never named, and its pages answer as a tenant that does not exist. Every page acts in the selected tenant: it calls `/t/<tenant>/admin/...` (the default tenant keeps the routes without a prefix), and the header shows your role there. A tenant has its own audit log, approvals, leases, policies and keys, so the Reload page offers its policies and keys reloads only, and the Policy page has no lint (the platform's operators, agents and TLS are reloaded from the default tenant). Switching tenant clears the page and drops every answer still on its way, so nothing of the tenant you left shows in the new one. The selected tenant is kept in the tab's memory only; a reload of the page starts on the default tenant again (or the first one listed, when you have no role in the default tenant).
+
+With a role on the platform, the **Platform** page is in the menu. With the platform's `admin` role it lists the tenants as loaded, display names included, and opens an access to one tenant: pick it, give a reason and press **Open access for one hour**. It needs a recent sign-in (a step-up), is recorded in the tenant's own audit log, and gives you the tenant's `admin` role for one hour. The picker then lists the tenant with the time the access ends, and **Your accesses** on the Platform page shows it too. The access belongs to that session: another session of yours does not hold it, and it ends with the session, after the hour, or at an operators reload. The platform's own records are kept in the default tenant's audit log until the platform has a log of its own.
+
 ### Break-glass token login
 
 With `allow_token_login = true` (the default) the token form stays under **Sign in**. Use it when the provider is down. Each token login on the console is logged as a warning and counted in `console_token_logins_total`. With `allow_token_login = false` the console refuses tokens (403 `console_token_login_disabled`); the admin listener and the CLI still take them.
@@ -251,7 +269,7 @@ One action writes even when `allow_write` is off, because it changes no lease, p
 - **Strict page policy.** Every response carries a Content-Security-Policy that allows only the console's own scripts, styles and requests, no inline script, no framing and no form posts, and turns on Trusted Types. The console builds every element as text; it never turns a string into HTML. A test in the server scans the embedded files for HTML-parsing calls, `eval`, `javascript:` URLs, inline handlers and inline scripts or styles, and fails the build if one appears. So a tool name such as `<img src=x onerror=alert(1)>` in the log shows up as those characters.
 - **No cross-site requests.** No CORS header is ever sent, so another site's page cannot read admin answers. Every `POST` must say `Content-Type: application/json`, which a cross-site form cannot send without a CORS preflight the listener never grants.
 - **Nothing cached.** API answers carry `Cache-Control: no-store`. The console files carry `no-cache` with an ETag, so a server upgrade never leaves an old script running.
-- **Nothing stored.** The token lives in the tab's memory only and is dropped on lock, idle, reload or a 401.
+- **Nothing stored.** The token lives in the tab's memory only and is dropped on lock, idle, reload or a 401. So does the selected tenant: a tenant name from `whoami` is used only after it passes the tenant name rule, and it is URL-encoded in every path; nothing in the page address or in browser storage selects a tenant.
 
 ## Limits
 

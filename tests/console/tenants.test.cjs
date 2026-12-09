@@ -13,7 +13,8 @@
 // The steps share one page, in order: the picker lists alpha, beta and default and never gamma;
 // every page, for alpha and for beta, shows only that tenant's data and sends every request to
 // that tenant's prefix; gamma is not reachable by the picker, the address or a crafted id; a
-// slow answer of alpha that lands after a switch to beta is dropped; an approval grant in alpha
+// name in whoami that breaks the tenant name rule is left out; a slow answer of alpha that
+// lands after a switch to beta is dropped; an approval grant in alpha
 // with an old sign-in steps up and is retried in alpha; then the platform's admin (a second
 // sign-in with the platform's group) lists the tenants and opens an access to gamma, which the
 // picker then lists with its end. Every page is checked in both themes.
@@ -323,6 +324,42 @@ test('gamma is not reachable: not by the picker, the address or a crafted id', a
   }
   assert.doesNotMatch(await pageText(c), /gamma/);
   c.problems.length = 0;
+});
+
+test('a tenant name in whoami that breaks the name rule is left out of the picker and of every path', async () => {
+  const p = await Console.open(UI);
+  try {
+    // The server never answers such names; the page checks them all the same.
+    await p.page.route((u) => u.pathname === '/admin/whoami', async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      if (body.roles) {
+        body.roles.tenants.push(
+          { tenant: '../../admin', role: 'admin', access_until: null },
+          { tenant: 'gamma/../alpha', role: 'admin', access_until: null },
+          { tenant: 'Bad<b>name</b>', role: 'admin', access_until: null },
+          { tenant: 'attenuo-x', role: 'admin', access_until: null },
+          { tenant: 'platform', role: 'admin', access_until: null },
+          { tenant: 'delta', role: 'owner', access_until: null },
+        );
+      }
+      await route.fulfill({ response: resp, json: body });
+    });
+    const requests = recordAdminRequests(p.page);
+    await signIn(p);
+    assert.deepEqual((await pickerOptions(p)).map(([v]) => v), ['alpha', 'beta', 'default']);
+    for (const t of ['alpha', 'beta']) {
+      await select(p, t);
+      await p.go('#/audit');
+      await p.page.locator('#main', { hasText: data[t].tool }).waitFor();
+    }
+    for (const r of requests) {
+      assert.match(r.path, /^\/(admin|t\/(alpha|beta)\/admin)\//, `a request outside the known tenants: ${r.path}`);
+    }
+    assert.equal(await p.page.locator('#tenant-picker b').count(), 0);
+  } finally {
+    await p.close();
+  }
 });
 
 test('a slow answer of alpha that lands after a switch to beta is dropped', async () => {

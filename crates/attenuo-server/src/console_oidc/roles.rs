@@ -257,3 +257,54 @@ fn base(s: &ConsoleSession) -> AdminIdentity {
         credential: Some(session_credential(&s.id_sha256)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> ConsoleSession {
+        ConsoleSession {
+            id_sha256: [7; 32],
+            issuer: "https://idp.example".into(),
+            subject: "ada".into(),
+            display: "Ada".into(),
+            claims: Map::new(),
+            role: "viewer".into(),
+            csrf_sha256: [0; 32],
+            auth_time: None,
+            acr: None,
+            created_at: 0,
+            last_seen: 0,
+            expires_at: 4_000_000_000,
+        }
+    }
+
+    /// A live access counts for the platform's `admin` only: a session whose platform role
+    /// went down (a step-up with new claims) does not reach a tenant it held by an access.
+    #[test]
+    fn an_access_counts_for_the_platforms_admin_only() {
+        let tenant = TenantId::parse("acme").unwrap();
+        let reach = |platform: Option<AdminRole>| {
+            let roles = SessionRoles {
+                unscoped: None,
+                platform,
+                tenants: BTreeMap::new(),
+            };
+            let live = |_: &AdminIdentity, _: &TenantId| true;
+            let who = identity_for(
+                &session(),
+                &roles,
+                ScopeKind::Tenant,
+                &tenant,
+                true,
+                true,
+                live,
+            );
+            crate::operators::reaches(&who, ScopeKind::Tenant, &tenant, true, true, live)
+        };
+        assert!(reach(Some(AdminRole::Admin)));
+        assert!(!reach(Some(AdminRole::Operator)));
+        assert!(!reach(Some(AdminRole::Viewer)));
+        assert!(!reach(None));
+    }
+}
