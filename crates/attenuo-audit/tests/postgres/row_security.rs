@@ -140,6 +140,10 @@ const CHAIN_TABLES: &[&str] = &[
     "tenant_audit_anchors",
 ];
 
+/// The tables with a `tenant` column whose rows are the platform's, not a tenant's (schema
+/// 18): one policy, `platform_rows`, lets only the platform scope read or write them.
+const PLATFORM_TABLES: &[&str] = &["tenant_names"];
+
 /// The insert of `table`'s row for tenant `t` under key `k`.
 fn insert(table: &str, t: &str, k: &str) -> String {
     let (_, sql) = TABLES.iter().find(|(n, _)| *n == table).expect("listed");
@@ -297,8 +301,9 @@ fn every_tenant_table_is_checked() {
     // row-level security (`the_replay_markers_are_one_set_for_every_tenant`).
     want.push("used_credentials");
     // Schema 18: the names tenants were served under, a platform table keyed by the tenant
-    // name, without row-level security (like `cluster_nodes`).
-    want.push("tenant_names");
+    // name, which only the platform scope reads or writes
+    // (`the_tenant_names_are_the_platforms_alone`).
+    want.extend(PLATFORM_TABLES);
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }
@@ -624,9 +629,9 @@ fn the_store_sets_the_tenant_and_a_pooled_connection_keeps_none() {
     assert_eq!(store.with_tenant_tx_for_tests(&a, ids).unwrap(), "la");
 }
 
-/// A schema whose row-level security was weakened on any one tenant table is refused at
-/// open: security not forced, turned off, a policy dropped, a policy widened, or a policy
-/// added. Each is put back after its check.
+/// A schema whose row-level security was weakened on any one tenant table, or on a platform
+/// table (schema 18), is refused at open: security not forced, turned off, a policy dropped, a
+/// policy widened, or a policy added. Each is put back after its check.
 #[test]
 fn a_weakened_table_is_refused_at_open() {
     let Some(schema) = ready("a_weakened_table_is_refused_at_open") else {
@@ -668,6 +673,48 @@ fn a_weakened_table_is_refused_at_open() {
             &format!("policy tenant_rows on {table} is missing"),
         );
     }
+    for table in PLATFORM_TABLES {
+        let weaken = |sql: &str, undo: &str, needle: &str| {
+            schema.admin.execute_batch(sql).unwrap();
+            refused(&format!("{table}: {sql}"), needle);
+            schema.admin.execute_batch(undo).unwrap();
+        };
+        weaken(
+            &format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+            &format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+            &format!("row-level security is not forced on {table}"),
+        );
+        weaken(
+            &format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
+            &format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+            &format!("row-level security is off on {table}"),
+        );
+        let platform_rows = format!(
+            "CREATE POLICY platform_rows ON {table} AS PERMISSIVE FOR ALL TO PUBLIC \
+             USING (current_setting('attenuo.scope', true) = 'platform') \
+             WITH CHECK (current_setting('attenuo.scope', true) = 'platform')"
+        );
+        weaken(
+            &format!("DROP POLICY platform_rows ON {table}"),
+            &platform_rows,
+            &format!("policy platform_rows on {table} is missing"),
+        );
+        // Widened to the tenants' scope too.
+        weaken(
+            &format!(
+                "ALTER POLICY platform_rows ON {table} USING (current_setting('attenuo.scope', \
+                 true) = 'platform' OR tenant = current_setting('attenuo.tenant', true))"
+            ),
+            &format!("DROP POLICY platform_rows ON {table}; {platform_rows}"),
+            &format!("policy platform_rows on {table} differs"),
+        );
+        weaken(
+            &format!("CREATE POLICY open_rows ON {table} FOR SELECT USING (true)"),
+            &format!("DROP POLICY open_rows ON {table}"),
+            &format!("policy open_rows on {table} was not made by the migration"),
+        );
+    }
+    open().expect("put back");
     let table = "budget_counters";
     // The empty setting made to match the default tenant.
     schema
@@ -741,6 +788,78 @@ fn a_weakened_table_is_refused_at_open() {
         .execute_batch(&format!("DROP POLICY open_rows ON {table}"))
         .unwrap();
     open().expect("put back");
+}
+
+/// The names of tenants (schema 18) are the platform's: a transaction of the runtime role in
+/// a tenant's scope, with no setting or with an empty one, sees none of them and changes or
+/// writes none, even the row named after its own tenant; the platform scope reads and writes
+/// them.
+#[test]
+fn the_tenant_names_are_the_platforms_alone() {
+    let Some(schema) = ready("the_tenant_names_are_the_platforms_alone") else {
+        return;
+    };
+    let store = &schema.admin;
+    store
+        .execute_batch(
+            "INSERT INTO tenant_names (tenant, state, changed_at) VALUES \
+             ('aa', 'served', now()), ('bb', 'served', now())",
+        )
+        .unwrap();
+    assert_eq!(all_rows(&schema, "tenant_names"), 2);
+    let insert =
+        "INSERT INTO tenant_names (tenant, state, changed_at) VALUES ('cc', 'served', now())";
+    for who in [
+        As::Tenant("aa"),
+        As::Tenant("default"),
+        As::Reset,
+        As::Empty,
+    ] {
+        assert_eq!(
+            count(store, who, "SELECT count(*) FROM tenant_names"),
+            0,
+            "{who:?}"
+        );
+        assert_eq!(
+            count(
+                store,
+                who,
+                "SELECT count(*) FROM tenant_names WHERE tenant = 'aa'"
+            ),
+            0,
+            "{who:?}"
+        );
+        assert_eq!(
+            changed(
+                store,
+                who,
+                "UPDATE tenant_names SET state = 'retired', changed_at = now()"
+            )
+            .unwrap(),
+            0,
+            "{who:?}"
+        );
+        refused_by_policy(changed(store, who, insert), &format!("{who:?} insert"));
+    }
+    for who in [As::Platform, As::PlatformAnd("aa")] {
+        assert_eq!(
+            count(store, who, "SELECT count(*) FROM tenant_names"),
+            2,
+            "{who:?}"
+        );
+        assert_eq!(
+            changed(
+                store,
+                who,
+                "UPDATE tenant_names SET state = 'retired', changed_at = now()"
+            )
+            .unwrap(),
+            2,
+            "{who:?}"
+        );
+        assert_eq!(changed(store, who, insert).unwrap(), 1, "{who:?}");
+    }
+    assert_eq!(all_rows(&schema, "tenant_names"), 2, "every change undone");
 }
 
 /// The audit prune's floor counts the live runs of every tenant: the audit chain is shared, so

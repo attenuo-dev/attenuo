@@ -1584,6 +1584,18 @@ impl PostgresLeaseStore {
                     None => None,
                 };
                 log::import_verdict(marker.as_deref())?;
+                // A schema that may hold records of a format this build does not read is not
+                // opened, by the lease store either.
+                let reader = conn.query(
+                    "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+                    &[],
+                    deadline,
+                )?;
+                let reader: Option<String> = match reader.first() {
+                    Some(r) => Some(r.try_get(0).map_err(db_error)?),
+                    None => None,
+                };
+                crate::log::check_reader_version(reader.as_deref(), crate::READER_VERSION)?;
                 let rows = conn.query(
                     "SELECT key, value FROM budget_meta \
                      WHERE key IN ('value_key', 'span_key', 'user_key')",

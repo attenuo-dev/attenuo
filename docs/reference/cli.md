@@ -733,7 +733,7 @@ A marker can name a tenant's chain (`chain:` in the text, `chain` in the JSON), 
 
 A marker row that does not parse (planted or damaged) keeps a server from starting. The command shows its text, and removes it only with `--acknowledge-unreadable` as well; the record then carries the SHA-256 of that text.
 
-The command first checks that the file is an attenuo database, then takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It changes nothing but the two `audit_meta` rows, and writes no audit entry itself.
+The command first checks that the file is an attenuo database, then takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It refuses a file whose `min_reader_version` is above the record format this build reads (it may hold records only a newer build reads), and changes nothing then. It changes nothing but the two `audit_meta` rows, and writes no audit entry itself.
 
 | Flag | Meaning |
 |---|---|
@@ -747,7 +747,7 @@ Exit status:
 
 - 0 when there is no marker, or it was acknowledged.
 - 2 when a marker is left: no `--acknowledge-head-seq`, the wrong seq, or an unreadable marker without `--acknowledge-unreadable`. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
-- 1 on any other error, such as a missing file or one that is not an attenuo database.
+- 1 on any other error, such as a missing file, one that is not an attenuo database, or one whose `min_reader_version` is above what this build reads.
 
 ### `store migrate` / `import` / `activate-format`
 
@@ -779,7 +779,7 @@ No password reaches the output: an error keeps only Postgres's code and message.
 
 #### `store migrate`
 
-Creates the schema when it is missing and brings it to this build's schema version, one step per transaction under an advisory lock, so two runs never migrate at once. When the role `attenuo_runtime` exists it is granted its tables. A schema that a newer attenuo migrated past what this build can run on (its newest step's `compatible_from` is above this build's version) is refused, and nothing is changed. The server never migrates Postgres: run this before the first server starts, and after each upgrade before the new build starts. It prints `schema S is current (version N)` or `schema S migrated from version M to N`; with `--json`, `{ok, schema, version, migrated_from}`. Exit 0 when the schema is current, 1 on an error.
+Creates the schema when it is missing and brings it to this build's schema version, one step per transaction under an advisory lock, so two runs never migrate at once. When the role `attenuo_runtime` exists it is granted its tables. A schema that a newer attenuo migrated past what this build can run on (its newest step's `compatible_from` is above this build's version) is refused, and nothing is changed. The server never migrates Postgres: run this before the first server starts, and after each upgrade before the new build starts. It does not check whether a server of the older build is still running or holds the lead: stop them all first. It prints `schema S is current (version N)` or `schema S migrated from version M to N`; with `--json`, `{ok, schema, version, migrated_from}`. Exit 0 when the schema is current, 1 on an error.
 
 Each step runs under bounds of its own, whatever the login's or the database's `statement_timeout`: `--step-timeout-seconds <SECONDS>` (default 3600, at most 604800) is the longest one step's statements may run, and the wait for its answer. A step that builds an index reads its table once, so its time grows with the rows of that table. A lock that another session holds on a table the step changes is waited for only the store's `lock_timeout` (5 seconds), and the step then fails with Postgres's lock error and changes nothing: stop the servers first ([Upgrading](../guides/upgrading.md)).
 

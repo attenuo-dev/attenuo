@@ -621,25 +621,35 @@ CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_exp
     notify_tenant_tables!(row_security)
 );
 
-/// Version 18: the tenancy markers made owner-only and immutable, and `tenant_names` (ADR-0039
-/// sections 7 and 10), as SQLite's version 18 has them.
+/// Version 18: the tenancy markers made owner-only and immutable, `tenant_names`, and the
+/// record format gate in the database (ADR-0039 sections 7 and 10), as SQLite's version 18
+/// has them.
 ///
 /// `audit_meta_guard` is made again: on top of what version 5 made it check, an insert of the
-/// key `tenancy` (the marker that tenancy was turned on for the store) or of a key that starts with
-/// `tenant_import:` (the marker of a tenant's import) needs a member of the owner's role, as
-/// `min_reader_version` does, and an update of such a key is refused to every role, the owner
-/// too. A delete of any key was refused already. The runtime role keeps its grant on
+/// key `tenancy` (the marker that tenancy was turned on for the store) or of a key that starts
+/// with `tenant_import:` (the marker of a tenant's import) needs a member of the owner's role,
+/// as `min_reader_version` does, and an update of such a key is refused to every role, the
+/// owner too. A delete of any key was refused already. The runtime role keeps its grant on
 /// `audit_meta` (it writes the DPoP liveness marker), so the guard is what keeps the markers
-/// from it. `min_reader_version` stays as version 1 made it (1), and stays the owner's.
+/// from it. `min_reader_version` stays as version 1 made it (1), and stays the owner's; it is
+/// now a decimal integer of at most 9 digits from 1, as the readers parse it.
+///
+/// `audit_format_guard`, on the inserts of `audit` and `tenant_audit`: a row whose record has
+/// a member of record format 2 (`tenancy` or `access`, not `null`) is refused while
+/// `min_reader_version` is below 2, whatever statement inserts it. A record that names
+/// neither key, and has no escape that could spell one, is passed without being parsed.
 ///
 /// `tenant_names` keeps every name a tenant was served under, and whether it is retired, so
-/// that a name is not given to another party by mistake. A platform table: its `tenant` column
-/// is the row's key, not a filter, so it has no row-level security (as `cluster_nodes`). A row
-/// is never deleted
-/// (`audit_refuse`, and no truncate); the runtime role may insert a row and change its
-/// `state`, `changed_at` and `record_id`, never its name. It starts empty.
+/// that a name is not given to another party by mistake. A platform table: row-level security
+/// lets only a transaction in the platform scope (`attenuo.scope` = `platform`) read or write
+/// it, so a tenant's transaction sees no name and changes none. A row is never deleted
+/// (`audit_refuse`, and no truncate) and never renamed. A role that is not a member of the
+/// owner inserts a name as `served` and may only move it from `served` to `retired`, with its
+/// time and record: it never serves a retired name again or changes a retired row. Serving a
+/// retired name again needs the owner. It starts empty.
 ///
-/// One function made again, one table, two triggers: no row is read or written.
+/// Three functions made or made again, one table, its policy, five triggers: no row is read
+/// or written.
 const V18: &str = r#"
 CREATE OR REPLACE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
@@ -650,8 +660,10 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
     END IF;
-    IF NEW.key IN ('min_reader_version', 'dpop_max_iat')
-       AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
+    IF NEW.key = 'min_reader_version' AND NEW.value !~ '^[1-9][0-9]{0,8}$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is a decimal integer from 1, of at most 9 digits';
+    END IF;
+    IF NEW.key = 'dpop_max_iat' AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
         RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
     END IF;
     IF TG_OP = 'INSERT' THEN
@@ -689,6 +701,32 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+CREATE FUNCTION audit_format_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    r jsonb;
+BEGIN
+    IF pg_catalog.strpos(NEW.record_json, 'tenancy') = 0
+       AND pg_catalog.strpos(NEW.record_json, 'access') = 0
+       AND pg_catalog.strpos(NEW.record_json, '\u') = 0 THEN
+        RETURN NEW;
+    END IF;
+    r := NEW.record_json::jsonb;
+    IF COALESCE(pg_catalog.jsonb_typeof(r -> 'tenancy'), 'null') = 'null'
+       AND COALESCE(pg_catalog.jsonb_typeof(r -> 'access'), 'null') = 'null' THEN
+        RETURN NEW;
+    END IF;
+    IF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                 WHERE m.key = 'min_reader_version'), 1) < 2 THEN
+        RAISE EXCEPTION 'attenuo: a record of format 2 needs min_reader_version 2 (% seq %)',
+            TG_TABLE_NAME, NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER audit_format_gate BEFORE INSERT ON audit
+    FOR EACH ROW EXECUTE FUNCTION audit_format_guard();
+CREATE TRIGGER tenant_audit_format_gate BEFORE INSERT ON tenant_audit
+    FOR EACH ROW EXECUTE FUNCTION audit_format_guard();
 CREATE TABLE tenant_names (
     tenant     TEXT        PRIMARY KEY
                CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'
@@ -698,6 +736,36 @@ CREATE TABLE tenant_names (
     changed_at TIMESTAMPTZ NOT NULL,
     record_id  TEXT        NULL
 );
+ALTER TABLE tenant_names ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_names FORCE ROW LEVEL SECURITY;
+CREATE POLICY platform_rows ON tenant_names AS PERMISSIVE FOR ALL TO PUBLIC
+    USING (current_setting('attenuo.scope', true) = 'platform')
+    WITH CHECK (current_setting('attenuo.scope', true) = 'platform');
+CREATE FUNCTION tenant_names_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    owner BOOLEAN := pg_catalog.pg_has_role(current_user,
+        (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER');
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.tenant IS DISTINCT FROM OLD.tenant THEN
+        RAISE EXCEPTION 'attenuo: tenant_names rows are never renamed';
+    END IF;
+    IF owner THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.state IS DISTINCT FROM 'served' THEN
+            RAISE EXCEPTION 'attenuo: a tenant name is inserted as served; only the schema''s owner writes another state';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.state IS DISTINCT FROM 'served' OR NEW.state IS DISTINCT FROM 'retired' THEN
+        RAISE EXCEPTION 'attenuo: a tenant name only moves from served to retired; only the schema''s owner serves a retired name again';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER tenant_names_guard BEFORE INSERT OR UPDATE ON tenant_names
+    FOR EACH ROW EXECUTE FUNCTION tenant_names_guard();
 CREATE TRIGGER tenant_names_no_delete BEFORE DELETE ON tenant_names
     FOR EACH ROW EXECUTE FUNCTION audit_refuse();
 CREATE TRIGGER tenant_names_no_truncate BEFORE TRUNCATE ON tenant_names
@@ -883,10 +951,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       10): `audit_meta_guard` made again so that the keys `tenancy` and \
                       `tenant_import:*` are inserted only by the schema's owner and never \
                       changed; `tenant_names` (each name a tenant was served under, and whether \
-                      it is retired), a platform table with no row-level security whose rows \
-                      are never deleted, empty; no row is rewritten",
-        // A build of version 17 lets the runtime role write and change the tenancy markers: it
-        // must not run on this schema.
+                      it is retired), a platform table that only the platform scope reads or \
+                      writes, whose rows are never deleted or renamed, empty; the record \
+                      format gate on the inserts of `audit` and `tenant_audit`; no row is \
+                      rewritten",
+        // The guards are database functions and hold whatever build runs on the schema. A
+        // build of version 17 is refused anyway: its start-up check lists the triggers a
+        // schema may have and would refuse the ones this step adds (a schema with a trigger
+        // it does not know reads as changed by hand), and its lease store does not check
+        // `min_reader_version`. Marking the step incompatible makes that refusal plain
+        // (`SchemaTooNew`) at open and at a takeover. `attenuo store migrate` does not check
+        // for a node that holds the lease: stopping the older nodes first is the operator's.
         compatible_from: 18,
         sql: V18,
     },
@@ -1269,11 +1344,15 @@ const NOTIFY_TRIGGERS: &[(&str, &str, &str)] = &[
     ("tenant_export_cursors_guard", "tenant_export_cursors", "tenant_export_cursor_guard"),
 ];
 
-/// The triggers of version 18: the rows of `tenant_names` are never deleted.
+/// The triggers of version 18: the guards of `tenant_names`, and the record format gate of
+/// both chains.
 #[rustfmt::skip]
 const TENANT_NAMES_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("tenant_names_guard", "tenant_names", "tenant_names_guard"),
     ("tenant_names_no_delete", "tenant_names", "audit_refuse"),
     ("tenant_names_no_truncate", "tenant_names", "audit_refuse"),
+    ("audit_format_gate", "audit", "audit_format_guard"),
+    ("tenant_audit_format_gate", "tenant_audit", "audit_format_guard"),
 ];
 
 /// The triggers of the tenants' audit chains (schema 14, `tenant_chains.sql`), as
@@ -1438,7 +1517,58 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditErro
             (get(r, 0)?, get(r, 1)?, get(r, 2)?, get(r, 3)?, get(r, 4)?);
         found.push(row);
     }
-    triggers_verdict(&found, &expected_triggers(version))
+    triggers_verdict(&found, &expected_triggers(version))?;
+    if version >= 18 {
+        guard_bodies_ready(tx)?;
+    }
+    Ok(())
+}
+
+/// The trigger functions of version 18 whose body the start-up check compares with the
+/// migration's: a trigger that is there and fires is not enough if its function was replaced
+/// by one that passes everything.
+const V18_GUARDS: &[&str] = &[
+    "audit_meta_guard",
+    "audit_format_guard",
+    "tenant_names_guard",
+];
+
+/// The body (between its `$$`) of the function `name` in `sql`, with the schema named.
+fn function_body(sql: &str, name: &str, schema: &str) -> Option<String> {
+    let at = sql.find(&format!("FUNCTION {name}()"))?;
+    let rest = &sql[at..];
+    let open = rest.find("$$")? + 2;
+    let close = rest[open..].find("$$")? + open;
+    Some(rest[open..close].replace("{schema}", schema))
+}
+
+/// Refuse a schema whose version 18 guards ([`V18_GUARDS`]) are not the migration's.
+fn guard_bodies_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    let schema: String = get(
+        &tx.query_one("SELECT pg_catalog.current_schema()::text", &[])?,
+        0,
+    )?;
+    for name in V18_GUARDS {
+        let want = function_body(V18, name, &schema);
+        let found: Option<String> = tx
+            .query_opt(
+                "SELECT p.prosrc FROM pg_catalog.pg_proc p \
+                 WHERE p.proname = $1 \
+                   AND p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema())",
+                &[name],
+            )?
+            .map(|r| get(&r, 0))
+            .transpose()?;
+        if want.is_none() || found != want {
+            return Err(AuditError::Storage(format!(
+                "the Postgres schema's function {name} is missing or not the one migration 18 \
+                 made: a guard of the audit tables could pass what it must refuse; the schema \
+                 was changed outside attenuo, so find out who changed it and restore it from a \
+                 backup"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The verdict on the triggers found on the schema's tables: `(name, table, function,
@@ -1553,7 +1683,84 @@ pub(super) fn row_security_problems(
             check: get(r, 6)?,
         });
     }
-    Ok(row_security_verdict(&names, &tables, &policies))
+    let mut problems = row_security_verdict(&names, &tables, &policies);
+    if version >= 18 {
+        problems.extend(platform_table_problems(tx)?);
+    }
+    Ok(problems)
+}
+
+/// The platform tables under row-level security from version 18 (`tenant_names`), and the
+/// one policy each has: read and written only in the platform scope.
+pub(crate) const PLATFORM_TABLES: &[&str] = &["tenant_names"];
+
+/// The policy of each of [`PLATFORM_TABLES`]: `(name, command, USING, WITH CHECK)`, as
+/// Postgres prints the expressions back.
+pub(crate) const PLATFORM_POLICY: (&str, char, &str, &str) = (
+    "platform_rows",
+    '*',
+    "(current_setting('attenuo.scope'::text, true) = 'platform'::text)",
+    "(current_setting('attenuo.scope'::text, true) = 'platform'::text)",
+);
+
+/// What is wrong with the row-level security of [`PLATFORM_TABLES`], one line each.
+fn platform_table_problems(tx: &mut Tx<'_>) -> Result<Vec<String>, AuditError> {
+    let mut problems = Vec::new();
+    for t in PLATFORM_TABLES {
+        let row = tx.query_opt(
+            "SELECT c.relrowsecurity, c.relforcerowsecurity FROM pg_catalog.pg_class c \
+             WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+               AND c.relkind = 'r' AND c.relname = $1",
+            &[t],
+        )?;
+        match row {
+            None => problems.push(format!("table {t} is missing")),
+            Some(r) => {
+                if !get::<bool>(&r, 0)? {
+                    problems.push(format!("row-level security is off on {t}"));
+                } else if !get::<bool>(&r, 1)? {
+                    problems.push(format!("row-level security is not forced on {t}"));
+                }
+            }
+        }
+        let rows = tx.query(
+            "SELECT p.polname::text, p.polcmd::text, p.polpermissive, \
+             p.polroles = ARRAY[0]::oid[], pg_catalog.pg_get_expr(p.polqual, p.polrelid), \
+             pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) \
+             FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid = p.polrelid \
+             WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+               AND c.relname = $1",
+            &[t],
+        )?;
+        let (name, command, using, check) = PLATFORM_POLICY;
+        let mut seen = false;
+        for r in &rows {
+            let p_name: String = get(r, 0)?;
+            let right = p_name == name
+                && get::<String>(r, 1)? == command.to_string()
+                && get::<bool>(r, 2)?
+                && get::<bool>(r, 3)?
+                && get::<Option<String>>(r, 4)?.as_deref() == Some(using)
+                && get::<Option<String>>(r, 5)?.as_deref() == Some(check);
+            if p_name == name && right && !seen {
+                seen = true;
+            } else if p_name == name {
+                problems.push(format!("policy {name} on {t} differs"));
+            } else {
+                problems.push(format!(
+                    "policy {p_name} on {t} was not made by the migration"
+                ));
+            }
+        }
+        if !seen
+            && !rows
+                .iter()
+                .any(|r| get::<String>(r, 0).ok().as_deref() == Some(name))
+        {
+            problems.push(format!("policy {name} on {t} is missing"));
+        }
+    }
+    Ok(problems)
 }
 
 /// One policy on a tenant table, as the catalogue holds it.

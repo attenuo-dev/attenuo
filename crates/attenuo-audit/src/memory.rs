@@ -400,3 +400,76 @@ impl AuditChainsIn for MemoryAudit {
         Ok(issuance_of(own_entries(tenant, rows)?, leases))
     }
 }
+
+#[cfg(test)]
+mod format_gate_tests {
+    use attenuo_core::{AccessInfo, Decision, DecisionRecord, RecordKind, TenantId};
+    use time::OffsetDateTime;
+
+    use super::MemoryAudit;
+    use crate::chains::AuditChainsIn;
+    use crate::error::AuditError;
+    use crate::log::AuditSink;
+    use crate::pending::ChainOptions;
+
+    fn record(i: u128, access: bool) -> DecisionRecord {
+        let chain = attenuo_core::DelegationChain {
+            originating_user: attenuo_core::OriginatingUser {
+                subject: "urn:attenuo:admin".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: OffsetDateTime::UNIX_EPOCH,
+                attributes: Default::default(),
+            },
+            hops: Vec::new(),
+        };
+        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit", serde_json::json!({}));
+        let mut r = DecisionRecord::new(
+            OffsetDateTime::UNIX_EPOCH,
+            Decision::Allow,
+            "admin_action",
+            &chain,
+            &call,
+            Vec::new(),
+        )
+        .with_kind(RecordKind::Admin);
+        r.id = uuid::Uuid::from_u128(i);
+        if access {
+            r.access = Some(AccessInfo {
+                tenant: "acme".into(),
+                reason: "support case".into(),
+                expires_at: OffsetDateTime::UNIX_EPOCH,
+                tenant_record_id: uuid::Uuid::from_u128(100 + i),
+                platform_record_id: uuid::Uuid::from_u128(200 + i),
+            });
+        }
+        r
+    }
+
+    fn gated<T: std::fmt::Debug>(r: Result<T, AuditError>) {
+        match r {
+            Err(AuditError::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            }) => {}
+            other => panic!("expected the format gate, got {other:?}"),
+        }
+    }
+
+    /// The memory log reads the first record format only: a record of format 2 is refused on
+    /// the default chain and on a tenant's chain, and nothing is written to either.
+    #[test]
+    fn a_format_2_record_is_refused_on_every_chain() {
+        let log = MemoryAudit::default();
+        gated(log.append(record(1, true)));
+        assert!(log.head().unwrap().is_none());
+        log.append(record(2, false)).unwrap();
+
+        let acme = TenantId::parse("acme").unwrap();
+        gated(log.chain_append(&acme, record(3, true), ChainOptions::default()));
+        assert!(log.chain_entries(&acme).unwrap().is_empty());
+        let e = log
+            .chain_append(&acme, record(4, false), ChainOptions::default())
+            .unwrap();
+        assert_eq!(e.seq, 1);
+    }
+}

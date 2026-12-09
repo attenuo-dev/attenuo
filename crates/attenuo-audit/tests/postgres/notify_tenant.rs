@@ -305,8 +305,9 @@ fn migration_17_keeps_every_notice_and_rewrites_no_table() {
 }
 
 /// A schema at version 17 with rows in `audit_meta` (and the large tables next to it):
-/// migration 18 replaces the guard of `audit_meta` and adds the empty `tenant_names`, and
-/// rewrites no table; `min_reader_version` stays 1, every key keeps its value, and the new
+/// migration 18 replaces the guard of `audit_meta`, adds the empty `tenant_names` (with its
+/// guard and its platform policy) and the format gate of both audit chains, and rewrites no
+/// table; `min_reader_version` stays 1, every key keeps its value, and the new
 /// guard holds the markers.
 #[test]
 fn migration_18_adds_the_tenant_names_and_rewrites_no_table() {
@@ -373,18 +374,34 @@ fn migration_18_adds_the_tenant_names_and_rewrites_no_table() {
     assert_eq!(
         int(&format!(
             "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgname IN \
-             ('tenant_names_no_delete', 'tenant_names_no_truncate') \
+             ('tenant_names_guard', 'tenant_names_no_delete', 'tenant_names_no_truncate') \
              AND t.tgrelid = '{s}.tenant_names'::regclass"
+        )),
+        3
+    );
+    // The format gate on both audit chains.
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND \
+             ((t.tgname = 'audit_format_gate' AND t.tgrelid = '{s}.audit'::regclass) OR \
+              (t.tgname = 'tenant_audit_format_gate' \
+               AND t.tgrelid = '{s}.tenant_audit'::regclass))"
         )),
         2
     );
     assert_eq!(
         int(&format!(
             "SELECT count(*) FROM pg_class c WHERE c.oid = '{s}.tenant_names'::regclass \
-             AND c.relrowsecurity"
+             AND c.relrowsecurity AND c.relforcerowsecurity"
         )),
-        0,
-        "tenant_names is a platform table, without row-level security"
+        1,
+        "tenant_names is a platform table, read and written in platform scope only"
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_policy WHERE polrelid = '{s}.tenant_names'::regclass"
+        )),
+        1
     );
     // The replaced guard holds a marker once written.
     admin

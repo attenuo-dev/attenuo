@@ -17,6 +17,31 @@ use source_scan::{ident_byte, lex, test_code, workspace_sources};
 /// Every place `ident` is named as a whole identifier in the non-test code of the workspace:
 /// `(file under crates, line)`.
 fn named_in_code(ident: &str) -> Vec<(String, usize)> {
+    named_in_code_where(ident, |_, _, _| true)
+}
+
+/// The identifier at `at` (of `len` bytes) is the last segment of a path: `::` before it
+/// (white space allowed) and no `::` after it, so `TenantId::platform` and not
+/// `crate::platform::run`.
+fn path_end(code: &[u8], at: usize, len: usize) -> bool {
+    let mut before = code[..at]
+        .iter()
+        .rev()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace());
+    let after = code[at + len..]
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    before.next() == Some(b':') && before.next() == Some(b':') && after != Some(b':')
+}
+
+/// As [`named_in_code`], keeping only the places where `keep(code, at, len)` holds (`at` is
+/// the identifier's first byte in the lexed code, `len` its length).
+fn named_in_code_where(
+    ident: &str,
+    keep: impl Fn(&[u8], usize, usize) -> bool,
+) -> Vec<(String, usize)> {
     let files = workspace_sources();
     let mut test_files: Vec<String> = Vec::new();
     let mut lexed = Vec::new();
@@ -60,6 +85,9 @@ fn named_in_code(ident: &str) -> Vec<(String, usize)> {
             if ranges.iter().any(|&(a, e)| at >= a && at < e) {
                 continue;
             }
+            if !keep(code, at, needle.len()) {
+                continue;
+            }
             let line = code[..at].iter().filter(|&&b| b == b'\n').count() + 1;
             out.push((name.clone(), line));
         }
@@ -96,24 +124,62 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 }
 
 /// The platform tenant is made only by its constructor in `tenant.rs`: no shipped code
-/// outside it names it yet (the platform chain comes with turning tenancy on).
+/// outside it names it yet (the platform chain comes with turning tenancy on). `platform` is
+/// also an ordinary word in code (a field, a variable, a module), so what counts is the
+/// constructor named as a path segment (`TenantId::platform()`, `Self::platform`, or the path
+/// passed as a function, `.map(TenantId::platform)`), or the test `is_platform`, called or
+/// passed.
 #[test]
 fn the_platform_tenant_is_named_only_where_it_is_defined() {
-    let found: Vec<(String, usize)> = named_in_code("platform")
+    let defined = |(f, _): &(String, usize)| f != "attenuo-core/src/tenant.rs";
+    let constructor = named_in_code_where("platform", path_end);
+    let test = named_in_code("is_platform");
+    let found: Vec<(String, usize)> = constructor
         .into_iter()
-        .filter(|(f, _)| f != "attenuo-core/src/tenant.rs")
+        .chain(test)
+        .filter(defined)
         .collect();
-    // `platform` is also an ordinary word in code (a field, a variant): only a call of the
-    // constructor counts, so read each hit's line.
-    let files = workspace_sources();
-    let calls: Vec<String> = found
-        .into_iter()
-        .filter_map(|(f, line)| {
-            let text = &files.iter().find(|(n, _)| *n == f)?.1;
-            let l = text.lines().nth(line - 1)?;
-            (l.contains("::platform()") || l.contains(".is_platform()"))
-                .then(|| format!("{f}:{line}: {}", l.trim()))
-        })
-        .collect();
-    assert!(calls.is_empty(), "{calls:#?}");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// The scan of the test above sees the constructor however it is named: called, passed as a
+/// path, spread over lines, through `Self`; and not a field, a module or a string.
+#[test]
+fn the_platform_scan_sees_every_form_of_the_constructor() {
+    let hits = |src: &str| -> usize {
+        let l = lex(src).unwrap();
+        let code = &l.code;
+        let needle = b"platform";
+        let mut n = 0;
+        let mut from = 0;
+        while let Some(k) = code[from..].windows(needle.len()).position(|w| w == needle) {
+            let at = from + k;
+            from = at + 1;
+            let before = at.checked_sub(1).map(|i| code[i]);
+            let after = code.get(at + needle.len()).copied();
+            if before.is_some_and(ident_byte) || after.is_some_and(ident_byte) {
+                continue;
+            }
+            n += usize::from(path_end(code, at, needle.len()));
+        }
+        n
+    };
+    for found in [
+        "fn f() { let t = TenantId::platform(); }",
+        "fn f() { let t = attenuo_core::TenantId::platform(); }",
+        "fn f() { let t = x.map(TenantId::platform); }",
+        "fn f() { let g: fn() -> TenantId = TenantId::platform; }",
+        "fn f() { let t = TenantId::\n    platform(); }",
+        "fn f() { let t = Self::platform(); }",
+    ] {
+        assert_eq!(hits(found), 1, "{found}");
+    }
+    for not_found in [
+        "fn f() { let platform = 1; s.platform = 2; }",
+        "fn f() { crate::platform::run(); }",
+        "fn f() { let s = \"TenantId::platform()\"; }",
+        "// TenantId::platform()\nfn f() {}",
+    ] {
+        assert_eq!(hits(not_found), 0, "{not_found}");
+    }
 }

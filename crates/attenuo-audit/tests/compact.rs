@@ -819,9 +819,10 @@ fn refused_at_another_schema_version() {
 }
 
 /// A file whose `min_reader_version` is above the record format this build reads (it may
-/// hold records this build cannot read) is refused by compaction, backup and every open of the
-/// log, and nothing is written; a build that reads that format opens it and appends a record
-/// of that format.
+/// hold records this build cannot read) is refused by compaction, backup, the open of the
+/// audit log and the open of the lease store, and nothing is written; a build that reads that
+/// format opens it and appends a record of that format, to the default chain and to a
+/// tenant's chain. Before, a record of that format is refused on both chains.
 #[test]
 fn refused_when_the_file_needs_a_newer_reader() {
     let dir = tempfile::tempdir().unwrap();
@@ -838,6 +839,18 @@ fn refused_when_the_file_needs_a_newer_reader() {
             }) => {}
             other => panic!("expected the format gate, got {other:?}"),
         }
+        // A tenant's chain too, and nothing is written to it.
+        let acme = scoped(log);
+        let mut r = record(52);
+        r.access = Some(access());
+        match acme.append(r) {
+            Err(attenuo_audit::AuditError::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            }) => {}
+            other => panic!("expected the format gate, got {other:?}"),
+        }
+        assert!(acme.head().unwrap().is_none());
     }
     Connection::open(&path)
         .unwrap()
@@ -858,6 +871,11 @@ fn refused_when_the_file_needs_a_newer_reader() {
     assert!(!dir.path().join("copy.sqlite").exists());
     let err = SqliteAudit::open(&path).unwrap_err().to_string();
     assert!(err.contains("min_reader_version"), "{err}");
+    let err = attenuo_audit::SqliteLeaseStore::open(&path)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("min_reader_version"), "{err}");
     assert_eq!(bytes(&path), was);
 
     let log =
@@ -870,6 +888,22 @@ fn refused_when_the_file_needs_a_newer_reader() {
     assert_eq!(e.record, r);
     assert_eq!(log.range(e.seq, 1).unwrap()[0].record.access, r.access);
     assert!(log.verify_chain().unwrap().ok);
+    // And on a tenant's chain.
+    let acme = scoped(log);
+    let mut r = record(53);
+    r.access = Some(access());
+    let e = acme.append(r).unwrap();
+    assert_eq!(e.seq, 1);
+    assert!(e.record.access.is_some());
+    assert!(acme.verify_chain().unwrap().ok);
+}
+
+/// The log's handle on the chain of tenant `acme`.
+fn scoped(log: SqliteAudit) -> attenuo_audit::TenantScoped<SqliteAudit> {
+    attenuo_audit::TenantScoped::new(
+        attenuo_core::TenantId::parse("acme").unwrap(),
+        std::sync::Arc::new(log),
+    )
 }
 
 fn access() -> attenuo_core::AccessInfo {

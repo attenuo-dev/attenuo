@@ -281,6 +281,16 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 1, "chain-z", 1, "prev_hash"),
         "needs its chain_meta row",
     );
+    // These copies repeat an entry hash of the chain, which migration 18's guard refuses
+    // first; with it dropped for the check, the guards of migration 14 refuse them too.
+    for (seq, prev) in [(4, &a2), (3, &a1)] {
+        refused(
+            &log,
+            &copy_row("chain-a", 2, "chain-a", seq, &format!("'{prev}'")),
+            "repeats an entry hash",
+        );
+    }
+    exec(&log, "DROP TRIGGER tenant_audit_entry_hash_once").unwrap();
     refused(
         &log,
         &copy_row("chain-a", 2, "chain-a", 4, &format!("'{a2}'")),
@@ -291,6 +301,15 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 2, "chain-a", 3, &format!("'{a1}'")),
         "does not link",
     );
+    exec(
+        &log,
+        "CREATE TRIGGER tenant_audit_entry_hash_once BEFORE INSERT ON tenant_audit \
+         WHEN EXISTS (SELECT 1 FROM tenant_audit a \
+                      WHERE a.tenant = NEW.tenant AND a.entry_hash = NEW.entry_hash) \
+         BEGIN SELECT RAISE(ABORT, 'attenuo: a tenant chain row repeats an entry hash of its \
+         tenant'); END;",
+    )
+    .unwrap();
     refused(
         &log,
         "UPDATE tenant_audit SET tool = 'x' WHERE tenant = 'chain-a'",

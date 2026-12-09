@@ -111,9 +111,17 @@ fn value_text(v: ValueRef<'_>) -> String {
 /// tenants, its three guards and the three guards of `audit_meta`'s markers.
 const MIGRATION_18_OBJECTS: &[&str] = &[
     "table tenant_names",
+    "trigger audit_format_gate",
     "trigger audit_meta_markers_delete",
     "trigger audit_meta_markers_insert",
     "trigger audit_meta_markers_update",
+    "trigger audit_meta_rowid_insert",
+    "trigger audit_meta_rowid_update",
+    "trigger chain_meta_once",
+    "trigger tenant_audit_anchors_prune_once",
+    "trigger tenant_audit_entry_hash_once",
+    "trigger tenant_audit_format_gate",
+    "trigger tenant_checkpoints_once",
     "trigger tenant_names_insert",
     "trigger tenant_names_no_delete",
     "trigger tenant_names_no_rename",

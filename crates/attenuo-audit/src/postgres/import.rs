@@ -1148,9 +1148,39 @@ fn prescan(
             row_check(spec, &values, head_seq)?;
             if spec.name == AUDIT.name {
                 tail_check(&values, last_signed, now)?;
+                format_check(&values, source.min_reader_version)?;
             }
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+/// A record of a format above the source's `min_reader_version` (the record format gate,
+/// which every store applies at an append) is refused: no store of attenuo wrote it, and a
+/// build that the file lets open could not read it.
+fn format_check(values: &[Value], min_reader_version: u32) -> Result<(), ImportError> {
+    let at = |name: &str| AUDIT.columns.iter().position(|(c, _)| *c == name);
+    let (Some(Value::Int(seq)), Some(Value::Text(json))) = (
+        at("seq").map(|i| &values[i]),
+        at("record_json").map(|i| &values[i]),
+    ) else {
+        return Ok(());
+    };
+    // A record that does not parse is the verification's to report.
+    let Ok(record) = serde_json::from_str::<attenuo_core::DecisionRecord>(json) else {
+        return Ok(());
+    };
+    let format = record.format_version();
+    if format > min_reader_version {
+        return Err(refuse(
+            "bad_value",
+            format!(
+                "audit seq {seq} holds a record of format {format}, above the file's \
+                 min_reader_version {min_reader_version}: no attenuo store writes one, so the \
+                 file was changed outside attenuo; it cannot be imported as it is"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1764,8 +1794,9 @@ fn copy(
         // when that is higher (never past this build's reader version: the source's check
         // refused such a file).
         let target_reader = super::log::min_reader_version_in(&mut tx)?;
-        if source.min_reader_version > target_reader {
-            let value = source.min_reader_version.to_string();
+        let reader = copied_reader_version(source.min_reader_version, target_reader);
+        if reader != target_reader {
+            let value = reader.to_string();
             tx.execute(
                 "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
                 &[&value],
@@ -1774,7 +1805,16 @@ fn copy(
         options.step(ImportStep::LeaseTables, pid)?;
 
         // Step 5: the check, read back from Postgres in the same transaction.
-        let copy_report = check_copy(&mut tx, &digests, head, source, source_report, keys, budget)?;
+        let copy_report = check_copy(
+            &mut tx,
+            &digests,
+            head,
+            source,
+            source_report,
+            keys,
+            budget,
+            reader,
+        )?;
         source.finish()?;
         let marker = serde_json::json!({
             "state": "done",
@@ -2176,8 +2216,20 @@ fn pg_entries<'a, 'c>(
     })
 }
 
+/// The target's `min_reader_version` after the copy: the higher of the source's and the one
+/// the target's migration wrote, so the copy never lowers the gate of either.
+fn copied_reader_version(source: u32, target_before: u32) -> u32 {
+    source.max(target_before)
+}
+
+/// The check after the copy: the target's `min_reader_version` is not the one the copy set.
+fn reader_version_differs(found: u32, expected: u32) -> bool {
+    found != expected
+}
+
 /// Step 5: the copy read back from Postgres must give the source's digests, head and signed
 /// verify, and every trigger must be on.
+#[allow(clippy::too_many_arguments)]
 fn check_copy(
     tx: &mut Tx<'_>,
     digests: &[TableDigest],
@@ -2186,6 +2238,7 @@ fn check_copy(
     source_report: &SignedVerifyReport,
     keys: &CheckpointKeys,
     budget: Duration,
+    reader: u32,
 ) -> Result<SignedVerifyReport, ImportError> {
     let differ = |what: String| {
         refuse(
@@ -2267,7 +2320,7 @@ fn check_copy(
     if meta != source.dpop_max_iat {
         return Err(differ("the DPoP liveness marker".into()));
     }
-    if super::log::min_reader_version_in(tx)? != source.min_reader_version {
+    if reader_version_differs(super::log::min_reader_version_in(tx)?, reader) {
         return Err(differ("the record format gate (min_reader_version)".into()));
     }
     let cell = std::cell::RefCell::new(tx);
@@ -2314,7 +2367,21 @@ fn check_copy(
 
 #[cfg(test)]
 mod tests {
-    use super::holds_nul_escape;
+    use super::{copied_reader_version, holds_nul_escape, reader_version_differs};
+
+    /// The copy keeps the higher of the source's and the target's `min_reader_version`, and
+    /// the check after it refuses a target at any other value, above or below.
+    #[test]
+    fn the_copied_reader_version_is_the_higher_and_checked_exactly() {
+        let reader = crate::READER_VERSION;
+        let next = crate::TENANCY_READER_VERSION;
+        assert_eq!(copied_reader_version(reader, reader), reader);
+        assert_eq!(copied_reader_version(next, reader), next);
+        assert_eq!(copied_reader_version(reader, next), next);
+        assert!(!reader_version_differs(next, next));
+        assert!(reader_version_differs(next + 1, next));
+        assert!(reader_version_differs(reader, next));
+    }
 
     /// The import refuses a record holding the escape of U+0000 exactly when the store's own
     /// append would (`log::storable`): every text of up to 8 characters over `\`, `u`, `0`
