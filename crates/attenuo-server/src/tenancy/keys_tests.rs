@@ -609,6 +609,18 @@ async fn a_tenant_keys_reload_with_a_drop_flag_needs_its_record() {
     .await
     .unwrap_err();
     assert_eq!(e.stable_code(), "admin_action_not_audited");
+    let e = reload_tenant_keys(
+        &state,
+        "alpha",
+        AdminIdentity::legacy(),
+        TenantKeysReloadBody {
+            allow_hold_unjudged: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
     // Without a flag: a rotation that keeps the current key among the retired ones is
     // applied though its record fails.
     rotate_to(&f, "alpha", &next);
