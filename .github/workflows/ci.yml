@@ -302,6 +302,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Linux answers on all of 127.0.0.0/8; macOS only on 127.0.0.1 until more addresses are
+      # added to lo0. Some server tests listen on, or connect from, another loopback address
+      # (a second peer, or 100 peers to fill the per-address rate-limit table).
+      - name: Add the loopback addresses the tests use
+        run: |
+          sudo ifconfig lo0 alias 127.0.0.2 up
+          for i in $(seq 0 99); do sudo ifconfig lo0 alias "127.0.1.$i" up; done
+          for i in 1 10 11; do sudo ifconfig lo0 alias "127.0.2.$i" up; done
       - run: cargo test --workspace --locked
 
   msrv:
