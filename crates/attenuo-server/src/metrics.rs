@@ -296,8 +296,8 @@ pub struct Metrics {
     approvals_expired: AtomicU64,
     /// Gated calls refused `approval_declined` (ADR-0029).
     approvals_reask_refused: AtomicU64,
-    /// Tenant keys refused because another tenant claimed the same `kid` in the same read
-    /// (plan PR 7): the tenant that held it before keeps it, a newcomer is refused.
+    /// Tenant keys refused because another tenant claimed the same `kid` (plan PR 7, PR 13):
+    /// the one tenant that signs with it keeps it, a tenant that only lists it is refused.
     tenant_keys_shared: AtomicU64,
     /// Tenant keys not read within their deadline at a takeover or a tenants reload (plan
     /// PR 7): that tenant has no keys until its keys reload.
@@ -2114,8 +2114,9 @@ impl Metrics {
             "cluster_rollback_unjudged_total",
             "Full rollback checks that found a checkpoint in the sink for a registered tenant \
              whose chain the database does not hold and whose keys this node does not have, and \
-             passed it unjudged because no rollback reference is required (Postgres). Always 0 \
-             on SQLite.",
+             passed it unjudged, with a rollback reference required or not (Postgres): that \
+             tenant has no keys, and its chain is judged under its keys before they go in \
+             force. Always 0 on SQLite.",
             "counter",
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
@@ -2367,9 +2368,10 @@ impl Metrics {
         simple_counter(
             out,
             "tenant_keys_shared_total",
-            "Tenant keys refused because another tenant's key files held the same kid when the \
-             keyring was read (start, tenants reload, takeover): the tenant that held it before \
-             keeps it, a tenant that did not is refused and fails closed.",
+            "Tenant keys refused because another tenant's keys held the same kid (start, \
+             tenants reload, takeover, a tenant's keys reload): the one tenant that signs with \
+             it keeps it, a tenant that only lists it among its retired keys is refused and \
+             fails closed, and with no signer, or two, each is refused.",
             &self.tenant_keys_shared,
         );
         simple_counter(

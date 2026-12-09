@@ -24,8 +24,9 @@
 //! and gateway route are a proxy router of its own, built with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
-//! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
-//! tenancy through a test-only constructor.
+//! PR 13 accepts it ([`crate::config::TenancySection::refuse_at_start`]); the tests build a
+//! server with tenancy through a test-only constructor, or run the real start with only that
+//! refusal skipped (`AppState::from_config_accepting_tenancy_for_tests`).
 
 pub(crate) mod access;
 pub(crate) mod admin;
@@ -210,8 +211,8 @@ impl Tenancy {
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
     /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
     /// nothing else waits. A reload reads them with deadlines
-    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `AppState::install_tenancy`,
-    /// which a real start reaches once plan PR 13 accepts `[tenancy] enabled = true`.
+    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `TenancyAtStart::prepare`, which
+    /// a start with tenancy on runs before the stores open.
     pub(crate) fn read_first_loads(
         &self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -496,6 +497,18 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
         registry.built(tenant.id().as_str(), &spec, &keys, app.now()),
         Some(Some(s)) if std::ptr::eq(Arc::as_ptr(&s), tenant)
     )
+}
+
+/// Every tenant of `tenants` that was loaded (enabled or not): the tenants the full rollback
+/// check judges besides the chains the database lists.
+#[cfg(feature = "postgres")]
+pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
+    tenants
+        .entries
+        .iter()
+        .filter(|(_, e)| e.spec.is_some())
+        .filter_map(|(n, _)| attenuo_core::TenantId::parse(n).ok())
+        .collect()
 }
 
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.

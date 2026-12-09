@@ -6739,35 +6739,55 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         Ok(None)
     );
     // Beta is registered with no key (its key could not be read: its chain trusts nothing),
-    // and the sink holds a checkpoint of its chain: there is no key to judge it by. With a
-    // reference required the check cannot pass.
+    // and the sink holds a checkpoint of its chain: there is no key to judge it by, so it is
+    // not judged here, with a reference required or not. Beta has no keys and fails closed,
+    // and its chain is judged under its keys before they go in force; an object a writer to
+    // the sink planted at a keyless tenant's place does not refuse the whole node. Logged and
+    // counted.
     let beta = TenantId::parse("beta").unwrap();
-    let out = check(
-        vec![("beta", signed_for("beta", 2))],
-        vec![beta.clone()],
-        true,
-    )
-    .await;
-    let Err(RollbackVerdict::Unavailable(why)) = out else {
-        panic!("{out:?}");
-    };
-    assert!(why.contains("no key of the chain"), "{why}");
-    // With none required, an object a writer to the sink planted at a keyless tenant's place
-    // does not refuse the whole node: it passes, logged and counted.
+    for required in [true, false] {
+        let counters = Arc::new(attenuo_server::cluster::ClusterCounters::default());
+        let facts = SharedFacts::counted(Arc::clone(&counters));
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("beta".to_owned()), signed_for("beta", 2))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![beta.clone()];
+        let out = tokio::task::spawn_blocking(move || {
+            FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                facts,
+                registered,
+            )
+            .run(When::Start)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, Ok(None), "required {required}");
+        assert_eq!(
+            counters
+                .rollback_unjudged
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "required {required}"
+        );
+    }
+    // With the sink holding nothing for beta, nothing is counted.
     let counters = Arc::new(attenuo_server::cluster::ClusterCounters::default());
     let facts = SharedFacts::counted(Arc::clone(&counters));
     let checked = Arc::clone(&audit);
-    let sink = MapReference(
-        [(Some("beta".to_owned()), signed_for("beta", 2))]
-            .into_iter()
-            .collect(),
-    );
     let out = tokio::task::spawn_blocking(move || {
         FullCheck::new(
             checked,
-            Some(Box::new(sink)),
+            Some(Box::new(MapReference(Default::default()))),
             keys,
-            false,
+            true,
             facts,
             vec![beta],
         )
@@ -6780,6 +6800,6 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         counters
             .rollback_unjudged
             .load(std::sync::atomic::Ordering::Relaxed),
-        1
+        0
     );
 }

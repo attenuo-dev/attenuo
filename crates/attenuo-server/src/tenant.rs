@@ -851,6 +851,15 @@ impl TenantRegistry {
         Arc::new(move |name: &str| crate::tenancy::serves(&others.snapshot(), name))
     }
 
+    /// The tenants registered now (every tenant the registry loaded, enabled or not), read
+    /// from the tenants in force at each call: what the full rollback check judges besides
+    /// the chains the database lists (`crate::rollback::FullCheck::follow_registry`).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn registered_check(&self) -> crate::rollback::RegisteredNow {
+        let others = Arc::clone(&self.others);
+        Arc::new(move || crate::tenancy::registered(&others.snapshot()))
+    }
+
     /// Put `tenants` in force in place of the others; returns what it replaces.
     pub(crate) fn replace_others(
         &self,

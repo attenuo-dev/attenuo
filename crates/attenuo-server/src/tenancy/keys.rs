@@ -25,22 +25,26 @@
 //! Vault key has no pin, has no keys: it issues and verifies nothing, its chain is signed by
 //! nothing, and the reason is kept. The other tenants and the default tenant are not
 //! affected. A tenant whose keys share a `kid` with the platform's keys is refused the same
-//! way. When two tenants name the same `kid`, the tenant that held it before keeps it and the
-//! newcomer is refused; when neither held it, both are refused (each refusal is logged and
-//! counted in `attenuo_tenant_keys_shared_total`), so a key planted for one tenant cannot take
-//! another tenant's keys away. The platform's keys here are its verifying keys and every
-//! key the store's own chain signs with or trusts, a dropped key under a ceiling among them
-//! (`key_reload::platform_kids`); the default tenant's keys reload refuses a
-//! tenant's key in turn, and the store itself refuses a key given to two chains
+//! way. When two tenants name the same `kid`, the one tenant that signs with it keeps it and
+//! every other is refused; when none or several sign with it, all of them are refused
+//! (`contest`; each refusal is logged and counted in `attenuo_tenant_keys_shared_total`). The
+//! rule needs no history, so a start, a tenants reload, a takeover and a tenant's keys reload
+//! settle the same keys the same way, and a public key planted among one tenant's retired keys
+//! cannot take another tenant's signing key away. The platform's keys here are its verifying
+//! keys and every key the store's own chain signs with or trusts, a dropped key under a
+//! ceiling among them (`key_reload::platform_kids`); the default tenant's keys reload refuses
+//! a tenant's key in turn, and the store itself refuses a key given to two chains
 //! (`AuditChainsIn::chain_check_kids`). Each check runs under the keyring lock
-//! (`TenantRegistry::lock_keyring`) against the keys in force when the new
-//! ones go in, so no tenant signs or verifies with a key of the platform's or of another
-//! tenant's. A tenant Vault key named as the platform's own is refused too.
+//! (`TenantRegistry::lock_keyring`) against the keys in force when the new ones go in, so no
+//! tenant signs or verifies with a key of the platform's or of another tenant's. A tenant Vault key named as the platform's own is refused too.
 //!
 //! **When a tenant's key is read.** At its first load in the process (or when it is enabled
-//! again), by its own keys reload, and at a takeover (which reads every tenant's keys again,
-//! failing closed). A tenants reload never changes the keys of a tenant that has them, even
-//! when its files changed: a changed `[issuer]` lifetime takes effect at its keys reload.
+//! again), at each tenants reload while it has no keys (so a tenant whose key files were fixed
+//! is put right without a restart), by its own keys reload, and at a takeover (which reads
+//! every tenant's keys again, failing closed). A tenants reload never changes the keys of a
+//! tenant that has them, even when its files changed: a changed `[issuer]` lifetime takes
+//! effect at its keys reload. It can only take them away, when a newcomer signs with a key the
+//! tenant lists among its retired keys (`contest`).
 //!
 //! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
 //! and the checkpoint keys, swapped whole by its keys reload
@@ -123,6 +127,9 @@ pub enum KeyLoadError {
     /// A `kid` of the tenant's keys is one of the platform's or of another tenant's
     /// (`tenant_key_shared`).
     Shared(String),
+    /// The tenant's chain could not be judged against the rollback reference under the keys
+    /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
+    Unjudged(String),
 }
 
 impl KeyLoadError {
@@ -134,6 +141,7 @@ impl KeyLoadError {
             Self::File(KeyFileError::Duplicate { .. }, _) => "key_duplicate",
             Self::Signer(_) => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
+            Self::Unjudged(_) => "tenant_chain_unjudged",
         }
     }
 }
@@ -141,7 +149,10 @@ impl KeyLoadError {
 impl std::fmt::Display for KeyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::File(_, shown) | Self::Signer(shown) | Self::Shared(shown) => f.write_str(shown),
+            Self::File(_, shown)
+            | Self::Signer(shown)
+            | Self::Shared(shown)
+            | Self::Unjudged(shown) => f.write_str(shown),
         }
     }
 }
@@ -523,8 +534,10 @@ pub(crate) fn read_key(
     }
 }
 
-/// The enabled tenants of `tenants` that `old` holds no entry for: the ones whose keys a
-/// tenants reload reads ([`next_keyring`]).
+/// The enabled tenants of `tenants` whose keys a tenants reload reads ([`next_keyring`]):
+/// those `old` holds no entry for (added, or enabled again), and those whose entry in `old`
+/// holds no keys (their key could not be read, or was refused), so that a tenants reload puts
+/// right a tenant whose key files were fixed, as a restart does.
 pub(crate) fn first_loads(
     old: &Keyring,
     tenants: &crate::tenancy::Tenants,
@@ -532,21 +545,21 @@ pub(crate) fn first_loads(
     tenants
         .entries
         .iter()
-        .filter(|(name, _)| !old.contains_key(*name))
+        .filter(|(name, _)| !old.get(*name).is_some_and(|e| e.keys().is_ok()))
         .filter_map(|(_, entry)| entry.spec.clone().filter(|_| entry.enabled()))
         .collect()
 }
 
-/// The keyring for the tenants `tenants` puts in force, from `old`. A tenant that has an entry
-/// in `old` keeps it as it is, whatever changed in its files: only its own keys reload
+/// The keyring for the tenants `tenants` puts in force, from `old`. A tenant whose entry in
+/// `old` holds keys keeps them, whatever changed in its files: only its own keys reload
 /// ([`reload_tenant_keys`](crate::tenancy::key_reload::reload_tenant_keys)) changes the keys of
-/// a tenant that has them, or reads them again for one whose keys were refused. An enabled
-/// tenant with no entry (added, or enabled again) gets the keys `read` holds for it, read with
-/// no lock held before ([`first_loads`]; one `read` does not hold fails closed). A tenant that
-/// is disabled, never loaded, or gone from `tenants` has no entry. The new keys are checked
-/// against the platform's keys (`platform_kids`) and the kept entries, then against each other
-/// ([`add_checked`]): a new key that shares a `kid` with any of them is refused, and that
-/// tenant fails closed. Reads nothing.
+/// a tenant that has them. An enabled tenant with no entry (added, or enabled again), or whose
+/// entry holds no keys, gets the keys `read` holds for it, read with no lock held before
+/// ([`first_loads`]; one `read` does not hold fails closed). A tenant that is disabled, never
+/// loaded, or gone from `tenants` has no entry. The new keys are checked against the platform's
+/// keys (`platform_kids`), then every `kid` two tenants claim is settled by [`settle`], the
+/// kept entries among the claimants: the same rule as at a start, which has no entry to keep.
+/// Reads nothing.
 pub(crate) fn next_keyring(
     platform_kids: &BTreeSet<String>,
     metrics: &Metrics,
@@ -560,7 +573,8 @@ pub(crate) fn next_keyring(
         if entry.spec.is_none() || !entry.enabled() {
             continue;
         }
-        if let Some(kept) = old.get(name) {
+        let kept = old.get(name);
+        if let Some(kept) = kept.filter(|k| k.keys().is_ok()) {
             next.insert(name.clone(), Arc::clone(kept));
             continue;
         }
@@ -572,122 +586,184 @@ pub(crate) fn next_keyring(
                 )),
             )
         });
-        fresh.push((
-            name.clone(),
-            Arc::new(TenantKeys {
+        let made = match kept {
+            // A tenant whose keys were refused, read again: the same reload lock.
+            Some(k) => {
+                let url = if issuer_url.is_empty() {
+                    k.issuer_url().to_owned()
+                } else {
+                    issuer_url
+                };
+                k.replaced(url, keys)
+            }
+            None => TenantKeys {
                 issuer_url,
                 keys: keys.map(SharedKeys::new),
                 reload: Arc::new(tokio::sync::Mutex::new(())),
-            }),
-        ));
+            },
+        };
+        fresh.push((name.clone(), Arc::new(made)));
     }
-    add_checked(&mut next, fresh, platform_kids, old, metrics);
+    settle(&mut next, fresh, platform_kids, metrics);
     next
 }
 
-/// Put each of `fresh` in `next`, each checked against the platform's keys (`platform_kids`),
-/// every entry already in `next` (entries in force), and the other entries of `fresh`. A
-/// `kid` of the platform's or of an entry in `next` is refused to a fresh entry. A `kid` two
-/// fresh entries claim is kept by the one that held it in `before` (the keyring in force
-/// before this one: the incumbent) when only one did, and refused to the others; when none
-/// did, it is refused to all of them. So a public key of tenant B planted among tenant A's
-/// retired keys makes A fail closed, not B, whatever their names. An entry refused a key has
-/// its keys refused ([`KeyLoadError::Shared`]) and fails closed; a refusal between tenants is
-/// logged and counted (`tenant_keys_shared_total`).
-pub(crate) fn add_checked(
+/// One tenant's claim on keys: its name, the `kid` it signs with, and every `kid` it verifies
+/// with (the signing one among them).
+#[derive(Debug, Clone)]
+pub(crate) struct Claim {
+    /// The tenant.
+    pub(crate) name: String,
+    /// The `kid` of its signing key.
+    pub(crate) signing: String,
+    /// The `kid`s of its verifying keys.
+    pub(crate) kids: BTreeSet<String>,
+}
+
+impl Claim {
+    /// The claim of `name`'s keys `keys`.
+    pub(crate) fn of(name: &str, keys: &IssuerKeys) -> Self {
+        Self {
+            name: name.to_owned(),
+            signing: keys.issuer.key_id(),
+            kids: kids_of(keys),
+        }
+    }
+}
+
+/// The owner rule for a `kid` two or more tenants claim, the same at a start, a tenants
+/// reload, a takeover's re-read and a tenant's keys reload, and with no regard to who held the
+/// `kid` before: a `kid` belongs to the one tenant that signs with it. Signing with a key
+/// needs its private half (a key file the platform keeps for the tenant, or the tenant's Vault
+/// key, whose self-test signed at the read), while a retired key is only a public key that any
+/// file can hold; and whoever holds the private half can make a token or a checkpoint that
+/// verifies under the key, so no other tenant may trust it. So:
+///
+/// - exactly one claimant signs with the `kid`: it keeps it, and every other claimant (which
+///   lists it among its retired keys) is refused;
+/// - no claimant signs with it, or two or more do: every claimant is refused.
+///
+/// A refused tenant fails closed whole. Every `kid` is settled over the claims as given, in
+/// `kid` order, so the answer does not depend on the order of the claims or on a refusal made
+/// for another `kid`. Answers each refused tenant with the reason of its first refused `kid`.
+///
+/// What this means for a tenant that would knock another's keys out: it cannot take another
+/// tenant's signing key (it would need the private half), and listing that key among its own
+/// retired keys only refuses itself. It can collide with another tenant's retired key, which
+/// refuses both; only the platform writes the keys directory, so such a key is the platform's
+/// own mistake, logged and counted with both names.
+pub(crate) fn contest(claims: &[Claim]) -> BTreeMap<String, KeyLoadError> {
+    let mut by_kid: BTreeMap<&str, Vec<&Claim>> = BTreeMap::new();
+    for c in claims {
+        for kid in &c.kids {
+            by_kid.entry(kid.as_str()).or_default().push(c);
+        }
+    }
+    let mut refused: BTreeMap<String, KeyLoadError> = BTreeMap::new();
+    for (kid, claimants) in by_kid {
+        if claimants.len() < 2 {
+            continue;
+        }
+        let signers: Vec<&str> = claimants
+            .iter()
+            .filter(|c| c.signing == kid)
+            .map(|c| c.name.as_str())
+            .collect();
+        for c in &claimants {
+            let others: Vec<&str> = claimants
+                .iter()
+                .map(|o| o.name.as_str())
+                .filter(|n| *n != c.name)
+                .collect();
+            let why = match signers.as_slice() {
+                [owner] if *owner == c.name => continue,
+                [owner] => format!(
+                    "the key `{kid}` is the signing key of tenant `{owner}`, and this tenant \
+                     lists it among its retired keys"
+                ),
+                [] => format!(
+                    "the key `{kid}` is also a retired key of tenant `{}`, and no tenant signs \
+                     with it, so each is refused it",
+                    others.join("`, `")
+                ),
+                _ => format!(
+                    "the key `{kid}` is the signing key of tenant `{}` too, so each is refused it",
+                    others.join("`, `")
+                ),
+            };
+            refused.entry(c.name.clone()).or_insert_with(|| {
+                KeyLoadError::Shared(format!(
+                    "tenant `{}`: {why}; a tenant signs and verifies with keys of its own only",
+                    c.name
+                ))
+            });
+        }
+    }
+    refused
+}
+
+/// Put each of `fresh` in `next`, with every `kid` two tenants claim settled by [`contest`]
+/// over the entries of `next` (kept entries, in force) and of `fresh` together. A fresh entry
+/// with a `kid` of the platform's (`platform_kids`) is refused first. An entry refused a key,
+/// fresh or kept, has its keys refused ([`KeyLoadError::Shared`]) and fails closed: a kept one
+/// is replaced by a new entry with the same reload lock. A refusal between tenants is logged
+/// and counted (`tenant_keys_shared_total`).
+pub(crate) fn settle(
     next: &mut Keyring,
     fresh: Vec<(String, Arc<TenantKeys>)>,
     platform_kids: &BTreeSet<String>,
-    before: &Keyring,
     metrics: &Metrics,
 ) {
-    let kids_of_entry =
-        |e: &TenantKeys| -> BTreeSet<String> { e.keys().map(|k| kids_of(&k)).unwrap_or_default() };
-    // Who holds each `kid` now: the entries in force.
-    let mut in_force: BTreeMap<String, String> = BTreeMap::new();
-    for (name, e) in next.iter() {
-        for kid in kids_of_entry(e) {
-            in_force.entry(kid).or_insert_with(|| name.clone());
+    let mut fresh: Vec<(String, TenantKeys)> = fresh
+        .into_iter()
+        .map(|(n, e)| {
+            let e = Arc::try_unwrap(e).unwrap_or_else(|shared| {
+                shared.replaced(
+                    shared.issuer_url.clone(),
+                    Err(KeyLoadError::Signer("its entry was shared".into())),
+                )
+            });
+            (n, e)
+        })
+        .collect();
+    for (name, made) in &mut fresh {
+        let refusal = made
+            .keys()
+            .ok()
+            .and_then(|k| shared_kid(name, &kids_of(&k), platform_kids, std::iter::empty()));
+        if let Some(e) = refusal {
+            made.keys = Err(e);
         }
     }
-    // Who claims each `kid` among the fresh entries.
-    let claimed: Vec<(String, BTreeSet<String>)> = fresh
+    let claims: Vec<Claim> = next
         .iter()
-        .map(|(n, e)| (n.clone(), kids_of_entry(e)))
+        .filter_map(|(n, e)| e.keys().ok().map(|k| Claim::of(n, &k)))
+        .chain(
+            fresh
+                .iter()
+                .filter_map(|(n, e)| e.keys().ok().map(|k| Claim::of(n, &k))),
+        )
         .collect();
-    let held_before = |name: &str, kid: &str| {
-        before
-            .get(name)
-            .is_some_and(|e| kids_of_entry(e).contains(kid))
-    };
-    for (name, mut made) in fresh {
-        let mine = claimed
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, k)| k.clone())
-            .unwrap_or_default();
-        let mut refusal = shared_kid(&name, &mine, platform_kids, std::iter::empty());
-        let mut between_tenants = false;
-        if refusal.is_none() {
-            for kid in &mine {
-                if let Some(holder) = in_force.get(kid).filter(|h| **h != name) {
-                    refusal = Some(KeyLoadError::Shared(format!(
-                        "tenant `{name}`: the key `{kid}` is also a key of tenant `{holder}`, \
-                         which holds it; a tenant signs and verifies with keys of its own only"
-                    )));
-                    between_tenants = true;
-                    break;
-                }
-                let rivals: Vec<&str> = claimed
-                    .iter()
-                    .filter(|(n, k)| *n != name && k.contains(kid))
-                    .map(|(n, _)| n.as_str())
-                    .collect();
-                if rivals.is_empty() {
-                    continue;
-                }
-                let incumbents = std::iter::once(name.as_str())
-                    .chain(rivals.iter().copied())
-                    .filter(|n| held_before(n, kid))
-                    .count();
-                if incumbents == 1 && held_before(&name, kid) {
-                    continue;
-                }
-                let why = if incumbents == 1 {
-                    "which held it before"
-                } else {
-                    "and neither held it before, so each is refused it"
-                };
-                refusal = Some(KeyLoadError::Shared(format!(
-                    "tenant `{name}`: the key `{kid}` is also a key of tenant `{}`, {why}; a \
-                     tenant signs and verifies with keys of its own only",
-                    rivals.join("`, `")
-                )));
-                between_tenants = true;
-                break;
-            }
+    let refused = contest(&claims);
+    for (name, e) in &refused {
+        tracing::warn!(
+            tenant = %name,
+            error = %e,
+            "a tenant's key is another tenant's too: the tenant is refused it and fails closed"
+        );
+        metrics.tenant_key_shared();
+        if let Some(kept) = next.get(name) {
+            let lost = kept.replaced(kept.issuer_url().to_owned(), Err(e.clone()));
+            next.insert(name.clone(), Arc::new(lost));
         }
-        if let Some(e) = refusal {
-            if between_tenants {
-                tracing::warn!(
-                    tenant = %name,
-                    error = %e,
-                    "a tenant's key is another tenant's too: the tenant is refused it and fails \
-                     closed"
-                );
-                metrics.tenant_key_shared();
-            }
-            let m = Arc::get_mut(&mut made).expect("not shared yet");
-            m.keys = Err(e);
+    }
+    for (name, mut made) in fresh {
+        if let Some(e) = refused.get(&name) {
+            made.keys = Err(e.clone());
         }
         if let Err(e) = &made.keys {
             tracing::warn!(tenant = %name, error = %e, "the tenant has no keys: it fails closed");
         }
-        if let Ok(k) = made.keys() {
-            for kid in kids_of(&k) {
-                in_force.entry(kid).or_insert_with(|| name.clone());
-            }
-        }
-        next.insert(name, made);
+        next.insert(name, Arc::new(made));
     }
 }
