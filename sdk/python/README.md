@@ -323,7 +323,7 @@ root = admin.mint_root_dev(
 
 ### Binding tokens to keys (DPoP)
 
-A token can be bound to a key the agent holds (RFC 9449), so a leaked copy is useless without the key. Give the client a `dpop_key`: a `DpopKey` or a private JWK dict, such as the file `attenuo key gen --dpop` writes. Signing needs `cryptography` (`pip install 'attenuo[dpop]'`).
+A token can be bound to a key the agent holds (RFC 9449), so a leaked copy is useless without the key. Give the client a `dpop_key`: a `DpopKey` or a private JWK dict, such as the file `attenuo key gen --dpop` writes. Signing needs `cryptography` (`pip install -e 'sdk/python[dpop]'` from a checkout).
 
 ```python
 from attenuo import Client, DpopKey

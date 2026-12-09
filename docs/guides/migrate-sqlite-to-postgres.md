@@ -2,10 +2,10 @@
 
 This guide moves a server's SQLite store into the experimental Postgres store ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), section 12). It copies everything: the audit log with its checkpoints and prune anchors, the leases and revocations, approvals, budget counters, the replay markers, the outbox and the export cursors. The copy is checked row by row before it is kept, and the SQLite file is never changed, so going back is always possible.
 
-The commands are `attenuo store migrate` and `attenuo store import` ([CLI reference](../reference/cli.md#store-migrate--import--activate-format)). They exist only in a build with the `postgres` cargo feature:
+The commands are `attenuo store migrate` and `attenuo store import` ([CLI reference](../reference/cli.md#store-migrate--import--activate-format)). They exist only in a build with the `postgres` cargo feature. The Postgres store came after 0.2.1 and is not in a release yet. The release binaries and the container image are built with the feature from the first release that has it. The crates are not yet published to crates.io, so to build the CLI yourself, install it from a checkout of the repository:
 
 ```sh
-cargo install attenuo-cli --features postgres
+cargo install --locked --path crates/attenuo-cli --features postgres
 ```
 
 A build without it prints that `attenuo store` is not available and exits 1.

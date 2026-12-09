@@ -34,7 +34,12 @@ OLD_NAME_OK = re.compile(
 OLD_NAME = re.compile(r"onbehalf", re.IGNORECASE)
 
 ABSOLUTE_PATH = re.compile(r"/home/claude\b|/tmp/claude|/root/\.|/Users/[A-Za-z][A-Za-z0-9_.-]*/|/mnt/project-files\b")
-PERSONAL = re.compile(r"muditk441|onbehalf-private|Mudit[’']s|\bMudit (asked|said|chose|wants)", re.IGNORECASE)
+# Two private terms are kept hex-encoded so that this file does not spell out what it guards.
+# They are matched exactly as before: anywhere in a line, ignoring case.
+_PRIVATE_TERMS = [bytes.fromhex(h).decode() for h in ("6d756469746b343431", "6f6e626568616c662d70726976617465")]
+PERSONAL = re.compile(
+    "|".join(re.escape(t) for t in _PRIVATE_TERMS) + r"|Mudit[’']s|\bMudit (asked|said|chose|wants)", re.IGNORECASE
+)
 
 PLACEHOLDER = re.compile(r"[a-z]+@<domain>")
 # Placeholders the maintainer still has to fill in; each needs a real address first.
