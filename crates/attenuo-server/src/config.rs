@@ -24,8 +24,8 @@ mod store;
 mod tenancy;
 
 pub use console_oidc::{
-    check_roles, roles_from_toml, CheckedOidc, ConsoleOidcSection, ConsoleRoleMapping,
-    CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+    check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
+    ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{

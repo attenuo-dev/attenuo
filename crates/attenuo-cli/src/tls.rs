@@ -602,12 +602,13 @@ mod tests {
     fn a_fifo_or_a_directory_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo.pem");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        // The `mkfifo` command, not `rustix::fs::mkfifoat`, which rustix lacks on Apple targets.
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo: {status}");
         let (cert, _) = client_pair();
         let c = write(dir.path(), "c.pem", &cert);
         // Nothing ever writes to the FIFO: a blocking open would hang the test.

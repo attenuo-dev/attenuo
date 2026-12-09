@@ -82,11 +82,13 @@ session_max_hours = 8
 step_up_max_age_seconds = 300
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
+tenant_claims = ["groups"]
 
 [[admin_ui.oidc.roles]]
 claim = "groups"
 value = "attenuo-admins"
 scope = "platform"
+tenant = "default"
 role = "admin"
 
 [server.forwarded_client_cert]

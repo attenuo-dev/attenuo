@@ -374,12 +374,13 @@ async fn bad_options_are_refused_before_any_request() {
     #[cfg(unix)]
     {
         let fifo = dir.path().join("fifo.key");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        // The `mkfifo` command, not `rustix::fs::mkfifoat`, which rustix lacks on Apple targets.
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo: {status}");
         let mut c = attenuo();
         c.args(["--server", &url, "--tls-client-cert"])
             .arg(&cert)

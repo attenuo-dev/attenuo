@@ -10,7 +10,7 @@ Even with one maintainer the project binds itself to its own process:
 
 - Design changes to the token format, policy request shape, audit schema or public API go through an RFC with a seven-day comment window ([docs/spec/README.md](docs/spec/README.md)).
 - Architectural decisions are recorded as ADRs ([docs/decisions/README.md](docs/decisions/README.md)).
-- Every change to `main`, including the maintainer's own, goes through a pull request that passes CI (or, while GitHub Actions cannot run, the same checks run locally and recorded in the pull request). Branch protection enforces this once the repository is public.
+- Every change to `main`, including the maintainer's own, goes through a pull request, and CI runs on every pull request. The maintainer merges it once CI is green. While there is one maintainer, no second review is required; once there is a second maintainer, every pull request will also need an approving review from someone other than its author.
 - Security reports are handled under [SECURITY.md](SECURITY.md) regardless of who reported them.
 
 ## Roles

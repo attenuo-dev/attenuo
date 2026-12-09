@@ -6,7 +6,7 @@
 'use strict';
 
 import { h, append, replace, link, mono, short, time, pill, table, empty, loading, kv } from './dom.js';
-import { api, showNotice, showError, roleAllows, auditPruneMode } from './api.js';
+import { api, showNotice, showError, roleAllows, auditPruneMode, routeAvailable } from './api.js';
 
 export async function verifyView(root) {
   const headBox = h('div', null, loading());
@@ -217,7 +217,7 @@ function seconds(s) {
  * is asked, so a server without it logs no refused request.
  */
 function autoPrunePanel() {
-  if (auditPruneMode() !== 'auto' || !roleAllows('admin')) return null;
+  if (auditPruneMode() !== 'auto' || !roleAllows('admin') || !routeAvailable('/admin/audit/prune/plan')) return null;
   const box = h('div', { class: 'stack' }, loading());
   const panel = h('section', { class: 'panel', id: 'auto-prune', 'aria-labelledby': 'auto-prune-title' },
     h('header', null, h('h2', { id: 'auto-prune-title' }, 'Automatic prune')), box);

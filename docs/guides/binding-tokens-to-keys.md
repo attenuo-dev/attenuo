@@ -72,7 +72,7 @@ error -32001: attenuo: unauthorized: dpop_required
 
 Give the client a key. It then attaches a proof to every request, binds every token it obtains by exchange, and sends tokens as `Authorization: DPoP`.
 
-Python (`pip install 'attenuo[dpop]'` for the `cryptography` package):
+Python (the SDK is not yet published to PyPI; from a checkout, `pip install -e 'sdk/python[dpop]'` adds the `cryptography` package):
 
 ```python
 from attenuo import AdminClient, Client, DpopKey

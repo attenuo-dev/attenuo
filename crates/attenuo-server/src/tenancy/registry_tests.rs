@@ -287,18 +287,13 @@ fn an_unknown_section_or_key_is_refused() {
     assert!(e.contains("policies_paht"), "{e}");
     f.write("acme", "[limits]\nmax_in_flight = 1\nmax_inflight = 2\n");
     assert!(f.refused("acme").contains("max_inflight"));
-    // Sections the ADR lists that no release defines yet.
-    for (toml, what) in [
-        (
-            "[[console_roles]]\nclaim = \"groups\"\n",
-            "[[console_roles]]",
-        ),
-        ("[audit.retention]\nprune = \"off\"\n", "[audit.retention]"),
-    ] {
-        f.write("acme", toml);
-        let e = f.refused("acme");
-        assert!(e.contains(what) && e.contains("not accepted"), "{e}");
-    }
+    // A section the ADR lists that no release defines yet.
+    f.write("acme", "[audit.retention]\nprune = \"off\"\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[audit.retention]") && e.contains("not accepted"),
+        "{e}"
+    );
 }
 
 /// A tenant's `[[operators]]` act in that tenant only: an entry with `scope` or `tenant` (a
@@ -342,6 +337,129 @@ fn a_tenant_file_cannot_define_a_platform_operator() {
         &format!("[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"admin\"\n"),
     );
     f.load("acme").unwrap();
+}
+
+/// A tenant's `[[console_roles]]` give roles in that tenant only (ADR-0039 section 9): an entry with `scope` or `tenant` is refused, and so is an empty
+/// claim or value, a claim name with a control character or over 128 bytes, an unknown role,
+/// an unknown key and more than 32 entries; a well-formed list loads.
+#[test]
+fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
+    let f = Fixture::new();
+    let entry = "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n";
+    for extra in [
+        "scope = \"platform\"\n",
+        "tenant = \"default\"\n",
+        "tenant = \"other\"\n",
+    ] {
+        f.write("acme", &format!("{entry}{extra}"));
+        let e = f.refused("acme");
+        assert!(
+            e.contains("[[console_roles]]") && e.contains("in that tenant only"),
+            "{extra}: {e}"
+        );
+    }
+    for (toml, needle) in [
+        (
+            "[[console_roles]]\nclaim = \"\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"root\"\n",
+            "expected one of",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\nwho = 1\n",
+            "who",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(needle), "{toml}: {e}");
+    }
+    // A claim name with a control character, or longer than 128 bytes.
+    for claim in ["gro\\nups".to_owned(), "g".repeat(129)] {
+        f.write(
+            "acme",
+            &format!("[[console_roles]]\nclaim = \"{claim}\"\nvalue = \"ops\"\nrole = \"admin\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(
+            e.contains("a name of 1 to 128 bytes with no control character"),
+            "{e}"
+        );
+    }
+    f.write(
+        "acme",
+        &format!(
+            "[[console_roles]]\nclaim = \"{}\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "g".repeat(128)
+        ),
+    );
+    f.load("acme").unwrap();
+    f.write("acme", &entry.repeat(33));
+    assert!(f.refused("acme").contains("at most 32"));
+    f.write("acme", &entry.repeat(32));
+    let mut f = f;
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 32);
+    assert_eq!(spec.console_roles_refused, None);
+    assert_eq!(
+        spec.file.console_roles[0].role,
+        crate::operators::AdminRole::Admin
+    );
+}
+
+/// The platform's `[admin_ui.oidc] tenant_claims` names the claims a tenant may map: a tenant
+/// whose `[[console_roles]]` read another claim (or any, when the platform lists none) is
+/// still served, with no console role and the reason on its spec; listing the claim gives the
+/// roles back.
+#[test]
+fn a_tenant_mapping_a_claim_the_platform_does_not_list_has_no_console_role() {
+    let mut f = Fixture::new();
+    f.write(
+        "acme",
+        "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n\
+         [[console_roles]]\nclaim = \"email\"\nvalue = \"a@example.com\"\nrole = \"viewer\"\n",
+    );
+    // No sign-in section at all, so no claim is listed.
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 0") && why.contains("\"groups\"") && why.contains("which lists none"),
+        "{why}"
+    );
+    // One of the two claims listed: the first unlisted one is named, and nothing is kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 1") && why.contains("\"email\"") && why.contains("([\"groups\"])"),
+        "{why}"
+    );
+    // Both listed: both kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups", "email"]));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 2);
+    assert_eq!(spec.console_roles_refused, None);
+}
+
+/// A sign-in section that lists `claims` in `tenant_claims`.
+fn oidc_listing(claims: &[&str]) -> crate::config::ConsoleOidcSection {
+    serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example.com",
+        "client_id": "attenuo",
+        "client_secret_file": "/nonexistent",
+        "redirect_uri": "https://attenuo.example/console/callback",
+        "tenant_claims": claims,
+    }))
+    .unwrap()
 }
 
 /// `[issuer]` holds lifetimes only: no issuer, audience or key location.
@@ -402,6 +520,9 @@ fn a_key_naming_an_environment_variable_is_refused() {
 
 /// Every entry of the directory is a tenant directory with a valid name, or starts with `.`:
 /// reserved and malformed names, files and links are refused by name; the others load.
+/// `Beta` is an upper-case name; `Acme` is also the upper-case twin of a tenant, which a
+/// case-insensitive file system (macOS by default) keeps as the one directory `acme`, so
+/// it is refused as an entry of its own only where the file system lists it apart.
 #[test]
 fn reserved_and_malformed_names_are_refused() {
     let f = Fixture::new();
@@ -411,6 +532,7 @@ fn reserved_and_malformed_names_are_refused() {
         "platform",
         "attenuo-x",
         "Acme",
+        "Beta",
         "1abc",
         "a_b",
         "-a",
@@ -419,27 +541,34 @@ fn reserved_and_malformed_names_are_refused() {
     }
     std::fs::write(f.dir.join("README"), "notes").unwrap();
     std::fs::create_dir(f.dir.join(".git")).unwrap();
+    let case_twin_apart = std::fs::read_dir(&f.dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "Acme");
     let scan = f.scan();
     assert_eq!(scan.tenants.keys().collect::<Vec<_>>(), ["acme"]);
     assert!(scan.tenants["acme"].is_ok());
     let refused: Vec<&str> = scan.refused.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-        refused,
-        [
-            "-a",
-            "1abc",
-            "Acme",
-            "README",
-            "a_b",
-            "attenuo-x",
-            "default",
-            "platform"
-        ]
-    );
+    let mut want = vec![
+        "-a",
+        "1abc",
+        "Beta",
+        "README",
+        "a_b",
+        "attenuo-x",
+        "default",
+        "platform",
+    ];
+    if case_twin_apart {
+        want.insert(2, "Acme");
+    }
+    assert_eq!(refused, want);
     let why = |n: &str| scan.refused.iter().find(|(x, _)| x == n).unwrap().1.clone();
     assert!(why("default").contains("reserved"), "{}", why("default"));
     assert!(why("attenuo-x").contains("reserved"));
-    assert!(why("Acme").contains("not a tenant name"));
+    assert!(why("Beta").contains("not a tenant name"), "{}", why("Beta"));
+    if case_twin_apart {
+        assert!(why("Acme").contains("not a tenant name"), "{}", why("Acme"));
+    }
     // A file with a valid name is read as a tenant, and refused there.
     std::fs::write(f.dir.join("notes"), "x").unwrap();
     assert!(f.refused("notes").contains("not a directory"));
