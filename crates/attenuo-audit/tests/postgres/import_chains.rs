@@ -595,6 +595,8 @@ fn the_keys_directory_holds_public_keys_of_chains_only() {
     std::fs::create_dir(made.join("acme.json")).unwrap();
     let e = ChainKeys::from_dir(&made).unwrap_err();
     assert_eq!(e.code(), Some("jwks_invalid"), "{e}");
+    // Refused as no file, before any read (a named pipe would block a read).
+    assert!(e.to_string().contains("is not a file"), "{e}");
     // A symbolic link is followed to the file it names (a secret mounted by an orchestrator
     // is one); a link to a directory, or to nothing, is refused.
     #[cfg(unix)]
@@ -610,6 +612,7 @@ fn the_keys_directory_holds_public_keys_of_chains_only() {
         std::os::unix::fs::symlink(&d, made.join("acme.json")).unwrap();
         let e = ChainKeys::from_dir(&made).unwrap_err();
         assert_eq!(e.code(), Some("jwks_invalid"), "{e}");
+        assert!(e.to_string().contains("is not a file"), "{e}");
         std::fs::remove_file(made.join("acme.json")).unwrap();
         std::os::unix::fs::symlink(d.join("gone"), made.join("acme.json")).unwrap();
         let e = ChainKeys::from_dir(&made).unwrap_err();
@@ -914,7 +917,7 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         "bad_value",
     );
     assert!(
-        why.contains("audit_meta") && why.contains("larger"),
+        why.contains("audit_meta holds a key or value larger"),
         "{why}"
     );
     let why = try_file(
@@ -923,10 +926,8 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
          WHERE tenant = 'platform' AND seq = 2",
         "bad_value",
     );
-    assert!(
-        why.contains("tenant_audit") && why.contains("larger"),
-        "{why}"
-    );
+    // Refused before the judge reads it: by the table, not by the copy's read of the row.
+    assert!(why.contains("tenant_audit holds a value larger"), "{why}");
     // An entry of a tenant's chain after its newest checkpoint, timed days ahead: no
     // checkpoint vouches for its time.
     let ahead = changed(&path, "ahead.db", "");
