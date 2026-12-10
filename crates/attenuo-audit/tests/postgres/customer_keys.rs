@@ -59,6 +59,37 @@ fn vectors() -> Vec<Vector> {
         .collect()
 }
 
+/// Times of the right form that are no time: no such month and day, and an offset past what
+/// a time zone can be.
+const IMPOSSIBLE_TIMES: [&str; 2] = ["9999-99-99T00:00:00Z", "2026-12-10T00:00:00+99:99"];
+
+/// Raise the schema's `min_reader_version` to 3, the format of sealed records, as the schema's
+/// owner does when encryption is turned on.
+fn raise_gate(schema: &Schema) {
+    sql(
+        schema,
+        "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+    )
+    .unwrap();
+}
+
+/// The schema's `min_reader_version`.
+fn gate(schema: &Schema) -> String {
+    schema
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text("SELECT value FROM audit_meta WHERE key = 'min_reader_version'")
+        })
+        .unwrap()
+}
+
+/// `envelope` with its `dek` member set to `dek` (JSON).
+fn with_dek(envelope: &str, dek: Value) -> String {
+    let mut e: serde_json::Map<String, Value> = serde_json::from_str(envelope).unwrap();
+    e.insert("dek".into(), dek);
+    serde_json::to_string(&e).unwrap()
+}
+
 /// `text` as an SQL string literal.
 fn lit(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -217,6 +248,55 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
             "P0001",
             "does not hash to its entry_hash",
         );
+        // A key id that is not a JSON string.
+        for dek in [serde_json::json!(7), serde_json::json!(true)] {
+            refused_with(
+                append(
+                    &with_dek(&v.envelope, dek),
+                    "audit_entry_hash_sealed(x.s, x.p, x.j)",
+                ),
+                "P0001",
+                "sealed in a form this schema does not know",
+            );
+        }
+        // Before the schema's owner raises `min_reader_version` to 3, no sealed row goes in,
+        // even under a key row the runtime role wrote itself; the runtime role cannot raise it.
+        if gate(&schema) == "1" {
+            let needs = "a sealed record needs min_reader_version 3";
+            refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", needs);
+            runtime(&schema, chain, &key_row(what, &v.dek, "active")).unwrap();
+            refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", needs);
+            for (raise, text) in [
+                (
+                    "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+                    "min_reader_version is changed by a migration",
+                ),
+                (
+                    "INSERT INTO audit_meta (key, value) VALUES ('min_reader_version', '3') \
+                     ON CONFLICT (key) DO UPDATE SET value = '3'",
+                    "min_reader_version is written by a migration",
+                ),
+            ] {
+                refused_with(runtime(&schema, chain, raise), "P0001", text);
+            }
+            assert!(runtime(
+                &schema,
+                chain,
+                "DELETE FROM audit_meta WHERE key = 'min_reader_version'"
+            )
+            .is_err());
+            assert_eq!(gate(&schema), "1");
+            sql(
+                &schema,
+                &format!(
+                    "DELETE FROM encryption_keys WHERE tenant = {} AND dek_id = {}",
+                    lit(what),
+                    lit(&v.dek)
+                ),
+            )
+            .unwrap();
+            raise_gate(&schema);
+        }
         // The vector's row as published, before its tenant holds the key it names: refused,
         // and refused under an index key or another tenant's key of that id.
         let unheld = "sealed under a key the store does not hold";
@@ -233,14 +313,28 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
         .unwrap();
         refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", unheld);
         if chain.is_none() {
-            // In the platform scope every tenant's key rows can be read: the default chain
-            // still takes only a key row of `default`.
+            // In the platform scope the policy reads every tenant's key rows but locks none,
+            // so the runtime role's row is refused there.
             refused_with(
                 sql(
                     &schema,
                     &format!(
                         "SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.scope = 'platform'; \
                          {}; {}",
+                        row(chain, &seq, &prev, &lit(&v.entry_hash), &v.id, &v.envelope),
+                        head_to(chain, v.seq)
+                    ),
+                ),
+                "P0001",
+                unheld,
+            );
+            // The schema's owner reads and locks every tenant's key rows: the default chain
+            // still takes only a key row of `default`.
+            refused_with(
+                sql(
+                    &schema,
+                    &format!(
+                        "{}; {}",
                         row(chain, &seq, &prev, &lit(&v.entry_hash), &v.id, &v.envelope),
                         head_to(chain, v.seq)
                     ),
@@ -360,6 +454,22 @@ fn a_pending_record_is_checked_in_its_envelope() {
             "P0001",
             "names another tenant",
         );
+        for dek in [serde_json::json!(7), serde_json::json!(true)] {
+            refused_with(
+                pending(tenant, &v.id, &with_dek(&v.envelope, dek)),
+                "P0001",
+                "a pending record is sealed in a form this schema does not know",
+            );
+        }
+        // Before the schema's owner raises `min_reader_version` to 3, then after.
+        if gate(&schema) == "1" {
+            refused_with(
+                pending(tenant, &v.id, &v.envelope),
+                "P0001",
+                "a sealed record needs min_reader_version 3",
+            );
+            raise_gate(&schema);
+        }
         // Before the tenant holds the key the envelope names, then after.
         refused_with(
             pending(tenant, &v.id, &v.envelope),
@@ -874,6 +984,20 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "encryption_state_values_sealed_at_check",
         );
     }
+    for at in IMPOSSIBLE_TIMES {
+        refused_with(
+            runtime(
+                &schema,
+                Some("beta"),
+                &format!(
+                    "INSERT INTO encryption_state (tenant, values_sealed_at) VALUES ('beta', {})",
+                    lit(at)
+                ),
+            ),
+            "P0001",
+            "values_sealed_at of tenant beta is not a time",
+        );
+    }
     runtime(
         &schema,
         Some("beta"),
@@ -1012,6 +1136,20 @@ fn every_check_of_a_key_row_holds() {
             refused_with(runtime(&schema, Some("acme"), &insert), "23514", check);
         }
         refused_with(sql(&schema, &insert), "23514", check);
+    }
+    // A time of the right form that is no time (no such month, an offset past 15:59) passes
+    // the check and is refused by the row's trigger, as `audit.at` is.
+    for at in IMPOSSIBLE_TIMES {
+        for with in [
+            vec![("created_at", lit(at))],
+            vec![("state", "'retired'".to_string()), ("retired_at", lit(at))],
+        ] {
+            let with: Vec<(&str, &str)> = with.iter().map(|(c, v)| (*c, v.as_str())).collect();
+            let insert = row(&with);
+            let text = "a key row of tenant acme holds a time that is not a time";
+            refused_with(runtime(&schema, Some("acme"), &insert), "P0001", text);
+            refused_with(sql(&schema, &insert), "P0001", text);
+        }
     }
     runtime(
         &schema,
@@ -1264,4 +1402,123 @@ fn rust_and_sql_hash_sealed_entries_alike() {
         assert_eq!(rust, sql_hash);
         assert_eq!(rust, v.entry_hash);
     }
+}
+
+/// The lookup of a sealed row's key row locks that row (`FOR KEY SHARE`), so a shred and a
+/// sealed insert of the same key wait for each other: a shred waits for an insert that read
+/// the key, and deletes it once the row is in (the row stays, as every row written before a
+/// shred); an insert, or a pending record, that finds the key row being shredded waits, and
+/// is refused once the shred commits. The default chain's key rows are never shredded.
+#[test]
+fn a_shred_and_a_sealed_insert_of_its_key_wait_for_each_other() {
+    let Some(schema) = ready("a_shred_and_a_sealed_insert_of_its_key_wait_for_each_other") else {
+        return;
+    };
+    let v = vectors().into_iter().find(|v| v.tenant.is_some()).unwrap();
+    let t = v.tenant.clone().unwrap();
+    let chain = Some(t.as_str());
+    // Opened before the gate is raised: this build refuses to open a schema at 3.
+    let (holder, watcher) = (schema.open(|_| {}), schema.open(|_| {}));
+    sql(
+        &schema,
+        &format!(
+            "{}; {}",
+            head_at(chain, v.seq - 1, &v.prev_hash),
+            key_row(&t, &v.dek, "active")
+        ),
+    )
+    .unwrap();
+    let as_tenant = format!(
+        "SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = {};",
+        lit(&t)
+    );
+    let insert_at = |seq: u64, prev: &str, hash: &str| {
+        format!(
+            "{as_tenant} {}; {}",
+            row(chain, &seq.to_string(), prev, hash, &v.id, &v.envelope),
+            head_to(chain, seq)
+        )
+    };
+    let shred = format!("{as_tenant} SELECT encryption_shred({})", lit(&t));
+    // A tenant's chain takes no sealed row before the schema's owner raises the format.
+    refused_with(
+        sql(
+            &schema,
+            &insert_at(v.seq, &lit(&v.prev_hash), &lit(&v.entry_hash)),
+        ),
+        "P0001",
+        "a sealed record needs min_reader_version 3",
+    );
+    raise_gate(&schema);
+    let count = |table: &str| {
+        schema
+            .admin
+            .with_raw_tx(|tx| {
+                tx.value_text(&format!(
+                    "SELECT count(*)::text FROM {table} WHERE tenant = {}",
+                    lit(&t)
+                ))
+            })
+            .unwrap()
+    };
+    // The insert first: the shred waits for it.
+    std::thread::scope(|scope| {
+        let insert = insert_at(v.seq, &lit(&v.prev_hash), &lit(&v.entry_hash));
+        let held = crate::hold(scope, &holder, insert, true);
+        let shredding = scope.spawn(|| sql(&schema, &shred));
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || shredding.is_finished()),
+            "the shred did not wait for the insert that read its key row"
+        );
+        held.finish();
+        shredding.join().unwrap().unwrap();
+    });
+    assert_eq!(count("tenant_audit"), "1");
+    assert_eq!(count("encryption_keys"), "0");
+    // The shred first: an insert under the key it deletes waits, then is refused.
+    sql(&schema, &key_row(&t, &v.dek, "active")).unwrap();
+    let next = insert_at(
+        v.seq + 1,
+        &lit(&v.entry_hash),
+        "audit_entry_hash_sealed(x.s, x.p, x.j)",
+    );
+    std::thread::scope(|scope| {
+        let held = crate::hold(scope, &holder, shred.clone(), true);
+        let inserting = scope.spawn(|| sql(&schema, &next));
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || inserting.is_finished()),
+            "the insert did not wait for the shred of its key row"
+        );
+        held.finish();
+        refused_with(
+            inserting.join().unwrap(),
+            "P0001",
+            "sealed under a key the store does not hold",
+        );
+    });
+    assert_eq!(count("tenant_audit"), "1");
+    // A pending record under a key being shredded waits the same way, then is refused.
+    sql(&schema, &key_row(&t, &v.dek, "active")).unwrap();
+    let pending = format!(
+        "{as_tenant} INSERT INTO audit_pending (tenant, record_id, record_json, slack, \
+         created_at) VALUES ({}, {}, {}, false, 'now')",
+        lit(&t),
+        lit(&v.id),
+        lit(&v.envelope)
+    );
+    std::thread::scope(|scope| {
+        let held = crate::hold(scope, &holder, shred.clone(), true);
+        let inserting = scope.spawn(|| sql(&schema, &pending));
+        assert!(
+            crate::wait_blocked(&watcher, held.pid, 1, || inserting.is_finished()),
+            "the pending insert did not wait for the shred of its key row"
+        );
+        held.finish();
+        refused_with(
+            inserting.join().unwrap(),
+            "P0001",
+            "a pending record is sealed under a key the store does not hold",
+        );
+    });
+    assert_eq!(count("audit_pending"), "0");
 }

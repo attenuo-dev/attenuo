@@ -155,11 +155,31 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
         )
         .unwrap();
     assert_eq!(kept, "2026-12-10T00:00:00Z 3");
-    // Another tenant's rows are written as the first ones were.
+    // A time of the right form that is no time is refused as Postgres's cast refuses it: no
+    // such month or day, the year 0, an offset past 15:59.
+    for at in [
+        "9999-99-99T00:00:00Z",
+        "2026-12-10T00:00:00+99:99",
+        "2026-02-29T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "0000-01-01T00:00:00Z",
+        "2026-12-10T00:00:00+16:00",
+        "2026-12-10T00:00:00.5-16:00",
+        "2026-12-10T00:00:00+01:60",
+    ] {
+        refused(
+            &conn,
+            &format!("INSERT INTO encryption_state VALUES ('gamma', '{at}')"),
+            "CHECK constraint failed",
+        );
+    }
+    // Another tenant's rows are written as the first ones were, at times that are.
     conn.execute_batch(
         "INSERT INTO encryption_state VALUES ('zeta', NULL);
          INSERT INTO encryption_forget VALUES ('zeta', 1);
-         INSERT INTO encryption_state VALUES ('beta', '2026-12-10T00:00:00.123456789+01:00');",
+         INSERT INTO encryption_state VALUES ('beta', '2026-12-10T00:00:00.123456789+01:00');
+         INSERT INTO encryption_state VALUES ('gamma', '2024-02-29T23:59:59-15:59');
+         INSERT INTO encryption_state VALUES ('delta', '2026-12-10T00:00:00.5+15:59');",
     )
     .unwrap();
 }
@@ -246,6 +266,16 @@ fn a_key_row_holds_what_the_store_writes() {
                 hex,
             ),
             row("d3", "dek", "retired", "NULL, NULL", "'2026-12-10'", hex),
+            row(
+                "d3",
+                "dek",
+                "retired",
+                "NULL, NULL",
+                "'9999-99-99T00:00:00Z'",
+                hex,
+            ),
+            row("d3", "dek", "active", "NULL, NULL", "NULL", hex)
+                .replace("'2026-12-10T00:00:00Z'", "'2026-12-10T00:00:00+99:99'"),
             row("d3", "dek", "active", "NULL, NULL", "NULL", hex)
                 .replace("'2026-12-10T00:00:00Z'", "'yesterday'"),
         ] {
@@ -341,6 +371,30 @@ fn a_sealed_row_needs_the_known_form_and_a_held_key() {
         format!(r#"{{"at":"2026-12-10T00:00:00Z","dek":"{dek}","id":"r1","sealed":{form}}}"#)
     };
     let v1 = r#""attenuo-sealed-record-v1""#;
+    let gate = || -> i64 {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'min_reader_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // Neither chain takes a sealed row before `min_reader_version` is raised to 3, the format
+    // of sealed records, even under a key row of its tenant.
+    assert_eq!(gate(), 1);
+    for (table, tenant) in [("audit", "default"), ("tenant_audit", "acme")] {
+        key(tenant, "d1", "dek");
+        let err = insert(table, tenant, &sealed(v1, "d1")).unwrap_err();
+        assert!(
+            err.contains("a sealed record needs min_reader_version 3"),
+            "{table}: {err}"
+        );
+    }
+    conn.execute_batch(
+        "DELETE FROM encryption_keys;
+         UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version';",
+    )
+    .unwrap();
     for (table, tenant) in [("audit", "default"), ("tenant_audit", "acme")] {
         for form in [
             "null",
@@ -353,6 +407,14 @@ fn a_sealed_row_needs_the_known_form_and_a_held_key() {
             assert!(
                 err.contains("sealed in a form this schema does not know"),
                 "{table} {form}: {err}"
+            );
+        }
+        for dek in ["7", "true"] {
+            let json = sealed(v1, "d1").replace(r#""dek":"d1""#, &format!(r#""dek":{dek}"#));
+            let err = insert(table, tenant, &json).unwrap_err();
+            assert!(
+                err.contains("sealed in a form this schema does not know"),
+                "{table} {dek}: {err}"
             );
         }
         let unheld = "sealed under a key the store does not hold";
