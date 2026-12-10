@@ -68,7 +68,7 @@ The review rated SR-331 low to medium; it is counted as Medium here.
 ### SR-331: a sealed row on a store without keys (Medium, fixed)
 
 - **What it was.** The chain checks hashed any record with a `sealed` member as v3 and took it. Nothing tied the row to encryption being on, so the runtime role could append a sealed envelope with a valid v3 hash to a store that never turned encryption on, and code that reads a clear store would meet it.
-- **Fix.** `audit_chain_check`, `tenant_audit_chain_check` and `audit_pending_check` refuse a sealed record unless `encryption_keys` holds a row of the record's tenant (`default` for the default chain), of purpose `dek`, whose `dek_id` is the envelope's `dek` member (the DEK id of ADR-0040 section 2 and of `seal.rs`). The row may be in any state. The lookup is made at insert only: a row written before a shred stays valid after the shred deletes its key rows, and a verify never looks at the key table. The ADR gates readers on `min_reader_version`, which a writer outside attenuo can ignore, so the key row is what ties the row to encryption here. The row still says nothing about whether the key opens the envelope: the signer checks that (ADR-0040 section 3).
+- **Fix.** `audit_chain_check`, `tenant_audit_chain_check` and `audit_pending_check` refuse a sealed record unless `encryption_keys` holds a row of the record's tenant (`default` for the default chain), of purpose `dek`, whose `dek_id` is the envelope's `dek` member (the DEK id of ADR-0040 section 2 and of `seal.rs`). The row may be in any state. On Postgres the lookup reads under the writer's row-level security: the store writes the default chain in the default tenant's scope, and a writer in another tenant's scope sees no key row of `default`, so its sealed row is refused (it fails closed); in the platform scope every row is read and only a row of the right tenant counts. The lookup is made at insert only: a row written before a shred stays valid after the shred deletes its key rows, and a verify never looks at the key table. The ADR gates readers on `min_reader_version`, which a writer outside attenuo can ignore, so the key row is what ties the row to encryption here. The row still says nothing about whether the key opens the envelope: the signer checks that (ADR-0040 section 3).
 - **Tests.** `both_chain_checks_hash_a_sealed_record_as_the_vectors` (Postgres: before the key row, with only an index key of its tenant, and with a `dek` row of another tenant, the row is refused; with its own key row it is taken), `a_pending_record_is_checked_in_its_envelope` (Postgres, the same for a pending record) and `a_sealed_row_needs_the_known_form_and_a_held_key` (SQLite).
 
 ### SR-332: a record id is unique only among retained rows (Low, accepted for this step)
@@ -86,7 +86,7 @@ The review rated SR-331 low to medium; it is counted as Medium here.
 - Every `CHECK` of `encryption_keys` (commitment, purpose, state, key id, tenant, wrapped length, the claim of a spare, `retired_at` with the state, and the new forms of SR-329) has a Postgres case: `every_check_of_a_key_row_holds`.
 - The shred's refusal of a name that is not a tenant name (upper case, empty, a space) and of NULL: `key_rows_are_deleted_only_through_the_shred`.
 - `migration_20_from` in `tests/postgres/chain_ceilings.rs` ran every migration, so its "no rewrite" check covered 21 as well as 20. A test helper now migrates up to a given version (`migrate_to_for_tests`), and the test stops at 20 before it checks the file nodes, then migrates the rest.
-- The two golden files re-recorded for schema 21 were shown to change only where expected: with the old record ids, the record id indexes left not unique and `blind_key_wrapped` left out of the rows digest, the runs give the values recorded before, byte for byte.
+- The two golden files re-recorded for schema 21 were shown to change only where expected: main's golden test files (the old record ids and the old recorded values) pass on this branch once the record id indexes are left not unique and `blind_key_wrapped` is left out of the edge test's rows digest, a change made for the check only and not kept.
 
 ### SR-335: docs that said more than was built (Info, fixed)
 
@@ -98,6 +98,40 @@ Each new check was broken in the smallest way and the named tests run; the chang
 
 | Rule broken | Test that failed |
 |---|---|
+| A forget marker may take any higher value (SR-328, Postgres) | `the_sealing_time_and_the_forget_marker_are_kept` (Postgres) |
+| A new forget marker may start at any value (Postgres) | `the_sealing_time_and_the_forget_marker_are_kept` (Postgres) |
+| The forget guard not run on insert (Postgres) | `the_sealing_time_and_the_forget_marker_are_kept` (Postgres) |
+| A forget marker may take any higher value (SQLite) | `the_sealing_time_and_the_forget_marker_are_kept` (SQLite) |
+| A new forget marker may start at any value (SQLite) | `the_sealing_time_and_the_forget_marker_are_kept` (SQLite) |
+| `created_at` of any form (SR-329, Postgres) | `every_check_of_a_key_row_holds` |
+| `retired_at` of any form (Postgres) | `every_check_of_a_key_row_holds` |
+| `claimed_by` of any form (Postgres) | `every_check_of_a_key_row_holds` |
+| `values_sealed_at` of any form (Postgres) | `the_sealing_time_and_the_forget_marker_are_kept` (Postgres) |
+| `claimed_by` without its `/` (SQLite) | first run: none, survived; after a case of a claim with `-` in place of `/` was added: `a_key_row_holds_what_the_store_writes` |
+| `created_at` of any form (SQLite) | `a_key_row_holds_what_the_store_writes` |
+| `values_sealed_at` of any form (SQLite) | `the_sealing_time_and_the_forget_marker_are_kept` (SQLite) |
+| No commitment check (SR-334) | `every_check_of_a_key_row_holds` |
+| No purpose check | `every_check_of_a_key_row_holds` |
+| No state check | `every_check_of_a_key_row_holds` |
+| No key id check | `every_check_of_a_key_row_holds` |
+| No tenant check on a key row | `every_check_of_a_key_row_holds` |
+| No wrapped length check | `every_check_of_a_key_row_holds` |
+| A spare with no claim | `every_check_of_a_key_row_holds` |
+| `retired_at` apart from the state | `every_check_of_a_key_row_holds` |
+| The shred takes any tenant name | `key_rows_are_deleted_only_through_the_shred` |
+| The default chain takes a sealed row with no key row (SR-331) | `both_chain_checks_hash_a_sealed_record_as_the_vectors` |
+| A tenant's chain takes a sealed row with no key row | `both_chain_checks_hash_a_sealed_record_as_the_vectors` |
+| A tenant's chain takes an index key for the DEK | `both_chain_checks_hash_a_sealed_record_as_the_vectors` |
+| The default chain takes a key row of any tenant | first run: none, survived (in the default tenant's scope the runtime role sees no other tenant's row); after a case in the platform scope was added: `both_chain_checks_hash_a_sealed_record_as_the_vectors` |
+| The pending check takes a sealed record with no key row | `a_pending_record_is_checked_in_its_envelope` |
+| SQLite takes any sealed form (SR-333) | `a_sealed_row_needs_the_known_form_and_a_held_key` |
+| SQLite takes a sealed member that is not a string (`tenant_audit`) | none: equivalent. Only the string `attenuo-sealed-record-v1` extracts as that text, so the second half of the check refuses every other value on its own |
+| SQLite takes a sealed row with no key row (`audit`) | `a_sealed_row_needs_the_known_form_and_a_held_key` |
+| SQLite takes another tenant's key row (`tenant_audit`) | `a_sealed_row_needs_the_known_form_and_a_held_key` |
+| SQLite takes an index key for the DEK (`audit`) | `a_sealed_row_needs_the_known_form_and_a_held_key` |
+| `migrate_to_for_tests` runs every migration (SR-334) | `migration_20_gives_key_ceilings_a_chain_and_rewrites_no_table` |
+
+Of the 32, 31 fail a named test (two only after a case was added) and one is equivalent.
 
 ## Not covered
 
