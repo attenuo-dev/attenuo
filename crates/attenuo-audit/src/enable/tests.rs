@@ -79,6 +79,7 @@ impl World {
             platform_rows: true,
             platform_first: Some(self.p1.clone()),
             platform_record: Some(self.p1.clone()),
+            default_at_head: Some("ab".repeat(32)),
             ..self.marked()
         }
     }
@@ -315,6 +316,89 @@ fn records_not_where_the_marker_says_are_refused() {
             ..w.after_platform()
         });
     }
+}
+
+/// A first record names a head the default chain holds: the row at that seq has that hash,
+/// or the row was pruned; a head of 0 is the genesis hash.
+#[test]
+fn the_platform_record_names_a_head_the_default_chain_holds() {
+    let w = World::new();
+    let mismatch = |facts: TenancyFacts| {
+        assert_eq!(code(judge(&facts).unwrap_err()), TENANCY_RECORDS_MISMATCH);
+    };
+    // Another hash at that seq, or no row there and nothing pruned.
+    mismatch(TenancyFacts {
+        default_at_head: Some("cd".repeat(32)),
+        ..w.after_platform()
+    });
+    mismatch(TenancyFacts {
+        default_at_head: None,
+        ..w.after_platform()
+    });
+    mismatch(TenancyFacts {
+        default_at_head: None,
+        default_anchor: Some(2),
+        ..w.after_platform()
+    });
+    // The row pruned: past checking.
+    assert!(matches!(
+        judge(&TenancyFacts {
+            default_at_head: None,
+            default_anchor: Some(3),
+            ..w.after_platform()
+        })
+        .unwrap(),
+        TenancyState::Pending(_)
+    ));
+    // A head of 0 names the genesis hash, and nothing else.
+    let at_genesis = |hash: &str| {
+        let mut p1 = w.p1.clone();
+        let info = p1.record.tenancy.as_mut().unwrap();
+        info.default_head_seq = Some(0);
+        info.default_head_hash = Some(hash.to_owned());
+        TenancyFacts {
+            platform_first: Some(p1.clone()),
+            platform_record: Some(p1),
+            default_at_head: None,
+            ..w.after_platform()
+        }
+    };
+    assert!(judge(&at_genesis(crate::log::GENESIS_HASH)).is_ok());
+    mismatch(at_genesis(&"ab".repeat(32)));
+}
+
+/// Both records are in the form the server writes, with the marker's subject.
+#[test]
+fn the_records_carry_the_markers_subject_and_form() {
+    let w = World::new();
+    let mismatch = |facts: TenancyFacts| {
+        assert_eq!(code(judge(&facts).unwrap_err()), TENANCY_RECORDS_MISMATCH);
+    };
+    let changes: [fn(&mut DecisionRecord); 4] = [
+        |r| r.originating_subject = "urn:attenuo:cli:someone-else".into(),
+        |r| r.reason = "other".into(),
+        |r| r.decision = Decision::Deny,
+        |r| r.arguments_digest = "ef".repeat(32),
+    ];
+    for change in changes {
+        let mut p1 = w.p1.clone();
+        change(&mut p1.record);
+        mismatch(TenancyFacts {
+            platform_first: Some(p1.clone()),
+            platform_record: Some(p1),
+            ..w.after_platform()
+        });
+        let mut e = w.e.clone();
+        change(&mut e.record);
+        mismatch(TenancyFacts {
+            default_record: Some(e),
+            ..w.after_platform()
+        });
+    }
+    assert!(matches!(
+        judge(&w.enabled()).unwrap(),
+        TenancyState::Enabled(_)
+    ));
 }
 
 #[test]

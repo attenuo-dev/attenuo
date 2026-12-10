@@ -393,6 +393,17 @@ impl KeySource {
     ) -> Result<Option<IssuerKeys>, KeyLoadError> {
         let platform = TenantId::platform();
         if let Some(dir) = self.dir_of(&platform) {
+            match std::fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                _ => check_platform_dir(&dir).map_err(|e| {
+                    let e = KeyFileError::Unreadable {
+                        path: dir.clone(),
+                        why: e.to_string(),
+                    };
+                    let shown = self.scrub(&e.to_string());
+                    KeyLoadError::File(e, shown)
+                })?,
+            }
             if !dir.join(SIGNING_FILE).exists() {
                 return Ok(None);
             }
@@ -433,7 +444,14 @@ impl KeySource {
             let shown = self.scrub(&e.to_string());
             KeyLoadError::File(e, shown)
         };
-        make_private_dir(&dir).map_err(|e| file_error(&dir, e))?;
+        make_platform_dir(&dir).map_err(|e| {
+            let e = KeyFileError::Unreadable {
+                path: dir.clone(),
+                why: e.to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        })?;
         let signing = dir.join(SIGNING_FILE);
         if !signing.exists() {
             let issuer = Issuer::generate(config.clone());
@@ -485,6 +503,121 @@ fn write_key_file(path: &Path, pem: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// The platform key's directory `dir`, made with its missing parents (each with mode 0700)
+/// when it is not there, and checked ([`check_platform_dir`]). Each directory made is synced
+/// into its parent, so the directory that will hold the only copy of the key survives a power
+/// loss once the key is written into it and the first record that names the key is durable.
+fn make_platform_dir(dir: &Path) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        match std::fs::symlink_metadata(d) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(d.to_path_buf());
+                at = d.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !missing.is_empty() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir)?;
+        // From the top down: each new directory's entry in its parent.
+        for made in missing.iter().rev() {
+            if let Some(parent) = made.parent() {
+                sync_dir(parent)?;
+            }
+        }
+    }
+    check_platform_dir(dir)
+}
+
+/// Sync the directory `dir`, so the entries made in it are durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    synced::push(dir);
+    Ok(())
+}
+
+/// Tests: the directories synced by this thread.
+#[cfg(test)]
+pub(crate) mod synced {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn push(dir: &Path) {
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
+/// Refuse a platform key directory that is a symbolic link or not a directory, that this
+/// process's user does not own, or that its group or others may use in any way: the key in it
+/// signs the platform chain.
+fn check_platform_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    #[cfg(unix)]
+    let refusal = {
+        use std::os::unix::fs::MetadataExt as _;
+        private_dir_refusal(
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+            meta.uid(),
+            meta.mode(),
+            rustix::process::geteuid().as_raw(),
+        )
+    };
+    #[cfg(not(unix))]
+    let refusal = (!meta.is_dir() || meta.file_type().is_symlink())
+        .then_some("is not a directory of its own");
+    match refusal {
+        None => Ok(()),
+        Some(why) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        )),
+    }
+}
+
+/// Why a platform key directory with these properties is refused, if it is.
+#[cfg(unix)]
+pub(crate) fn private_dir_refusal(
+    symlink: bool,
+    is_dir: bool,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+) -> Option<&'static str> {
+    if symlink {
+        Some("is a symbolic link")
+    } else if !is_dir {
+        Some("is not a directory")
+    } else if uid != euid {
+        Some("is not owned by the server's user")
+    } else if mode & 0o077 != 0 {
+        Some("is open to its group or others (it must be mode 0700)")
+    } else {
+        None
+    }
 }
 
 /// `dir` and its missing parents, the last with mode 0700.

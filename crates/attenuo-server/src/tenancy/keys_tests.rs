@@ -2132,3 +2132,113 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppStat
     }
     AppState::from_config_accepting_tenancy_for_tests(&config)
 }
+
+/// The platform key's directory is made with its missing parents, each mode 0700, and each
+/// new directory's entry is synced into its parent; a directory already there is not made or
+/// synced again.
+#[cfg(unix)]
+#[test]
+fn the_platform_key_directory_is_made_private_and_synced() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let dir = root.join("a/b/platform");
+    let _ = synced::take();
+    make_platform_dir(&dir).unwrap();
+    assert_eq!(
+        synced::take(),
+        [root.clone(), root.join("a"), root.join("a/b")],
+        "each new directory is synced into its parent, from the top down"
+    );
+    for d in [root.join("a"), root.join("a/b"), dir.clone()] {
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", d.display());
+    }
+    make_platform_dir(&dir).unwrap();
+    assert!(synced::take().is_empty(), "nothing made, nothing synced");
+}
+
+/// A platform key directory is refused when it is a symbolic link, not a directory, owned by
+/// another user, or open to its group or others in any way.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_that_is_not_private_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(private_dir_refusal(false, true, me, 0o40700, me), None);
+    assert_eq!(
+        private_dir_refusal(true, false, me, 0o120777, me),
+        Some("is a symbolic link")
+    );
+    assert_eq!(
+        private_dir_refusal(false, false, me, 0o100600, me),
+        Some("is not a directory")
+    );
+    assert_eq!(
+        private_dir_refusal(false, true, me.wrapping_add(1), 0o40700, me),
+        Some("is not owned by the server's user")
+    );
+    for open in [
+        0o40710, 0o40701, 0o40740, 0o40704, 0o40720, 0o40702, 0o40755,
+    ] {
+        assert!(
+            private_dir_refusal(false, true, me, open, me).is_some(),
+            "{open:o}"
+        );
+    }
+    // The same on the file system.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let private = root.join("private");
+    make_platform_dir(&private).unwrap();
+    check_platform_dir(&private).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&private, &link).unwrap();
+    let refused = |d: &std::path::Path| check_platform_dir(d).unwrap_err().to_string();
+    assert_eq!(refused(&link), "is a symbolic link");
+    assert!(make_platform_dir(&link).is_err(), "a link is not followed");
+    let file = root.join("file");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(refused(&file), "is not a directory");
+    let open = root.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(refused(&open).contains("mode 0700"));
+    // Another owner, where this process may give a directory away.
+    if me == 0 {
+        let theirs = root.join("theirs");
+        make_platform_dir(&theirs).unwrap();
+        std::os::unix::fs::chown(&theirs, Some(1), None).unwrap();
+        assert_eq!(refused(&theirs), "is not owned by the server's user");
+    }
+}
+
+/// A key file is never written over: a key there when the step writes (made meanwhile by
+/// another process) is kept, the write answers `AlreadyExists`, and no temporary file is left.
+#[test]
+fn a_key_file_made_meanwhile_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("platform");
+    make_platform_dir(&dir).unwrap();
+    let path = dir.join(SIGNING_FILE);
+    let first = Issuer::generate(platform_issuer_config()).private_key_pem();
+    write_key_file(&path, &first).unwrap();
+    let second = Issuer::generate(platform_issuer_config()).private_key_pem();
+    let e = write_key_file(&path, &second).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no temporary file"
+    );
+}
+
+fn platform_issuer_config() -> IssuerConfig {
+    IssuerConfig {
+        issuer: PUBLIC_URL.into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    }
+}

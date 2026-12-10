@@ -130,6 +130,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
             }
         }));
     install_reconnect_hold(state);
+    install_platform_key_load(state);
 }
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
@@ -157,6 +158,30 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
                     .blocking(move |s| crate::tenancy::hold_tenants(s, held))
                     .await;
             });
+        }));
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = state;
+}
+
+/// With tenancy on, have the full rollback check install the platform chain's key when it
+/// finds none, before it judges that chain (`FullCheck::load_platform_key_with`), at a
+/// takeover and at a reconnect alike: a node that started while the store was pending holds
+/// no platform key, and another node may have made it since. The key is held to the rules of
+/// a start (`crate::tenancy::platform::load_missing_key`); the check still judges the chain
+/// under it, and fails when it cannot be installed.
+fn install_platform_key_load(state: &Arc<AppState>) {
+    #[cfg(feature = "postgres")]
+    {
+        let (Some(_), Some(check)) = (state.store_rules(), state.leadership.full_check()) else {
+            return;
+        };
+        let weak = Arc::downgrade(state);
+        check.load_platform_key_with(Box::new(move || {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            crate::tenancy::platform::load_missing_key(&state)
         }));
     }
     #[cfg(not(feature = "postgres"))]

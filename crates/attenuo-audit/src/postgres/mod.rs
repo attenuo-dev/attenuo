@@ -176,6 +176,8 @@ pub use cluster::{
 pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 pub use digest::TableDigest;
 pub use enable::enable_tenancy;
+#[cfg(any(test, feature = "testing"))]
+pub use enable::migrate_lock_id_for_tests;
 pub use import::{
     import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
     DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,

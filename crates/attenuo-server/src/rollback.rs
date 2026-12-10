@@ -215,6 +215,9 @@ pub struct FullCheck {
     /// Whether the platform chain is judged at every run, listed or not
     /// ([`FullCheck::judging_platform`]).
     platform: bool,
+    /// What installs the platform chain's key when the node holds none
+    /// ([`FullCheck::load_platform_key_with`]).
+    platform_key: std::sync::OnceLock<PlatformKeyLoad>,
 }
 
 /// What holds the tenants a reconnect's run of the check held: it starts taking their keys and
@@ -222,6 +225,12 @@ pub struct FullCheck {
 /// on a task of its own, so the lease's thread that runs the check never waits on a lock of the
 /// server. The run that starts it fails; a later run passes once the keys are gone.
 pub type ReconnectHold = Box<dyn Fn(std::collections::BTreeMap<TenantId, String>) + Send + Sync>;
+
+/// What puts the platform chain's key on the store when the node holds none yet: the key a
+/// node started without (the store was pending, its key not made yet), read, checked and
+/// installed before the platform chain is judged (`crate::tenancy::platform::load_missing_key`).
+/// The error is why it could not be, and the run fails with it.
+pub type PlatformKeyLoad = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
 pub type RegisteredNow = Arc<dyn Fn() -> Vec<TenantId> + Send + Sync>;
@@ -267,6 +276,7 @@ impl FullCheck {
             held: Mutex::new(std::collections::BTreeMap::new()),
             holds: false,
             platform: false,
+            platform_key: std::sync::OnceLock::new(),
         }
     }
 
@@ -279,6 +289,16 @@ impl FullCheck {
     pub fn judging_platform(mut self, on: bool) -> Self {
         self.platform = on;
         self
+    }
+
+    /// From now on, a run that finds no key on the platform chain first calls `load`, which
+    /// reads, checks and installs it, and judges the chain under what is then installed: a
+    /// node that started while the store was pending holds no platform key, and another node
+    /// may have made it and started the chain since. Set once, by a server with tenancy on; a
+    /// second call changes nothing. Without it, or when `load` fails, a platform chain the
+    /// database holds and the node has no key for fails the run, as before.
+    pub fn load_platform_key_with(&self, load: PlatformKeyLoad) {
+        let _ = self.platform_key.set(load);
     }
 
     /// The same check, holding a tenant whose chain it cannot judge under its keys when `on`,
@@ -394,8 +414,14 @@ impl FullCheck {
                 continue;
             }
             let chain = ChainRef::of(&t);
-            let keys = self.keys_for(&chain);
+            let mut keys = self.keys_for(&chain);
             if t.is_platform() {
+                if keys.is_empty() {
+                    if let Some(load) = self.platform_key.get() {
+                        load().map_err(|why| named(&t, RollbackVerdict::Unavailable(why)))?;
+                        keys = self.keys_for(&chain);
+                    }
+                }
                 self.judge_platform(&chain, &keys, in_database)
                     .map_err(|v| named(&t, v))?;
                 continue;

@@ -133,6 +133,23 @@ impl Fixture {
         (state, head, p, d)
     }
 
+    /// The platform key's directory, made as the server makes it (mode 0700).
+    fn private_key_dir(&self) {
+        let dir = self.key_file().parent().unwrap().to_path_buf();
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir).unwrap();
+    }
+
+    /// A new key of this fixture's issuer settings, as PEM text.
+    fn new_key_pem(&self) -> zeroize::Zeroizing<String> {
+        let key =
+            attenuo_token::Issuer::generate(crate::state::issuer_config(&self.config).unwrap());
+        zeroize::Zeroizing::new(key.private_key_pem())
+    }
+
     fn kid_on_disk(&self) -> String {
         let pem = std::fs::read_to_string(self.key_file()).unwrap();
         attenuo_token::Issuer::from_pem(crate::state::issuer_config(&self.config).unwrap(), &pem)
@@ -316,7 +333,7 @@ fn another_platform_key_refuses_the_start() {
 #[test]
 fn the_default_tenants_key_is_not_the_platform_key() {
     let (f, _) = Fixture::new().pending();
-    std::fs::create_dir_all(f.key_file().parent().unwrap()).unwrap();
+    f.private_key_dir();
     std::fs::copy(f.root.join("issuer.pem"), f.key_file()).unwrap();
     refused_with(f.start(), PLATFORM_KEY_SHARED);
     assert_eq!(f.written(), ("pending", None, 0, 0));
@@ -497,4 +514,184 @@ fn a_tenant_cannot_sign_with_the_platform_key_at_a_start() {
             .chain_signer_kid(&TenantId::platform()),
         Some(f.kid_on_disk())
     );
+}
+
+/// The platform key rotated between the two records (the key the first record names moved to
+/// `previous/`, a new signing key in its place): the next start finishes the step, and the
+/// default chain's record names the key the first record names.
+#[test]
+fn a_key_rotated_between_the_records_finishes_the_step() {
+    let (f, place) = Fixture::new().pending();
+    hooks::set(
+        &place,
+        Box::new(|p, _| {
+            if p == EnablePoint::AfterPlatform {
+                Err(AuditError::Storage("stopped here".into()))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+    refused_with(f.start(), "stopped here");
+    let first = f.kid_on_disk();
+    let previous = f.key_file().parent().unwrap().join("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(f.key_file(), previous.join("1.pem")).unwrap();
+    std::fs::write(f.key_file(), f.new_key_pem().as_bytes()).unwrap();
+    let second = f.kid_on_disk();
+    assert_ne!(first, second);
+    let state = f.start().unwrap();
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&TenantId::platform()),
+        Some(second)
+    );
+    drop(state);
+    assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
+    let log = f.store();
+    let TenancyState::Enabled(p) = log.tenancy_state().unwrap() else {
+        panic!("not enabled");
+    };
+    assert_eq!(p.platform_kid(), Some(first.as_str()));
+    let e =
+        attenuo_audit::AuditLog::entry_by_record_id(&log, &p.marker.default_record_id.to_string())
+            .unwrap()
+            .unwrap();
+    assert_eq!(e.record.tenancy.unwrap().platform_kid, first);
+}
+
+/// A key found where the step makes it (made meanwhile, or put there) is held to rule 7 like
+/// a key read: the default tenant's key there is refused.
+#[test]
+fn a_key_found_where_the_step_makes_it_is_checked() {
+    let (f, _) = Fixture::new().pending();
+    let state = f.start().unwrap();
+    let tenancy = state.tenancy().unwrap();
+    let (g, _) = Fixture::new().pending();
+    let pending = g.store().tenancy_state().unwrap();
+    assert!(matches!(pending, TenancyState::Pending(_)));
+    std::fs::copy(f.root.join("issuer.pem"), f.key_file()).unwrap();
+    let default_kid = f.kid_on_disk();
+    let e = make_checked(
+        &pending,
+        tenancy.key_source(),
+        tenancy.platform(),
+        &state.metrics,
+        &[default_kid].into(),
+    )
+    .err()
+    .expect("refused");
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
+    // And a key the first record does not name.
+    let enabled = state.unscoped_audit().tenancy_state().unwrap();
+    std::fs::write(f.key_file(), f.new_key_pem().as_bytes()).unwrap();
+    let e = make_checked(
+        &enabled,
+        tenancy.key_source(),
+        tenancy.platform(),
+        &state.metrics,
+        &BTreeSet::new(),
+    )
+    .err()
+    .expect("refused");
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_MISMATCH), "{e:#}");
+}
+
+/// Once the platform chain's first record is not kept (a prune past it), no key can be told
+/// to be the one the chain was started with: refused.
+#[test]
+fn a_platform_chain_without_its_first_record_refuses_every_key() {
+    let (f, _) = Fixture::new().pending();
+    let state = f.start().unwrap();
+    let tenancy = state.tenancy().unwrap();
+    let read = || read_key(tenancy.key_source(), tenancy.platform(), &state.metrics);
+    let TenancyState::Enabled(mut p) = state.unscoped_audit().tenancy_state().unwrap() else {
+        panic!("not enabled");
+    };
+    assert!(check_key(&TenancyState::Enabled(p.clone()), read(), &BTreeSet::new()).is_ok());
+    p.platform_record = None;
+    let Err(e) = check_key(&TenancyState::Enabled(p), read(), &BTreeSet::new()) else {
+        panic!("a key was taken for a chain whose first record is gone");
+    };
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_MISMATCH), "{e:#}");
+}
+
+/// A key already there on a store whose platform chain is empty is taken up, with a log line
+/// that names its kid.
+#[test]
+fn a_key_taken_up_is_logged_with_its_kid() {
+    use std::io::Write as _;
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (f, _) = Fixture::new().pending();
+    f.private_key_dir();
+    std::fs::write(f.key_file(), f.new_key_pem().as_bytes()).unwrap();
+    let kid = f.kid_on_disk();
+    let pending = f.store().tenancy_state().unwrap();
+    let metrics = crate::metrics::Metrics::new();
+    let source = crate::tenancy::keys::KeySource::Directory(f.root.join("keys"));
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let key = tracing::subscriber::with_default(subscriber, || {
+        check_key(
+            &pending,
+            read_key(&source, &f.config, &metrics),
+            &BTreeSet::new(),
+        )
+    })
+    .unwrap();
+    assert!(matches!(key, PlatformKey::Use(_)));
+    let mut out = lines.0.lock().unwrap().clone();
+    out.flush().unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("taken up") && text.contains(&kid), "{text}");
+    assert!(!text.contains("PRIVATE"), "{text}");
+}
+
+/// A platform key directory that is a symbolic link, or open to its group or others, refuses
+/// the start; no key is made through it and the path is not shown.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_not_private_refuses_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, _) = Fixture::new().pending();
+    let elsewhere = f.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.key_file().parent().unwrap()).unwrap();
+    let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
+    assert!(e.contains("symbolic link"), "{e}");
+    assert!(!e.contains(&f.root.display().to_string()), "{e}");
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "nothing made there"
+    );
+    assert_eq!(f.written(), ("pending", None, 0, 0));
+
+    let (f, _) = Fixture::new().pending();
+    f.private_key_dir();
+    let dir = f.key_file().parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
+    assert!(e.contains("mode 0700"), "{e}");
+    assert!(!f.key_file().exists());
+    // Made private again, the start goes on.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(f.start().unwrap());
+    assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
 }

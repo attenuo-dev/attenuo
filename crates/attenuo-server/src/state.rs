@@ -2653,6 +2653,7 @@ fn finish_enable_at_start(
         key,
         &t.tenancy,
         &t.metrics,
+        &t.default_kids,
         OffsetDateTime::now_utc(),
     )
 }

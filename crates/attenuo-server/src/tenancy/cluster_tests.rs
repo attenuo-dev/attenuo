@@ -2384,3 +2384,68 @@ async fn a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres
     stop.send(()).unwrap();
     server.await.unwrap();
 }
+
+/// A standby started while the store is pending holds no platform key: the leader makes the
+/// key in the shared keys directory and starts the platform chain after the standby started.
+/// The standby's takeover, or its reconnect before that, reads the key, holds it to the rules,
+/// installs it, judges the platform chain under it, and the standby leads with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_started_before_the_enable_finished_takes_over() {
+    for reconnect in [false, true] {
+        let Some(db) = Db::new("a_standby_started_before_the_enable_finished_takes_over").await
+        else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        let a = db.start("a", &url).await.expect("a starts");
+        let b = db.start("b", &url).await.expect("b starts");
+        b.state().leadership.pause_ticks(true);
+        let platform = attenuo_core::TenantId::platform();
+        assert_eq!(tenancy_of(&b), "pending");
+        assert_eq!(b.state().unscoped_audit().chain_signer_kid(&platform), None);
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        assert_eq!(tenancy_of(&a), "enabled");
+        let kid = a
+            .state()
+            .unscoped_audit()
+            .chain_signer_kid(&platform)
+            .expect("a signs the platform chain");
+        assert_eq!(b.tick().await, Role::Standby);
+        if reconnect {
+            let state = Arc::clone(b.state());
+            tokio::task::spawn_blocking(move || {
+                state
+                    .leadership
+                    .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+            })
+            .await
+            .unwrap()
+            .expect("b's lease runs");
+            assert_eq!(
+                b.try_tick().await,
+                Ok(Role::Standby),
+                "reconnect {reconnect}"
+            );
+            assert_eq!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(kid.clone()),
+                "the reconnect installed the key"
+            );
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert!(
+            b.eventually_serving().await.is_some(),
+            "reconnect {reconnect}: a standby started while the store was pending did not lead"
+        );
+        assert!(b.state().leadership.rollback_detected().is_none());
+        assert_eq!(
+            b.state().unscoped_audit().chain_signer_kid(&platform),
+            Some(kid),
+            "reconnect {reconnect}"
+        );
+        assert_eq!(tenancy_of(&b), "enabled");
+    }
+}

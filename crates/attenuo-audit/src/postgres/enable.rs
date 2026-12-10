@@ -117,6 +117,19 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
             (first_with_id(&p_rows, &p)?, first_with_id(&d_rows, &d)?)
         }
     };
+    let head_seq = platform_record
+        .as_ref()
+        .and_then(|e| e.record.tenancy.as_ref())
+        .and_then(|t| t.default_head_seq)
+        .filter(|s| *s > 0)
+        .and_then(|s| i64::try_from(s).ok());
+    let default_at_head = match head_seq {
+        Some(seq) => tx
+            .query_opt("SELECT entry_hash FROM audit WHERE seq = $1", &[&seq])?
+            .map(|r| get::<String>(&r, 0))
+            .transpose()?,
+        None => None,
+    };
     Ok(TenancyFacts {
         marker,
         tenant_chains,
@@ -126,6 +139,7 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
         platform_record,
         default_record,
         default_anchor,
+        default_at_head,
     })
 }
 
@@ -147,7 +161,8 @@ fn seq_of(v: Option<i64>) -> Option<u64> {
 /// Write the marker and raise `min_reader_version` to 2, in `tx`: refused, with nothing
 /// written, when a marker or a tenant chain is there. The guard refuses both writes to a role
 /// that is not a member of the schema's owner.
-fn mark_in(tx: &mut Tx<'_>, marker: &TenancyMarker) -> Result<(), AuditError> {
+/// The marker's `reader_before` is set from the schema's `min_reader_version` here.
+fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError> {
     let marked: bool = get(
         &tx.query_one(
             "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE key = 'tenancy')",
@@ -174,6 +189,21 @@ fn mark_in(tx: &mut Tx<'_>, marker: &TenancyMarker) -> Result<(), AuditError> {
             detail: "the store holds a tenant chain".into(),
         });
     }
+    marker.reader_before = tx
+        .query_opt(
+            "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+            &[],
+        )?
+        .map(|r| get::<String>(&r, 0))
+        .transpose()?
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| {
+            AuditError::Storage(
+                "audit_meta min_reader_version is missing or unreadable: the schema was \
+                 changed outside attenuo"
+                    .into(),
+            )
+        })?;
     let text = marker.to_text();
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES ('tenancy', $1)",
@@ -200,7 +230,7 @@ impl AuditTenancy for PostgresAudit {
 
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<(), AuditError> {
         self.inner.store.platform_write_with(|tx| {
-            mark_in(tx, marker)?;
+            mark_in(tx, &mut marker.clone())?;
             Ok(super::End::Commit(()))
         })
     }
@@ -224,7 +254,7 @@ pub fn enable_tenancy(
     ask: &EnableCommand,
 ) -> Result<EnableReport, EnableCommandError> {
     crate::enable::check_operator(&ask.operator)?;
-    let marker = TenancyMarker::new(&ask.operator, ask.at)?;
+    let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
     let mut conn = Connector::new(config)?.connect()?;
     let budget = config.io_timeout.max(std::time::Duration::from_secs(60));
     let mode = if ask.dry_run {
@@ -239,20 +269,50 @@ pub fn enable_tenancy(
         open: false,
         epoch: None,
     };
-    let begin = format!("{mode}{}", Scope::Platform.settings_sql()?);
-    tx.batch(&begin)?;
-    tx.open = true;
-    let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
-        checks(&mut tx, &config.schema, !ask.dry_run)?;
-        if let Some(report) = checks_report(&mut tx)? {
-            return Ok(Some(report));
-        }
-        if ask.dry_run {
-            return Ok(Some(EnableReport::DryRun));
-        }
-        mark_in(&mut tx, &marker)?;
-        Ok(None)
+    // The migration's lock, held by this session before the transaction begins: the
+    // transaction's snapshot is taken after it, so a migration that held it is wholly seen.
+    let migrate = lock_id(&config.schema, "migrate", &[]);
+    let locked: bool = get(
+        &tx.query_one("SELECT pg_try_advisory_lock($1)", &[&migrate])?,
+        0,
+    )?;
+    if !locked {
+        return Err(in_use());
+    }
+    let result = (|| -> Result<EnableReport, EnableCommandError> {
+        let begin = format!("{mode}{}", Scope::Platform.settings_sql()?);
+        tx.batch(&begin)?;
+        tx.open = true;
+        let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
+            checks(&mut tx, !ask.dry_run)?;
+            if let Some(report) = checks_report(&mut tx)? {
+                return Ok(Some(report));
+            }
+            if ask.dry_run {
+                return Ok(Some(EnableReport::DryRun));
+            }
+            mark_in(&mut tx, &mut marker)?;
+            Ok(None)
+        })();
+        finish(&mut tx, out, &marker)
     })();
+    // The session's lock; a connection that cannot answer is closed, which frees it.
+    if tx.open
+        || tx
+            .query_one("SELECT pg_advisory_unlock($1)", &[&migrate])
+            .is_err()
+    {
+        tx.conn.poison();
+    }
+    result
+}
+
+/// The command's transaction ended: committed for `Ok(None)`, rolled back otherwise.
+fn finish(
+    tx: &mut Tx<'_>,
+    out: Result<Option<EnableReport>, EnableCommandError>,
+    marker: &TenancyMarker,
+) -> Result<EnableReport, EnableCommandError> {
     match out {
         Ok(None) => {
             let before = tx.conn.warnings();
@@ -268,17 +328,33 @@ pub fn enable_tenancy(
                     "the commit came with a warning that it may not be on the standby".into(),
                 ));
             }
-            Ok(EnableReport::Marked(marker))
+            Ok(EnableReport::Marked(marker.clone()))
         }
         Ok(Some(report)) => {
-            end(&mut tx);
+            end(tx);
             Ok(report)
         }
         Err(e) => {
-            end(&mut tx);
+            end(tx);
             Err(e)
         }
     }
+}
+
+/// The refusal while a node leads or another session holds the migration's lock.
+fn in_use() -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_IN_USE,
+        "a node holds the leader lease, or another session holds the migration's lock: stop \
+         every node first",
+    )
+}
+
+/// The advisory lock id the migration and this command hold, for a test that holds it.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn migrate_lock_id_for_tests(schema: &str) -> i64 {
+    lock_id(schema, "migrate", &[])
 }
 
 /// Roll the command's transaction back.
@@ -292,7 +368,7 @@ fn end(tx: &mut Tx<'_>) {
 /// The schema, the lease and the import: refused unless current, unheld and finished. With
 /// `lock`, the lease's row stays locked to the end of the transaction, so a node's takeover
 /// waits for the marker's commit and then reads the raised `min_reader_version`.
-fn checks(tx: &mut Tx<'_>, schema: &str, lock: bool) -> Result<(), EnableCommandError> {
+fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
     let not_current = |found: Option<u32>| {
         EnableCommandError::refused(
             REFUSED_SCHEMA_NOT_CURRENT,
@@ -311,13 +387,6 @@ fn checks(tx: &mut Tx<'_>, schema: &str, lock: bool) -> Result<(), EnableCommand
     } else {
         "SELECT lease_until > now() FROM cluster_lease WHERE id = 1"
     };
-    let in_use = || {
-        EnableCommandError::refused(
-            REFUSED_IN_USE,
-            "a node holds the leader lease, or another session holds the migration's lock: \
-             stop every node first",
-        )
-    };
     // A node that changed the lease since this transaction began is taking over.
     let row = match tx.query_one(lease, &[]) {
         Ok(row) => row,
@@ -325,12 +394,7 @@ fn checks(tx: &mut Tx<'_>, schema: &str, lock: bool) -> Result<(), EnableCommand
         Err(e) => return Err(e.into()),
     };
     let held: bool = get(&row, 0)?;
-    let migrate = lock_id(schema, "migrate", &[]);
-    let locked: bool = get(
-        &tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&migrate])?,
-        0,
-    )?;
-    if held || !locked {
+    if held {
         return Err(in_use());
     }
     if found != POSTGRES_SCHEMA_VERSION {

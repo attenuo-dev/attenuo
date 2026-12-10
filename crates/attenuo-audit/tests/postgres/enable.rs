@@ -235,3 +235,100 @@ fn the_runtime_role_cannot_write_the_marker() {
     assert!(log.enable_mark(&marker).is_err());
     assert_eq!(log.tenancy_state().unwrap(), TenancyState::NotEnabled);
 }
+
+/// Another session holds the migration's lock: the command refuses as `in_use`, even to
+/// report, and writes nothing; once the lock is free it marks the schema.
+#[test]
+fn the_command_refuses_while_the_migration_lock_is_held() {
+    let Some(base) = base("the_command_refuses_while_the_migration_lock_is_held") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    let id = attenuo_audit::postgres::migrate_lock_id_for_tests(&db.config.schema);
+    let refusals = db
+        .dropper
+        .with_raw_tx(|tx| {
+            let got = tx.value_text(&format!("SELECT pg_try_advisory_xact_lock({id})::text"))?;
+            assert_eq!(got, "true");
+            Ok([true, false].map(|dry_run| enable_tenancy(&db.config, &ask(dry_run))))
+        })
+        .unwrap();
+    for e in refusals {
+        assert_eq!(refused(e.unwrap_err()), "in_use");
+    }
+    assert_eq!(db.state(), before, "nothing written while the lock is held");
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked once the lock is free");
+    };
+    // The command freed its own session's lock: another session takes it.
+    let free = db
+        .dropper
+        .with_raw_tx(|tx| tx.value_text(&format!("SELECT pg_try_advisory_xact_lock({id})::text")))
+        .unwrap();
+    assert_eq!(free, "true");
+    // The marker says what `min_reader_version` was before the command raised it.
+    assert_eq!(marker.reader_before, 1);
+    let text = db
+        .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
+        .unwrap();
+    assert_eq!(TenancyMarker::parse(&text).unwrap().reader_before, 1);
+}
+
+/// On a pending schema the runtime role can append the platform chain's first record before
+/// the server does. A record that names a default head the default chain does not hold is
+/// refused by every read of the state.
+#[test]
+fn a_first_record_the_runtime_role_plants_is_checked() {
+    let Some(base) = base("a_first_record_the_runtime_role_plants_is_checked") else {
+        return;
+    };
+    if !roles_ready("a_first_record_the_runtime_role_plants_is_checked", &base) {
+        return;
+    }
+    let db = Stopped::new(&base, 3);
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &fence).unwrap();
+    let head = attenuo_audit::AuditLog::entry_at(&log, 3)
+        .unwrap()
+        .unwrap()
+        .entry_hash;
+    let forged = if head.starts_with('0') {
+        format!("1{}", &head[1..])
+    } else {
+        format!("0{}", &head[1..])
+    };
+    let info = attenuo_core::TenancyInfo {
+        step: attenuo_core::TenancyStep::PlatformStart,
+        platform_genesis: attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM),
+        platform_kid: "planted-kid".into(),
+        default_head_seq: Some(3),
+        default_head_hash: Some(forged),
+        platform_first_hash: None,
+        marker: attenuo_audit::enable::marker_digest(&marker.to_text()),
+    };
+    let record = attenuo_audit::enable::enable_record(
+        &marker,
+        marker.platform_record_id,
+        info,
+        time::OffsetDateTime::now_utc(),
+    );
+    // The runtime role may write the platform chain: the append is taken.
+    attenuo_audit::AuditChainsIn::chain_append(
+        &log,
+        &attenuo_core::TenantId::platform(),
+        record,
+        attenuo_audit::ChainOptions::default(),
+    )
+    .unwrap();
+    let Err(attenuo_audit::AuditError::Tenancy { code, .. }) = log.tenancy_state() else {
+        panic!("a planted first record was read as the server's");
+    };
+    assert_eq!(code, attenuo_audit::enable::TENANCY_RECORDS_MISMATCH);
+}

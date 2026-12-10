@@ -89,6 +89,14 @@ fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
             )?,
         ),
     };
+    let default_at_head = match head_seq_of(platform_record.as_ref()) {
+        Some(seq) => conn
+            .query_row("SELECT entry_hash FROM audit WHERE seq = ?1", [seq], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        None => None,
+    };
     Ok(TenancyFacts {
         marker,
         tenant_chains,
@@ -98,6 +106,7 @@ fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
         platform_record,
         default_record,
         default_anchor,
+        default_at_head,
     })
 }
 
@@ -107,6 +116,15 @@ fn by_id(conn: &Connection, sql: &str, id: &str) -> Result<Option<AuditEntry>, A
     let sql = sql.replacen("{}", ENTRY_COLUMNS, 1);
     let found = query_entries(conn, &sql, &[&id])?;
     Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
+}
+
+/// The default head seq `record` names, when it is past 0 and fits a row's seq.
+fn head_seq_of(record: Option<&AuditEntry>) -> Option<i64> {
+    record
+        .and_then(|e| e.record.tenancy.as_ref())
+        .and_then(|t| t.default_head_seq)
+        .filter(|s| *s > 0)
+        .and_then(|s| i64::try_from(s).ok())
 }
 
 fn seq_of(v: Option<i64>) -> Option<u64> {
@@ -124,7 +142,8 @@ fn meta(conn: &Connection, key: &str) -> Result<Option<String>, AuditError> {
 
 /// Write the marker and raise `min_reader_version` to 2, in `tx` (a `BEGIN IMMEDIATE`
 /// transaction): refused, with nothing written, when a marker or a tenant chain is there.
-fn mark_in(tx: &Connection, marker: &TenancyMarker) -> Result<(), AuditError> {
+/// The marker's `reader_before` is set from the store's `min_reader_version` here.
+fn mark_in(tx: &Connection, marker: &mut TenancyMarker) -> Result<(), AuditError> {
     if meta(tx, TENANCY_MARKER_KEY)?.is_some() {
         return Err(AuditError::Tenancy {
             code: "tenancy_marked",
@@ -142,6 +161,15 @@ fn mark_in(tx: &Connection, marker: &TenancyMarker) -> Result<(), AuditError> {
             detail: "the store holds a tenant chain".into(),
         });
     }
+    marker.reader_before = meta(tx, "min_reader_version")?
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| {
+            AuditError::Storage(
+                "audit_meta min_reader_version is missing or unreadable: the file was changed \
+                 outside attenuo"
+                    .into(),
+            )
+        })?;
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES (?1, ?2)",
         [TENANCY_MARKER_KEY, &marker.to_text()],
@@ -168,7 +196,7 @@ impl AuditTenancy for SqliteAudit {
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        mark_in(&tx, marker)?;
+        mark_in(&tx, &mut marker.clone())?;
         tx.commit()?;
         Ok(())
     }
@@ -223,7 +251,7 @@ pub fn enable_tenancy(
     if ask.dry_run {
         return Ok(EnableReport::DryRun);
     }
-    let marker = TenancyMarker::new(&ask.operator, ask.at)?;
+    let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
     let mut conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -244,7 +272,7 @@ pub fn enable_tenancy(
         return Ok(report);
     }
     not_latched(&tx)?;
-    mark_in(&tx, &marker)?;
+    mark_in(&tx, &mut marker)?;
     tx.commit().map_err(AuditError::from)?;
     Ok(EnableReport::Marked(marker))
 }
