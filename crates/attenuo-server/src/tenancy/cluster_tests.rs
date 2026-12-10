@@ -1295,6 +1295,16 @@ fn chain_signer(node: &Node, tenant: &str) -> Option<String> {
         .chain_signer_kid(&attenuo_core::TenantId::parse(tenant).unwrap())
 }
 
+/// Whether the chain of `tenant` trusts no key on `node`'s store.
+fn chain_trust_is_empty(node: &Node, tenant: &str) -> bool {
+    attenuo_audit::AuditChainsIn::chain_trust(
+        &**node.state().unscoped_audit(),
+        &attenuo_core::TenantId::parse(tenant).unwrap(),
+    )
+    .uncapped_keys()
+    .is_empty()
+}
+
 /// A real start with tenants on Postgres gives each tenant's chain its own keys before the
 /// full rollback check, and the check judges every registered tenant under them: a database
 /// that lost a tenant's whole chain (the sink holds its checkpoint, the database no row of
@@ -1738,7 +1748,9 @@ async fn a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node() {
         };
         assert!(why.contains("renews nothing"), "{why}");
         assert!(why.contains("held with no keys"), "{why}");
-        // The hold runs on a task of its own: its keys go first, then its chain's key.
+        // The hold runs on a task of its own: its keys go first, then its chain's signer,
+        // then its chain's trust. The check's next run reads the trust, so the wait is for
+        // all three: a tick between the signer and the trust would still find keys.
         let deadline = Instant::now() + Duration::from_secs(30);
         while b
             .state()
@@ -1746,6 +1758,7 @@ async fn a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node() {
             .tenant_keys("acme")
             .is_some_and(|k| k.keys().is_ok())
             || chain_signer(&b, "acme").is_some()
+            || !chain_trust_is_empty(&b, "acme")
         {
             assert!(
                 Instant::now() < deadline,
