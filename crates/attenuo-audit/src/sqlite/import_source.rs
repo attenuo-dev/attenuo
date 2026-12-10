@@ -38,8 +38,9 @@
 //!
 //! No size or count is taken from the file: rows are streamed and counted as they are read,
 //! and one value larger than [`MAX_VALUE_BYTES`] is refused: by [`Source::rows`] as it reads
-//! a row, and, before they are read whole, in `audit_meta` (the tenancy markers) and in the
-//! rows the tenancy judge reads (`audit`, `tenant_audit`), by SQLite's `length` of each value.
+//! a row, and, before they are read whole, in `audit_meta` (the tenancy markers), in the
+//! tenants of the tenant tables (read back by the checks of their names) and in the rows the
+//! tenancy judge reads (`audit`, `tenant_audit`), by SQLite's `length` of each value.
 
 use std::path::{Path, PathBuf};
 
@@ -390,31 +391,39 @@ fn refuse_duplicates(conn: &Connection) -> Result<(), ImportError> {
 /// Refuse a value of the table of `spec` larger than [`MAX_VALUE_BYTES`], measured by SQLite
 /// (`length` of its bytes) before any row of it is read whole outside [`Source::rows`].
 fn refuse_oversized(conn: &Connection, spec: &TableSpec) -> Result<(), ImportError> {
-    let tests: Vec<String> = spec
-        .columns
-        .iter()
-        .map(|(c, _)| format!("length(CAST({} AS BLOB)) > ?1", quoted(c)))
-        .collect();
-    let found: bool = conn
-        .query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
-                quoted(spec.name),
-                tests.join(" OR ")
-            ),
-            [i64::try_from(MAX_VALUE_BYTES).unwrap_or(i64::MAX)],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
-    if found {
-        return Err(refuse(
-            "bad_value",
-            format!(
-                "table {} holds a value larger than {MAX_VALUE_BYTES} bytes; this build does \
-                 not copy it",
-                spec.name
-            ),
-        ));
+    let columns: Vec<&str> = spec.columns.iter().map(|(c, _)| *c).collect();
+    refuse_oversized_in(conn, spec, &columns)
+}
+
+/// [`refuse_oversized`] for the `columns` of `spec` only: those a query reads before the
+/// table's rows are read whole.
+fn refuse_oversized_in(
+    conn: &Connection,
+    spec: &TableSpec,
+    columns: &[&str],
+) -> Result<(), ImportError> {
+    for column in columns {
+        let found: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {} WHERE length(CAST({} AS BLOB)) > ?1)",
+                    quoted(spec.name),
+                    quoted(column)
+                ),
+                [i64::try_from(MAX_VALUE_BYTES).unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if found {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "table {} holds a value larger than {MAX_VALUE_BYTES} bytes; this build \
+                     does not copy it",
+                    spec.name
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -920,6 +929,17 @@ impl Source {
             metas.push((tenant, meta));
             Ok(())
         })?;
+        // The tenants the queries below read back (a chain chain_meta does not list, a name a
+        // table may not hold) are no larger than any value the import reads.
+        for spec in [
+            &TENANT_AUDIT,
+            &TENANT_CHECKPOINTS,
+            &TENANT_ANCHORS,
+            &TENANT_EXPORT_CURSORS,
+            &TENANT_NAMES,
+        ] {
+            refuse_oversized_in(&self.conn, spec, &["tenant"])?;
+        }
         // No two rows of one key in a tenant table, which Postgres holds unique.
         refuse_duplicates(&self.conn)?;
         // Every row, checkpoint and anchor of the tenant tables is of a chain listed there, the
@@ -1188,12 +1208,13 @@ impl Source {
         // no checkpoint below it. The verify starts at the floor and the copy takes nothing
         // under it, so such a row would be neither verified nor copied, while the tenancy
         // judge reads the rows of the platform chain wherever they are.
-        let below: Option<(String, i64)> = self
+        // The seq is read as text: a file may hold a real number there, refused as any other.
+        let below: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT 'row', seq FROM tenant_audit WHERE tenant = ?1 COLLATE BINARY \
-                 AND seq <= ?2 UNION ALL SELECT 'checkpoint', seq FROM tenant_checkpoints \
-                 WHERE tenant = ?1 COLLATE BINARY AND seq < ?2 LIMIT 1",
+                "SELECT 'row', CAST(seq AS TEXT) FROM tenant_audit WHERE tenant = ?1 \
+                 COLLATE BINARY AND seq <= ?2 UNION ALL SELECT 'checkpoint', CAST(seq AS TEXT) \
+                 FROM tenant_checkpoints WHERE tenant = ?1 COLLATE BINARY AND seq < ?2 LIMIT 1",
                 rusqlite::params![tenant.as_str(), floor_i],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

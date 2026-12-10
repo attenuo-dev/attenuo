@@ -10,9 +10,10 @@ use attenuo_audit::postgres::{
     import_sqlite, lead_for_tests, ChainKeys, ImportError, ImportOptions, ImportReport, ImportStep,
 };
 use attenuo_audit::{
-    complete_enable, AuditChainsIn, AuditLog, AuditRetention, AuditSink, AuditTenancy, ChainImport,
-    ChainOptions, CheckpointTrust, EnablePoint, ExportSinkSpec, ExportStart, PostgresAudit,
-    PruneLimits, SqliteAudit, TenancyMarker, TenancyState, TENANCY_READER_VERSION,
+    complete_enable, genesis_v2, AuditChainsIn, AuditLog, AuditRetention, AuditSink, AuditTenancy,
+    ChainImport, ChainOptions, ChainRef, Checkpoint, CheckpointTrust, EnablePoint, ExportSinkSpec,
+    ExportStart, PostgresAudit, PruneLimits, SqliteAudit, TenancyMarker, TenancyState,
+    TENANCY_READER_VERSION,
 };
 use attenuo_core::TenantId;
 use attenuo_token::Issuer;
@@ -910,6 +911,19 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         "bad_value",
     );
     assert!(why.contains("keeps a row at seq 0"), "{why}");
+    // A seq that is not an integer, under the floor: refused as any other row there.
+    let why = try_file(
+        "below-floor-real.db",
+        &format!(
+            "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
+             WHERE tenant = 'acme' AND seq = 7; \
+             UPDATE x SET seq = 2.5, entry_hash = '2' || substr(entry_hash, 2); \
+             INSERT INTO tenant_audit SELECT * FROM x",
+            unconstrained("tenant_audit")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("keeps a row at seq 2.5"), "{why}");
     // A value past 16 MiB in the markers, or in a row the tenancy judge reads whole.
     let why = try_file(
         "huge-marker.db",
@@ -928,6 +942,37 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
     );
     // Refused before the judge reads it: by the table, not by the copy's read of the row.
     assert!(why.contains("tenant_audit holds a value larger"), "{why}");
+    // The same for the default chain, whose rows the judge reads whole too.
+    let why = try_file(
+        "huge-default-row.db",
+        "UPDATE audit SET reason = hex(zeroblob(8400000)) \
+         WHERE seq = (SELECT max(seq) FROM audit)",
+        "bad_value",
+    );
+    assert!(why.contains("table audit holds a value larger"), "{why}");
+    // A tenant past 16 MiB, in any tenant table, refused before the checks that read tenants
+    // back (a chain chain_meta does not list, a name a table may not hold).
+    for table in [
+        "tenant_audit",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+        "tenant_export_cursors",
+        "tenant_names",
+    ] {
+        let why = try_file(
+            &format!("huge-tenant-{table}.db"),
+            &format!(
+                "{} UPDATE {table} SET tenant = hex(zeroblob(8400000)) \
+                 WHERE rowid = (SELECT min(rowid) FROM {table})",
+                unconstrained(table)
+            ),
+            "bad_value",
+        );
+        assert!(
+            why.contains(&format!("table {table} holds a value larger")),
+            "{why}"
+        );
+    }
     // An entry of a tenant's chain after its newest checkpoint, timed days ahead: no
     // checkpoint vouches for its time.
     let ahead = changed(&path, "ahead.db", "");
@@ -1011,6 +1056,27 @@ fn a_chain_or_tenancy_record_no_signature_covers_is_refused() {
         "chain_unsigned",
     );
     assert!(why.contains("platform"), "{why}");
+    // The platform chain signed at seq 0 only: its rows pass as an unsigned tail, but its
+    // first record, the one the tenancy state rests on, is signed by nothing.
+    let genesis = Checkpoint::sign_in(
+        &k.platform.detached_signer(),
+        &ChainRef::of(&TenantId::platform()),
+        0,
+        &genesis_v2("platform"),
+        now(),
+    )
+    .unwrap();
+    let why = try_file(
+        "p1-unsigned.db",
+        &format!(
+            "DELETE FROM tenant_checkpoints WHERE tenant = 'platform'; \
+             INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('platform', 0, '{}', '{}', '{}', '{}')",
+            genesis.head_hash, genesis.at, genesis.kid, genesis.signature
+        ),
+        "tenancy_records_unsigned",
+    );
+    assert!(why.contains("platform chain's first record"), "{why}");
     let why = try_file(
         "e-unsigned.db",
         "DELETE FROM checkpoints WHERE seq = (SELECT max(seq) FROM checkpoints)",

@@ -130,10 +130,11 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",
-        "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
-        "`attenuo store import`: the check that no value of the chain tables is larger than \
-         the import reads, of any tenant, before the tenancy judge reads rows whole; it reads \
-         no row's data",
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE length(CAST({} AS BLOB)) > ?1)",
+        "`attenuo store import`: the check that no value of a column is larger than the \
+         import reads, of any tenant, before the tenancy judge reads the chain tables' rows \
+         whole and before the checks of the tenant tables read tenants back; it reads no \
+         row's data",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",

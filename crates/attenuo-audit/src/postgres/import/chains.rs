@@ -15,10 +15,17 @@
 //!
 //! **Signed.** The verify of a chain with no checkpoint passes on the hash chain alone, which
 //! anyone who writes the file can make. A chain that keeps rows and no signed checkpoint is
-//! refused (`chain_unsigned`), and so are the tenancy records the state rests on, the platform
-//! chain's first record and the default chain's, when no checkpoint or anchor of their chain
-//! covers them (`tenancy_records_unsigned`). Entries after a chain's newest checkpoint (its
-//! unsigned tail) are copied, as the default chain's are, and reported.
+//! refused (`chain_unsigned`), and so are the tenancy records the state rests on when nothing
+//! signs them (`tenancy_records_unsigned`): the platform chain's first record (at seq 1) past
+//! its chain's newest checkpoint, which only a checkpoint at seq 0 leaves; and the default
+//! chain's record past both its chain's newest checkpoint and its newest anchor's boundary.
+//! A default chain's record at or below that boundary is a row the prune left under its
+//! anchor: neither verified nor copied, as any such row of the default chain. Entries after
+//! a chain's newest checkpoint (its unsigned tail) are copied, as the default chain's are,
+//! and reported: a tenant's chain whose only checkpoint is at seq 0 passes, all its rows its
+//! tail.
+//! A file with the `tenancy` marker and nothing else (no platform record, no chain) is
+//! judged `pending`, and no signature is checked: there is none to check.
 //!
 //! **The copy of a chain.** Under its tenant's row-level security setting: its `chain_meta`
 //! row; the anchors of its imported section, through the anchor guard (the owner's branch for
@@ -352,8 +359,9 @@ pub(super) fn verify(
     given: &ChainKeys,
 ) -> Result<Vec<Plan>, ImportError> {
     let (p1, e) = source.tenancy_records;
-    // `E` is covered by a checkpoint of the default chain, or by its newest anchor (which a
-    // prune signed) when it is at or below that anchor's boundary.
+    // `E` is covered by a checkpoint of the default chain. At or below its newest anchor's
+    // boundary it is a row the prune left under the anchor, which the copy neither verifies
+    // nor takes, as any row of the default chain there.
     if let Some(e) = e {
         let covered = default_report
             .last_signed_seq
@@ -430,9 +438,12 @@ pub(super) fn verify(
                 ),
             ));
         }
-        // `P1` is the platform chain's: covered by a checkpoint or by the newest anchor.
+        // `P1` is the platform chain's, at seq 1 (the judge holds it there), so its chain has
+        // no anchor (a row at or below an anchor's boundary is refused when the file is
+        // read): only a checkpoint covers it. Short of one at seq 1 or later, the chain's
+        // newest is at seq 0, signing nothing but its genesis.
         if let Some(p1) = p1.filter(|_| c.tenant.as_str() == attenuo_core::tenant::PLATFORM) {
-            let covered = report.last_signed_seq.unwrap_or(0).max(c.floor);
+            let covered = report.last_signed_seq.unwrap_or(0);
             if p1 > covered {
                 return Err(refuse(
                     TENANCY_RECORDS_UNSIGNED,
