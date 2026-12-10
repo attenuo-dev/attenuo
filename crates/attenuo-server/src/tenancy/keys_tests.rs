@@ -2128,7 +2128,7 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppStat
         config.audit.sqlite_path = dir.join("audit.db").to_string_lossy().into_owned();
     } else {
         std::fs::create_dir(&dir).unwrap();
-        crate::tenancy::platform::pending_sqlite_for_tests(&mut config, &dir);
+        crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
     }
     AppState::from_config_accepting_tenancy_for_tests(&config)
 }

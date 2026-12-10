@@ -421,31 +421,6 @@ pub(crate) mod hooks {
     }
 }
 
-/// Tests: point `config` at a new SQLite store in `dir`, enabled for tenancy by the command
-/// (pending: the step is left to the start), and read it as a build that reads tenancy
-/// records. Answers the store's place.
-#[cfg(test)]
-pub(crate) fn pending_sqlite_for_tests(
-    config: &mut crate::config::Config,
-    dir: &std::path::Path,
-) -> String {
-    let path = dir.join("audit.db");
-    drop(attenuo_audit::SqliteAudit::open(&path).expect("a new store"));
-    let ask = attenuo_audit::EnableCommand {
-        operator: "test-operator".into(),
-        dry_run: false,
-        at: time::OffsetDateTime::now_utc(),
-    };
-    attenuo_audit::sqlite::enable_tenancy(&path, &ask).expect("enabled");
-    let place = std::fs::canonicalize(&path)
-        .expect("the store")
-        .to_string_lossy()
-        .into_owned();
-    attenuo_audit::read_as_tenancy_build_for_tests(&place);
-    config.audit.sqlite_path = path.to_string_lossy().into_owned();
-    place
-}
-
 #[cfg(test)]
 #[path = "platform_tests.rs"]
-mod platform_tests;
+pub(crate) mod platform_tests;
