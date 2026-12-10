@@ -329,3 +329,94 @@ fn a_first_record_the_runtime_role_plants_is_checked() {
     };
     assert_eq!(code, attenuo_audit::enable::TENANCY_RECORDS_MISMATCH);
 }
+
+/// A first record the runtime role writes in the server's form, with an anchor of the default
+/// chain it plants past the head that record names, leaves the store pending: the rows after
+/// that head are kept, so the anchor row is no prune and does not stand for the default
+/// chain's record, which the server then writes.
+#[test]
+fn an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record() {
+    let test = "an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record";
+    let Some(base) = base(test) else {
+        return;
+    };
+    if !roles_ready(test, &base) {
+        return;
+    }
+    let db = Stopped::new(&base, 3);
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &fence).unwrap();
+    let head = attenuo_audit::AuditLog::entry_at(&log, 3)
+        .unwrap()
+        .unwrap()
+        .entry_hash;
+    let info = attenuo_core::TenancyInfo {
+        step: attenuo_core::TenancyStep::PlatformStart,
+        platform_genesis: attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM),
+        platform_kid: "planted-kid".into(),
+        default_head_seq: Some(3),
+        default_head_hash: Some(head),
+        platform_first_hash: None,
+        marker: attenuo_audit::enable::marker_digest(&marker.to_text()),
+    };
+    let record = attenuo_audit::enable::enable_record(
+        &marker,
+        marker.platform_record_id,
+        info,
+        time::OffsetDateTime::now_utc(),
+    );
+    attenuo_audit::AuditChainsIn::chain_append(
+        &log,
+        &attenuo_core::TenantId::platform(),
+        record,
+        attenuo_audit::ChainOptions::default(),
+    )
+    .unwrap();
+    let pending = |log: &PostgresAudit| match log.tenancy_state() {
+        Ok(TenancyState::Pending(p)) => assert!(p.platform_done && !p.default_done),
+        other => panic!("not pending with the first record done: {other:?}"),
+    };
+    pending(&log);
+    // Rows 4 and 5, a checkpoint row at 4 and an anchor through 4 whose prune record is 5,
+    // all in one transaction as the runtime role: what the anchor guard asks for.
+    let row = |seq: u64, id: &str| {
+        crate::audit::forged_row(
+            seq,
+            &format!("(SELECT entry_hash FROM audit WHERE seq = {})", seq - 1),
+            id,
+            &format!(r#"{{"id":"{id}"}}"#),
+            "cluster_epoch_locked()",
+        )
+    };
+    let plant = format!(
+        "SET LOCAL ROLE attenuo_runtime; {}; {}; {}; \
+         INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT 4, entry_hash, \
+         '2026-01-01T00:00:00Z', 'planted-kid', 'planted' FROM audit WHERE seq = 4; \
+         INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+         previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) \
+         SELECT 4, (SELECT entry_hash FROM audit WHERE seq = 4), 5, (SELECT entry_hash FROM \
+         audit WHERE seq = 5), NULL, NULL, '2026-01-01T00:00:00Z', 'planted-kid', 'planted', \
+         'deleting', NULL",
+        row(4, "planted-4"),
+        row(5, "planted-5"),
+        "UPDATE audit_head SET seq = 5, entry_hash = (SELECT entry_hash FROM audit WHERE \
+         seq = 5), epoch = cluster_epoch_locked() WHERE id = 1",
+    );
+    let admin = PostgresLeaseStore::open(&db.config, &fence).unwrap();
+    admin.with_write_tx(|_, tx| tx.batch(&plant)).unwrap();
+    // The anchor is taken by the guard, and is past the head the first record names.
+    let facts_anchor = admin.with_write_tx(|_, tx| {
+        tx.batch(
+            "DO $c$ BEGIN IF NOT EXISTS (SELECT 1 FROM audit_anchors WHERE \
+                      through_seq = 4) THEN RAISE EXCEPTION 'no anchor'; END IF; END $c$",
+        )
+    });
+    facts_anchor.unwrap();
+    pending(&log);
+}
