@@ -502,7 +502,7 @@ impl CheckpointTrust {
     /// imported section of a tenant's chain (version 1 checkpoints and anchors, below the
     /// chain's `v2_from_seq`) and for nothing of the tenant's own section, with no ceiling.
     /// Nothing else changes: a key `self` trusts for every row, or under a ceiling, stays so
-    /// for the store's own chain ([`without_source_keys`](Self::without_source_keys)), and for
+    /// for the store's own chain (which is given no source key), and for
     /// a tenant's chain the mark wins, so the key vouches for version 1 rows only whichever was
     /// given first. The stores refuse to make such a key a chain's signer, or to trust a key
     /// that signed a row of an imported section for every row
@@ -540,6 +540,7 @@ impl CheckpointTrust {
 
     /// The raw public key a row signed by `kid` is checked against: the source's key when
     /// `kid` is one (it wins), else the key trusted under `kid`.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn key_of(&self, kid: &str) -> Option<&[u8]> {
         self.source
             .get(kid)
