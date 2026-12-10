@@ -32,6 +32,8 @@ struct Db {
     admin: PostgresLeaseStore,
     reader: Arc<attenuo_audit::ClusterStore>,
     dir: tempfile::TempDir,
+    /// Whether the schema was enabled for tenancy, which a start with tenancy on needs.
+    enabled: std::sync::atomic::AtomicBool,
 }
 
 impl Db {
@@ -88,6 +90,7 @@ impl Db {
             admin,
             reader: Arc::new(reader),
             dir,
+            enabled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1030,6 +1033,25 @@ async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_re
     // Rows left open by the leader (stored, never queued), `acme`'s first.
     let state = Arc::clone(a.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
+    // The leader's notifiers begin its term on their own threads, after it is ready. Rows
+    // stored before their first read is through could be delivered by them, and the mark of
+    // such a delivery is then refused once the node steps down, so the new leader delivers
+    // the notice again. Store the rows only after that read, so that they are left open.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for name in ["acme", "beta"] {
+        while !state
+            .tenants()
+            .workers_of(name)
+            .and_then(|w| w.approval_notifier())
+            .is_some_and(|n| n.drained_in_term((term, epoch)))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: `{name}`'s notifier did not begin the term"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     crate::cluster::scoped(
         Some(crate::cluster::Scope::Term { term, epoch }),
         async move {
@@ -1182,9 +1204,14 @@ impl Reference {
     /// The sink holds a checkpoint of `tenant`'s chain at `seq` over `head_hash`, signed with
     /// `key`.
     fn plant_at(&self, tenant: &str, key: &attenuo_token::Issuer, seq: u64, head_hash: &str) {
+        let id = if tenant == attenuo_core::tenant::PLATFORM {
+            attenuo_core::TenantId::platform()
+        } else {
+            attenuo_core::TenantId::parse(tenant).unwrap()
+        };
         let c = attenuo_audit::Checkpoint::sign_in(
             &key.detached_signer(),
-            &attenuo_audit::ChainRef::of(&attenuo_core::TenantId::parse(tenant).unwrap()),
+            &attenuo_audit::ChainRef::of(&id),
             seq,
             head_hash,
             time::OffsetDateTime::now_utc(),
@@ -1224,6 +1251,18 @@ impl Db {
 
     /// [`start`](Self::start), the reference required or not.
     async fn start_with(&self, name: &str, sink: &str, required: bool) -> anyhow::Result<Node> {
+        self.start_as(name, sink, required, true).await
+    }
+
+    /// [`start_with`](Self::start_with), with tenancy on or off. With tenancy on, the schema
+    /// is enabled for it first, once.
+    async fn start_as(
+        &self,
+        name: &str,
+        sink: &str,
+        required: bool,
+        tenancy_on: bool,
+    ) -> anyhow::Result<Node> {
         let text = std::fs::read_to_string(self.dir.path().join("attenuo.toml")).unwrap();
         let path = self.dir.path().join(format!("attenuo-{name}.toml"));
         std::fs::write(
@@ -1250,6 +1289,24 @@ impl Db {
         } else {
             attenuo_audit::RollbackReference::NoneAttested
         };
+        if !tenancy_on {
+            cfg.tenancy = None;
+        } else if !self.enabled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // A start with tenancy on refuses a store not enabled for it: the command first,
+            // with no node running, as the owner of the schema.
+            let owner = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                let ask = attenuo_audit::EnableCommand {
+                    operator: "test-operator".into(),
+                    dry_run: false,
+                    at: time::OffsetDateTime::now_utc(),
+                };
+                attenuo_audit::postgres::enable_tenancy(&owner, &ask).expect("enabled");
+                attenuo_audit::read_as_tenancy_build_for_tests(&owner.schema);
+            })
+            .await
+            .unwrap();
+        }
         let mut leader = LeaderConfig::new(name);
         leader.ttl = Duration::from_millis(2_000);
         leader.renew_every = Duration::from_millis(200);
@@ -2077,6 +2134,179 @@ async fn a_takeover_judges_a_tenant_registered_after_the_start() {
     assert_eq!(b.ready().await, None, "b serves");
 }
 
+impl Db {
+    /// `sql`'s one count, read by the superuser of the tests (no row-level security).
+    fn count(&self, sql: &str) -> i64 {
+        self.admin
+            .with_raw_tx(|tx| tx.value_text(&format!("SELECT ({sql})::text")))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// The platform chain's key file, which the takeover makes.
+    fn platform_key(&self) -> std::path::PathBuf {
+        self.keys().join("platform").join(super::keys::SIGNING_FILE)
+    }
+
+    /// `attenuo store enable-tenancy` on the schema, as its owner, with no node leading.
+    async fn enable_now(&self) {
+        self.enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let owner = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let ask = attenuo_audit::EnableCommand {
+                operator: "test-operator".into(),
+                dry_run: false,
+                at: time::OffsetDateTime::now_utc(),
+            };
+            attenuo_audit::postgres::enable_tenancy(&owner, &ask).expect("enabled");
+            attenuo_audit::read_as_tenancy_build_for_tests(&owner.schema);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// The store's tenancy state as `node` reads it.
+fn tenancy_of(node: &Node) -> &'static str {
+    node.state()
+        .unscoped_audit()
+        .tenancy_state()
+        .unwrap()
+        .as_str()
+}
+
+/// On Postgres the step that finishes turning tenancy on runs at the takeover, after the
+/// rollback check and before the promotion: the first leader makes the platform key, puts it
+/// on the platform chain and writes both records; the next leader writes nothing. A standby
+/// whose platform key is gone steps down at its takeover, and a node whose platform chain is
+/// behind its reference in the sink does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
+    let Some(db) = Db::new("a_takeover_finishes_turning_tenancy_on_before_its_promotion").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(tenancy_of(&a), "pending");
+    assert!(!db.platform_key().exists(), "made at the takeover only");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(tenancy_of(&a), "enabled");
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    let key = attenuo_token::Issuer::from_pem(
+        crate::state::issuer_config(a.state().tenancy().unwrap().platform()).unwrap(),
+        &pem,
+    )
+    .unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let audit = Arc::clone(a.state().unscoped_audit());
+    assert_eq!(audit.chain_signer_kid(&platform), Some(key.key_id()));
+    let p = audit.tenancy_state().unwrap().progress().unwrap().clone();
+    assert_eq!(p.platform_kid(), Some(key.key_id().as_str()));
+    // The default chain's record comes before the promotion's records.
+    let e = audit.tenancy_facts().unwrap().default_record.unwrap();
+    assert!(
+        db.count(&format!("SELECT count(*) FROM audit WHERE seq > {}", e.seq)) > 0,
+        "the promotion is recorded after the step"
+    );
+    let platform_rows = "SELECT count(*) FROM tenant_audit WHERE tenant = 'platform'";
+    assert_eq!(db.count(platform_rows), 1);
+
+    // The next leader writes nothing and signs the platform chain with the same key.
+    let b = db.start("b", &url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    let audit = Arc::clone(b.state().unscoped_audit());
+    assert_eq!(audit.chain_signer_kid(&platform), Some(key.key_id()));
+    assert_eq!(db.count(platform_rows), 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit WHERE record_json LIKE '%tenancy.enable%'"),
+        1
+    );
+
+    // A standby whose platform key went after its start steps down at its takeover.
+    let c = db.start("c", &url).await.expect("c starts");
+    assert_eq!(c.tick().await, Role::Standby);
+    std::fs::remove_file(db.platform_key()).unwrap();
+    drop(b);
+    db.run_out();
+    assert_eq!(c.tick().await, Role::Leader { epoch: 3 });
+    assert_eq!(
+        c.ready().await,
+        None,
+        "a node without the platform key served"
+    );
+    assert!(!db.platform_key().exists(), "never made again");
+    drop(c);
+    std::fs::write(db.platform_key(), &pem).unwrap();
+
+    // The sink comes to hold a checkpoint of the platform chain past its head while a
+    // standby waits: its takeover judges the platform chain and finds a rollback.
+    let d = db.start("d", &url).await.expect("d starts");
+    let e = db.start("e", &url).await.expect("e starts");
+    db.run_out();
+    assert_eq!(d.tick().await, Role::Leader { epoch: 4 });
+    assert!(d.eventually_serving().await.is_some());
+    assert_eq!(e.tick().await, Role::Standby);
+    reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
+    drop(d);
+    db.run_out();
+    assert_eq!(e.tick().await, Role::Leader { epoch: 5 });
+    assert_eq!(
+        e.ready().await,
+        None,
+        "a node took over a rolled back chain"
+    );
+    drop(e);
+
+    // And a start refuses it.
+    db.run_out();
+    let err = format!("{:#}", db.start("f", &url).await.err().expect("refused"));
+    assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
+}
+
+/// The rules run again at a takeover (a standby may have waited while the store changed): a
+/// standby with tenancy off, started on a store not enabled, refuses to lead once the command
+/// enabled the store, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_tenancy_off_refuses_a_store_enabled_meanwhile() {
+    let Some(db) = Db::new("a_standby_with_tenancy_off_refuses_a_store_enabled_meanwhile").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start_as("a", &url, true, false).await.expect("a starts");
+    let b = db.start_as("b", &url, true, false).await.expect("b starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(b.tick().await, Role::Standby);
+    // b takes over only when the test ticks it, after the command: the command refuses a
+    // live lease, and a takeover during it (`in_use`).
+    b.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    db.enable_now().await;
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node with tenancy off served an enabled store"
+    );
+    let facts = b.state().unscoped_audit().tenancy_facts().unwrap();
+    assert!(facts.marker.is_some());
+    assert!(
+        !facts.platform_rows && facts.default_record.is_none(),
+        "nothing written"
+    );
+    assert!(!db.platform_key().exists());
+}
+
 /// The bearer of a test operator named `name`, made at run time.
 fn operator_token(name: &str) -> String {
     format!("{name}-op-{}", "pass".repeat(4))
@@ -2185,4 +2415,396 @@ async fn a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres
 
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+/// A standby started while the store is pending holds no platform key: the leader makes the
+/// key in the shared keys directory and starts the platform chain after the standby started.
+/// The standby's takeover, or its reconnect before that, reads the key, holds it to the rules,
+/// installs it, judges the platform chain under it, and the standby leads with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_started_before_the_enable_finished_takes_over() {
+    for reconnect in [false, true] {
+        let Some(db) = Db::new("a_standby_started_before_the_enable_finished_takes_over").await
+        else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        let a = db.start("a", &url).await.expect("a starts");
+        let b = db.start("b", &url).await.expect("b starts");
+        b.state().leadership.pause_ticks(true);
+        let platform = attenuo_core::TenantId::platform();
+        assert_eq!(tenancy_of(&b), "pending");
+        assert_eq!(b.state().unscoped_audit().chain_signer_kid(&platform), None);
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        assert_eq!(tenancy_of(&a), "enabled");
+        let kid = a
+            .state()
+            .unscoped_audit()
+            .chain_signer_kid(&platform)
+            .expect("a signs the platform chain");
+        assert_eq!(b.tick().await, Role::Standby);
+        if reconnect {
+            let state = Arc::clone(b.state());
+            tokio::task::spawn_blocking(move || {
+                state
+                    .leadership
+                    .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+            })
+            .await
+            .unwrap()
+            .expect("b's lease runs");
+            assert_eq!(
+                b.try_tick().await,
+                Ok(Role::Standby),
+                "reconnect {reconnect}"
+            );
+            assert_eq!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(kid.clone()),
+                "the reconnect installed the key"
+            );
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert!(
+            b.eventually_serving().await.is_some(),
+            "reconnect {reconnect}: a standby started while the store was pending did not lead"
+        );
+        assert!(b.state().leadership.rollback_detected().is_none());
+        assert_eq!(
+            b.state().unscoped_audit().chain_signer_kid(&platform),
+            Some(kid),
+            "reconnect {reconnect}"
+        );
+        assert_eq!(tenancy_of(&b), "enabled");
+    }
+}
+
+/// A standby holds the platform key it read at its start. When the key was rotated after that
+/// (the old key moved to `previous/`) and the sink's newest checkpoint of the platform chain is
+/// signed with the new key, the standby's takeover cannot verify that checkpoint: it refuses to
+/// serve, even with the reference not required, and finds no rollback it could not judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_the_old_platform_key_does_not_take_over_unjudged() {
+    let Some(db) = Db::new("a_standby_with_the_old_platform_key_does_not_take_over_unjudged").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    let first = std::fs::read_to_string(db.platform_key()).unwrap();
+    let previous = db
+        .platform_key()
+        .parent()
+        .unwrap()
+        .join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::write(previous.join("1.pem"), first).unwrap();
+    let rotated = new_key();
+    std::fs::write(db.platform_key(), rotated.private_key_pem()).unwrap();
+    reference.plant(attenuo_core::tenant::PLATFORM, &rotated, 13);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node served a chain it could not judge"
+    );
+    assert!(b.state().leadership.rollback_detected().is_none());
+    let platform = attenuo_core::TenantId::platform();
+    assert_ne!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(rotated.key_id()),
+        "the rotated key is not put in force by a refused takeover"
+    );
+}
+
+/// The full check judges the platform chain under the keys the node installed at its start;
+/// the takeover then judges it again under the key it reads now, before it puts that key in
+/// force. A standby that started with the platform key `K2` (and `K1`, which the first record
+/// names, retired) passes the full check against a newest checkpoint `K2` signed over the
+/// platform chain's head, which the database holds: no rollback. With the key files as they
+/// were, it takes over and serves. When the key files now hold `K3`, with `K1` retired and
+/// `K2` gone, the takeover's own judgement refuses: a checkpoint no key read could verify is
+/// never put behind keys that cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_judges_the_platform_chain_under_the_key_it_reads() {
+    for rotated_again in [false, true] {
+        let Some(db) = Db::new("a_takeover_judges_the_platform_chain_under_the_key_it_reads").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let platform = attenuo_core::TenantId::platform();
+        let first = std::fs::read_to_string(db.platform_key()).unwrap();
+        let previous = db
+            .platform_key()
+            .parent()
+            .unwrap()
+            .join(super::keys::PREVIOUS_DIR);
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("1.pem"), &first).unwrap();
+        let second = new_key();
+        std::fs::write(db.platform_key(), second.private_key_pem()).unwrap();
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+        assert_eq!(
+            b.state().unscoped_audit().chain_signer_kid(&platform),
+            Some(second.key_id()),
+            "b installed the key it read at its start"
+        );
+        // The newest checkpoint of the platform chain, over its real head, signed with `K2`.
+        let head = {
+            let state = Arc::clone(a.state());
+            let (term, epoch) = state.leadership.serving().expect("a serves");
+            let platform = platform.clone();
+            crate::cluster::scoped(
+                Some(crate::cluster::Scope::Term { term, epoch }),
+                async move { state.unscoped_audit().chain_head(&platform) },
+            )
+            .await
+            .unwrap()
+            .expect("the platform chain has its first record")
+        };
+        reference.plant_at(
+            attenuo_core::tenant::PLATFORM,
+            &second,
+            head.seq,
+            &head.entry_hash,
+        );
+        let third = new_key();
+        if rotated_again {
+            std::fs::write(db.platform_key(), third.private_key_pem()).unwrap();
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        let found = b.state().leadership.rollback_detected();
+        assert!(found.is_none(), "rotated again {rotated_again}: {found:?}");
+        if rotated_again {
+            assert_eq!(
+                b.ready().await,
+                None,
+                "a node put a key in force that cannot verify the platform chain's newest \
+                 checkpoint"
+            );
+            assert_ne!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(third.key_id()),
+                "the key read is not put in force by a refused takeover"
+            );
+        } else {
+            assert!(
+                b.eventually_serving().await.is_some(),
+                "a takeover whose platform chain the sink attests did not serve"
+            );
+            assert_eq!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(second.key_id())
+            );
+        }
+    }
+}
+
+/// What a node that started while the store was pending does when the full check finds no
+/// platform key: it reads the key and holds it to the rules of a start before it installs it.
+/// A key that is not the one the platform chain's first record names is refused and not
+/// installed; the right key is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_for_a_node_started_while_pending_is_checked() {
+    let Some(db) = Db::new("a_platform_key_read_for_a_node_started_while_pending_is_checked").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform = attenuo_core::TenantId::platform();
+    let kid = a
+        .state()
+        .unscoped_audit()
+        .chain_signer_kid(&platform)
+        .unwrap();
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    std::fs::write(db.platform_key(), new_key().private_key_pem()).unwrap();
+    let load = |node: &Node| {
+        let state = Arc::clone(node.state());
+        tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&state))
+    };
+    let e = load(&b).await.unwrap().unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_MISMATCH), "{e}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        None,
+        "a refused key is not installed"
+    );
+    std::fs::write(db.platform_key(), &pem).unwrap();
+    load(&b).await.unwrap().unwrap();
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(kid)
+    );
+}
+
+/// The key a node that started while the store was pending reads for the platform chain is
+/// held against the keys its tenants sign with, not only the default tenant's: a standby whose
+/// tenant still signs with the key the platform chain now uses does not install it. The
+/// leader, whose tenant moved to another key before it started, took that key for the
+/// platform chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_for_a_node_started_while_pending_is_not_a_tenants_key() {
+    let Some(db) =
+        Db::new("a_platform_key_read_for_a_node_started_while_pending_is_not_a_tenants_key").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let acme = db.keys().join("acme");
+    std::fs::create_dir_all(&acme).unwrap();
+    let shared = new_key();
+    std::fs::write(
+        acme.join(super::keys::SIGNING_FILE),
+        shared.private_key_pem(),
+    )
+    .unwrap();
+    let (_reference, _sink, url) = Reference::start().await;
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(signing_kid(&b, "acme"), shared.key_id());
+    // acme moves to another key; the key it gave up is found where the platform key goes.
+    std::fs::write(
+        acme.join(super::keys::SIGNING_FILE),
+        new_key().private_key_pem(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(db.platform_key().parent().unwrap()).unwrap();
+    std::fs::write(db.platform_key(), shared.private_key_pem()).unwrap();
+    // b, started first, took the lease; with its ticks paused it lets the lease run out.
+    db.run_out();
+    let a = db.start("a", &url).await.expect("a starts");
+    let Role::Leader { epoch } = a.tick().await else {
+        panic!("a does not lead");
+    };
+    assert_eq!(a.ready().await, Some(epoch));
+    let platform = attenuo_core::TenantId::platform();
+    assert_eq!(
+        a.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(shared.key_id())
+    );
+    let state = Arc::clone(b.state());
+    let e = tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&state))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_SHARED), "{e}");
+    assert!(e.contains("of a tenant"), "{e}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        None,
+        "a key a tenant signs with is not installed"
+    );
+}
+
+/// A standby that started while the store was pending reads whether the database holds the
+/// platform chain, and only then does its full check read the key another node made since. When
+/// the leader wrote the chain's first record and its checkpoint reached the sink in between, the
+/// chain is not taken for one the database lost: whether the database holds it is read again,
+/// after the sink, before a rollback is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_chain_born_during_a_standbys_check_is_no_rollback() {
+    let Some(db) = Db::new("a_platform_chain_born_during_a_standbys_check_is_no_rollback").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let key = new_key();
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    let platform = attenuo_core::TenantId::platform();
+    assert_eq!(b.state().unscoped_audit().chain_signer_kid(&platform), None);
+    // b's next run stops right after it read whether the database holds the platform chain.
+    let (go, went) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go);
+    let released = std::sync::Mutex::new(released);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    let check = b
+        .state()
+        .leadership
+        .full_check()
+        .expect("b has the full check");
+    assert!(check
+        .after_platform_read
+        .set(Box::new(move || {
+            if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                go.lock().unwrap().send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+            }
+        }))
+        .is_ok());
+    let state = Arc::clone(b.state());
+    tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap()
+    .expect("b's lease runs");
+    let reconnect = {
+        let state = Arc::clone(b.state());
+        tokio::task::spawn_blocking(move || state.leadership.tick_now().map_err(|e| e.to_string()))
+    };
+    tokio::task::spawn_blocking(move || went.recv().unwrap())
+        .await
+        .unwrap();
+    // Meanwhile the leader makes the platform chain under the key found in place, and its
+    // checkpoint over the chain's head reaches the sink.
+    std::fs::create_dir_all(db.platform_key().parent().unwrap()).unwrap();
+    std::fs::write(db.platform_key(), key.private_key_pem()).unwrap();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let head = {
+        let state = Arc::clone(a.state());
+        let (term, epoch) = state.leadership.serving().expect("a serves");
+        let platform = platform.clone();
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move { state.unscoped_audit().chain_head(&platform) },
+        )
+        .await
+        .unwrap()
+        .expect("the platform chain has its first record")
+    };
+    reference.plant_at(
+        attenuo_core::tenant::PLATFORM,
+        &key,
+        head.seq,
+        &head.entry_hash,
+    );
+    release.send(()).unwrap();
+    let _ = reconnect.await.unwrap();
+    let found = b.state().leadership.rollback_detected();
+    assert!(found.is_none(), "{found:?}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(key.key_id()),
+        "the run installed the key the leader made"
+    );
 }

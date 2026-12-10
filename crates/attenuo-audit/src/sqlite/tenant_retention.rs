@@ -614,6 +614,7 @@ impl AuditRetention for TenantRetention<'_> {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
+        crate::chains::refuse_platform_prune(&self.tenant)?;
         self.prune(through, archive_sha256, expect, limits, record)
     }
 

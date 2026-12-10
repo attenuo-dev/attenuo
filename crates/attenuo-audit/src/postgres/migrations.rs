@@ -1547,7 +1547,7 @@ pub(crate) fn activate_format(
         tx.batch("BEGIN")?;
         tx.lock_keys([("migrate", Vec::new())])?;
         let meta = super::log::format_meta(&mut tx)?;
-        super::log::format_verdict(&meta)?;
+        super::log::format_verdict(&meta, reader)?;
         let before: u32 = meta
             .get("min_reader_version")
             .and_then(|v| v.parse().ok())

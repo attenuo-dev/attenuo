@@ -2119,6 +2119,17 @@ impl ApprovalNotifier {
     fn draining(&self) -> bool {
         self.emit.backlog.is_draining()
     }
+
+    /// Tests: whether the delivery thread has begun the term `term` and read through the rows
+    /// open when it began (`OutboxSettle::begin_term`). A row stored without being queued after
+    /// this is read only at the next sweep or the next term.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn drained_in_term(&self, term: (u64, u64)) -> bool {
+        // `begin_term` sets the term and starts the drain under the cursor's lock, so a term
+        // seen here with no drain running is one whose first read is through.
+        let begun = self.emit.backlog.lock().term == Some(term);
+        begun && !self.emit.backlog.is_draining()
+    }
 }
 
 impl Drop for ApprovalNotifier {

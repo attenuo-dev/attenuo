@@ -1593,6 +1593,12 @@ fn a_key_swap_waits_for_the_prune_transaction() {
 /// Review 2: once a pass has taken the connection and ended, nothing is left for appends to
 /// yield to: no pass waiting, no claim of a woken thread. So appends after it run at their
 /// usual speed (loose: twenty appends well under the 100 ms a single yield can take each).
+///
+/// A settle can return while one more pass is about to run: when the thread has taken the
+/// wake of a commit but not begun its pass yet, the settle counts that pass as its own and
+/// asks for a pass again, which runs after the settle returns. That pass puts up its own
+/// claim for a moment. So the test waits, with a deadline, for the claims to go: a claim
+/// that outlived its pass would never go.
 #[test]
 fn after_a_pass_appends_do_not_yield_to_the_signer() {
     let issuer = issuer();
@@ -1606,14 +1612,7 @@ fn after_a_pass_appends_do_not_yield_to_the_signer() {
     log.settle_checkpoints().unwrap();
     assert_eq!(checkpoint_seqs(&log), [4]);
     let state = &log.inner.signer;
-    assert!(
-        !state.waiting_for_conn(),
-        "a pass still claims the connection"
-    );
-    assert!(
-        !state.woken_claim(),
-        "a woken thread's claim outlived its pass"
-    );
+    claims_go(state);
     let start = Instant::now();
     for i in 4..7 {
         log.append(record(i)).unwrap();
@@ -1622,12 +1621,29 @@ fn after_a_pass_appends_do_not_yield_to_the_signer() {
         log.append(record(i)).unwrap();
         log.settle_checkpoints().unwrap();
     }
-    assert!(!state.waiting_for_conn() && !state.woken_claim());
+    let elapsed = start.elapsed();
+    claims_go(state);
     assert!(
-        start.elapsed() < super::signer::YIELD_MAX * 10,
-        "twenty appends took {:?}",
-        start.elapsed()
+        elapsed < super::signer::YIELD_MAX * 10,
+        "twenty appends took {elapsed:?}"
     );
+}
+
+/// Wait, until [`WAIT`] is over, for no pass to wait for the connection and no claim of a
+/// woken thread to be up.
+fn claims_go(state: &super::signer::SignerState) {
+    let by = Instant::now() + WAIT;
+    loop {
+        let (waiting, woken) = (state.waiting_for_conn(), state.woken_claim());
+        if !waiting && !woken {
+            return;
+        }
+        assert!(
+            Instant::now() < by,
+            "claims still up: a pass waiting {waiting}, a woken thread's claim {woken}"
+        );
+        std::thread::yield_now();
+    }
 }
 
 /// Review 2: a commit that owes a checkpoint and wakes the idle thread puts up a claim, and

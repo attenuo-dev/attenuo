@@ -188,6 +188,65 @@ fn a_dropped_key_vouches_for_its_own_chain_up_to_its_stored_ceiling_only() {
     assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
 }
 
+/// A tenant's key dropped and kept under a stored ceiling, then offered as the platform key:
+/// the strict check (`chain_check_kids`) refuses it for the platform chain, which the server
+/// runs before it installs a platform key, at a start (once the tenants' chains have their
+/// keys) and at a takeover alike. Setting the signer alone does not refuse it, and putting
+/// the platform chain's trust in force would take the key from the tenant, whose rows it
+/// signed would then read as unsigned: so the check comes first.
+#[test]
+fn a_key_a_chain_keeps_under_a_ceiling_is_refused_as_the_platform_key() {
+    let Some(schema) = ready("a_key_a_chain_keeps_under_a_ceiling_is_refused_as_the_platform_key")
+    else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    log.chains_require_own_keys();
+    let a = t("chain-a");
+    let (old, new) = (issuer(), issuer());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&old));
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    cluster(&schema)
+        .record_chain_key_ceiling(
+            &a,
+            &old.key_id(),
+            &old.detached_signer().public_key(),
+            4,
+            &new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(4));
+    let before = counted(&log, &a);
+    assert_eq!(before, [(3, old.key_id())]);
+
+    let platform = TenantId::platform();
+    let e = log
+        .chain_check_kids(&platform, &[old.key_id()])
+        .unwrap_err();
+    assert!(matches!(e, AuditError::KeyOfAnotherChain(_)), "{e:?}");
+    assert!(e.to_string().contains(&old.key_id()), "{e}");
+    // The new key, which A signs with, is refused too; a key of no chain is not.
+    assert!(log.chain_check_kids(&platform, &[new.key_id()]).is_err());
+    log.chain_check_kids(&platform, &[issuer().key_id()])
+        .unwrap();
+    // What the check keeps from happening: the signer step lets the key through, and the
+    // trust step takes it from A.
+    log.chain_set_signer(&platform, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &platform, &keys(&old));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), None);
+    assert_eq!(counted(&log, &a), []);
+}
+
 /// A ceiling counts only for the chain it names, read with that chain's keys: two chains that
 /// share a signing key (own keys not required) and a dropped key. A's ceiling gives B nothing,
 /// copied as it is to B or to the default chain (its bytes name A); the default chain's

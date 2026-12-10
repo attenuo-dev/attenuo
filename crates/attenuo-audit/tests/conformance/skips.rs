@@ -42,6 +42,9 @@ const NOT_ATOMIC: &str = "the lease store and the audit log write through separa
 
 const NO_NODE_MARKER: &str = "MemoryLeaseStore implements no NodeMarker (the DPoP restart \
                               fence reads a marker only a database outlives the process with)";
+const NO_TENANCY_MARKER: &str = "MemoryAudit keeps no tenancy marker and signs no checkpoints: \
+                                 it is never enabled for tenancy, and its enable_mark is \
+                                 refused (differences.rs)";
 const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
                                           connection: no second handle reaches it";
 
@@ -289,6 +292,61 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "tenancy_the_marker_is_written_once",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_tenant_chain_without_a_marker_is_refused",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_the_step_writes_both_records_once",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_prune_past_the_records_keeps_the_store_enabled",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_first_record_naming_another_head_is_refused",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_first_record_found_may_name_an_older_head",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_default_row_between_the_records_is_kept",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_records_not_in_the_servers_form_are_refused",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_head_past_the_chain_or_pruned_is_judged_as_found",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_the_platform_chain_is_not_pruned",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "tenancy_a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused",
+        reason: NO_TENANCY_MARKER,
+    },
+    Skip {
+        backend: "memory",
         case: "chain_keys_the_store_refuses_a_key_shared_with_its_own_chain",
         reason: NO_SIGNED_LOG,
     },
@@ -467,7 +525,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 55),
+            ("memory", 66),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -475,7 +533,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 70);
+    assert_eq!(SKIPS.len(), 81);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

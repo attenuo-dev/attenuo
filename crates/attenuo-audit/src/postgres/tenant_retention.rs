@@ -571,6 +571,7 @@ impl AuditRetention for PgTenantRetention<'_> {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
+        crate::chains::refuse_platform_prune(&self.tenant)?;
         // `record` is called at most once, as for the default chain.
         let made: std::cell::RefCell<Option<DecisionRecord>> = std::cell::RefCell::new(None);
         let once = |arguments: &Value| -> DecisionRecord {

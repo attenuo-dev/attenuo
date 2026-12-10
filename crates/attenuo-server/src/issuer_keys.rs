@@ -390,6 +390,15 @@ pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 /// Read one key file as text: a regular file (a link to one is fine) of at most
 /// [`MAX_KEY_FILE_BYTES`]. Blocking.
 pub(crate) fn read_key_file_blocking(path: &Path) -> Result<String, KeyFileError> {
+    let file = std::fs::File::open(path).map_err(|e| KeyFileError::Unreadable {
+        path: path.to_owned(),
+        why: e.to_string(),
+    })?;
+    read_key_text(file, path)
+}
+
+/// [`read_key_file_blocking`] of a file already open, `path` naming it in errors.
+pub(crate) fn read_key_text(file: std::fs::File, path: &Path) -> Result<String, KeyFileError> {
     use std::io::Read as _;
     let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
         path: path.to_owned(),
@@ -401,7 +410,6 @@ pub(crate) fn read_key_file_blocking(path: &Path) -> Result<String, KeyFileError
         why,
         cause: None,
     };
-    let file = std::fs::File::open(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(invalid("is not a regular file"));
@@ -489,13 +497,29 @@ pub async fn read_previous_key_files(
 }
 
 pub(crate) fn trust_key_files(
-    mut issuer: Issuer,
-    mut seen: Vec<(String, PathBuf)>,
+    issuer: Issuer,
+    seen: Vec<(String, PathBuf)>,
     previous: &[PathBuf],
 ) -> Result<Issuer, KeyFileError> {
+    let mut pems = Vec::with_capacity(previous.len());
     for path in previous {
-        let pem = read_key_file_blocking(path)?;
-        let kid = previous_key_id(path, &pem)?;
+        pems.push((
+            path.clone(),
+            zeroize::Zeroizing::new(read_key_file_blocking(path)?),
+        ));
+    }
+    trust_key_pems(issuer, seen, &pems)
+}
+
+/// [`trust_key_files`] of retired keys already read: each file's path and text.
+pub(crate) fn trust_key_pems(
+    mut issuer: Issuer,
+    mut seen: Vec<(String, PathBuf)>,
+    previous: &[(PathBuf, zeroize::Zeroizing<String>)],
+) -> Result<Issuer, KeyFileError> {
+    for (path, pem) in previous {
+        let pem: &str = pem;
+        let kid = previous_key_id(path, pem)?;
         if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kid) {
             return Err(KeyFileError::Duplicate {
                 kid,
@@ -505,10 +529,10 @@ pub(crate) fn trust_key_files(
         }
         // Parsed just above, so this does not fail.
         issuer
-            .trust_previous_key(&pem)
+            .trust_previous_key(pem)
             .map_err(|e| KeyFileError::Invalid {
                 path: path.clone(),
-                why: invalid_why(&pem, false),
+                why: invalid_why(pem, false),
                 cause: Some(e.to_string()),
             })?;
         seen.push((kid, path.clone()));

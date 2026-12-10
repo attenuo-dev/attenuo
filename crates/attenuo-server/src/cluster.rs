@@ -3409,6 +3409,23 @@ mod tests {
                 "inside Leadership::hold_memory (hold_tenants above): the held tenants' entries \
                  lose their keys, nothing else changes",
             ),
+            (
+                "tenancy/platform.rs",
+                "chain_set_signer(",
+                2,
+                "install: the platform chain's key, at a start before the store's signer runs \
+                 and before the state serves, or in a takeover before its promotion, while no \
+                 request is admitted to the new term, or by the full check's loader on a node \
+                 that holds no platform key yet; the second call takes the signer just set off \
+                 again when the trust is refused; no request writes to the platform chain",
+            ),
+            (
+                "tenancy/platform.rs",
+                "chain_apply_trust(",
+                2,
+                "install, as above; the second puts the trust back as it was when the new \
+                 one is refused",
+            ),
             ("state.rs", ".swap(", 2, INSTALL),
             ("state.rs", ".loaded_policies.replace(", 1, INSTALL),
             ("state.rs", ".replace_guard(", 1, INSTALL),
@@ -3498,8 +3515,8 @@ mod tests {
                  records were written; each ends by itself after its hour)",
             ),
             ("sink.rs", 17, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
-            ("state.rs", 4, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys and the keyring installed on the store), held by the start alone before any state serves and consumed by install_tenancy"),
-            ("rollback.rs", 3, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory)"),
+            ("state.rs", 6, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys, the keyring installed on the store, the platform key read and the kids put on the platform chain), held by the start alone before any state serves and consumed by install_tenancy"),
+            ("rollback.rs", 5, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory); and what reads the platform chain's key for a node that holds none, set once by takeover::install with tenancy on, which installs a key only where none is, held to the rules of a start, before the chain is judged; and a test hook called after a run read whether the database holds the platform chain (cfg(test))"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),

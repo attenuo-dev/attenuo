@@ -125,6 +125,7 @@ mod cluster;
 mod console;
 mod deliveries;
 pub(crate) mod digest;
+mod enable;
 mod export_cursor;
 pub(crate) mod import;
 mod leases;
@@ -174,6 +175,9 @@ pub use cluster::{
 };
 pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 pub use digest::TableDigest;
+pub use enable::enable_tenancy;
+#[cfg(any(test, feature = "testing"))]
+pub use enable::migrate_lock_id_for_tests;
 pub use import::{
     import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
     DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
@@ -1602,7 +1606,10 @@ impl PostgresLeaseStore {
                     Some(r) => Some(r.try_get(0).map_err(db_error)?),
                     None => None,
                 };
-                crate::log::check_reader_version(reader.as_deref(), crate::READER_VERSION)?;
+                crate::log::check_reader_version(
+                    reader.as_deref(),
+                    crate::log::reader_for(&config.schema),
+                )?;
                 let rows = conn.query(
                     "SELECT key, value FROM budget_meta \
                      WHERE key IN ('value_key', 'span_key', 'user_key')",

@@ -1,0 +1,497 @@
+//! `attenuo store enable-tenancy` on a Postgres schema: the checks, the dry run that writes
+//! nothing, the marker the owner writes in one transaction with `min_reader_version`, the
+//! refusal while a node leads, and the runtime role, which the guard keeps from the marker.
+
+use attenuo_audit::postgres::enable_tenancy;
+use attenuo_audit::{
+    AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport, Fence,
+    LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig, PostgresLeaseStore,
+    TenancyMarker, TenancyState,
+};
+
+use crate::audit::{as_role, roles_ready};
+use crate::common::record;
+use crate::{base, drop_schema, fresh, Schema};
+
+fn ask(dry_run: bool) -> EnableCommand {
+    EnableCommand {
+        operator: "ops".into(),
+        dry_run,
+        at: crate::t0(),
+    }
+}
+
+fn refused(e: EnableCommandError) -> &'static str {
+    match e {
+        EnableCommandError::Refused { code, .. } => code,
+        other => panic!("not a refusal: {other}"),
+    }
+}
+
+/// A migrated schema with `n` records, whose node stepped down: no lease is live.
+struct Stopped {
+    config: PostgresConfig,
+    dropper: PostgresLeaseStore,
+}
+
+impl Stopped {
+    fn new(base: &PostgresConfig, n: usize) -> Self {
+        Self::with(base, n, false)
+    }
+
+    /// As [`Stopped::new`], with a record in the tenant `acme`'s chain when `tenant`.
+    fn with(base: &PostgresConfig, n: usize, tenant: bool) -> Self {
+        let mut config = base.clone();
+        config.schema = fresh("pgenable");
+        PostgresLeaseStore::migrate(&config).unwrap();
+        let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+        let mut lease = LeaderLease::new(&config, LeaderConfig::new("n1")).unwrap();
+        let LeaderRole::Leader { .. } = lease.try_take_over().unwrap() else {
+            panic!("not leading a fresh schema");
+        };
+        let log = PostgresAudit::open(&config, &lease.fence()).unwrap();
+        for i in 0..n {
+            log.append(record(i)).unwrap();
+        }
+        if tenant {
+            let acme = attenuo_core::TenantId::parse("acme").unwrap();
+            attenuo_audit::AuditChainsIn::chain_append(
+                &log,
+                &acme,
+                record(n),
+                attenuo_audit::ChainOptions::default(),
+            )
+            .unwrap();
+        }
+        drop(log);
+        lease.step_down().unwrap();
+        Self { config, dropper }
+    }
+
+    fn text(&self, sql: &str) -> Option<String> {
+        self.dropper
+            .with_raw_tx(|tx| tx.value_text(&format!("SELECT COALESCE(({sql}), '<none>')")))
+            .map(|v| (v != "<none>").then_some(v))
+            .unwrap()
+    }
+
+    /// What the command may change: every `audit_meta` row and the audit table's digest.
+    fn state(&self) -> String {
+        self.text(
+            "SELECT string_agg(key || '=' || value, ',' ORDER BY key) FROM audit_meta \
+             WHERE key <> 'dpop_max_iat'",
+        )
+        .unwrap()
+            + &self
+                .text("SELECT md5(string_agg(entry_hash, ',' ORDER BY seq)) FROM audit")
+                .unwrap_or_default()
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        drop_schema(&self.dropper, &self.config);
+    }
+}
+
+#[test]
+fn the_owner_marks_a_stopped_schema_once() {
+    let Some(base) = base("the_owner_marks_a_stopped_schema_once") else {
+        return;
+    };
+    let db = Stopped::new(&base, 4);
+    let before = db.state();
+    assert_eq!(
+        enable_tenancy(&db.config, &ask(true)).unwrap(),
+        EnableReport::DryRun
+    );
+    assert_eq!(db.state(), before, "a dry run writes nothing");
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let text = db
+        .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
+        .unwrap();
+    assert_eq!(TenancyMarker::parse(&text).unwrap(), marker);
+    assert_eq!(
+        db.text("SELECT value FROM audit_meta WHERE key = 'min_reader_version'")
+            .as_deref(),
+        Some("2")
+    );
+    // The shipped reader refuses the schema; a build that reads the tenancy records reads it
+    // as pending.
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    let Err(shipped) = PostgresAudit::open(&db.config, &fence) else {
+        panic!("the shipped reader opened a marked schema");
+    };
+    assert!(
+        shipped.to_string().contains("min_reader_version"),
+        "{shipped}"
+    );
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let log = PostgresAudit::open(&db.config, &fence).unwrap();
+    let TenancyState::Pending(p) = log.tenancy_state().unwrap() else {
+        panic!("not pending");
+    };
+    assert_eq!(p.marker, marker);
+    drop(log);
+    // A node leads: refused, even to report.
+    let e = enable_tenancy(&db.config, &ask(true)).unwrap_err();
+    assert_eq!(refused(e), "in_use");
+}
+
+/// The mark takes the default chain's head as the store's reads do (`audit_head`), which the
+/// server's first record names. The two reads cannot differ on a schema the command marks:
+/// no commit leaves a row above the head, and a row planted there past the guards fails the
+/// command's check of the default chain, so nothing is marked.
+#[test]
+fn a_row_above_the_head_is_never_marked() {
+    let Some(base) = base("a_row_above_the_head_is_never_marked") else {
+        return;
+    };
+    let db = Stopped::new(&base, 3);
+    let above = format!(
+        "SET LOCAL session_replication_role = replica; {}",
+        crate::audit::forged_row(
+            4,
+            "(SELECT entry_hash FROM audit WHERE seq = 3)",
+            "above-the-head",
+            r#"{"id":"above-the-head"}"#,
+            "(SELECT epoch FROM audit WHERE seq = 3)",
+        )
+    );
+    db.dropper.with_raw_tx(|tx| tx.batch(&above)).unwrap();
+    assert_eq!(
+        db.text(
+            "SELECT max(seq)::text || '/' || (SELECT seq FROM audit_head WHERE id = 1) FROM audit"
+        )
+        .as_deref(),
+        Some("4/3")
+    );
+    let before = db.state();
+    let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+    assert_eq!(refused(e), "chain_broken");
+    assert_eq!(db.state(), before, "a refused command writes nothing");
+}
+
+#[test]
+fn the_command_refuses_while_a_node_leads() {
+    let Some(base) = base("the_command_refuses_while_a_node_leads") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    for dry_run in [true, false] {
+        let e = enable_tenancy(&schema.config, &ask(dry_run)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(refused(e), "in_use");
+    }
+    let marker: i64 = schema
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text("SELECT count(*)::text FROM audit_meta WHERE key = 'tenancy'")
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(marker, 0);
+}
+
+/// A schema that was never migrated is not current; a tenant chain without a marker is
+/// refused.
+#[test]
+fn the_command_refuses_what_it_cannot_enable() {
+    let Some(base) = base("the_command_refuses_what_it_cannot_enable") else {
+        return;
+    };
+    let mut missing = base.clone();
+    missing.schema = fresh("pgnone");
+    let e = enable_tenancy(&missing, &ask(true)).unwrap_err();
+    assert_eq!(refused(e), "schema_not_current");
+
+    let db = Stopped::with(&base, 1, true);
+    for dry_run in [true, false] {
+        let e = enable_tenancy(&db.config, &ask(dry_run)).unwrap_err();
+        assert_eq!(refused(e), "tenant_rows");
+    }
+    let bad = EnableCommand {
+        operator: "Not Allowed".into(),
+        ..ask(false)
+    };
+    assert_eq!(
+        refused(enable_tenancy(&db.config, &bad).unwrap_err()),
+        "operator_invalid"
+    );
+}
+
+/// The runtime role cannot write the marker or raise `min_reader_version`: the guard keeps
+/// both to the owner, so a server's store never turns tenancy on.
+#[test]
+fn the_runtime_role_cannot_write_the_marker() {
+    let Some(base) = base("the_runtime_role_cannot_write_the_marker") else {
+        return;
+    };
+    if !roles_ready("the_runtime_role_cannot_write_the_marker", &base) {
+        return;
+    }
+    // Migrated with the roles there, so the grants are made.
+    let schema = Schema::new(base);
+    let text = TenancyMarker::new("ops", crate::t0()).unwrap().to_text();
+    let marker = as_role(
+        &schema,
+        "attenuo_runtime",
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}')",
+            text.replace('\'', "''")
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        marker
+            .to_string()
+            .contains("written only by the schema's owner"),
+        "{marker}"
+    );
+    let raise = as_role(
+        &schema,
+        "attenuo_runtime",
+        "UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+    )
+    .unwrap_err();
+    assert!(
+        raise.to_string().contains("changed by a migration"),
+        "{raise}"
+    );
+    // The store opened as the runtime role: refused, nothing written.
+    let mut runtime = schema.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &schema.fence).unwrap();
+    let marker = TenancyMarker::new("ops", crate::t0()).unwrap();
+    assert!(log.enable_mark(&marker).is_err());
+    assert_eq!(log.tenancy_state().unwrap(), TenancyState::NotEnabled);
+}
+
+/// Another session holds the migration's lock: the command refuses as `in_use`, even to
+/// report, and writes nothing; once the lock is free it marks the schema.
+#[test]
+fn the_command_refuses_while_the_migration_lock_is_held() {
+    let Some(base) = base("the_command_refuses_while_the_migration_lock_is_held") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    let id = attenuo_audit::postgres::migrate_lock_id_for_tests(&db.config.schema);
+    let refusals = db
+        .dropper
+        .with_raw_tx(|tx| {
+            let got = tx.value_text(&format!("SELECT pg_try_advisory_xact_lock({id})::text"))?;
+            assert_eq!(got, "true");
+            Ok([true, false].map(|dry_run| enable_tenancy(&db.config, &ask(dry_run))))
+        })
+        .unwrap();
+    for e in refusals {
+        assert_eq!(refused(e.unwrap_err()), "in_use");
+    }
+    assert_eq!(db.state(), before, "nothing written while the lock is held");
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked once the lock is free");
+    };
+    // The command freed its own session's lock: another session takes it.
+    let free = db
+        .dropper
+        .with_raw_tx(|tx| tx.value_text(&format!("SELECT pg_try_advisory_xact_lock({id})::text")))
+        .unwrap();
+    assert_eq!(free, "true");
+    // The marker says what `min_reader_version` was before the command raised it.
+    assert_eq!(marker.reader_before, 1);
+    let text = db
+        .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
+        .unwrap();
+    assert_eq!(TenancyMarker::parse(&text).unwrap().reader_before, 1);
+}
+
+/// On a pending schema the runtime role can append the platform chain's first record before
+/// the server does. A record that names a default head the default chain does not hold is
+/// refused by every read of the state.
+#[test]
+fn a_first_record_the_runtime_role_plants_is_checked() {
+    let Some(base) = base("a_first_record_the_runtime_role_plants_is_checked") else {
+        return;
+    };
+    if !roles_ready("a_first_record_the_runtime_role_plants_is_checked", &base) {
+        return;
+    }
+    let db = Stopped::new(&base, 3);
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &fence).unwrap();
+    let head = attenuo_audit::AuditLog::entry_at(&log, 3)
+        .unwrap()
+        .unwrap()
+        .entry_hash;
+    let mut forged = head.clone();
+    forged.replace_range(0..1, if head.starts_with('0') { "1" } else { "0" });
+    let info = attenuo_core::TenancyInfo {
+        step: attenuo_core::TenancyStep::PlatformStart,
+        platform_genesis: attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM),
+        platform_kid: "planted-kid".into(),
+        default_head_seq: Some(3),
+        default_head_hash: Some(forged),
+        platform_first_hash: None,
+        marker: attenuo_audit::enable::marker_digest(&marker.to_text()),
+    };
+    let record = attenuo_audit::enable::enable_record(
+        &marker,
+        marker.platform_record_id,
+        info,
+        time::OffsetDateTime::now_utc(),
+    );
+    // The runtime role may write the platform chain: the append is taken.
+    attenuo_audit::AuditChainsIn::chain_append(
+        &log,
+        &attenuo_core::TenantId::platform(),
+        record,
+        attenuo_audit::ChainOptions::default(),
+    )
+    .unwrap();
+    let Err(attenuo_audit::AuditError::Tenancy { code, .. }) = log.tenancy_state() else {
+        panic!("a planted first record was read as the server's");
+    };
+    assert_eq!(code, attenuo_audit::enable::TENANCY_RECORDS_MISMATCH);
+}
+
+/// A first record the runtime role writes in the server's form, with an anchor of the default
+/// chain it plants past the head that record names, leaves the store pending: the rows after
+/// that head are kept, so the anchor row is no prune and does not stand for the default
+/// chain's record, which the server then writes.
+#[test]
+fn an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record() {
+    planted_anchor_leaves_pending(
+        "an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record",
+        false,
+    );
+}
+
+/// As above, with a gap after the head the first record names: the runtime role moves the
+/// head past a seq no row holds and writes the next row on it, which the guards let through
+/// (the head is checked against the top row only). The rows after that head are then "gone"
+/// with no prune, so the anchor must be one a prune left (marked done, or signed) to stand
+/// for the default chain's record; a planted one is passed over and the store stays pending.
+#[test]
+fn a_gap_and_an_anchor_the_runtime_role_plants_do_not_stand_for_the_default_record() {
+    planted_anchor_leaves_pending(
+        "a_gap_and_an_anchor_the_runtime_role_plants_do_not_stand_for_the_default_record",
+        true,
+    );
+}
+
+fn planted_anchor_leaves_pending(test: &str, gap: bool) {
+    let Some(base) = base(test) else {
+        return;
+    };
+    if !roles_ready(test, &base) {
+        return;
+    }
+    let db = Stopped::new(&base, 3);
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &fence).unwrap();
+    let head = attenuo_audit::AuditLog::entry_at(&log, 3)
+        .unwrap()
+        .unwrap()
+        .entry_hash;
+    let info = attenuo_core::TenancyInfo {
+        step: attenuo_core::TenancyStep::PlatformStart,
+        platform_genesis: attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM),
+        platform_kid: "planted-kid".into(),
+        default_head_seq: Some(3),
+        default_head_hash: Some(head),
+        platform_first_hash: None,
+        marker: attenuo_audit::enable::marker_digest(&marker.to_text()),
+    };
+    let record = attenuo_audit::enable::enable_record(
+        &marker,
+        marker.platform_record_id,
+        info,
+        time::OffsetDateTime::now_utc(),
+    );
+    attenuo_audit::AuditChainsIn::chain_append(
+        &log,
+        &attenuo_core::TenantId::platform(),
+        record,
+        attenuo_audit::ChainOptions::default(),
+    )
+    .unwrap();
+    let pending = |log: &PostgresAudit| match log.tenancy_state() {
+        Ok(TenancyState::Pending(p)) => assert!(p.platform_done && !p.default_done),
+        other => panic!("not pending with the first record done: {other:?}"),
+    };
+    pending(&log);
+    // Rows 4, 5 and 6 (with `gap`, the head moved to 4 with no row there, and rows 5 and 6 on
+    // it), a checkpoint row at 5 and an anchor through 5 whose prune record is 6, all in one
+    // transaction as the runtime role: what the guards ask for. A checkpoint names a row that
+    // is there, so the gap is below the anchor.
+    let row = |seq: u64, prev: &str| {
+        let id = format!("planted-{seq}");
+        crate::audit::forged_row(
+            seq,
+            prev,
+            &id,
+            &format!(r#"{{"id":"{id}"}}"#),
+            "cluster_epoch_locked()",
+        )
+    };
+    let hash_of = |seq: u64| format!("(SELECT entry_hash FROM audit WHERE seq = {seq})");
+    let (first, at_4) = if gap {
+        // A hash no row holds, made here so that no hash-shaped text is written down.
+        let at_4 = "repeat('ab', 32)".to_string();
+        (
+            format!(
+                "UPDATE audit_head SET seq = 4, entry_hash = {at_4}, \
+                 epoch = cluster_epoch_locked() WHERE id = 1"
+            ),
+            at_4,
+        )
+    } else {
+        (row(4, &hash_of(3)), hash_of(4))
+    };
+    let plant = format!(
+        "SET LOCAL ROLE attenuo_runtime; {first}; {}; {}; \
+         UPDATE audit_head SET seq = 6, entry_hash = {}, epoch = cluster_epoch_locked() \
+         WHERE id = 1; \
+         INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT 5, {}, \
+         '2026-01-01T00:00:00Z', 'planted-kid', 'planted'; \
+         INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+         previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) \
+         SELECT 5, {}, 6, {}, NULL, NULL, '2026-01-01T00:00:00Z', 'planted-kid', 'planted', \
+         'deleting', NULL",
+        row(5, &at_4),
+        row(6, &hash_of(5)),
+        hash_of(6),
+        hash_of(5),
+        hash_of(5),
+        hash_of(6),
+    );
+    let admin = PostgresLeaseStore::open(&db.config, &fence).unwrap();
+    admin.with_write_tx(|_, tx| tx.batch(&plant)).unwrap();
+    // The anchor is taken by the guards, and is past the head the first record names; with
+    // `gap`, row 4 is not there and rows 5 and 6 are.
+    let check = format!(
+        "DO $c$ BEGIN IF NOT EXISTS (SELECT 1 FROM audit_anchors WHERE through_seq = 5) \
+         THEN RAISE EXCEPTION 'no anchor'; END IF; \
+         IF {gap} = EXISTS (SELECT 1 FROM audit WHERE seq = 4) \
+         OR (SELECT count(*) FROM audit WHERE seq IN (5, 6)) <> 2 \
+         THEN RAISE EXCEPTION 'not the rows planted'; END IF; END $c$"
+    );
+    admin.with_write_tx(|_, tx| tx.batch(&check)).unwrap();
+    pending(&log);
+}

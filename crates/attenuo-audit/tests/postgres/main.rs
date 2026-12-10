@@ -12,7 +12,8 @@
 //! not at all (`recorded.rs`); and that migration 11 rewrites no table (`migrate_tenant.rs`);
 //! and row-level security on the tenant tables (`row_security.rs`); and the audit chains of
 //! the tenants other than the default, their triggers and their checkpoints (`tenant_chain.rs`);
-//! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`).
+//! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`);
+//! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -37,6 +38,7 @@ mod cluster_lease;
 mod cluster_rules;
 mod cluster_tables;
 mod connection;
+mod enable;
 mod fault_matrix;
 mod import;
 mod lock_facts;

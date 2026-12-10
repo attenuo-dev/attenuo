@@ -475,10 +475,12 @@ fn reconcile_in(
     for w in stop {
         w.stop_now();
     }
-    // The checkpoint sink's lanes of the tenants no longer served stop too.
+    // The checkpoint sink's lanes of the tenants no longer served stop too. The platform
+    // chain's lane is no tenant's: it is never retired.
     if only.is_none() {
         if let Some(sink) = &state.checkpoint_sink {
-            sink.retire_lanes_except(|n| runs(state, others, n));
+            let platform = attenuo_core::TenantId::platform();
+            sink.retire_lanes_except(|n| n == platform.as_str() || runs(state, others, n));
         }
     }
 }

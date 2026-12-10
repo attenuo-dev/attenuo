@@ -474,7 +474,7 @@ pub fn single_writer_latch(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // A file that may hold records of a format this build does not read is neither read
     // nor written here, as at every other open.
-    super::migrations::check_reader_version(&tx, crate::READER_VERSION)?;
+    super::migrations::check_reader_version(&tx, super::reader_of(&tx))?;
     let raw = meta(&tx, SINGLE_WRITER_MARKER_KEY)?;
     let (marker, unreadable_marker) = match raw.as_deref().map(parse_marker) {
         None => (None, None),
