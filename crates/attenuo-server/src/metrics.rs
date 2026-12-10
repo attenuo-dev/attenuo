@@ -378,6 +378,10 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// Tenancy is on: the drift and mismatch series of the cluster's digests also name the
+    /// sets of `[tenancy]` ([`Metrics::show_tenancy_digest_sets`]); without it they name the
+    /// five they always named.
+    tenancy_digest_sets: std::sync::atomic::AtomicBool,
     /// Client certificates accepted through an intermediate CA the client sent that has no
     /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
     client_certificate_crl_unchecked: [AtomicU64; 2],
@@ -512,6 +516,7 @@ impl Default for Metrics {
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
             cluster: std::sync::OnceLock::new(),
+            tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
@@ -1060,6 +1065,13 @@ impl Metrics {
     /// Read the leadership counters of this node at every render.
     pub fn watch_cluster(&self, counters: Arc<crate::cluster::ClusterCounters>) {
         let _ = self.cluster.set(counters);
+    }
+
+    /// Write the `[tenancy]` sets of `cluster_digest_drift` and
+    /// `cluster_takeover_digest_mismatches_total` (`guard`, `tenants`, `tenant_keys`,
+    /// `platform_keys`) from now on: set when tenancy is on; without it the series are as before.
+    pub fn show_tenancy_digest_sets(&self) {
+        self.tenancy_digest_sets.store(true, Ordering::Relaxed);
     }
 
     /// Show the tenants' egress counters (`egress_own_listener_refused_total`): set once,
@@ -2113,6 +2125,12 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.takeover_backoffs.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_takeover_backoffs_total {n}");
+        // The sets of `[tenancy]` only with tenancy on: without it the series are as before.
+        let sets = if self.tenancy_digest_sets.load(Ordering::Relaxed) {
+            &crate::cluster_status::DRIFT_SETS[..]
+        } else {
+            &crate::cluster_status::DRIFT_SETS[..crate::cluster_status::SETS.len()]
+        };
         header_lines(
             out,
             "cluster_takeover_digest_mismatches_total",
@@ -2120,7 +2138,7 @@ impl Metrics {
              the last leader recorded (Postgres), by set. Always 0 on SQLite.",
             "counter",
         );
-        for (i, set) in crate::cluster_status::SETS.iter().enumerate() {
+        for (i, set) in sets.iter().enumerate() {
             let n = counters.map_or(0, |c| {
                 c.takeover_digest_mismatches[i].load(Ordering::Relaxed)
             });
@@ -2137,7 +2155,7 @@ impl Metrics {
              set. Always 0 on SQLite.",
             "gauge",
         );
-        for (i, set) in crate::cluster_status::SETS.iter().enumerate() {
+        for (i, set) in sets.iter().enumerate() {
             let n = counters.map_or(0, |c| c.digest_drift[i].load(Ordering::Relaxed));
             let _ = writeln!(out, "{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} {n}");
         }
@@ -3242,6 +3260,52 @@ mod tests {
             assert!(text.contains(&format!("{line}\n")), "{line}\n{text}");
         }
         assert!(!text.contains("attenuo_audit_checkpoint_last_timestamp_seconds 0\n"));
+    }
+
+    /// Without tenancy the drift and mismatch series name the five sets they always named;
+    /// with it, also the guard, the tenants, the tenants' keys and the platform chain's key,
+    /// one sample each (no tenant label), with the counts the node keeps.
+    #[test]
+    fn the_tenancy_digest_sets_are_written_only_with_tenancy() {
+        let m = Metrics::new();
+        let counters = Arc::new(crate::cluster::ClusterCounters::default());
+        m.watch_cluster(Arc::clone(&counters));
+        let samples = |out: &str, name: &str| -> Vec<String> {
+            out.lines()
+                .filter(|l| l.starts_with(&format!("{PREFIX}_{name}{{")))
+                .map(str::to_owned)
+                .collect()
+        };
+        let out = m.render();
+        for name in [
+            "cluster_digest_drift",
+            "cluster_takeover_digest_mismatches_total",
+        ] {
+            let got = samples(&out, name);
+            let want: Vec<String> = crate::cluster_status::SETS
+                .iter()
+                .map(|set| format!("{PREFIX}_{name}{{set=\"{set}\"}} 0"))
+                .collect();
+            assert_eq!(got, want, "{name}");
+        }
+        counters.digest_drift[7].store(1, Ordering::SeqCst);
+        counters.takeover_digest_mismatches[5].store(2, Ordering::SeqCst);
+        m.show_tenancy_digest_sets();
+        let out = m.render();
+        let drift = samples(&out, "cluster_digest_drift");
+        assert_eq!(drift.len(), 9, "{drift:?}");
+        assert!(drift.contains(&format!(
+            "{PREFIX}_cluster_digest_drift{{set=\"tenant_keys\"}} 1"
+        )));
+        assert!(drift.contains(&format!("{PREFIX}_cluster_digest_drift{{set=\"guard\"}} 0")));
+        let mismatches = samples(&out, "cluster_takeover_digest_mismatches_total");
+        assert_eq!(mismatches.len(), 9, "{mismatches:?}");
+        assert!(mismatches.contains(&format!(
+            "{PREFIX}_cluster_takeover_digest_mismatches_total{{set=\"guard\"}} 2"
+        )));
+        for set in ["tenants", "platform_keys"] {
+            assert!(drift.contains(&format!("{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} 0")));
+        }
     }
 
     /// The TLS series are written at zero from the start, with a fixed label set.

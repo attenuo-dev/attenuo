@@ -703,7 +703,10 @@ pub async fn reload_tenant_keys(
                             name.clone(),
                             Arc::new(entry.replaced(
                                 entry.issuer_url().to_owned(),
-                                Err(KeyLoadError::Unjudged(text)),
+                                Err(KeyLoadError::Unjudged(crate::tenancy::keys::Unjudged::of(
+                                    text,
+                                    Some(&new),
+                                ))),
                             )),
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
@@ -792,6 +795,12 @@ pub async fn reload_tenant_keys(
                 // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
                 crate::tenancy::forget_unserved(s);
             }
+            // The tenants' keys digests in the digests in force: on a leader on Postgres serving
+            // a term, after the swap (the record went in the tenant's own chain). A failure is
+            // logged, and the digests in force then name the keys before the change, so a
+            // standby with the new key files is refused at a takeover until they are recorded
+            // or accepted (fail closed).
+            crate::cluster_status::record_in_force_now(s);
             tracing::info!(
                 tenant = %name,
                 signing_kid = %new_signing,
@@ -1139,7 +1148,12 @@ pub(crate) async fn judge_before_keys(
                                         if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
                                             s.leadership.found_rollback(why);
                                         }
-                                        Err(KeyLoadError::Unjudged(unjudged(&v)))
+                                        Err(KeyLoadError::Unjudged(
+                                            crate::tenancy::keys::Unjudged::of(
+                                                unjudged(&v),
+                                                Some(&k),
+                                            ),
+                                        ))
                                     }
                                 }
                             }

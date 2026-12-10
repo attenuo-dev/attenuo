@@ -360,11 +360,25 @@ impl Tenancy {
     ///
     /// When the directory itself cannot be read.
     pub fn files_digests(&self) -> Result<BTreeMap<String, Result<String, String>>, String> {
+        Ok(self
+            .files_states()?
+            .into_iter()
+            .map(|(name, d)| (name, d.map(|(digest, _)| digest)))
+            .collect())
+    }
+
+    /// As [`files_digests`](Self::files_digests), each digest with whether the tenant's
+    /// `tenant.toml` enables it now ([`spec::files_digest_enabled`]).
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read.
+    pub fn files_states(&self) -> Result<BTreeMap<String, Result<(String, bool), String>>, String> {
         let (ids, _) = self.entries()?;
         Ok(ids
             .into_iter()
             .map(|id| {
-                let d = spec::files_digest(&self.directory, &id);
+                let d = spec::files_digest_enabled(&self.directory, &id);
                 (id.as_str().to_owned(), d)
             })
             .collect())
@@ -498,13 +512,19 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
         let mut taken = Vec::new();
         for (tenant, why) in &held {
             let name = tenant.as_str();
-            if let Some(k) = next.get(name).filter(|k| k.keys().is_ok()) {
+            if let Some((k, held)) = next
+                .get(name)
+                .and_then(|k| k.keys().ok().map(|held| (k, held)))
+            {
                 let refused = k.replaced(
                     k.issuer_url().to_owned(),
-                    Err(keys::KeyLoadError::Unjudged(format!(
-                        "its audit chain could not be judged against the rollback reference \
-                         under its keys when the node's database connection was opened again: \
-                         {why}; it has no keys until a reload judges it"
+                    Err(keys::KeyLoadError::Unjudged(keys::Unjudged::of(
+                        format!(
+                            "its audit chain could not be judged against the rollback \
+                             reference under its keys when the node's database connection was \
+                             opened again: {why}; it has no keys until a reload judges it"
+                        ),
+                        Some(&held),
                     ))),
                 );
                 next.insert(name.to_owned(), Arc::new(refused));

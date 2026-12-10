@@ -216,11 +216,11 @@ pub struct ClusterCounters {
     /// Runs of the background jobs, by [`Job`] (tests read them).
     pub job_runs: [AtomicU64; 3],
     /// Takeovers refused because the digests of this node's files differ from the digests
-    /// in force, by set ([`crate::cluster_status::SETS`]).
-    pub takeover_digest_mismatches: [AtomicU64; 5],
-    /// Whether this node's files differ from the digests in force, by set, at its last check
-    /// (`1`) or not (`0`).
-    pub digest_drift: [AtomicU64; 5],
+    /// in force, by set ([`crate::cluster_status::DRIFT_SETS`]).
+    pub takeover_digest_mismatches: [AtomicU64; crate::cluster_status::DRIFT_SETS.len()],
+    /// Whether this node's files differ from the digests in force, by set
+    /// ([`crate::cluster_status::DRIFT_SETS`]), at its last check (`1`) or not (`0`).
+    pub digest_drift: [AtomicU64; crate::cluster_status::DRIFT_SETS.len()],
     /// Takeovers this node did not try because its clock was too far from the database's.
     pub takeover_skew_refusals: AtomicU64,
     /// The last gap between this node's clock and the database's, in microseconds (the

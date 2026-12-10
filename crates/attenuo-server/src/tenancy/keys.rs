@@ -152,7 +152,54 @@ pub enum KeyLoadError {
     Shared(String),
     /// The tenant's chain could not be judged against the rollback reference under the keys
     /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
-    Unjudged(String),
+    Unjudged(Unjudged),
+}
+
+/// Why a tenant's keys are held ([`KeyLoadError::Unjudged`]): the text shown, and the
+/// cluster digest of the keys read and held (the one their files give,
+/// `crate::cluster_status::keys_digest`), when keys were read. A held tenant signs and verifies
+/// nothing, but its files hold those keys: the cluster's digests compare it by them, so a node
+/// that holds a tenant it cannot judge does not differ from a leader that served the same key
+/// files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unjudged {
+    shown: String,
+    read: Option<String>,
+}
+
+impl Unjudged {
+    /// Held keys `read` (`None` when none were read), with why as `shown`.
+    pub(crate) fn of(shown: String, read: Option<&IssuerKeys>) -> Self {
+        Self {
+            shown,
+            read: read.map(crate::cluster_status::keys_digest),
+        }
+    }
+
+    /// The same keys held, with why as `shown`.
+    pub(crate) fn with_shown(&self, shown: String) -> Self {
+        Self {
+            shown,
+            read: self.read.clone(),
+        }
+    }
+
+    /// The cluster digest of the keys held, when keys were read.
+    pub(crate) fn read_digest(&self) -> Option<&str> {
+        self.read.as_deref()
+    }
+}
+
+impl From<String> for Unjudged {
+    fn from(shown: String) -> Self {
+        Self { shown, read: None }
+    }
+}
+
+impl From<&str> for Unjudged {
+    fn from(shown: &str) -> Self {
+        shown.to_owned().into()
+    }
 }
 
 impl KeyLoadError {
@@ -172,10 +219,8 @@ impl KeyLoadError {
 impl std::fmt::Display for KeyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::File(_, shown)
-            | Self::Signer(shown)
-            | Self::Shared(shown)
-            | Self::Unjudged(shown) => f.write_str(shown),
+            Self::File(_, shown) | Self::Signer(shown) | Self::Shared(shown) => f.write_str(shown),
+            Self::Unjudged(held) => f.write_str(&held.shown),
         }
     }
 }
@@ -372,6 +417,55 @@ impl KeySource {
         }
         let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
         crate::issuer_keys::read_key_files_blocking(config, &signing, &previous).map_err(file_error)
+    }
+}
+
+impl KeySource {
+    /// The keys of `tenant`'s key files as they are on disk now, for the cluster report: never
+    /// a key made, never a Vault call (`None` for a Vault source, whose pin is what the report
+    /// compares), `Ok(None)` when there is no signing key file. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`] for a key that cannot be read, every path shown under `<keys>`.
+    pub(crate) fn read_files_for_report(
+        &self,
+        tenant: &TenantId,
+        config: IssuerConfig,
+    ) -> Option<Result<Option<IssuerKeys>, KeyLoadError>> {
+        let dir = self.dir_of(tenant)?;
+        let signing = dir.join(SIGNING_FILE);
+        if let Err(e) = std::fs::symlink_metadata(&signing) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Some(Ok(None));
+            }
+        }
+        Some(self.load_files(&dir, config, false).and_then(|issuer| {
+            IssuerKeys::new(issuer)
+                .map(Some)
+                .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+        }))
+    }
+
+    /// The pin of `tenant`'s Vault key (`[tenancy.vault.tenants.<tenant>]`, or
+    /// `[tenancy.vault.platform]` for the platform chain), as read at start: `None` for a key
+    /// file source or a tenant with no pin.
+    pub(crate) fn vault_pin(&self, tenant: &TenantId) -> Option<&TenantVaultKey> {
+        match self {
+            Self::Directory(_) => None,
+            Self::Vault { pins, platform, .. } => {
+                if tenant.is_platform() {
+                    platform.as_ref()
+                } else {
+                    pins.get(tenant.as_str())
+                }
+            }
+        }
+    }
+
+    /// Whether the keys are in Vault.
+    pub(crate) fn is_vault(&self) -> bool {
+        matches!(self, Self::Vault { .. })
     }
 }
 

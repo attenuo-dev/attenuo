@@ -1028,6 +1028,7 @@ impl AppState {
         self.tenants
             .replace_keyring(&changing, Arc::clone(&keyring));
         self.metrics.watch_egress(tenancy.egress().counters());
+        self.metrics.show_tenancy_digest_sets();
         self.tenancy = Some(Arc::new(tenancy));
         // The full rollback check judges the tenants registered at each run from now on (a
         // takeover's, a reconnect's), not only those of the start.
@@ -1810,12 +1811,22 @@ impl TenancyAtStart {
         for (tenant, why) in held {
             let name = tenant.as_str();
             if let Some(k) = next.get(name) {
+                let shown = format!(
+                    "its audit chain could not be judged against the rollback reference under \
+                     its keys at start: {why}; it has no keys until a reload judges it"
+                );
+                // The keys read and now held, for the cluster's digests (or those an earlier
+                // hold kept).
+                let held = match k.keys() {
+                    Ok(keys) => crate::tenancy::keys::Unjudged::of(shown, Some(&keys)),
+                    Err(crate::tenancy::keys::KeyLoadError::Unjudged(before)) => {
+                        before.with_shown(shown)
+                    }
+                    Err(_) => shown.into(),
+                };
                 let refused = k.replaced(
                     k.issuer_url().to_owned(),
-                    Err(crate::tenancy::keys::KeyLoadError::Unjudged(format!(
-                        "its audit chain could not be judged against the rollback reference \
-                         under its keys at start: {why}; it has no keys until a reload judges it"
-                    ))),
+                    Err(crate::tenancy::keys::KeyLoadError::Unjudged(held)),
                 );
                 next.insert(name.to_owned(), Arc::new(refused));
             }

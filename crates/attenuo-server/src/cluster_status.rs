@@ -16,6 +16,17 @@
 //! leader enforced does not take over without an operator's acceptance. Without `[tenancy]`
 //! there is no such digest, so the digests of a server without it are what they were.
 //!
+//! **The keys of the tenants and of the platform chain** (with `[tenancy]` on): one digest per
+//! tenant, `tenant-keys:<name>` ([`TENANT_KEYS_PREFIX`]), and one of the platform chain's key,
+//! `platform-keys` ([`PLATFORM_KEYS`]). With key files, the digest of the signing `kid` and
+//! every verifying `kid`, as the `keys` set's ([`keys_digest`]); with Vault, the digest of the
+//! pin (`key_version` and `expected_kids`), which needs no Vault call ([`pin_digest`]);
+//! [`NOKEY`] for a tenant without keys (disabled, or its keys refused). A tenant held because
+//! its chain could not be judged keeps the digest of the keys it read and holds. No digest
+//! holds a key or a `kid`: each is a SHA-256 of `kid`s, which are themselves digests of
+//! public keys, or of a pin. They are compared as the sets are, and a takeover whose keys
+//! differ from the ones in force is refused, with the same override.
+//!
 //! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
 //! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
 //! memory and on disk), in `GET /admin/cluster` and in each node's row.
@@ -65,6 +76,53 @@ pub const TENANT_PREFIX: &str = "tenant:";
 /// [`SETS`] and before the tenants.
 pub const GUARD: &str = "guard";
 
+/// The prefix of a tenant's keys digest: `tenant-keys:<name>`, one per tenant other than the
+/// default that is loaded, with `[tenancy]` on ([`keys_digest`] or [`pin_digest`] of the keys
+/// it holds, [`NOKEY`] without keys). Compared after the tenants.
+pub const TENANT_KEYS_PREFIX: &str = "tenant-keys:";
+
+/// The digest of the platform chain's key, with `[tenancy]` on: [`keys_digest`] or
+/// [`pin_digest`] of the key the platform chain signs with, [`NOKEY`] without one. Compared
+/// after the guard and before the tenants.
+pub const PLATFORM_KEYS: &str = "platform-keys";
+
+/// The keys digest of a tenant, or of the platform chain, with no keys.
+pub const NOKEY: &str = "nokey";
+
+/// The `set` labels of the drift and mismatch series, in their order: the [`SETS`], then the
+/// digests of `[tenancy]` (the guard, every tenant's files counted as one, every tenant's keys
+/// counted as one, the platform chain's key). One sample each, never one per tenant, so the
+/// series stay bounded. The last four are written only with `[tenancy]` on.
+pub const DRIFT_SETS: [&str; 9] = [
+    "keys",
+    "policies",
+    "operators",
+    "agents",
+    "tls",
+    "guard",
+    "tenants",
+    "tenant_keys",
+    "platform_keys",
+];
+
+/// The index in [`DRIFT_SETS`] that the digest named `digest` counts under.
+pub fn drift_set(digest: &str) -> Option<usize> {
+    let set = if let Some(i) = SETS.iter().position(|s| *s == digest) {
+        return Some(i);
+    } else if digest == GUARD {
+        "guard"
+    } else if digest.starts_with(TENANT_PREFIX) {
+        "tenants"
+    } else if digest.starts_with(TENANT_KEYS_PREFIX) {
+        "tenant_keys"
+    } else if digest == PLATFORM_KEYS {
+        "platform_keys"
+    } else {
+        return None;
+    };
+    DRIFT_SETS.iter().position(|s| *s == set)
+}
+
 /// The digest of a set that has nothing in force (no `policy.policies_path`, no
 /// `[server.tls]`).
 pub const NONE: &str = "none";
@@ -99,23 +157,30 @@ impl Digests {
     }
 
     /// The sets whose digests differ between `self` and `other` (a set missing on one side
-    /// differs): the [`SETS`] in order, then the platform guard ([`GUARD`]) when either side
-    /// names it, then each tenant (`tenant:<name>`) either side names, in name order. A tenant
-    /// one side has and the other has not differs, as a set does: an older node, which names no
-    /// tenant, differs from one with tenants loaded; so does the guard.
+    /// differs): the [`SETS`] in order, then the platform guard ([`GUARD`]) and the platform
+    /// chain's key ([`PLATFORM_KEYS`]) when either side names them, then each tenant
+    /// (`tenant:<name>`) either side names, in name order, then each tenant's keys
+    /// (`tenant-keys:<name>`), in name order. A tenant one side has and the other has not
+    /// differs, as a set does: an older node, which names no tenant, differs from one with
+    /// tenants loaded; so do the guard and the keys.
     pub fn differing(&self, other: &Self) -> Vec<String> {
-        let tenants: std::collections::BTreeSet<&String> = self
-            .0
-            .keys()
-            .chain(other.0.keys())
-            .filter(|k| k.starts_with(TENANT_PREFIX))
-            .collect();
-        let guard =
-            (self.0.contains_key(GUARD) || other.0.contains_key(GUARD)).then(|| GUARD.to_owned());
+        let named = |prefix: &str| -> std::collections::BTreeSet<String> {
+            self.0
+                .keys()
+                .chain(other.0.keys())
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect()
+        };
+        let either = |set: &str| {
+            (self.0.contains_key(set) || other.0.contains_key(set)).then(|| set.to_owned())
+        };
         SETS.iter()
             .map(|s| (*s).to_owned())
-            .chain(guard)
-            .chain(tenants.into_iter().cloned())
+            .chain(either(GUARD))
+            .chain(either(PLATFORM_KEYS))
+            .chain(named(TENANT_PREFIX))
+            .chain(named(TENANT_KEYS_PREFIX))
             .filter(|s| self.0.get(s) != other.0.get(s))
             .collect()
     }
@@ -132,23 +197,49 @@ impl Digests {
     }
 
     /// Every set `differing` compares when nothing can be compared (a record that does not
-    /// verify or parse): the [`SETS`], the guard when this side names it, and each tenant this
-    /// side names.
+    /// verify or parse): the [`SETS`], the guard and the platform chain's key when this side
+    /// names them, each tenant this side names, and each tenant's keys this side names.
     pub fn all_sets(&self) -> Vec<String> {
+        let mine = |set: &str| self.0.contains_key(set).then(|| set.to_owned());
+        let named = |prefix: &'static str| {
+            self.0
+                .keys()
+                .filter(move |k| k.starts_with(prefix))
+                .cloned()
+        };
         SETS.iter()
             .map(|s| (*s).to_owned())
-            .chain(self.0.contains_key(GUARD).then(|| GUARD.to_owned()))
-            .chain(
-                self.0
-                    .keys()
-                    .filter(|k| k.starts_with(TENANT_PREFIX))
-                    .cloned(),
-            )
+            .chain(mine(GUARD))
+            .chain(mine(PLATFORM_KEYS))
+            .chain(named(TENANT_PREFIX))
+            .chain(named(TENANT_KEYS_PREFIX))
             .collect()
     }
 
     fn set(&mut self, set: &str, digest: String) {
         self.0.insert(set.to_owned(), digest);
+    }
+
+    /// Replace the tenants' keys digests with those of the keys in `keyring` (from
+    /// `source`), for each loaded tenant of `tenants` (the names `tenant:<name>` takes):
+    /// [`tenant_keys_digest`] of its entry, [`NOKEY`] for a tenant without one (disabled).
+    pub(crate) fn set_tenant_keys(
+        &mut self,
+        source: &crate::tenancy::keys::KeySource,
+        tenants: &crate::tenancy::Tenants,
+        keyring: &crate::tenancy::keys::Keyring,
+    ) {
+        self.0.retain(|k, _| !k.starts_with(TENANT_KEYS_PREFIX));
+        for (name, e) in &tenants.entries {
+            if e.spec.is_none() {
+                continue;
+            }
+            let digest = keyring.get(name).map_or_else(
+                || NOKEY.to_owned(),
+                |entry| tenant_keys_digest(source, name, entry),
+            );
+            self.0.insert(format!("{TENANT_KEYS_PREFIX}{name}"), digest);
+        }
     }
 
     /// Replace the tenants' digests with those of `tenants` (each loaded tenant's).
@@ -232,16 +323,82 @@ fn sha_hex(bytes: &[u8]) -> String {
 /// The keys' digest: the signing `kid`, then every verifying `kid` in order. A `kid` is the
 /// digest of its public key, so the same digest means the same keys.
 pub(crate) fn keys_digest(keys: &crate::issuer_keys::IssuerKeys) -> String {
-    let mut kids = keys.kids();
+    kids_digest(&keys.issuer.key_id(), keys.kids())
+}
+
+/// [`keys_digest`] of the signing `kid` `signing` and the verifying `kids`.
+fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
+    kids.sort();
+    sha_hex(format!("signing {signing}\nverifying {}", kids.join(" ")).as_bytes())
+}
+
+/// The digest of a Vault key's pin: its `key_version` and its `expected_kids`, in order. Made
+/// under a text of its own, so it never equals a [`keys_digest`].
+pub(crate) fn pin_digest(pin: &crate::config::TenantVaultKey) -> String {
+    let version = match pin.key_version {
+        crate::config::VaultKeyVersion::Latest => "latest".to_owned(),
+        crate::config::VaultKeyVersion::Number(n) => n.to_string(),
+    };
+    let mut kids = pin.expected_kids.clone();
     kids.sort();
     sha_hex(
         format!(
-            "signing {}\nverifying {}",
-            keys.issuer.key_id(),
+            "vault pin\nkey_version {version}\nexpected_kids {}",
             kids.join(" ")
         )
         .as_bytes(),
     )
+}
+
+/// The keys digest of a tenant's `entry` in the keyring, from `source`: of the keys in force,
+/// or of the keys it read and holds while its chain is not judged
+/// ([`crate::tenancy::keys::Unjudged`]); [`NOKEY`] for a tenant whose keys were refused or
+/// could not be read. With Vault, the digest of the tenant's pin ([`NOKEY`] without one).
+pub(crate) fn tenant_keys_digest(
+    source: &crate::tenancy::keys::KeySource,
+    name: &str,
+    entry: &crate::tenancy::keys::TenantKeys,
+) -> String {
+    let read = match entry.keys() {
+        Ok(keys) => Some(keys_digest(&keys)),
+        Err(crate::tenancy::keys::KeyLoadError::Unjudged(held)) => {
+            held.read_digest().map(str::to_owned)
+        }
+        Err(_) => None,
+    };
+    match (read, source.is_vault()) {
+        (None, _) => NOKEY.to_owned(),
+        (Some(_), true) => attenuo_core::TenantId::parse(name)
+            .ok()
+            .and_then(|t| source.vault_pin(&t))
+            .map_or_else(|| NOKEY.to_owned(), pin_digest),
+        (Some(d), false) => d,
+    }
+}
+
+/// The digest of the platform chain's key in force in `audit`, from `source`: of the `kid`
+/// the chain signs with and every `kid` its trust holds ([`keys_digest`]'s form, so it equals
+/// the digest of the key files that were put on it), or of the pin with Vault; [`NOKEY`] when
+/// the chain has no signer.
+fn platform_keys_in_memory(
+    source: &crate::tenancy::keys::KeySource,
+    audit: &dyn attenuo_audit::AuditStore,
+) -> String {
+    let platform = attenuo_core::TenantId::platform();
+    let Some(signing) = audit.chain_signer_kid(&platform) else {
+        return NOKEY.to_owned();
+    };
+    if source.is_vault() {
+        return source
+            .vault_pin(&platform)
+            .map_or_else(|| NOKEY.to_owned(), pin_digest);
+    }
+    let kids = audit
+        .chain_trust(&platform)
+        .kids()
+        .map(str::to_owned)
+        .collect();
+    kids_digest(&signing, kids)
 }
 
 pub(crate) fn agents_digest(clients: &crate::clientauth::ClientSets) -> String {
@@ -271,10 +428,18 @@ pub fn in_memory(state: &AppState) -> Digests {
     );
     d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
-    if state.tenancy().is_some() {
+    if let Some(tenancy) = state.tenancy() {
         d.set(GUARD, guard_digest(&state.tenants().guard_in_force()));
+        d.set(
+            PLATFORM_KEYS,
+            platform_keys_in_memory(tenancy.key_source(), &**state.unscoped_audit()),
+        );
     }
-    d.set_tenants(&state.tenants().others());
+    let others = state.tenants().others();
+    d.set_tenants(&others);
+    if let Some(tenancy) = state.tenancy() {
+        d.set_tenant_keys(tenancy.key_source(), &others, &state.tenants().keyring());
+    }
     d
 }
 
@@ -323,6 +488,10 @@ pub(crate) struct OnDisk {
     /// Why the platform guard's file could not be read (its digest is [`UNREADABLE`]), when
     /// it could not.
     pub(crate) guard_error: Option<String>,
+    /// Each tenant whose key files could not be read, and `platform` when the platform chain's
+    /// could not, with why (its keys digest is [`UNREADABLE`]). Paths under the keys
+    /// directory are shown as `<keys>`; no text holds a key.
+    pub(crate) key_errors: BTreeMap<String, String>,
 }
 
 impl OnDisk {
@@ -341,6 +510,13 @@ impl OnDisk {
         }
         if let Some(e) = &self.guard_error {
             v["guard_error"] = json!(e);
+        }
+        if !self.key_errors.is_empty() {
+            v["key_errors"] = json!(self
+                .key_errors
+                .iter()
+                .map(|(n, e)| (n.clone(), json!({ "error": e })))
+                .collect::<serde_json::Map<_, _>>());
         }
         v
     }
@@ -420,6 +596,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     // seconds. A tenant whose files cannot be read is `unreadable`, with why.
     let mut tenant_errors = BTreeMap::new();
     let mut guard_error = None;
+    let mut key_errors = BTreeMap::new();
     if let Some(tenancy) = state.tenancy().cloned() {
         // The platform guard: the bytes of `guard_policies` as a guard reload reads them (the
         // same path checks and bound), nothing parsed. A guard file that cannot be read is
@@ -435,17 +612,34 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             });
         d.set(GUARD, guard);
         let scrub = Arc::clone(&tenancy);
-        let found = state
-            .blocking(move |_| tenancy.files_digests())
+        let (found, keys) = state
+            .blocking(move |s| {
+                tenancy.files_states().map(|found| {
+                    let keys = keys_on_disk(&tenancy, &found, &s.metrics);
+                    (found, keys)
+                })
+            })
             .await
             .map_err(|e| format!("tenants: {e}"))?;
-        d.0.retain(|k, _| !k.starts_with(TENANT_PREFIX));
-        for (name, digest) in found {
-            let digest = digest.unwrap_or_else(|e| {
+        d.0.retain(|k, _| !k.starts_with(TENANT_PREFIX) && !k.starts_with(TENANT_KEYS_PREFIX));
+        for (name, state) in found {
+            let digest = state.map(|(digest, _)| digest).unwrap_or_else(|e| {
                 tenant_errors.insert(name.clone(), crate::tenancy::admin::scrub(&scrub, &e));
                 UNREADABLE.to_owned()
             });
             d.set(&format!("{TENANT_PREFIX}{name}"), digest);
+        }
+        // The keys: each tenant's, and the platform chain's, as their files are now.
+        for (name, read) in keys {
+            let digest = read.unwrap_or_else(|e| {
+                key_errors.insert(name.clone(), e);
+                UNREADABLE.to_owned()
+            });
+            if name == attenuo_core::tenant::PLATFORM {
+                d.set(PLATFORM_KEYS, digest);
+            } else {
+                d.set(&format!("{TENANT_KEYS_PREFIX}{name}"), digest);
+            }
         }
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
@@ -464,7 +658,62 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         tls_certificate,
         tenant_errors,
         guard_error,
+        key_errors,
     })
+}
+
+/// The keys digests of this node's key files, as they are on disk now (blocking): for each
+/// tenant of `found` (the tenants directory read now), the digest of its key files when its
+/// `tenant.toml` enables it, [`NOKEY`] when it disables it or there is no signing key file,
+/// [`UNREADABLE`] (with why) when its files cannot be read; then the platform chain's, under
+/// the name `platform`. With Vault, the digest of each pin read at start: nothing asks Vault.
+/// A key is never made here, and only `kid`s leave this function, never a key.
+fn keys_on_disk(
+    tenancy: &crate::tenancy::Tenancy,
+    found: &BTreeMap<String, Result<(String, bool), String>>,
+    metrics: &Arc<crate::metrics::Metrics>,
+) -> BTreeMap<String, Result<String, String>> {
+    let source = tenancy.key_source();
+    let scrub = |e: &dyn std::fmt::Display| source.scrub(&e.to_string());
+    let config = crate::state::issuer_config(tenancy.platform()).map_err(|e| scrub(&e));
+    let of = |tenant: &attenuo_core::TenantId| -> Result<String, String> {
+        if let Some(pin) = source.vault_pin(tenant) {
+            return Ok(pin_digest(pin));
+        }
+        let config = config.clone()?;
+        match source.read_files_for_report(tenant, config) {
+            // Vault, and no pin: no key.
+            None => Ok(NOKEY.to_owned()),
+            Some(Ok(None)) => Ok(NOKEY.to_owned()),
+            Some(Ok(Some(keys))) => Ok(keys_digest(&keys)),
+            Some(Err(e)) => Err(scrub(&e)),
+        }
+    };
+    let mut out = BTreeMap::new();
+    for (name, state) in found {
+        let digest = match (state, attenuo_core::TenantId::parse(name)) {
+            (Ok((_, true)), Ok(tenant)) => of(&tenant),
+            (Ok((_, false)), _) => Ok(NOKEY.to_owned()),
+            // The tenant's own files cannot be read (said in `tenant_errors`).
+            (Err(_), _) => Ok(UNREADABLE.to_owned()),
+            (Ok(_), Err(e)) => Err(e.to_string()),
+        };
+        out.insert(name.clone(), digest);
+    }
+    let platform = attenuo_core::TenantId::platform();
+    let digest = match source.vault_pin(&platform) {
+        Some(pin) => Ok(pin_digest(pin)),
+        None if source.is_vault() => Ok(NOKEY.to_owned()),
+        None => config
+            .clone()
+            .and_then(|config| match source.read_platform(config, metrics) {
+                Ok(None) => Ok(NOKEY.to_owned()),
+                Ok(Some(keys)) => Ok(keys_digest(&keys)),
+                Err(e) => Err(scrub(&e)),
+            }),
+    };
+    out.insert(attenuo_core::tenant::PLATFORM.to_owned(), digest);
+    out
 }
 
 /// The rollback checks of a takeover (ADR-0037 section 7, plan PR 8), its first step after
@@ -864,14 +1113,7 @@ async fn promote_on_postgres(
         );
     }
     if !differs.is_empty() && accepted.is_none() {
-        let counters = state.leadership.counters();
-        for set in &differs {
-            if let Some(i) = SETS.iter().position(|s| s == set) {
-                counters.takeover_digest_mismatches[i]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                counters.digest_drift[i].store(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        count_refused_takeover(&state.leadership.counters(), &differs);
         let sets = differs.join(", ");
         let accept_value = wanted.as_ref().map(DigestOverride::value);
         tracing::error!(
@@ -1472,6 +1714,31 @@ fn note_ceiling(
     }
 }
 
+/// Count a takeover refused for the digests `differs` names: once under each [`DRIFT_SETS`]
+/// entry one of them counts under (two tenants' keys count once, as `tenant_keys`), and the
+/// drift of each such set set to 1.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn count_refused_takeover(counters: &crate::cluster::ClusterCounters, differs: &[String]) {
+    let sets: std::collections::BTreeSet<usize> =
+        differs.iter().filter_map(|d| drift_set(d)).collect();
+    for i in sets {
+        counters.takeover_digest_mismatches[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counters.digest_drift[i].store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Set the drift gauge of each [`DRIFT_SETS`] entry: 1 when one of the digests `drift` names
+/// counts under it, 0 otherwise.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn set_drift(counters: &crate::cluster::ClusterCounters, drift: &[String]) {
+    for (i, gauge) in counters.digest_drift.iter().enumerate() {
+        gauge.store(
+            u64::from(drift.iter().any(|d| drift_set(d) == Some(i))),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 /// How often a node on Postgres writes its own row in `cluster_nodes`.
 pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1559,13 +1826,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
             return Ok(());
         }
         let (report, drift) = own_report(state).await;
-        let counters = state.leadership.counters();
-        for (i, set) in SETS.iter().enumerate() {
-            counters.digest_drift[i].store(
-                u64::from(drift.iter().any(|d| d == set)),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        set_drift(&state.leadership.counters(), &drift);
         if !drift.is_empty() {
             tracing::warn!(
                 differing = %drift.join(", "),
@@ -1897,6 +2158,7 @@ mod tests {
             tls_certificate: None,
             tenant_errors: BTreeMap::new(),
             guard_error: None,
+            key_errors: BTreeMap::new(),
         };
         let leadership = crate::cluster::Leadership::manual(None);
         let read = files("1");
@@ -1921,6 +2183,161 @@ mod tests {
             accept_value(None, &leadership, &row(3, 4)),
             Some(refused.value())
         );
+    }
+
+    /// The keys of the tenants and of the platform chain are compared as the sets are: the
+    /// platform chain's after the guard, each tenant's keys after every tenant's files; one
+    /// side only differs; `all_sets` names them; and an unchecked side is no drift.
+    #[test]
+    fn tenant_and_platform_keys_are_compared_as_the_sets_are() {
+        let base = [("keys", "1"), ("policies", "2"), ("guard", "g")];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut pairs = base.to_vec();
+            pairs.extend_from_slice(extra);
+            digests(&pairs)
+        };
+        let a = with(&[
+            ("platform-keys", "p1"),
+            ("tenant:acme", "a"),
+            ("tenant-keys:acme", "k1"),
+            ("tenant-keys:beta", NOKEY),
+        ]);
+        let b = with(&[
+            ("platform-keys", "p2"),
+            ("tenant:acme", "a"),
+            ("tenant-keys:acme", "k2"),
+            ("tenant-keys:beta", NOKEY),
+        ]);
+        assert_eq!(a.differing(&b), ["platform-keys", "tenant-keys:acme"]);
+        // One side only, either way; `nokey` is a digest like any other.
+        let c = with(&[
+            ("platform-keys", "p1"),
+            ("tenant:acme", "a"),
+            ("tenant-keys:acme", "k1"),
+        ]);
+        assert_eq!(a.differing(&c), ["tenant-keys:beta"]);
+        assert_eq!(c.differing(&a), ["tenant-keys:beta"]);
+        let plain = digests(&base);
+        assert_eq!(
+            plain.differing(&a),
+            [
+                "platform-keys",
+                "tenant:acme",
+                "tenant-keys:acme",
+                "tenant-keys:beta"
+            ]
+        );
+        // A key moves the combined digest an override names.
+        assert_ne!(a.combined(), b.combined());
+        assert_eq!(
+            a.all_sets(),
+            [
+                "keys",
+                "policies",
+                "operators",
+                "agents",
+                "tls",
+                "guard",
+                "platform-keys",
+                "tenant:acme",
+                "tenant-keys:acme",
+                "tenant-keys:beta"
+            ]
+        );
+        let d = with(&[
+            ("platform-keys", UNCHECKED),
+            ("tenant:acme", "a"),
+            ("tenant-keys:acme", UNCHECKED),
+            ("tenant-keys:beta", NOKEY),
+        ]);
+        assert!(a.drift(&d).is_empty());
+        assert_eq!(a.differing(&d), ["platform-keys", "tenant-keys:acme"]);
+    }
+
+    /// Each digest counts under one bounded `set` label: the five sets as before, the guard,
+    /// every tenant's files as `tenants`, every tenant's keys as `tenant_keys` (never under
+    /// `tenants`, though both start with `tenant`), and the platform chain's key.
+    #[test]
+    fn each_digest_counts_under_one_bounded_set() {
+        for (i, set) in SETS.iter().enumerate() {
+            assert_eq!(drift_set(set), Some(i));
+            assert_eq!(DRIFT_SETS[i], *set);
+        }
+        let at = |name: &str| DRIFT_SETS[drift_set(name).unwrap()];
+        assert_eq!(at("guard"), "guard");
+        assert_eq!(at("tenant:acme"), "tenants");
+        assert_eq!(at("tenant:tenant-keys"), "tenants");
+        assert_eq!(at("tenant-keys:acme"), "tenant_keys");
+        assert_eq!(at("tenant-keys:tenant"), "tenant_keys");
+        assert_eq!(at("platform-keys"), "platform_keys");
+        assert_eq!(drift_set("tenants"), None);
+        assert_eq!(drift_set("tenant_keys"), None);
+        assert_eq!(drift_set("platform"), None);
+        // Two tenants' keys count once, as one set.
+        let counters = crate::cluster::ClusterCounters::default();
+        count_refused_takeover(
+            &counters,
+            &[
+                "tenant-keys:acme".to_owned(),
+                "tenant-keys:beta".to_owned(),
+                "guard".to_owned(),
+            ],
+        );
+        let read = |a: &[std::sync::atomic::AtomicU64]| -> Vec<u64> {
+            a.iter()
+                .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        };
+        assert_eq!(
+            read(&counters.takeover_digest_mismatches),
+            [0, 0, 0, 0, 0, 1, 0, 1, 0]
+        );
+        assert_eq!(read(&counters.digest_drift), [0, 0, 0, 0, 0, 1, 0, 1, 0]);
+        set_drift(
+            &counters,
+            &["tenant:acme".to_owned(), "platform-keys".to_owned()],
+        );
+        assert_eq!(read(&counters.digest_drift), [0, 0, 0, 0, 0, 0, 1, 0, 1]);
+        set_drift(&counters, &[]);
+        assert_eq!(read(&counters.digest_drift), [0; 9]);
+    }
+
+    /// The keys digest is the one the `keys` set always had (a digest of `kid`s only), and a
+    /// pin's digest is made under a text of its own: it never equals a keys digest, and
+    /// neither holds a key, a `kid` or a version as text.
+    #[test]
+    fn a_keys_digest_holds_kids_only_and_a_pin_digest_is_its_own() {
+        let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        });
+        let kid = issuer.key_id();
+        let pem = issuer.private_key_pem();
+        let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
+        let digest = keys_digest(&keys);
+        assert_eq!(
+            digest,
+            sha_hex(format!("signing {kid}\nverifying {kid}").as_bytes()),
+            "the keys set's digest changed"
+        );
+        let pin = crate::config::TenantVaultKey {
+            key_version: crate::config::VaultKeyVersion::Number(3),
+            expected_kids: vec![kid.clone()],
+        };
+        let pinned = pin_digest(&pin);
+        assert_ne!(pinned, digest);
+        let latest = crate::config::TenantVaultKey {
+            key_version: crate::config::VaultKeyVersion::Latest,
+            ..pin.clone()
+        };
+        assert_ne!(pin_digest(&latest), pinned, "the version is pinned");
+        for d in [&digest, &pinned] {
+            assert_eq!(d.len(), 64);
+            assert!(d.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!d.contains(&kid) && !pem.contains(d.as_str()));
+        }
     }
 
     #[test]

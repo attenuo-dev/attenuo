@@ -325,7 +325,10 @@ pub(crate) async fn reload_tenants(
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
-                |d| d.set_tenants(&next),
+                |d| {
+                    d.set_tenants(&next);
+                    d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
+                },
                 None,
                 None,
                 crate::cluster_status::ReloadRecord {
