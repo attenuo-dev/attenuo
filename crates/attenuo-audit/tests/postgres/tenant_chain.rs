@@ -1920,7 +1920,7 @@ fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_sig
 /// A source's key vouches for the imported section only (`CheckpointTrust::with_source_keys`):
 /// a version 2 checkpoint of the tenant's own section that it signed, written by the owner with
 /// a good signature, is passed over by the reads that keep to the chain's trust, and reported
-/// by a verify under it. Trusted for every row, the same key would make it count.
+/// by a verify under it. A trust that holds the same key for every row is refused.
 #[test]
 fn a_source_key_vouches_for_the_imported_section_only() {
     let Some(schema) = ready("a_source_key_vouches_for_the_imported_section_only") else {
@@ -1981,12 +1981,17 @@ fn a_source_key_vouches_for_the_imported_section_only() {
         vec![(6, true)],
         "{report:?}"
     );
-    log.chain_apply_trust(
-        &a,
-        attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&source, &target])),
-    )
-    .unwrap();
-    assert_eq!(seqs(&log), vec![2, 4, 5, 6]);
+    // The source's key is never trusted for every row of the chain: such a trust is refused,
+    // and one that holds it for every row and as a source's key keeps it to the section.
+    let full = attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&source, &target]));
+    let r = log.chain_apply_trust(&a, full.clone());
+    assert!(
+        matches!(&r, Err(attenuo_audit::AuditError::ChainNotServed(m)) if m.contains("as a source's key only")),
+        "{r:?}"
+    );
+    log.chain_apply_trust(&a, full.with_source_keys(&source_keys))
+        .unwrap();
+    assert_eq!(seqs(&log), vec![2, 4, 5]);
     // The store's own chain is given no source's key: its rows are all version 1.
     attenuo_audit::AuditLog::apply_checkpoint_trust(
         &log,
