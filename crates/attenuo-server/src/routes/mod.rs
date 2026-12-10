@@ -364,18 +364,12 @@ pub(crate) enum RecordChain {
 pub(crate) fn platform_audit(
     state: &AppState,
 ) -> Result<std::sync::Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>, ApiError> {
-    if let Some(platform) = state.platform_records() {
-        return Ok(platform);
-    }
-    if state.platform_records_required() {
-        return Err(ApiError::internal(
+    state.platform_record_chain().ok_or_else(|| {
+        ApiError::internal(
             "a platform record before the store is enabled for tenancy on this node: the \
              platform chain is not ready, and the record is not written to a tenant's chain",
-        ));
-    }
-    Ok(std::sync::Arc::clone(
-        &state.tenants().default_tenant().stores.audit,
-    ))
+        )
+    })
 }
 
 /// Refuse a record of one of [`PLATFORM_TOOLS`] appended through a chain other than the
@@ -387,7 +381,9 @@ fn refuse_platform_tool_elsewhere(
     audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     tool: &str,
 ) -> Result<(), ApiError> {
-    if is_platform_tool(tool) && !audit.tenant().is_platform() && state.platform_records().is_some()
+    if is_platform_tool(tool)
+        && !audit.tenant().is_platform()
+        && state.platform_chain().is_enabled()
     {
         tracing::error!(
             tool,

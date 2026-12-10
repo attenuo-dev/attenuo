@@ -2399,8 +2399,9 @@ async fn a_default_tenant_drop_flag_needs_its_record_but_the_platforms_does_not(
     assert_eq!(key_id(), next);
 }
 
-/// The platform chain's handle is named in one choice point (`crate::routes::platform_audit`
-/// and its guard) and by the promotion: no other module of the server writes to it.
+/// The platform chain's handle is named in one choice point (`crate::routes::platform_audit`,
+/// through `AppState::platform_record_chain`) and by the promotion: no other module of the
+/// server writes to it.
 #[test]
 fn only_the_choice_point_names_the_platform_chains_handle() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -2427,5 +2428,16 @@ fn only_the_choice_point_names_the_platform_chains_handle() {
         .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
         .collect();
     naming.sort();
-    assert_eq!(naming, ["cluster_status.rs", "routes/mod.rs"]);
+    assert_eq!(naming, ["cluster_status.rs", "state.rs"]);
+    let choosing: Vec<String> = files
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with("_tests.rs"))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .contains(".platform_record_chain()")
+        })
+        .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(choosing, ["routes/mod.rs"]);
 }

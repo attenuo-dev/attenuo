@@ -1091,6 +1091,21 @@ impl AppState {
         self.store_rules.as_ref().is_some_and(|r| r.tenancy_on)
     }
 
+    /// The handle the platform's records go to, for the one choice point
+    /// (`crate::routes::platform_audit`) only: the platform chain's once the store is enabled
+    /// for tenancy; the default tenant's on a node that runs no store rules with tenancy on
+    /// (tenancy off, where every record is as before); `None` on a node that runs them while
+    /// the platform chain is not ready, so the record is refused.
+    pub(crate) fn platform_record_chain(
+        &self,
+    ) -> Option<Arc<attenuo_audit::TenantScoped<dyn AuditStore>>> {
+        if let Some(platform) = self.platform_records() {
+            return Some(platform);
+        }
+        (!self.platform_records_required())
+            .then(|| Arc::clone(&self.tenants().default_tenant().stores.audit))
+    }
+
     /// The admin credentials in force for one request: the platform config's
     /// ([`AppState::admin_credentials`]) and, with tenancy on and `routed` naming a tenant
     /// other than the default (the request came by `/t/{tenant}/admin/`), the `[[operators]]`
