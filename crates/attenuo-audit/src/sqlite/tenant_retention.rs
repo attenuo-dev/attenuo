@@ -60,6 +60,62 @@ fn anchor_of(chain: &ChainRef) -> impl Fn(&Row<'_>) -> rusqlite::Result<StoredAn
     }
 }
 
+/// The seq of the first checkpoint or anchor of the imported section of `chain` (named with
+/// its stored form) that does not verify under `keys`, as every store judges it
+/// ([`crate::chains::imported_unverified`]): its checkpoints below `v2_from_seq`, and its
+/// anchors below it while it has none of its own.
+fn imported_unverified_in(
+    conn: &Connection,
+    chain: &ChainRef,
+    keys: &CheckpointKeys,
+) -> Result<Option<u64>, AuditError> {
+    let Some(tenant) = chain.tenant() else {
+        return Ok(None);
+    };
+    if !chain.meta().is_imported() {
+        return Ok(None);
+    }
+    let v2_from = seq_to_i64(chain.meta().v2_from_seq())?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
+         WHERE tenant = ?1 AND seq < ?2 ORDER BY seq",
+    )?;
+    let checkpoints = stmt
+        .query_map(params![tenant.as_str(), v2_from], |row| {
+            let seq = u64_of(row.get(0)?);
+            Ok(Checkpoint {
+                seq,
+                head_hash: row.get(1)?,
+                at: row.get(2)?,
+                kid: row.get(3)?,
+                signature: row.get(4)?,
+                tenant: chain.tenant_at(seq).map(|t| t.as_str().to_string()),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ANCHOR_COLUMNS} FROM tenant_audit_anchors \
+         WHERE tenant = ?1 AND through_seq < ?2 ORDER BY through_seq"
+    ))?;
+    let anchors = stmt
+        .query_map(params![tenant.as_str(), v2_from], anchor_of(chain))?
+        .map(|a| a.map(|a| a.anchor))
+        .collect::<Result<Vec<_>, _>>()?;
+    let own_anchor: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM tenant_audit_anchors \
+             WHERE tenant = ?1 AND through_seq >= ?2)",
+        )?
+        .query_row(params![tenant.as_str(), v2_from], |r| r.get(0))?;
+    Ok(crate::chains::imported_unverified(
+        chain,
+        &checkpoints,
+        &anchors,
+        own_anchor,
+        keys,
+    ))
+}
+
 /// Every anchor of `tenant`'s chain, oldest first.
 pub(super) fn tenant_anchors(
     conn: &Connection,
@@ -104,6 +160,26 @@ fn tenant_deleting_anchor(
 
 /// The chain engine's view of a prune's transaction on one tenant's chain.
 impl PruneTx for TenantTx<'_> {
+    /// Under the keys this transaction was given ([`TenantTx::with_keys`]); one given none
+    /// refuses an imported chain.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        let stored = self.stored()?.clone();
+        if !stored.meta().is_imported() {
+            return Ok(());
+        }
+        let Some(keys) = &self.keys else {
+            return Err(AuditError::ChainNotServed(format!(
+                "a prune of {} is refused: no keys were given to check its imported section",
+                stored.describe()
+            )));
+        };
+        imported_unverified_in(self.conn, &stored, keys)?.map_or(Ok(()), |seq| {
+            Err(crate::chains::imported_unverified_refused(
+                &stored, seq, "a prune",
+            ))
+        })
+    }
+
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         let Ok(through) = i64::try_from(through) else {
             return Ok(None);
@@ -306,6 +382,9 @@ impl TenantRetention<'_> {
             chain.stamp(record(arguments))
         };
         let mut made: Option<Result<DecisionRecord, String>> = None;
+        // What the store trusts for the chain: an imported section that does not verify under
+        // it refuses the prune (`PruneTx::refuse_imported_unverified`).
+        let keys = crate::AuditChainsIn::chain_trust(audit, tenant).uncapped_keys();
         let mut conn = inner.conn.lock()?;
         // 1. The guards and what is signed, in a read transaction that writes nothing.
         let start = {
@@ -313,7 +392,8 @@ impl TenantRetention<'_> {
             inner.check_single_writer_chain_head(&tx, tenant)?;
             inner.check_handed_off_chain(&tx, tenant)?;
             let mut ttx = TenantTx::new(&tx, chain)
-                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?
+                .with_keys(keys);
             crate::chains::refuse_imported_boundary(ttx.stored()?, through)?;
             chain_engine::prune_prepare(&mut ttx, through, archive_sha256, expect, limits, |a| {
                 let r = stamped(a);
@@ -550,6 +630,25 @@ impl AuditRetention for TenantRetention<'_> {
             return Err(AuditError::Export(format!(
                 "cannot export seq {from}..={through} of a chain whose head is {head}"
             )));
+        }
+        // An imported section the store cannot check under the keys it trusts for the chain
+        // fails an export that reaches into it, as on Postgres: the export would carry the
+        // source's signatures as if the store had checked them. A range wholly in the
+        // tenant's own section holds nothing of it.
+        {
+            let conn = self.audit.read_conn()?;
+            let stored = stored_chain(&conn, &self.tenant)?;
+            if from < stored.meta().v2_from_seq() {
+                let keys =
+                    crate::AuditChainsIn::chain_trust(self.audit, &self.tenant).uncapped_keys();
+                if let Some(seq) = imported_unverified_in(&conn, &stored, &keys)? {
+                    return Err(crate::chains::imported_unverified_refused(
+                        &stored,
+                        seq,
+                        "an export",
+                    ));
+                }
+            }
         }
         let anchor = self.newest_anchor()?.map(|a| a.anchor);
         let floor = anchor.as_ref().map(|a| a.through_seq);

@@ -477,6 +477,128 @@ fn a_forged_imported_section_holds_up_the_tenants_first_row() {
         report.bad_checkpoints.iter().any(|b| b.seq == 2),
         "{report:?}"
     );
+    // The store signs over the forged section from its first own checkpoint on, but neither
+    // prunes it nor exports it: the checkpoint added by hand does not verify under the keys
+    // it trusts for the chain, so the prune that would delete it, and any export that reaches
+    // below the tenant's own section, are refused. The tenant's own section exports.
+    log.chain_apply_trust(&victim, crate::CheckpointTrust::of_keys(&keys))
+        .unwrap();
+    let cp = log
+        .chain_checkpoint_signed(&victim, time::OffsetDateTime::now_utc())
+        .unwrap();
+    assert_eq!((cp.seq, cp.tenant.as_deref()), (3, Some("victim")));
+    let ra = log.chain_retention(&victim).unwrap();
+    let cannot = "of its imported section does not verify under the keys trusted";
+    let r = ra.prune_through_expecting(3, None, &Default::default(), &limits(), &prune_record);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(cannot)),
+        "{r:?}"
+    );
+    let mut out = Vec::new();
+    let r = ra.write_export(1, 3, "2026-01-01T00:00:00Z".into(), &mut out);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(cannot)),
+        "{r:?}"
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        ra.write_export(3, 3, "2026-01-01T00:00:00Z".into(), &mut out)
+            .unwrap(),
+        1
+    );
+    assert_eq!(log.chain_range(&victim, 1, 1).unwrap()[0].seq, 1);
+    // A planted imported anchor that does not verify refuses a prune the same, while it
+    // starts the chain.
+    let planted = t("planted");
+    exec(&log, &meta_row("planted", 1, 4, 2, &zeros())).unwrap();
+    exec(
+        &log,
+        "INSERT INTO tenant_audit_anchors SELECT 'planted', 2, entry_hash, 3, entry_hash, NULL, \
+         NULL, at, 'k', 's', 'done', NULL FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 2",
+    )
+    .unwrap();
+    log.chain_apply_trust(&planted, crate::CheckpointTrust::of_keys(&keys))
+        .unwrap();
+    let r = log
+        .chain_retention(&planted)
+        .unwrap()
+        .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains("at seq 2 of its imported")),
+        "{r:?}"
+    );
+}
+
+/// A source's key vouches for the imported section only: a version 2 checkpoint of the
+/// tenant's own section that it signed, added by hand with a good signature, is reported by a
+/// verify under what the chain trusts, and counts only under keys that trust the source's key
+/// for every row.
+#[test]
+fn a_source_key_vouches_for_the_imported_section_only() {
+    let (source_issuer, import) = source(false);
+    let target = issuer();
+    // A wide interval: the store's signer signs seq 8 only when asked, so the row added by
+    // hand is the one stored there.
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source_issuer]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, trust.clone()).unwrap();
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 7);
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let eight = log.chain_append(&a, record(10), PLAIN).unwrap();
+    let chain =
+        crate::chain::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let forged = crate::checkpoint::Checkpoint::sign_in(
+        &source_issuer.detached_signer(),
+        &chain,
+        8,
+        &eight.entry_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    assert_eq!(forged.tenant.as_deref(), Some("chain-a"));
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('chain-a', 8, '{}', '{}', '{}', '{}')",
+            forged.head_hash, forged.at, forged.kid, forged.signature
+        ),
+    )
+    .unwrap();
+    let stored: String = one(
+        &log,
+        "SELECT kid FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 8",
+    );
+    assert_eq!(
+        stored, forged.kid,
+        "the row added by hand is the one stored at seq 8"
+    );
+    let report = log
+        .chain_verify_signed(&a, &log.chain_trust(&a).uncapped_keys())
+        .unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(
+        report
+            .bad_checkpoints
+            .iter()
+            .map(|b| (b.seq, b.reason.contains("for the imported section only")))
+            .collect::<Vec<_>>(),
+        vec![(8, true)],
+        "{report:?}"
+    );
+    // Under keys that trust the source's key for every row, the same row counts.
+    assert!(
+        log.chain_verify_signed(&a, &checkpoint_keys(&[&source_issuer, &target]))
+            .unwrap()
+            .ok
+    );
 }
 
 /// A checkpoint at a seq that has one: ignored when it names the same hash, refused when it

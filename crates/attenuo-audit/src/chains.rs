@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use crate::audit_store::{AuditExportCursors, AuditRetention};
 use crate::chain::{ChainMeta, ChainRef, IMPORTED_HEAD_MAX};
 use crate::checkpoint::{
-    verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
+    verify_with_checkpoints_in, Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
 use crate::log::{AuditEntry, VerifyReport};
@@ -342,7 +342,12 @@ pub trait AuditChainsIn: Send + Sync {
     ///
     /// Before anything is written, `import` is checked as `check_import` says and verified
     /// under `keys` (the source's public keys): the hash chain from the genesis or from the
-    /// newest anchor, every checkpoint and every anchor. After the rows are written they are
+    /// newest anchor, every checkpoint and every anchor. The check is only as good as `keys`:
+    /// the caller passes the source's keys alone, taken out of band (never from the source's
+    /// file), and an import signed by a key the chain already trusts for its own rows, or by
+    /// its own signer, is refused (`refuse_own_kid`). The chain then needs the source's keys
+    /// for its imported section only ([`crate::CheckpointTrust::with_source_keys`]): until it
+    /// has them, its prunes, and its exports that reach into the section, are refused. After the rows are written they are
     /// read back in the same transaction: the head, and the number of rows, checkpoints and
     /// anchors of the tenant. The tenant must hold nothing of a chain yet. The tables' guards
     /// hold the same rules in the database: on Postgres the imported `chain_meta` row, and every
@@ -651,7 +656,8 @@ pub(crate) fn check_import(
             "it does not verify under the keys given: {report:?}"
         ));
     }
-    if report.last_signed_seq != Some(head) || report.unsigned_tail != 0 {
+    // A report whose last signed seq is the head has no unsigned tail.
+    if report.last_signed_seq != Some(head) {
         return refuse(format!(
             "its head at seq {head} has no checkpoint that verifies under the keys given (the \
              last one that does is at {:?}, with {} entries after it)",
@@ -659,6 +665,44 @@ pub(crate) fn check_import(
         ));
     }
     Ok((meta, chain))
+}
+
+/// Refuse the import `import` into the chain of `tenant` when a checkpoint or anchor of it is
+/// signed by a key the chain already trusts for its own rows: `trust` (what the chain trusts
+/// now, [`AuditChainsIn::chain_trust`]) other than as a source store's key, or `signer` (the
+/// `kid` of the chain's own signer). The source's keys must be keys the chain trusts for the
+/// imported section only ([`crate::CheckpointTrust::with_source_keys`]); one it also trusts
+/// for every row would vouch for the tenant's own section too.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] naming the key ([`import_refused`]).
+pub(crate) fn refuse_own_kid(
+    tenant: &TenantId,
+    import: &ChainImport,
+    trust: &crate::CheckpointTrust,
+    signer: Option<&str>,
+) -> Result<(), AuditError> {
+    let own = |kid: &str| {
+        signer == Some(kid) || (trust.kids().any(|k| k == kid) && !trust.is_source_only(kid))
+    };
+    let kids = import
+        .checkpoints
+        .iter()
+        .map(|cp| cp.kid.as_str())
+        .chain(import.anchors.iter().map(|a| a.anchor.kid.as_str()));
+    for kid in kids {
+        if own(kid) {
+            return Err(import_refused(
+                tenant,
+                format!(
+                    "the key `{kid}` that signed it is one the chain trusts for its own rows: a \
+                     source's keys must be ones it trusts for the imported section only"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The seq below which a checkpoint of a tenant's chain is not the store's to sign: one before
@@ -688,6 +732,51 @@ pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), Au
         ),
         _ => Ok(()),
     }
+}
+
+/// The seq of the first of `checkpoints` and `anchors`, the rows of the imported section of
+/// the tenant chain `chain` (named with its stored form: those below its `v2_from_seq`), that
+/// does not verify under `keys` (what the store trusts for the chain,
+/// [`AuditChainsIn::chain_trust`], with no ceiling); `None` when each one does, and for a chain
+/// that is not imported. The anchors count only while `own_anchor` is false: until the chain
+/// has an anchor of its own, it still starts at an imported one. The prune of every store
+/// (through `chain_engine::PruneTx::imported_unverified`) and its export of a range that
+/// reaches below `v2_from_seq` are refused on it ([`imported_unverified_refused`]): what the
+/// store cannot check is never deleted, nor exported as if it were checked.
+pub(crate) fn imported_unverified(
+    chain: &ChainRef,
+    checkpoints: &[Checkpoint],
+    anchors: &[Anchor],
+    own_anchor: bool,
+    keys: &CheckpointKeys,
+) -> Option<u64> {
+    if !chain.meta().is_imported() {
+        return None;
+    }
+    if let Some(cp) = checkpoints
+        .iter()
+        .find(|cp| keys.verify_in(chain, cp).is_err())
+    {
+        return Some(cp.seq);
+    }
+    if own_anchor {
+        return None;
+    }
+    anchors
+        .iter()
+        .find(|a| keys.verify_anchor_in(chain, a).is_err())
+        .map(|a| a.through_seq)
+}
+
+/// The refusal of `what` (an export, a prune) of `chain` while the row at `seq` of its
+/// imported section does not verify ([`imported_unverified`]).
+pub(crate) fn imported_unverified_refused(chain: &ChainRef, seq: u64, what: &str) -> AuditError {
+    AuditError::ChainNotServed(format!(
+        "{what} of {} is refused: the signature at seq {seq} of its imported section does not \
+         verify under the keys trusted for the chain (trust the source's keys for its imported \
+         section)",
+        chain.describe()
+    ))
 }
 
 /// A prune whose boundary is below `v2_from_seq` of the imported tenant chain `chain` (named
@@ -756,4 +845,64 @@ pub(crate) fn not_served(tenant: &TenantId, what: &str) -> AuditError {
     AuditError::ChainNotServed(format!(
         "{what} is not served for the chain of tenant `{tenant}` yet"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The body of the first `fn {name}` (with its arguments or its generics next) in
+    /// `source`, to the brace that closes it at its own indent.
+    fn body<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = [format!("fn {name}("), format!("fn {name}<")]
+            .iter()
+            .filter_map(|p| source.find(p.as_str()))
+            .min()
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let line = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &source[line..start];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let close = format!("\n{indent}}}\n");
+        let rest = &source[start..];
+        &rest[..rest.find(&close).unwrap_or(rest.len())]
+    }
+
+    /// Every prune and every export of a tenant's chain checks its imported section under the
+    /// keys the store trusts for the chain before it reads or deletes anything: the prune
+    /// through the chain engine's `prune_prepare`, which every store's prune runs (its
+    /// `PruneTx::refuse_imported_unverified` has no default), each store's export in its own
+    /// `write_export`, before the anchor it starts from is read. A change that drops one of
+    /// these calls fails here.
+    #[test]
+    fn every_prune_and_export_checks_the_imported_section() {
+        let engine = include_str!("chain_engine.rs");
+        let prepare = body(engine, "prune_prepare");
+        let check = prepare
+            .find("tx.refuse_imported_unverified()?")
+            .expect("prune_prepare checks the imported section");
+        assert!(check < prepare.find("guards_and_expect").unwrap());
+        for (name, source, call) in [
+            (
+                "sqlite",
+                include_str!("sqlite/tenant_retention.rs"),
+                "imported_unverified_in(",
+            ),
+            (
+                "postgres",
+                include_str!("postgres/tenant_retention.rs"),
+                "trust::refuse_imported_unverified(",
+            ),
+        ] {
+            let export = body(source, "write_export");
+            let check = export
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: write_export checks the imported section"));
+            assert!(
+                check < export.find("self.newest_anchor()").unwrap(),
+                "{name}: the check comes first"
+            );
+            assert!(
+                body(source, "refuse_imported_unverified").contains(call),
+                "{name}: the prune's check is the export's"
+            );
+        }
+    }
 }

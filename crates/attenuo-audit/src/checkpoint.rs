@@ -469,18 +469,72 @@ pub struct CheckpointTrust {
     /// key the keys file lists (Postgres, plan PR 7b-2a): trusted up to that ceiling even when
     /// the handle did not trust them before (a node that takes over or starts after the drop).
     pub(crate) stored: BTreeSet<String>,
+    /// The keys of a source store, trusted for the imported section of a tenant's chain only
+    /// ([`with_source_keys`](Self::with_source_keys)): a version 1 checkpoint or anchor they
+    /// signed counts, a version 2 one (the tenant's own section, which names the tenant)
+    /// counts for nothing. The store's own chain keeps none of them.
+    pub(crate) source: BTreeSet<String>,
 }
 
 impl CheckpointTrust {
     /// Every key of `keys`, for every seq, with no ceiling: the trust of a tenant's chain
     /// (multi-tenancy plan PR 7, `chain_keys`). Put in force with the chain's own signer added.
+    /// A key `keys` holds as a source's key stays one.
     pub fn of_keys(keys: &CheckpointKeys) -> Self {
         Self {
             keys: keys.keys.clone(),
             ceilings: BTreeMap::new(),
             exact: false,
             stored: BTreeSet::new(),
+            source: keys.source.clone(),
         }
+    }
+
+    /// `self` with the keys of `source` added as a source store's keys: trusted for the
+    /// imported section of a tenant's chain (version 1 checkpoints and anchors, below the
+    /// chain's `v2_from_seq`) and for nothing of the tenant's own section, with no ceiling. A
+    /// key `self` already trusts for every row stays so (an import signed by such a key is refused,
+    /// [`AuditChainsIn::chain_import`](crate::AuditChainsIn::chain_import)).
+    #[must_use]
+    pub fn with_source_keys(mut self, source: &CheckpointKeys) -> Self {
+        for (kid, key) in &source.keys {
+            let for_every_row = self.keys.contains_key(kid)
+                && !self.source.contains(kid)
+                && !self.ceilings.contains_key(kid);
+            if for_every_row {
+                continue;
+            }
+            self.ceilings.remove(kid);
+            self.stored.remove(kid);
+            self.keys.insert(kid.clone(), key.clone());
+            self.source.insert(kid.clone());
+        }
+        self
+    }
+
+    /// `self` without the source keys ([`with_source_keys`](Self::with_source_keys)): what
+    /// the store's own chain, whose rows are all version 1, is given.
+    /// (Only the Postgres store puts a trust in force for its own chain.)
+    #[must_use]
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn without_source_keys(mut self) -> Self {
+        for kid in std::mem::take(&mut self.source) {
+            self.keys.remove(&kid);
+            self.ceilings.remove(&kid);
+            self.stored.remove(&kid);
+        }
+        self
+    }
+
+    /// The `kid`s trusted as a source store's keys only.
+    pub fn source_kids(&self) -> impl Iterator<Item = &str> {
+        self.source.iter().map(String::as_str)
+    }
+
+    /// Whether `kid` is trusted as a source store's key only: a version 2 checkpoint, anchor
+    /// or delivery it signed counts for nothing.
+    pub(crate) fn is_source_only(&self, kid: &str) -> bool {
+        self.source.contains(kid)
     }
 
     /// The trust of a tenant's chain made from `self`: the keys with no ceiling, for every seq.
@@ -497,12 +551,18 @@ impl CheckpointTrust {
             ceilings: BTreeMap::new(),
             exact: false,
             stored: BTreeSet::new(),
+            source: self
+                .source
+                .into_iter()
+                .filter(|kid| !ceilings.contains_key(kid))
+                .collect(),
         }
     }
 
     /// The trust of a tenant's chain with `kid` and its raw public key added (its own signer).
     pub(crate) fn with_key(mut self, kid: String, key: Vec<u8>) -> Self {
         self.ceilings.remove(&kid);
+        self.source.remove(&kid);
         self.keys.insert(kid, key);
         self
     }
@@ -510,13 +570,20 @@ impl CheckpointTrust {
     /// The keys trusted for every seq (those with no ceiling), as keys a checkpoint can be
     /// verified under: what a tenant's chain trusts (multi-tenancy plan PR 7).
     pub fn uncapped_keys(&self) -> CheckpointKeys {
+        let keys: BTreeMap<String, Vec<u8>> = self
+            .keys
+            .iter()
+            .filter(|(kid, _)| !self.ceilings.contains_key(*kid))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         CheckpointKeys {
-            keys: self
-                .keys
+            source: self
+                .source
                 .iter()
-                .filter(|(kid, _)| !self.ceilings.contains_key(*kid))
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter(|kid| keys.contains_key(*kid))
+                .cloned()
                 .collect(),
+            keys,
         }
     }
 
@@ -546,6 +613,10 @@ impl CheckpointTrust {
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointKeys {
     keys: BTreeMap<String, Vec<u8>>,
+    /// The keys that verify a version 1 checkpoint or anchor only (a source store's keys,
+    /// [`CheckpointTrust::with_source_keys`]): one of a version 2 payload, which names a
+    /// tenant, signed by such a key does not verify.
+    source: BTreeSet<String>,
 }
 
 impl CheckpointKeys {
@@ -597,7 +668,18 @@ impl CheckpointKeys {
             }
             keys.insert(kid.to_string(), raw);
         }
-        Ok(Self { keys })
+        Ok(Self {
+            keys,
+            source: BTreeSet::new(),
+        })
+    }
+
+    /// These keys as a source store's keys only: each verifies a version 1 checkpoint or
+    /// anchor and no version 2 one ([`CheckpointTrust::with_source_keys`]).
+    #[must_use]
+    pub fn as_source(mut self) -> Self {
+        self.source = self.keys.keys().cloned().collect();
+        self
     }
 
     /// Every key, `kid` to raw public key.
@@ -644,6 +726,7 @@ impl CheckpointKeys {
     /// The reason as text, for [`BadCheckpoint::reason`]: `cp.kid` names no key in the set, or the
     /// signature does not verify against that key.
     pub fn verify(&self, cp: &Checkpoint) -> Result<(), String> {
+        self.refuse_source_only(&cp.kid, cp.tenant.as_deref())?;
         self.verify_signed(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -682,12 +765,25 @@ impl CheckpointKeys {
     /// The reason as text, for [`BadAnchor::reason`]: `anchor.kid` names no key in the set, or
     /// the signature does not verify against that key.
     pub fn verify_anchor(&self, anchor: &Anchor) -> Result<(), String> {
+        self.refuse_source_only(&anchor.kid, anchor.tenant.as_deref())?;
         self.verify_signed(
             &anchor.kid,
             anchor.context(),
             &anchor.signing_payload(),
             &anchor.signature,
         )
+    }
+
+    /// `Err` for a version 2 payload (one that names `tenant`) signed by `kid`, a key held as
+    /// a source store's key only: it vouches for an imported section, never for a tenant's own.
+    fn refuse_source_only(&self, kid: &str, tenant: Option<&str>) -> Result<(), String> {
+        if tenant.is_some() && self.source.contains(kid) {
+            return Err(format!(
+                "the key `{kid}` is trusted for the imported section only, not for a version 2 \
+                 payload"
+            ));
+        }
+        Ok(())
     }
 
     fn verify_signed(
@@ -994,6 +1090,69 @@ mod tests {
         let keys = keys_of(&i);
         assert_eq!(keys.verify(&v1), Ok(()));
         assert_eq!(keys.verify(&v2), Ok(()));
+    }
+
+    /// A source store's key vouches for version 1 payloads only (an imported section): a
+    /// version 2 checkpoint or anchor it signed does not verify, though its signature is good.
+    /// The mark goes with the keys from a trust to the keys it verifies under, and a key made
+    /// the chain's own signer, or already trusted for every row, is trusted for every row; the
+    /// store's own chain is given none of them.
+    #[test]
+    fn a_source_key_vouches_for_version_1_only() {
+        let (own, source) = (issuer(), issuer());
+        let s = source.detached_signer();
+        let v1 = Checkpoint::sign(&s, 7, HASH, now()).unwrap();
+        let v2 = Checkpoint::sign_in(&s, &chain("acme"), 7, HASH, now()).unwrap();
+        let a1 = Anchor::sign(&s, 4, HASH, 9, HASH, None, None, now()).unwrap();
+        let a2 = Anchor::sign_in(&s, &chain("acme"), 4, HASH, 9, HASH, None, None, now()).unwrap();
+        let trust = CheckpointTrust::of_keys(&keys_of(&own)).with_source_keys(&keys_of(&source));
+        let keys = trust.uncapped_keys();
+        assert_eq!(keys.verify(&v1), Ok(()));
+        assert_eq!(keys.verify_anchor(&a1), Ok(()));
+        for r in [keys.verify(&v2), keys.verify_anchor(&a2)] {
+            assert!(
+                r.as_ref()
+                    .is_err_and(|m| m.contains("for the imported section only")),
+                "{r:?}"
+            );
+        }
+        // The same key given as keys of the source, or as the source's keys of a trust.
+        assert!(keys_of(&source).as_source().verify(&v2).is_err());
+        assert!(CheckpointTrust::of_keys(&keys_of(&source).as_source())
+            .uncapped_keys()
+            .verify(&v2)
+            .is_err());
+        assert_eq!(keys_of(&source).verify(&v2), Ok(()));
+        // A key already trusted for every row stays so; one made the chain's signer becomes so.
+        let full = CheckpointTrust::of_keys(&keys_of(&source)).with_source_keys(&keys_of(&source));
+        assert_eq!(full.source_kids().count(), 0);
+        assert_eq!(full.uncapped_keys().verify(&v2), Ok(()));
+        let promoted = trust.clone().with_key(
+            source.key_id(),
+            keys_of(&source).keys[&source.key_id()].clone(),
+        );
+        assert_eq!(promoted.uncapped_keys().verify(&v2), Ok(()));
+        // A key the store kept under a ceiling is trusted again as a source's key, with no
+        // ceiling (a ceiling is a seq of the default chain).
+        let mut capped = CheckpointTrust::of_keys(&keys_of(&source));
+        capped.ceilings.insert(source.key_id(), 3);
+        let capped = capped.with_source_keys(&keys_of(&source));
+        assert_eq!(capped.ceiling(&source.key_id()), None);
+        assert_eq!(
+            capped.source_kids().collect::<Vec<_>>(),
+            vec![source.key_id().as_str()]
+        );
+        // Kept through the trust of a tenant's chain, dropped for the store's own.
+        assert!(trust
+            .clone()
+            .without_ceilings()
+            .is_source_only(&source.key_id()));
+        let store = trust.without_source_keys();
+        assert_eq!(
+            store.kids().collect::<Vec<_>>(),
+            vec![own.key_id().as_str()]
+        );
+        assert_eq!(store.source_kids().count(), 0);
     }
 
     /// Plan test 4: a version 1 checkpoint for a tenant's chain, and a version 2 one for the

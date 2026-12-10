@@ -102,6 +102,7 @@ impl Trust {
         {
             let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
             t.ceilings.remove(&kid);
+            t.source.remove(&kid);
             t.keys.insert(kid, key);
             self.generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -174,8 +175,15 @@ impl Trust {
                         }
                     }
                 }
+                // A source store's key stays one (it vouches for an imported section only).
+                next.source = plan
+                    .source
+                    .into_iter()
+                    .filter(|kid| next.keys.contains_key(kid))
+                    .collect();
                 if let Some((kid, key)) = own {
                     next.ceilings.remove(&kid);
+                    next.source.remove(&kid);
                     next.keys.insert(kid, key);
                 }
                 next
@@ -192,6 +200,19 @@ impl Trust {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// Whether a row of a tenant's chain signed by `kid` over a payload that names `tenant`
+    /// (version 2: the tenant's own section) is one `kid` may not vouch for: a key trusted as
+    /// a source store's key only vouches for the imported section
+    /// ([`CheckpointTrust::with_source_keys`]).
+    fn source_only_for(&self, kid: &str, tenant: Option<&str>) -> bool {
+        tenant.is_some()
+            && self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_source_only(kid)
     }
 
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
@@ -230,6 +251,7 @@ impl Trust {
                 .unwrap_or_else(PoisonError::into_inner)
                 .ceilings
                 .contains_key(&cp.kid)
+            && !self.source_only_for(&cp.kid, cp.tenant.as_deref())
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -242,6 +264,7 @@ impl Trust {
     fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
+            && !self.source_only_for(&cp.kid, cp.tenant.as_deref())
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -260,12 +283,15 @@ impl Trust {
     pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
         let ceiling_ok = match chain.tenant() {
             None => !self.above_ceiling(&d.kid, d.seq),
-            Some(_) => !self
-                .keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ceilings
-                .contains_key(&d.kid),
+            Some(t) => {
+                !self
+                    .keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .ceilings
+                    .contains_key(&d.kid)
+                    && !self.source_only_for(&d.kid, Some(t.as_str()))
+            }
         };
         ceiling_ok
             && self.verifies(
@@ -1024,11 +1050,13 @@ pub(super) fn tenant_newest_signed_seq(
 
 /// The seq of the first checkpoint or anchor row of the imported section of the tenant chain
 /// `chain` (named with its stored form: below its `v2_from_seq`) whose signature does not
-/// verify under `trust`; `None` when each one does, and for a chain that is not imported. The
-/// anchors count while the chain has no anchor of its own (it still starts at an imported
-/// one); the checkpoints while they are kept (a prune past the imported section deletes them).
-/// The export and the prune of an imported chain fail closed on it: a read that keeps to the
-/// keys it trusts would otherwise leave the source's rows out without saying so.
+/// verify under `trust`; `None` when each one does, and for a chain that is not imported: the
+/// rows read here, judged by the rule every store shares ([`crate::chains::imported_unverified`]),
+/// under the keys `trust` holds with no ceiling. The anchors count while the chain has no
+/// anchor of its own (it still starts at an imported one); the checkpoints while they are kept
+/// (a prune past the imported section deletes them). The export and the prune of an imported
+/// chain fail closed on it: a read that keeps to the keys it trusts would otherwise leave the
+/// source's rows out without saying so.
 ///
 /// # Errors
 ///
@@ -1051,30 +1079,38 @@ pub(super) fn tenant_imported_unverified(
         ),
         &[&t, &v2_from],
     )?;
-    for row in &rows {
-        let cp = tenant_checkpoint_of(chain, row)?;
-        if !trust.tenant_checkpoint(chain, &cp) {
-            return Ok(Some(cp.seq));
-        }
-    }
+    let checkpoints = rows
+        .iter()
+        .map(|row| tenant_checkpoint_of(chain, row))
+        .collect::<Result<Vec<_>, _>>()?;
     let rows = tx.query(
         concat!(
             "SELECT ",
             anchor_columns!(),
             " FROM tenant_audit_anchors WHERE tenant = $1 AND through_seq < $2 \
-             AND NOT EXISTS (SELECT 1 FROM tenant_audit_anchors n \
-                             WHERE n.tenant = $1 AND n.through_seq >= $2) \
              ORDER BY through_seq"
         ),
         &[&t, &v2_from],
     )?;
-    for row in &rows {
-        let a = tenant_anchor_of(chain, row)?;
-        if !trust.tenant_anchor(chain, &a.anchor) {
-            return Ok(Some(a.anchor.through_seq));
-        }
-    }
-    Ok(None)
+    let anchors = rows
+        .iter()
+        .map(|row| tenant_anchor_of(chain, row).map(|a| a.anchor))
+        .collect::<Result<Vec<_>, _>>()?;
+    let own_anchor: bool = get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM tenant_audit_anchors \
+             WHERE tenant = $1 AND through_seq >= $2)",
+            &[&t, &v2_from],
+        )?,
+        0,
+    )?;
+    Ok(crate::chains::imported_unverified(
+        chain,
+        &checkpoints,
+        &anchors,
+        own_anchor,
+        &trust.state().uncapped_keys(),
+    ))
 }
 
 /// [`tenant_imported_unverified`] as a refusal of `what` (an export, a prune).
@@ -1090,11 +1126,7 @@ pub(super) fn refuse_imported_unverified(
 ) -> Result<(), AuditError> {
     match tenant_imported_unverified(tx, trust, chain)? {
         None => Ok(()),
-        Some(seq) => Err(AuditError::ChainNotServed(format!(
-            "{what} of {} is refused: the signature at seq {seq} of its imported section does \
-             not verify under the keys trusted for the chain (give the chain the source's keys)",
-            chain.describe()
-        ))),
+        Some(seq) => Err(crate::chains::imported_unverified_refused(chain, seq, what)),
     }
 }
 
@@ -1375,6 +1407,7 @@ impl Trust {
                 .unwrap_or_else(PoisonError::into_inner)
                 .ceilings
                 .contains_key(&a.kid)
+            && !self.source_only_for(&a.kid, a.tenant.as_deref())
             && self.verifies(&a.kid, a.context(), &a.signing_payload(), &a.signature)
     }
 

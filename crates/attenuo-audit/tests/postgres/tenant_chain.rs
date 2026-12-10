@@ -1508,7 +1508,9 @@ fn an_imported_section_is_written_only_by_the_owner() {
     let a = t("chain-a");
     let both = crate::audit::keys_of(&[&source, &target]);
     let import = sqlite_source(&source);
-    let meta = log.chain_import(&a, &import, &both).unwrap();
+    let meta = log
+        .chain_import(&a, &import, &crate::audit::keys_of(&[&source]))
+        .unwrap();
     assert_eq!((meta.base_seq(), meta.v2_from_seq()), (0, 5));
     assert!(log.chain_verify_signed(&a, &both).unwrap().ok);
     log.chain_append(&a, record(9), PLAIN).unwrap();
@@ -1708,19 +1710,27 @@ fn an_imported_section_is_written_only_by_the_owner() {
     assert_eq!(six.seq, 6);
 }
 
-/// A schema at version 18 with the chain of a tenant, three rows long and checkpointed:
-/// migration 19 adds `base_seq` (0 in every row) and the form of `chain_meta`, replaces the
-/// chain's guards, and rewrites no table; the chain goes on from its head, native.
+/// A schema at version 18, or at 17 (both steps in one run), with the chain of a tenant, three
+/// rows long and checkpointed: migration 19 adds `base_seq` (0 in every row) and the form of
+/// `chain_meta`, replaces the chain's guards, and rewrites no table; the chain goes on from its
+/// head, native.
 #[test]
 fn migration_19_loosens_chain_meta_and_rewrites_no_table() {
     let Some(base) = base("migration_19_loosens_chain_meta_and_rewrites_no_table") else {
         return;
     };
+    for from in [18, 17] {
+        migration_19_from(&base, from);
+    }
+}
+
+/// [`migration_19_loosens_chain_meta_and_rewrites_no_table`] from version `from`.
+fn migration_19_from(base: &attenuo_audit::PostgresConfig, from: u32) {
     let schema = Schema::new(base.clone());
-    let mut config = base;
+    let mut config = base.clone();
     config.schema = crate::fresh("pgimported");
-    let at = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, 18).unwrap();
-    assert_eq!(at.version, 18);
+    let at = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, from).unwrap();
+    assert_eq!(at.version, from);
     let s = config.schema.clone();
     let admin = &schema.admin;
     let next_row = "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, \
@@ -1769,8 +1779,8 @@ fn migration_19_loosens_chain_meta_and_rewrites_no_table() {
     let counts_before: Vec<i64> = tables.iter().map(|t| rows(t)).collect();
     assert_eq!(counts_before[1], 3);
     let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
-    assert_eq!((done.version, done.migrated_from), (19, Some(18)));
-    assert_eq!(filenodes(), before, "migration 19 rewrote a table");
+    assert_eq!((done.version, done.migrated_from), (19, Some(from)));
+    assert_eq!(filenodes(), before, "a migration rewrote a table");
     assert_eq!(
         tables.iter().map(|t| rows(t)).collect::<Vec<_>>(),
         counts_before
@@ -1838,9 +1848,12 @@ fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_sig
     };
     let (source, target) = (issuer(), issuer());
     let log = signed(&schema, &target, 2);
-    let both = crate::audit::keys_of(&[&source, &target]);
-    log.chain_import(&t("chain-a"), &sqlite_source(&source), &both)
-        .unwrap();
+    log.chain_import(
+        &t("chain-a"),
+        &sqlite_source(&source),
+        &crate::audit::keys_of(&[&source]),
+    )
+    .unwrap();
     let meta = |tenant: &str, v2_from: u64, base: u64| {
         format!(
             "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
@@ -1902,4 +1915,85 @@ fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_sig
     )
     .unwrap();
     assert_eq!(log.chain_append(&victim, record(9), PLAIN).unwrap().seq, 3);
+}
+
+/// A source's key vouches for the imported section only (`CheckpointTrust::with_source_keys`):
+/// a version 2 checkpoint of the tenant's own section that it signed, written by the owner with
+/// a good signature, is passed over by the reads that keep to the chain's trust, and reported
+/// by a verify under it. Trusted for every row, the same key would make it count.
+#[test]
+fn a_source_key_vouches_for_the_imported_section_only() {
+    let Some(schema) = ready("a_source_key_vouches_for_the_imported_section_only") else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    // A wide interval: the store signs only when asked, so seq 6 is the owner's row.
+    let log = signed(&schema, &target, 100);
+    let a = t("chain-s");
+    let source_keys = crate::audit::keys_of(&[&source]);
+    log.chain_import(&a, &sqlite_source(&source), &source_keys)
+        .unwrap();
+    let scoped = attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, scoped).unwrap();
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 5);
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let six = log.chain_append(&a, record(10), PLAIN).unwrap();
+    let chain =
+        attenuo_audit::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let forged = attenuo_audit::Checkpoint::sign_in(
+        &source.detached_signer(),
+        &chain,
+        6,
+        &six.entry_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('chain-s', 6, '{}', '{}', '{}', '{}')",
+            forged.head_hash, forged.at, forged.kid, forged.signature
+        ),
+    )
+    .unwrap();
+    let seqs = |log: &attenuo_audit::PostgresAudit| {
+        log.chain_checkpoints_between(&a, 0, u64::MAX)
+            .unwrap()
+            .iter()
+            .map(|c| c.seq)
+            .collect::<Vec<_>>()
+    };
+    // The imported section's checkpoints at 2 and 4 count under the source's key; its
+    // version 2 checkpoint at 6 does not.
+    assert_eq!(seqs(&log), vec![2, 4, 5]);
+    let report = log
+        .chain_verify_signed(&a, &log.chain_trust(&a).uncapped_keys())
+        .unwrap();
+    assert_eq!(
+        report
+            .bad_checkpoints
+            .iter()
+            .map(|b| (b.seq, b.reason.contains("for the imported section only")))
+            .collect::<Vec<_>>(),
+        vec![(6, true)],
+        "{report:?}"
+    );
+    log.chain_apply_trust(
+        &a,
+        attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&source, &target])),
+    )
+    .unwrap();
+    assert_eq!(seqs(&log), vec![2, 4, 5, 6]);
+    // The store's own chain is given no source's key: its rows are all version 1.
+    attenuo_audit::AuditLog::apply_checkpoint_trust(
+        &log,
+        attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&target]))
+            .with_source_keys(&source_keys),
+    );
+    let store = attenuo_audit::AuditLog::checkpoint_trust(&log);
+    assert!(!store.kids().any(|k| k == source.key_id()), "{store:?}");
+    assert!(store.kids().any(|k| k == target.key_id()), "{store:?}");
 }

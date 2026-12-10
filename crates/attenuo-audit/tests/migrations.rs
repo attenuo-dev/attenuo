@@ -3046,6 +3046,51 @@ fn migration_19_rewrites_no_row_of_a_chain() {
     );
 }
 
+/// The triggers of `conn`, by table and by the event they run on (`BEFORE INSERT` and so on),
+/// each group in the order SQLite keeps them (`rowid`, the order they were made in, which sets
+/// the order the group runs in), each with its SQL with the white space folded.
+fn triggers_in_order(conn: &Connection) -> Vec<(String, String, String, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT tbl_name, name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY rowid",
+        )
+        .unwrap();
+    let mut all: Vec<(String, String, String, String)> = stmt
+        .query_map([], |r| {
+            let sql: String = r.get(2)?;
+            let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            let event = ["BEFORE", "AFTER"]
+                .iter()
+                .flat_map(|w| ["INSERT", "UPDATE", "DELETE"].map(|e| format!("{w} {e}")))
+                .find(|e| sql.contains(&format!(" {e} ON ")))
+                .unwrap_or_default();
+            Ok((r.get(0)?, event, r.get(1)?, sql))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // A stable sort: each group keeps the order of its rowids.
+    all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    all
+}
+
+/// The undo of migration 19 that the tests make a version 18 file with gives every table the
+/// triggers of a file migrated to 18 and no further, with the same SQL, each table's triggers
+/// of one event in the same order: two guards of one table can depend on which runs first.
+#[test]
+fn the_undo_of_migration_19_gives_the_triggers_of_version_18_in_order() {
+    let mut eighteen = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut eighteen, 18).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_imported_chains_sql())
+        .unwrap();
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&eighteen));
+}
+
 /// Frames the WAL holds now, read on another connection.
 fn wal_frames(path: &Path) -> i64 {
     let conn = Connection::open(path).unwrap();

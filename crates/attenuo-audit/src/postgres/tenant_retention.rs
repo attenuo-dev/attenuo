@@ -85,6 +85,13 @@ fn live_run_seq(tx: &mut Tx<'_>, tenant: &str) -> Result<Option<u64>, AuditError
 
 /// The chain engine's view of a prune's transaction on one tenant's chain.
 impl PruneTx for PgTenantTx<'_, '_> {
+    /// Under the chain's own trust, the one this transaction was made with.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        self.flush()?;
+        let stored = self.stored()?;
+        trust::refuse_imported_unverified(self.tx, self.trust, &stored, "a prune")
+    }
+
     /// Only an anchor that verifies as one of this chain: a row there that does not is an
     /// error.
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
@@ -390,7 +397,6 @@ impl PgTenantRetention<'_> {
             ctx.walk = inner.walk;
             let stored = ctx.stored()?;
             crate::chains::refuse_imported_boundary(&stored, through)?;
-            trust::refuse_imported_unverified(&mut *ctx.tx, &chain_trust, &stored, "a prune")?;
             inner.check_handed_off_chain(&mut ctx)?;
             chain_engine::prune_prepare(
                 &mut ctx,
@@ -626,12 +632,16 @@ impl AuditRetention for PgTenantRetention<'_> {
                 "cannot export seq {from}..={through} of a chain whose head is {head}"
             )));
         }
-        // An imported section whose signatures this handle cannot check fails the export:
-        // the checkpoint read below keeps to the keys it trusts, and would leave them out.
+        // An imported section whose signatures this handle cannot check fails an export that
+        // reaches into it: the checkpoint read below keeps to the keys it trusts, and would
+        // leave them out. A range wholly in the tenant's own section holds nothing of it.
         let inner = &self.audit.inner;
         let chain_trust = inner.trust_of(&self.tenant);
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
             let stored = super::tenant_chain::stored_in(tx, &self.tenant)?;
+            if from >= stored.meta().v2_from_seq() {
+                return Ok(());
+            }
             trust::refuse_imported_unverified(tx, &chain_trust, &stored, "an export")
         })?;
         let anchor = self.newest_anchor()?.map(|a| a.anchor);

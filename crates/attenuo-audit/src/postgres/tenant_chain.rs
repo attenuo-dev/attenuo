@@ -1596,6 +1596,12 @@ impl AuditChainsIn for PostgresAudit {
         keys: &CheckpointKeys,
     ) -> Result<ChainMeta, AuditError> {
         let (meta, chain) = check_import(tenant, import, keys)?;
+        crate::chains::refuse_own_kid(
+            tenant,
+            import,
+            &self.chain_trust(tenant),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
         let inner = &self.inner;
         let _gate = inner
             .gate

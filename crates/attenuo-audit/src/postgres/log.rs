@@ -1868,7 +1868,9 @@ impl AuditLog for PostgresAudit {
             .as_ref()
             .map(|c| c.signer())
             .map(|s| (s.kid(), s.public_key()));
-        self.inner.trust.apply(plan, own);
+        // A source store's key vouches for a tenant's imported section only: the store's own
+        // chain is given none.
+        self.inner.trust.apply(plan.without_source_keys(), own);
     }
 
     fn checkpoint_trust(&self) -> crate::CheckpointTrust {

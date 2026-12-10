@@ -230,6 +230,18 @@ pub(crate) trait CheckpointTx: ChainTx {
 
 /// What a prune needs beyond [`CheckpointTx`].
 pub(crate) trait PruneTx: CheckpointTx {
+    /// `Err` while a checkpoint or anchor of the imported section of the chain does not verify
+    /// under the keys the store trusts for the chain ([`crate::chains::imported_unverified`],
+    /// refused with [`crate::chains::imported_unverified_refused`]): [`prune_prepare`] refuses
+    /// every prune then, on every store, so that nothing the store cannot check is deleted. A
+    /// chain that is not imported, and the default chain, have nothing to check. No default:
+    /// each store says what it does.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`]; a store fault.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError>;
+
     /// The anchor of the prune through `through`, if there is one.
     ///
     /// # Errors
@@ -1609,7 +1621,8 @@ fn guards_and_expect<T: PruneTx + ?Sized>(
 
 /// The first part of a prune through `through` (ADR-0015, ADR-0037 section 6), in a read of
 /// `tx` that writes nothing: what a prune signs. In order: a repeat of a prune made already
-/// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise the guards are checked
+/// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise an imported section the store
+/// cannot check refuses it ([`PruneTx::refuse_imported_unverified`]), the guards are checked
 /// ([`check_guards`]) and `expect` against the log; the head `H` is read with its checkpoint
 /// (a stored one that disagrees with the head is [`AuditError::Corrupt`]); and the prune
 /// record that `record` builds from [`Anchor::prune_arguments`] is chained at `P = H + 1`.
@@ -1629,6 +1642,7 @@ pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
     if let Some(outcome) = repeat_of(tx, through, archive_sha256.as_ref(), expect)? {
         return Ok(PruneStart::Already(Box::new(outcome)));
     }
+    tx.refuse_imported_unverified()?;
     let (previous, cp_b) = guards_and_expect(tx, through, expect, limits)?;
     let (head, head_hash) = tx.head_link()?;
     let before = match tx.checkpoint_at(head)? {

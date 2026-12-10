@@ -522,6 +522,9 @@ pub(super) struct TenantTx<'a> {
     pub(super) tenant: &'a TenantId,
     /// The chain in its stored form ([`stored_chain`]), read once in the transaction.
     stored: std::cell::OnceCell<ChainRef>,
+    /// What the store trusts for the chain, with no ceiling ([`TenantTx::with_keys`]): a
+    /// prune's transaction is given it, and refuses an imported chain without it.
+    pub(super) keys: Option<CheckpointKeys>,
 }
 
 impl<'a> TenantTx<'a> {
@@ -533,7 +536,15 @@ impl<'a> TenantTx<'a> {
             chain,
             tenant,
             stored: std::cell::OnceCell::new(),
+            keys: None,
         })
+    }
+
+    /// `self` with `keys`, what the store trusts for the chain: the keys the prune's check of
+    /// an imported section verifies under (`PruneTx::refuse_imported_unverified`).
+    pub(super) fn with_keys(mut self, keys: CheckpointKeys) -> Self {
+        self.keys = Some(keys);
+        self
     }
 
     /// The chain in its stored form: what its rows, checkpoints and anchors are read and
@@ -1448,6 +1459,12 @@ impl AuditChainsIn for SqliteAudit {
         keys: &CheckpointKeys,
     ) -> Result<ChainMeta, AuditError> {
         let (meta, chain) = check_import(tenant, import, keys)?;
+        crate::chains::refuse_own_kid(
+            tenant,
+            import,
+            &self.chain_trust(tenant),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
         let inner = &self.inner;
         inner.single.refuse_if_latched()?;
         let mut conn = inner.conn.lock()?;

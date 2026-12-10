@@ -943,7 +943,8 @@ macro_rules! undo_imported_chains {
         "DROP TRIGGER tenant_audit_chain; DROP TRIGGER tenant_checkpoints_insert; \
          DROP TRIGGER tenant_audit_anchors_insert; DROP TRIGGER chain_meta_no_change; \
          DROP TRIGGER chain_meta_no_delete; DROP TRIGGER chain_meta_once; \
-         DROP TRIGGER tenant_checkpoints_once;
+         DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_entry_hash_once; \
+         DROP TRIGGER tenant_audit_anchors_prune_once; DROP TRIGGER tenant_audit_format_gate;
          CREATE TABLE chain_meta_v18 (
              tenant          TEXT    NOT NULL PRIMARY KEY
                              CHECK (length(tenant) BETWEEN 1 AND 40 AND tenant <> 'default'
@@ -1023,6 +1024,27 @@ macro_rules! undo_imported_chains {
                                                 WHERE a.tenant = NEW.tenant AND a.seq = NEW.through_seq)
                     OR NEW.through_hash IS NOT (SELECT c.head_hash FROM tenant_checkpoints c
                                                 WHERE c.tenant = NEW.tenant AND c.seq = NEW.through_seq);
+         END;
+         CREATE TRIGGER tenant_audit_entry_hash_once BEFORE INSERT ON tenant_audit
+         WHEN EXISTS (SELECT 1 FROM tenant_audit a
+                      WHERE a.tenant = NEW.tenant AND a.entry_hash = NEW.entry_hash)
+         BEGIN
+             SELECT RAISE(ABORT, 'attenuo: a tenant chain row repeats an entry hash of its tenant');
+         END;
+         CREATE TRIGGER tenant_audit_anchors_prune_once BEFORE INSERT ON tenant_audit_anchors
+         WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors n
+                      WHERE n.tenant = NEW.tenant AND n.prune_seq = NEW.prune_seq)
+         BEGIN
+             SELECT RAISE(ABORT, 'attenuo: an anchor repeats a prune record of its tenant');
+         END;
+         CREATE TRIGGER tenant_audit_format_gate BEFORE INSERT ON tenant_audit
+         WHEN json_valid(NEW.record_json)
+          AND (COALESCE(json_type(NEW.record_json, '$.tenancy'), 'null') IS NOT 'null'
+               OR COALESCE(json_type(NEW.record_json, '$.access'), 'null') IS NOT 'null')
+          AND COALESCE((SELECT CAST(m.value AS INTEGER) FROM audit_meta m
+                        WHERE m.key = 'min_reader_version'), 1) < 2
+         BEGIN
+             SELECT RAISE(ABORT, 'attenuo: a record of format 2 needs min_reader_version 2');
          END; "
     };
 }
@@ -1030,7 +1052,11 @@ macro_rules! undo_imported_chains {
 /// Tests only (`testing` feature): SQL that takes a current file back to version 18, before
 /// migration 19 (`chain_meta` made again without `base_seq`, with the checks and guards of
 /// migrations 14, 15 and 18), so that a test can make a file of version 18 from a new one. It
-/// fails on a file that holds an imported chain. The other `undo_` SQL of this module, which go
+/// fails on a file that holds an imported chain. The guards of migration 18 on the tables
+/// whose guards of migrations 14 and 15 it makes again are made again after them, so each
+/// table's triggers are in the order of a file that never had migration 19: SQLite runs the
+/// `BEFORE` triggers of a table newest first, and two guards of one table can depend on which
+/// runs first. The other `undo_` SQL of this module, which go
 /// back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
