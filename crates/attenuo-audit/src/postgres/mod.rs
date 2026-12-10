@@ -112,6 +112,16 @@ macro_rules! notify_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of every table of customer-held encryption keys
+/// (schema 21, ADR-0040 section 8), so that the one list makes both
+/// [`ENCRYPTION_TENANT_TABLES`] and the row-level security statements of migration 21. Each
+/// has a `tenant` column.
+macro_rules! encryption_tenant_tables {
+    ($then:ident) => {
+        $then!("encryption_keys", "encryption_state", "encryption_forget")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -782,14 +792,25 @@ pub(crate) const TENANT_TABLES_15: &[&str] = &TABLES_15;
 /// cursors.
 pub(crate) const NOTIFY_TENANT_TABLES: &[&str] = notify_tenant_tables!(table_names);
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_15.len() + NOTIFY_TENANT_TABLES.len()] =
+const TABLES_17: [&str; TENANT_TABLES_15.len() + NOTIFY_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_15, NOTIFY_TENANT_TABLES);
+
+/// The tenant tables of schemas 17 to 20: those of schema 15, the notices and the tenants'
+/// export cursors.
+pub(crate) const TENANT_TABLES_17: &[&str] = &TABLES_17;
+
+/// The tables of customer-held encryption keys, each with a `tenant` column (schema 21): the
+/// wrapped keys, the state of each tenant's values and the forget markers.
+pub(crate) const ENCRYPTION_TENANT_TABLES: &[&str] = encryption_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_17.len() + ENCRYPTION_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_17, ENCRYPTION_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
 /// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
-/// the tenants' export cursors from schema 17). The start-up check refuses a schema where one
-/// of them differs.
+/// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21).
+/// The start-up check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
 /// The transaction setting that names the tenant whose rows a transaction may reach.
