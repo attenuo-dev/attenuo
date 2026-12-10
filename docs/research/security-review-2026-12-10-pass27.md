@@ -24,18 +24,20 @@ A third reading read the fixes of the second and found three more (SR-281 to SR-
 
 A fourth reading read the fixes of the third and found seven more (SR-284 to SR-290), one of them a blocker: a chain's stored ceiling took a key from another chain that listed it and had signed that chain's own rows with it (SR-284, Medium), so a running node and a started one differed and one tenant's real rows read as unsigned. The others: two chains that each held a key under a ceiling were settled by the order they were given their keys, a signer took a key before its trust was checked, a store fault at the signer step kept the old signer, a guard was missing, and three comments and six guards were wrong or unpinned. It too ran nothing; its findings were checked here the same way.
 
+A fifth reading read the fixes of the fourth and found six more (SR-291 to SR-296), one of them a blocker: a chain that merely listed a key another chain held under a ceiling, for instance one pruned past its own rows by that key, was refused whole, so a start in one name order left the tenant with no key (SR-291, Medium). The others: the search behind "used" can be filled, two chains could trust a signer's key at once after a store fault, a refused trust left its signer in force during the server's pass, the store's reliance on the keyring was not stated, and four guards were unpinned. It too ran nothing; its findings were checked here the same way.
+
 ## Summary
 
 | Severity | Found | Fixed (here) | Fixed in part (the rest stated) | Proposed (maintainer decides) | Accepted |
 |---|---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 |
-| Medium | 2 | 2 (SR-266, SR-284) | 0 | 0 | 0 |
-| Low | 11 | 8 (SR-267, SR-268, SR-276, SR-281, SR-282, SR-285, SR-286, SR-287) | 3 (SR-269, SR-275, SR-277) | 0 | 0 |
-| Info | 12 | 10 (SR-270, SR-271, SR-273, SR-274, SR-278, SR-280, SR-283, SR-288, SR-289, SR-290) | 2 (SR-272, SR-279) | 0 | 0 |
-| **Total** | **25** | **20** | **5** | **0** | **0** |
+| Medium | 4 | 3 (SR-266, SR-284, SR-291) | 1 (SR-292) | 0 | 0 |
+| Low | 13 | 10 (SR-267, SR-268, SR-276, SR-281, SR-282, SR-285, SR-286, SR-287, SR-293, SR-294) | 3 (SR-269, SR-275, SR-277) | 0 | 0 |
+| Info | 14 | 12 (SR-270, SR-271, SR-273, SR-274, SR-278, SR-280, SR-283, SR-288, SR-289, SR-290, SR-295, SR-296) | 2 (SR-272, SR-279) | 0 | 0 |
+| **Total** | **31** | **25** | **6** | **0** | **0** |
 
-SR-269 is fixed for what the store reads; what the later keys reload of a tenant must do before it drops a key that signed ceilings is stated. SR-272 is fixed in the documents; `attenuo store migrate` still does not check for running nodes of an older build. SR-275 is fixed between tenants' chains, with the rule of SR-281 and SR-284; a key the platform takes is still handled by the server's own rule, which refuses or fails the tenant closed (stated). SR-277 is fixed up to a stated bound, past which a retired key counts for nothing (fail closed). SR-279 is stated; the index it would take needs a schema step.
+SR-269 is fixed for what the store reads; what the later keys reload of a tenant must do before it drops a key that signed ceilings is stated. SR-272 is fixed in the documents; `attenuo store migrate` still does not check for running nodes of an older build. SR-275 is fixed between tenants' chains, with the rule of SR-281 and SR-284; a key the platform takes is still handled by the server's own rule, which refuses or fails the tenant closed (stated). SR-277 is fixed up to a stated bound, past which a retired key counts for nothing (fail closed). SR-279 is stated; the index it would take needs a schema step. SR-292 is stated with its bound and turned fail closed by SR-291's fix.
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -64,6 +66,12 @@ SR-269 is fixed for what the store reads; what the later keys reload of a tenant
 | SR-288 | Info | `take_from_listers` | It lacked the guard on own keys being required that its siblings have, and a reader could see two chains trust a key for a moment | Fixed: guarded, and the other chains give the key up before the taker's trust is put in force |
 | SR-289 | Info | comments | The comment of `chain_check_kids` said the store's own chain is not checked (SR-283 repeated it), the server's `install_chain_keys_on` said a tenant's chain trusts no key under a ceiling, and "a public key merely listed proves nothing" did not cover a chain that used the key | Fixed |
 | SR-290 | Info | tests | Five guards failed no test or could not be reached, and no server test gave chains with stored ceilings their keys | Fixed: three pinned, one removed, one stated as a second layer; no server test added (stated) |
+| SR-291 | Medium | `settle_contested` | A chain that listed a key another chain held under a ceiling, and had no retained row of its own by it (never, or no longer after a prune), was refused whole, so a start with the holder first left the tenant with no key, while the other order only dropped the key | Fixed: that key is left out of the chain's trust, logged, and the rest stands, in either order |
+| SR-292 | Medium | `chain_used` | The read behind "used" is the retained search, which gives up after 4,096 rows naming the key; the runtime role may insert that many checkpoints with signatures the key did not make, so a chain that used a key can be made to look as if it did not | Fixed in part: the result is fail closed (the key is left out of that chain, logged); the bound and its cost are stated |
+| SR-293 | Low | `set_signer_pg`, `fail_closed` | The signer step trusted the new signer's key at once while another chain held it under a ceiling, and a store fault in the trust step never reached the take, so two chains trusted the key until the holder's next put-in-force | Fixed: the key is trusted only when the trust step takes it, and a fault takes it before the signer-alone trust |
+| SR-294 | Low | `install_chain_key_on` | A chain whose trust was refused kept its new signer during the server's pass, so a holder given its keys meanwhile left the key out as another chain's signer, and the refused chain then ended with no key | Fixed: the server sets the signer to none when the trust is refused |
+| SR-295 | Info | design, note | "The same whichever chain is given its keys first" did not say the store relies on the keyring between chains with no ceiling; "never two" and "cannot make a chain look as if it used a key" were too strong | Fixed |
+| SR-296 | Info | tests | A fault in the "used" read, the guard on own keys being required in `capped_elsewhere`, three chains under ceilings, and the order of `refuse_source_key_promoted` before the take were unpinned | Fixed: three pinned, one stated |
 
 ## Findings
 
@@ -129,7 +137,7 @@ Each now fails a named test when removed or weakened (the mutations below):
 
 - **What it was.** Chain A used key K and dropped it with no ceiling; chain Z was later given K; then A's current key stored a ceiling for K. A's rows signed by K are genuine, so the retained rule of SR-266 takes K. With Z given its keys first, `chain_check_kids` left K out of A; with A first, as a start gives them in name order, A took K under its ceiling and Z was then refused as holding another chain's key. The first round called that skip a second layer, and nothing pinned it.
 - **Effect.** The order of a start decided whether Z could load its keys, and on the A-first path the holder of K on Z's side could sign A's rows at or below the ceiling.
-- **Fix, as it stands after SR-284.** One order of claims settles K, whichever chain is given its keys first: a chain that signs with K; then a chain that lists K for every row and signed a retained version 2 row of its own with it; then a chain that holds K under a stored ceiling (of two, the one whose name sorts first, SR-285); then a chain that merely lists it, in its trust or as a source store's key. A chain given K as its signer takes it when its trust is put in force (SR-286); a chain whose trust lists K and that used it takes it too; one that merely lists it is refused (`KeyOfAnotherChain`), and at a start the server then gives that tenant no keys (`settle_contested`). In the other order, A's stored ceiling leaves out a key with a stronger claim elsewhere (`held_elsewhere`) and takes one with a weaker claim. The chain that loses K stops trusting it, logged (`take_from_others`), and trusts it again at its next put-in-force once no chain with a stronger claim holds it, as a node that starts would. A mere lister loses in either order: refused with no keys when it came second, the key dropped from its list when it came first. The second round's first fix let a lister take K; SR-281 is that.
+- **Fix, as it stands after SR-284 and SR-291.** One order of claims settles K, whichever chain is given its keys first: a chain that signs with K; then a chain that lists K for every row and signed a retained version 2 row of its own with it; then a chain that holds K under a stored ceiling (of two, the one whose name sorts first, SR-285); then a chain that merely lists it, in its trust or as a source store's key. A chain given K as its signer takes it when its trust is put in force (SR-286); a chain whose trust lists K and that used it takes it too; one that merely lists it has that key left out of its trust and keeps its other keys (`settle_contested`, SR-291). In the other order, A's stored ceiling leaves out a key with a stronger claim elsewhere (`held_elsewhere`) and takes one with a weaker claim. The chain that loses K stops trusting it, logged (`take_from_others`), and trusts it again at its next put-in-force once no chain with a stronger claim holds it, as a node that starts would. A mere lister loses the key and keeps its other keys, in either order. The second round's first fix let a lister take K; SR-281 is that.
 - **What remains.** The platform's keys keep the server's own rule (`lock_for_platform_keys`, `platform_keys_win`): the default tenant's keys reload is refused while a tenant's chain trusts one of the new keys, under a ceiling or not, and at a takeover such a tenant fails closed and its keys are read again after the platform's, when its ceiling leaves the key out. The store's keys are given before any tenant's at a start. Either way no key is trusted by the platform and a tenant at once; which one keeps it differs between a running node and a start. A key that moved to Z as its signer and that Z later retired but still lists went back to A at A's next put-in-force until SR-284; it now stays with Z.
 - **Tests.** `a_key_a_chain_used_goes_to_another_only_as_its_signer` (below, under SR-281).
 
@@ -184,8 +192,8 @@ The fix added a comment at `chain_check_kids` saying it is not run for the store
 
 - **What it was.** Chain A used key K, dropped it, and holds a stored ceiling for it. K is given to chain Z as its signer, so A stops trusting it. Z signs rows with K, moves on to K3, and keeps K listed as a retired key. At A's next put-in-force, `held_elsewhere` found nothing (Z's signer is K3, and Z holds K with no ceiling), so A took K and `take_from_listers` dropped it from Z: Z's real rows read as unsigned. After a restart in name order A took K first, Z's trust was refused (`KeyOfAnotherChain`), and the install loop left Z with no key at all. A running node and a started one differed. The same held with the names swapped. The rule of SR-281 treated every chain that lists K with no ceiling as one that merely lists it, though Z had shown the private key by signing its own rows.
 - **Effect.** One tenant's retired key that another tenant had used before it could make that tenant's rows read as unsigned on a running node, or leave it with no keys after a restart. Medium: tenancy cannot be turned on yet, and it needs a key that moved from one tenant to another after the first had used it.
-- **Fix.** The claims are ordered, the same in either order: a chain that signs with K; then a chain that lists K for every row and signed a retained version 2 row of its own chain with it; then a chain that holds K under a stored ceiling; then a chain that merely lists it. `held_elsewhere` answers "held" when another chain lists K and used it, so such a key is never taken from it. When a chain's trust lists K and another chain holds K under a ceiling, `chain_apply_trust` takes K if this chain used it, and the holder stops trusting it, logged; if it did not, the trust is refused as before (`settle_contested`). The read of a chain's rows for this (`chain_used`, the retained rule up to the chain's head) runs only when a chain lists a key another chain holds under a ceiling, and a store fault in it fails closed like the other reads. A key listed both for every row and as a source store's key vouches for no row of the chain's own section, so it counts as merely listed.
-- **The runtime role cannot fake "used".** A row counts only when it verifies under K alone, over bytes that name the chain; the runtime role can insert a row that names K with any signature, never one K made. A holder of K itself can, and is a signer in all but name.
+- **Fix.** The claims are ordered, the same in either order: a chain that signs with K; then a chain that lists K for every row and signed a retained version 2 row of its own chain with it; then a chain that holds K under a stored ceiling; then a chain that merely lists it. `held_elsewhere` answers "held" when another chain lists K and used it, so such a key is never taken from it. When a chain's trust lists K and another chain holds K under a ceiling, `chain_apply_trust` takes K if this chain used it, and the holder stops trusting it, logged; if it did not, the trust was refused as before (`settle_contested`; since SR-291 the key is left out instead). The read of a chain's rows for this (`chain_used`, the retained rule up to the chain's head) runs only when a chain lists a key another chain holds under a ceiling, and a store fault in it fails closed like the other reads. A key listed both for every row and as a source store's key vouches for no row of the chain's own section, so it counts as merely listed.
+- **The runtime role cannot fake "used".** A row counts only when it verifies under K alone, over bytes that name the chain; the runtime role can insert a row that names K with any signature, never one K made. A holder of K itself can, and is a signer in all but name. The reverse is possible up to a bound (SR-292).
 - **Tests.** `a_key_a_chain_lists_and_used_stays_with_it_in_either_order` (Postgres: the scenario above, run with the capping chain's name first and then with the lister's; on the running node, on a node given the capping chain first and on one given the lister first, both chains' trusts and the rows that count are equal; the lister keeps K and its row signed by K counts; a key listed as a source store's key too is refused). The mere lister is still refused or stripped: `a_key_a_chain_used_goes_to_another_only_as_its_signer`.
 
 ### SR-285: two chains that each held a key under a ceiling (Low, fixed)
@@ -208,7 +216,7 @@ The fix added a comment at `chain_check_kids` saying it is not run for the store
 
 ### SR-288: the guard and the moment between two chains (Info, fixed)
 
-`take_from_listers` lacked the check that own keys are required, which its siblings have; before own keys are required a key is not one chain's alone. It now has it (`take_from_others`). It also ran after the taker's trust was put in force, and readers do not hold the chains' lock (`changing`), so for a moment a reader could see two chains trust K. The other chains now give the key up first: in the moment between, a reader may see no chain trust it (fail closed), never two. Test: `before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain`. The order itself is not pinned: it shows only to a reader racing the put-in-force.
+`take_from_listers` lacked the check that own keys are required, which its siblings have; before own keys are required a key is not one chain's alone. It now has it (`take_from_others`). It also ran after the taker's trust was put in force, and readers do not hold the chains' lock (`changing`), so for a moment a reader could see two chains trust K. The other chains now give the key up first: in the moment between, a reader may see no chain trust it (fail closed). "Never two" was not yet true of a signer's key (SR-293). Test: `before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain`. The order itself is not pinned: it shows only to a reader racing the put-in-force.
 
 ### SR-289: three comments (Info, fixed)
 
@@ -225,6 +233,41 @@ The fix added a comment at `chain_check_kids` saying it is not run for the store
 - `fail_closed` for a chain never given keys: `a_store_fault_for_a_chain_never_given_keys_leaves_it_trusting_nothing` (its rows, signed by the store's key, no longer count).
 - `drop_capped` is removed: `drop_key` does its work.
 - No server test of `install_chain_keys_on` with stored ceilings was added: the server's cluster tests do not store chain ceilings, and the store's tests give the chains their keys in both orders as the loop does.
+
+### SR-291: a mere lister was refused whole (Medium, fixed)
+
+- **What it was.** `settle_contested` refused a chain's whole trust (`KeyOfAnotherChain`) when it listed a key another chain held under a ceiling and had no retained row of its own signed by it. A chain that had used the key, and was then pruned past every row it signed, is such a chain. At a start in name order with the holder first, the install loop left that tenant with no key at all; with the other order it only lost the key from its list. A running node and a started one could so differ by a whole tenant.
+- **Fix.** Such a key is left out of the chain's trust, logged, and the rest of the plan stands. Both orders end the same: the lister without the key, with its other keys, and the holder with the key. The refusal stays where it was before schema 20: a key that is the store's, another chain's signer, or listed by another chain with no ceiling.
+- **Tests.** `a_lister_pruned_past_a_keys_rows_loses_only_that_key_in_either_order` (Postgres: a chain that signed with the key, kept it listed and was pruned past its rows; with each name sorting first, the running node, a node given the holder first and one given the lister first end with equal trusts and rows, and the lister keeps its signer). `a_key_a_chain_used_goes_to_another_only_as_its_signer` now expects the key left out, logged, in the trust and as a source store's key, with the same end state as the other order.
+
+### SR-292: the search behind "used" can be filled (Medium, fixed in part)
+
+- **What it was.** `chain_used` is the retained search up to the chain's head, which gives up after 4,096 rows naming the key in each table. The tenant checkpoint guard lets the runtime role insert a checkpoint at any retained seq that has none, with the true hash and any key and signature (SR-277). 4,096 such rows naming K above K's newest real row of a chain make that chain look as if it never used K.
+- **Effect, with SR-291's fix.** The chain then merely lists K: K is left out of its trust, logged (and the search logs that it was full), the chain holding K under a ceiling keeps it, and the chain's rows K signed read as unsigned. Fail closed: no chain trusts a key it did not use. It costs the runtime credential, 4,096 free retained seqs above the key's row (a chain with that many entries since the key's last checkpoint), and rows the runtime role cannot delete again, each a checkpoint that fails its signature.
+- **What remains.** The bound itself; the design and this note state it. The reverse, a chain made to look as if it used a key, is not possible: a row counts only when it verifies under the key.
+
+### SR-293: two chains trusted a signer's key at once (Low, fixed)
+
+- **What it was.** `set_signer_pg` added the new signer's key to the chain's trust at once, while another chain still held it under a ceiling; the take came only at the trust step. When that step ended in a store fault (`fail_closed`, which also covers a chain the store does not serve), `take_from_others` was never reached, and both chains trusted the key until the holder's next put-in-force.
+- **Fix.** While another chain holds the key under a ceiling (and own keys are required), the signer step does not trust it; the trust step takes it from the holder and then trusts it. A store fault on the way takes the signer's key from the holder before the signer-alone trust is put in force. A refusal leaves the holder the key and the chain does not trust it. Until its trust is put in force, a checkpoint the new signer signs for its chain reads as unsigned (fail closed).
+- **Tests.** `a_store_fault_after_a_signer_takes_a_capped_key_leaves_it_one_holder`; `a_chain_whose_trust_is_refused_takes_no_key_as_its_signer` now checks that the refused chain does not trust the key after the signer step and after the refusal.
+
+### SR-294: a refused trust left its signer in force (Low, fixed)
+
+- **What it was.** A start with the refused signer's tenant sorting before the holder's: `chain_set_signer(Y, K)` succeeded, Y's trust was refused for another key, and Y kept K as its signer while the loop went on. The holder was given its keys next, `held_elsewhere` found K to be another chain's signer, and the holder left K out. Y ended with no key, and the holder without K.
+- **Fix.** `install_chain_key_on` sets the chain's signer to none as soon as its trust is refused (the loop retries it anyway). The design's sentence "a trust refused then leaves the holder the key" now holds for the server's path.
+- **Tests.** `a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile` (server: the trust step refused for a key another tenant signs with; the call answers `false` and the chain has no signer). The store side is `a_chain_whose_trust_is_refused_takes_no_key_as_its_signer`.
+
+### SR-295: what the order of claims relies on (Info, fixed)
+
+The design said the order of claims is the same whichever chain is given its keys first. That holds against a chain that holds the key under a ceiling. Between chains with no ceiling the store keeps the rule of before schema 20: a key one chain lists for every row or signs with refuses another chain that lists it or is given it as its signer, whichever comes second, and the keyring settles such a key. The design now says so, and corrects "never two" (SR-293) and "cannot make a chain look as if it used a key" (SR-292).
+
+### SR-296: unpinned guards (Info, fixed)
+
+- A store fault in the "used" read fails the chain closed, not as a key merely listed: `a_store_fault_while_a_chains_use_of_a_key_is_read_fails_it_closed`.
+- The guard on own keys being required in `capped_elsewhere`: `before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain` now gives the lister its keys again after the holder.
+- Three chains under ceilings: `of_three_chains_holding_a_key_under_a_ceiling_the_first_by_name_keeps_it` (four orders, equal end states).
+- `refuse_source_key_promoted` runs before `take_from_others`, so a refused promotion takes nothing: not pinned. It needs an imported chain whose source key is also contested; the order is plain in `chain_apply_trust`.
 
 ## Tried and held
 
@@ -313,9 +356,23 @@ The fourth reading's fixes:
 | `drop_key` keeps the signatures it checked | None: a second layer (SR-290) |
 | `drop_key` does not bump the generation | None: a second layer (SR-290) |
 
+The fifth reading's fixes:
+
+| Mutation | Test that failed |
+|---|---|
+| A key merely listed refuses the whole trust again | `a_key_a_chain_lists_and_used_stays_with_it_in_either_order`, `a_key_a_chain_used_goes_to_another_only_as_its_signer`, `a_lister_pruned_past_a_keys_rows_loses_only_that_key_in_either_order` |
+| A key merely listed kept in the trust | `a_key_a_chain_used_goes_to_another_only_as_its_signer`, `a_key_a_chain_lists_and_used_stays_with_it_in_either_order`, `a_lister_pruned_past_a_keys_rows_loses_only_that_key_in_either_order` |
+| A key merely listed as a source store's key kept there | `a_key_a_chain_used_goes_to_another_only_as_its_signer`, `a_key_a_chain_lists_and_used_stays_with_it_in_either_order` |
+| The signer step trusts a key another chain holds under a ceiling | `a_chain_whose_trust_is_refused_takes_no_key_as_its_signer` |
+| That check of the signer step without the guard on own keys being required | `before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain` (once it gave a signer such a key; first run: none) |
+| `fail_closed` does not take the signer's key from the holder | `a_store_fault_after_a_signer_takes_a_capped_key_leaves_it_one_holder` |
+| A fault in the "used" read taken as "not used" | `a_store_fault_while_a_chains_use_of_a_key_is_read_fails_it_closed` |
+| `capped_elsewhere` without the guard on own keys being required | `before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain` |
+| The server leaves a refused trust's signer in force | `a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile` (server) |
+
 ## Not covered
 
-- **The reviewer ran nothing, in any of the four readings**: no build, no test, no query on Postgres, and it could not confirm the mutation runs. The fixes and the mutations were run here on a real Postgres 16 server.
+- **The reviewer ran nothing, in any of the five readings**: no build, no test, no query on Postgres, and it could not confirm the mutation runs. The fixes and the mutations were run here on a real Postgres 16 server.
 - **The keys reload that records a ceiling.** No keys reload of a tenant or of the platform records a ceiling yet; it needs a change unit per chain. Its duty when it drops a key that signed ceilings is stated under SR-269.
 - **The server's start with real chains.** The name order of a start was taken from `install_chain_keys_on` and reproduced in the tests by giving the chains their keys in both orders; no server was started with several chains' stored rows.
 - **Old nodes during the step.** The failure of a schema 19 node's ceiling write after step 20 was read from the code, not run.
