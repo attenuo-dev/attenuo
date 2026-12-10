@@ -1845,6 +1845,10 @@ fn before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain() {
     give(&log, &b, &keys_of(&[&b_own, &k]));
     assert!(log.chain_trust(&b).kids().any(|kid| kid == k.key_id()));
     assert_eq!(log.chain_trust(&a).ceiling(&k.key_id()), Some(6));
+    // A chain given the key as its signer trusts it from the signer step on, as before.
+    let c = t("chain-c");
+    log.chain_set_signer(&c, Some(k.detached_signer())).unwrap();
+    assert!(log.chain_trust(&c).kids().any(|kid| kid == k.key_id()));
 }
 
 /// A chain that used a key, and was then pruned past every row the key signed, merely lists
