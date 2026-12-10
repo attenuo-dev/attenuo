@@ -384,12 +384,12 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
         }
         if let Some(p1) = p1 {
             let p1_info = enable_info(
-            &p1.record,
-            &marker,
-            TenancyStep::PlatformStart,
-            marker.platform_record_id,
-            Some(attenuo_core::tenant::PLATFORM),
-        )?;
+                &p1.record,
+                &marker,
+                TenancyStep::PlatformStart,
+                marker.platform_record_id,
+                Some(attenuo_core::tenant::PLATFORM),
+            )?;
             let names_it = info.platform_first_hash.as_deref() == Some(p1.entry_hash.as_str());
             let after = p1_info.default_head_seq.is_some_and(|s| s < e.seq);
             if !names_it || !after || info.platform_kid != p1_info.platform_kid {
@@ -429,9 +429,7 @@ fn enable_info<'r>(
     id: Uuid,
     tenant: Option<&str>,
 ) -> Result<&'r TenancyInfo, AuditError> {
-    let refused = || {
-        mismatch("a record the marker names is not the tenancy record it should be")
-    };
+    let refused = || mismatch("a record the marker names is not the tenancy record it should be");
     let info = record
         .tenancy
         .as_ref()

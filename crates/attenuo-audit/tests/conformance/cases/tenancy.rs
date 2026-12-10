@@ -350,7 +350,14 @@ pub fn a_default_row_between_the_records_is_kept(f: &dyn Factory) {
     let TenancyState::Enabled(p) = raw.tenancy_state().unwrap() else {
         panic!("{name}: not enabled");
     };
-    let head = p.platform_record.as_ref().unwrap().record.tenancy.as_ref().unwrap();
+    let head = p
+        .platform_record
+        .as_ref()
+        .unwrap()
+        .record
+        .tenancy
+        .as_ref()
+        .unwrap();
     assert_eq!(head.default_head_seq, Some(3), "{name}");
     let e = raw
         .entry_by_record_id(&m.default_record_id.to_string())
@@ -397,7 +404,11 @@ pub fn records_not_in_the_servers_form_are_refused(f: &dyn Factory) {
         }
         raw.chain_append(&TenantId::platform(), p1, ChainOptions::default())
             .unwrap();
-        let p1_hash = raw.chain_head(&TenantId::platform()).unwrap().unwrap().entry_hash;
+        let p1_hash = raw
+            .chain_head(&TenantId::platform())
+            .unwrap()
+            .unwrap()
+            .entry_hash;
         let e_info = TenancyInfo {
             step: TenancyStep::DefaultMark,
             platform_genesis: genesis.clone(),
@@ -537,5 +548,9 @@ pub fn the_platform_chain_is_not_pruned(f: &dyn Factory) {
     let TenancyState::Enabled(p) = raw.tenancy_state().unwrap() else {
         panic!("{name}: not enabled");
     };
-    assert_eq!(p.platform_kid(), Some(platform_key.key_id().as_str()), "{name}");
+    assert_eq!(
+        p.platform_kid(),
+        Some(platform_key.key_id().as_str()),
+        "{name}"
+    );
 }

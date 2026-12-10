@@ -2646,13 +2646,16 @@ fn rules_before_signer(
         return Ok(None);
     };
     let (read, default, tenants) = match at_start {
-        Some(t) => (t.take_platform_read(), t.default_kids.clone(), t.tenant_kids()),
+        Some(t) => (
+            t.take_platform_read(),
+            t.default_kids.clone(),
+            t.tenant_kids(),
+        ),
         None => Default::default(),
     };
     let mut kids = std::collections::BTreeSet::new();
-    let out = crate::tenancy::platform::before_signer(
-        audit, rules, read, &default, &tenants, &mut kids,
-    )?;
+    let out =
+        crate::tenancy::platform::before_signer(audit, rules, read, &default, &tenants, &mut kids)?;
     if let Some(t) = at_start {
         t.platform_kids
             .lock()
@@ -2683,7 +2686,11 @@ fn finish_enable_at_start(
         key,
         &t.tenancy,
         &t.metrics,
-        &t.default_kids.iter().chain(&t.tenant_kids()).cloned().collect(),
+        &t.default_kids
+            .iter()
+            .chain(&t.tenant_kids())
+            .cloned()
+            .collect(),
         OffsetDateTime::now_utc(),
     )
 }

@@ -474,7 +474,12 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     }
     let audit = Arc::clone(s.unscoped_audit());
     // Keyed on the trust, as the check that calls it is: a chain that trusts a key has one.
-    if audit.chain_trust(&TenantId::platform()).kids().next().is_some() {
+    if audit
+        .chain_trust(&TenantId::platform())
+        .kids()
+        .next()
+        .is_some()
+    {
         return Ok(());
     }
     let load = || -> anyhow::Result<()> {

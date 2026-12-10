@@ -785,7 +785,11 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
     let e = install(&**audit, &keys).unwrap_err();
     assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
-    assert_eq!(audit.chain_signer_kid(&platform), None, "no signer is left alone");
+    assert_eq!(
+        audit.chain_signer_kid(&platform),
+        None,
+        "no signer is left alone"
+    );
     // The trust refused is not in force: it still holds the key in force before, and never
     // acme's key (on SQLite, setting the signer also adds its own key to the trust).
     let acme_kid = crate::issuer_keys::read_key_files_blocking(

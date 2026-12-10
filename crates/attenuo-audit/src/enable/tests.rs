@@ -41,7 +41,12 @@ impl World {
             &platform,
             None,
             platform
-                .stamp(enable_record(&marker, marker.platform_record_id, p1_info, at()))
+                .stamp(enable_record(
+                    &marker,
+                    marker.platform_record_id,
+                    p1_info,
+                    at(),
+                ))
                 .unwrap(),
         );
         let e_info = TenancyInfo {

@@ -2172,7 +2172,10 @@ fn a_platform_key_directory_others_may_change_is_refused() {
         assert_eq!(dir_refusal(true, me, ok, me), None, "{ok:o}");
         assert_eq!(dir_refusal(true, 0, ok, me), None, "root owns it: {ok:o}");
     }
-    assert_eq!(dir_refusal(false, me, 0o100600, me), Some("is not a directory"));
+    assert_eq!(
+        dir_refusal(false, me, 0o100600, me),
+        Some("is not a directory")
+    );
     assert_eq!(
         dir_refusal(true, other, 0o40700, me),
         if other == 0 {
@@ -2186,14 +2189,34 @@ fn a_platform_key_directory_others_may_change_is_refused() {
     }
     // The directory that holds a link.
     assert_eq!(link_dir_refusal(me, 0o40755, me, me), None);
-    assert_eq!(link_dir_refusal(0, 0o41777, 0, me), None, "sticky, link root's");
-    assert_eq!(link_dir_refusal(me, 0o41777, me, me), None, "sticky, link the server's");
+    assert_eq!(
+        link_dir_refusal(0, 0o41777, 0, me),
+        None,
+        "sticky, link root's"
+    );
+    assert_eq!(
+        link_dir_refusal(me, 0o41777, me, me),
+        None,
+        "sticky, link the server's"
+    );
     if other != 0 && me != other {
-        assert!(link_dir_refusal(0, 0o41777, other, me).is_some(), "sticky, link another's");
-        assert!(link_dir_refusal(other, 0o40755, me, me).is_some(), "another's directory");
+        assert!(
+            link_dir_refusal(0, 0o41777, other, me).is_some(),
+            "sticky, link another's"
+        );
+        assert!(
+            link_dir_refusal(other, 0o40755, me, me).is_some(),
+            "another's directory"
+        );
     }
-    assert!(link_dir_refusal(me, 0o40777, me, me).is_some(), "writable, no sticky bit");
-    assert!(link_dir_refusal(me, 0o40775, me, me).is_some(), "group writable");
+    assert!(
+        link_dir_refusal(me, 0o40777, me, me).is_some(),
+        "writable, no sticky bit"
+    );
+    assert!(
+        link_dir_refusal(me, 0o40775, me, me).is_some(),
+        "group writable"
+    );
     // The same on the file system.
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -2204,7 +2227,11 @@ fn a_platform_key_directory_others_may_change_is_refused() {
     let link = root.join("link");
     std::os::unix::fs::symlink(&private, &link).unwrap();
     let found = check_platform_dir(&link).unwrap();
-    assert_eq!(found, check_platform_dir(&private).unwrap(), "the link names the same");
+    assert_eq!(
+        found,
+        check_platform_dir(&private).unwrap(),
+        "the link names the same"
+    );
     make_platform_dir(&link).unwrap();
     let refused = |d: &std::path::Path| check_platform_dir(d).unwrap_err().to_string();
     let file = root.join("file");

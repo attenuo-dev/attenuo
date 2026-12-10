@@ -2578,7 +2578,12 @@ async fn a_takeover_judges_the_platform_chain_under_the_key_it_reads() {
             .unwrap()
             .expect("the platform chain has its first record")
         };
-        reference.plant_at(attenuo_core::tenant::PLATFORM, &second, head.seq, &head.entry_hash);
+        reference.plant_at(
+            attenuo_core::tenant::PLATFORM,
+            &second,
+            head.seq,
+            &head.entry_hash,
+        );
         let third = new_key();
         if rotated_again {
             std::fs::write(db.platform_key(), third.private_key_pem()).unwrap();
