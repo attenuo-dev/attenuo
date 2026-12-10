@@ -1568,3 +1568,17 @@ fn a_chain_pruned_past_a_retired_keys_rows_no_longer_trusts_it() {
     log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
     assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
 }
+
+/// The log capture of these tests sees an event whose site another thread, with no subscriber
+/// of its own, reached first while the capture ran (see `logs::logged`). Needs no database.
+#[test]
+fn a_capture_sees_an_event_whose_site_another_thread_reached_first() {
+    fn site() {
+        tracing::warn!("scratch event from one site");
+    }
+    let ((), text) = crate::logs::logged(|| {
+        std::thread::spawn(site).join().unwrap();
+        site();
+    });
+    assert!(text.contains("scratch event"), "{text:?}");
+}
