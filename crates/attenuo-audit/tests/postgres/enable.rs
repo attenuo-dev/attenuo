@@ -140,6 +140,40 @@ fn the_owner_marks_a_stopped_schema_once() {
     assert_eq!(refused(e), "in_use");
 }
 
+/// The mark takes the default chain's head as the store's reads do (`audit_head`), which the
+/// server's first record names. The two reads cannot differ on a schema the command marks:
+/// no commit leaves a row above the head, and a row planted there past the guards fails the
+/// command's check of the default chain, so nothing is marked.
+#[test]
+fn a_row_above_the_head_is_never_marked() {
+    let Some(base) = base("a_row_above_the_head_is_never_marked") else {
+        return;
+    };
+    let db = Stopped::new(&base, 3);
+    let above = format!(
+        "SET LOCAL session_replication_role = replica; {}",
+        crate::audit::forged_row(
+            4,
+            "(SELECT entry_hash FROM audit WHERE seq = 3)",
+            "above-the-head",
+            r#"{"id":"above-the-head"}"#,
+            "(SELECT epoch FROM audit WHERE seq = 3)",
+        )
+    );
+    db.dropper.with_raw_tx(|tx| tx.batch(&above)).unwrap();
+    assert_eq!(
+        db.text(
+            "SELECT max(seq)::text || '/' || (SELECT seq FROM audit_head WHERE id = 1) FROM audit"
+        )
+        .as_deref(),
+        Some("4/3")
+    );
+    let before = db.state();
+    let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+    assert_eq!(refused(e), "chain_broken");
+    assert_eq!(db.state(), before, "a refused command writes nothing");
+}
+
 #[test]
 fn the_command_refuses_while_a_node_leads() {
     let Some(base) = base("the_command_refuses_while_a_node_leads") else {

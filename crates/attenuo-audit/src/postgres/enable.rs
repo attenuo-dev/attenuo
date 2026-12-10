@@ -221,10 +221,13 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
                     .into(),
             )
         })?;
-    let head: i64 = get(
-        &tx.query_one("SELECT COALESCE(max(seq), 0) FROM audit", &[])?,
-        0,
-    )?;
+    // The head as the store's reads take it (`audit_head`), which the server's first record
+    // names: a row above it, which no commit leaves, never raises the mark past that record.
+    let head: i64 = tx
+        .query_opt("SELECT seq FROM audit_head WHERE id = 1", &[])?
+        .map(|r| get(&r, 0))
+        .transpose()?
+        .unwrap_or(0);
     marker.default_head = u64::try_from(head).unwrap_or(0);
     let text = marker.to_text();
     tx.execute(
