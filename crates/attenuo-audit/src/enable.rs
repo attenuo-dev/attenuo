@@ -759,6 +759,9 @@ pub const REFUSED_LATCHED: &str = "latched";
 pub const REFUSED_TENANT_ROWS: &str = "tenant_rows";
 /// The command's refusal: the default chain does not verify by hash.
 pub const REFUSED_CHAIN_BROKEN: &str = "chain_broken";
+/// The command's refusal (Postgres): the transaction runs on another server session than the
+/// one that took the migration's lock, as through a pooler in transaction mode.
+pub const REFUSED_SESSION_MOVED: &str = "session_moved";
 
 /// Why `attenuo store enable-tenancy` did not finish.
 #[derive(Debug)]

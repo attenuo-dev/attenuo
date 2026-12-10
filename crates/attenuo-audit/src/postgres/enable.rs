@@ -30,7 +30,7 @@ use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, TenancyFacts,
     TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
-    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS,
+    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -289,11 +289,14 @@ pub fn enable_tenancy(
     };
     // The migration's lock, held by this session before the transaction begins: the
     // transaction's snapshot is taken after it, so a migration that held it is wholly seen.
+    // The server session that holds it is noted: a pooler in transaction mode may run the
+    // transaction on another one, which the lock does not cover.
     let migrate = lock_id(&config.schema, "migrate", &[]);
-    let locked: bool = get(
-        &tx.query_one("SELECT pg_try_advisory_lock($1)", &[&migrate])?,
-        0,
+    let row = tx.query_one(
+        "SELECT pg_try_advisory_lock($1), pg_backend_pid()",
+        &[&migrate],
     )?;
+    let (locked, holder): (bool, i32) = (get(&row, 0)?, get(&row, 1)?);
     if !locked {
         return Err(in_use());
     }
@@ -302,6 +305,10 @@ pub fn enable_tenancy(
         tx.batch(&begin)?;
         tx.open = true;
         let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
+            let now: i32 = get(&tx.query_one("SELECT pg_backend_pid()", &[])?, 0)?;
+            if now != holder {
+                return Err(session_moved());
+            }
             checks(&mut tx, !ask.dry_run)?;
             if let Some(report) = checks_report(&mut tx)? {
                 return Ok(Some(report));
@@ -315,7 +322,10 @@ pub fn enable_tenancy(
         finish(&mut tx, out, &marker)
     })();
     // The session's lock; a connection that cannot answer, or answers that it did not hold
-    // the lock (a pooler that moved the session), is closed, which frees it.
+    // the lock, is closed. On a direct connection, or through a pooler in session mode, that
+    // frees it. Through a pooler in transaction mode the lock stays with the server session
+    // that took it, which closing the client connection does not end; the check above
+    // refuses before anything is written there, and the lock is then the pooler's to free.
     let unlocked = !tx.open
         && tx
             .query_one("SELECT pg_advisory_unlock($1)", &[&migrate])
@@ -362,6 +372,15 @@ fn finish(
 }
 
 /// The refusal while a node leads or another session holds the migration's lock.
+fn session_moved() -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_SESSION_MOVED,
+        "the command's transaction ran on another server session than the one that took the \
+         migration's lock (a pooler in transaction mode?): connect directly, or through a \
+         pooler in session mode",
+    )
+}
+
 fn in_use() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_IN_USE,
