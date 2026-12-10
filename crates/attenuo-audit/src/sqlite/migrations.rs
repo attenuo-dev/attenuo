@@ -249,7 +249,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       gets `entry_hash_sealed`; `audit_export_cursors` and \
                       `tenant_export_cursors` made again with `blind_key_wrapped` beside a \
                       nullable `blind_key`, exactly one of them set, their rows copied as they \
-                      are; no row of a chain is read or written",
+                      are; a sealed audit row refused in a form the schema does not know or \
+                      under a key the file does not hold; no row of a chain is written",
         apply: v21_customer_keys,
     },
 ];
@@ -925,7 +926,12 @@ fn v20_key_ceilings_per_chain(_conn: &Connection) -> Result<(), AuditError> {
 /// it has no trigger: a key row changes state and is deleted by a shred. `encryption_state`
 /// holds the time each tenant's values were all sealed: a row is written once, never renamed
 /// or deleted, and `values_sealed_at` once set never changes. `encryption_forget` holds each
-/// tenant's forget marker: written once, never renamed or deleted, its generation only grows.
+/// tenant's forget marker: written once at 1, never renamed or deleted, its generation moved
+/// up by exactly one. The times are RFC 3339 as `audit.at` is on Postgres, and `claimed_by`
+/// is a node id (`<name>/<32 hex digits>`). `audit_sealed_form` and `tenant_audit_sealed_form`
+/// refuse a row whose record has a `sealed` member other than the string
+/// `attenuo-sealed-record-v1`, and a sealed row whose envelope's `dek` names no `dek` key row
+/// of its tenant (`default` for the default chain), read when the row is inserted.
 /// SQLite runs no delete trigger for a row that a `REPLACE` conflict removes, so the second
 /// insert of a tenant is refused before SQLite resolves the conflict, and a row is changed only
 /// by an `UPDATE`. All three are `WITHOUT ROWID`.
@@ -946,10 +952,33 @@ CREATE TABLE encryption_keys (
     commitment    TEXT    NOT NULL CHECK (length(commitment) = 64
                                           AND commitment NOT GLOB '*[^0-9a-f]*'),
     state         TEXT    NOT NULL CHECK (state IN ('spare', 'active', 'retired')),
-    claimed_by    TEXT    NULL CHECK (length(claimed_by) BETWEEN 1 AND 256),
+    claimed_by    TEXT    NULL CHECK (typeof(claimed_by) = 'text'
+                                          AND length(claimed_by) BETWEEN 34 AND 97
+                                          AND substr(claimed_by, -33, 1) = '/'
+                                          AND substr(claimed_by, -32) NOT GLOB '*[^0-9a-f]*'
+                                          AND substr(claimed_by, 1, length(claimed_by) - 33)
+                                              NOT GLOB '*[^!-~]*'),
     claimed_epoch INTEGER NULL CHECK (claimed_epoch >= 0),
-    created_at    TEXT    NOT NULL,
-    retired_at    TEXT    NULL,
+    created_at    TEXT    NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) BETWEEN 20 AND 35
+                    AND substr(created_at, 1, 19) GLOB
+                        '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+                    AND substr(created_at, 12, 2) <= '23'
+                    AND (substr(created_at, 20) = 'Z'
+                         OR substr(created_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
+                         OR (substr(created_at, 20) GLOB '.[0-9]*Z' AND length(created_at) <= 30
+                             AND substr(created_at, 21, length(created_at) - 21) NOT GLOB '*[^0-9]*')
+                         OR (substr(created_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
+                             AND substr(created_at, 21, length(created_at) - 26) NOT GLOB '*[^0-9]*'))),
+    retired_at    TEXT    NULL CHECK (typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
+                    AND substr(retired_at, 1, 19) GLOB
+                        '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+                    AND substr(retired_at, 12, 2) <= '23'
+                    AND (substr(retired_at, 20) = 'Z'
+                         OR substr(retired_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
+                         OR (substr(retired_at, 20) GLOB '.[0-9]*Z' AND length(retired_at) <= 30
+                             AND substr(retired_at, 21, length(retired_at) - 21) NOT GLOB '*[^0-9]*')
+                         OR (substr(retired_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
+                             AND substr(retired_at, 21, length(retired_at) - 26) NOT GLOB '*[^0-9]*'))),
     PRIMARY KEY (tenant, dek_id),
     CHECK (state <> 'spare' OR (claimed_by IS NOT NULL AND claimed_epoch IS NOT NULL)),
     CHECK ((state = 'retired') = (retired_at IS NOT NULL))
@@ -958,7 +987,16 @@ CREATE TABLE encryption_state (
     tenant           TEXT NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
                                                      AND tenant GLOB '[a-z]*'
                                                      AND tenant NOT GLOB '*[^a-z0-9-]*'),
-    values_sealed_at TEXT NULL
+    values_sealed_at TEXT NULL CHECK (typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
+        AND substr(values_sealed_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(values_sealed_at, 12, 2) <= '23'
+        AND (substr(values_sealed_at, 20) = 'Z'
+             OR substr(values_sealed_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
+             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*Z' AND length(values_sealed_at) <= 30
+                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
+                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 26) NOT GLOB '*[^0-9]*')))
 ) WITHOUT ROWID;
 CREATE TABLE encryption_forget (
     tenant     TEXT    NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
@@ -981,10 +1019,11 @@ CREATE TRIGGER encryption_state_update BEFORE UPDATE ON encryption_state BEGIN
         WHERE OLD.values_sealed_at IS NOT NULL
           AND NEW.values_sealed_at IS NOT OLD.values_sealed_at;
 END;
-CREATE TRIGGER encryption_forget_once BEFORE INSERT ON encryption_forget
-WHEN EXISTS (SELECT 1 FROM encryption_forget f WHERE f.tenant = NEW.tenant)
-BEGIN
-    SELECT RAISE(ABORT, 'attenuo: a tenant''s forget marker is written once, then only advanced');
+CREATE TRIGGER encryption_forget_once BEFORE INSERT ON encryption_forget BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant''s forget marker is written once, then only advanced')
+        WHERE EXISTS (SELECT 1 FROM encryption_forget f WHERE f.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a forget marker starts at 1')
+        WHERE NEW.generation IS NOT 1;
 END;
 CREATE TRIGGER encryption_forget_no_delete BEFORE DELETE ON encryption_forget BEGIN
     SELECT RAISE(ABORT, 'attenuo: encryption_forget rows are never deleted');
@@ -992,8 +1031,30 @@ END;
 CREATE TRIGGER encryption_forget_update BEFORE UPDATE ON encryption_forget BEGIN
     SELECT RAISE(ABORT, 'attenuo: encryption_forget rows are never renamed')
         WHERE NEW.tenant IS NOT OLD.tenant;
-    SELECT RAISE(ABORT, 'attenuo: a forget marker only grows')
-        WHERE NEW.generation < OLD.generation;
+    SELECT RAISE(ABORT, 'attenuo: a forget marker moves up by one')
+        WHERE NEW.generation IS NOT OLD.generation + 1;
+END;
+CREATE TRIGGER audit_sealed_form BEFORE INSERT ON audit
+WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
+        WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1';
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
+        WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = 'default'
+                          AND k.purpose = 'dek'
+                          AND k.dek_id = json_extract(NEW.record_json, '$.dek'));
+END;
+CREATE TRIGGER tenant_audit_sealed_form BEFORE INSERT ON tenant_audit
+WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
+        WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1';
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
+        WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = NEW.tenant
+                          AND k.purpose = 'dek'
+                          AND k.dek_id = json_extract(NEW.record_json, '$.dek'));
 END;
 "#;
 
@@ -1075,8 +1136,9 @@ ALTER TABLE tenant_export_cursors_v21 RENAME TO tenant_export_cursors;
 /// - The tables of [`ENCRYPTION_SCHEMA`], empty.
 /// - The export cursor tables made again ([`WRAPPED_BLIND_KEY_SCHEMA`]), a few rows each.
 ///
-/// SQLite has no hash function, so the v3 hash of a sealed entry is checked by the verify and
-/// not by a trigger, as v2 is.
+/// SQLite has no hash function, so no trigger checks the v3 hash of a sealed entry, as none
+/// checks v2. No verify computes v3 yet either: that comes with the code that writes sealed
+/// entries.
 fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
     let twice: Option<(Option<String>, String)> = conn
         .query_row(
@@ -1172,7 +1234,8 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_customer_keys_tables {
     () => {
-        "DROP TABLE encryption_keys; DROP TABLE encryption_state; DROP TABLE encryption_forget;
+        "DROP TRIGGER IF EXISTS audit_sealed_form; DROP TRIGGER IF EXISTS tenant_audit_sealed_form;
+         DROP TABLE encryption_keys; DROP TABLE encryption_state; DROP TABLE encryption_forget;
          DELETE FROM audit_meta WHERE key = 'entry_hash_sealed';
          DROP INDEX audit_record_id_idx;
          CREATE INDEX audit_record_id_idx ON audit(CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);

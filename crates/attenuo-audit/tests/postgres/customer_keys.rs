@@ -30,6 +30,7 @@ struct Vector {
     entry_hash: String,
     id: String,
     tenant: Option<String>,
+    dek: String,
 }
 
 /// The sealed records of the vectors, read from the file.
@@ -51,6 +52,7 @@ fn vectors() -> Vec<Vector> {
                 entry_hash: r["entry_hash"].as_str().unwrap().to_string(),
                 id: parsed["id"].as_str().unwrap().to_string(),
                 tenant: parsed["tenant"].as_str().map(str::to_string),
+                dek: parsed["dek"].as_str().unwrap().to_string(),
                 envelope,
             }
         })
@@ -214,7 +216,31 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
             "P0001",
             "does not hash to its entry_hash",
         );
-        // The vector's row as published.
+        // The vector's row as published, before its tenant holds the key it names: refused,
+        // and refused under an index key or another tenant's key of that id.
+        let unheld = "sealed under a key the store does not hold";
+        refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", unheld);
+        let other = if what == "default" { "zz" } else { "default" };
+        sql(
+            &schema,
+            &format!(
+                "{}; {}",
+                key_row(what, &v.dek, "active").replace("'dek', 'file'", "'index', 'file'"),
+                key_row(other, &v.dek, "active")
+            ),
+        )
+        .unwrap();
+        refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", unheld);
+        sql(
+            &schema,
+            &format!(
+                "DELETE FROM encryption_keys WHERE tenant = {} AND dek_id = {}; {}",
+                lit(what),
+                lit(&v.dek),
+                key_row(what, &v.dek, "active")
+            ),
+        )
+        .unwrap();
         append(&v.envelope, &lit(&v.entry_hash)).unwrap_or_else(|e| panic!("{what}: {e}"));
         let stored = schema
             .admin
@@ -300,6 +326,13 @@ fn a_pending_record_is_checked_in_its_envelope() {
             "P0001",
             "names another tenant",
         );
+        // Before the tenant holds the key the envelope names, then after.
+        refused_with(
+            pending(tenant, &v.id, &v.envelope),
+            "P0001",
+            "a pending record is sealed under a key the store does not hold",
+        );
+        sql(&schema, &key_row(tenant, &v.dek, "active")).unwrap();
         pending(tenant, &v.id, &v.envelope).unwrap_or_else(|e| panic!("{tenant}: {e}"));
     }
 }
@@ -474,7 +507,7 @@ fn entry_hash_sealed_is_written_by_a_migration_only() {
 /// A key row of the tenant `t` as the runtime role writes it.
 fn key_row(t: &str, dek_id: &str, state: &str) -> String {
     let claim = if state == "spare" {
-        "'node-a', 1"
+        "'node-a/' || pg_catalog.repeat('0', 32), 1"
     } else {
         "NULL, NULL"
     };
@@ -591,6 +624,9 @@ fn key_rows_are_deleted_only_through_the_shred() {
         (tenant("default"), "default", "other than the default"),
         (tenant("platform"), "platform", "other than the default"),
         (tenant("acme"), "Acme", "other than the default"),
+        (tenant("Acme"), "Acme", "other than the default"),
+        (tenant(""), "", "other than the default"),
+        (tenant("a b"), "a b", "other than the default"),
     ] {
         let err = shred(&scope, t).unwrap_err();
         assert_eq!(
@@ -600,6 +636,15 @@ fn key_rows_are_deleted_only_through_the_shred() {
         );
         assert!(err.to_string().contains(text), "{scope} {t}: {err}");
     }
+    // A tenant that is no name at all.
+    let err = schema
+        .admin
+        .with_raw_tx(|tx| {
+            tx.batch("SET LOCAL ROLE attenuo_runtime")?;
+            tx.value_i64("SELECT encryption_shred(NULL)")
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("other than the default"), "{err}");
     assert_eq!((count("acme"), count("other")), (3, 1));
     let generation = |t: &str| {
         schema
@@ -694,7 +739,8 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
         &schema,
         acme,
         "UPDATE encryption_state SET values_sealed_at = '2026-12-10T00:00:00Z'; \
-         UPDATE encryption_forget SET generation = 3",
+         UPDATE encryption_forget SET generation = generation + 1; \
+         UPDATE encryption_forget SET generation = generation + 1",
     )
     .unwrap();
     for (stmt, text) in [
@@ -706,7 +752,13 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "UPDATE encryption_state SET values_sealed_at = NULL",
             "values_sealed_at never changes",
         ),
-        ("UPDATE encryption_forget SET generation = 2", "only grows"),
+        ("UPDATE encryption_forget SET generation = 2", "moves up by one"),
+        ("UPDATE encryption_forget SET generation = 3", "moves up by one"),
+        (
+            "UPDATE encryption_forget SET generation = 9223372036854775807",
+            "moves up by one",
+        ),
+        ("UPDATE encryption_forget SET generation = generation + 2", "moves up by one"),
     ] {
         refused_with(runtime(&schema, acme, stmt), "P0001", text);
         refused_with(sql(&schema, stmt), "P0001", text);
@@ -747,6 +799,138 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
         })
         .unwrap();
     assert_eq!(kept, "2026-12-10T00:00:00Z 3");
+    // A new marker starts at 1, even from the schema's owner: a marker set near the largest
+    // generation would leave the shred no room.
+    for g in ["2", "9223372036854775807"] {
+        let insert = format!(
+            "INSERT INTO encryption_forget (tenant, generation) VALUES ('beta', {g})"
+        );
+        refused_with(runtime(&schema, Some("beta"), &insert), "P0001", "starts at 1");
+        refused_with(sql(&schema, &insert), "P0001", "starts at 1");
+    }
+    // A sealing time is an RFC 3339 time, as a record's.
+    for at in ["yesterday", "2026-12-10", "2026-12-10T24:00:00Z", "2026-12-10T00:00:00"] {
+        refused_with(
+            runtime(
+                &schema,
+                Some("beta"),
+                &format!(
+                    "INSERT INTO encryption_state (tenant, values_sealed_at) VALUES ('beta', {})",
+                    lit(at)
+                ),
+            ),
+            "23514",
+            "encryption_state_values_sealed_at_check",
+        );
+    }
+    runtime(
+        &schema,
+        Some("beta"),
+        "INSERT INTO encryption_state (tenant, values_sealed_at) \
+         VALUES ('beta', '2026-12-10T00:00:00.123456789+01:00')",
+    )
+    .unwrap();
+}
+
+/// Every check of `encryption_keys` refuses a row that breaks it, whoever writes it, and a
+/// row that keeps them all goes in.
+#[test]
+fn every_check_of_a_key_row_holds() {
+    let Some(schema) = ready("every_check_of_a_key_row_holds") else {
+        return;
+    };
+    // The columns of a good row, each as SQL.
+    let good: Vec<(&str, String)> = vec![
+        ("tenant", "'acme'".into()),
+        ("dek_id", "'d1'".into()),
+        ("purpose", "'dek'".into()),
+        ("kek_backend", "'file'".into()),
+        ("kek_ref", "'keys/kek'".into()),
+        ("kek_version", "1".into()),
+        ("wrapped", "pg_catalog.decode(pg_catalog.repeat('ab', 60), 'hex')".into()),
+        ("commitment", "pg_catalog.repeat('c', 64)".into()),
+        ("state", "'active'".into()),
+        ("claimed_by", "NULL".into()),
+        ("claimed_epoch", "NULL".into()),
+        ("created_at", "'2026-12-10T00:00:00Z'".into()),
+        ("retired_at", "NULL".into()),
+    ];
+    let row = |with: &[(&str, &str)]| {
+        let (cols, vals): (Vec<&str>, Vec<String>) = good
+            .iter()
+            .map(|(c, v)| {
+                let v = with
+                    .iter()
+                    .find(|(w, _)| w == c)
+                    .map_or(v.clone(), |(_, w)| (*w).to_string());
+                (*c, v)
+            })
+            .unzip();
+        format!(
+            "INSERT INTO encryption_keys ({}) VALUES ({})",
+            cols.join(", "),
+            vals.join(", ")
+        )
+    };
+    let node = "'node-a/' || pg_catalog.repeat('0', 32)";
+    let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
+        (vec![("tenant", "'Acme'")], "encryption_keys_tenant_check"),
+        (vec![("dek_id", "'d 1'")], "encryption_keys_dek_id_check"),
+        (vec![("dek_id", "pg_catalog.repeat('d', 65)")], "encryption_keys_dek_id_check"),
+        (vec![("dek_id", "''")], "encryption_keys_dek_id_check"),
+        (vec![("purpose", "'other'")], "encryption_keys_purpose_check"),
+        (vec![("kek_backend", "'Vault'")], "encryption_keys_kek_backend_check"),
+        (vec![("kek_ref", "''")], "encryption_keys_kek_ref_check"),
+        (vec![("kek_version", "0")], "encryption_keys_kek_version_check"),
+        (vec![("wrapped", "'\\x'::bytea")], "encryption_keys_wrapped_check"),
+        (
+            vec![("wrapped", "pg_catalog.decode(pg_catalog.repeat('ab', 8193), 'hex')")],
+            "encryption_keys_wrapped_check",
+        ),
+        (vec![("commitment", "pg_catalog.repeat('C', 64)")], "encryption_keys_commitment_check"),
+        (vec![("commitment", "pg_catalog.repeat('c', 63)")], "encryption_keys_commitment_check"),
+        (vec![("state", "'gone'")], "encryption_keys_state_check"),
+        (vec![("claimed_by", "'node-a'")], "encryption_keys_claimed_by_check"),
+        (vec![("claimed_epoch", "-1")], "encryption_keys_claimed_epoch_check"),
+        (vec![("created_at", "'yesterday'")], "encryption_keys_created_at_check"),
+        (
+            vec![("state", "'retired'"), ("retired_at", "'2026-12-10 00:00:00'")],
+            "encryption_keys_retired_at_check",
+        ),
+        (vec![("state", "'spare'")], "encryption_keys_spare_claimed"),
+        (
+            vec![("state", "'spare'"), ("claimed_by", node)],
+            "encryption_keys_spare_claimed",
+        ),
+        (vec![("state", "'retired'")], "\"encryption_keys_retired_at\""),
+        (
+            vec![("retired_at", "'2026-12-10T00:00:00Z'")],
+            "\"encryption_keys_retired_at\"",
+        ),
+    ];
+    for (with, check) in &cases {
+        let insert = row(with);
+        // A row for another tenant is the policy's to refuse first, as the runtime role.
+        if !with.iter().any(|(c, _)| *c == "tenant") {
+            refused_with(runtime(&schema, Some("acme"), &insert), "23514", check);
+        }
+        refused_with(sql(&schema, &insert), "23514", check);
+    }
+    runtime(
+        &schema,
+        Some("acme"),
+        &format!(
+            "{}; {}; {}",
+            row(&[]),
+            row(&[("dek_id", "'d2'"), ("state", "'spare'"), ("claimed_by", node), ("claimed_epoch", "3")]),
+            row(&[
+                ("dek_id", "'d3'"),
+                ("state", "'retired'"),
+                ("retired_at", "'2026-12-10T00:00:00.5-05:00'")
+            ]),
+        ),
+    )
+    .unwrap();
 }
 
 /// A cursor of either table holds exactly one blind key, clear or wrapped, and keeps the one

@@ -129,8 +129,11 @@ const MIGRATION_18_OBJECTS: &[&str] = &[
 ];
 
 /// What migration 21 adds to the schema, as [`objects`] names it: the tables of the
-/// customer-held keys and the six guards of the sealing time and the forget marker.
+/// customer-held keys, the six guards of the sealing time and the forget marker, and the two
+/// guards of a sealed audit row.
 const MIGRATION_21_OBJECTS: &[&str] = &[
+    "trigger audit_sealed_form",
+    "trigger tenant_audit_sealed_form",
     "table encryption_forget",
     "table encryption_keys",
     "table encryption_state",

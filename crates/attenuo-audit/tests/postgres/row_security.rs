@@ -300,7 +300,10 @@ fn update_all(table: &str, filter: &str) -> String {
         "run_spans" => return format!("DELETE FROM {table} WHERE {filter}"),
         "encryption_keys" => "state",
         "encryption_state" => "values_sealed_at",
-        "encryption_forget" => "generation",
+        // A forget marker moves up by exactly one.
+        "encryption_forget" => return format!(
+            "UPDATE {table} SET generation = generation + 1 WHERE {filter}"
+        ),
         _ => "tenant",
     };
     format!("UPDATE {table} SET {column} = {column} WHERE {filter}")

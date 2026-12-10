@@ -1,6 +1,7 @@
 //! The schema of customer-held encryption keys on SQLite (ADR-0040 section 8; schema 21): a
 //! record id once in each chain, the triggers that keep a tenant's sealing time and forget
-//! marker, and the one blind key of an export cursor. SQLite has no roles, so these catch
+//! marker, the forms of a key row, the triggers that refuse a sealed audit row of an unknown
+//! form or under a key the file does not hold, and the one blind key of an export cursor. SQLite has no roles, so these catch
 //! mistakes only; the Postgres tests (`tests/postgres/customer_keys.rs`) show the grants.
 
 mod common;
@@ -54,8 +55,9 @@ fn a_record_id_is_in_each_chain_once() {
 }
 
 /// A tenant's sealing time is set once and then never changed, and its row is never deleted,
-/// renamed or written a second time (not even by `REPLACE`); its forget marker only grows,
-/// is never deleted, renamed or written a second time.
+/// renamed or written a second time (not even by `REPLACE`); its forget marker starts at 1,
+/// moves up by exactly one, and is never deleted, renamed or written a second time. A sealing
+/// time is an RFC 3339 time.
 #[test]
 fn the_sealing_time_and_the_forget_marker_are_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,7 +68,8 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
         "INSERT INTO encryption_state (tenant, values_sealed_at) VALUES ('acme', NULL);
          INSERT INTO encryption_forget (tenant, generation) VALUES ('acme', 1);
          UPDATE encryption_state SET values_sealed_at = '2026-12-10T00:00:00Z';
-         UPDATE encryption_forget SET generation = 3;",
+         UPDATE encryption_forget SET generation = generation + 1;
+         UPDATE encryption_forget SET generation = generation + 1;",
     )
     .unwrap();
     for (sql, text) in [
@@ -95,7 +98,32 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "REPLACE INTO encryption_state VALUES ('acme', '2026-12-12T00:00:00Z')",
             "written once",
         ),
-        ("UPDATE encryption_forget SET generation = 2", "only grows"),
+        ("UPDATE encryption_forget SET generation = 2", "moves up by one"),
+        ("UPDATE encryption_forget SET generation = 3", "moves up by one"),
+        (
+            "UPDATE encryption_forget SET generation = 9223372036854775807",
+            "moves up by one",
+        ),
+        (
+            "INSERT INTO encryption_forget VALUES ('beta', 2)",
+            "starts at 1",
+        ),
+        (
+            "INSERT INTO encryption_state VALUES ('beta', 'yesterday')",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO encryption_state VALUES ('beta', '2026-12-10T24:00:00Z')",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO encryption_state VALUES ('beta', '2026-12-10T00:00:00')",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO encryption_state VALUES ('beta', '2026-12-10T00:00:00.Z')",
+            "CHECK constraint failed",
+        ),
         (
             "UPDATE encryption_forget SET tenant = 'zeta'",
             "never renamed",
@@ -124,14 +152,15 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
     // Another tenant's rows are written as the first ones were.
     conn.execute_batch(
         "INSERT INTO encryption_state VALUES ('zeta', NULL);
-         INSERT INTO encryption_forget VALUES ('zeta', 1);",
+         INSERT INTO encryption_forget VALUES ('zeta', 1);
+         INSERT INTO encryption_state VALUES ('beta', '2026-12-10T00:00:00.123456789+01:00');",
     )
     .unwrap();
 }
 
 /// A key row holds what the store writes: a known purpose and state, a commitment of 64 hex
-/// digits, a spare key claimed, a retired key with its time and no other; one row per tenant
-/// and DEK id.
+/// digits, a spare key claimed by a node id, a retired key with its time and no other, its
+/// times in RFC 3339; one row per tenant and DEK id.
 #[test]
 fn a_key_row_holds_what_the_store_writes() {
     let log = SqliteAudit::open_in_memory().unwrap();
@@ -141,10 +170,11 @@ fn a_key_row_holds_what_the_store_writes() {
              1, randomblob(60), {c}, '{state}', {claim}, '2026-12-10T00:00:00Z', {retired})"
         )
     };
+    let node = "'node-a/' || lower(hex(zeroblob(16))), 1";
     let hex = "lower(hex(randomblob(32)))";
     log.with_connection(|conn| {
         conn.execute_batch(&row("d1", "dek", "active", "NULL, NULL", "NULL", hex))?;
-        conn.execute_batch(&row("d2", "dek", "spare", "'node-a', 1", "NULL", hex))?;
+        conn.execute_batch(&row("d2", "dek", "spare", node, "NULL", hex))?;
         conn.execute_batch(&row(
             "i1",
             "index",
@@ -184,6 +214,12 @@ fn a_key_row_holds_what_the_store_writes() {
                 "lower(hex(randomblob(31)))",
             ),
             row("d 3", "dek", "active", "NULL, NULL", "NULL", hex),
+            row("d3", "dek", "spare", "'node-a', 1", "NULL", hex),
+            row("d3", "dek", "spare", "'node a/' || lower(hex(zeroblob(16))), 1", "NULL", hex),
+            row("d3", "dek", "spare", "'node-a/' || upper(hex(randomblob(16))) || 'g', 1", "NULL", hex),
+            row("d3", "dek", "retired", "NULL, NULL", "'2026-12-10'", hex),
+            row("d3", "dek", "active", "NULL, NULL", "NULL", hex)
+                .replace("'2026-12-10T00:00:00Z'", "'yesterday'"),
         ] {
             assert!(conn.execute_batch(&sql).is_err(), "{sql}");
         }
@@ -192,6 +228,111 @@ fn a_key_row_holds_what_the_store_writes() {
         Ok(())
     })
     .unwrap();
+}
+
+/// A sealed audit row is taken only in the one form this schema knows and only under a `dek`
+/// key row of its own tenant (`default` for the default chain): `{"sealed":null}`, a sealed
+/// member that is not a string, an unknown form, a key the file does not hold, an index key
+/// and another tenant's key are each refused, in both chains. A row without `sealed` is not
+/// looked at.
+#[test]
+fn a_sealed_row_needs_the_known_form_and_a_held_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sealed.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    // Each chain's insert of a record, with the other columns of a row as SQLite takes them;
+    // the triggers under test read only `record_json` (and `tenant`).
+    let cols = |table: &str| -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT name, type, \"notnull\" FROM pragma_table_info('{table}')"
+            ))
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|(n, t, nn): (String, String, i64)| {
+                let v = if nn == 0 {
+                    "NULL".to_string()
+                } else if t.eq_ignore_ascii_case("INTEGER") {
+                    "1".to_string()
+                } else {
+                    "'x'".to_string()
+                };
+                (n, v)
+            })
+            .collect()
+    };
+    let insert = |table: &str, tenant: &str, json: &str| {
+        let (names, vals): (Vec<String>, Vec<String>) = cols(table)
+            .into_iter()
+            .map(|(n, v)| {
+                let v = match n.as_str() {
+                    "record_json" => format!("'{}'", json.replace('\'', "''")),
+                    "tenant" => format!("'{tenant}'"),
+                    _ => v,
+                };
+                (n, v)
+            })
+            .unzip();
+        // The other guards of the table are off for the moment: only the two under test run.
+        let others: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '{table}' \
+                 AND name NOT LIKE '%sealed_form'"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // Dropped in a transaction that is rolled back: the file keeps them.
+        conn.execute_batch("BEGIN").unwrap();
+        for t in &others {
+            conn.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap();
+        }
+        let r = conn.execute_batch(&format!(
+            "INSERT INTO {table} ({}) VALUES ({})",
+            names.join(", "),
+            vals.join(", ")
+        ));
+        conn.execute_batch("ROLLBACK").unwrap();
+        r.map_err(|e| e.to_string())
+    };
+    let key = |tenant: &str, dek: &str, purpose: &str| {
+        conn.execute_batch(&format!(
+            "INSERT INTO encryption_keys VALUES ('{tenant}', '{dek}', '{purpose}', 'file', \
+             'keys/kek', 1, randomblob(60), lower(hex(randomblob(32))), 'active', NULL, NULL, \
+             '2026-12-10T00:00:00Z', NULL)"
+        ))
+        .unwrap();
+    };
+    let sealed = |form: &str, dek: &str| {
+        format!(r#"{{"at":"2026-12-10T00:00:00Z","dek":"{dek}","id":"r1","sealed":{form}}}"#)
+    };
+    let v1 = r#""attenuo-sealed-record-v1""#;
+    for (table, tenant) in [("audit", "default"), ("tenant_audit", "acme")] {
+        for form in ["null", "1", "true", r#"["attenuo-sealed-record-v1"]"#, r#""attenuo-sealed-record-v2""#] {
+            let err = insert(table, tenant, &sealed(form, "d1")).unwrap_err();
+            assert!(err.contains("sealed in a form this schema does not know"), "{table} {form}: {err}");
+        }
+        let unheld = "sealed under a key the store does not hold";
+        let err = insert(table, tenant, &sealed(v1, "d1")).unwrap_err();
+        assert!(err.contains(unheld), "{table}: {err}");
+        key(tenant, "i1", "index");
+        let err = insert(table, tenant, &sealed(v1, "i1")).unwrap_err();
+        assert!(err.contains(unheld), "{table}: {err}");
+        key("other", "d1", "dek");
+        let err = insert(table, tenant, &sealed(v1, "d1")).unwrap_err();
+        assert!(err.contains(unheld), "{table}: {err}");
+        key(tenant, "d1", "dek");
+        insert(table, tenant, &sealed(v1, "d1")).unwrap_or_else(|e| panic!("{table}: {e}"));
+        conn.execute_batch("DELETE FROM encryption_keys").unwrap();
+        // A clear record is not looked at.
+        insert(table, tenant, r#"{"at":"2026-12-10T00:00:00Z","id":"r1"}"#)
+            .unwrap_or_else(|e| panic!("{table}: {e}"));
+    }
 }
 
 /// An export cursor of either table holds exactly one blind key, clear or wrapped.

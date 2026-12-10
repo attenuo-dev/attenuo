@@ -1180,9 +1180,12 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///
 /// - **Record ids unique per chain.** `audit_record_id_idx` on `audit (record_id)` and
 ///   `tenant_audit_record_id_idx` on `tenant_audit (tenant, record_id)` are made again as
-///   unique indexes, so a copy of an earlier row's record (clear or sealed) cannot be appended
-///   under another seq. Each index reads its table once and writes no row; a chain that holds
-///   a record id twice stops the step, naming it.
+///   unique indexes, so a copy of a retained row's record (clear or sealed) cannot be
+///   appended under another seq. The rows a prune deleted are no longer in the index: a copy
+///   of an archived record can be appended after the prune, and only a verify of the archive
+///   with the live rows finds it. Each index reads its table once, under a lock that holds
+///   off writes to the table while it is built, and writes no row; a chain that holds a record
+///   id twice stops the step, naming the index.
 /// - **Entry hash v3.** `audit_entry_hash_sealed` is the hash of a sealed entry: SHA-256, hex,
 ///   of the canonical JSON `["attenuo-audit-entry-v3", seq, prev_hash, envelope]`
 ///   (`seal::entry_hash_sealed`).
@@ -1190,9 +1193,14 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   row whose record has a `sealed` member is an envelope, hashed with v3, and only
 ///   `attenuo-sealed-record-v1` is one; every other row is hashed with v2, as before. The
 ///   envelope carries `id`, `at` and `tenant` under the record's names, so the other checks
-///   read it as they read a record. `audit_pending_check` refuses a pending envelope of
-///   another form the same way; the delete guard of the pending records is unchanged (the
-///   same text moves into the chain).
+///   read it as they read a record. A sealed row is taken only when its envelope's `dek`
+///   names a `dek` key row of its tenant (`default` for the default chain), read when the row
+///   is inserted: a sealed row cannot be written before the tenant has a key, and a row
+///   written before a shred stays as it is. `audit_pending_check` refuses a pending envelope
+///   of another form, or under a key the store does not hold, the same way; the delete guard
+///   of the pending records is unchanged (the same text moves into the chain). Nothing in
+///   attenuo computes v3 yet: the verify of a chain that holds a sealed row comes with the
+///   code that writes them.
 /// - **`entry_hash_sealed`.** `audit_meta` gets `entry_hash_sealed` =
 ///   `attenuo-audit-entry-v3`, the construction of sealed entries the schema accepts.
 ///   `audit_meta_guard` is made again so that it is inserted only by the schema's owner and,
@@ -1208,7 +1216,12 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   (never `default` or `platform`), in a transaction scoped to that tenant, and advances the
 ///   tenant's forget marker in the same call. `values_sealed_at`, once set, never
 ///   changes, and no `encryption_state` row is deleted (`encryption_state_guard`); a forget
-///   marker's generation only grows and no marker is deleted (`encryption_forget_guard`).
+///   marker starts at 1, moves up by exactly one, and is never deleted
+///   (`encryption_forget_guard`). The times are RFC 3339 as `audit.at` is, and `claimed_by`
+///   is a node id (`<name>/<32 hex digits>`). The key rows of `default` and `platform` are
+///   never shredded, so a key row the runtime role writes for them stays: a wrong one fails
+///   its unwrap or its commitment check when read, which refuses the tenant's use of it (it
+///   fails closed), and only the schema's owner removes it.
 /// - **Wrapped blind keys.** `audit_export_cursors` and `tenant_export_cursors` get
 ///   `blind_key_wrapped` (bytea, null); `blind_key` may be null, and a check holds each row to
 ///   exactly one of the two. Their guards are made again to keep both columns as they were
@@ -1271,6 +1284,10 @@ BEGIN
     ELSIF NEW.entry_hash IS DISTINCT FROM
           {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % does not hash to its entry_hash',
+            NEW.seq;
+    ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = 'default'
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed under a key the store does not hold',
             NEW.seq;
     END IF;
     IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
@@ -1340,6 +1357,10 @@ BEGIN
           {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
             'entry_hash', NEW.tenant, NEW.seq;
+    ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed under a key the '
+            'store does not hold', NEW.tenant, NEW.seq;
     END IF;
     IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another record id',
@@ -1403,6 +1424,11 @@ BEGIN
            AND NEW.tenant IS DISTINCT FROM (NEW.record_json::json ->> 'tenant')) THEN
         RAISE EXCEPTION 'attenuo: a pending record of tenant % names another tenant',
             NEW.tenant;
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
+                       AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+        RAISE EXCEPTION 'attenuo: a pending record is sealed under a key the store does not hold';
     END IF;
     RETURN NEW;
 END $$;
@@ -1513,10 +1539,10 @@ CREATE TABLE encryption_keys (
     wrapped       BYTEA  NOT NULL CHECK (length(wrapped) BETWEEN 1 AND 8192),
     commitment    TEXT   NOT NULL CHECK (commitment ~ '^[0-9a-f]{64}$'),
     state         TEXT   NOT NULL CHECK (state IN ('spare', 'active', 'retired')),
-    claimed_by    TEXT   NULL CHECK (length(claimed_by) BETWEEN 1 AND 256),
+    claimed_by    TEXT   NULL CHECK (claimed_by ~ '^[!-~]{1,64}/[0-9a-f]{32}$'),
     claimed_epoch BIGINT NULL CHECK (claimed_epoch >= 0),
-    created_at    TEXT   NOT NULL,
-    retired_at    TEXT   NULL,
+    created_at    TEXT   NOT NULL CHECK (created_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    retired_at    TEXT   NULL CHECK (retired_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
     PRIMARY KEY (tenant, dek_id),
     CONSTRAINT encryption_keys_spare_claimed
         CHECK (state <> 'spare' OR (claimed_by IS NOT NULL AND claimed_epoch IS NOT NULL)),
@@ -1524,7 +1550,7 @@ CREATE TABLE encryption_keys (
 );
 CREATE TABLE encryption_state (
     tenant           TEXT PRIMARY KEY CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
-    values_sealed_at TEXT NULL
+    values_sealed_at TEXT NULL CHECK (values_sealed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$')
 );
 CREATE TABLE encryption_forget (
     tenant     TEXT   PRIMARY KEY CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
@@ -1552,11 +1578,17 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'attenuo: encryption_forget rows are never deleted';
     END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.generation IS DISTINCT FROM 1 THEN
+            RAISE EXCEPTION 'attenuo: the forget marker of tenant % starts at 1', NEW.tenant;
+        END IF;
+        RETURN NEW;
+    END IF;
     IF NEW.tenant IS DISTINCT FROM OLD.tenant THEN
         RAISE EXCEPTION 'attenuo: encryption_forget rows are never renamed';
     END IF;
-    IF NEW.generation < OLD.generation THEN
-        RAISE EXCEPTION 'attenuo: the forget marker of tenant % only grows', OLD.tenant;
+    IF NEW.generation IS DISTINCT FROM OLD.generation + 1 THEN
+        RAISE EXCEPTION 'attenuo: the forget marker of tenant % moves up by one', OLD.tenant;
     END IF;
     RETURN NEW;
 END $$;
@@ -1564,7 +1596,7 @@ CREATE TRIGGER encryption_state_changes BEFORE UPDATE OR DELETE ON encryption_st
     FOR EACH ROW EXECUTE FUNCTION encryption_state_guard();
 CREATE TRIGGER encryption_state_no_truncate BEFORE TRUNCATE ON encryption_state
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
-CREATE TRIGGER encryption_forget_changes BEFORE UPDATE OR DELETE ON encryption_forget
+CREATE TRIGGER encryption_forget_changes BEFORE INSERT OR UPDATE OR DELETE ON encryption_forget
     FOR EACH ROW EXECUTE FUNCTION encryption_forget_guard();
 CREATE TRIGGER encryption_forget_no_truncate BEFORE TRUNCATE ON encryption_forget
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
@@ -1825,8 +1857,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
                       `encryption_state` and `encryption_forget` with row-level security, key \
                       rows deleted only through `encryption_shred` (`SECURITY DEFINER`); record \
-                      ids unique per chain; the v3 entry hash of a sealed record in both chain \
-                      checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
+                      ids unique per chain; the v3 entry hash of a sealed record, under a key \
+                      row of its tenant, in both chain checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
                       a migration only; `blind_key_wrapped` beside a nullable `blind_key` on \
                       both export cursor tables, kept as written; no row is rewritten",
         // A build of version 20 compares `audit_meta_guard` with the body version 18 wrote
