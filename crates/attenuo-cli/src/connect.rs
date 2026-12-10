@@ -61,7 +61,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use crate::cli::ConnectArgs;
 use crate::client::stable_code;
 use crate::init_cmd::header_safe;
-use crate::render::escape_controls;
+use crate::render::{escape_controls, escape_quoted};
 use crate::sse::{event_end, parse_event};
 use crate::stdio_bridge::{
     classify_from_caller, encode_line, rpc_error, stop_signal, FromCaller, GroupGuard, Line,
@@ -861,8 +861,9 @@ impl Tokens {
                 let ended = now_ms();
                 f.last = Some((ended, ended.saturating_add(ms(pause)), why.clone()));
                 errln!(
-                    "attenuo connect: getting a new token failed: {why}; the next try is in {} s \
+                    "attenuo connect: getting a new token failed: {}; the next try is in {} s \
                      at the earliest",
+                    escape_quoted(&why),
                     pause.as_secs()
                 );
                 Err(why)
@@ -1341,7 +1342,8 @@ impl Conn {
                         Ok(_) => continue,
                         Err(e) => errln!(
                             "attenuo connect: the proxy refused the token and no new one could be \
-                             had: {e}"
+                             had: {}",
+                            escape_quoted(&e.to_string())
                         ),
                     }
                 }
@@ -1408,7 +1410,7 @@ impl Conn {
                      opened: {}",
                     bare(&f.message)
                 );
-                errln!("{why}; the next request tries again");
+                errln!("{}; the next request tries again", escape_quoted(&why));
                 *last = Some((now_ms(), why.clone()));
                 Err(fail("session_ended", why))
             }
@@ -1673,7 +1675,7 @@ impl Conn {
             ),
             Err(e) => errln!(
                 "attenuo connect: ending the MCP session failed: {}",
-                bare(&self.transport(&e).message)
+                escape_quoted(bare(&self.transport(&e).message))
             ),
         }
     }
@@ -1691,8 +1693,9 @@ async fn answer(conn: &Arc<Conn>, msg: &Value, id: &Value, method: &str, tracked
     };
     if failure.reason != LEASE_REVOKED {
         errln!(
-            "attenuo connect: {method:?} got no answer: {}",
-            bare(&failure.message)
+            "attenuo connect: {} got no answer: {}",
+            escape_quoted(&format!("{method:?}")),
+            escape_quoted(bare(&failure.message))
         );
     }
     conn.emit_answer(id, &error_for(id.clone(), &failure), tracked)
@@ -1893,17 +1896,19 @@ async fn keep_fresh(conn: Arc<Conn>) {
                         if conn.tokens.can_refresh() {
                             let pause = backoff(renew_failures);
                             errln!(
-                                "attenuo connect: renewing the lease failed: {why}; a new token \
+                                "attenuo connect: renewing the lease failed: {}; a new token \
                                  is fetched in {} s",
+                                escape_quoted(&why),
                                 pause.as_secs()
                             );
                             let at = now_ms().saturating_add(ms(pause));
                             timers.refresh_at = Some(timers.refresh_at.map_or(at, |r| r.min(at)));
                         } else {
                             errln!(
-                                "attenuo connect: renewing the lease failed: {why}, and the token \
+                                "attenuo connect: renewing the lease failed: {}, and the token \
                                  from {} cannot be replaced; renewal stops and calls will be \
                                  refused",
+                                escape_quoted(&why),
                                 crate::secrets::TOKEN_ENV
                             );
                             renewing = false;
@@ -1913,7 +1918,8 @@ async fn keep_fresh(conn: Arc<Conn>) {
                         renew_failures = renew_failures.saturating_add(1);
                         let pause = backoff(renew_failures);
                         errln!(
-                            "attenuo connect: renewing the lease failed: {why}; trying again in {} s",
+                            "attenuo connect: renewing the lease failed: {}; trying again in {} s",
+                            escape_quoted(&why),
                             pause.as_secs()
                         );
                         timers.renew_at = Some(now_ms().saturating_add(ms(pause)));
@@ -2140,8 +2146,9 @@ impl Front {
             ),
         };
         errln!(
-            "attenuo connect: {what:?} could not be delivered: {}",
-            bare(&why)
+            "attenuo connect: {} could not be delivered: {}",
+            escape_quoted(&format!("{what:?}")),
+            escape_quoted(bare(&why))
         );
         false
     }

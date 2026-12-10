@@ -417,6 +417,34 @@ describe("callToolStream", () => {
     expect(events[2]!.result?.text).toBe("mine");
   });
 
+  it("takes only its own numeric id as the answer, as the proxy matches it", async () => {
+    // Written as raw text: `true` and `"1"` are not request 1; `1.0` is.
+    const answer = (id: string, text: string) =>
+      `data: {"jsonrpc":"2.0","id":${id},"result":{"content":[{"type":"text","text":"${text}"}]}}\n\n`;
+    const body =
+      answer("true", "bool") +
+      answer('"1"', "string") +
+      answer("1.0", "mine") +
+      answer("1", "late");
+    const { fetch } = mockFetch(() => sse(body));
+    const events = await collect(
+      new AttenuoClient(URL_, { fetch }).callToolStream("TOK", "github", "read_file"),
+    );
+    expect(events.map((e) => e.message.id)).toEqual([true, "1", 1]);
+    expect(events.map((e) => e.isFinal)).toEqual([false, false, true]);
+    expect(events[2]!.result?.text).toBe("mine");
+  });
+
+  it("does not end the stream on an error with a null id", async () => {
+    const stray = { jsonrpc: "2.0", id: null, error: { code: -32000, message: "stray" } };
+    const { fetch } = mockFetch(() => sse(event(stray) + event(result("mine"))));
+    const events = await collect(
+      new AttenuoClient(URL_, { fetch }).callToolStream("TOK", "github", "read_file"),
+    );
+    expect(events.map((e) => e.isFinal)).toEqual([false, true]);
+    expect(events[1]!.result?.text).toBe("mine");
+  });
+
   it("throws for a missing token at the call", () => {
     expect(() => new AttenuoClient(URL_).callToolStream(undefined, "github", "read_file")).toThrow(
       /token/,

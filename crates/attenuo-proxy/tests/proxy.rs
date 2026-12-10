@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use attenuo_core::{ArgConstraint, Capability, DelegationChain, ManualClock};
-use attenuo_proxy::jsonrpc::{CODE_DENIED, CODE_UNAUTHORIZED, CODE_UNKNOWN_SERVER};
+use attenuo_proxy::jsonrpc::{
+    CODE_DENIED, CODE_INVALID_PARAMS, CODE_UNAUTHORIZED, CODE_UNKNOWN_SERVER,
+};
 use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, Spawned, StaticAuthorizer};
 use attenuo_proxy::{router_with_clock, ProxyConfig, UpstreamConfig, DECISION_ID_HEADER};
 use serde_json::{json, Value};
@@ -776,6 +778,30 @@ async fn completion_complete_is_authorized() -> anyhow::Result<()> {
         .await?;
     assert_eq!(resp.json::<Value>().await?["error"]["code"], CODE_DENIED);
     assert!(h.upstream.recorded_methods().is_empty());
+    Ok(())
+}
+
+/// Policy reads `params` as the call's arguments, and anything but an object as none. Array
+/// params are refused, so a call is never decided without the arguments the upstream gets.
+#[tokio::test]
+async fn params_that_are_not_an_object_are_refused_before_a_decision() -> anyhow::Result<()> {
+    let chain = test_chain(
+        "user:alice",
+        "agent:reader",
+        [Capability::new(SERVER, "completion/complete")],
+    );
+    let h = Harness::start(&[], false, vec![("reader", chain)]).await?;
+    let argument = json!({"argument": {"name": "secret", "value": "x"}});
+
+    let array = rpc_msg(1, "completion/complete", json!([argument]));
+    let body: Value = h.rpc(Some("reader"), &array).await?.json().await?;
+    assert_eq!(body["error"]["code"], CODE_INVALID_PARAMS, "{body}");
+    assert!(h.upstream.recorded_methods().is_empty());
+
+    let object = rpc_msg(2, "completion/complete", argument);
+    let body: Value = h.rpc(Some("reader"), &object).await?.json().await?;
+    assert!(body["error"].is_null(), "{body}");
+    assert_eq!(h.upstream.recorded_methods(), ["completion/complete"]);
     Ok(())
 }
 

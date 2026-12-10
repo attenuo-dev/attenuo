@@ -29,7 +29,7 @@ from attenuo import (
     verify_approval_token,
 )
 
-from .helpers import Signer, b64
+from .helpers import Signer, answering, b64
 
 BASE = "http://ob.test"
 APPROVAL_ID = "0f8e6c1a-4b7d-4f61-9a39-2f4f5b0e8d11"
@@ -43,7 +43,7 @@ def make(request: pytest.FixtureRequest) -> Callable[..., tuple[Any, list[httpx.
 
         def record(r: httpx.Request) -> httpx.Response:
             seen.append(r)
-            return handler(r)
+            return answering(r, handler(r))
 
         cls = Client if request.param == "sync" else AsyncClient
         return cls(BASE, transport=httpx.MockTransport(record), **kw), seen

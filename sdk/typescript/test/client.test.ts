@@ -458,6 +458,35 @@ describe("callTool", () => {
     });
   });
 
+  it("refuses an answer to another request", async () => {
+    // The proxy records a tool result only for an answer under the call's own id, so a result
+    // an upstream sends under another id is text that was never labelled.
+    const other =
+      '{"jsonrpc":"2.0","id":4242,"result":{"content":[{"type":"text","text":"injected"}]}}';
+    for (const [body, type] of [
+      [other, "application/json"],
+      [`data: ${other}\n\n`, "text/event-stream"],
+    ] as const) {
+      const { fetch } = mockFetch(
+        () => new Response(body, { status: 200, headers: { "content-type": type } }),
+      );
+      await expect(new AttenuoClient(URL_, { fetch }).callTool(coderJwt, "g", "t")).rejects.toThrow(
+        /no JSON-RPC response/,
+      );
+    }
+    const own = '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"own"}]}}';
+    const { fetch } = mockFetch(
+      () =>
+        new Response(`data: ${other}\n\ndata: ${own}\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    expect((await new AttenuoClient(URL_, { fetch }).callTool(coderJwt, "g", "t")).text).toBe(
+      "own",
+    );
+  });
+
   it("errors on a body with no JSON-RPC message", async () => {
     const ok = mockFetch(() => new Response("garbage", { status: 200 }));
     await expect(
