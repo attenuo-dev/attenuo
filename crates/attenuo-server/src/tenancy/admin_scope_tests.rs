@@ -2038,3 +2038,394 @@ async fn a_tenants_admin_routes_with_a_path_parameter_answer_as_the_platforms() 
     assert_eq!(got["entry"]["seq"], 1, "{got}");
     assert_eq!(got["entry"]["record"]["tenant"], "alpha", "{got}");
 }
+
+// ----- The platform's records on a store enabled for tenancy (D4, D5 and D16 to D17 of the
+// tenancy design, section 3.5) -----
+
+/// The fixture's server on a SQLite store enabled for tenancy by the command and started
+/// through the tests' seam, so the store's rules run and the platform chain is in use; with
+/// `config_path` as the platform config file.
+fn enabled_server(
+    f: &Fixture,
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+) -> (axum::Router, Arc<AppState>) {
+    let mut config = config.clone();
+    let dir = f._tmp.path().join("store");
+    std::fs::create_dir(&dir).unwrap();
+    crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
+    let mut state = AppState::from_config_accepting_tenancy_for_tests(&config).unwrap();
+    state.config_path = config_path.map(ToOwned::to_owned);
+    let state = Arc::new(state);
+    assert!(state.platform_records().is_some(), "the store is enabled");
+    (f.router(&state), state)
+}
+
+/// The records of the platform chain for `tool`.
+fn platform_records_of(state: &AppState, tool: &str) -> Vec<attenuo_core::DecisionRecord> {
+    state
+        .stores_of(attenuo_core::TenantId::platform())
+        .audit
+        .range(1, 10_000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record)
+        .filter(|r| r.tool == tool)
+        .collect()
+}
+
+/// A whole platform config file in `dir`: the issuer's key at `key`, `[admin] token`, the
+/// default tenant's sections, the fixture's platform operators and `extra` at the end.
+fn platform_config_file(
+    dir: &std::path::Path,
+    key: &std::path::Path,
+    extra: &str,
+) -> std::path::PathBuf {
+    let default_policy = dir.join("default.cedar");
+    std::fs::write(&default_policy, policy("default")).unwrap();
+    let mut text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
+         [issuer]\nissuer = \"{PUBLIC}\"\nprivate_key_pem_path = {:?}\n\
+         [admin]\ntoken = \"{}\"\n{}",
+        key.display().to_string(),
+        legacy(),
+        sections("default", &default_policy.display().to_string(), false)
+    );
+    for (name, token, role) in fixture_operators() {
+        text.push_str(&format!(
+            "[[admin.operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"{role}\"\n\
+             scope = \"platform\"\n",
+            sha256_hex(&token)
+        ));
+    }
+    text.push_str(extra);
+    let path = dir.join("attenuo.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// A new key of the issuer settings of `config`, as PEM text.
+fn new_key_pem(config: &Config) -> (String, String) {
+    let key = attenuo_token::Issuer::generate(crate::state::issuer_config(config).unwrap());
+    (key.private_key_pem(), key.key_id())
+}
+
+/// Once the store is enabled for tenancy, every record of the platform's writers is in the
+/// platform chain and none is in the default tenant's: the tenants, guard and operators
+/// reloads (allowed and refused) over HTTP, and every platform tool through the one choice
+/// point. A platform tool sent to the default chain's handle is refused and writes nothing.
+/// The default tenant's own reloads stay in its chain.
+#[tokio::test]
+async fn every_platform_tool_lands_in_the_platform_chain_once_enabled() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = operators_file(dir.path(), &fixture_operators());
+    let guard = dir.path().join("guard.cedar");
+    let forbid = "@id(\"no-push\")\nforbid (principal, action, resource) when { resource.name == \"push\" };\n";
+    std::fs::write(&guard, forbid).unwrap();
+    let mut config = f.config.clone();
+    config.tenancy.as_mut().unwrap().guard_policies = Some(guard.clone());
+    let (app, state) = enabled_server(&f, &config, Some(&path));
+    let default = tenant(&state, "default").await;
+    let token = legacy();
+    let (status, body) = post(&app, "/admin/tenants/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(&app, "/admin/operators/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A refused operators reload: its `deny` is the platform's too.
+    std::fs::write(&path, "[[admin.operators]]\nname = 1\n").unwrap();
+    let (status, body) = post(&app, "/admin/operators/reload", &token, json!({})).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    // A guard reload, allowed and then refused for a file that does not compile.
+    std::fs::write(&guard, format!("{forbid}// changed\n")).unwrap();
+    let (status, body) = post(&app, "/admin/guard/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::write(&guard, "forbid (").unwrap();
+    let (status, body) = post(&app, "/admin/guard/reload", &token, json!({})).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    for tool in [
+        "admin.tenants.reload",
+        "admin.operators.reload",
+        "admin.guard.reload",
+    ] {
+        assert!(!platform_records_of(&state, tool).is_empty(), "{tool}");
+        assert!(records_of(&default, tool).is_empty(), "{tool}");
+    }
+    let operators = platform_records_of(&state, "admin.operators.reload");
+    let decisions: Vec<_> = operators.iter().map(|r| r.decision.clone()).collect();
+    assert_eq!(
+        decisions,
+        [attenuo_core::Decision::Allow, attenuo_core::Decision::Deny]
+    );
+    let guards = platform_records_of(&state, "admin.guard.reload");
+    let decisions: Vec<_> = guards.iter().map(|r| r.decision.clone()).collect();
+    assert_eq!(
+        decisions,
+        [attenuo_core::Decision::Allow, attenuo_core::Decision::Deny]
+    );
+    // Every platform tool, through the one choice point.
+    let who = crate::operators::AdminIdentity::legacy();
+    for tool in crate::routes::PLATFORM_TOOLS {
+        let id = crate::routes::audit_platform(
+            &state,
+            &who,
+            tool,
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            json!({}),
+            state.now(),
+        )
+        .unwrap();
+        assert!(
+            platform_records_of(&state, tool).iter().any(|r| r.id == id),
+            "{tool}"
+        );
+        assert!(records_of(&default, tool).is_empty(), "{tool}");
+        // The same tool sent to the default chain's handle: refused, nothing written.
+        let refused = crate::routes::audit_admin(
+            &state,
+            &default,
+            &who,
+            tool,
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            json!({}),
+            state.now(),
+        )
+        .unwrap_err();
+        assert!(refused.status.is_server_error(), "{tool}: {refused:?}");
+        assert!(records_of(&default, tool).is_empty(), "{tool}");
+    }
+    // The default tenant's own reloads: in its chain, not the platform's.
+    operators_file(dir.path(), &fixture_operators());
+    for (route, tool, ask) in [
+        ("/admin/policies/reload", "admin.policies.reload", json!({})),
+        (
+            "/admin/agents/reload",
+            "admin.agents.reload",
+            json!({"allow_empty": true, "allow_mismatch": true}),
+        ),
+    ] {
+        let (status, body) = post(&app, route, &token, ask).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(records_of(&default, tool).len(), 1, "{tool}");
+        assert!(platform_records_of(&state, tool).is_empty(), "{tool}");
+    }
+}
+
+/// A platform access to a tenant is written to the tenant's chain and to the platform chain,
+/// never the default tenant's. Both records carry the `access` member: the tenant, the reason
+/// and the end as text, and the ids of both records; the grant ends at that end. An access to
+/// the default tenant is two records too, one in each chain. When the platform chain refuses
+/// its record, the tenant's follow-up `deny` carries the member as well.
+#[tokio::test]
+async fn an_access_is_in_the_tenants_chain_and_the_platform_chain_only() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let default = tenant(&state, "default").await;
+    let tool = crate::tenancy::access::TOOL;
+    let token = platform_op("admin");
+    let (status, granted) = access(&app, "beta", &token).await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    let in_beta = records_of(&beta, tool);
+    let in_platform = platform_records_of(&state, tool);
+    assert_eq!((in_beta.len(), in_platform.len()), (1, 1));
+    assert!(records_of(&default, tool).is_empty());
+    assert_eq!(in_beta[0].id.to_string(), granted["audit_id"]);
+    assert_eq!(in_platform[0].id.to_string(), granted["platform_audit_id"]);
+    let until = time::OffsetDateTime::parse(
+        granted["expires_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let member = attenuo_core::AccessInfo {
+        tenant: "beta".into(),
+        reason: "support case 12".into(),
+        expires_at: until,
+        tenant_record_id: in_beta[0].id,
+        platform_record_id: in_platform[0].id,
+    };
+    assert_eq!(in_beta[0].access.as_ref(), Some(&member));
+    assert_eq!(in_platform[0].access.as_ref(), Some(&member));
+    // The grant never outlives the end its records name.
+    let (status, me) = get(&app, "/admin/whoami", &token).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    let held = me["roles"]["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tenant"] == "beta")
+        .cloned()
+        .unwrap_or_else(|| panic!("{me}"));
+    assert_eq!(held["access_until"], granted["expires_at"], "{me}");
+
+    // The default tenant: two records, one in each chain.
+    let (status, body) = access(&app, "default", &legacy()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["audit_id"], body["platform_audit_id"]);
+    let in_default = records_of(&default, tool);
+    assert_eq!(in_default.len(), 1);
+    assert_eq!(in_default[0].id.to_string(), body["audit_id"]);
+    assert_eq!(
+        in_default[0].access.as_ref().map(|a| a.tenant.as_str()),
+        Some("default")
+    );
+    assert!(platform_records_of(&state, tool)
+        .iter()
+        .any(|r| r.id.to_string() == body["platform_audit_id"]));
+
+    // The platform chain refuses the record: no grant, and the tenant's `deny` names the
+    // access as its `allow` did.
+    state
+        .unscoped_audit()
+        .with_connection(|c| {
+            c.execute_batch(&format!(
+                "CREATE TRIGGER refuse_access BEFORE INSERT ON tenant_audit \
+                 WHEN NEW.tool = '{tool}' AND NEW.tenant = 'platform' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .map_err(Into::into)
+        })
+        .unwrap();
+    let alpha = tenant(&state, "alpha").await;
+    let (status, body) = access(&app, "alpha", &token).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    let in_alpha = records_of(&alpha, tool);
+    assert_eq!(in_alpha.len(), 2, "{in_alpha:?}");
+    assert_eq!(in_alpha[1].decision, attenuo_core::Decision::Deny);
+    assert_eq!(in_alpha[1].access, in_alpha[0].access);
+    assert!(in_alpha[1].access.is_some());
+    let (status, _) = get(&app, "/t/alpha/admin/audit", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The default tenant's keys reload refuses a key of the platform chain (D2 of the tenancy
+/// design): the default tenant never signs with the platform's key. The refusal is the
+/// default tenant's record.
+#[tokio::test]
+async fn the_default_keys_reload_refuses_the_platform_chains_key() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let platform_key = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap()
+        .join("platform/signing.pem");
+    let path = platform_config_file(dir.path(), &platform_key, "");
+    let (app, state) = enabled_server(&f, &f.config, Some(&path));
+    assert!(platform_key.exists());
+    let default = tenant(&state, "default").await;
+    let before = default.keys().issuer.key_id();
+    let flags =
+        json!({"allow_mismatch": true, "allow_drop_current": true, "allow_drop_audit_key": true});
+    let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "tenant_key_shared", "{body}");
+    assert_eq!(
+        tenant(&state, "default").await.keys().issuer.key_id(),
+        before
+    );
+    let refused = records_of(&default, "admin.keys.reload");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].decision, attenuo_core::Decision::Deny);
+    assert!(platform_records_of(&state, "admin.keys.reload").is_empty());
+    // A key of its own goes in, with its record in the default chain.
+    let own = dir.path().join("own.pem");
+    let (pem, kid) = new_key_pem(&f.config);
+    std::fs::write(&own, pem).unwrap();
+    platform_config_file(dir.path(), &own, "");
+    let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(tenant(&state, "default").await.keys().issuer.key_id(), kid);
+    assert_eq!(records_of(&default, "admin.keys.reload").len(), 2);
+}
+
+/// D4 of the tenancy design: the drop flags of the default tenant's keys reload follow the
+/// caller. The default tenant's own operator (`tenant = "default"`) gets a tenant's rule: a
+/// reload sent with a drop flag is applied only with its record. A platform caller
+/// (`[admin] token`) keeps the break-glass rule: the reload stands without its record.
+#[tokio::test]
+async fn a_default_tenant_drop_flag_needs_its_record_but_the_platforms_does_not() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("issuer.pem");
+    let (pem, first) = new_key_pem(&f.config);
+    std::fs::write(&key, pem).unwrap();
+    let home = secret("home");
+    let path = platform_config_file(
+        dir.path(),
+        &key,
+        &format!(
+            "[[admin.operators]]\nname = \"home\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n\
+             tenant = \"default\"\n",
+            sha256_hex(&home)
+        ),
+    );
+    let mut config = Config::load(&path).unwrap();
+    config.tenancy = f.config.tenancy.clone();
+    let mut state = AppState::from_config_with_tenancy_for_tests(&config).unwrap();
+    state.config_path = Some(path.clone());
+    let state = Arc::new(state);
+    let app = f.router(&state);
+    let key_id = || state.tenants().default_tenant().keys().issuer.key_id();
+    assert_eq!(key_id(), first);
+    state
+        .unscoped_audit()
+        .with_connection(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER refuse_keys BEFORE INSERT ON audit \
+                 WHEN NEW.tool = 'admin.keys.reload' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    let (pem, next) = new_key_pem(&f.config);
+    std::fs::write(&key, pem).unwrap();
+    let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    // The default tenant's operator: not applied without its record.
+    let (status, body) = post(&app, "/admin/keys/reload", &home, flags.clone()).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert_eq!(key_id(), first);
+    // `[admin] token`, a platform caller: applied though its record fails.
+    let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(key_id(), next);
+}
+
+/// The platform chain's handle is named in one choice point (`crate::routes::platform_audit`
+/// and its guard) and by the promotion: no other module of the server writes to it.
+#[test]
+fn only_the_choice_point_names_the_platform_chains_handle() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut naming: Vec<String> = files
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with("_tests.rs"))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .contains(".platform_records()")
+        })
+        .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
+        .collect();
+    naming.sort();
+    assert_eq!(naming, ["cluster_status.rs", "routes/mod.rs"]);
+}
