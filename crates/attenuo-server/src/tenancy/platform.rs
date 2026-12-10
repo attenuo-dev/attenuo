@@ -485,6 +485,12 @@ pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<(
         .await
 }
 
+/// The cluster's digest of the platform chain's key in force on this node (`platform-keys`,
+/// `crate::cluster_status::platform_keys_in_memory`), read from the store's own chains.
+pub(crate) fn keys_in_force_digest(s: &crate::state::AppState) -> String {
+    crate::cluster_status::platform_keys_in_memory(&**s.unscoped_audit())
+}
+
 /// The kids no platform key may share on a running server: the default tenant's, the
 /// store's own chain's, and those of every tenant's keys in force.
 fn others_now(s: &crate::state::AppState, audit: &dyn AuditStore) -> BTreeSet<String> {

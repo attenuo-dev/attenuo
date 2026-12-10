@@ -374,7 +374,7 @@ fn has_key(source: &crate::tenancy::keys::KeySource, name: &str) -> bool {
 /// The digest of the platform chain's key in force in `audit`: of the `kid` the chain signs
 /// with and every `kid` its trust holds ([`keys_digest`]'s form, so it equals the digest of
 /// the keys that were put on it, from files or Vault); [`NOKEY`] when the chain has no signer.
-fn platform_keys_in_memory(audit: &dyn attenuo_audit::AuditStore) -> String {
+pub(crate) fn platform_keys_in_memory(audit: &dyn attenuo_audit::AuditStore) -> String {
     let platform = attenuo_core::TenantId::platform();
     let Some(signing) = audit.chain_signer_kid(&platform) else {
         return NOKEY.to_owned();
@@ -418,7 +418,7 @@ pub fn in_memory(state: &AppState) -> Digests {
         d.set(GUARD, guard_digest(&state.tenants().guard_in_force()));
         d.set(
             PLATFORM_KEYS,
-            platform_keys_in_memory(&**state.unscoped_audit()),
+            crate::tenancy::platform::keys_in_force_digest(state),
         );
     }
     let others = state.tenants().others();
