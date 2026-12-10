@@ -400,24 +400,27 @@ impl KeySource {
             let shown = self.scrub(&e.to_string());
             KeyLoadError::File(e, shown)
         };
-        let mut checked = None;
-        if let Some(dir) = self.dir_of(&platform) {
-            match std::fs::symlink_metadata(&dir) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                _ => {
-                    let found = check_platform_dir(&dir).map_err(|e| dir_error(&dir, e))?;
-                    checked = Some((dir.clone(), found));
+        let issuer = match self.dir_of(&platform) {
+            Some(dir) => {
+                if let Err(e) = std::fs::symlink_metadata(&dir) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(None);
+                    }
                 }
+                let opened = check_platform_dir(&dir).map_err(|e| dir_error(&dir, e))?;
+                let file_error = |e: KeyFileError| {
+                    let shown = self.scrub(&e.to_string());
+                    KeyLoadError::File(e, shown)
+                };
+                let Some(read) = read_platform_files(&opened, &dir).map_err(file_error)? else {
+                    return Ok(None);
+                };
+                // The path still names the directory the files were read from.
+                same_platform_dir(&dir, opened.id()).map_err(|e| dir_error(&dir, e))?;
+                read.issuer(config).map_err(file_error)?
             }
-            if !dir.join(SIGNING_FILE).exists() {
-                return Ok(None);
-            }
-        }
-        let issuer = self.load(&platform, config, metrics, false)?;
-        // The files were read from the directory checked, not one put in its place meanwhile.
-        if let Some((dir, found)) = checked {
-            same_platform_dir(&dir, found).map_err(|e| dir_error(&dir, e))?;
-        }
+            None => self.load(&platform, config, metrics, false)?,
+        };
         IssuerKeys::new(issuer)
             .map(Some)
             .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
@@ -589,32 +592,51 @@ pub(crate) struct PlatformDir {
     ino: u64,
 }
 
+/// The platform key directory, open and checked ([`check_platform_dir`]): the key files are
+/// read through it, not by path.
+#[derive(Debug)]
+pub(crate) struct OpenPlatformDir {
+    #[cfg(unix)]
+    file: std::fs::File,
+    id: PlatformDir,
+}
+
+impl OpenPlatformDir {
+    pub(crate) fn id(&self) -> PlatformDir {
+        self.id
+    }
+}
+
 fn dir_refused(why: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
 }
 
 /// Check the platform key directory `dir`: the key in it signs the platform chain, so no
-/// account but the server's and root may change what it holds. A symbolic link (a mounted
-/// secret's layout) is resolved, and the directory that holds the link must be one no other
-/// account may change ([`link_dir_refusal`]). The directory it names is opened once, with
-/// `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the open directory's owner and
-/// mode are checked ([`dir_refusal`]); the path must still name that directory afterwards.
-/// Reading by its group or others is not checked, as for the issuer key files: the rule is
-/// about who may change the key, not who may read it.
+/// account but the server's and root may change what it holds, or what the path names. The
+/// directory that holds `dir` must be one no other account may change ([`parent_refusal`];
+/// for a symbolic link, a mounted secret's layout, [`link_dir_refusal`]). The directory `dir`
+/// names is opened once, with `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the
+/// open directory's owner and mode are checked ([`dir_refusal`]); the path must still name
+/// that directory afterwards. The key files are then read through the open directory
+/// ([`read_platform_files`]). Reading by its group or others is not checked, as for the issuer
+/// key files: the rule is about who may change the key, not who may read it.
 #[cfg(unix)]
-fn check_platform_dir(dir: &Path) -> std::io::Result<PlatformDir> {
+fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
     use std::os::unix::fs::MetadataExt as _;
     let euid = rustix::process::geteuid().as_raw();
-    let link = std::fs::symlink_metadata(dir)?;
-    if link.file_type().is_symlink() {
-        let parent = dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let holder = std::fs::metadata(parent)?;
-        if let Some(why) = link_dir_refusal(holder.uid(), holder.mode(), link.uid(), euid) {
-            return Err(dir_refused(why));
-        }
+    let entry = std::fs::symlink_metadata(dir)?;
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let holder = std::fs::metadata(parent)?;
+    let refusal = if entry.file_type().is_symlink() {
+        link_dir_refusal(holder.uid(), holder.mode(), entry.uid(), euid)
+    } else {
+        parent_refusal(holder.uid(), holder.mode(), entry.uid(), euid)
+    };
+    if let Some(why) = refusal {
+        return Err(dir_refused(why));
     }
     let resolved = std::fs::canonicalize(dir)?;
     let flags = rustix::fs::OFlags::RDONLY
@@ -630,22 +652,24 @@ fn check_platform_dir(dir: &Path) -> std::io::Result<PlatformDir> {
     if let Some(why) = dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid) {
         return Err(dir_refused(why));
     }
-    let found = PlatformDir {
+    let id = PlatformDir {
         dev: meta.dev(),
         ino: meta.ino(),
     };
-    same_platform_dir(dir, found)?;
-    Ok(found)
+    same_platform_dir(dir, id)?;
+    Ok(OpenPlatformDir { file: opened, id })
 }
 
 /// Off Unix: a directory of its own, not a symbolic link.
 #[cfg(not(unix))]
-fn check_platform_dir(dir: &Path) -> std::io::Result<PlatformDir> {
+fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
     let meta = std::fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(dir_refused("is not a directory of its own"));
     }
-    Ok(PlatformDir { dev: 0, ino: 0 })
+    Ok(OpenPlatformDir {
+        id: PlatformDir { dev: 0, ino: 0 },
+    })
 }
 
 /// Refuse `dir` when it no longer names the directory `found` checked.
@@ -665,10 +689,175 @@ fn same_platform_dir(_dir: &Path, _found: PlatformDir) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The platform key files, read: the signing key and the retired keys, each with the path
+/// that names it in errors.
+pub(crate) struct PlatformFiles {
+    signing: (PathBuf, zeroize::Zeroizing<String>),
+    previous: Vec<(PathBuf, zeroize::Zeroizing<String>)>,
+}
+
+impl PlatformFiles {
+    /// The issuer of these files, as [`crate::issuer_keys::read_key_files_blocking`] reads it.
+    fn issuer(&self, config: IssuerConfig) -> Result<Issuer, KeyFileError> {
+        let (path, pem) = &self.signing;
+        let issuer = crate::issuer_keys::signing_key(config, path, pem)?;
+        let seen = vec![(issuer.key_id(), path.clone())];
+        crate::issuer_keys::trust_key_pems(issuer, seen, &self.previous)
+    }
+}
+
+/// Read the platform key files through the open directory `opened` (`dir` names it in
+/// errors): `signing.pem`, and each `*.pem` in `previous/`, as [`previous_files`] lists them.
+/// `previous/` is held to the directory rule ([`dir_refusal`]), each file must be a regular
+/// file owned by the server's account or root that neither its group nor others may write
+/// ([`file_refusal`]), and each is opened relative to the directory that holds it, never by
+/// path. A symbolic link (a mounted secret's files link into its `..data` directory) is
+/// followed when the directory that holds it passes, and the link is the server's account's or
+/// root's ([`link_dir_refusal`]); what it opens is checked as opened. `None` when there is no
+/// signing key file.
+#[cfg(unix)]
+fn read_platform_files(
+    opened: &OpenPlatformDir,
+    dir: &Path,
+) -> Result<Option<PlatformFiles>, KeyFileError> {
+    let signing_path = dir.join(SIGNING_FILE);
+    let Some(file) = open_entry(&opened.file, SIGNING_FILE, false, &signing_path)? else {
+        return Ok(None);
+    };
+    let signing = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &signing_path)?);
+    let previous_dir = dir.join(PREVIOUS_DIR);
+    let mut previous = Vec::new();
+    if let Some(held) = open_entry(&opened.file, PREVIOUS_DIR, true, &previous_dir)? {
+        let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
+            path: previous_dir.clone(),
+            why: e.to_string(),
+        };
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&held).map_err(|e| unreadable(e.into()))? {
+            let entry = entry.map_err(|e| unreadable(e.into()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !name.ends_with(".pem") {
+                return Err(KeyFileError::Invalid {
+                    path: previous_dir.join(&name),
+                    why: "is in the retired keys directory but its name does not end in `.pem`",
+                    cause: None,
+                });
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in names {
+            let path = previous_dir.join(&name);
+            let Some(file) = open_entry(&held, &name, false, &path)? else {
+                // Gone since it was listed: a retired key file removed meanwhile.
+                continue;
+            };
+            let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &path)?);
+            previous.push((path, pem));
+        }
+    }
+    Ok(Some(PlatformFiles {
+        signing: (signing_path, signing),
+        previous,
+    }))
+}
+
+/// Off Unix: the files by path.
+#[cfg(not(unix))]
+fn read_platform_files(
+    _opened: &OpenPlatformDir,
+    dir: &Path,
+) -> Result<Option<PlatformFiles>, KeyFileError> {
+    let signing_path = dir.join(SIGNING_FILE);
+    if !signing_path.exists() {
+        return Ok(None);
+    }
+    let signing =
+        zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&signing_path)?);
+    let mut previous = Vec::new();
+    for path in previous_files(&dir.join(PREVIOUS_DIR))? {
+        let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&path)?);
+        previous.push((path, pem));
+    }
+    Ok(Some(PlatformFiles {
+        signing: (signing_path, signing),
+        previous,
+    }))
+}
+
+/// The entry `name` of the open directory `held`, opened relative to it and checked as
+/// opened: a directory ([`dir_refusal`]) when `want_dir`, else a key file ([`file_refusal`]).
+/// A symbolic link is followed only when `held` and the link pass [`link_dir_refusal`].
+/// `None` when there is no such entry. `path` names it in errors.
+#[cfg(unix)]
+fn open_entry(
+    held: &std::fs::File,
+    name: &str,
+    want_dir: bool,
+    path: &Path,
+) -> Result<Option<std::fs::File>, KeyFileError> {
+    use rustix::fs::{AtFlags, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: &'static str| KeyFileError::Invalid {
+        path: path.to_path_buf(),
+        why,
+        cause: None,
+    };
+    let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
+        path: path.to_path_buf(),
+        why: e.to_string(),
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let entry = match rustix::fs::statat(held, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(unreadable(e.into())),
+    };
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    if want_dir {
+        flags |= OFlags::DIRECTORY;
+    } else {
+        // A FIFO in the key file's place must not hold the read up; on a regular file the
+        // flag does nothing.
+        flags |= OFlags::NONBLOCK;
+    }
+    if rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Symlink {
+        let holder = held.metadata().map_err(unreadable)?;
+        if let Some(why) = link_dir_refusal(holder.uid(), holder.mode(), entry.st_uid, euid) {
+            return Err(refused(why));
+        }
+    } else {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let file = match rustix::fs::openat(held, name, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::NOTDIR) if want_dir => return Err(refused("is not a directory")),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(refused("changed while it was checked or read"))
+        }
+        Err(e) => return Err(unreadable(e.into())),
+    };
+    let meta = file.metadata().map_err(unreadable)?;
+    let refusal = if want_dir {
+        dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid)
+    } else {
+        file_refusal(meta.is_file(), meta.uid(), meta.mode(), euid)
+    };
+    match refusal {
+        Some(why) => Err(refused(why)),
+        None => Ok(Some(file)),
+    }
+}
+
 /// Why a platform key directory with these properties (of the directory itself, as opened)
 /// is refused, if it is: not a directory, owned by an account that is neither the server's
 /// (`euid`) nor root, or writable by its group or others. Root owns a secret mounted by the
-/// system; the server's account owns one it made. `mode` may carry the file type bits.
+/// system; the server's account owns one it made. `mode` may carry the file type bits. The
+/// same holds for its `previous/` directory.
 #[cfg(unix)]
 pub(crate) fn dir_refusal(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
     if !is_dir {
@@ -682,11 +871,27 @@ pub(crate) fn dir_refusal(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Optio
     }
 }
 
+/// Why a platform key file with these properties (as opened) is refused, if it is: not a
+/// regular file, owned by an account that is neither the server's (`euid`) nor root, or
+/// writable by its group or others.
+#[cfg(unix)]
+pub(crate) fn file_refusal(is_file: bool, uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if !is_file {
+        Some("is not a regular file")
+    } else if uid != euid && uid != 0 {
+        Some("is owned by neither the server's user nor root")
+    } else if mode & 0o022 != 0 {
+        Some("may be written by its group or others (no group or other write bit is allowed)")
+    } else {
+        None
+    }
+}
+
 /// Why a symbolic link owned by `link_uid`, in a directory owned by `dir_uid` with `mode`, may
-/// not name the platform key directory, if it may not: the directory that holds the link must
-/// be owned by the server's account or root, and not writable by its group or others, unless
-/// it has the sticky bit and the link is the server's account's or root's (only they may then
-/// replace it, as in a mounted secret's directory).
+/// not be followed to the platform key directory or to one of its key files, if it may not:
+/// the directory that holds the link must be owned by the server's account or root, and not
+/// writable by its group or others, unless it has the sticky bit and the link is the server's
+/// account's or root's (only they may then replace it, as in a mounted secret's directory).
 #[cfg(unix)]
 pub(crate) fn link_dir_refusal(
     dir_uid: u32,
@@ -694,11 +899,43 @@ pub(crate) fn link_dir_refusal(
     link_uid: u32,
     euid: u32,
 ) -> Option<&'static str> {
+    holder_refusal(dir_uid, mode, link_uid, euid).map(|own| {
+        if own {
+            "is a symbolic link in a directory owned by neither the server's user nor root"
+        } else {
+            "is a symbolic link in a directory its group or others may change"
+        }
+    })
+}
+
+/// Why the platform key directory, a directory owned by `entry_uid` in a directory owned by
+/// `dir_uid` with `mode`, is refused for where it is, if it is: as [`link_dir_refusal`], since
+/// whoever may rename entries there may put another directory in its place.
+#[cfg(unix)]
+pub(crate) fn parent_refusal(
+    dir_uid: u32,
+    mode: u32,
+    entry_uid: u32,
+    euid: u32,
+) -> Option<&'static str> {
+    holder_refusal(dir_uid, mode, entry_uid, euid).map(|own| {
+        if own {
+            "is in a directory owned by neither the server's user nor root"
+        } else {
+            "is in a directory its group or others may change"
+        }
+    })
+}
+
+/// `Some(true)` when the holding directory's owner is not trusted, `Some(false)` when others
+/// may change its entries, `None` when it passes.
+#[cfg(unix)]
+fn holder_refusal(dir_uid: u32, mode: u32, entry_uid: u32, euid: u32) -> Option<bool> {
     let trusted = |uid: u32| uid == euid || uid == 0;
     if !trusted(dir_uid) {
-        Some("is a symbolic link in a directory owned by neither the server's user nor root")
-    } else if mode & 0o022 != 0 && !(mode & 0o1000 != 0 && trusted(link_uid)) {
-        Some("is a symbolic link in a directory its group or others may change")
+        Some(true)
+    } else if mode & 0o022 != 0 && !(mode & 0o1000 != 0 && trusted(entry_uid)) {
+        Some(false)
     } else {
         None
     }
