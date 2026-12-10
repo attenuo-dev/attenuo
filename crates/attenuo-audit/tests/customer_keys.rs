@@ -216,6 +216,7 @@ fn a_key_row_holds_what_the_store_writes() {
             row("d 3", "dek", "active", "NULL, NULL", "NULL", hex),
             row("d3", "dek", "spare", "'node-a', 1", "NULL", hex),
             row("d3", "dek", "spare", "'node a/' || lower(hex(zeroblob(16))), 1", "NULL", hex),
+            row("d3", "dek", "spare", "'node-a-' || lower(hex(zeroblob(16))), 1", "NULL", hex),
             row("d3", "dek", "spare", "'node-a/' || upper(hex(randomblob(16))) || 'g', 1", "NULL", hex),
             row("d3", "dek", "retired", "NULL, NULL", "'2026-12-10'", hex),
             row("d3", "dek", "active", "NULL, NULL", "NULL", hex)

@@ -232,6 +232,23 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
         )
         .unwrap();
         refused_with(append(&v.envelope, &lit(&v.entry_hash)), "P0001", unheld);
+        if chain.is_none() {
+            // In the platform scope every tenant's key rows can be read: the default chain
+            // still takes only a key row of `default`.
+            refused_with(
+                sql(
+                    &schema,
+                    &format!(
+                        "SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.scope = 'platform'; \
+                         {}; {}",
+                        row(chain, &seq, &prev, &lit(&v.entry_hash), &v.id, &v.envelope),
+                        head_to(chain, v.seq)
+                    ),
+                ),
+                "P0001",
+                unheld,
+            );
+        }
         sql(
             &schema,
             &format!(
@@ -908,6 +925,10 @@ fn every_check_of_a_key_row_holds() {
         (vec![("commitment", "pg_catalog.repeat('c', 63)")], "encryption_keys_commitment_check"),
         (vec![("state", "'gone'")], "encryption_keys_state_check"),
         (vec![("claimed_by", "'node-a'")], "encryption_keys_claimed_by_check"),
+        (
+            vec![("claimed_by", "'node-a-' || pg_catalog.repeat('0', 32)")],
+            "encryption_keys_claimed_by_check",
+        ),
         (vec![("claimed_epoch", "-1")], "encryption_keys_claimed_epoch_check"),
         (vec![("created_at", "'yesterday'")], "encryption_keys_created_at_check"),
         (
