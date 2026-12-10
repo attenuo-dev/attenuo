@@ -96,6 +96,23 @@ fn request_without_chain_or_with_wrong_subject_is_rejected() {
     ));
 }
 
+/// Anything but an object would be decided as a call with no arguments, while the enforcement
+/// point forwards what the agent sent.
+#[test]
+fn input_that_is_not_an_object_is_rejected() {
+    for input in [json!([{"repo": "alice/private"}]), json!("alice/private")] {
+        let mut req = to_request(&chain(), &call());
+        req.context = Some(json!({ "input": input }));
+        assert!(matches!(
+            to_chain_and_call(&req),
+            Err(PolicyError::Parse(_))
+        ));
+    }
+    let mut req = to_request(&chain(), &call());
+    req.context = Some(json!({ "input": null }));
+    assert!(to_chain_and_call(&req).unwrap().1.arguments.is_empty());
+}
+
 #[test]
 fn server_falls_back_to_resource_id() {
     let mut req = to_request(&chain(), &call());

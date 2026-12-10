@@ -33,7 +33,7 @@ pub(crate) fn audit_single_writer(
                 "the database is in use; stop the server first ({} is held)",
                 lock.display()
             );
-            let detail = render::escape_controls(&detail);
+            let detail = render::escape_quoted(&detail);
             if json {
                 print_json(&json!({"ok": false, "refused": {"code": "in_use", "detail": detail}}))?;
             } else {

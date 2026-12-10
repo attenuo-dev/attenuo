@@ -719,6 +719,22 @@ async fn a_keys_directory_with_a_private_key_is_refused() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["refused"]["code"], "jwks_private", "{t}");
     assert!(!t.contains(&"x".repeat(43)), "{t}");
+    // A key file's name is printed in the refusal escaped, in text and with `--json`: an
+    // escape sequence and a bidirectional override reach no terminal.
+    std::fs::remove_file(keys_dir.join("acme.json")).unwrap();
+    let hostile = "a\u{1b}]52;c;aGk=\u{7}\u{1b}[2Kb\u{202e}c.json";
+    std::fs::copy(&jwks, keys_dir.join(hostile)).unwrap();
+    for json_out in [false, true] {
+        let out = store(&pg, json_out, "import", &args).await;
+        let t = assert_exit(&out, 2);
+        assert!(
+            !t.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+            "a control character was printed raw: {t:?}"
+        );
+        assert!(t.contains("jwks_invalid"), "{t}");
+        assert!(t.contains("u{1b}") && t.contains("u{202e}"), "{t}");
+    }
+    std::fs::remove_file(keys_dir.join(hostile)).unwrap();
     // A directory of public keys only: the store without tenancy imports (dry run).
     std::fs::copy(&jwks, keys_dir.join("acme.json")).unwrap();
     assert_exit(&store(&pg, false, "migrate", &[]).await, 0);

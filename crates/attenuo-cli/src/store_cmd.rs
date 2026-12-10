@@ -210,8 +210,10 @@ mod imp {
                     v["ok"] = Value::Bool(true);
                     print_json(&v)?;
                 } else {
+                    // The lines escape what they quote from the file; this catches anything
+                    // else, and leaves the backslashes of those escapes alone.
                     for line in report_lines(&report) {
-                        outln!("{line}")?;
+                        outln!("{}", render::escape_quoted(&line))?;
                     }
                 }
                 Ok(Outcome::Ok)
@@ -229,7 +231,7 @@ mod imp {
                 Ok(Outcome::Exit(UNFINISHED))
             }
             Err(e @ ImportError::NotConfirmed { committed, .. }) => {
-                let text = render::escape_controls(&e.to_string());
+                let text = render::escape_quoted(&e.to_string());
                 if json {
                     print_json(&json!({"ok": false, "not_confirmed": text,
                                        "committed": committed}))?;
@@ -246,10 +248,12 @@ mod imp {
         }
     }
 
-    /// A refusal before anything was written: exit 2.
+    /// A refusal before anything was written: exit 2. Its text quotes the SQLite file and the
+    /// keys directory (a tenant's name, a file's name, a value's start): escaped as every
+    /// offline command's error text is.
     fn refused(e: &ImportError, schema: &str, json: bool) -> Result<Outcome> {
         let code = e.code().unwrap_or_default();
-        let text = render::escape_controls(&e.to_string());
+        let text = render::escape_quoted(&e.to_string());
         if json {
             print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
         } else {
@@ -270,7 +274,7 @@ mod imp {
         } else {
             out.push(format!(
                 "imported {} into the schema {}",
-                r.source.display(),
+                render::escape_controls(&r.source.display().to_string()),
                 r.schema
             ));
         }
@@ -322,8 +326,9 @@ mod imp {
         }
         if let Some(state) = &r.tenancy {
             out.push(format!(
-                "tenancy:       {state}, the same on both sides; markers copied: {}",
-                r.markers.join(", ")
+                "tenancy:       {}, the same on both sides; markers copied: {}",
+                render::escape_controls(state),
+                render::escape_controls(&r.markers.join(", "))
             ));
         }
         for c in &r.chains {
@@ -383,7 +388,7 @@ mod imp {
         };
         if let ImportError::Refused { .. } = **inner {
             let code = inner.code().unwrap_or_default();
-            let text = render::escape_controls(&inner.to_string());
+            let text = render::escape_quoted(&inner.to_string());
             let v = json!({"ok": false, "code": code,
                            "unfinished": format!("a check refused during the copy: {text}"),
                            "refused": {"code": code, "detail": text}});
@@ -400,7 +405,7 @@ mod imp {
                 ],
             );
         }
-        let text = render::escape_controls(&e.to_string());
+        let text = render::escape_quoted(&e.to_string());
         (
             json!({"ok": false, "unfinished": text, "code": e.code()}),
             vec![
@@ -502,6 +507,62 @@ mod imp {
                 "{lines:?}"
             );
             assert!(!with_chain(0).iter().any(|l| l.starts_with("warning:")));
+        }
+
+        /// What the report quotes from outside the CLI is escaped: the source's path, a
+        /// chain's tenant and the markers' keys. (A tenant name and an import marker's key
+        /// are held to `[a-z][a-z0-9-]` by the import before a report is made, so no control
+        /// reaches them from a file; the lines escape them all the same.)
+        #[test]
+        fn the_import_report_escapes_what_it_quotes() {
+            let hostile = "x\u{1b}[2K\u{7}\u{202e}y";
+            let mut r = ImportReport {
+                source: format!("/tmp/{hostile}.db").into(),
+                source_bytes: 1,
+                dry_run: false,
+                schema: "s1".into(),
+                schema_version: 1,
+                head: None,
+                pruned_through: None,
+                verify: serde_json::from_value(json!({"entries": 1, "ok": true,
+                    "first_bad_seq": null, "checkpoints": 1, "last_signed_seq": 1,
+                    "unsigned_tail": 0, "bad_checkpoints": [], "pruned_through": null}))
+                .unwrap(),
+                tables: Vec::new(),
+                bytes_copied: 0,
+                dpop_max_iat: None,
+                copy_millis: 0,
+                leases: Default::default(),
+                not_copied: Vec::new(),
+                chains: Vec::new(),
+                tenancy: Some("enabled".into()),
+                markers: vec![format!("tenant_import:{hostile}")],
+            };
+            r.chains.push(attenuo_audit::postgres::ChainReport {
+                tenant: hostile.into(),
+                genesis_version: 2,
+                base_seq: 0,
+                v2_from_seq: 1,
+                head: Some((1, "ab".repeat(32))),
+                pruned_through: None,
+                verify: serde_json::from_value(json!({"entries": 2, "ok": true,
+                    "first_bad_seq": null, "checkpoints": 1, "last_signed_seq": 1,
+                    "unsigned_tail": 1, "bad_checkpoints": [], "pruned_through": null}))
+                .unwrap(),
+            });
+            let all = report_lines(&r).join("\n");
+            assert!(
+                !all.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+                "a control character was printed raw: {all:?}"
+            );
+            for at in [
+                "imported /tmp/x",
+                "chain x",
+                "tenant_import:x",
+                "the chain of x",
+            ] {
+                assert!(all.contains(at), "{at}: {all}");
+            }
         }
     }
 }

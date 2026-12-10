@@ -47,7 +47,10 @@ impl Run {
 }
 
 fn pretty(v: &Value) -> String {
-    format!("{}\n", serde_json::to_string_pretty(v).unwrap_or_default())
+    format!(
+        "{}\n",
+        crate::render::escape_json_text(&serde_json::to_string_pretty(v).unwrap_or_default())
+    )
 }
 
 /// How `policy test` runs and when it fails, beyond the files.
@@ -440,33 +443,40 @@ fn render_coverage(out: &mut String, coverage: &testing::Coverage) {
     }
 }
 
+/// One case's lines. The actual outcome can be a server's answer (`--server`), and the
+/// failures and the error can quote it: escaped, as every string the CLI prints from a
+/// server (SR-118). A line built from escaped parts is escaped once more without doubling
+/// their backslashes.
 fn render_case(out: &mut String, case: &CaseReport) {
+    use crate::render::{escape_controls, escape_quoted};
+    let name = escape_controls(&case.name);
     if let Some(why) = &case.skipped {
-        let _ = writeln!(out, "  - {}  (skipped: {why})", case.name);
+        let _ = writeln!(out, "  - {name}  (skipped: {})", escape_quoted(why));
         return;
     }
     let mark = if case.passed { "\u{2713}" } else { "\u{2717}" };
     let detail = match &case.actual {
         Some(a) => {
-            let mut d = format!("{}: {}", a.decision.as_str(), a.reason);
+            let mut d = format!("{}: {}", a.decision.as_str(), escape_controls(&a.reason));
             if !a.policy_ids.is_empty() {
-                let _ = write!(d, " [{}]", a.policy_ids.join(", "));
+                let ids: Vec<String> = a.policy_ids.iter().map(|i| escape_controls(i)).collect();
+                let _ = write!(d, " [{}]", ids.join(", "));
             }
             d
         }
         None => "not evaluated".to_string(),
     };
-    let _ = writeln!(out, "  {mark} {}  ({detail})", case.name);
+    let _ = writeln!(out, "  {mark} {name}  ({detail})");
     for f in &case.failures {
-        let _ = writeln!(out, "      {f}");
+        let _ = writeln!(out, "      {}", escape_quoted(f));
     }
     if let Some(e) = &case.error {
-        let _ = writeln!(out, "      {e}");
+        let _ = writeln!(out, "      {}", escape_quoted(e));
     }
     if !case.passed {
         if let Some(a) = &case.actual {
             for d in &a.diagnostics {
-                let _ = writeln!(out, "      diagnostic: {d}");
+                let _ = writeln!(out, "      diagnostic: {}", escape_controls(d));
             }
         }
     }
@@ -674,6 +684,40 @@ pub(crate) fn lint_with_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The outcome a server sent for a case is printed escaped: reason, policy ids,
+    /// diagnostics, and the failures and error that quote them.
+    #[test]
+    fn a_servers_outcome_is_printed_escaped() {
+        let hostile = "x\u{1b}[2K\r\n\u{9b}\u{202e}y";
+        let case = CaseReport {
+            name: "c".into(),
+            passed: false,
+            expected: testing::Expect::Allow,
+            actual: Some(testing::Actual {
+                decision: attenuo_core::Decision::Deny,
+                reason: hostile.into(),
+                policy_ids: vec![hostile.into()],
+                diagnostics: vec![hostile.into()],
+            }),
+            failures: vec![format!("expected allow, got deny ({hostile})")],
+            error: Some(hostile.into()),
+            skipped: None,
+        };
+        let mut out = String::new();
+        render_case(&mut out, &case);
+        assert!(
+            !out.chars()
+                .any(|c| (c.is_control() && c != '\n') || crate::render::is_hidden_format(c)),
+            "{out:?}"
+        );
+        assert_eq!(out.lines().count(), 4, "{out}");
+        assert_eq!(
+            out.matches("x\\u{1b}[2K\\r\\n\\u{9b}\\u{202e}y").count(),
+            5,
+            "{out}"
+        );
+    }
 
     const POLICY: &str =
         "@id(\"read\")\npermit(principal, action == Action::\"github/read_file\", resource);\n";

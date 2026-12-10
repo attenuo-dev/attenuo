@@ -60,7 +60,7 @@ pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome>
             }
         }
         Err(BackupError::Refused { code, detail }) => {
-            let detail = render::escape_controls(&detail);
+            let detail = render::escape_quoted(&detail);
             if json {
                 print_json(&json!({"ok": false, "refused": {"code": code, "detail": detail}}))?;
             } else {
@@ -72,7 +72,7 @@ pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome>
         Err(BackupError::Mismatch { mismatches }) => {
             let mismatches: Vec<String> = mismatches
                 .iter()
-                .map(|m| render::escape_controls(m))
+                .map(|m| render::escape_quoted(m))
                 .collect();
             if json {
                 print_json(&json!({"ok": false, "copy_mismatch": mismatches}))?;
