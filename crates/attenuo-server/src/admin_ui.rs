@@ -451,10 +451,15 @@ pub(crate) fn tenant_handlers(
         .with_state(state.clone())
 }
 
-/// The reads of [`tenant_handlers`]: those of [`read_routes`] that a tenant has.
+/// The reads of [`tenant_handlers`]: those of [`read_routes`] that a tenant has, and the
+/// tenant's readiness, which only a tenant has.
 fn tenant_reads() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin/whoami", get(admin::whoami))
+        .route(
+            "/admin/readyz",
+            get(crate::tenancy::readiness::tenant_readyz),
+        )
         .route("/admin/audit", get(admin::audit_range))
         .route("/admin/audit/verify", get(admin::audit_verify))
         .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))

@@ -1014,6 +1014,7 @@ impl AppState {
         self.tenants.replace_others(&changing, tenants);
         self.tenants
             .replace_keyring(&changing, Arc::clone(&keyring));
+        self.metrics.watch_egress(tenancy.egress().counters());
         self.tenancy = Some(Arc::new(tenancy));
         // The full rollback check judges the tenants registered at each run from now on (a
         // takeover's, a reconnect's), not only those of the start.

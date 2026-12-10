@@ -91,6 +91,15 @@ impl Db {
         })
     }
 
+    /// The bearer of `[admin] token`, the platform's admin with tenancy on.
+    fn admin_token(&self) -> String {
+        Config::load(&self.dir.path().join("attenuo.toml"))
+            .unwrap()
+            .admin
+            .token
+            .unwrap()
+    }
+
     fn tenants(&self) -> std::path::PathBuf {
         std::fs::canonicalize(self.dir.path().join("tenants")).unwrap()
     }
@@ -2049,4 +2058,114 @@ async fn a_takeover_judges_a_tenant_registered_after_the_start() {
         .expect("the takeover's check found nothing");
     assert!(why.contains("tenant `gamma`"), "{why}");
     assert_eq!(b.ready().await, None, "b serves");
+}
+
+/// The bearer of a test operator named `name`, made at run time.
+fn operator_token(name: &str) -> String {
+    format!("{name}-op-{}", "pass".repeat(4))
+}
+
+/// `GET path` with `token` from the node's real server at `base`: status and body.
+async fn get_from(base: &str, path: &str, token: &str) -> (u16, Value) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let res = client
+        .get(format!("{base}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// On Postgres, where a read of the chain with no term is refused by the fence, a tenant's
+/// readiness reads its chain's head under the term of the request that asked: through the
+/// node's real server, `GET /t/{tenant}/admin/readyz` and the `ready` of each tenant in
+/// `GET /admin/tenants` show the chain `ok`. Read with no term, the head read is refused by
+/// the fence and fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres() {
+    let Some(db) =
+        Db::new("a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres").await
+    else {
+        return;
+    };
+    for t in ["acme", "beta"] {
+        db.write_tenant(
+            t,
+            &format!(
+                "[[operators]]\nname = \"{t}-admin\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",
+                crate::operators::token_sha256_hex(&operator_token(&format!("{t}-admin")))
+            ),
+        );
+    }
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let state = Arc::clone(a.state());
+    let mut plain = Config::load(&db.dir.path().join("attenuo.toml")).unwrap();
+    plain.tenancy = None;
+    let app = crate::router(Arc::clone(&state), plain.upstreams.clone(), &plain);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::listen::serve(
+        listener,
+        app,
+        crate::listen::Transport::Plain,
+        Duration::from_secs(10),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+
+    for t in ["acme", "beta"] {
+        let (status, body) = get_from(
+            &base,
+            &format!("/t/{t}/admin/readyz"),
+            &operator_token(&format!("{t}-admin")),
+        )
+        .await;
+        assert_eq!(body["checks"]["chain"], "ok", "{t}: {status} {body}");
+        assert_eq!(status, 200, "{t}: {body}");
+    }
+    let (status, list) = get_from(&base, "/admin/tenants", &db.admin_token()).await;
+    assert_eq!(status, 200, "{list}");
+    for t in ["acme", "beta"] {
+        let ready = list["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == t)
+            .unwrap_or_else(|| panic!("{t} listed: {list}"))["ready"]
+            .clone();
+        assert_eq!(ready["checks"]["chain"], "ok", "{t}: {ready}");
+    }
+
+    // The same read with no term: the fence refuses it, so the chain is not `ok`. Once the
+    // reads above have left the reads in flight, so this one is not their shared answer.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !state
+        .tenancy()
+        .unwrap()
+        .head_reads
+        .lock()
+        .unwrap()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the reads above did not end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let audit = state
+        .stores_of(attenuo_core::TenantId::parse("acme").unwrap())
+        .audit;
+    let unscoped = crate::cluster::scoped(
+        None,
+        crate::tenancy::readiness::read_head(&state, "acme", audit),
+    )
+    .await;
+    assert_eq!(unscoped, crate::tenancy::readiness::HeadRead::Failed);
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }

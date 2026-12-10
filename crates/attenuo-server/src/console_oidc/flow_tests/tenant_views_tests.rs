@@ -347,9 +347,9 @@ async fn a_session_reaches_each_tenant_its_claims_map_and_no_other() {
 }
 
 /// A bearer on a tenant's path of the console is answered as on the admin API: the tenant's
-/// own operator reaches its tenant, and `whoami` there names it; under another tenant's path
-/// the operator's token, and a token that is nobody's, answer as an unknown tenant (not `401`,
-/// which would tell the tenant exists).
+/// own operator reaches its tenant, and `whoami` there names it, as does its readiness; under
+/// another tenant's path the operator's token, and a token that is nobody's, answer as an
+/// unknown tenant (not `401`, which would tell the tenant exists).
 #[tokio::test]
 async fn a_bearer_on_a_tenant_path_of_the_console_answers_as_the_admin_api() {
     let token = format!("alpha-op-{}", hex::encode(super::super::random32()));
@@ -368,6 +368,13 @@ async fn a_bearer_on_a_tenant_path_of_the_console_answers_as_the_admin_api() {
         get("/t/alpha/admin/audit", &token).await.unwrap().status(),
         StatusCode::OK
     );
+    // A tenant's readiness is served on the console as on the admin API.
+    let r = get("/t/alpha/admin/readyz", &token).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let ready: Value = r.json().await.unwrap();
+    assert_eq!(ready["checks"]["keys"], "ok");
+    let r = get("/t/beta/admin/readyz", &token).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
     let nobody = format!("nobody-{}", hex::encode(super::super::random32()));
     let unknown = get("/t/nosuch/admin/audit", &nobody).await.unwrap();
     let (us, uh) = (unknown.status(), unknown.headers().clone());

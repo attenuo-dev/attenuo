@@ -459,6 +459,16 @@ Today an own listener is detected after the connection, and over `https://` afte
 - **Test.** The handshake test becomes `an_own_listener_sees_no_connection_from_a_tenant_client` (the listener counts accepted TCP connections, plain and TLS). Mutation: the resolver's own-listener filter removed fails it.
 - **Metric.** `egress_own_listener_refused_total{stage="resolve"|"target"|"connect"}`.
 
+**As built.** The design above, with these differences:
+
+- **Clients per set of origins, not per origin.** `Egress::for_urls(tenant, urls)` binds one client to the origins of the URLs known when it is made: a notifier, an export sink, and one client for all of a tenant's upstreams. The key sources of one tenant state share one set from `Egress::for_fetches(tenant)`; each source takes a handle with `ClientEgress::for_source`, which adds the origins its entry names (uncounted) and learns at most `MAX_LEARNT_PER_SOURCE` (4) more, such as a discovered `jwks_uri`, logging (once a minute per tenant) when it is full. Each call makes a new set, so no two tenants share one. A learnt origin lets a client send only where `egress_allow` already allows.
+- **Own addresses.** `OwnListeners` holds the listeners and `[tenancy] own_addresses`. A listener counts at its own address, and one on the unspecified address at every address of this host's interfaces, read once before the first check and then every 5 seconds by a thread of its own, never on a request. A failed read keeps the last good one for 30 seconds; with no read, or none within 30 seconds (reads failing, or the thread gone), every address counts as this host's (fail closed). An `own_addresses` entry counts at any port, since the server cannot see how a load balancer or a NAT maps ports. For own addresses only, IPv4-mapped and NAT64 (`64:ff9b::/96`) forms are read as the IPv4 address they carry; an `egress_allow` range keeps its literal meaning.
+- **No proxy.** `ClientEgress::apply` also sets `no_proxy()`; a test runs each client kind in a process of its own with the proxy variables set and counts no connection to the proxy.
+- **One text for a tenant.** A refusal reads only "refused by the egress rule" wherever a tenant sees it; the reason goes to the platform's log, at most one line per tenant, stage and kind (own or not) a minute.
+- **Upstreams.** The proxy checks its upstream URLs once, when it is mounted; after that only the resolver and the connect layer check them.
+- **Built for every key source.** A tenant state whose key sources are not all bound to its tenant is not built; the load-time checks of a `tenant.toml` run under the same rule.
+- **Tests.** `a_name_that_resolves_to_an_own_listener_opens_no_connection`, `a_mixed_answer_keeps_only_the_addresses_that_are_not_own`, `with_the_interfaces_unread_a_wildcard_listeners_port_is_refused_everywhere`, `own_addresses_are_refused_at_every_port`, `no_tenant_client_takes_a_proxy_from_the_environment`, `a_refused_send_reads_the_same_whatever_the_reason`.
+
 ### 4.7 Tenant keys in the cluster's digests
 
 - **Digests.** `Digests` (`cluster_status.rs:82`) gains `tenant-keys:<name>` for each tenant and `platform-keys`:

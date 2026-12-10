@@ -232,6 +232,31 @@ fn a_reload_checks_the_bytes_it_digests() {
     assert!(e.contains("polic"), "{e}");
 }
 
+/// The load-time checks build a tenant's key sources as its state does: under the tenant's
+/// own egress rule, never the platform's.
+#[test]
+fn the_load_checks_build_key_sources_under_the_tenants_rule() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    // An agent with a `jwks_url`, so an agent's key source is checked too.
+    let file = f.root("acme").join("tenant.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{text}\n[[agents]]\nid = \"keyed\"\njwks_url = \"https://idp.example.com/agent-keys\"\n"),
+    )
+    .unwrap();
+    spec::CHECKED_SOURCES.with(|s| s.borrow_mut().clear());
+    f.load("acme").unwrap();
+    let seen = spec::CHECKED_SOURCES.with(|s| s.borrow().clone());
+    // The IdP's key cache and the agent's.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen.iter().all(|b| b.as_deref() == Some("acme")),
+        "{seen:?}"
+    );
+}
+
 /// A tenant file that sets a platform-only section is refused, naming the tenant, the section
 /// and the rule.
 #[test]
@@ -1293,10 +1318,7 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
     ] {
         f.write("acme", &with_url(url));
         let e = f.refused("acme");
-        assert!(
-            e.contains("one of this server's own listeners"),
-            "{url}: {e}"
-        );
+        assert!(e.contains("this server's own listeners"), "{url}: {e}");
     }
     for url in [
         "http://127.0.0.1:18081/mcp",
@@ -1307,4 +1329,49 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
         f.load("acme")
             .unwrap_or_else(|e| panic!("{url} refused: {e}"));
     }
+}
+
+/// A load for a tenant's own route reads `tenant.toml` once and uses it only when it has the
+/// digest the route checked, and answers a URL the egress rule refuses without the reason;
+/// a tenants reload's load still gives the reason to the platform.
+#[test]
+fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() {
+    use sha2::Digest as _;
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let t = f.tenancy();
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let path = f.root("acme").join(spec::TENANT_FILE);
+    let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+    t.load_for_tenant_route(&id, now, None, &sha(&path))
+        .unwrap();
+    // Another `tenant.toml` than the one checked: only that, whatever it holds.
+    assert_eq!(
+        t.load_for_tenant_route(&id, now, None, &"0".repeat(64))
+            .unwrap_err(),
+        spec::RouteLoadError::FilesChanged
+    );
+    // A URL the rule refuses: a literal address outside the list.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "https://mcp.example.com/mcp",
+            "https://192.168.9.9:8443/mcp",
+        ),
+    )
+    .unwrap();
+    let platform = f.refused("acme");
+    assert!(platform.contains("the URL is refused"), "{platform}");
+    let spec::RouteLoadError::Refused(why) = t
+        .load_for_tenant_route(&id, now, None, &sha(&path))
+        .unwrap_err()
+    else {
+        panic!("refused for its files");
+    };
+    assert!(why.contains(crate::tenancy::egress::REFUSED), "{why}");
+    assert!(!why.contains("the URL is refused"), "{why}");
+    let reason = platform.split("the URL is refused: ").nth(1).unwrap();
+    assert!(!why.contains(reason), "{why}");
 }

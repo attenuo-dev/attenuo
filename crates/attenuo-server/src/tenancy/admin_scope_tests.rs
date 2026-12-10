@@ -400,6 +400,7 @@ fn records_of(t: &TenantState, tool: &str) -> Vec<attenuo_core::DecisionRecord> 
 /// parameters filled in.
 const TENANT_ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/whoami"),
+    ("GET", "/admin/readyz"),
     ("POST", "/admin/leases/revoke"),
     ("GET", "/admin/leases/{lease_id}"),
     ("POST", "/admin/leases/{lease_id}/revoke"),
@@ -488,7 +489,11 @@ async fn a_tenants_operators_get_404_on_another_tenants_routes() {
             );
             assert_eq!(body, unknown, "{role} {method} {route}");
             // The default tenant's route, with no prefix (whoami included): a tenant's
-            // operator is not tried there, so its token is an unknown credential.
+            // operator is not tried there, so its token is an unknown credential. A tenant's
+            // readiness has no unprefixed form (`/readyz` is the platform's).
+            if *route == "/admin/readyz" {
+                continue;
+            }
             let path = at("x", route).trim_start_matches("/t/x").to_owned();
             let (status, body) = send(&app, method, &path, Some(&token), Some(json!({}))).await;
             assert_eq!(

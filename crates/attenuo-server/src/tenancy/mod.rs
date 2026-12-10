@@ -36,9 +36,11 @@ pub(crate) mod files;
 pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
+pub(crate) mod log_limit;
 pub mod paths;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
+pub(crate) mod readiness;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -105,7 +107,32 @@ pub struct Tenancy {
     /// a test can reload the tenants in between.
     #[cfg(test)]
     pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
+    /// The tenants whose chain head a readiness read is reading now, each with its read
+    /// ([`readiness::read_head`]): at most one read per tenant runs at a time, and a caller
+    /// meanwhile waits for it.
+    pub(crate) head_reads:
+        std::sync::Mutex<std::collections::BTreeMap<String, readiness::InFlightRead>>,
+    /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
+    /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
+    #[cfg(test)]
+    pub(crate) before_head_read: std::sync::Mutex<Option<HeadHook>>,
+    /// Tests: the bound of a readiness read of a chain head in place of
+    /// [`readiness::HEAD_READ_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) head_read_timeout: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: how many chain heads `GET /admin/tenants` reads at once, in place of
+    /// [`readiness::HEAD_READS_AT_ONCE`].
+    #[cfg(test)]
+    pub(crate) head_reads_at_once: std::sync::Mutex<Option<usize>>,
+    /// Tests: how long `GET /admin/tenants` waits for the chain heads, in place of
+    /// [`readiness::LIST_READS_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
 }
+
+/// Tests: a hook of [`Tenancy::before_head_read`].
+#[cfg(test)]
+pub(crate) type HeadHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
 #[cfg(test)]
@@ -135,7 +162,10 @@ impl Tenancy {
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
             .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
-            .with_own_listeners(egress::OwnListeners::of(config));
+            .with_own_listeners(
+                egress::OwnListeners::of(config)
+                    .map_err(|e| anyhow::anyhow!("[tenancy] own_addresses: {e}"))?,
+            );
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
@@ -161,6 +191,15 @@ impl Tenancy {
             fail_access_grant: Default::default(),
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
+            head_reads: std::sync::Mutex::default(),
+            #[cfg(test)]
+            before_head_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_read_timeout: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_reads_at_once: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            list_reads_deadline: std::sync::Mutex::new(None),
         }))
     }
 
@@ -272,19 +311,26 @@ impl Tenancy {
         Ok(out)
     }
 
-    /// Load the tenant `id` from its directory, as a tenants reload loads it, its policies
-    /// checked with `guard`. Blocking.
+    /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
+    /// the `tenant.toml` whose SHA-256 is `tenant_file_sha256`, with no egress reason in the
+    /// answer. Blocking.
     ///
     /// # Errors
     ///
-    /// Why the tenant is refused ([`spec::load`]).
-    pub(crate) fn load_one(
+    /// As [`spec::load_for_tenant_route`].
+    pub(crate) fn load_for_tenant_route(
         &self,
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-    ) -> Result<TenantSpec, String> {
-        spec::load(&self.directory, id, &self.load_context(now, guard))
+        tenant_file_sha256: &str,
+    ) -> Result<TenantSpec, spec::RouteLoadError> {
+        spec::load_for_tenant_route(
+            &self.directory,
+            id,
+            &self.load_context(now, guard),
+            tenant_file_sha256,
+        )
     }
 
     /// What a tenant is loaded with: the platform's config, egress rule and caps, `now`, and
@@ -814,6 +860,10 @@ mod registry_tests;
 
 #[cfg(test)]
 mod admin_scope_tests;
+
+// Runs in a process of its own: it sets the proxy variables (see the file).
+#[cfg(test)]
+mod egress_proxy_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]
