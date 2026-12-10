@@ -89,13 +89,23 @@ fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
             )?,
         ),
     };
-    let default_at_head = match head_seq_of(platform_record.as_ref()) {
+    let head = head_seq_of(platform_record.as_ref());
+    let default_at_head = match head {
         Some(seq) => conn
             .query_row("SELECT entry_hash FROM audit WHERE seq = ?1", [seq], |r| {
                 r.get(0)
             })
             .optional()?,
         None => None,
+    };
+    let default_pruned_after_head = match head.and_then(|s| s.checked_add(1)) {
+        Some(next) => conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM audit WHERE seq = ?1) \
+             AND EXISTS (SELECT 1 FROM audit WHERE seq > ?1)",
+            [next],
+            |r| r.get(0),
+        )?,
+        None => false,
     };
     Ok(TenancyFacts {
         marker,
@@ -107,6 +117,7 @@ fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
         default_record,
         default_anchor,
         default_at_head,
+        default_pruned_after_head,
     })
 }
 
@@ -141,7 +152,8 @@ fn meta(conn: &Connection, key: &str) -> Result<Option<String>, AuditError> {
 
 /// Write the marker and raise `min_reader_version` to 2, in `tx` (a `BEGIN IMMEDIATE`
 /// transaction): refused, with nothing written, when a marker or a tenant chain is there.
-/// The marker's `reader_before` is set from the store's `min_reader_version` here.
+/// The marker's `reader_before` is set from the store's `min_reader_version` here, and its
+/// `default_head` from the default chain's head.
 fn mark_in(tx: &Connection, marker: &mut TenancyMarker) -> Result<(), AuditError> {
     if meta(tx, TENANCY_MARKER_KEY)?.is_some() {
         return Err(AuditError::Tenancy {
@@ -169,6 +181,8 @@ fn mark_in(tx: &Connection, marker: &mut TenancyMarker) -> Result<(), AuditError
                     .into(),
             )
         })?;
+    let head: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit", [], |r| r.get(0))?;
+    marker.default_head = u64::try_from(head).unwrap_or(0);
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES (?1, ?2)",
         [TENANCY_MARKER_KEY, &marker.to_text()],

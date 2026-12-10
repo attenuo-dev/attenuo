@@ -129,6 +129,17 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
             .transpose()?,
         None => None,
     };
+    let default_pruned_after_head = match head_seq.and_then(|s| s.checked_add(1)) {
+        Some(next) => get(
+            &tx.query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM audit WHERE seq = $1) \
+                 AND EXISTS (SELECT 1 FROM audit WHERE seq > $1)",
+                &[&next],
+            )?,
+            0,
+        )?,
+        None => false,
+    };
     Ok(TenancyFacts {
         marker,
         tenant_chains,
@@ -139,6 +150,7 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
         default_record,
         default_anchor,
         default_at_head,
+        default_pruned_after_head,
     })
 }
 
@@ -160,7 +172,8 @@ fn seq_of(v: Option<i64>) -> Option<u64> {
 /// Write the marker and raise `min_reader_version` to 2, in `tx`: refused, with nothing
 /// written, when a marker or a tenant chain is there. The guard refuses both writes to a role
 /// that is not a member of the schema's owner.
-/// The marker's `reader_before` is set from the schema's `min_reader_version` here.
+/// The marker's `reader_before` is set from the schema's `min_reader_version` here, and its
+/// `default_head` from the default chain's head.
 fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError> {
     let marked: bool = get(
         &tx.query_one(
@@ -203,6 +216,11 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
                     .into(),
             )
         })?;
+    let head: i64 = get(
+        &tx.query_one("SELECT COALESCE(max(seq), 0) FROM audit", &[])?,
+        0,
+    )?;
+    marker.default_head = u64::try_from(head).unwrap_or(0);
     let text = marker.to_text();
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES ('tenancy', $1)",

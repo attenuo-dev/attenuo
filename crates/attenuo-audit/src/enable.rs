@@ -3,7 +3,8 @@
 //! leader appends to finish the step.
 //!
 //! **States.** A store is *not enabled* (no marker, no tenant chain), *pending* (the marker is
-//! there and one of the two records is not done) or *enabled* (the marker and both records).
+//! there and one of the two records is not done) or *enabled* (the marker and both records,
+//! `E` kept or pruned).
 //! The command writes the marker and raises `min_reader_version` to 2 in one transaction
 //! ([`AuditTenancy::enable_mark`]); it never writes a record. The server writes the records
 //! ([`complete_enable`]): `P1`, the platform chain's first record, which names the default
@@ -15,9 +16,13 @@
 //! - `P1` is done when the platform chain holds a row or an anchor. The server writes nothing
 //!   on the platform chain before `P1`, and a first record that is not the marker's `P1` is
 //!   refused (see the checks below).
-//! - `E` is done when the default chain holds the record the marker names, or the default
-//!   chain's newest anchor is past the head `P1` names (a prune past that head passed `E`), or
-//!   the platform chain has an anchor (a prune runs only on a server that finished the step).
+//! - `E` is done when the default chain holds the record the marker names, or when it was
+//!   pruned: the default chain's newest anchor is past the head `P1` names and the rows after
+//!   that head are gone. An anchor row alone does not count: the runtime role may insert one,
+//!   and only the prune role deletes rows. `P1` names no head older than the one the store
+//!   held when it was marked (the marker's `default_head`), so a prune made before the mark
+//!   never passes for one that took `E`. The platform chain is never pruned, so its anchor
+//!   says nothing of `E`.
 //!
 //! **Checks.** Every read of the state also checks the marker against the chains, and refuses
 //! with [`AuditError::Tenancy`]: a tenant chain without a marker
@@ -110,6 +115,11 @@ pub struct TenancyMarker {
     /// write transaction. [`TenancyMarker::new`] sets this build's reader version; the
     /// store's write sets what the store held.
     pub reader_before: u32,
+    /// The seq of the default chain's head when the command marked the store, read in the
+    /// same transaction (0 for an empty chain). The platform chain's first record is written
+    /// after the mark, so the head it names is never older than this. [`TenancyMarker::new`]
+    /// sets 0; the store's write sets what the store held.
+    pub default_head: u64,
 }
 
 impl TenancyMarker {
@@ -128,6 +138,7 @@ impl TenancyMarker {
             operator: operator.to_owned(),
             at,
             reader_before: crate::log::READER_VERSION,
+            default_head: 0,
         })
     }
 
@@ -213,6 +224,10 @@ pub struct TenancyFacts {
     /// while that row is kept. `None` without a platform record, for a head seq of 0, or when
     /// the row is not there.
     pub default_at_head: Option<String>,
+    /// The default chain no longer keeps the row one past the head seq the platform record
+    /// names, and keeps a later one: rows after that head were deleted, which only a prune
+    /// does. `false` without a platform record.
+    pub default_pruned_after_head: bool,
 }
 
 /// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
@@ -222,7 +237,7 @@ pub enum TenancyState {
     NotEnabled,
     /// The marker, and one of the two records is not done.
     Pending(TenancyProgress),
-    /// The marker and both records.
+    /// The marker and both records, `E` kept or pruned.
     Enabled(TenancyProgress),
 }
 
@@ -354,6 +369,13 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
                  does not hold",
             ));
         }
+        // It was written after the mark, so it names no head older than the store held then.
+        if head_seq < marker.default_head {
+            return Err(mismatch(
+                "the platform chain's first record names a default head older than the one \
+                 the store held when it was marked",
+            ));
+        }
     } else if facts.platform_rows && facts.platform_anchor.is_none() {
         // Rows from seq 1, none pruned, and the first is not the marker's record.
         return Err(mismatch(
@@ -397,13 +419,16 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
             }
         }
     }
+    // `E` pruned: an anchor past the head `P1` names, and rows after that head really gone.
+    // An anchor row alone proves nothing (the runtime role may insert one); only the prune
+    // role deletes rows, under an anchor that verifies.
     let past_head = p1
         .and_then(|p| p.record.tenancy.as_ref())
         .and_then(|t| t.default_head_seq)
         .zip(facts.default_anchor)
-        .is_some_and(|(head, anchor)| anchor > head);
-    let default_done =
-        facts.default_record.is_some() || facts.platform_anchor.is_some() || past_head;
+        .is_some_and(|(head, anchor)| anchor > head)
+        && facts.default_pruned_after_head;
+    let default_done = facts.default_record.is_some() || past_head;
     let progress = TenancyProgress {
         marker,
         marker_digest: digest,

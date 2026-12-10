@@ -325,6 +325,7 @@ macro_rules! with_cases {
             tenancy_records_not_in_the_servers_form_are_refused => cases::tenancy::records_not_in_the_servers_form_are_refused, [SignedLog];
             tenancy_a_head_past_the_chain_or_pruned_is_judged_as_found => cases::tenancy::a_head_past_the_chain_or_pruned_is_judged_as_found, [SignedLog];
             tenancy_the_platform_chain_is_not_pruned => cases::tenancy::the_platform_chain_is_not_pruned, [SignedLog];
+            tenancy_a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused => cases::tenancy::a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused, [SignedLog];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

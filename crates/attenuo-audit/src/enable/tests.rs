@@ -23,7 +23,13 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let marker = TenancyMarker::new("ops.team-1", at()).unwrap();
+        Self::marked_at(0)
+    }
+
+    /// The world of a store whose default head was `default_head` when it was marked.
+    fn marked_at(default_head: u64) -> Self {
+        let mut marker = TenancyMarker::new("ops.team-1", at()).unwrap();
+        marker.default_head = default_head;
         let text = marker.to_text();
         let digest = marker_digest(&text);
         let genesis = crate::chain::genesis_v2(attenuo_core::tenant::PLATFORM);
@@ -175,26 +181,38 @@ fn the_state_is_read_from_the_marker_and_the_chains() {
     assert_eq!((done.as_number(), done.as_str()), (2, "enabled"));
 }
 
-/// A prune past both records keeps the store enabled: the platform chain's anchor, or the
-/// default chain's anchor past the head `P1` names, says `E` was written.
+/// A prune of the default chain past `E` keeps the store enabled: an anchor past the head `P1`
+/// names, with the rows after that head gone. An anchor row alone, or an anchor of the
+/// platform chain, says nothing of `E`.
 #[test]
 fn a_prune_past_the_records_keeps_the_store_enabled() {
     let w = World::new();
-    // The platform chain pruned: no rows, an anchor.
+    // An anchor of the platform chain, which is never pruned: E is not done.
     let platform_pruned = TenancyFacts {
         marker: Some(w.text.clone()),
         tenant_chains: true,
         platform_anchor: Some(5),
         ..TenancyFacts::default()
     };
-    assert_eq!(judge(&platform_pruned).unwrap().as_str(), "enabled");
+    let p = judge(&platform_pruned).unwrap();
+    assert_eq!(p.as_str(), "pending");
+    assert!(!p.progress().unwrap().default_done);
     // The default chain pruned past E, P1 kept.
     let default_pruned = TenancyFacts {
         default_record: None,
         default_anchor: Some(4),
+        default_pruned_after_head: true,
         ..w.after_platform()
     };
     assert_eq!(judge(&default_pruned).unwrap().as_str(), "enabled");
+    // An anchor past the head with the rows after it still there: someone inserted an
+    // anchor row, nothing was pruned, and E is still to be written.
+    let anchor_only = TenancyFacts {
+        default_record: None,
+        default_anchor: Some(4),
+        ..w.after_platform()
+    };
+    assert_eq!(judge(&anchor_only).unwrap().as_str(), "pending");
     // An anchor at the head P1 names is not past it: E may not be written yet.
     let at_head = TenancyFacts {
         default_anchor: Some(3),
@@ -463,4 +481,24 @@ fn an_enable_record_names_the_operator_and_the_step() {
     assert_eq!(r.reason, ENABLE_REASON);
     assert_eq!(r.originating_subject, "urn:attenuo:cli:ops.team-1");
     assert_eq!(w.e.record.id, w.marker.default_record_id);
+}
+
+/// `P1` is written after the mark, so it names no default head older than the one the store
+/// held then: a first record planted on a store pruned before it was marked, naming a head
+/// below the anchor, is refused, and is never read as enabled with `E` pruned.
+#[test]
+fn a_first_record_naming_a_head_older_than_the_mark_is_refused() {
+    // Marked at head 5; P1 names head 3, a row pruned under an anchor at 4.
+    let w = World::marked_at(5);
+    let planted = TenancyFacts {
+        default_at_head: None,
+        default_anchor: Some(4),
+        default_pruned_after_head: true,
+        ..w.after_platform()
+    };
+    assert_eq!(code(judge(&planted).unwrap_err()), TENANCY_RECORDS_MISMATCH);
+    // The same record on a store marked at head 3 is the server's form, still pending.
+    let w = World::marked_at(3);
+    assert_eq!(judge(&w.after_platform()).unwrap().as_str(), "pending");
+    assert_eq!(judge(&w.enabled()).unwrap().as_str(), "enabled");
 }
