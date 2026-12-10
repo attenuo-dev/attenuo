@@ -725,6 +725,81 @@ fn a_tenant_may_only_lower_its_caps() {
     assert_eq!(spec.caps.max_live_leases, Some(3));
 }
 
+/// The platform's per-tenant overrides and the session share are the platform's: a tenant's
+/// own file cannot set `[tenancy]` (its overrides included) or `[proxy]`, and its `[limits]`
+/// may only lower the caps the platform gave it, its override included. A tenant with no
+/// override gets `[tenancy]`'s caps.
+#[test]
+fn a_tenant_cannot_raise_its_own_limits_or_set_its_override() {
+    let mut f = Fixture::new();
+    for (toml, want) in [
+        (
+            "[tenancy.overrides.acme]\nmax_sessions = 99999\nmax_in_flight = 99999\n",
+            "[tenancy] is platform-only",
+        ),
+        (
+            "[tenancy]\nmax_sessions = 99999\n",
+            "[tenancy] is platform-only",
+        ),
+        (
+            "[proxy]\nmax_sessions = 99999\n",
+            "[proxy] is platform-only",
+        ),
+        (
+            "[limits]\nmax_sessions = 99999999\n",
+            "[limits] max_sessions = 99999999 is above the platform's cap",
+        ),
+        (
+            "[limits]\nmax_sessions = 0\n",
+            "[limits] max_sessions must be at least 1",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{toml}: {e}");
+    }
+    f.write("acme", "[limits]\nmax_sessions = 5\n");
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.caps.max_sessions, 5);
+    // A tenant's own value bounds its share and nothing else: it is not set by hand, so it
+    // takes no part of the tenants' total from the others.
+    let own = spec.caps.explicit;
+    assert!(
+        !own.max_sessions && !own.max_in_flight && !own.replay_capacity && !own.audit_queue_max,
+        "a tenant's own [limits] value is not a share set by hand"
+    );
+    // The platform's override for acme: in_flight raised above `[tenancy]`'s, sessions set to
+    // 3. Acme's own file may lower them, never raise them, also back to `[tenancy]`'s.
+    f.write("other", "");
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(2);
+    f.config.tenancy.as_mut().unwrap().overrides.insert(
+        "acme".into(),
+        crate::config::TenantOverride {
+            max_in_flight: Some(10),
+            max_sessions: Some(3),
+            ..Default::default()
+        },
+    );
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[limits] max_sessions = 5 is above the platform's cap (3)"),
+        "{e}"
+    );
+    f.write("acme", "[limits]\nmax_in_flight = 11\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("max_in_flight = 11 is above the platform's cap (10)"),
+        "{e}"
+    );
+    f.write("acme", "[limits]\nmax_sessions = 2\n");
+    let spec = f.load("acme").unwrap();
+    assert_eq!((spec.caps.max_in_flight, spec.caps.max_sessions), (10, 2));
+    let other = f.load("other").unwrap();
+    let platform = f.config.tenancy.as_ref().unwrap().caps(&f.config).unwrap();
+    assert_eq!(other.caps, platform);
+    assert_eq!(other.caps.max_in_flight, 2);
+}
+
 /// The sections are checked by the platform's own code: a policy that does not parse, an
 /// agent with a bad digest and a capability that does not parse each refuse the tenant.
 #[test]

@@ -182,6 +182,13 @@ pub struct ProxyConfig {
     /// puts the upstream in this config. Never serialized.
     #[serde(skip)]
     pub upstream_client: Option<UpstreamClient>,
+    /// A pool the session bindings are also counted in, shared with other proxies
+    /// ([`crate::session::SessionPool`]): a binding needs a free place there besides one of
+    /// [`ProxyConfig::max_sessions`], or the response gets `503` with reason
+    /// `session_registry_full`. `None` (the default): only `max_sessions` bounds them. Never
+    /// serialized.
+    #[serde(skip)]
+    pub session_pool: Option<std::sync::Arc<crate::session::SessionPool>>,
 }
 
 /// A client for [`ProxyConfig::upstream_client`]. Two are equal only when they are the same
@@ -289,7 +296,14 @@ impl ProxyConfig {
             offer_dpop: false,
             resource_binding: ResourceBinding::default(),
             upstream_client: None,
+            session_pool: None,
         }
+    }
+
+    /// Set [`ProxyConfig::session_pool`].
+    pub fn with_session_pool(mut self, pool: std::sync::Arc<crate::session::SessionPool>) -> Self {
+        self.session_pool = Some(pool);
+        self
     }
 
     /// Set [`ProxyConfig::upstream_client`].
