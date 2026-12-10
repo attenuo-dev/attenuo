@@ -98,8 +98,14 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "REPLACE INTO encryption_state VALUES ('acme', '2026-12-12T00:00:00Z')",
             "written once",
         ),
-        ("UPDATE encryption_forget SET generation = 2", "moves up by one"),
-        ("UPDATE encryption_forget SET generation = 3", "moves up by one"),
+        (
+            "UPDATE encryption_forget SET generation = 2",
+            "moves up by one",
+        ),
+        (
+            "UPDATE encryption_forget SET generation = 3",
+            "moves up by one",
+        ),
         (
             "UPDATE encryption_forget SET generation = 9223372036854775807",
             "moves up by one",
@@ -215,9 +221,30 @@ fn a_key_row_holds_what_the_store_writes() {
             ),
             row("d 3", "dek", "active", "NULL, NULL", "NULL", hex),
             row("d3", "dek", "spare", "'node-a', 1", "NULL", hex),
-            row("d3", "dek", "spare", "'node a/' || lower(hex(zeroblob(16))), 1", "NULL", hex),
-            row("d3", "dek", "spare", "'node-a-' || lower(hex(zeroblob(16))), 1", "NULL", hex),
-            row("d3", "dek", "spare", "'node-a/' || upper(hex(randomblob(16))) || 'g', 1", "NULL", hex),
+            row(
+                "d3",
+                "dek",
+                "spare",
+                "'node a/' || lower(hex(zeroblob(16))), 1",
+                "NULL",
+                hex,
+            ),
+            row(
+                "d3",
+                "dek",
+                "spare",
+                "'node-a-' || lower(hex(zeroblob(16))), 1",
+                "NULL",
+                hex,
+            ),
+            row(
+                "d3",
+                "dek",
+                "spare",
+                "'node-a/' || upper(hex(randomblob(16))) || 'g', 1",
+                "NULL",
+                hex,
+            ),
             row("d3", "dek", "retired", "NULL, NULL", "'2026-12-10'", hex),
             row("d3", "dek", "active", "NULL, NULL", "NULL", hex)
                 .replace("'2026-12-10T00:00:00Z'", "'yesterday'"),
@@ -291,7 +318,8 @@ fn a_sealed_row_needs_the_known_form_and_a_held_key() {
         // Dropped in a transaction that is rolled back: the file keeps them.
         conn.execute_batch("BEGIN").unwrap();
         for t in &others {
-            conn.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap();
+            conn.execute_batch(&format!("DROP TRIGGER \"{t}\""))
+                .unwrap();
         }
         let r = conn.execute_batch(&format!(
             "INSERT INTO {table} ({}) VALUES ({})",
@@ -314,9 +342,18 @@ fn a_sealed_row_needs_the_known_form_and_a_held_key() {
     };
     let v1 = r#""attenuo-sealed-record-v1""#;
     for (table, tenant) in [("audit", "default"), ("tenant_audit", "acme")] {
-        for form in ["null", "1", "true", r#"["attenuo-sealed-record-v1"]"#, r#""attenuo-sealed-record-v2""#] {
+        for form in [
+            "null",
+            "1",
+            "true",
+            r#"["attenuo-sealed-record-v1"]"#,
+            r#""attenuo-sealed-record-v2""#,
+        ] {
             let err = insert(table, tenant, &sealed(form, "d1")).unwrap_err();
-            assert!(err.contains("sealed in a form this schema does not know"), "{table} {form}: {err}");
+            assert!(
+                err.contains("sealed in a form this schema does not know"),
+                "{table} {form}: {err}"
+            );
         }
         let unheld = "sealed under a key the store does not hold";
         let err = insert(table, tenant, &sealed(v1, "d1")).unwrap_err();

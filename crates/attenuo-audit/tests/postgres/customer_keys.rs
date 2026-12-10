@@ -786,13 +786,22 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "UPDATE encryption_state SET values_sealed_at = NULL",
             "values_sealed_at never changes",
         ),
-        ("UPDATE encryption_forget SET generation = 2", "moves up by one"),
-        ("UPDATE encryption_forget SET generation = 3", "moves up by one"),
+        (
+            "UPDATE encryption_forget SET generation = 2",
+            "moves up by one",
+        ),
+        (
+            "UPDATE encryption_forget SET generation = 3",
+            "moves up by one",
+        ),
         (
             "UPDATE encryption_forget SET generation = 9223372036854775807",
             "moves up by one",
         ),
-        ("UPDATE encryption_forget SET generation = generation + 2", "moves up by one"),
+        (
+            "UPDATE encryption_forget SET generation = generation + 2",
+            "moves up by one",
+        ),
     ] {
         refused_with(runtime(&schema, acme, stmt), "P0001", text);
         refused_with(sql(&schema, stmt), "P0001", text);
@@ -836,14 +845,22 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
     // A new marker starts at 1, even from the schema's owner: a marker set near the largest
     // generation would leave the shred no room.
     for g in ["2", "9223372036854775807"] {
-        let insert = format!(
-            "INSERT INTO encryption_forget (tenant, generation) VALUES ('beta', {g})"
+        let insert =
+            format!("INSERT INTO encryption_forget (tenant, generation) VALUES ('beta', {g})");
+        refused_with(
+            runtime(&schema, Some("beta"), &insert),
+            "P0001",
+            "starts at 1",
         );
-        refused_with(runtime(&schema, Some("beta"), &insert), "P0001", "starts at 1");
         refused_with(sql(&schema, &insert), "P0001", "starts at 1");
     }
     // A sealing time is an RFC 3339 time, as a record's.
-    for at in ["yesterday", "2026-12-10", "2026-12-10T24:00:00Z", "2026-12-10T00:00:00"] {
+    for at in [
+        "yesterday",
+        "2026-12-10",
+        "2026-12-10T24:00:00Z",
+        "2026-12-10T00:00:00",
+    ] {
         refused_with(
             runtime(
                 &schema,
@@ -881,7 +898,10 @@ fn every_check_of_a_key_row_holds() {
         ("kek_backend", "'file'".into()),
         ("kek_ref", "'keys/kek'".into()),
         ("kek_version", "1".into()),
-        ("wrapped", "pg_catalog.decode(pg_catalog.repeat('ab', 60), 'hex')".into()),
+        (
+            "wrapped",
+            "pg_catalog.decode(pg_catalog.repeat('ab', 60), 'hex')".into(),
+        ),
         ("commitment", "pg_catalog.repeat('c', 64)".into()),
         ("state", "'active'".into()),
         ("claimed_by", "NULL".into()),
@@ -910,29 +930,65 @@ fn every_check_of_a_key_row_holds() {
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
         (vec![("tenant", "'Acme'")], "encryption_keys_tenant_check"),
         (vec![("dek_id", "'d 1'")], "encryption_keys_dek_id_check"),
-        (vec![("dek_id", "pg_catalog.repeat('d', 65)")], "encryption_keys_dek_id_check"),
-        (vec![("dek_id", "''")], "encryption_keys_dek_id_check"),
-        (vec![("purpose", "'other'")], "encryption_keys_purpose_check"),
-        (vec![("kek_backend", "'Vault'")], "encryption_keys_kek_backend_check"),
-        (vec![("kek_ref", "''")], "encryption_keys_kek_ref_check"),
-        (vec![("kek_version", "0")], "encryption_keys_kek_version_check"),
-        (vec![("wrapped", "'\\x'::bytea")], "encryption_keys_wrapped_check"),
         (
-            vec![("wrapped", "pg_catalog.decode(pg_catalog.repeat('ab', 8193), 'hex')")],
+            vec![("dek_id", "pg_catalog.repeat('d', 65)")],
+            "encryption_keys_dek_id_check",
+        ),
+        (vec![("dek_id", "''")], "encryption_keys_dek_id_check"),
+        (
+            vec![("purpose", "'other'")],
+            "encryption_keys_purpose_check",
+        ),
+        (
+            vec![("kek_backend", "'Vault'")],
+            "encryption_keys_kek_backend_check",
+        ),
+        (vec![("kek_ref", "''")], "encryption_keys_kek_ref_check"),
+        (
+            vec![("kek_version", "0")],
+            "encryption_keys_kek_version_check",
+        ),
+        (
+            vec![("wrapped", "'\\x'::bytea")],
             "encryption_keys_wrapped_check",
         ),
-        (vec![("commitment", "pg_catalog.repeat('C', 64)")], "encryption_keys_commitment_check"),
-        (vec![("commitment", "pg_catalog.repeat('c', 63)")], "encryption_keys_commitment_check"),
+        (
+            vec![(
+                "wrapped",
+                "pg_catalog.decode(pg_catalog.repeat('ab', 8193), 'hex')",
+            )],
+            "encryption_keys_wrapped_check",
+        ),
+        (
+            vec![("commitment", "pg_catalog.repeat('C', 64)")],
+            "encryption_keys_commitment_check",
+        ),
+        (
+            vec![("commitment", "pg_catalog.repeat('c', 63)")],
+            "encryption_keys_commitment_check",
+        ),
         (vec![("state", "'gone'")], "encryption_keys_state_check"),
-        (vec![("claimed_by", "'node-a'")], "encryption_keys_claimed_by_check"),
+        (
+            vec![("claimed_by", "'node-a'")],
+            "encryption_keys_claimed_by_check",
+        ),
         (
             vec![("claimed_by", "'node-a-' || pg_catalog.repeat('0', 32)")],
             "encryption_keys_claimed_by_check",
         ),
-        (vec![("claimed_epoch", "-1")], "encryption_keys_claimed_epoch_check"),
-        (vec![("created_at", "'yesterday'")], "encryption_keys_created_at_check"),
         (
-            vec![("state", "'retired'"), ("retired_at", "'2026-12-10 00:00:00'")],
+            vec![("claimed_epoch", "-1")],
+            "encryption_keys_claimed_epoch_check",
+        ),
+        (
+            vec![("created_at", "'yesterday'")],
+            "encryption_keys_created_at_check",
+        ),
+        (
+            vec![
+                ("state", "'retired'"),
+                ("retired_at", "'2026-12-10 00:00:00'"),
+            ],
             "encryption_keys_retired_at_check",
         ),
         (vec![("state", "'spare'")], "encryption_keys_spare_claimed"),
@@ -940,7 +996,10 @@ fn every_check_of_a_key_row_holds() {
             vec![("state", "'spare'"), ("claimed_by", node)],
             "encryption_keys_spare_claimed",
         ),
-        (vec![("state", "'retired'")], "\"encryption_keys_retired_at\""),
+        (
+            vec![("state", "'retired'")],
+            "\"encryption_keys_retired_at\"",
+        ),
         (
             vec![("retired_at", "'2026-12-10T00:00:00Z'")],
             "\"encryption_keys_retired_at\"",
@@ -960,7 +1019,12 @@ fn every_check_of_a_key_row_holds() {
         &format!(
             "{}; {}; {}",
             row(&[]),
-            row(&[("dek_id", "'d2'"), ("state", "'spare'"), ("claimed_by", node), ("claimed_epoch", "3")]),
+            row(&[
+                ("dek_id", "'d2'"),
+                ("state", "'spare'"),
+                ("claimed_by", node),
+                ("claimed_epoch", "3")
+            ]),
             row(&[
                 ("dek_id", "'d3'"),
                 ("state", "'retired'"),

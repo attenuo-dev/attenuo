@@ -301,9 +301,9 @@ fn update_all(table: &str, filter: &str) -> String {
         "encryption_keys" => "state",
         "encryption_state" => "values_sealed_at",
         // A forget marker moves up by exactly one.
-        "encryption_forget" => return format!(
-            "UPDATE {table} SET generation = generation + 1 WHERE {filter}"
-        ),
+        "encryption_forget" => {
+            return format!("UPDATE {table} SET generation = generation + 1 WHERE {filter}")
+        }
         _ => "tenant",
     };
     format!("UPDATE {table} SET {column} = {column} WHERE {filter}")
