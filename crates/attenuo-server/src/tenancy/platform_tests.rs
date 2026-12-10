@@ -694,4 +694,8 @@ fn a_platform_key_directory_not_private_refuses_the_start() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     drop(f.start().unwrap());
     assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
+    // A key read, not made, from a directory opened later: refused too.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
+    assert!(e.contains("mode 0700"), "{e}");
 }

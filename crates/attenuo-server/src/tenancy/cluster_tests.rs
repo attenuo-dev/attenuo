@@ -2449,3 +2449,91 @@ async fn a_standby_started_before_the_enable_finished_takes_over() {
         assert_eq!(tenancy_of(&b), "enabled");
     }
 }
+
+/// A standby holds the platform key it read at its start. When the key was rotated after that
+/// (the old key moved to `previous/`) and the sink's newest checkpoint of the platform chain is
+/// signed with the new key, the standby's takeover cannot verify that checkpoint: it refuses to
+/// serve, even with the reference not required, and finds no rollback it could not judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_the_old_platform_key_does_not_take_over_unjudged() {
+    let Some(db) = Db::new("a_standby_with_the_old_platform_key_does_not_take_over_unjudged").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    let first = std::fs::read_to_string(db.platform_key()).unwrap();
+    let previous = db
+        .platform_key()
+        .parent()
+        .unwrap()
+        .join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::write(previous.join("1.pem"), first).unwrap();
+    let rotated = new_key();
+    std::fs::write(db.platform_key(), rotated.private_key_pem()).unwrap();
+    reference.plant(attenuo_core::tenant::PLATFORM, &rotated, 13);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node served a chain it could not judge"
+    );
+    assert!(b.state().leadership.rollback_detected().is_none());
+    let platform = attenuo_core::TenantId::platform();
+    assert_ne!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(rotated.key_id()),
+        "the rotated key is not put in force by a refused takeover"
+    );
+}
+
+/// What a node that started while the store was pending does when the full check finds no
+/// platform key: it reads the key and holds it to the rules of a start before it installs it.
+/// A key that is not the one the platform chain's first record names is refused and not
+/// installed; the right key is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_for_a_node_started_while_pending_is_checked() {
+    let Some(db) = Db::new("a_platform_key_read_for_a_node_started_while_pending_is_checked").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform = attenuo_core::TenantId::platform();
+    let kid = a
+        .state()
+        .unscoped_audit()
+        .chain_signer_kid(&platform)
+        .unwrap();
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    std::fs::write(db.platform_key(), new_key().private_key_pem()).unwrap();
+    let load = |node: &Node| {
+        let state = Arc::clone(node.state());
+        tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&state))
+    };
+    let e = load(&b).await.unwrap().unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_MISMATCH), "{e}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        None,
+        "a refused key is not installed"
+    );
+    std::fs::write(db.platform_key(), &pem).unwrap();
+    load(&b).await.unwrap().unwrap();
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(kid)
+    );
+}
