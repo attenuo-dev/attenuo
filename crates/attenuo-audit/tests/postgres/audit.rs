@@ -91,7 +91,9 @@ pub(crate) fn prune_record(arguments: &Value) -> DecisionRecord {
 }
 
 /// A copy of the row at `from`, linked and hashed as the row at `to` after it: what a writer
-/// with an INSERT grant and knowledge of the construction could add.
+/// with an INSERT grant and knowledge of the construction could add. A record id is in a chain
+/// once, so the copy's record (and its `record_id`) ends in `to` in place of the last twelve
+/// digits of the id it copies.
 pub(crate) fn copy_row(from: u64, to: u64) -> String {
     format!(
         "INSERT INTO audit (seq, prev_hash, entry_hash, record_id, at, decision, reason, \
@@ -101,8 +103,24 @@ pub(crate) fn copy_row(from: u64, to: u64) -> String {
          a.record_id, a.at, a.decision, a.reason, a.originating_subject, a.agents, \
          a.chain_depth, a.chain_digest, a.leases, a.server, a.tool, a.arguments_digest, \
          a.session_id, a.policy_ids, a.record_json, a.kind, a.chain_id, a.epoch \
-         FROM audit a, audit p WHERE a.seq = {from} AND p.seq = {} ",
+         FROM ({}) a, audit p WHERE a.seq = {from} AND p.seq = {} ",
+        fresh_id_rows("audit", to),
         to - 1
+    )
+}
+
+/// The rows of `table`, each with a record id (in `record_id` and in its record) that ends in
+/// `n` in place of its last twelve digits: a copy that keeps the record of the row it copies
+/// would be refused as a second row of that record id.
+pub(crate) fn fresh_id_rows(table: &str, n: u64) -> String {
+    format!(
+        "SELECT c.seq, c.prev_hash, c.entry_hash, i.id AS record_id, c.at, c.decision, \
+         c.reason, c.originating_subject, c.agents, c.chain_depth, c.chain_digest, c.leases, \
+         c.server, c.tool, c.arguments_digest, c.session_id, c.policy_ids, \
+         pg_catalog.replace(c.record_json, c.record_id, i.id) AS record_json, c.kind, \
+         c.chain_id, c.epoch{} FROM {table} c, LATERAL (SELECT pg_catalog.left(c.record_id, 24) \
+         || pg_catalog.lpad(pg_catalog.to_hex({n}::bigint), 12, '0') AS id) i",
+        if table == "tenant_audit" { ", c.tenant" } else { "" }
     )
 }
 

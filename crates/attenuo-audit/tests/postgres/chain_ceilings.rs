@@ -649,7 +649,13 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
     };
     let before = filenodes();
     let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
-    assert_eq!((done.version, done.migrated_from), (20, Some(from)));
+    assert_eq!(
+        (done.version, done.migrated_from),
+        (
+            attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION,
+            Some(from)
+        )
+    );
     assert_eq!(filenodes(), before, "a migration rewrote a table");
     assert_eq!(
         int(&format!(
@@ -742,7 +748,10 @@ fn the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows() {
         catalogue(admin, &undone.schema)
     );
     let again = attenuo_audit::PostgresLeaseStore::migrate(&undone).unwrap();
-    assert_eq!((again.version, again.migrated_from), (20, Some(19)));
+    assert_eq!(
+        (again.version, again.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(19))
+    );
 
     // A schema with a ceiling of a tenant's chain: the undo refuses and changes nothing.
     let log = signed(&schema, &issuer(), 3);

@@ -118,11 +118,39 @@ const TABLES: &[(&str, &str)] = &[
          blind_key) VALUES ('{t}', '{k}', 0, '2030-01-01T00:00:00Z', \
          decode(repeat('00', 32), 'hex'))",
     ),
+    (
+        "encryption_keys",
+        "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+         kek_version, wrapped, commitment, state, created_at) VALUES ('{t}', '{k}', 'dek', \
+         'local', 'r', 1, decode('00', 'hex'), repeat('0', 64), 'active', \
+         '2030-01-01T00:00:00Z')",
+    ),
+    (
+        "encryption_state",
+        "INSERT INTO encryption_state (tenant) VALUES ('{t}') ON CONFLICT (tenant) DO NOTHING",
+    ),
+    (
+        "encryption_forget",
+        "INSERT INTO encryption_forget (tenant, generation) VALUES ('{t}', 1) \
+         ON CONFLICT (tenant) DO NOTHING",
+    ),
 ];
 
 /// The tables the runtime role may not delete from (no grant): a delete there is refused
 /// whatever the tenant, so the checks of a delete do not fit them.
-const NO_DELETE: &[&str] = &["tenant_export_cursors"];
+const NO_DELETE: &[&str] = &[
+    "tenant_export_cursors",
+    "encryption_keys",
+    "encryption_state",
+    "encryption_forget",
+];
+
+/// The tables keyed by the tenant alone: a tenant's second row is its first one.
+const ONE_ROW_A_TENANT: &[&str] = &["lease_prune_state", "encryption_state", "encryption_forget"];
+
+/// The tables whose `tenant` the runtime role has no grant to change (schema 21): a move to
+/// another tenant is refused for that, before any policy or trigger is asked.
+const TENANT_KEPT_BY_GRANT: &[&str] = &["encryption_keys", "encryption_state", "encryption_forget"];
 
 /// The tables whose guard trigger refuses a row moved to another tenant before the policy is
 /// checked (a `BEFORE` trigger runs first): the move is refused, by the trigger.
@@ -265,13 +293,17 @@ fn all_rows(schema: &Schema, table: &str) -> i64 {
 }
 
 /// The statement every table takes to change its rows: `run_spans` has no `UPDATE` grant (a
-/// trigger refuses it too), so a delete stands in for it there.
+/// trigger refuses it too), so a delete stands in for it there; the tables of the customer-held
+/// keys have an `UPDATE` grant on some columns only, so one of those is written there.
 fn update_all(table: &str, filter: &str) -> String {
-    if table == "run_spans" {
-        format!("DELETE FROM {table} WHERE {filter}")
-    } else {
-        format!("UPDATE {table} SET tenant = tenant WHERE {filter}")
-    }
+    let column = match table {
+        "run_spans" => return format!("DELETE FROM {table} WHERE {filter}"),
+        "encryption_keys" => "state",
+        "encryption_state" => "values_sealed_at",
+        "encryption_forget" => "generation",
+        _ => "tenant",
+    };
+    format!("UPDATE {table} SET {column} = {column} WHERE {filter}")
 }
 
 /// The tests' lists are every tenant table of the schema: each table the store keeps with a
@@ -304,6 +336,8 @@ fn every_tenant_table_is_checked() {
     // name, which only the platform scope reads or writes
     // (`the_tenant_names_are_the_platforms_alone`).
     want.extend(PLATFORM_TABLES);
+    // Schema 21: the customer-held keys, each tenant's sealing time and forget marker, in
+    // [`TABLES`] with the rest.
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }
@@ -475,6 +509,36 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
                 .execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER"))
                 .unwrap();
             refused_by_policy(moved, &format!("{table}: a row moved to another tenant"));
+        } else if TENANT_KEPT_BY_GRANT.contains(table) {
+            let e = changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = 'bb' WHERE tenant = 'aa'"),
+            )
+            .expect_err(table);
+            assert!(e.to_string().contains("permission denied"), "{table}: {e}");
+            // With the grant given for a moment and the triggers off (as the owner, in this
+            // test's own schema), the policy's own check of an update refuses the move.
+            schema
+                .admin
+                .execute_batch(&format!(
+                    "GRANT UPDATE (tenant) ON {table} TO attenuo_runtime; \
+                     ALTER TABLE {table} DISABLE TRIGGER USER"
+                ))
+                .unwrap();
+            let moved = changed(
+                store,
+                a,
+                &format!("UPDATE {table} SET tenant = 'bb' WHERE tenant = 'aa'"),
+            );
+            schema
+                .admin
+                .execute_batch(&format!(
+                    "REVOKE UPDATE (tenant) ON {table} FROM attenuo_runtime; \
+                     ALTER TABLE {table} ENABLE TRIGGER USER"
+                ))
+                .unwrap();
+            refused_by_policy(moved, &format!("{table}: a row moved to another tenant"));
         } else if table != &"run_spans" {
             refused_by_policy(
                 changed(
@@ -487,8 +551,8 @@ fn raw_sql_as_the_runtime_role_stays_in_its_tenant() {
         }
         // Its own rows it may write.
         assert_eq!(changed(store, a, &insert(table, "aa", "ka2")).unwrap(), {
-            // `lease_prune_state` is keyed by the tenant: A's row is there already.
-            i64::from(table != &"lease_prune_state")
+            // Some tables are keyed by the tenant: A's row is there already.
+            i64::from(!ONE_ROW_A_TENANT.contains(table))
         });
 
         // No tenant set, or an empty one: nothing is read or written, the default tenant's

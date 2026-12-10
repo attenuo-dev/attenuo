@@ -1562,6 +1562,10 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
+    if table_exists_rusqlite(conn, "encryption_keys")? {
+        conn.execute_batch(undo_customer_keys!())?;
+    }
     // Migration 18's table, triggers and key, where the copy has them.
     conn.execute_batch(
         "DROP TABLE IF EXISTS tenant_names; \

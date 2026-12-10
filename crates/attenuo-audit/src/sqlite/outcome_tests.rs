@@ -403,7 +403,9 @@ fn a_transaction_the_rollback_left_open_gets_no_lookup() {
 /// earlier entry with the same record id): the record is in the log, so its caller keeps what
 /// it charged, but the batch's own rows are not handed over to the signer as committed. Were
 /// they, the signer would remember a head that is not in the log and the next appends would
-/// latch it.
+/// latch it. Since schema 21 a record id is in a chain once, so only a file changed outside
+/// attenuo holds such a row: the test makes one, with the record id index made again not
+/// unique.
 #[test]
 fn a_row_found_that_is_not_the_batch_own_is_not_handed_over() {
     let signer = issuer();
@@ -411,6 +413,14 @@ fn a_row_found_that_is_not_the_batch_own_is_not_handed_over() {
         .unwrap()
         .with_checkpointing(signer.detached_signer(), 4)
         .with_inline_signer();
+    log.with_connection(|c| {
+        c.execute_batch(&format!(
+            "DROP INDEX audit_record_id_idx; \
+             CREATE INDEX audit_record_id_idx ON audit({RECORD_ID_EXPR});"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
     let first = record(0);
     log.append(first.clone()).unwrap();
     log.append(record(1)).unwrap();
