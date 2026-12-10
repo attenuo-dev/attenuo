@@ -971,9 +971,13 @@ const NOT_COPIED: &[&str] = &[
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
 /// Each table's statements are its own text: the connection caches a prepared statement by
 /// its text, and a `FETCH` prepared for one table's columns does not read another's.
-fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str, &'static str) {
-    static SQL: OnceLock<Vec<(&'static str, String, String, String)>> = OnceLock::new();
-    let all = SQL.get_or_init(|| {
+/// The checkpoints and anchors of the tenants' chains get an insert and no reader: only
+/// `trust.rs` reads those tables (`trust::tenant_rows_for_verify`), and a reader made here at
+/// run time would be one its scan of the source's text cannot see.
+#[allow(clippy::type_complexity)]
+fn all_table_sql() -> &'static [(&'static str, String, Option<(String, String)>)] {
+    static SQL: OnceLock<Vec<(&'static str, String, Option<(String, String)>)>> = OnceLock::new();
+    SQL.get_or_init(|| {
         TABLES
             .iter()
             .chain([
@@ -1006,23 +1010,42 @@ fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str, &'static 
                     arrays.join(", "),
                     cols.join(", ")
                 );
-                let declare = format!(
-                    "DECLARE import_digest_{} NO SCROLL CURSOR FOR SELECT {} FROM {} ORDER BY {}",
-                    t.name,
-                    cols.join(", "),
-                    t.name,
-                    t.pg_order
-                );
-                let fetch = format!("FETCH {FETCH_ROWS} FROM import_digest_{}", t.name);
-                (t.name, insert, declare, fetch)
+                let reader = (t.name != TENANT_CHECKPOINTS.name && t.name != TENANT_ANCHORS.name)
+                    .then(|| {
+                        (
+                            format!(
+                                "DECLARE import_digest_{} NO SCROLL CURSOR FOR SELECT {} FROM {} ORDER BY {}",
+                                t.name,
+                                cols.join(", "),
+                                t.name,
+                                t.pg_order
+                            ),
+                            format!("FETCH {FETCH_ROWS} FROM import_digest_{}", t.name),
+                        )
+                    });
+                (t.name, insert, reader)
             })
             .collect()
-    });
-    let (_, insert, declare, fetch) = all
+    })
+}
+
+/// The insert of the rows of `spec` (one of [`all_table_sql`]'s tables).
+fn insert_sql(spec: &'static TableSpec) -> &'static str {
+    all_table_sql()
         .iter()
-        .find(|(n, _, _, _)| *n == spec.name)
-        .expect("every table copied by its spec has its SQL");
-    (insert.as_str(), declare.as_str(), fetch.as_str())
+        .find(|(n, _, _)| *n == spec.name)
+        .map(|(_, insert, _)| insert.as_str())
+        .expect("every table copied by its spec has its SQL")
+}
+
+/// The digest read of `spec` (`DECLARE`, `FETCH`): `None` for the checkpoints and anchors of
+/// the tenants' chains, which only `trust.rs` reads.
+fn reader_sql(spec: &'static TableSpec) -> Option<(&'static str, &'static str)> {
+    all_table_sql()
+        .iter()
+        .find(|(n, _, _)| *n == spec.name)
+        .and_then(|(_, _, r)| r.as_ref())
+        .map(|(declare, fetch)| (declare.as_str(), fetch.as_str()))
 }
 
 /// The insert of the audit rows: the record id from the record, the epoch given (0).
@@ -1460,7 +1483,7 @@ pub fn import_sqlite(
         ));
     }
     // Each chain other than the default, under its own keys, before anything is written.
-    let plans = chains::verify(&source, keys, &options.chain_keys)?;
+    let plans = chains::verify(&source, keys, &report, &options.chain_keys)?;
     let head = source.head()?;
     let now = OffsetDateTime::now_utc();
     prescan(
@@ -2040,8 +2063,7 @@ fn copy(
             budget,
             reader,
         )?;
-        let chain_reports =
-            chains::check(&mut tx, source, plans, &digests, &markers, keys, budget)?;
+        let chain_reports = chains::check(&mut tx, source, plans, &digests, keys, budget)?;
         source.finish()?;
         let marker = serde_json::json!({
             "state": "done",
@@ -2277,7 +2299,7 @@ fn copy_table(
     budget: Duration,
     head_seq: u64,
 ) -> Result<TableDigest, ImportError> {
-    let (insert, _, _) = table_sql(spec);
+    let insert = insert_sql(spec);
     let mut digest = Digester::new(spec.name);
     let mut batch = Batch::new(spec);
     // A table with a `tenant` column has row-level security (schema 13): a row is written
@@ -2395,7 +2417,12 @@ fn pg_digest(
     spec: &'static TableSpec,
     budget: Duration,
 ) -> Result<TableDigest, AuditError> {
-    let (_, declare, fetch) = table_sql(spec);
+    let Some((declare, fetch)) = reader_sql(spec) else {
+        return Err(AuditError::Storage(format!(
+            "the import reads {} back only through trust.rs",
+            spec.name
+        )));
+    };
     let mut digest = Digester::new(spec.name);
     tx.deadline = Deadline::after(budget);
     tx.batch(declare)?;
@@ -2653,6 +2680,23 @@ fn check_copy(
 #[cfg(test)]
 mod tests {
     use super::{copied_reader_version, holds_nul_escape, reader_version_differs};
+
+    /// No reader of the checkpoints or anchors of the tenants' chains is made at run time:
+    /// only `trust.rs` reads them, which its scan of the source's text checks. Every other
+    /// table the import copies has its digest read.
+    #[test]
+    fn the_tenant_checkpoints_and_anchors_have_no_digest_reader() {
+        use super::{reader_sql, TENANT_ANCHORS, TENANT_CHECKPOINTS};
+        assert!(reader_sql(&TENANT_CHECKPOINTS).is_none());
+        assert!(reader_sql(&TENANT_ANCHORS).is_none());
+        for spec in super::TABLES.iter().chain([
+            &super::AUDIT,
+            &super::TENANT_AUDIT,
+            &super::TENANT_EXPORT_CURSORS,
+        ]) {
+            assert!(reader_sql(spec).is_some(), "{}", spec.name);
+        }
+    }
 
     /// The copy keeps the higher of the source's and the target's `min_reader_version`, and
     /// the check after it refuses a target at any other value, above or below.

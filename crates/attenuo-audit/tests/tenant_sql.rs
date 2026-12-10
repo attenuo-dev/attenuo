@@ -124,6 +124,25 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT EXISTS (SELECT 1 FROM {} GROUP BY {} HAVING count(*) > 1)",
+        "`attenuo store import`: the check that no tenant table of the file holds two rows of \
+         one key, the tenant part of the key, across every tenant; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
+        "`attenuo store import`: the check that no value of the chain tables is larger than \
+         the import reads, of any tenant, before the tenancy judge reads rows whole; it reads \
+         no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT count(*) FROM {}",
+        "`attenuo store import`: the rows each tenant table of the file holds, every tenant's, \
+         to compare with the rows the copy takes; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT {} FROM {} {filter} ORDER BY {}",
         "`attenuo store import`: reads every row of the file for the copy to Postgres, every \
          tenant's rows with their `tenant` (a column of the copy like any other)",
@@ -190,12 +209,6 @@ const PG_NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT max(position) FROM approvals",
         "`attenuo store import`: the identity of `approvals.position` set past the largest \
          position copied; positions are numbered across every tenant",
-    ),
-    (
-        "attenuo-audit/src/postgres/import/chains.rs",
-        "SELECT count(*) FROM tenant_audit_heads",
-        "`attenuo store import`: the check after the copy that the target holds one head per \
-         chain copied, every tenant's and the platform's, and no other; it reads no row's data",
     ),
     (
         "attenuo-audit/src/postgres/tls.rs",

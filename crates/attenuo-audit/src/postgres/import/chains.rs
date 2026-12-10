@@ -13,6 +13,13 @@
 //! (`key_shared`): no key serves two chains, and a source store's key given for two chains
 //! could vouch for one chain's imported section copied into the other.
 //!
+//! **Signed.** The verify of a chain with no checkpoint passes on the hash chain alone, which
+//! anyone who writes the file can make. A chain that keeps rows and no signed checkpoint is
+//! refused (`chain_unsigned`), and so are the tenancy records the state rests on, the platform
+//! chain's first record and the default chain's, when no checkpoint or anchor of their chain
+//! covers them (`tenancy_records_unsigned`). Entries after a chain's newest checkpoint (its
+//! unsigned tail) are copied, as the default chain's are, and reported.
+//!
 //! **The copy of a chain.** Under its tenant's row-level security setting: its `chain_meta`
 //! row; the anchors of its imported section, through the anchor guard (the owner's branch for
 //! imported anchors, before any row); its head, where `tenant_audit_head_start` starts it; the
@@ -35,7 +42,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use super::{
-    format_check, get, pg_digest, refuse, row_check, table_sql, tail_check, with_trigger_off,
+    format_check, get, insert_sql, pg_digest, refuse, row_check, tail_check, with_trigger_off,
     AnchorTrigger, Batch, ImportError, ImportOptions, ImportStep, TableSpec, AUDIT, TABLES,
 };
 use crate::checkpoint::{
@@ -160,7 +167,7 @@ impl ChainKeys {
 /// `jwks` as keys of the chain `chain`, refused when the name is not a chain's, when it holds
 /// a private key, or when it holds no Ed25519 key.
 fn parse_jwks(chain: &str, jwks: &serde_json::Value) -> Result<CheckpointKeys, ImportError> {
-    crate::sqlite::import_source::chain_tenant(chain).map_err(|e| {
+    crate::sqlite::import_source::is_chain_name(chain).map_err(|e| {
         refuse(
             "jwks_invalid",
             format!("{chain:?} is not a chain's name: {e}"),
@@ -328,12 +335,42 @@ fn refuse_shared(
     Ok(())
 }
 
-/// Every chain of the source verified under its keys, before anything is written.
+/// Refusal: a chain other than the default that keeps rows and no signed checkpoint.
+const CHAIN_UNSIGNED: &str = "chain_unsigned";
+
+/// Refusal: a tenancy record the store's state rests on that no checkpoint or anchor of its
+/// chain covers.
+const TENANCY_RECORDS_UNSIGNED: &str = "tenancy_records_unsigned";
+
+/// Every chain of the source verified under its keys, before anything is written (module
+/// docs): each one signed, and the tenancy records covered by a signature of their chain.
+/// `default_report` is the default chain's verify.
 pub(super) fn verify(
     source: &Source,
     default: &CheckpointKeys,
+    default_report: &SignedVerifyReport,
     given: &ChainKeys,
 ) -> Result<Vec<Plan>, ImportError> {
+    let (p1, e) = source.tenancy_records;
+    // `E` is covered by a checkpoint of the default chain, or by its newest anchor (which a
+    // prune signed) when it is at or below that anchor's boundary.
+    if let Some(e) = e {
+        let covered = default_report
+            .last_signed_seq
+            .unwrap_or(0)
+            .max(source.floor);
+        if e > covered {
+            return Err(refuse(
+                TENANCY_RECORDS_UNSIGNED,
+                format!(
+                    "the default chain's tenancy record, at seq {e}, is past its newest \
+                     signature (seq {covered}): nothing signs the record the tenancy state rests \
+                     on. Start the server on the file until it signs a checkpoint past it, stop \
+                     it, then import"
+                ),
+            ));
+        }
+    }
     if source.chains.is_empty() {
         return Ok(Vec::new());
     }
@@ -381,6 +418,33 @@ pub(super) fn verify(
             ));
         }
         let head = source.chain_head(c)?;
+        if head.is_some() && report.last_signed_seq.is_none() {
+            return Err(refuse(
+                CHAIN_UNSIGNED,
+                format!(
+                    "the chain of {} keeps {} entries and no signed checkpoint: its verify rests \
+                     on the hash chain alone, which a writer of the file can make. Start the \
+                     server on the file until it signs a checkpoint of the chain, stop it, then \
+                     import",
+                    c.tenant, report.entries
+                ),
+            ));
+        }
+        // `P1` is the platform chain's: covered by a checkpoint or by the newest anchor.
+        if let Some(p1) = p1.filter(|_| c.tenant.as_str() == attenuo_core::tenant::PLATFORM) {
+            let covered = report.last_signed_seq.unwrap_or(0).max(c.floor);
+            if p1 > covered {
+                return Err(refuse(
+                    TENANCY_RECORDS_UNSIGNED,
+                    format!(
+                        "the platform chain's first record, at seq {p1}, is past its newest \
+                         signature (seq {covered}): nothing signs the record the tenancy state \
+                         rests on. Start the server on the file until it signs a checkpoint past \
+                         it, stop it, then import"
+                    ),
+                ));
+            }
+        }
         plans.push(Plan {
             index,
             keys,
@@ -401,12 +465,14 @@ pub(super) fn prescan(
     now: OffsetDateTime,
 ) -> Result<(), ImportError> {
     let mut heads: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut rows: u64 = 0;
     for p in plans {
         let c = &source.chains[p.index];
         heads.insert(c.tenant.as_str(), p.head_seq(c));
         let head = p.head_seq(c);
         source
             .chain_rows(c, |values| {
+                rows += 1;
                 let row = &values[1..];
                 row_check(&AUDIT, row, head)?;
                 tail_check(row, p.report.last_signed_seq, now)?;
@@ -421,7 +487,9 @@ pub(super) fn prescan(
             })?;
     }
     let cursors = cursor_spec();
+    let mut cursor_rows: u64 = 0;
     source.rows(&super::TENANT_EXPORT_CURSORS, |values| {
+        cursor_rows += 1;
         let tenant = text(&values[0]);
         row_check(
             cursors,
@@ -429,7 +497,21 @@ pub(super) fn prescan(
             heads.get(tenant.as_str()).copied().unwrap_or(0),
         )
     })?;
+    let mut name_rows: u64 = 0;
     source.rows(&super::TENANT_NAMES, |values| {
+        name_rows += 1;
+        let state = text(&values[1]);
+        if state != "served" && state != "retired" {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "tenant_names {:?}: state {:?} is not served or retired, which the Postgres \
+                     store refuses",
+                    text(&values[0]),
+                    state.chars().take(16).collect::<String>()
+                ),
+            ));
+        }
         if changed_at_form(&text(&values[2])).is_none() {
             return Err(refuse(
                 "bad_value",
@@ -441,6 +523,34 @@ pub(super) fn prescan(
         }
         Ok(())
     })?;
+    // Every row of each tenant table is one the copy takes: the rows read here, and the
+    // checkpoints and anchors each chain read, are all the table holds.
+    let read = |f: fn(&SourceChain) -> usize| -> u64 {
+        plans
+            .iter()
+            .map(|p| f(&source.chains[p.index]) as u64)
+            .sum()
+    };
+    for (spec, taken) in [
+        (&super::CHAIN_META, plans.len() as u64),
+        (&super::TENANT_AUDIT, rows),
+        (&super::TENANT_CHECKPOINTS, read(|c| c.checkpoints.len())),
+        (&super::TENANT_ANCHORS, read(|c| c.anchors.len())),
+        (&super::TENANT_EXPORT_CURSORS, cursor_rows),
+        (&super::TENANT_NAMES, name_rows),
+    ] {
+        let held = source.count(spec)?;
+        if held != taken {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "table {} holds {held} rows, of which the copy would take {taken}: a row the \
+                     import does not read would be left behind",
+                    spec.name
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -573,7 +683,7 @@ impl ChainWriter<'_> {
         head: u64,
         bytes: &mut u64,
     ) -> Result<(), ImportError> {
-        let (insert, _, _) = table_sql(&super::TENANT_CHECKPOINTS);
+        let insert = insert_sql(&super::TENANT_CHECKPOINTS);
         let mut batch = Batch::new(&super::TENANT_CHECKPOINTS);
         while self.pending.front().is_some_and(|c| c.seq <= head) {
             let c = self.pending.pop_front().expect("a front checkpoint");
@@ -651,7 +761,7 @@ fn insert_anchors(
     budget: Duration,
     bytes: &mut u64,
 ) -> Result<(), ImportError> {
-    let (insert, _, _) = table_sql(&super::TENANT_ANCHORS);
+    let insert = insert_sql(&super::TENANT_ANCHORS);
     for a in anchors {
         let mut batch = Batch::new(&super::TENANT_ANCHORS);
         batch.push(anchor_values(tenant, a));
@@ -767,11 +877,14 @@ pub(super) fn copy(
         for cp in &c.checkpoints {
             checkpoints_digest.row(&checkpoint_values(tenant, cp));
         }
-        // The chain's own anchors, with the anchor insert trigger off for that insert only.
-        with_trigger_off(tx, budget, AnchorTrigger::Tenant, |tx| {
-            insert_anchors(tx, tenant, &own, budget, bytes)?;
-            options.step(ImportStep::TenantAnchorTriggerOff, pid)
-        })?;
+        // The chain's own anchors, with the anchor insert trigger off for that insert only,
+        // and only for a chain that has some.
+        if !own.is_empty() {
+            with_trigger_off(tx, budget, AnchorTrigger::Tenant, |tx| {
+                insert_anchors(tx, tenant, &own, budget, bytes)?;
+                options.step(ImportStep::TenantAnchorTriggerOff, pid)
+            })?;
+        }
         for a in &c.anchors {
             anchors_digest.row(&anchor_values(tenant, a));
         }
@@ -848,9 +961,6 @@ const MARKERS_READ: &str = "SELECT key, value FROM audit_meta WHERE key = 'tenan
 /// The head of a chain.
 const HEAD_READ: &str = "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1";
 
-/// The heads there are.
-const HEADS_COUNT: &str = "SELECT count(*) FROM tenant_audit_heads";
-
 /// The check after the copy (module docs), in the copy's transaction. The reports of the
 /// chains, read back.
 pub(super) fn check(
@@ -858,7 +968,6 @@ pub(super) fn check(
     source: &Source,
     plans: &[Plan],
     digests: &[TableDigest],
-    markers: &[String],
     default_keys: &CheckpointKeys,
     budget: Duration,
 ) -> Result<Vec<ChainReport>, ImportError> {
@@ -930,14 +1039,11 @@ pub(super) fn check(
         ]);
     }
     compare(d.finish())?;
-    let heads: i64 = get(&tx.query_one(HEADS_COUNT, &[])?, 0)?;
-    if u64::try_from(heads).ok() != Some(plans.len() as u64) {
-        return Err(differ(format!(
-            "{heads} chain heads, for {} chains",
-            plans.len()
-        )));
-    }
-    // Each chain: its head, and its signed verify read back under the same keys.
+    // No count of the heads: a head needs its chain's `chain_meta` row (a foreign key), the
+    // digest above holds those rows to the source's chains, and the head of each is read
+    // below. Each chain: its head, and its signed verify read back under the same keys. The digests
+    // above already hold every row, checkpoint and anchor to the source's; the verify read
+    // back is kept beside them as a second, independent check of what a server will read.
     let mut reports = Vec::with_capacity(plans.len());
     for (p, (checkpoints, anchors)) in plans.iter().zip(read_back) {
         let c = &source.chains[p.index];
@@ -996,7 +1102,7 @@ pub(super) fn check(
     for r in tx.query(MARKERS_READ, &[])? {
         found.push((get(&r, 0)?, get(&r, 1)?));
     }
-    if found != want || markers.len() != want.len() {
+    if found != want {
         return Err(differ("the tenancy markers".into()));
     }
     // The tenancy state, judged from the copy as a start judges it: the same as the source's.

@@ -246,7 +246,7 @@ mod imp {
         }
     }
 
-    /// A refusal before anything was written: exit 1.
+    /// A refusal before anything was written: exit 2.
     fn refused(e: &ImportError, schema: &str, json: bool) -> Result<Outcome> {
         let code = e.code().unwrap_or_default();
         let text = render::escape_controls(&e.to_string());
@@ -329,8 +329,9 @@ mod imp {
         for c in &r.chains {
             let v = &c.verify;
             out.push(format!(
-                "chain {}:{}{} entries, {} checkpoints, {} anchors, newest signed seq {}, head \
-                 {}; verified under its own keys, the same on both sides",
+                "chain {}:{}{} entries, {} checkpoints, {} anchors, newest signed seq {}, {} \
+                 unsigned at the end, head {}; signed verify under its own keys passed, the same \
+                 on both sides",
                 render::escape_controls(&c.tenant),
                 if c.genesis_version == 1 {
                     format!(
@@ -345,10 +346,20 @@ mod imp {
                 v.anchors,
                 v.last_signed_seq
                     .map_or_else(|| "none".to_string(), |s| s.to_string()),
+                v.unsigned_tail,
                 c.head
                     .as_ref()
                     .map_or_else(|| "none".to_string(), |(s, _)| format!("seq {s}"))
             ));
+            if v.unsigned_tail > 0 {
+                out.push(format!(
+                    "warning:       the {} newest entries of the chain of {} are not signed by a \
+                     checkpoint: they are copied as they are, and the first leader signs them. \
+                     Their times were checked against this host's clock only",
+                    v.unsigned_tail,
+                    render::escape_controls(&c.tenant)
+                ));
+            }
         }
         let l = &r.leases;
         out.push(format!(
@@ -462,6 +473,35 @@ mod imp {
             };
             assert!(warned(2));
             assert!(!warned(0));
+            // A chain other than the default: its own line, and its own warning when its
+            // newest entries are not signed.
+            let with_chain = |tail| {
+                let mut r = report(0);
+                r.chains.push(attenuo_audit::postgres::ChainReport {
+                    tenant: "acme".into(),
+                    genesis_version: 2,
+                    base_seq: 0,
+                    v2_from_seq: 1,
+                    head: Some((5, "ab".repeat(32))),
+                    pruned_through: None,
+                    verify: verify(tail),
+                });
+                report_lines(&r)
+            };
+            let lines = with_chain(3);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("chain acme:") && l.contains("3 unsigned at the end")),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("warning:") && l.contains("the chain of acme")),
+                "{lines:?}"
+            );
+            assert!(!with_chain(0).iter().any(|l| l.starts_with("warning:")));
         }
     }
 }

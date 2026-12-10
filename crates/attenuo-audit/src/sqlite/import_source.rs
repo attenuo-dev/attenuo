@@ -31,10 +31,15 @@
 //!    `tenancy` marker is judged against the chains as a start judges it
 //!    ([`crate::enable::judge`]), with `min_reader_version` at least the format of the
 //!    tenancy records. Each chain is verified under its own keys by the caller
-//!    ([`Source::verify_chain`]).
+//!    ([`Source::verify_chain`]). The file's own constraints are not relied on (its tables may
+//!    have been made without them): two rows of one key of a tenant table, a tenant compared
+//!    under another collation than the bytes, and a row or checkpoint of a chain at or below
+//!    its newest anchor's boundary (which nothing verifies or copies) are refused.
 //!
 //! No size or count is taken from the file: rows are streamed and counted as they are read,
-//! and one value larger than [`MAX_VALUE_BYTES`] is refused.
+//! and one value larger than [`MAX_VALUE_BYTES`] is refused: by [`Source::rows`] as it reads
+//! a row, and, before they are read whole, in `audit_meta` (the tenancy markers) and in the
+//! rows the tenancy judge reads (`audit`, `tenant_audit`), by SQLite's `length` of each value.
 
 use std::path::{Path, PathBuf};
 
@@ -144,12 +149,20 @@ impl SourceChain {
 }
 
 /// The tenant a chain other than the default is kept under: `platform`, or a name
-/// [`TenantId::parse`] takes (never `default`, never another reserved name).
-pub(crate) fn chain_tenant(name: &str) -> Result<TenantId, String> {
+/// [`TenantId::parse`] takes (never `default`, never another reserved name). Private: the
+/// platform tenant is made here for the chains this reader reads, and no other file reaches it
+/// through this function.
+fn chain_tenant(name: &str) -> Result<TenantId, String> {
     if name == attenuo_core::tenant::PLATFORM {
         return Ok(TenantId::platform());
     }
     TenantId::parse(name).map_err(|e| e.to_string())
+}
+
+/// Whether `name` is the name of a chain other than the default ([`chain_tenant`]), without
+/// making its tenant.
+pub(crate) fn is_chain_name(name: &str) -> Result<(), String> {
+    chain_tenant(name).map(|_| ())
 }
 
 /// The rows of the audit log read per page by the verify.
@@ -199,6 +212,9 @@ pub(crate) struct Source {
     /// Where the file is on the way to tenancy, judged against its chains; `None` for a file
     /// with no marker and no chain other than the default.
     pub(crate) tenancy: Option<TenancyState>,
+    /// The seqs of the two tenancy records the judge found, when it found them: the platform
+    /// chain's first record (`P1`) and the default chain's (`E`).
+    pub(crate) tenancy_records: (Option<u64>, Option<u64>),
 }
 
 impl std::fmt::Debug for Source {
@@ -325,6 +341,84 @@ fn u64_of(v: &Value, table: &str, column: &str) -> Result<u64, ImportError> {
     })
 }
 
+/// The keys Postgres holds unique in each tenant table (`PRIMARY KEY`, `UNIQUE`). A file
+/// made without its own constraints may hold two rows of one key, which the copy could not
+/// write.
+const TENANT_KEYS: &[(&TableSpec, &[&str])] = &[
+    (&CHAIN_META, &["tenant"]),
+    (&TENANT_AUDIT, &["tenant", "seq"]),
+    (&TENANT_AUDIT, &["tenant", "entry_hash"]),
+    (&TENANT_CHECKPOINTS, &["tenant", "seq"]),
+    (&TENANT_ANCHORS, &["tenant", "through_seq"]),
+    (&TENANT_ANCHORS, &["tenant", "prune_seq"]),
+    (&TENANT_EXPORT_CURSORS, &["tenant", "name"]),
+    (&TENANT_NAMES, &["tenant"]),
+];
+
+/// Refuse two rows of one key of a tenant table ([`TENANT_KEYS`]), compared byte for byte.
+fn refuse_duplicates(conn: &Connection) -> Result<(), ImportError> {
+    for (spec, key) in TENANT_KEYS {
+        let by: Vec<String> = key
+            .iter()
+            .map(|c| format!("{} COLLATE BINARY", quoted(c)))
+            .collect();
+        let two: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {} GROUP BY {} HAVING count(*) > 1)",
+                    quoted(spec.name),
+                    by.join(", ")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if two {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "table {} holds two rows of one ({}), which the Postgres store holds unique",
+                    spec.name,
+                    key.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a value of the table of `spec` larger than [`MAX_VALUE_BYTES`], measured by SQLite
+/// (`length` of its bytes) before any row of it is read whole outside [`Source::rows`].
+fn refuse_oversized(conn: &Connection, spec: &TableSpec) -> Result<(), ImportError> {
+    let tests: Vec<String> = spec
+        .columns
+        .iter()
+        .map(|(c, _)| format!("length(CAST({} AS BLOB)) > ?1", quoted(c)))
+        .collect();
+    let found: bool = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
+                quoted(spec.name),
+                tests.join(" OR ")
+            ),
+            [i64::try_from(MAX_VALUE_BYTES).unwrap_or(i64::MAX)],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if found {
+        return Err(refuse(
+            "bad_value",
+            format!(
+                "table {} holds a value larger than {MAX_VALUE_BYTES} bytes; this build does \
+                 not copy it",
+                spec.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl Source {
     /// Open and check `path` (see the module docs), for a build that reads records up to the
     /// format `reader` ([`READER_VERSION`](crate::READER_VERSION) outside the tests).
@@ -406,6 +500,7 @@ impl Source {
             import_markers: Vec::new(),
             chains: Vec::new(),
             tenancy: None,
+            tenancy_records: (None, None),
         };
         source.check()?;
         Ok(source)
@@ -543,8 +638,26 @@ impl Source {
                 }
             }
         }
-        // `audit_meta`: only keys this build knows; a latch marker or an acknowledgement that
-        // is not in the log yet is refused (ADR-0038).
+        // `audit_meta`: no key or value larger than the cap is read (the tenancy markers are
+        // read from here); only keys this build knows; a latch marker or an acknowledgement
+        // that is not in the log yet is refused (ADR-0038).
+        let oversized: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE length(CAST(key AS BLOB)) > ?1 \
+                 OR length(CAST(value AS BLOB)) > ?1)",
+                [i64::try_from(MAX_VALUE_BYTES).unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if oversized {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "audit_meta holds a key or value larger than {MAX_VALUE_BYTES} bytes; this \
+                     build does not copy it"
+                ),
+            ));
+        }
         let meta: Vec<(String, String)> = conn
             .prepare("SELECT key, value FROM audit_meta ORDER BY key")
             .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
@@ -807,7 +920,10 @@ impl Source {
             metas.push((tenant, meta));
             Ok(())
         })?;
-        // Every row, checkpoint and anchor of the tenant tables is of a chain listed there.
+        // No two rows of one key in a tenant table, which Postgres holds unique.
+        refuse_duplicates(&self.conn)?;
+        // Every row, checkpoint and anchor of the tenant tables is of a chain listed there, the
+        // tenants compared byte for byte whatever collation the file's columns declare.
         for table in [
             TENANT_AUDIT.name,
             TENANT_CHECKPOINTS.name,
@@ -818,8 +934,8 @@ impl Source {
                 .query_row(
                     &format!(
                         "SELECT CAST(t.tenant AS TEXT) FROM {} t WHERE typeof(t.tenant) <> 'text' \
-                         OR NOT EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = t.tenant) \
-                         LIMIT 1",
+                         OR NOT EXISTS (SELECT 1 FROM chain_meta m \
+                         WHERE m.tenant = t.tenant COLLATE BINARY) LIMIT 1",
                         quoted(table)
                     ),
                     [],
@@ -946,6 +1062,9 @@ impl Source {
         }
         // The `tenancy` marker against the chains, as a start judges it.
         if self.tenancy_marker.is_some() || !metas.is_empty() {
+            // The judge reads rows of both chain tables whole: none past the cap.
+            refuse_oversized(&self.conn, &AUDIT)?;
+            refuse_oversized(&self.conn, &TENANT_AUDIT)?;
             let facts = super::enable::facts_of(&self.conn).map_err(|e| match e {
                 AuditError::Tenancy { code, detail } => refuse(code, detail),
                 other => refuse(
@@ -958,6 +1077,10 @@ impl Source {
                 other => ImportError::from(other),
             })?;
             self.tenancy = Some(state);
+            self.tenancy_records = (
+                facts.platform_record.as_ref().map(|e| e.seq),
+                facts.default_record.as_ref().map(|e| e.seq),
+            );
         }
         // Each chain's anchors and retained checkpoints.
         let mut chains = Vec::with_capacity(metas.len());
@@ -979,7 +1102,7 @@ impl Source {
         let mut anchors: Vec<StoredAnchor> = Vec::new();
         self.rows_where(
             &TENANT_ANCHORS,
-            "WHERE tenant = ?1",
+            "WHERE tenant = ?1 COLLATE BINARY",
             &[&tenant.as_str()],
             |r| {
                 let state = match text(&r[10]).as_str() {
@@ -1034,17 +1157,24 @@ impl Source {
             !meta.is_imported()
                 || a.anchor.through_seq > meta.base_seq()
                 || a.state != AnchorState::Done
+                || a.anchor.prune_seq <= a.anchor.through_seq
         });
+        // Each imported anchor names the one before it, as the anchor guard requires.
+        let unlinked = imported
+            .iter()
+            .zip(std::iter::once(None).chain(imported.iter().map(|a| Some(a.anchor.through_seq))))
+            .any(|(a, before)| a.anchor.previous_through_seq != before);
         let base_held = meta.base_seq() == 0
             || imported
                 .last()
                 .is_some_and(|a| a.anchor.through_seq == meta.base_seq());
-        if misplaced || !base_held {
+        if misplaced || unlinked || !base_held {
             return Err(refuse(
                 "bad_value",
                 format!(
                     "the anchors of the imported section of {tenant} are not where an import \
-                     puts them: done, at or below base_seq {}, the newest at it",
+                     puts them: done, at or below base_seq {}, the newest at it, each with its \
+                     prune record past its boundary and naming the one before it",
                     meta.base_seq()
                 ),
             ));
@@ -1054,10 +1184,37 @@ impl Source {
             None => (0, chain.genesis_hash()),
         };
         let floor_i = i64::try_from(floor).unwrap_or(i64::MAX);
+        // Nothing of the chain at or below its floor: no row (a seq of 0 or below included),
+        // no checkpoint below it. The verify starts at the floor and the copy takes nothing
+        // under it, so such a row would be neither verified nor copied, while the tenancy
+        // judge reads the rows of the platform chain wherever they are.
+        let below: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT 'row', seq FROM tenant_audit WHERE tenant = ?1 COLLATE BINARY \
+                 AND seq <= ?2 UNION ALL SELECT 'checkpoint', seq FROM tenant_checkpoints \
+                 WHERE tenant = ?1 COLLATE BINARY AND seq < ?2 LIMIT 1",
+                rusqlite::params![tenant.as_str(), floor_i],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some((what, seq)) = below {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "the chain of {tenant} keeps a {what} at seq {seq}, at or below where its \
+                     retained rows start (seq {floor}, its newest anchor's boundary, or 0): a \
+                     prune not finished, or a row no store leaves; this build neither verifies \
+                     nor copies it. Start the server on the file until its prunes are done, \
+                     stop it, then import"
+                ),
+            ));
+        }
         let mut checkpoints = Vec::new();
         self.rows_where(
             &TENANT_CHECKPOINTS,
-            "WHERE tenant = ?1 AND seq >= ?2",
+            "WHERE tenant = ?1 COLLATE BINARY AND seq >= ?2",
             &[&tenant.as_str(), &floor_i],
             |r| {
                 let seq = u64_of(&r[1], "tenant_checkpoints", "seq")?;
@@ -1143,7 +1300,7 @@ impl Source {
         let floor = i64::try_from(c.floor).unwrap_or(i64::MAX);
         self.rows_where(
             &TENANT_AUDIT,
-            "WHERE tenant = ?1 AND seq > ?2",
+            "WHERE tenant = ?1 COLLATE BINARY AND seq > ?2",
             &[&c.tenant.as_str(), &floor],
             f,
         )
@@ -1192,7 +1349,7 @@ impl Source {
                     Some(t) => (
                         self.conn.prepare_cached(&format!(
                             "SELECT {COLUMNS} FROM tenant_audit WHERE seq >= ?1 \
-                             AND tenant = ?3 ORDER BY seq LIMIT ?2"
+                             AND tenant = ?3 COLLATE BINARY ORDER BY seq LIMIT ?2"
                         ))?,
                         t,
                     ),
@@ -1312,8 +1469,8 @@ impl Source {
         let row: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 AND seq > ?2 \
-                 ORDER BY seq DESC LIMIT 1",
+                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 COLLATE BINARY \
+                 AND seq > ?2 ORDER BY seq DESC LIMIT 1",
                 rusqlite::params![
                     c.tenant.as_str(),
                     i64::try_from(c.floor).unwrap_or(i64::MAX)
@@ -1361,5 +1518,18 @@ impl Source {
     /// The path, resolved.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The rows the table of `spec` holds, all of them.
+    pub(crate) fn count(&self, spec: &TableSpec) -> Result<u64, ImportError> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                &format!("SELECT count(*) FROM {}", quoted(spec.name)),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        Ok(u64::try_from(n).unwrap_or(0))
     }
 }

@@ -225,6 +225,16 @@ fn changed(path: &Path, name: &str, sql: &str) -> PathBuf {
     copy
 }
 
+/// SQL that makes `table` again without any constraint of its own (no key, no `CHECK`, no
+/// collation), its rows kept: a file made by hand, whose tables hold what SQLite would have
+/// refused.
+fn unconstrained(table: &str) -> String {
+    format!(
+        "CREATE TABLE loose AS SELECT * FROM {table}; DROP TABLE {table}; \
+         ALTER TABLE loose RENAME TO {table};"
+    )
+}
+
 /// The rows of the chain tables of `target`, all together.
 fn chain_rows(target: &Target) -> i64 {
     target.int(
@@ -285,13 +295,23 @@ fn an_enabled_store_moves_to_postgres_chain_by_chain() {
         "unknown_schema",
     );
 
+    let offs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&offs);
     let report = import_sqlite(
         &path,
         &target.config,
         &keys(&k.default),
-        options(&key_dir).unwrap(),
+        options(&key_dir).unwrap().on_step(move |s, _| {
+            if s == ImportStep::TenantAnchorTriggerOff {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }),
     )
     .expect("the enabled store imports");
+    // The tenant anchor trigger is turned off for the one chain with anchors of its own
+    // (`acme`), not for `beta` (imported anchors only) or the platform chain (none).
+    assert_eq!(offs.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(file_digest(&path), before, "the source is not changed");
     assert_eq!(target.marker(), "done");
     assert!(report.verify.ok);
@@ -562,6 +582,39 @@ fn the_keys_directory_holds_public_keys_of_chains_only() {
         try_dir("platform-source", "platform.source.json", &jwks).0,
         "jwks_invalid"
     );
+    // A file past 1 MiB, however valid its start, and a directory of a key file's name.
+    let mut big = serde_json::to_vec(&jwks_of(&[&k.acme])).unwrap();
+    big.resize(1024 * 1024 + 1, b' ');
+    let (code, why) = try_dir("big", "acme.json", &big);
+    assert_eq!(code, "jwks_invalid", "{why}");
+    assert!(why.contains("at most"), "{why}");
+    let d = dir.path().join("a-directory");
+    std::fs::create_dir_all(&d).unwrap();
+    let made = k.dir(&d);
+    std::fs::remove_file(made.join("acme.json")).unwrap();
+    std::fs::create_dir(made.join("acme.json")).unwrap();
+    let e = ChainKeys::from_dir(&made).unwrap_err();
+    assert_eq!(e.code(), Some("jwks_invalid"), "{e}");
+    // A symbolic link is followed to the file it names (a secret mounted by an orchestrator
+    // is one); a link to a directory, or to nothing, is refused.
+    #[cfg(unix)]
+    {
+        let d = dir.path().join("links");
+        std::fs::create_dir_all(&d).unwrap();
+        let made = k.dir(&d);
+        let real = d.join("acme-keys");
+        std::fs::rename(made.join("acme.json"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, made.join("acme.json")).unwrap();
+        ChainKeys::from_dir(&made).expect("a link to a key file is read");
+        std::fs::remove_file(made.join("acme.json")).unwrap();
+        std::os::unix::fs::symlink(&d, made.join("acme.json")).unwrap();
+        let e = ChainKeys::from_dir(&made).unwrap_err();
+        assert_eq!(e.code(), Some("jwks_invalid"), "{e}");
+        std::fs::remove_file(made.join("acme.json")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), made.join("acme.json")).unwrap();
+        let e = ChainKeys::from_dir(&made).unwrap_err();
+        assert_eq!(e.code(), Some("jwks_invalid"), "{e}");
+    }
     // A file of another name is not read.
     let d = dir.path().join("other");
     std::fs::create_dir_all(&d).unwrap();
@@ -759,6 +812,141 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         );
         assert!(why.contains("changed_at"), "{why}");
     }
+    // What Postgres refuses and a file made without SQLite's own constraints may hold: a
+    // name's state, two rows of one key, an imported anchor whose prune record is not past
+    // its boundary or that does not name the one before it.
+    let why = try_file(
+        "name-state.db",
+        &format!(
+            "{} UPDATE tenant_names SET state = 'gone'",
+            unconstrained("tenant_names")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("state"), "{why}");
+    let why = try_file(
+        "meta-twice.db",
+        &format!(
+            "{} INSERT INTO chain_meta SELECT * FROM chain_meta WHERE tenant = 'acme'",
+            unconstrained("chain_meta")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("chain_meta holds two rows"), "{why}");
+    let why = try_file(
+        "checkpoint-twice.db",
+        &format!(
+            "{} INSERT INTO tenant_checkpoints SELECT * FROM tenant_checkpoints \
+             WHERE tenant = 'acme' AND seq = 8",
+            unconstrained("tenant_checkpoints")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("tenant_checkpoints holds two rows"), "{why}");
+    let why = try_file(
+        "prune-below.db",
+        &format!(
+            "{} UPDATE tenant_audit_anchors SET prune_seq = through_seq WHERE tenant = 'beta'",
+            unconstrained("tenant_audit_anchors")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("prune record past its boundary"), "{why}");
+    try_file(
+        "unlinked.db",
+        "UPDATE tenant_audit_anchors SET previous_through_seq = 2 WHERE tenant = 'beta'",
+        "bad_value",
+    );
+    // A tenant compared under another collation than the bytes: `chain_meta` made with
+    // `NOCASE`, and a row of `acme` moved under `ACME`, which it would match.
+    let why = try_file(
+        "nocase.db",
+        "CREATE TABLE cm AS SELECT * FROM chain_meta; DROP TABLE chain_meta; \
+         CREATE TABLE chain_meta (tenant TEXT COLLATE NOCASE PRIMARY KEY, \
+         genesis_version INTEGER, v2_from_seq INTEGER, genesis_hash TEXT, base_seq INTEGER); \
+         INSERT INTO chain_meta SELECT * FROM cm; DROP TABLE cm; \
+         UPDATE tenant_audit SET tenant = 'ACME' WHERE tenant = 'acme' \
+         AND seq = (SELECT max(seq) FROM tenant_audit WHERE tenant = 'acme')",
+        "bad_value",
+    );
+    assert!(
+        why.contains("chain_meta does not list") && why.contains("ACME"),
+        "{why}"
+    );
+    // Rows of a chain where nothing verifies or copies them: under its newest anchor (`acme`
+    // is pruned through 6), a checkpoint below it, a row at seq 0.
+    let why = try_file(
+        "below-floor.db",
+        &format!(
+            "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
+             WHERE tenant = 'acme' AND seq = 7; \
+             UPDATE x SET seq = 3, entry_hash = '3' || substr(entry_hash, 2); \
+             INSERT INTO tenant_audit SELECT * FROM x",
+            unconstrained("tenant_audit")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("keeps a row at seq 3"), "{why}");
+    let why = try_file(
+        "checkpoint-below.db",
+        "CREATE TEMP TABLE x AS SELECT * FROM tenant_checkpoints \
+         WHERE tenant = 'acme' AND seq = 8; \
+         UPDATE x SET seq = 2; INSERT INTO tenant_checkpoints SELECT * FROM x",
+        "bad_value",
+    );
+    assert!(why.contains("keeps a checkpoint at seq 2"), "{why}");
+    let why = try_file(
+        "seq-zero.db",
+        &format!(
+            "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
+             WHERE tenant = 'platform' AND seq = 2; \
+             UPDATE x SET seq = 0, entry_hash = '0' || substr(entry_hash, 2); \
+             INSERT INTO tenant_audit SELECT * FROM x",
+            unconstrained("tenant_audit")
+        ),
+        "bad_value",
+    );
+    assert!(why.contains("keeps a row at seq 0"), "{why}");
+    // A value past 16 MiB in the markers, or in a row the tenancy judge reads whole.
+    let why = try_file(
+        "huge-marker.db",
+        "UPDATE audit_meta SET value = value || hex(zeroblob(8400000)) WHERE key = 'tenancy'",
+        "bad_value",
+    );
+    assert!(
+        why.contains("audit_meta") && why.contains("larger"),
+        "{why}"
+    );
+    let why = try_file(
+        "huge-row.db",
+        "UPDATE tenant_audit SET reason = hex(zeroblob(8400000)) \
+         WHERE tenant = 'platform' AND seq = 2",
+        "bad_value",
+    );
+    assert!(
+        why.contains("tenant_audit") && why.contains("larger"),
+        "{why}"
+    );
+    // An entry of a tenant's chain after its newest checkpoint, timed days ahead: no
+    // checkpoint vouches for its time.
+    let ahead = changed(&path, "ahead.db", "");
+    {
+        let log = SqliteAudit::open_reading_for_tests(&ahead, TENANCY_READER_VERSION).unwrap();
+        let mut r = record(960);
+        r.at = time::OffsetDateTime::now_utc() + Duration::days(3);
+        log.chain_append(&tenant("acme"), r, PLAIN).unwrap();
+    }
+    let why = refused_clean(
+        &target,
+        import_sqlite(
+            &ahead,
+            &target.config,
+            &keys(&k.default),
+            options(&key_dir).unwrap(),
+        ),
+        "tail_ahead",
+    );
+    assert!(why.contains("acme"), "{why}");
     // A record of a tenant's chain holding U+0000, signed: SQLite hashed and kept it,
     // Postgres cannot.
     let nul = changed(&path, "nul.db", "");
@@ -786,6 +974,67 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         "bad_value",
     );
     assert!(why.contains("acme") && why.contains("U+0000"), "{why}");
+}
+
+/// A chain is held to its signatures, not to its hash chain alone, which a writer of the file
+/// can make: a chain that keeps rows and no signed checkpoint is `chain_unsigned`, and the
+/// default chain's tenancy record past its chain's newest checkpoint is
+/// `tenancy_records_unsigned`. An entry past a chain's newest checkpoint is copied and
+/// reported, as the default chain's.
+#[test]
+fn a_chain_or_tenancy_record_no_signature_covers_is_refused() {
+    let Some((config, _, dir)) = setup("a_chain_or_tenancy_record_no_signature_covers_is_refused")
+    else {
+        return;
+    };
+    let k = Keys::new();
+    let path = enabled_store(dir.path(), &k);
+    let key_dir = k.dir(dir.path());
+    let target = Target::new(&config);
+    let try_file = |name: &str, sql: &str, code: &str| -> String {
+        let copy = changed(&path, name, sql);
+        refused_clean(
+            &target,
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&k.default),
+                options(&key_dir).unwrap(),
+            ),
+            code,
+        )
+    };
+    let why = try_file(
+        "platform-unsigned.db",
+        "DELETE FROM tenant_checkpoints WHERE tenant = 'platform'",
+        "chain_unsigned",
+    );
+    assert!(why.contains("platform"), "{why}");
+    let why = try_file(
+        "e-unsigned.db",
+        "DELETE FROM checkpoints WHERE seq = (SELECT max(seq) FROM checkpoints)",
+        "tenancy_records_unsigned",
+    );
+    assert!(why.contains("default chain"), "{why}");
+    // Entries after a chain's newest checkpoint: copied, and reported per chain.
+    let tail = changed(&path, "tail.db", "");
+    {
+        let log = SqliteAudit::open_reading_for_tests(&tail, TENANCY_READER_VERSION).unwrap();
+        for i in 0..2 {
+            log.chain_append(&tenant("acme"), record(970 + i), PLAIN)
+                .unwrap();
+        }
+    }
+    let report = import_sqlite(
+        &tail,
+        &target.config,
+        &keys(&k.default),
+        options(&key_dir).unwrap(),
+    )
+    .expect("an unsigned tail is copied");
+    let acme = &report.chains[0];
+    assert_eq!(acme.tenant, "acme");
+    assert_eq!(acme.verify.unsigned_tail, 2, "{acme:?}");
 }
 
 /// A copy stopped at a step of the chains (a hook error, as a crash would stop it) leaves
@@ -841,7 +1090,7 @@ fn an_interrupted_chain_copy_leaves_only_the_marker() {
 }
 
 /// A row written into the target by another session during the copy (a name, a marker, an
-/// export cursor) is
+/// export cursor, a chain) is
 /// found by the check after it: the copy is not kept (`copy_differs`), and the target holds
 /// the marker `pending` and nothing of the copy.
 #[test]
@@ -869,6 +1118,12 @@ fn a_chain_copy_that_differs_is_not_kept() {
              decode(repeat('00', 32), 'hex'))",
             "tenant_export_cursors",
         ),
+        (
+            "SET LOCAL attenuo.scope = 'platform'; SET LOCAL attenuo.tenant = 'zeta'; \
+             INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+             VALUES ('zeta', 2, 1, 0)",
+            "table chain_meta",
+        ),
     ] {
         let target = std::sync::Arc::new(Target::new(&config));
         let t = std::sync::Arc::clone(&target);
@@ -883,6 +1138,10 @@ fn a_chain_copy_that_differs_is_not_kept() {
         assert_eq!(err.code(), Some("copy_differs"), "{err}");
         assert!(err.to_string().contains(found), "{err}");
         assert_eq!(target.marker(), "pending");
-        assert_eq!(target.int("SELECT count(*) FROM chain_meta"), 0);
+        // Nothing of the copy: only what the other session wrote.
+        assert_eq!(
+            target.int("SELECT count(*) FROM chain_meta WHERE tenant <> 'zeta'"),
+            0
+        );
     }
 }
