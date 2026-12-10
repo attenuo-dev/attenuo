@@ -9,7 +9,9 @@
 //! built from a file read on the side. It reads every file of the tenant again through the path
 //! rule; every file but the policy file must be the one the spec in force recorded
 //! (`409 tenant_files_changed` otherwise: a tenants reload puts such changes in force). Then it
-//! loads the tenant as a tenants reload does ([`crate::tenancy::Tenancy::load_one`]): the
+//! loads the tenant as a tenants reload does
+//! ([`crate::tenancy::Tenancy::load_for_tenant_route`]: from the `tenant.toml` it compared,
+//! read once, and with a URL the egress rule refuses answered without its reason): the
 //! policy file within the tenant's `max_policy_bytes` before it is parsed, no `platform:` id
 //! in its set, the platform guard in force validated against its schema, and every section
 //! checked, from the bytes it digests. The engine of the answer is built again from exactly
@@ -62,6 +64,7 @@ use serde_json::{json, Value};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::{AppState, PolicyBounds};
+use crate::tenancy::spec::RouteLoadError;
 use crate::tenancy::{Tenancy, TenantEntry};
 
 /// The audit record's tool, as the default tenant's policy reload.
@@ -255,7 +258,16 @@ pub(crate) async fn reload_tenant_policies(
         .map(|(_, sha)| sha.clone());
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
-    // again from exactly the bytes that load digested.
+    // again from exactly the bytes that load digested. Its `tenant.toml` must be the one just
+    // compared with the spec in force (`load_for_tenant_route`): the load reads it once and
+    // checks those bytes, so a file swapped in between is never loaded, and a URL the egress
+    // rule refuses is answered without its reason.
+    let tenant_file_sha256 = old
+        .files
+        .iter()
+        .find(|(n, _)| n == crate::tenancy::spec::TENANT_FILE)
+        .map(|(_, sha)| sha.clone())
+        .unwrap_or_default();
     let guard = state.tenants().guard();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
     let loaded = state
@@ -271,8 +283,13 @@ pub(crate) async fn reload_tenant_policies(
                     h(i.as_str());
                 }
             }
-            let spec = t.load_one(&i, now, guard.clone())?;
-            let files = crate::tenancy::spec::read_checked(t.directory(), &spec)?;
+            let spec = t
+                .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
+                .map_err(|e| match e {
+                    RouteLoadError::FilesChanged => None,
+                    RouteLoadError::Refused(why) => Some(why),
+                })?;
+            let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
             let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
                 let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
                 let bounds = PolicyBounds {
@@ -282,13 +299,37 @@ pub(crate) async fn reload_tenant_policies(
                 };
                 crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
             })
-            .map_err(|e| format!("tenant `{i}`: {e:#}"))?;
-            Ok::<_, String>((spec, engine))
+            .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
+            Ok::<_, Option<String>>((spec, engine))
         })
         .await;
     let (spec, engine) = match loaded {
         Ok(ok) => ok,
-        Err(why) => {
+        // `tenant.toml` is not the one compared above: say only that.
+        Err(None) => {
+            let refusal = files_changed(
+                &tenancy,
+                tenant,
+                "the tenant's files changed during the reload",
+            );
+            return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+        }
+        Err(Some(why)) => {
+            // No reason before the files are known to be the ones compared above: a reason
+            // read from files swapped in meanwhile is the answer to a question the reload did
+            // not ask.
+            let (t, i) = (Arc::clone(&tenancy), id.clone());
+            let now_on_disk = state
+                .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
+                .await;
+            if now_on_disk.map_or(true, |files| others_of(&files) != others_of(&old.files)) {
+                let refusal = files_changed(
+                    &tenancy,
+                    tenant,
+                    "the tenant's files changed during the reload",
+                );
+                return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
+            }
             // A file that grew past the bound since the check above is refused for its size,
             // not as invalid: the same bounded read says which.
             let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());

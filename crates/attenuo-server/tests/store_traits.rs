@@ -31,8 +31,12 @@ const TYPES: &[&str] = &["SqliteAudit", "SqliteLeaseStore"];
 const ALLOWED: &str = "state.rs";
 
 /// The downcasts outside `state.rs` that are not on a store: the file and the exact text.
-/// `tls.rs` reads the kind of a rustls error out of an `std::io::Error`.
-const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[("tls.rs", "i.downcast_ref::<E>()")];
+/// `tls.rs` reads the kind of a rustls error out of an `std::io::Error`; `tenancy/egress.rs`
+/// finds the egress rule's refusal in the source chain of an HTTP client's error.
+const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[
+    ("tls.rs", "i.downcast_ref::<E>()"),
+    ("tenancy/egress.rs", "err.downcast_ref::<EgressRefused>()"),
+];
 
 // ---------------------------------------------------------------------------------------
 // The lexer.

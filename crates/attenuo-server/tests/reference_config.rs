@@ -316,6 +316,7 @@ guard_policies = "/etc/attenuo/guard.cedar"
 guard_allow_empty = true
 keys_directory = "/etc/attenuo/tenant-keys"
 egress_allow = ["*.example.com", "10.20.0.0/16"]
+own_addresses = ["203.0.113.10", "10.30.0.0/16"]
 max_in_flight = 64
 rate_limit_max_keys = 1000
 replay_capacity = 1000

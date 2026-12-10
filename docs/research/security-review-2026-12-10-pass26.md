@@ -4,8 +4,6 @@
 - Branch: `feat/tenancy-imported-chains` (base: `2e715f19` on main, for the review and the fixes)
 - Related: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 6, point 15, [tenancy design](../design/tenancy-enable-and-import.md) section 4.1, [threat model](../spec/threat-model.md)
 
-Finding numbers are placeholders (SR-X01 and on) until they are given their final numbers.
-
 ## Scope and method
 
 Imported chains in the tenants' audit tables (schema 19), which the tenant import will build on. Tenancy still cannot be turned on and nothing calls the import. The change:
@@ -27,74 +25,74 @@ The first reading ran its own SQLite scripts against the migration's SQL in an i
 |---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 |
-| Medium | 1 | 1 (SR-X01) | 0 | 0 |
-| Low | 3 | 3 (SR-X02, SR-X03, SR-X04) | 0 | 0 |
-| Info | 5 | 5 (SR-X05 to SR-X09) | 0 | 0 |
+| Medium | 1 | 1 (SR-242) | 0 | 0 |
+| Low | 3 | 3 (SR-243, SR-244, SR-245) | 0 | 0 |
+| Info | 5 | 5 (SR-246 to SR-250) | 0 | 0 |
 | **Total** | **9** | **9** | **0** | **0** |
 
-SR-X03 is fixed as far as the database's guards can hold it; what a writer of the SQLite file who drops the triggers can still do is an open precondition of turning tenancy on (below, and in the threat model).
+SR-244 is fixed as far as the database's guards can hold it; what a writer of the SQLite file who drops the triggers can still do is an open precondition of turning tenancy on (below, and in the threat model).
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
-| SR-X01 | Medium | `check_import` | An import no key authenticates was accepted: no checkpoint at all, or entries past the last one, under any keys, an empty set included | Fixed: the head needs a version 1 checkpoint that verifies under the keys given; an empty set is refused |
-| SR-X02 | Low | Postgres export and prune | While the chain's trust lacked the source's keys, the export and the prune left the source's checkpoints out without a word | Fixed: both are refused until the trust holds them; SQLite exports every stored row, stated and tested |
-| SR-X03 | Low | `chain_meta`, both stores | The platform chain could be given the imported form, and so could an empty imported section; a writer of the SQLite file could forge an imported section for a tenant with no chain and have the store sign over it | Fixed in the tables and in `ChainRef::with_meta`; the forged section now holds up the tenant's first row until its head has a checkpoint; the rest is an open precondition |
-| SR-X04 | Low | `check_import`, `chain_meta` | No bound on the imported head: a pre-seeded row with a huge `v2_from_seq` could claim most of a tenant's seqs | Fixed: an imported head is at most 2^48, in `check_import`, `ChainMeta` and the tables of both stores |
-| SR-X05 | Info | upgrading guide | A version 18 SQLite file with a `chain_meta.tenant` that is not text fails the step without the guide saying so | Fixed: one line in the guide and the deploying guide |
-| SR-X06 | Info | `ChainMeta` | Public fields let a caller make a value no store holds, and `signed_floor` could then underflow | Fixed: the fields are private, set only through `from_row` |
-| SR-X07 | Info | `check_import` | An anchor through seq 0, two records with one id, and a checkpoint past the head were caught by each store differently, or by the verify only | Fixed: each is an explicit check with its own reason |
-| SR-X08 | Info | SQLite migration 19 | The outcome of a repeated checkpoint row depended on the order SQLite fires two triggers in, which SQLite does not document | Fixed: each trigger says when it runs |
-| SR-X09 | Info | Postgres `trust.rs` | The import's three statements had moved into the one file the source scan does not check, so no test pinned them | Fixed: moved back to `tenant_chain.rs` with exact entries in the scan's list |
+| SR-242 | Medium | `check_import` | An import no key authenticates was accepted: no checkpoint at all, or entries past the last one, under any keys, an empty set included | Fixed: the head needs a version 1 checkpoint that verifies under the keys given; an empty set is refused |
+| SR-243 | Low | Postgres export and prune | While the chain's trust lacked the source's keys, the export and the prune left the source's checkpoints out without a word | Fixed: both are refused until the trust holds them; SQLite exports every stored row, stated and tested |
+| SR-244 | Low | `chain_meta`, both stores | The platform chain could be given the imported form, and so could an empty imported section; a writer of the SQLite file could forge an imported section for a tenant with no chain and have the store sign over it | Fixed in the tables and in `ChainRef::with_meta`; the forged section now holds up the tenant's first row until its head has a checkpoint; the rest is an open precondition |
+| SR-245 | Low | `check_import`, `chain_meta` | No bound on the imported head: a pre-seeded row with a huge `v2_from_seq` could claim most of a tenant's seqs | Fixed: an imported head is at most 2^48, in `check_import`, `ChainMeta` and the tables of both stores |
+| SR-246 | Info | upgrading guide | A version 18 SQLite file with a `chain_meta.tenant` that is not text fails the step without the guide saying so | Fixed: one line in the guide and the deploying guide |
+| SR-247 | Info | `ChainMeta` | Public fields let a caller make a value no store holds, and `signed_floor` could then underflow | Fixed: the fields are private, set only through `from_row` |
+| SR-248 | Info | `check_import` | An anchor through seq 0, two records with one id, and a checkpoint past the head were caught by each store differently, or by the verify only | Fixed: each is an explicit check with its own reason |
+| SR-249 | Info | SQLite migration 19 | The outcome of a repeated checkpoint row depended on the order SQLite fires two triggers in, which SQLite does not document | Fixed: each trigger says when it runs |
+| SR-250 | Info | Postgres `trust.rs` | The import's three statements had moved into the one file the source scan does not check, so no test pinned them | Fixed: moved back to `tenant_chain.rs` with exact entries in the scan's list |
 
 ## Findings
 
-### SR-X01: an import no key authenticates was accepted (Medium, fixed)
+### SR-242: an import no key authenticates was accepted (Medium, fixed)
 
 - **What it was.** `check_import` checked the import's form and then verified it, and took it when the verify said `ok`. The verify of a chain with no anchor reports `ok` for a chain whose hashes link, whatever its checkpoints: with none it has nothing to fail, and entries past the last checkpoint are an unsigned tail, which is not a failure. So an import with every checkpoint left out, or with entries added after the last one, went in under any keys, and so did one with an empty set of keys.
 - **Effect.** The caller asks the store to take the source's chain because the source's key vouches for it. The store took entries no key had signed, and the tenant's first version 2 checkpoint, which the store signs over the whole imported section, then vouched for them. Medium: nothing calls the import yet, and the caller must already be the schema owner on Postgres; but the check is the one place that decides what the source vouched for.
 - **Fix.** An empty set of keys is refused. After the verify, the import is refused unless its head is covered by a checkpoint that verifies under the keys given (`last_signed_seq` is the head and the unsigned tail is empty), with a reason that says where the last good one was. A checkpoint of the head signed by a key not given fails the verify, and is refused with that reason.
 - **Tests.** `imported_chains_an_import_no_key_authenticates_is_refused` (every store): no key, the checkpoints left out, a tail after the last checkpoint, a checkpoint of the head signed by a key not given (taken once that key is given), and a pruned source whose head checkpoint is left out. The fixtures of the other cases now sign their sources' heads.
 
-### SR-X02: the Postgres export and prune left the source's signatures out (Low, fixed)
+### SR-243: the Postgres export and prune left the source's signatures out (Low, fixed)
 
 - **What it was.** The Postgres reads of a tenant's checkpoints keep to the keys the store trusts for the chain, and pass over a row that does not verify. Until the import marker gives the chain the source's keys, every version 1 checkpoint of an imported section is such a row. The export of the chain then had none of them, and the prune that follows an export deleted them.
 - **Effect.** An archive made in that state holds the imported entries with nothing the source signed. Low: the source's checkpoints are only the source's word, and a store that has not been given the source's keys cannot judge them; but the export said nothing, and the design said the reads failed closed.
 - **Fix.** On Postgres the export and the prune of an imported chain are refused (`ChainNotServed`) while a checkpoint of its imported section, or an imported anchor while the chain has no anchor of its own, does not verify under the chain's trust. A prune past the imported section deletes those checkpoints and leaves the imported anchors behind its own, so from then on the source's keys are not needed. The SQLite store reads every stored row whatever the trust: its export carries the source's checkpoints and leaves their judgement to the verify of the export. That difference is stated in the design and tested.
 - **Tests.** `imported_chains_an_imported_section_the_store_cannot_check_is_never_left_out` (every store: on Postgres both are refused, then pass once the trust holds the source's keys; on SQLite the export is taken; on both the export carries every imported checkpoint in its range).
 
-### SR-X03: the imported form for the platform chain, for an empty section, and a forged section on SQLite (Low, fixed; open precondition)
+### SR-244: the imported form for the platform chain, for an empty section, and a forged section on SQLite (Low, fixed; open precondition)
 
 - **What it was.** The checks of `chain_meta` let any tenant name, `platform` included, take the imported form, and let `v2_from_seq` be `base_seq + 1`, an imported section with no row. On SQLite, a writer of the file who keeps the triggers could give a tenant with no chain yet a version 1 row and rows that name no tenant (the reviewer's script: `chain_meta` `('victim', 1, 3, <genesis>, 0)`, rows 1 and 2, then the store's row 3 and its version 2 checkpoint): every trigger passed, and the store's first checkpoint then signed over the forged rows.
 - **Effect.** Low: on Postgres only the owner writes a version 1 row or an imported row; SQLite has no roles, and a writer of the file can already change any row. But the store's own signature over rows it did not write is worse than a row a verify reports.
-- **Fix.** Both stores refuse the imported form for `platform` (`genesis_version = 2 OR tenant <> 'platform'`) and an imported section with no row (`v2_from_seq > base_seq + 1`); `ChainRef::with_meta` refuses the imported form for the platform chain, and `ChainMeta` cannot hold an empty section. On both stores the row at `v2_from_seq` of a version 1 chain needs a checkpoint at the seq before it, the imported head, which every import now has (SR-X01). In the reviewer's scenario the store's append is refused; a checkpoint added by hand lets it go on, and the verify reports that checkpoint unless a key the store trusts signed it.
+- **Fix.** Both stores refuse the imported form for `platform` (`genesis_version = 2 OR tenant <> 'platform'`) and an imported section with no row (`v2_from_seq > base_seq + 1`); `ChainRef::with_meta` refuses the imported form for the platform chain, and `ChainMeta` cannot hold an empty section. On both stores the row at `v2_from_seq` of a version 1 chain needs a checkpoint at the seq before it, the imported head, which every import now has (SR-242). In the reviewer's scenario the store's append is refused; a checkpoint added by hand lets it go on, and the verify reports that checkpoint unless a key the store trusts signed it.
 - **What remains.** A writer of the SQLite file who also drops the triggers can still have the store sign over a forged section, and nothing in this step detects it. Only the start check of the import marker (`tenant_import_unrecorded`, which comes with the import command) refuses a version 1 chain the import did not record. That check is an open precondition of turning tenancy on; the design's as-built notes and the threat model say so.
 - **Tests.** `chain_meta_keeps_an_imported_chain_in_range` and `a_forged_imported_section_holds_up_the_tenants_first_row` (SQLite, raw SQL with the triggers in place, the reviewer's scenario through the store's append), `chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_signed` (Postgres), `a_chain_meta_row_is_one_of_two_forms` (unit).
 
-### SR-X04: no bound on the imported head (Low, fixed)
+### SR-245: no bound on the imported head (Low, fixed)
 
 - **What it was.** `check_import` took any head below the last seq, and the tables any `v2_from_seq`. The reviewer's script stored a row with `v2_from_seq` 2^62 for a tenant with no chain.
 - **Effect.** Every seq below `v2_from_seq` is in the imported section, where a record of the tenant's own is refused. A row like that leaves the tenant's own records the seqs above it only, or none.
 - **Fix.** `IMPORTED_HEAD_MAX` is 2^48: `check_import` refuses a longer source, `ChainMeta::from_row` refuses a `v2_from_seq` past one more than it, and both stores' tables check the same (`v2_from_seq <= 2^48 + 1`). A tenant whose chain is imported keeps more than 2^62 seqs of its own.
 - **What remains.** A version 1 row with no rows of its chain stops that tenant's own records until it is removed, whatever its seqs, since its first own record would be in the imported section. On Postgres only the owner can write it; on SQLite a writer of the file can.
-- **Tests.** The cases of SR-X03, and `the highest imported head` in `imported_chains_an_import_that_is_not_as_stored_is_refused`.
+- **Tests.** The cases of SR-244, and `the highest imported head` in `imported_chains_an_import_that_is_not_as_stored_is_refused`.
 
-### SR-X05: the upgrading guide did not say what a non-text tenant does to the step (Info, fixed)
+### SR-246: the upgrading guide did not say what a non-text tenant does to the step (Info, fixed)
 
 The step copies `chain_meta` into a table whose check wants a text tenant. A version 18 file with a tenant stored as a blob (only a writer of the file can store one) fails the copy, and the migration's transaction leaves the file at 18. The upgrading guide now says so in one line, and the deploying guide's list of schema steps, which stopped at 17, has 18 and 19.
 
-### SR-X06: `ChainMeta` had public fields (Info, fixed)
+### SR-247: `ChainMeta` had public fields (Info, fixed)
 
 A caller could build a `ChainMeta` with version 1 and `v2_from_seq` 0 and hand it to `ChainRef::with_meta`; `signed_floor` would then compute `0 - 1`. No store builds one (each reads its row through `from_row`), but the type is public. The fields are now private, read through `genesis_version`, `base_seq` and `v2_from_seq`, and set only by `from_row` and `imported`, which check them as the tables do (`every_chain_meta_has_a_first_seq_of_its_own_past_zero`).
 
-### SR-X07: three checks of an import were left to the stores or to the verify (Info, fixed)
+### SR-248: three checks of an import were left to the stores or to the verify (Info, fixed)
 
 An anchor through seq 0, two records with one id, and a checkpoint past the head were refused by the verify or by a store's guard, each with a different message or none of its own. `check_import` now refuses each before anything else looks at it, with its own reason, so every store refuses the same import for the same reason. The case `imported_chains_an_import_that_is_not_as_stored_is_refused` now checks the reason of each of its refusals, which is what makes the checks before the verify each fail a test when removed.
 
-### SR-X08: a repeated checkpoint on SQLite depended on trigger order (Info, fixed)
+### SR-249: a repeated checkpoint on SQLite depended on trigger order (Info, fixed)
 
 Migration 18's `tenant_checkpoints_once` ignored any row at a seq that had one. Migration 19 made `tenant_checkpoints_insert` again, after it, and SQLite fires the newer trigger first (an order it does not document). So at 19 a repeated row naming another hash was refused by the guard before the ignore ran, where at 18 it was ignored; and a repeated version 1 row of an imported section, sent again after the tenant's own rows, was refused where it is the same row. Migration 19 now makes `tenant_checkpoints_once` again to ignore only a row that names the same hash, and gives `tenant_checkpoints_insert` the opposite condition, so exactly one of them runs for any row (`a_repeated_checkpoint_is_ignored_only_when_it_is_the_same`). The same-hash row is ignored, as the store's `INSERT OR IGNORE` expects, and the Postgres guard behaves the same.
 
-### SR-X09: the import's SQL was outside the source scan (Info, fixed)
+### SR-250: the import's SQL was outside the source scan (Info, fixed)
 
 `only_trust_reads_checkpoints_and_anchors` lets `postgres/trust.rs` name the checkpoint and anchor tables freely and pins every other file's statements word for word. The import's three statements (whether the tenant holds a chain, the write of an imported anchor, the counts read back) had been put in `trust.rs`, so a change to the anchor write passed every test that does not reach it. They are back in `postgres/tenant_chain.rs`, each with its exact entry in the scan's list.
 
@@ -160,5 +158,5 @@ What the first reading did not check, as it reported it:
 - Nothing was executed on Postgres by the reviewer: the Postgres functions were read, and their behaviour was taken from the code. The fixes above were then run on a real Postgres server.
 - The signers were read only in part: how the chain engine's signer picks its targets on an imported chain was read where it calls `signed_floor`, not through every path.
 - `kid` collisions between the source's keys and the store's or another tenant's are left to the import command, which gives the chain its keys.
-- The import marker, `tenant_import_unrecorded`, the export's version 3 header and the SDK verifiers come in later steps, so a forged SQLite section past dropped triggers (SR-X03) is not detected yet.
+- The import marker, `tenant_import_unrecorded`, the export's version 3 header and the SDK verifiers come in later steps, so a forged SQLite section past dropped triggers (SR-244) is not detected yet.
 - The memory store keeps no imported chain.

@@ -1097,6 +1097,8 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// off the kinds change nothing.
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer, ScopeKind::Caller),
+    // Mounted under a tenant's prefix only (`GET /t/{tenant}/admin/readyz`).
+    ("GET", "/admin/readyz", AdminRole::Viewer, ScopeKind::Tenant),
     (
         "GET",
         "/admin/leases/{lease_id}",

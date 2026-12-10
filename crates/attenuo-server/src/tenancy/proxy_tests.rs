@@ -2019,8 +2019,8 @@ async fn a_tenant_out_of_force_during_the_decision_stops_the_allow() {
 }
 
 /// A tenant upstream at a listed name that resolves to one of the server's own listeners is
-/// never sent a request (`502`, the listener sees nothing), though the name and its range are
-/// listed; the default tenant, whose upstream is the same listener, still reaches it.
+/// never sent a request (`502`, the listener sees nothing, and no connection is opened: the
+/// client's resolver drops the address), though the name and its range are listed; the default tenant, whose upstream is the same listener, still reaches it.
 #[tokio::test]
 async fn a_tenant_upstream_that_resolves_to_an_own_listener_is_never_sent_a_request() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -2080,6 +2080,18 @@ async fn a_tenant_upstream_that_resolves_to_an_own_listener_is_never_sent_a_requ
         0,
         "the listener was sent a request"
     );
+    // Refused by the client's resolver, before any connection was opened; never at connect.
+    let refused = |stage: &str| {
+        let series = format!("attenuo_egress_own_listener_refused_total{{stage=\"{stage}\"}} ");
+        state
+            .metrics
+            .render()
+            .lines()
+            .find_map(|l| l.strip_prefix(series.as_str())?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    assert!(refused("resolve") >= 1);
+    assert_eq!(refused("connect"), 0);
     let default = tenant(&state, "default").await;
     let (d, _) = mint_root(&state, &default);
     let r = mcp(

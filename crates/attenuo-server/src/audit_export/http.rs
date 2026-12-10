@@ -90,9 +90,10 @@ pub struct Transport {
     /// `Authorization`, marked sensitive.
     authorization: Option<HeaderValue>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
-    /// A tenant's sink: the egress rule its client was built under, and that each request's
-    /// URL is checked against first ([`crate::tenancy::egress::Egress::check_target`]).
-    egress: Option<crate::tenancy::egress::Egress>,
+    /// A tenant's sink: the egress rule its client was built under, bound to the URL's
+    /// origin, and that each request's URL is checked against first
+    /// ([`crate::tenancy::egress::ClientEgress::check_target`]).
+    egress: Option<crate::tenancy::egress::ClientEgress>,
 }
 
 impl std::fmt::Debug for Transport {
@@ -131,8 +132,8 @@ pub struct TransportParts {
     /// Per-request timeout.
     pub timeout: Duration,
     /// A tenant's sink: `[tenancy] egress_allow`, with the server's own listeners refused
-    /// (`crate::tenancy::egress`). `None` for the platform's sinks.
-    pub egress: Option<crate::tenancy::egress::Egress>,
+    /// (`crate::tenancy::egress`), and the tenant's name. `None` for the platform's sinks.
+    pub egress: Option<(crate::tenancy::egress::Egress, String)>,
 }
 
 impl Transport {
@@ -158,7 +159,20 @@ impl Transport {
         for c in p.roots {
             b = b.add_root_certificate(c);
         }
-        if let Some(e) = &p.egress {
+        // A tenant's sink: a client of the URL's origin only, and never made for a URL the
+        // rule refuses.
+        let egress = match &p.egress {
+            Some((e, tenant)) => {
+                let url = reqwest::Url::parse(&p.url).map_err(|_| {
+                    anyhow::anyhow!("[[audit.export]] `{}`: the url does not parse", p.sink)
+                })?;
+                Some(e.for_urls(tenant, [&url]).map_err(|why| {
+                    anyhow::anyhow!("[[audit.export]] `{}`: {why}: {}", p.sink, why.detail())
+                })?)
+            }
+            None => None,
+        };
+        if let Some(e) = &egress {
             b = e.apply(b);
         }
         if let Some(pem) = &p.identity_pem {
@@ -204,7 +218,7 @@ impl Transport {
             sink: p.sink,
             authorization,
             hmac_key: p.hmac_key,
-            egress: p.egress,
+            egress,
         })
     }
 
@@ -249,9 +263,11 @@ impl Transport {
         if let Some(e) = &self.egress {
             let url = reqwest::Url::parse(&self.url)
                 .map_err(|_| Failure::Request("the url does not parse".into()))?;
-            e.check_target(&url).map_err(|why| {
-                Failure::Request(format!("refused by [tenancy] egress_allow: {why}"))
-            })?;
+            // The text is the same whatever the reason, so a tenant reading its sink's
+            // `last_error` learns nothing of the addresses the rule refuses; the reason is in
+            // the platform's log (`ClientEgress::check_target`).
+            e.check_target(&url)
+                .map_err(|why| Failure::Request(why.to_string()))?;
         }
         let resp = self
             .client
@@ -261,7 +277,7 @@ impl Transport {
             .send()
             .await
             // The URL is left out: its query may hold a credential (SR-94).
-            .map_err(|e| Failure::Request(crate::idp::jwks::error_chain(&e.without_url())))?;
+            .map_err(request_failure)?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(Failure::Redirect(status.as_u16()));
@@ -275,6 +291,18 @@ impl Transport {
         }
         // A webhook's 2xx is trusted as it is: the receiver says it stored the batch.
         Ok(())
+    }
+}
+
+/// The failure of a request that `e` ended: [`crate::tenancy::egress::REFUSED`] alone when
+/// the egress rule refused it, whatever the stage and reason, so the text a tenant reads in
+/// its sink's `last_error` does not tell an own listener from an internal address or a name
+/// outside the list; else the error with its causes, without the URL (its query may hold a
+/// credential, SR-94).
+fn request_failure(e: reqwest::Error) -> Failure {
+    match crate::tenancy::egress::refusal_in(&e) {
+        Some(r) => Failure::Request(r.to_string()),
+        None => Failure::Request(crate::idp::jwks::error_chain(&e.without_url())),
     }
 }
 
@@ -302,11 +330,7 @@ async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, Failure> {
         return Err(Failure::TooLarge);
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| Failure::Request(crate::idp::jwks::error_chain(&e.without_url())))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(request_failure)? {
         if out.len() + chunk.len() > MAX_RESPONSE_BYTES {
             return Err(Failure::TooLarge);
         }
@@ -430,9 +454,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
-        let t = Transport::new(TransportParts {
+        let parts = |url: String| TransportParts {
             sink: "siem".into(),
-            url: format!("http://{addr}/hook"),
+            url,
             host: addr.ip().to_string(),
             format: ExportFormat::Webhook,
             token: None,
@@ -440,9 +464,22 @@ mod tests {
             roots: Vec::new(),
             identity_pem: None,
             timeout: Duration::from_secs(5),
-            egress: Some(crate::tenancy::egress::Egress::new(allow)),
-        })
-        .unwrap();
+            egress: Some((
+                crate::tenancy::egress::Egress::new(allow.clone()),
+                "alpha".to_owned(),
+            )),
+        };
+        // The client is never made for a URL the rule refuses.
+        let why = Transport::new(parts(format!("http://{addr}/hook")))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("egress_allow"), "{why}");
+        // One made for an allowed URL checks each request's URL again before it sends.
+        let t = Transport::new(parts("http://10.1.2.3/hook".into())).unwrap();
+        let t = Transport {
+            url: format!("http://{addr}/hook"),
+            ..t
+        };
         let batch = Batch {
             body: b"{\"seq\":1}\n".to_vec(),
             first_seq: 1,
@@ -450,9 +487,80 @@ mod tests {
             records: 1,
         };
         match t.send(&batch, 1_700_000_000).await {
-            Err(Failure::Request(why)) => assert!(why.contains("egress_allow"), "{why}"),
+            // The one text of every refusal: nothing of the reason.
+            Err(Failure::Request(why)) => assert_eq!(why, crate::tenancy::egress::REFUSED),
             other => panic!("not refused: {other:?}"),
         }
+        assert_eq!(
+            listener.accept().map(drop).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the listener was connected to"
+        );
+    }
+    /// What a tenant reads of a refused send (its sink's `last_error`) is one fixed text,
+    /// whatever the reason: a literal own listener, an internal address no range lists, a name
+    /// outside the list, and a listed name that resolves to an own listener all read the same.
+    /// No listener is connected to.
+    #[tokio::test]
+    async fn a_refused_send_reads_the_same_whatever_the_reason() {
+        use crate::tenancy::egress::{Egress, EgressAllow, OwnListeners, REFUSED};
+        /// Every name resolves to `127.0.0.1`.
+        struct Loopback;
+        impl reqwest::dns::Resolve for Loopback {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async {
+                    let a: reqwest::dns::Addrs =
+                        Box::new(vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))].into_iter());
+                    Ok(a)
+                })
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let own = listener.local_addr().unwrap();
+        let allow = EgressAllow::parse(&["sink.test".to_owned(), "127.0.0.0/8".to_owned()])
+            .unwrap()
+            .with_own_listeners(OwnListeners::new([own]));
+        let egress = Egress::with_resolver(allow, std::sync::Arc::new(Loopback));
+        let make = || {
+            Transport::new(TransportParts {
+                sink: "siem".into(),
+                // At an own listener's port, so a send there is refused by the resolver.
+                url: format!("https://sink.test:{}/hook", own.port()),
+                host: "sink.test".into(),
+                format: ExportFormat::Webhook,
+                token: None,
+                hmac_key: None,
+                roots: Vec::new(),
+                identity_pem: None,
+                timeout: Duration::from_secs(5),
+                egress: Some((egress.clone(), "alpha".to_owned())),
+            })
+            .unwrap()
+        };
+        let batch = Batch {
+            body: b"{\"seq\":1}\n".to_vec(),
+            first_seq: 1,
+            last_seq: 1,
+            records: 1,
+        };
+        let mut seen = Vec::new();
+        for url in [
+            format!("https://{own}/hook"),
+            "https://169.254.169.254/hook".to_owned(),
+            "https://other.test/hook".to_owned(),
+            format!("https://sink.test:{}/hook", own.port()),
+        ] {
+            let t = Transport {
+                url: url.clone(),
+                ..make()
+            };
+            match t.send(&batch, 1_700_000_000).await {
+                Err(Failure::Request(why)) => seen.push(why),
+                other => panic!("{url}: not refused: {other:?}"),
+            }
+        }
+        assert_eq!(seen, vec![REFUSED.to_owned(); 4]);
         assert_eq!(
             listener.accept().map(drop).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,

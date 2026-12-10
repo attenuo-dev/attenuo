@@ -226,7 +226,12 @@ impl Prepared {
                 roots,
                 identity_pem,
                 timeout: Duration::from_secs(cfg.timeout_seconds),
-                egress: egress.clone(),
+                egress: egress.clone().map(|e| {
+                    (
+                        e,
+                        tenant.as_ref().map_or_else(String::new, |t| t.to_string()),
+                    )
+                }),
             })?;
             out.push(PreparedSink {
                 kinds: cfg.kinds.as_ref().map(|k| k.iter().copied().collect()),
