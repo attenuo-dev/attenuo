@@ -2892,7 +2892,9 @@ async fn a_standby_with_another_tenant_key_refuses_the_takeover() {
         return;
     };
     db.write_tenant("acme", "");
+    // beta is disabled, with key files from when it was served: it has no keys.
     db.write_tenant("beta", "enabled = false\n");
+    db.write_key("beta", &new_key());
     let a = db.node_with_key_files("a").await;
     let b = db.node_with_key_files("b").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });

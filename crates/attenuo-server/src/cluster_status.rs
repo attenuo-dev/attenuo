@@ -19,8 +19,8 @@
 //! **The keys of the tenants and of the platform chain** (with `[tenancy]` on): one digest per
 //! tenant, `tenant-keys:<name>` ([`TENANT_KEYS_PREFIX`]), and one of the platform chain's key,
 //! `platform-keys` ([`PLATFORM_KEYS`]). With key files, the digest of the signing `kid` and
-//! every verifying `kid`, as the `keys` set's ([`keys_digest`]); with Vault, the digest of the
-//! pin (`key_version` and `expected_kids`), which needs no Vault call ([`pin_digest`]);
+//! every verifying `kid`, as the `keys` set's (`keys_digest`); with Vault, the digest of the
+//! pin (`key_version` and `expected_kids`), which needs no Vault call (`pin_digest`);
 //! [`NOKEY`] for a tenant without keys (disabled, or its keys refused). A tenant held because
 //! its chain could not be judged keeps the digest of the keys it read and holds. No digest
 //! holds a key or a `kid`: each is a SHA-256 of `kid`s, which are themselves digests of
@@ -77,12 +77,12 @@ pub const TENANT_PREFIX: &str = "tenant:";
 pub const GUARD: &str = "guard";
 
 /// The prefix of a tenant's keys digest: `tenant-keys:<name>`, one per tenant other than the
-/// default that is loaded, with `[tenancy]` on ([`keys_digest`] or [`pin_digest`] of the keys
+/// default that is loaded, with `[tenancy]` on (`keys_digest` or `pin_digest` of the keys
 /// it holds, [`NOKEY`] without keys). Compared after the tenants.
 pub const TENANT_KEYS_PREFIX: &str = "tenant-keys:";
 
-/// The digest of the platform chain's key, with `[tenancy]` on: [`keys_digest`] or
-/// [`pin_digest`] of the key the platform chain signs with, [`NOKEY`] without one. Compared
+/// The digest of the platform chain's key, with `[tenancy]` on: `keys_digest` or
+/// `pin_digest` of the key the platform chain signs with, [`NOKEY`] without one. Compared
 /// after the guard and before the tenants.
 pub const PLATFORM_KEYS: &str = "platform-keys";
 
@@ -107,9 +107,10 @@ pub const DRIFT_SETS: [&str; 9] = [
 
 /// The index in [`DRIFT_SETS`] that the digest named `digest` counts under.
 pub fn drift_set(digest: &str) -> Option<usize> {
-    let set = if let Some(i) = SETS.iter().position(|s| *s == digest) {
+    if let Some(i) = SETS.iter().position(|s| *s == digest) {
         return Some(i);
-    } else if digest == GUARD {
+    }
+    let set = if digest == GUARD {
         "guard"
     } else if digest.starts_with(TENANT_PREFIX) {
         "tenants"
