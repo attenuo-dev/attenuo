@@ -143,6 +143,10 @@ pub struct Tenancy {
     pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
+/// Each tenant directory found, by name: the digest of its files and whether its
+/// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
+pub type FilesStates = BTreeMap<String, Result<(String, bool), String>>;
+
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
 pub(crate) type HeadHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -390,7 +394,7 @@ impl Tenancy {
     /// # Errors
     ///
     /// When the directory itself cannot be read.
-    pub fn files_states(&self) -> Result<BTreeMap<String, Result<(String, bool), String>>, String> {
+    pub fn files_states(&self) -> Result<FilesStates, String> {
         let (ids, _) = self.entries()?;
         Ok(ids
             .into_iter()

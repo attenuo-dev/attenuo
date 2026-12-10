@@ -694,7 +694,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
 async fn keys_on_disk(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
-    found: &BTreeMap<String, Result<(String, bool), String>>,
+    found: &crate::tenancy::FilesStates,
 ) -> BTreeMap<String, Result<String, &'static str>> {
     use crate::tenancy::key_reload::{KEY_READS_AT_ONCE, KEY_READ_DEADLINE};
     let (mut out, to_read) = keys_to_read(tenancy.key_source(), found);
@@ -744,7 +744,7 @@ async fn keys_on_disk(
 /// reads (each enabled tenant's and the platform chain's, with key files).
 fn keys_to_read(
     source: &crate::tenancy::keys::KeySource,
-    found: &BTreeMap<String, Result<(String, bool), String>>,
+    found: &crate::tenancy::FilesStates,
 ) -> (BTreeMap<String, Result<String, &'static str>>, Vec<String>) {
     let platform = attenuo_core::tenant::PLATFORM;
     let mut out: BTreeMap<String, Result<String, &'static str>> = BTreeMap::new();
@@ -2794,7 +2794,7 @@ mod tests {
     #[test]
     fn on_disk_a_vault_key_is_not_read_and_key_files_are() {
         use crate::tenancy::keys::KeySource;
-        let found: BTreeMap<String, Result<(String, bool), String>> = [
+        let found: crate::tenancy::FilesStates = [
             ("acme".to_owned(), Ok(("d1".to_owned(), true))),
             ("beta".to_owned(), Ok(("d2".to_owned(), true))),
             ("gone".to_owned(), Ok(("d3".to_owned(), false))),
