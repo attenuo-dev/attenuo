@@ -153,6 +153,22 @@ fn tenant_of(state: &AppState, segment: &str) -> Result<(TenantId, u64), ApiErro
     }
 }
 
+/// Which chains get a follow-up `deny` of a `platform.access` whose append failed with
+/// `tenant` (the tenant chain's append, the first) or `platform` (the platform chain's, after
+/// the tenant chain's was written): `(tenant chain, platform chain)`. The chain whose append
+/// failed gets one when its record may be in it ([`attenuo_audit::AuditError::may_be_in_log`]);
+/// the tenant chain always does once its own record was written.
+fn follow_ups(
+    tenant: Option<&attenuo_audit::AuditError>,
+    platform: Option<&attenuo_audit::AuditError>,
+) -> (bool, bool) {
+    match (tenant, platform) {
+        (Some(e), _) => (e.may_be_in_log(), false),
+        (None, Some(e)) => (true, e.may_be_in_log()),
+        (None, None) => (false, false),
+    }
+}
+
 /// The grant, through [`crate::cluster::Leadership::change_memory`]: only in the term that
 /// wrote the records, only while the tenant is served, and only when the tenant's grants were
 /// not ended since the access checked it (`mark`): a tenants reload that loaded the tenant
@@ -377,16 +393,17 @@ async fn access_of(
                 r
             };
             let append = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>, r| {
-                attenuo_audit::AuditSink::append(audit, r)
-                    .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))
+                attenuo_audit::AuditSink::append(audit, r).map(drop)
             };
+            let refused =
+                |e: attenuo_audit::AuditError| crate::routes::not_audited(TOOL, &ApiError::from(e));
             // A follow-up `deny` in the chain of `audit`, best effort: a failure is logged.
             let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>| {
                 if let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) {
                     tracing::error!(
                         tenant = %t,
                         chain = %audit.tenant(),
-                        error = ?also.detail,
+                        error = %also,
                         "the follow-up deny of a platform access not granted was not audited"
                     );
                 }
@@ -397,7 +414,14 @@ async fn access_of(
                 crate::routes::REASON_ADMIN_ACTION,
                 Some(tenant_record_id),
             );
-            append(&tenant_chain, first)?;
+            // A failed append whose record may be in its chain (`may_be_in_log`) gets its
+            // follow-up `deny` there too, as an allowed record of each chain does.
+            if let Err(e) = append(&tenant_chain, first) {
+                if follow_ups(Some(&e), None).0 {
+                    follow_up(&tenant_chain);
+                }
+                return Err(refused(e));
+            }
             // Then the platform's.
             if two {
                 let second = record(
@@ -406,8 +430,14 @@ async fn access_of(
                     Some(platform_record_id),
                 );
                 if let Err(e) = append(&platform, second) {
-                    follow_up(&tenant_chain);
-                    return Err(e);
+                    let (tenant_too, platform_too) = follow_ups(None, Some(&e));
+                    if tenant_too {
+                        follow_up(&tenant_chain);
+                    }
+                    if platform_too {
+                        follow_up(&platform);
+                    }
+                    return Err(refused(e));
                 }
             }
             // The grant changes what this node enforces: only in the term that wrote the
@@ -435,4 +465,25 @@ async fn access_of(
         "audit_id": audit_id,
         "platform_audit_id": platform_audit_id,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use attenuo_audit::AuditError;
+
+    use super::follow_ups;
+
+    /// The tenant chain's append fails: a follow-up there only when its record may be in it,
+    /// none in the platform chain (nothing was written there). The platform chain's fails:
+    /// the tenant chain's written record always gets one, the platform chain's when its record
+    /// may be in it.
+    #[test]
+    fn a_follow_up_goes_to_each_chain_that_may_hold_the_record() {
+        let open = AuditError::OutcomeUnknown { found: true };
+        let none = AuditError::Unstorable("refused".into());
+        assert_eq!(follow_ups(Some(&open), None), (true, false));
+        assert_eq!(follow_ups(Some(&none), None), (false, false));
+        assert_eq!(follow_ups(None, Some(&open)), (true, true));
+        assert_eq!(follow_ups(None, Some(&none)), (true, false));
+    }
 }

@@ -373,21 +373,44 @@ pub(crate) fn platform_audit(
 }
 
 /// Refuse a record of one of [`PLATFORM_TOOLS`] appended through a chain other than the
-/// platform's while the store is enabled for tenancy (rule 3 of the tenancy design, section
-/// 3.11): a writer that names a tenant's handle for a platform record is a fault, never
-/// written.
-fn refuse_platform_tool_elsewhere(
+/// platform's while the store is enabled for tenancy, or pending on a node that runs its rules
+/// with tenancy on (rule 3 of the tenancy design, section 3.11): a writer that names a
+/// tenant's handle for a platform record is a fault, never written.
+pub(crate) fn refuse_platform_tool_elsewhere(
     state: &AppState,
     audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     tool: &str,
 ) -> Result<(), ApiError> {
+    refuse_platform_tool_in(state, audit.tenant(), tool)
+}
+
+/// [`refuse_platform_tool_elsewhere`] for a record of a change unit in the chain `chain`
+/// (`None`: the default chain), as a takeover's promotion and a leader's reload write them.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) fn refuse_platform_tool_in_unit(
+    state: &AppState,
+    chain: Option<&attenuo_core::TenantId>,
+    tool: &str,
+) -> Result<(), ApiError> {
+    match chain {
+        Some(t) => refuse_platform_tool_in(state, t, tool),
+        None => refuse_platform_tool_in(state, &attenuo_core::TenantId::default_tenant(), tool),
+    }
+}
+
+/// The rule of [`refuse_platform_tool_elsewhere`], for a record bound for the chain `chain`.
+fn refuse_platform_tool_in(
+    state: &AppState,
+    chain: &attenuo_core::TenantId,
+    tool: &str,
+) -> Result<(), ApiError> {
     if is_platform_tool(tool)
-        && !audit.tenant().is_platform()
-        && state.platform_chain().is_enabled()
+        && !chain.is_platform()
+        && (state.platform_chain().is_enabled() || state.platform_records_required())
     {
         tracing::error!(
             tool,
-            chain = %audit.tenant(),
+            chain = %chain,
             "a platform record was sent to a tenant's chain: refused"
         );
         return Err(ApiError::internal(format!(

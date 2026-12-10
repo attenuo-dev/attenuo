@@ -2302,6 +2302,42 @@ async fn an_access_is_in_the_tenants_chain_and_the_platform_chain_only() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// An access whose first record (the tenant chain's) fails with its outcome open, the record
+/// in the chain after all: its follow-up `deny` goes to the tenant chain, so the chain does not
+/// show an access that was never granted. A failure that wrote nothing (`SQLITE_BUSY`, the
+/// transaction left open) gets none, and the platform chain gets nothing in either case.
+#[tokio::test]
+async fn an_access_whose_first_record_may_be_in_the_chain_is_denied_there() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let tool = crate::tenancy::access::TOOL;
+    let token = platform_op("admin");
+    let beta = tenant(&state, "beta").await;
+    state
+        .unscoped_audit()
+        .fail_next_commit(attenuo_audit::CommitFault::ErrorAfterCommit, true);
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    let in_beta = records_of(&beta, tool);
+    let decisions: Vec<_> = in_beta.iter().map(|r| r.decision.clone()).collect();
+    assert_eq!(
+        decisions,
+        [attenuo_core::Decision::Allow, attenuo_core::Decision::Deny],
+        "{in_beta:?}"
+    );
+    assert_eq!(in_beta[1].access, in_beta[0].access);
+    assert!(platform_records_of(&state, tool).is_empty());
+
+    let alpha = tenant(&state, "alpha").await;
+    state
+        .unscoped_audit()
+        .fail_next_commit(attenuo_audit::CommitFault::BusyLeftOpen, true);
+    let (status, body) = access(&app, "alpha", &token).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert!(records_of(&alpha, tool).is_empty());
+    assert!(platform_records_of(&state, tool).is_empty());
+}
+
 /// The default tenant's keys reload refuses a key of the platform chain (D2 of the tenancy
 /// design): the default tenant never signs with the platform's key. The refusal is the
 /// default tenant's record.
@@ -2440,6 +2476,26 @@ fn only_the_choice_point_names_the_platform_chains_handle() {
         .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(choosing, ["routes/mod.rs"]);
+    // The handle built by hand: a scoped handle or the stores of the platform's id, however
+    // the call is laid out.
+    let by_hand: Vec<String> = files
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with("_tests.rs"))
+        .filter(|p| {
+            let text: String = std::fs::read_to_string(p)
+                .unwrap()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            ["TenantScoped::new(", "stores_of("].iter().any(|call| {
+                ["TenantId::platform()", "attenuo_core::TenantId::platform()"]
+                    .iter()
+                    .any(|id| text.contains(&format!("{call}{id}")))
+            })
+        })
+        .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(by_hand, ["state.rs"]);
 }
 
 /// A node that runs the store's tenancy rules writes no platform record before its platform
@@ -2474,4 +2530,47 @@ async fn a_pending_platform_record_is_refused_not_written_to_the_default_chain()
     let (status, _) = get(&app, "/t/beta/admin/audit", &platform_op("admin")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(records_of(&default, crate::tenancy::access::TOOL).is_empty());
+    // A writer that names the default tenant's handle for a platform record is refused in the
+    // pending window too: the record would land in the default chain.
+    let refused = crate::routes::audit_admin(
+        &state,
+        &default,
+        &crate::operators::AdminIdentity::legacy(),
+        tool,
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        Vec::new(),
+        json!({}),
+        state.now(),
+    )
+    .unwrap_err();
+    assert!(
+        refused.detail.contains("platform chain only"),
+        "{refused:?}"
+    );
+    assert!(records_of(&default, tool).is_empty());
+}
+
+/// The guard of a taken action's append (`crate::routes::append_taken`): a platform record
+/// sent through the default tenant's handle on an enabled store is not written there; the
+/// action is counted as unaudited.
+#[tokio::test]
+async fn a_taken_platform_record_through_a_tenants_handle_is_not_written() {
+    let f = Fixture::new();
+    let (_app, state) = enabled_server(&f, &f.config, None);
+    let default = tenant(&state, "default").await;
+    let tool = "admin.tenants.reload";
+    let written = crate::routes::audit_taken_action(
+        &state,
+        &default.stores.audit,
+        &crate::operators::AdminIdentity::legacy(),
+        tool,
+        Vec::new(),
+        json!({}),
+        state.now(),
+        crate::routes::Slack::No,
+    );
+    assert_eq!(written, None);
+    assert!(records_of(&default, tool).is_empty());
+    assert!(platform_records_of(&state, tool).is_empty());
 }

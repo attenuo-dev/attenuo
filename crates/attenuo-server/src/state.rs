@@ -205,6 +205,29 @@ impl StoreRelease {
     }
 }
 
+/// One predicate for "tenancy is on": the routes' scope gate keys on
+/// [`AppState::tenancy`], the platform records' chain on the store's rules
+/// ([`AppState::platform_records_required`]). A state that turns tenancy on must run the
+/// store's rules with tenancy on, so the two never differ: a platform record is never written
+/// to the default chain on a node whose routes are scoped. The one exception is the tests'
+/// older seam, which turns tenancy on over a state built with no store rules at all.
+///
+/// # Errors
+///
+/// The store's rules run with tenancy off, or (outside the tests) not at all.
+pub(crate) fn same_tenancy_predicate(
+    rules: Option<&crate::tenancy::platform::StoreRules>,
+) -> anyhow::Result<()> {
+    match rules {
+        Some(r) if r.tenancy_on => Ok(()),
+        None if cfg!(any(test, feature = "testing")) => Ok(()),
+        _ => anyhow::bail!(
+            "tenancy is being turned on over a store whose tenancy rules run with tenancy off \
+             or not at all"
+        ),
+    }
+}
+
 impl AppState {
     /// Load keys, policies and storage as the config says.
     ///
@@ -981,6 +1004,7 @@ impl AppState {
         config: &Config,
         at_start: TenancyAtStart,
     ) -> anyhow::Result<Self> {
+        same_tenancy_predicate(self.store_rules.as_ref())?;
         let TenancyAtStart {
             tenancy,
             admin,

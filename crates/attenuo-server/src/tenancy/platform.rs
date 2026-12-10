@@ -81,6 +81,10 @@ pub(crate) struct PlatformChain {
     keys: std::sync::RwLock<Option<(attenuo_token::DetachedSigner, attenuo_audit::CheckpointKeys)>>,
     /// The store is enabled for tenancy (both enable records written).
     enabled: std::sync::atomic::AtomicBool,
+    /// The record of the digests in force the store's marker names: the last one made before
+    /// the store was enabled, the only one an `[issuer]` signature vouches for once it is
+    /// (D16 of the tenancy design). Set with `enabled`, from the immutable marker.
+    pre_enable_in_force: std::sync::OnceLock<Option<attenuo_audit::InForceMark>>,
 }
 
 impl PlatformChain {
@@ -94,10 +98,20 @@ impl PlatformChain {
     }
 
     /// The store is enabled for tenancy: from now on the platform's records go to the
-    /// platform chain.
-    pub(crate) fn mark_enabled(&self) {
+    /// platform chain. `state` is the store's state as the rules read it; its marker names the
+    /// last record of the digests in force made before the enable.
+    pub(crate) fn mark_enabled(&self, state: &TenancyState) {
+        let mark = state.progress().and_then(|p| p.marker.pre_enable_in_force);
+        let _ = self.pre_enable_in_force.set(mark);
         self.enabled
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The record of the digests in force the store's marker names, once the store is
+    /// enabled: the only one an `[issuer]` signature vouches for.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn pre_enable_in_force(&self) -> Option<attenuo_audit::InForceMark> {
+        self.pre_enable_in_force.get().copied().flatten()
     }
 
     /// Tests: as a node that runs the store's rules before the platform chain is ready (a
@@ -140,7 +154,7 @@ impl PlatformChain {
             self.installed(k);
         }
         if matches!(state, TenancyState::Enabled(_)) {
-            self.mark_enabled();
+            self.mark_enabled(state);
         }
     }
 }
@@ -542,7 +556,7 @@ pub(crate) fn finish_at_start(
     };
     complete(audit, &keys.issuer.key_id(), now, true, &rules.place)?;
     chain.installed(&keys);
-    chain.mark_enabled();
+    chain.mark_enabled(state);
     Ok(())
 }
 
@@ -553,17 +567,12 @@ pub(crate) fn finish_at_start(
 /// signer does not sign at the new term before the takeover's keys are in force). Nothing
 /// outside a state the test seams started.
 ///
-/// Answers whether the store was enabled for tenancy before this takeover (`false` for one it
-/// finished turning on, or with the rules not run): only then must the newest record of the
-/// digests in force be signed with the platform key (D16 of the tenancy design), since a
-/// record made before the store was enabled is signed with the `[issuer]` key.
-///
 /// # Errors
 ///
 /// Why the takeover may not go on, as text: the node steps down.
-pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<bool, String> {
+pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<(), String> {
     let Some(rules) = state.store_rules().cloned() else {
-        return Ok(false);
+        return Ok(());
     };
     state
         .blocking(move |s| {
@@ -637,13 +646,12 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     load().map_err(|e| format!("{e:#}"))
 }
 
-fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<bool> {
+fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<()> {
     let audit = Arc::clone(s.unscoped_audit());
     let state = check_store(&*audit, rules)?;
     if !rules.tenancy_on {
-        return Ok(false);
+        return Ok(());
     }
-    let was_enabled = matches!(state, TenancyState::Enabled(_));
     let tenancy = s
         .tenancy()
         .context("tenancy is on, but the server holds no tenancy")?;
@@ -680,8 +688,8 @@ fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resu
         complete(&audit, &keys.issuer.key_id(), s.now(), false, &rules.place)?;
     }
     // Both records are written: the platform's records go to the platform chain from now on.
-    s.platform_chain().mark_enabled();
-    Ok(was_enabled)
+    s.platform_chain().mark_enabled(&state);
+    Ok(())
 }
 
 /// Tests: a hook between the steps of the step that finishes turning tenancy on, per store.

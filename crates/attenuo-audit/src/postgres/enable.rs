@@ -28,8 +28,8 @@ use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
 use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
-    already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, TenancyFacts,
-    TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
+    already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
+    TenancyFacts, TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
     REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
 };
 use crate::error::AuditError;
@@ -229,6 +229,24 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
         .transpose()?
         .unwrap_or(0);
     marker.default_head = u64::try_from(head).unwrap_or(0);
+    // The newest record of the digests in force: the last one an `[issuer]` signature may
+    // vouch for once the store is enabled. No node leads while the command runs (it holds the
+    // lease row), so none is added before the step that finishes the enable.
+    marker.pre_enable_in_force = tx
+        .query_opt(
+            "SELECT epoch, seq FROM cluster_in_force ORDER BY epoch DESC, seq DESC LIMIT 1",
+            &[],
+        )?
+        .map(|r| -> Result<InForceMark, AuditError> {
+            let (epoch, seq): (i64, i64) = (get(&r, 0)?, get(&r, 1)?);
+            Ok(InForceMark {
+                epoch: u64::try_from(epoch)
+                    .map_err(|_| AuditError::Storage("cluster_in_force epoch < 0".into()))?,
+                seq: u64::try_from(seq)
+                    .map_err(|_| AuditError::Storage("cluster_in_force seq < 0".into()))?,
+            })
+        })
+        .transpose()?;
     let text = marker.to_text();
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES ('tenancy', $1)",

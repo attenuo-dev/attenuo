@@ -46,6 +46,14 @@ pub struct KeysReloadBody {
     pub allow_mismatch: bool,
 }
 
+/// Whether a keys reload by `who` sent with a drop flag (`drop_flag`) is applied only with its
+/// record (D4 of the tenancy design): for a tenant's caller, the default tenant's own
+/// operator among them (an operator token with `tenant = "default"`, or a console session
+/// whose role there decides the request). A platform caller keeps the break-glass rule.
+pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bool {
+    matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
+}
+
 /// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
 /// and `previous_key_paths` from the config file the server was started with (the paths as the
 /// file on disk gives them now), read those key files (or connect to Vault again, read the
@@ -94,8 +102,8 @@ pub async fn reload_keys(
     };
     // Only the default tenant's own operator (a credential scoped to `default`) is a tenant
     // caller; see `taken` below.
-    let flags_need_record = matches!(who.scope, crate::operators::AdminScope::Tenant(_))
-        && (opts.allow_drop_current || opts.allow_drop_audit_key);
+    let flags_need_record =
+        drop_flags_need_record(&who, opts.allow_drop_current || opts.allow_drop_audit_key);
     let path = state.config_path.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,

@@ -825,3 +825,21 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     );
     assert!(!trusted.contains(&keys.issuer.key_id()), "{trusted:?}");
 }
+
+/// The routes' scope gate and the platform records' chain key on one predicate: a state that
+/// turns tenancy on over store rules that run with tenancy off is refused at its build.
+#[test]
+fn tenancy_on_needs_the_store_rules_on_too() {
+    let rules = |tenancy_on| StoreRules {
+        tenancy_on,
+        place: String::new(),
+    };
+    assert!(crate::state::same_tenancy_predicate(Some(&rules(true))).is_ok());
+    let e = crate::state::same_tenancy_predicate(Some(&rules(false))).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("tenancy rules run with tenancy off"),
+        "{e:#}"
+    );
+    // The tests' older seam: no store rules at all.
+    assert!(crate::state::same_tenancy_predicate(None).is_ok());
+}

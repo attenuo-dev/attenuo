@@ -2929,7 +2929,8 @@ async fn a_promotion_on_an_enabled_store_is_the_platforms_and_signed_with_its_ke
 /// A takeover that changes one of the default tenant's sets says so in the default chain
 /// (D17 of the tenancy design), since its promotion record is the platform's: a standby whose
 /// default agents differ is refused, and once the operator accepts its files its takeover
-/// writes `cluster.takeover.default_sets` in the default chain. A takeover with no such change
+/// writes `cluster.takeover.default_sets` in the default chain. When its promotion then fails,
+/// a `deny` of the same tool naming the same promotion follows. A takeover with no such change
 /// writes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_that_changes_the_default_agents_says_so_in_the_default_chain() {
@@ -2975,11 +2976,228 @@ async fn a_takeover_that_changes_the_default_agents_says_so_in_the_default_chain
         .leadership
         .accept_cluster_digests(&refused.value())
         .unwrap();
+    // The promotion fails after the record of the change: a `deny` of the same tool, with the
+    // same arguments (the same promotion id), follows it in the default chain.
+    refuse(
+        &db,
+        "tenant_audit",
+        &format!(
+            "NEW.tenant = 'platform' AND NEW.tool = '{}'",
+            attenuo_audit::PROMOTE_TOOL
+        ),
+    );
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node served on a promotion not written"
+    );
+    let of = |decision: &str| {
+        format!(
+            "SELECT count(*) FROM audit WHERE tool = '{tool}' AND decision = '{decision}' \
+             AND reason = '{}'",
+            if decision == "allow" {
+                crate::routes::REASON_ADMIN_ACTION
+            } else {
+                crate::cluster_status::DEFAULT_SETS_NOT_PROMOTED
+            }
+        )
+    };
+    let denied = db.count(&of("deny"));
+    assert!(denied >= 1, "no follow-up deny");
+    assert_eq!(db.count(&of("allow")), denied, "each allow has its deny");
+    assert_eq!(
+        db.count(&format!(
+            "SELECT count(*) FROM audit d WHERE d.tool = '{tool}' AND d.decision = 'deny' \
+             AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.tool = d.tool AND \
+             a.decision = 'allow' AND a.arguments_digest = d.arguments_digest AND a.seq < d.seq)"
+        )),
+        0,
+        "a deny names a promotion no allow named"
+    );
+    unrefuse(&db, "tenant_audit");
     assert!(b.eventually_serving().await.is_some());
-    assert_eq!(db.count(&in_default), 1);
+    assert_eq!(db.count(&of("allow")), denied + 1);
+    assert_eq!(db.count(&of("deny")), denied);
     assert_eq!(db.count(&in_chains), 0);
     assert_eq!(
         promotions_in(&db, "platform", crate::routes::REASON_ADMIN_ACTION),
         2
     );
+}
+
+/// The first takeover after `enable-tenancy` finishes the enable step and is refused (the
+/// tenancy-off leader's guard and tenants differ). The record of the digests in force is still
+/// the old leader's, signed with the `[issuer]` key; the store's marker names it, so the next
+/// takeover, which runs on an enabled store, still checks it under that key and compares the
+/// digests for real: the operator's accept is not blind, no set of the default tenant is said
+/// to have changed, and the node's report verifies the record too. Decided per record: any
+/// other `[issuer]`-signed record stays refused (see
+/// `a_promotion_on_an_enabled_store_is_the_platforms_and_signed_with_its_key`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once() {
+    let Some(db) =
+        Db::new("the_record_made_before_the_enable_is_checked_under_the_issuer_key_once").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start_as("a", &url, true, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let before = newest_in_force(&db).await;
+    let issuer_kid = a.state().tenants().default_tenant().keys().issuer.key_id();
+    assert_eq!(before.kid, issuer_kid);
+    drop(a);
+    db.run_out();
+
+    // The command binds that record into the marker.
+    let b = db.start("b", &url).await.expect("b starts");
+    let marker = b
+        .state()
+        .unscoped_audit()
+        .tenancy_state()
+        .unwrap()
+        .progress()
+        .unwrap()
+        .marker
+        .pre_enable_in_force;
+    assert_eq!(
+        marker,
+        Some(attenuo_audit::InForceMark {
+            epoch: before.epoch,
+            seq: before.seq,
+        })
+    );
+    // The first takeover finishes the enable step, then is refused on the guard and tenants.
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "the tenancy-off sets were taken as in force"
+    );
+    assert_eq!(tenancy_of(&b), "enabled");
+    assert_eq!(promotions_in(&db, "platform", "cluster_digest_mismatch"), 1);
+    assert_eq!(
+        newest_in_force(&db).await,
+        before,
+        "nothing came into force"
+    );
+    // The node's report verifies the record on the enabled store.
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    let drift = report["drift"].as_array().unwrap().clone();
+    for set in crate::cluster_status::DEFAULT_SETS {
+        assert!(!drift.iter().any(|d| d == set), "{set} drifts: {report}");
+    }
+
+    // The operator accepts; the second takeover compares the digests for real.
+    let refused = b
+        .state()
+        .leadership
+        .refused_override()
+        .expect("a digest refusal leaves the value that accepts these files");
+    assert_eq!((refused.epoch, refused.seq), (before.epoch, before.seq));
+    b.state()
+        .leadership
+        .accept_cluster_digests(&refused.value())
+        .unwrap();
+    assert!(b.eventually_serving().await.is_some());
+    let tool = crate::cluster_status::DEFAULT_SETS_TOOL;
+    assert_eq!(
+        db.count(&format!("SELECT count(*) FROM audit WHERE tool = '{tool}'")),
+        0,
+        "no set of the default tenant changed"
+    );
+    assert_eq!(
+        promotions_in(&db, "platform", crate::routes::REASON_ADMIN_ACTION),
+        1
+    );
+    let platform_kid = b
+        .state()
+        .platform_chain()
+        .signer()
+        .expect("the platform key")
+        .kid();
+    assert_eq!(newest_in_force(&db).await.kid, platform_kid);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+}
+
+/// Every writer of the digests in force signs with the platform key on an enabled store (D16
+/// of the tenancy design), never the `[issuer]` key: a leader's reload (here the tenants
+/// reload, whose record is the platform's and lands on the platform chain), the record made
+/// again when a reload failed after its record, and the record made after a tenant's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_record_of_the_digests_in_force_is_signed_with_the_platform_key() {
+    let Some(db) =
+        Db::new("every_record_of_the_digests_in_force_is_signed_with_the_platform_key").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform_kid = a
+        .state()
+        .platform_chain()
+        .signer()
+        .expect("the platform key")
+        .kid();
+    assert_ne!(
+        platform_kid,
+        a.state().tenants().default_tenant().keys().issuer.key_id()
+    );
+    let mut last = newest_in_force(&db).await;
+    assert_eq!(last.kid, platform_kid, "the promotion");
+
+    // A leader's reload: its record on the platform chain, none in the default chain.
+    let tool = "admin.tenants.reload";
+    reload_tenants_on(&a).await.expect("reloaded");
+    assert_eq!(
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = 'platform' AND tool = '{tool}'"
+        )),
+        1
+    );
+    assert_eq!(
+        db.count(&format!("SELECT count(*) FROM audit WHERE tool = '{tool}'")),
+        0
+    );
+    let row = newest_in_force(&db).await;
+    assert!(
+        (row.epoch, row.seq) > (last.epoch, last.seq),
+        "a new record"
+    );
+    assert_eq!(row.kid, platform_kid, "a leader's reload");
+    last = row;
+
+    // A reload that failed after its record, and a tenant's change: each in the term served.
+    let (term, epoch) = a.state().leadership.serving().expect("a serves");
+    for again in [true, false] {
+        let state = Arc::clone(a.state());
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(move |s| {
+                        if again {
+                            crate::cluster_status::drop_in_force_write_for_tests(s, epoch);
+                        } else {
+                            crate::cluster_status::record_in_force_now(s);
+                        }
+                    })
+                    .await
+            },
+        )
+        .await;
+        let row = newest_in_force(&db).await;
+        assert!(
+            (row.epoch, row.seq) > (last.epoch, last.seq),
+            "again {again}"
+        );
+        assert_eq!(row.kid, platform_kid, "again {again}");
+        last = row;
+    }
 }
