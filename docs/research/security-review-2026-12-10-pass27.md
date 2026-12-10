@@ -220,6 +220,22 @@ The second reading's fixes (run against the moved-key test as it then stood, `a_
 | A store fault keeps the trust in force | `a_store_fault_while_a_chains_keys_are_given_leaves_it_its_signer_alone` |
 | The retained rule answers yes for every key (again, with the new tests) | `the_platform_chain_keeps_a_retired_key_it_used_under_its_ceiling`, `a_chain_pruned_past_a_retired_keys_rows_no_longer_trusts_it`, and the two of the first round |
 
+The third reading's fixes:
+
+| Mutation | Test that failed |
+|---|---|
+| A chain that lists a key another holds under a ceiling not refused (`chain_check_kids` without those keys) | `a_key_a_chain_used_goes_to_another_only_as_its_signer` |
+| The second round's rule put back: that refusal removed and the release run on the trust path | `a_key_a_chain_used_goes_to_another_only_as_its_signer` |
+| The release run on the trust path with the refusal kept | None: equivalent. The refusal comes first, so no key another chain holds under a ceiling reaches the release |
+| No release when a chain is given the key as its signer | `a_key_a_chain_used_goes_to_another_only_as_its_signer` |
+| A chain that lists the key keeps it when the holder is given its keys (`take_from_listers` drops nothing) | `a_key_a_chain_used_goes_to_another_only_as_its_signer` |
+| A stored ceiling takes a key that is another chain's signer | `a_key_a_chain_used_goes_to_another_only_as_its_signer` |
+| A stored ceiling takes a key under another chain's ceiling | `a_key_another_chain_holds_capped_or_the_stores_is_left_out` |
+| A stored ceiling takes the store's key | `a_key_another_chain_holds_capped_or_the_stores_is_left_out` |
+| A store fault at the signer step keeps the trust in force | `a_store_fault_while_a_chains_signer_is_set_leaves_it_its_signer_alone` |
+
+In the first run of this table, two rows also failed `a_chain_pruned_past_a_retired_keys_rows_no_longer_trusts_it`, which neither mutation reaches: its captured log was empty. The cause was in the tests' log capture, not the store. With one dispatcher registered, `tracing-core` judges a callsite first reached on another thread by that thread's default, which in the tests has none, and caches it as never wanted. Another test reaching the same `warn!` first while the capture ran dropped the event. The capture now keeps a second dispatcher registered; `a_capture_sees_an_event_whose_site_another_thread_reached_first` fails without that and passes with it. The two rows were run again and fail only the test named.
+
 ## Not covered
 
 - **The reviewer ran nothing, in either reading**: no build, no test, no query on Postgres, and it could not confirm the mutation runs. The fixes and the mutations were run here on a real Postgres 16 server.
