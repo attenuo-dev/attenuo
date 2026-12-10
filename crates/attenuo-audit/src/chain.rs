@@ -10,9 +10,26 @@
 //! - it starts from [`genesis_v2`] of the tenant's name, so a chain moved to another tenant
 //!   breaks at seq 1;
 //! - each of its records carries the tenant's name in its `tenant` field
-//!   ([`ChainRef::check_record`]), so a row copied from another chain names the wrong tenant;
+//!   ([`ChainRef::check_record_at`]), so a row copied from another chain names the wrong
+//!   tenant;
 //! - its checkpoints and anchors sign a version 2 payload that names the tenant
 //!   (`crate::checkpoint`), so a signature over one chain does not verify for another.
+//!
+//! **Imported chains** (ADR-0039 section 6, point 15; schema 19). A tenant's chain may instead
+//! be the chain of a single-tenant store, moved in as it was stored: it keeps that store's
+//! genesis ([`GENESIS_HASH`]), its records name no tenant and its checkpoints and anchors are
+//! version 1, up to the import point. Its `chain_meta` row ([`ChainMeta`]) says so:
+//! `genesis_version` 1, `base_seq` (the last seq the source had pruned, 0 if none: the first
+//! row is `base_seq + 1`) and `v2_from_seq` (the first seq the tenant writes itself). From
+//! `v2_from_seq` on the chain is bound to its tenant as above, and the first version 2
+//! checkpoint names a head hash that covers the whole imported section. Below it, nothing in
+//! the rows names the tenant: a version 1 checkpoint signs a seq and a hash, and verifies for
+//! any chain that holds that row, the source's own included. The source's signatures say
+//! that the section is what the source held (the import takes it only when its head carries
+//! one under the keys given); that it is this tenant's is said by the `chain_meta` row and by
+//! the tenant's first version 2 checkpoint, which the store signs over it. On Postgres only
+//! the schema owner writes either the row or the section; on SQLite anyone who can write the
+//! file can, as with every other row.
 //!
 //! A store picks one of two fixed sets of tables from a [`ChainRef`]. No table name is ever
 //! built from a tenant's name or any other input.
@@ -26,9 +43,100 @@ use crate::log::GENESIS_HASH;
 pub const GENESIS_V2: &str = "attenuo-genesis-v2";
 
 /// The `genesis_version` of a chain that starts from [`genesis_v2`], as `chain_meta` stores
-/// it. The only version a store writes or reads in this release: a chain imported with an
-/// older genesis (ADR-0039 section 6, point 15) is a later release's.
+/// it: every chain a store starts for a tenant.
 pub const CHAIN_GENESIS_VERSION: i64 = 2;
+
+/// The `genesis_version` of an imported chain ([`ChainMeta`]): it starts from
+/// [`GENESIS_HASH`], as the chain of a single-tenant store does.
+pub const IMPORTED_GENESIS_VERSION: i64 = 1;
+
+/// The highest imported head: an imported chain's `v2_from_seq` is at most one past it, so a
+/// tenant whose chain is imported keeps more than 2^62 seqs of its own (a seq is stored as a
+/// signed 64-bit integer). The tables hold `chain_meta` to the same bound.
+pub const IMPORTED_HEAD_MAX: u64 = 1 << 48;
+
+/// What the `chain_meta` row of a tenant's chain says about the chain's form (schema 19): a
+/// chain the store started for the tenant ([`ChainMeta::NATIVE`]), or one imported from a
+/// single-tenant store ([`ChainMeta::imported`]). Its fields are read through its methods and
+/// set only by [`ChainMeta::from_row`], so a value is always one of the two forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChainMeta {
+    genesis_version: i64,
+    base_seq: u64,
+    v2_from_seq: u64,
+}
+
+impl ChainMeta {
+    /// A chain the store started for its tenant: version 2 from seq 1, no base.
+    pub const NATIVE: ChainMeta = ChainMeta {
+        genesis_version: CHAIN_GENESIS_VERSION,
+        base_seq: 0,
+        v2_from_seq: 1,
+    };
+
+    /// An imported chain whose first row is `base_seq + 1` and whose first record of its own
+    /// tenant is `v2_from_seq`.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text, as for [`ChainMeta::from_row`].
+    pub fn imported(base_seq: u64, v2_from_seq: u64) -> Result<Self, String> {
+        Self::from_row(IMPORTED_GENESIS_VERSION, base_seq, v2_from_seq)
+    }
+
+    /// The row as a store reads it, checked as the tables check it: version 2 from seq 1 with
+    /// no base, or version 1 with at least one imported row (`v2_from_seq` past
+    /// `base_seq + 1`) and an imported head of at most [`IMPORTED_HEAD_MAX`].
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text.
+    pub fn from_row(genesis_version: i64, base_seq: u64, v2_from_seq: u64) -> Result<Self, String> {
+        let meta = Self {
+            genesis_version,
+            base_seq,
+            v2_from_seq,
+        };
+        let imported_head = v2_from_seq.checked_sub(1);
+        match genesis_version {
+            CHAIN_GENESIS_VERSION if base_seq == 0 && v2_from_seq == 1 => Ok(meta),
+            IMPORTED_GENESIS_VERSION
+                if imported_head.is_some_and(|h| h > base_seq && h <= IMPORTED_HEAD_MAX) =>
+            {
+                Ok(meta)
+            }
+            _ => Err(format!(
+                "chain_meta genesis_version {genesis_version}, base_seq {base_seq}, v2_from_seq \
+                 {v2_from_seq} is not a form of chain this build reads"
+            )),
+        }
+    }
+
+    /// 2 for a chain started here, from [`genesis_v2`]; 1 for an imported chain, from
+    /// [`GENESIS_HASH`].
+    pub fn genesis_version(&self) -> i64 {
+        self.genesis_version
+    }
+
+    /// The last seq of the chain that was pruned before it was imported (the `through_seq` of
+    /// its newest anchor), 0 when none was: the chain's first row is `base_seq + 1`. Always 0
+    /// for a chain started here.
+    pub fn base_seq(&self) -> u64 {
+        self.base_seq
+    }
+
+    /// The first seq whose record names the tenant and whose checkpoints and anchors are
+    /// version 2. Always 1 for a chain started here; one past the imported head for an
+    /// imported chain, so never below 2.
+    pub fn v2_from_seq(&self) -> u64 {
+        self.v2_from_seq
+    }
+
+    /// Whether this is an imported chain.
+    pub fn is_imported(&self) -> bool {
+        self.genesis_version == IMPORTED_GENESIS_VERSION
+    }
+}
 
 /// The `prev_hash` of the first entry of the chain of `tenant` (a tenant other than the
 /// default): SHA-256, hex, of the RFC 8785 canonical JSON array
@@ -44,60 +152,134 @@ pub fn genesis_v2(tenant: &str) -> String {
     sha256_bytes(&buf)
 }
 
-/// One audit chain of a store: the default tenant's, or another tenant's.
+/// One audit chain of a store: the default tenant's, or another tenant's, with the form
+/// its `chain_meta` row gives it ([`ChainMeta`]).
+///
+/// [`ChainRef::of`] is a tenant's chain as the store starts it. A store that reads or
+/// verifies a tenant's chain names it with its stored form ([`ChainRef::with_meta`]), so the
+/// imported section of an imported chain is held to version 1 and the rest to version 2. A
+/// chain named without its form is held to version 2 throughout: an imported section read
+/// that way fails its checks, never passes them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ChainRef(Option<TenantId>);
+pub struct ChainRef {
+    tenant: Option<TenantId>,
+    meta: ChainMeta,
+}
 
 impl ChainRef {
     /// The default tenant's chain: the chain of a store without tenants.
     pub fn default_chain() -> Self {
-        Self(None)
+        Self {
+            tenant: None,
+            meta: ChainMeta::NATIVE,
+        }
     }
 
-    /// The chain of `tenant`: the default chain for the default tenant.
+    /// The chain of `tenant`, as the store starts it ([`ChainMeta::NATIVE`]): the default
+    /// chain for the default tenant.
     pub fn of(tenant: &TenantId) -> Self {
-        if tenant.is_default() {
-            Self(None)
-        } else {
-            Self(Some(tenant.clone()))
+        Self {
+            tenant: (!tenant.is_default()).then(|| tenant.clone()),
+            meta: ChainMeta::NATIVE,
         }
+    }
+
+    /// The chain of `tenant` in the form its `chain_meta` row gives it.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text, for the default tenant with a form other than
+    /// [`ChainMeta::NATIVE`] (the default chain has no `chain_meta` row), and for the platform
+    /// chain in the imported form: only a tenant's chain is imported.
+    pub fn with_meta(tenant: &TenantId, meta: ChainMeta) -> Result<Self, String> {
+        if tenant.is_default() && meta != ChainMeta::NATIVE {
+            return Err("the default chain is never an imported chain".into());
+        }
+        // By its name: the platform tenant itself is made only with tenancy turned on.
+        if tenant.as_str() == attenuo_core::tenant::PLATFORM && meta != ChainMeta::NATIVE {
+            return Err("the platform chain is never an imported chain".into());
+        }
+        Ok(Self {
+            tenant: (!tenant.is_default()).then(|| tenant.clone()),
+            meta,
+        })
     }
 
     /// The tenant of a tenant's chain; `None` for the default chain.
     pub fn tenant(&self) -> Option<&TenantId> {
-        self.0.as_ref()
+        self.tenant.as_ref()
+    }
+
+    /// The chain's form: [`ChainMeta::NATIVE`] for the default chain and for a tenant's chain
+    /// named without one.
+    pub fn meta(&self) -> ChainMeta {
+        self.meta
+    }
+
+    /// The tenant a record, checkpoint or anchor at `seq` of this chain names: none for the
+    /// default chain and for the imported section of an imported chain (below its
+    /// `v2_from_seq`), the chain's tenant otherwise.
+    pub fn tenant_at(&self, seq: u64) -> Option<&TenantId> {
+        let tenant = self.tenant.as_ref()?;
+        if self.meta.is_imported() && seq < self.meta.v2_from_seq {
+            return None;
+        }
+        Some(tenant)
     }
 
     /// Whether this is the default chain.
     pub fn is_default(&self) -> bool {
-        self.0.is_none()
+        self.tenant.is_none()
     }
 
     /// The `prev_hash` of the chain's first entry, and the head hash of the chain while it is
-    /// empty: [`GENESIS_HASH`] for the default chain, [`genesis_v2`] for a tenant's.
+    /// empty: [`GENESIS_HASH`] for the default chain and for an imported chain, [`genesis_v2`]
+    /// for a chain the store started for a tenant. An imported chain whose source was pruned
+    /// starts at its newest anchor instead.
     pub fn genesis_hash(&self) -> String {
-        match &self.0 {
-            None => GENESIS_HASH.to_string(),
-            Some(t) => genesis_v2(t.as_str()),
+        match &self.tenant {
+            Some(t) if !self.meta.is_imported() => genesis_v2(t.as_str()),
+            _ => GENESIS_HASH.to_string(),
         }
     }
 
     /// The name for messages: `the default chain` or ``the chain of tenant `<name>` ``.
     pub fn describe(&self) -> String {
-        match &self.0 {
+        match &self.tenant {
             None => "the default chain".to_string(),
             Some(t) => format!("the chain of tenant `{t}`"),
         }
     }
 
-    /// `Ok` when `record` may be in this chain: in a tenant's chain its `tenant` field is the
-    /// tenant's name; in the default chain it has none.
+    /// `Ok` when `record` may be in this chain at `seq`: its `tenant` field is
+    /// [`ChainRef::tenant_at`] that seq (the tenant's name in a tenant's chain, none in the
+    /// default chain and in an imported section).
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text.
+    pub fn check_record_at(&self, seq: u64, record: &DecisionRecord) -> Result<(), String> {
+        match (self.tenant.as_ref(), self.tenant_at(seq)) {
+            (Some(t), None) => match record.tenant.as_deref() {
+                None => Ok(()),
+                Some(r) => Err(format!(
+                    "the record at seq {seq} names tenant `{r}`, but the imported section of \
+                     the chain of tenant `{t}` names none"
+                )),
+            },
+            _ => self.check_record(record),
+        }
+    }
+
+    /// `Ok` when `record` may be written to this chain now: in a tenant's chain its `tenant`
+    /// field is the tenant's name (every record the store writes is past an imported
+    /// section); in the default chain it has none.
     ///
     /// # Errors
     ///
     /// What is wrong, as text.
     pub fn check_record(&self, record: &DecisionRecord) -> Result<(), String> {
-        match (&self.0, record.tenant.as_deref()) {
+        match (&self.tenant, record.tenant.as_deref()) {
             (None, None) => Ok(()),
             (Some(t), Some(r)) if t.as_str() == r => Ok(()),
             (None, Some(r)) => Err(format!(
@@ -120,7 +302,7 @@ impl ChainRef {
     /// When `record` already names another tenant than this chain's, or names one for the
     /// default chain: the caller made it for another chain.
     pub fn stamp(&self, mut record: DecisionRecord) -> Result<DecisionRecord, String> {
-        match (&self.0, record.tenant.as_deref()) {
+        match (&self.tenant, record.tenant.as_deref()) {
             (None, None) => Ok(record),
             (Some(t), None) => {
                 record.tenant = Some(t.as_str().to_string());
@@ -211,6 +393,95 @@ mod tests {
         assert!(default.stamp(r.clone()).is_err());
         assert!(ChainRef::of(&tenant("beta")).stamp(r.clone()).is_err());
         assert!(ChainRef::of(&tenant("beta")).check_record(&r).is_err());
+    }
+
+    /// The forms `chain_meta` holds, as the tables check them: native is version 2 from seq 1
+    /// with no base; imported is version 1 with its first own seq past its base.
+    #[test]
+    fn a_chain_meta_row_is_one_of_two_forms() {
+        assert_eq!(ChainMeta::from_row(2, 0, 1), Ok(ChainMeta::NATIVE));
+        assert!(!ChainMeta::NATIVE.is_imported());
+        let imported = ChainMeta::imported(4, 8).unwrap();
+        assert!(imported.is_imported());
+        assert_eq!(ChainMeta::from_row(1, 4, 8), Ok(imported));
+        assert!(ChainMeta::from_row(1, 0, 2).is_ok());
+        assert!(ChainMeta::from_row(1, 0, IMPORTED_HEAD_MAX + 1).is_ok());
+        assert_eq!(
+            (
+                imported.genesis_version(),
+                imported.base_seq(),
+                imported.v2_from_seq()
+            ),
+            (IMPORTED_GENESIS_VERSION, 4, 8)
+        );
+        for (version, base, v2_from) in [
+            (2, 0, 2),
+            (2, 1, 2),
+            (1, 4, 4),
+            (1, 4, 5),
+            (1, 5, 4),
+            // The empty imported form: no imported row.
+            (1, 0, 1),
+            (1, 0, 0),
+            // Past the bound of an imported head.
+            (1, 0, IMPORTED_HEAD_MAX + 2),
+            (1, 0, 1 << 62),
+            (1, 0, u64::MAX),
+            (3, 0, 1),
+            (0, 0, 1),
+        ] {
+            assert!(
+                ChainMeta::from_row(version, base, v2_from).is_err(),
+                "{version} {base} {v2_from}"
+            );
+        }
+        // The default chain is never imported.
+        assert!(ChainRef::with_meta(&TenantId::default_tenant(), imported).is_err());
+        assert!(ChainRef::with_meta(&TenantId::default_tenant(), ChainMeta::NATIVE).is_ok());
+        // Nor is the platform chain.
+        assert!(ChainRef::with_meta(&TenantId::platform(), imported).is_err());
+        assert!(ChainRef::with_meta(&TenantId::platform(), ChainMeta::NATIVE).is_ok());
+        assert!(ChainRef::with_meta(&tenant("acme"), imported).is_ok());
+    }
+
+    /// No value of the form can make the imported section empty, so one before
+    /// `v2_from_seq` never wraps.
+    #[test]
+    fn every_chain_meta_has_a_first_seq_of_its_own_past_zero() {
+        for (version, base, v2_from) in [(1, 0, 0), (1, 0, 1), (2, 0, 0), (1, 3, 3), (1, 3, 4)] {
+            assert!(ChainMeta::from_row(version, base, v2_from).is_err());
+        }
+        let m = ChainMeta::imported(0, 2).unwrap();
+        assert_eq!(crate::chains::signed_floor(m), 1);
+        assert_eq!(crate::chains::signed_floor(ChainMeta::NATIVE), 0);
+    }
+
+    /// An imported chain's records and signatures below `v2_from_seq` are the default chain's
+    /// form (no tenant, version 1); at and past it they are the tenant's.
+    #[test]
+    fn an_imported_chain_names_its_tenant_from_v2_from_seq() {
+        let t = tenant("acme");
+        let chain = ChainRef::with_meta(&t, ChainMeta::imported(4, 8).unwrap()).unwrap();
+        assert_eq!(chain.tenant(), Some(&t));
+        assert_eq!(chain.tenant_at(7), None);
+        assert_eq!(chain.tenant_at(8), Some(&t));
+        assert_eq!(ChainRef::of(&t).tenant_at(1), Some(&t));
+        let plain = test_record(0);
+        let named = ChainRef::of(&t).stamp(test_record(1)).unwrap();
+        assert!(chain.check_record_at(7, &plain).is_ok());
+        assert!(chain.check_record_at(7, &named).is_err());
+        assert!(chain.check_record_at(8, &named).is_ok());
+        assert!(chain.check_record_at(8, &plain).is_err());
+        let other = ChainRef::of(&tenant("beta")).stamp(test_record(2)).unwrap();
+        assert!(chain.check_record_at(8, &other).is_err());
+        use crate::checkpoint::version_problem;
+        assert_eq!(version_problem(&chain, 7, None), None);
+        assert!(version_problem(&chain, 7, Some("acme")).is_some());
+        assert_eq!(version_problem(&chain, 8, Some("acme")), None);
+        assert!(version_problem(&chain, 8, None).is_some());
+        assert!(version_problem(&chain, 8, Some("beta")).is_some());
+        assert!(version_problem(&ChainRef::default_chain(), 3, Some("acme")).is_some());
+        assert_eq!(version_problem(&ChainRef::default_chain(), 3, None), None);
     }
 
     /// A run of `n` entries of `chain`, each record stamped with its tenant.

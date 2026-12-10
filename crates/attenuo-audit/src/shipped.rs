@@ -256,6 +256,30 @@ fn line_values(line: &str) -> Result<Vec<Value>, serde_json::Error> {
         .collect()
 }
 
+/// Why [`cross_check`] and [`cross_check_anchors`] refuse a checkpoint or anchor that names a
+/// tenant: they check the default chain only.
+const TENANT_REFUSED: &str = "the cross-check takes the default chain only; a tenant's \
+     chain is checked with its chain form and with the keys of its imported section marked as \
+     the source's";
+
+/// A mismatch at line 0 when the checkpoints or the header anchor of `export` name a tenant:
+/// the export is of a tenant's chain, which [`cross_check`] and [`cross_check_anchors`] do not
+/// check.
+fn export_of_a_tenant(export: &Export) -> Option<ShippedMismatch> {
+    let anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
+    export
+        .checkpoints
+        .iter()
+        .map(|c| (c.seq, c.tenant.as_deref()))
+        .chain(anchor.map(|a| (a.through_seq, a.tenant.as_deref())))
+        .find_map(|(seq, t)| t.map(|t| (seq, t)))
+        .map(|(seq, t)| ShippedMismatch {
+            seq,
+            line: 0,
+            reason: format!("the export names tenant `{t}`: {TENANT_REFUSED}"),
+        })
+}
+
 /// A shipped checkpoint the export disagrees with, or one that is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShippedMismatch {
@@ -306,6 +330,11 @@ pub struct CrossCheckReport {
 /// that seq twice, which it never does on its own), as is an envelope whose `kid`,
 /// `signature` or `checkpoint_sha256` disagree with its checkpoint. This does not replace
 /// [`verify_export_with`](crate::verify_export_with): run both.
+///
+/// The check is for the default chain only: a shipped checkpoint that
+/// names a tenant, and an export whose checkpoints or header anchor name one, are reported
+/// and not checked. `keys` carry no chain form, so they cannot tell a tenant's own section
+/// from a section imported from a source store, whose keys vouch for that section only.
 pub fn cross_check(
     export: &Export,
     shipped: &[ShippedLine],
@@ -323,6 +352,9 @@ pub fn cross_check(
     let mut mismatches = Vec::new();
     let (mut in_range, mut matched, mut beyond, mut below) = (0u64, 0u64, 0u64, 0u64);
     let anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
+    if let Some(m) = export_of_a_tenant(export) {
+        mismatches.push(m);
+    }
     for s in shipped {
         let cp = &s.checkpoint;
         let mut fail = |reason: String| {
@@ -332,6 +364,12 @@ pub fn cross_check(
                 reason,
             })
         };
+        if let Some(t) = &cp.tenant {
+            fail(format!(
+                "the shipped checkpoint names tenant `{t}`: {TENANT_REFUSED}"
+            ));
+            continue;
+        }
         if let Some(why) = &s.inconsistency {
             fail(format!("shipped envelope is inconsistent: {why}"));
             continue;
@@ -518,6 +556,9 @@ pub struct AnchorCheckReport {
 /// An export whose header carries an anchor needs that anchor in the shipped file: none, or
 /// another one for the same boundary, is a mismatch. With no anchor line in the shipped file
 /// at all and no anchor in the header, the report is empty and `ok`.
+///
+/// For the default chain only, as [`cross_check`]: a shipped anchor that names a tenant, and
+/// an export of a tenant's chain, are reported and not checked.
 pub fn cross_check_anchors(
     export: &Export,
     shipped: &[(usize, ShippedAnchor)],
@@ -530,6 +571,9 @@ pub fn cross_check_anchors(
     let (mut checked, mut matched, mut beyond) = (0u64, 0u64, 0u64);
     let mut first_by_through: BTreeMap<u64, (usize, &Anchor)> = BTreeMap::new();
     let mut header_seen = false;
+    if let Some(m) = export_of_a_tenant(export) {
+        mismatches.push(m);
+    }
     for (line, s) in shipped {
         let a = &s.anchor;
         let mut fail = |reason: String| {
@@ -539,6 +583,12 @@ pub fn cross_check_anchors(
                 reason,
             })
         };
+        if let Some(t) = &a.tenant {
+            fail(format!(
+                "the shipped anchor names tenant `{t}`: {TENANT_REFUSED}"
+            ));
+            continue;
+        }
         let canonical = attenuo_core::jcs::to_vec(a).expect("anchors have a canonical form");
         if s.format != SHIPPED_ANCHOR_FORMAT {
             fail(format!(

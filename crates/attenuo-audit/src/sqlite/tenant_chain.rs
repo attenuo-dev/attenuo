@@ -1,6 +1,7 @@
 //! The chains of the tenants other than the default on SQLite (ADR-0039 section 6; plan PR 5,
-//! part 5a): schema 14's tables and guards, the chain engine's transaction over them, and
-//! [`AuditChainsIn`] for [`SqliteAudit`].
+//! part 5a): the tables of schema 14 and their guards as schemas 15, 18 and 19 left them
+//! (prunes, the record format gate, imported chains), the chain engine's transaction over
+//! them, and [`AuditChainsIn`] for [`SqliteAudit`].
 //!
 //! **Two fixed table sets.** The default chain is `audit`, `checkpoints` and `audit_anchors`,
 //! read and written as before (`log.rs`). Every other tenant's chain is the rows of its tenant
@@ -18,11 +19,13 @@
 //! automatic checkpoints yet, so at the bound its appends are refused until a checkpoint of its
 //! head is asked for), and any append while the single-writer latch is on (part 5b).
 //!
-//! **The guards** ([`TENANT_CHAIN_SCHEMA`]) are what SQLite can hold of the Postgres triggers:
-//! a row of a tenant's chain is the next seq of that tenant, links to the row before it (or to
-//! the genesis `chain_meta` names at seq 1) and names the tenant in its record; a checkpoint
-//! names a row of its tenant, or the genesis at seq 0 of an empty chain; nothing is updated or
-//! deleted, and no anchor is written. SQLite cannot hash, so the entry hash itself is the
+//! **The guards** ([`TENANT_CHAIN_SCHEMA`], made again for both forms of a chain by
+//! [`IMPORTED_CHAIN_SCHEMA`]) are what SQLite can hold of the Postgres triggers: a row of a
+//! tenant's chain is the next seq of that tenant, links to the row before it (or, as its
+//! first row, to the genesis `chain_meta` names or to the boundary of the imported anchor at
+//! `base_seq`) and names the tenant in its record (no tenant in an imported section); a
+//! checkpoint names a row of its tenant, or the genesis at seq 0 of an empty chain; nothing is
+//! updated or deleted, and an anchor is a prune's or an imported one. SQLite cannot hash, so the entry hash itself is the
 //! verify's to check, and `chain_meta` stores the genesis hash the store computed. As on the
 //! default chain, these stop a bug in this crate, not someone who can write the file: such a
 //! person can drop the triggers. A verify against the signed checkpoints is what catches that.
@@ -35,12 +38,15 @@ use time::OffsetDateTime;
 
 use super::log::{entry_from_row, query_entries, SqliteAudit, SqliteTx, ENTRY_COLUMNS};
 use super::{fmt_time, seq_to_i64, usize_to_i64};
-use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
+use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{self, ChainTx, CheckpointTx};
-use crate::chains::{issuance_of, own_entries, stamped, tenant_chain, AuditChainsIn};
+use crate::chains::{
+    check_import, issuance_of, own_entries, refuse_imported_head, signed_floor, stamped,
+    tenant_chain, AuditChainsIn, ChainImport,
+};
 use crate::checkpoint::{version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
-use crate::log::{verify_entries_in, AuditEntry, VerifyReport};
+use crate::log::{verify_entries_in, AuditEntry, VerifyReport, GENESIS_HASH};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order};
@@ -236,6 +242,196 @@ END;
 CREATE INDEX tenant_audit_chain_id_idx ON tenant_audit (tenant, chain_id, seq);
 "#;
 
+/// Migration 19: imported chains (ADR-0039 section 6, point 15; the tenancy design, section
+/// 4.1). `chain_meta` is made again with a `base_seq` column and looser checks, its rows copied
+/// as they are (`base_seq` 0), and the guards that name it are made again for both forms of a
+/// chain:
+///
+/// - a chain started here: version 2, from seq 1, no base, its genesis computed by the store;
+/// - an imported chain: version 1, `v2_from_seq` past `base_seq`, its genesis
+///   [`GENESIS_HASH`].
+///
+/// The guards of a tenant's chain then hold:
+///
+/// - a row is the next seq of its tenant, from `base_seq + 1`, and links to the row before it;
+///   the first row links to the genesis when `base_seq` is 0, else to the boundary hash of the
+///   chain's anchor at `base_seq`;
+/// - a row at or past `v2_from_seq` names its tenant in its record; a row below it names none;
+/// - a checkpoint names the hash of the row at its seq; at seq 0 of an empty chain, or at
+///   `base_seq` of an imported chain, the genesis or the boundary anchor's hash; one below
+///   `v2_from_seq` (version 1) is refused once the chain has a row at or past it;
+/// - an anchor at or past `v2_from_seq` is a prune's, checked as migration 15 checks it; one
+///   below it is an imported anchor: of a version 1 chain, at or below `base_seq`, stored
+///   `done`, past the newest anchor and naming it as the previous one, with its prune record
+///   past its boundary, and only while the chain has no row yet.
+///
+/// The row checks hold an imported chain to at least one imported row and an imported head of
+/// at most [`IMPORTED_HEAD_MAX`](crate::chain::IMPORTED_HEAD_MAX), and keep the platform chain
+/// to the native form. The tenant's first row of its own needs a checkpoint of the imported
+/// head (SQLite cannot check its signature: a verify does).
+///
+/// A checkpoint at a seq that has one already is ignored when it names the same hash, and
+/// otherwise checked, and refused, as any other: the two triggers of `tenant_checkpoints` each
+/// say whether they run, so the outcome does not depend on the order SQLite fires them in.
+///
+/// SQLite has no roles: what keeps an imported section to the import is that it is written
+/// before any row of the chain's own tenant, and that `chain_meta` is written once. The table
+/// is `WITHOUT ROWID`, as before, so the insert guards cover every `REPLACE`.
+pub(super) const IMPORTED_CHAIN_SCHEMA: &str = r#"
+DROP TRIGGER tenant_audit_chain;
+DROP TRIGGER tenant_checkpoints_insert;
+DROP TRIGGER tenant_audit_anchors_insert;
+DROP TRIGGER chain_meta_no_change;
+DROP TRIGGER chain_meta_no_delete;
+DROP TRIGGER chain_meta_once;
+DROP TRIGGER tenant_checkpoints_once;
+
+CREATE TABLE chain_meta_v19 (
+    tenant          TEXT    NOT NULL PRIMARY KEY
+                    CHECK (typeof(tenant) = 'text' AND length(tenant) BETWEEN 1 AND 40
+                           AND tenant <> 'default' AND tenant NOT GLOB '*[^a-z0-9-]*'),
+    genesis_version INTEGER NOT NULL CHECK (genesis_version IN (1, 2)),
+    v2_from_seq     INTEGER NOT NULL CHECK (typeof(v2_from_seq) = 'integer' AND v2_from_seq >= 1),
+    genesis_hash    TEXT    NOT NULL CHECK (length(genesis_hash) = 64),
+    base_seq        INTEGER NOT NULL DEFAULT 0
+                    CHECK (typeof(base_seq) = 'integer' AND base_seq >= 0),
+    CHECK ((genesis_version = 2 AND v2_from_seq = 1 AND base_seq = 0)
+           OR (genesis_version = 1 AND v2_from_seq > base_seq + 1
+               AND v2_from_seq <= 281474976710657)),
+    CHECK (genesis_version = 2
+           OR genesis_hash = hex(zeroblob(32))),
+    CHECK (genesis_version = 2 OR tenant <> 'platform')
+) WITHOUT ROWID;
+INSERT INTO chain_meta_v19 (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq)
+    SELECT tenant, genesis_version, v2_from_seq, genesis_hash, 0 FROM chain_meta;
+DROP TABLE chain_meta;
+ALTER TABLE chain_meta_v19 RENAME TO chain_meta;
+
+CREATE TRIGGER chain_meta_no_change BEFORE UPDATE ON chain_meta BEGIN
+    SELECT RAISE(ABORT, 'attenuo: chain_meta rows are never changed');
+END;
+CREATE TRIGGER chain_meta_no_delete BEFORE DELETE ON chain_meta BEGIN
+    SELECT RAISE(ABORT, 'attenuo: chain_meta rows are never deleted');
+END;
+CREATE TRIGGER chain_meta_once BEFORE INSERT ON chain_meta
+WHEN EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant''s chain_meta row is written once and never replaced')
+        WHERE NOT EXISTS (SELECT 1 FROM chain_meta m
+                          WHERE m.tenant = NEW.tenant
+                            AND m.genesis_version IS NEW.genesis_version
+                            AND m.v2_from_seq IS NEW.v2_from_seq
+                            AND m.genesis_hash IS NEW.genesis_hash
+                            AND m.base_seq IS NEW.base_seq);
+    SELECT RAISE(IGNORE);
+END;
+
+CREATE TRIGGER tenant_audit_chain BEFORE INSERT ON tenant_audit BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant chain row needs its chain_meta row')
+        WHERE NOT EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a tenant chain row is not the next seq of its tenant')
+        WHERE NEW.seq IS NOT (SELECT COALESCE((SELECT MAX(a.seq) FROM tenant_audit a
+                                               WHERE a.tenant = NEW.tenant), m.base_seq) + 1
+                              FROM chain_meta m WHERE m.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a tenant chain row does not link to the row before it')
+        WHERE NEW.prev_hash IS NOT (SELECT CASE
+            WHEN NEW.seq = m.base_seq + 1 AND m.base_seq = 0 THEN m.genesis_hash
+            WHEN NEW.seq = m.base_seq + 1
+            THEN (SELECT n.through_hash FROM tenant_audit_anchors n
+                  WHERE n.tenant = NEW.tenant AND n.through_seq = m.base_seq)
+            ELSE (SELECT a.entry_hash FROM tenant_audit a
+                  WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq - 1) END
+            FROM chain_meta m WHERE m.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a tenant chain row names another tenant in its record')
+        WHERE NOT json_valid(NEW.record_json)
+           OR (NEW.seq >= (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+               AND json_extract(NEW.record_json, '$.tenant') IS NOT NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a row of an imported section names a tenant in its record')
+        WHERE NEW.seq < (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND json_type(NEW.record_json, '$.tenant') IS NOT NULL;
+    SELECT RAISE(ABORT, 'attenuo: the first row of the tenant after an imported section needs the checkpoint of its head')
+        WHERE EXISTS (SELECT 1 FROM chain_meta m
+                      WHERE m.tenant = NEW.tenant AND m.genesis_version = 1
+                        AND NEW.seq = m.v2_from_seq
+                        AND NOT EXISTS (SELECT 1 FROM tenant_checkpoints c
+                                        WHERE c.tenant = NEW.tenant
+                                          AND c.seq = m.v2_from_seq - 1));
+END;
+
+CREATE TRIGGER tenant_checkpoints_once BEFORE INSERT ON tenant_checkpoints
+WHEN EXISTS (SELECT 1 FROM tenant_checkpoints c
+             WHERE c.tenant = NEW.tenant AND c.seq = NEW.seq AND c.head_hash IS NEW.head_hash)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+
+CREATE TRIGGER tenant_checkpoints_insert BEFORE INSERT ON tenant_checkpoints
+WHEN NOT EXISTS (SELECT 1 FROM tenant_checkpoints c
+                 WHERE c.tenant = NEW.tenant AND c.seq = NEW.seq AND c.head_hash IS NEW.head_hash)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant checkpoint names another hash than the row there')
+        WHERE NEW.head_hash IS NOT (SELECT CASE
+            WHEN NEW.seq = 0 AND m.base_seq = 0
+                 AND NOT EXISTS (SELECT 1 FROM tenant_audit a WHERE a.tenant = NEW.tenant)
+            THEN m.genesis_hash
+            WHEN m.genesis_version = 1 AND NEW.seq = m.base_seq AND m.base_seq = 0
+            THEN m.genesis_hash
+            WHEN m.genesis_version = 1 AND NEW.seq = m.base_seq
+            THEN (SELECT n.through_hash FROM tenant_audit_anchors n
+                  WHERE n.tenant = NEW.tenant AND n.through_seq = m.base_seq)
+            ELSE (SELECT a.entry_hash FROM tenant_audit a
+                  WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq) END
+            FROM chain_meta m WHERE m.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a checkpoint below v2_from_seq is written before the chain''s own rows')
+        WHERE EXISTS (SELECT 1 FROM chain_meta m, tenant_audit a
+                      WHERE m.tenant = NEW.tenant AND a.tenant = NEW.tenant
+                        AND NEW.seq < m.v2_from_seq AND a.seq >= m.v2_from_seq);
+END;
+
+CREATE TRIGGER tenant_audit_anchors_insert BEFORE INSERT ON tenant_audit_anchors BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant anchor needs its chain_meta row')
+        WHERE NOT EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: an anchor below v2_from_seq is an imported one: of a version 1 chain, at or below its base_seq, before any row')
+        WHERE EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = NEW.tenant
+                        AND NEW.through_seq < m.v2_from_seq
+                        AND (m.genesis_version IS NOT 1 OR NEW.through_seq > m.base_seq
+                             OR EXISTS (SELECT 1 FROM tenant_audit a WHERE a.tenant = NEW.tenant)));
+    SELECT RAISE(ABORT, 'attenuo: an imported anchor is done, past the newest anchor and naming it as the previous one, with its prune record past its boundary')
+        WHERE NEW.through_seq < (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND (NEW.state IS NOT 'done'
+               OR NEW.prune_seq <= NEW.through_seq
+               OR NEW.through_seq <= COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n
+                                               WHERE n.tenant = NEW.tenant), 0)
+               OR NEW.previous_through_seq IS NOT (SELECT MAX(n.through_seq)
+                                                   FROM tenant_audit_anchors n
+                                                   WHERE n.tenant = NEW.tenant));
+    SELECT RAISE(ABORT, 'attenuo: an anchor is stored as deleting and not shipped')
+        WHERE NEW.through_seq >= (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND (NEW.state IS NOT 'deleting' OR NEW.shipped_at IS NOT NULL);
+    SELECT RAISE(ABORT, 'attenuo: an anchor''s prune record is its tenant''s head')
+        WHERE NEW.through_seq >= (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND (NOT EXISTS (SELECT 1 FROM tenant_audit a
+                           WHERE a.tenant = NEW.tenant AND a.seq = NEW.prune_seq
+                             AND a.entry_hash = NEW.prune_entry_hash)
+               OR NEW.prune_seq IS NOT (SELECT MAX(a.seq) FROM tenant_audit a
+                                        WHERE a.tenant = NEW.tenant));
+    SELECT RAISE(ABORT, 'attenuo: an anchor''s boundary is past the newest anchor and below its prune record, and names the newest anchor as the previous one')
+        WHERE NEW.through_seq >= (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND (NEW.through_seq >= NEW.prune_seq
+               OR NEW.through_seq <= COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n
+                                               WHERE n.tenant = NEW.tenant), 0)
+               OR NEW.previous_through_seq IS NOT (SELECT MAX(n.through_seq)
+                                                   FROM tenant_audit_anchors n
+                                                   WHERE n.tenant = NEW.tenant));
+    SELECT RAISE(ABORT, 'attenuo: an anchor''s boundary is a row with a checkpoint, of its hash')
+        WHERE NEW.through_seq >= (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
+          AND (NEW.through_hash IS NOT (SELECT a.entry_hash FROM tenant_audit a
+                                        WHERE a.tenant = NEW.tenant AND a.seq = NEW.through_seq)
+               OR NEW.through_hash IS NOT (SELECT c.head_hash FROM tenant_checkpoints c
+                                           WHERE c.tenant = NEW.tenant AND c.seq = NEW.through_seq));
+END;
+"#;
+
 /// The names of migration 14's tables, of the tenants' export cursors (migration 17) and of
 /// the names of tenants (migration 18), which `attenuo store import` reads.
 #[cfg(feature = "postgres")]
@@ -253,18 +449,67 @@ fn select_entries(rest: &str) -> String {
     format!("SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?1 {rest}")
 }
 
-/// A checkpoint row of `tenant`'s chain: a version 2 checkpoint of the tenant.
-fn checkpoint_of(tenant: &TenantId) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
+/// A checkpoint row of the tenant chain `chain` (named with its stored form): a version 2
+/// checkpoint of the tenant, or a version 1 checkpoint in the imported section of an imported
+/// chain ([`ChainRef::tenant_at`]).
+fn checkpoint_of(chain: &ChainRef) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
     move |row| {
         let seq: i64 = row.get(0)?;
+        let seq = u64::try_from(seq.max(0)).unwrap_or(0);
         Ok(Checkpoint {
-            seq: u64::try_from(seq.max(0)).unwrap_or(0),
+            seq,
             head_hash: row.get(1)?,
             at: row.get(2)?,
             kid: row.get(3)?,
             signature: row.get(4)?,
-            tenant: Some(tenant.as_str().to_string()),
+            tenant: chain.tenant_at(seq).map(|t| t.as_str().to_string()),
         })
+    }
+}
+
+/// The `chain_meta` row of `tenant`'s chain, read on `conn`: `None` before the chain's first
+/// write.
+///
+/// # Errors
+///
+/// A database fault; [`AuditError::Corrupt`] for a row that is not a form this build reads
+/// (the table's checks keep every row it holds to one).
+pub(super) fn meta_in(
+    conn: &Connection,
+    tenant: &TenantId,
+) -> Result<Option<ChainMeta>, AuditError> {
+    let row = conn
+        .prepare_cached(
+            "SELECT genesis_version, base_seq, v2_from_seq FROM chain_meta WHERE tenant = ?1",
+        )?
+        .query_row([tenant.as_str()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?;
+    row.map(|(version, base, v2_from)| {
+        let base = u64::try_from(base).map_err(|_| format!("negative base_seq {base}"));
+        let v2_from = u64::try_from(v2_from).map_err(|_| format!("negative v2_from_seq {v2_from}"));
+        base.and_then(|b| v2_from.and_then(|v| ChainMeta::from_row(version, b, v)))
+            .map_err(|detail| AuditError::Corrupt { seq: 0, detail })
+    })
+    .transpose()
+}
+
+/// The chain of `tenant` in its stored form, read on `conn`: as the store starts it
+/// ([`ChainRef::of`]) before its first write.
+///
+/// # Errors
+///
+/// As [`meta_in`]; [`AuditError::ChainNotServed`] for the default tenant.
+pub(super) fn stored_chain(conn: &Connection, tenant: &TenantId) -> Result<ChainRef, AuditError> {
+    tenant_chain(tenant)?;
+    match meta_in(conn, tenant)? {
+        None => Ok(ChainRef::of(tenant)),
+        Some(meta) => ChainRef::with_meta(tenant, meta).map_err(AuditError::ChainNotServed),
     }
 }
 
@@ -275,6 +520,11 @@ pub(super) struct TenantTx<'a> {
     pub(super) conn: &'a Connection,
     pub(super) chain: &'a ChainRef,
     pub(super) tenant: &'a TenantId,
+    /// The chain in its stored form ([`stored_chain`]), read once in the transaction.
+    stored: std::cell::OnceCell<ChainRef>,
+    /// What the store trusts for the chain, with no ceiling ([`TenantTx::with_keys`]): a
+    /// prune's transaction is given it, and refuses an imported chain without it.
+    pub(super) keys: Option<CheckpointKeys>,
 }
 
 impl<'a> TenantTx<'a> {
@@ -285,29 +535,51 @@ impl<'a> TenantTx<'a> {
             conn,
             chain,
             tenant,
+            stored: std::cell::OnceCell::new(),
+            keys: None,
         })
     }
 
+    /// `self` with `keys`, what the store trusts for the chain: the keys the prune's check of
+    /// an imported section verifies under (`PruneTx::refuse_imported_unverified`).
+    pub(super) fn with_keys(mut self, keys: CheckpointKeys) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// The chain in its stored form: what its rows, checkpoints and anchors are read and
+    /// checked as.
+    pub(super) fn stored(&self) -> Result<&ChainRef, AuditError> {
+        if let Some(chain) = self.stored.get() {
+            return Ok(chain);
+        }
+        let chain = stored_chain(self.conn, self.tenant)?;
+        Ok(self.stored.get_or_init(|| chain))
+    }
+
     /// The chain's `chain_meta` row, made when it is missing: version 2, from seq 1, with the
-    /// chain's genesis.
+    /// chain's genesis. An existing row is left as it is, never compared: it may be an
+    /// imported chain's.
     fn ensure_meta(&self) -> Result<(), AuditError> {
         self.conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO chain_meta (tenant, genesis_version, v2_from_seq, \
-                 genesis_hash) VALUES (?1, ?2, 1, ?3)",
+                "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, genesis_hash, \
+                 base_seq) SELECT ?1, ?2, 1, ?3, 0 \
+                 WHERE NOT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = ?1)",
             )?
             .execute(params![
                 self.tenant.as_str(),
                 CHAIN_GENESIS_VERSION,
-                self.chain.genesis_hash()
+                ChainRef::of(self.tenant).genesis_hash()
             ])?;
         Ok(())
     }
 }
 
 impl ChainTx for TenantTx<'_> {
-    /// `(0, genesis)` for a chain never written: a tenant's chain is never pruned in this
-    /// release, so its newest row is its head.
+    /// `(0, genesis)` for a chain never written. A prune keeps its prune record, so a chain
+    /// once written always has a row: its newest is its head. An imported chain with no row
+    /// (none is ever left so) would start at `base_seq`, from its boundary anchor's hash.
     fn head_link(&mut self) -> Result<(u64, String), AuditError> {
         let link = self
             .conn
@@ -320,7 +592,20 @@ impl ChainTx for TenantTx<'_> {
             })
             .optional()?;
         match link {
-            None => Ok((0, self.chain.genesis_hash())),
+            None => {
+                let meta = self.stored()?.meta();
+                if meta.base_seq() == 0 {
+                    return Ok((0, self.stored()?.genesis_hash()));
+                }
+                let boundary =
+                    super::tenant_retention::tenant_newest_anchor(self.conn, self.tenant)?
+                        .filter(|a| a.anchor.through_seq == meta.base_seq())
+                        .ok_or_else(|| AuditError::Corrupt {
+                            seq: meta.base_seq(),
+                            detail: "an imported chain has no anchor at its base_seq".into(),
+                        })?;
+                Ok((meta.base_seq(), boundary.anchor.through_hash))
+            }
             Some((seq, hash)) => match u64::try_from(seq) {
                 Ok(seq) => Ok((seq, hash)),
                 Err(_) => Err(AuditError::Corrupt {
@@ -331,6 +616,7 @@ impl ChainTx for TenantTx<'_> {
         }
     }
 
+    /// Never below [`signed_floor`]: an imported section's checkpoints are the source's.
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
         let seq: i64 = self
             .conn
@@ -338,7 +624,17 @@ impl ChainTx for TenantTx<'_> {
                 "SELECT COALESCE(MAX(seq), 0) FROM tenant_checkpoints WHERE tenant = ?1",
             )?
             .query_row([self.tenant.as_str()], |r| r.get(0))?;
-        Ok(u64::try_from(seq).unwrap_or(0))
+        let floor = signed_floor(self.stored()?.meta());
+        Ok(u64::try_from(seq).unwrap_or(0).max(floor))
+    }
+
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        let meta = self.stored()?.meta();
+        Ok(if meta.is_imported() {
+            meta.v2_from_seq()
+        } else {
+            0
+        })
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
@@ -391,15 +687,19 @@ impl ChainTx for TenantTx<'_> {
             )?
             .query_row(
                 params![self.tenant.as_str(), seq],
-                checkpoint_of(self.tenant),
+                checkpoint_of(self.stored()?),
             )
             .optional()?)
     }
 
     /// A checkpoint that is not a version 2 checkpoint of this chain's tenant is refused
-    /// before anything is written.
+    /// before anything is written, and so is one below `v2_from_seq` of an imported chain:
+    /// the store signs no checkpoint of an imported section.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
-        if let Some(problem) = version_problem(self.chain, cp.tenant.as_deref()) {
+        let stored = self.stored()?;
+        let problem = version_problem(stored, cp.seq, cp.tenant.as_deref())
+            .or_else(|| version_problem(self.chain, cp.seq, cp.tenant.as_deref()));
+        if let Some(problem) = problem {
             return Err(AuditError::ChainNotServed(problem));
         }
         self.ensure_meta()?;
@@ -482,6 +782,13 @@ impl ChainTx for AnyTx<'_> {
         }
     }
 
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        match self {
+            Self::Default(t) => t.first_signed_seq(),
+            Self::Tenant(t) => t.first_signed_seq(),
+        }
+    }
+
     fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         match self {
             Self::Default(t) => t.checkpoint_at(seq),
@@ -531,15 +838,17 @@ pub(super) fn tenant_heads(
     Ok(out)
 }
 
-/// Every tenant's chain with its head seq and the seq of its newest checkpoint, in tenant
-/// order: what the signer reads to find the chains that owe a checkpoint. A chain whose name
+/// Every tenant's chain with its head seq and the seq of its newest checkpoint (never below
+/// [`signed_floor`]), in tenant order: what the signer reads to find the chains that owe a
+/// checkpoint. A chain whose name
 /// is not a tenant name this version accepts is left out.
 pub(super) fn chain_tails(conn: &Connection) -> Result<Vec<(TenantId, u64, u64)>, AuditError> {
     let mut stmt = conn.prepare_cached(
         "SELECT m.tenant, \
          COALESCE((SELECT a.seq FROM tenant_audit a WHERE a.tenant = m.tenant \
                    ORDER BY a.seq DESC LIMIT 1), 0), \
-         COALESCE((SELECT MAX(c.seq) FROM tenant_checkpoints c WHERE c.tenant = m.tenant), 0) \
+         MAX(COALESCE((SELECT MAX(c.seq) FROM tenant_checkpoints c WHERE c.tenant = m.tenant), 0), \
+             CASE WHEN m.genesis_version = 1 THEN m.v2_from_seq - 1 ELSE 0 END) \
          FROM chain_meta m ORDER BY m.tenant",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -577,6 +886,18 @@ impl CheckpointTx for AnyTx<'_> {
             Self::Tenant(t) => t.newest_anchor(),
         }
     }
+}
+
+/// What [`SqliteAudit::tenant_snapshot`] reads of a tenant's chain in one transaction.
+pub(super) struct TenantSnapshot {
+    /// The newest seq, 0 for a chain never written.
+    pub(super) upper: i64,
+    /// Every checkpoint, oldest first.
+    pub(super) checkpoints: Vec<Checkpoint>,
+    /// Every anchor, oldest first.
+    pub(super) anchors: Vec<StoredAnchor>,
+    /// The chain in its stored form.
+    pub(super) chain: ChainRef,
 }
 
 impl SqliteAudit {
@@ -639,14 +960,12 @@ impl SqliteAudit {
         )
     }
 
-    /// The newest seq, the checkpoints and the anchors of `tenant`'s chain, in one read
-    /// transaction.
-    pub(super) fn tenant_snapshot(
-        &self,
-        tenant: &TenantId,
-    ) -> Result<(i64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
+    /// The newest seq, the checkpoints and the anchors of `tenant`'s chain, and the chain in
+    /// its stored form, in one read transaction.
+    pub(super) fn tenant_snapshot(&self, tenant: &TenantId) -> Result<TenantSnapshot, AuditError> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
+        let chain = stored_chain(&tx, tenant)?;
         let upper: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM tenant_audit WHERE tenant = ?1",
             [tenant.as_str()],
@@ -657,12 +976,17 @@ impl SqliteAudit {
                 "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
                  WHERE tenant = ?1 ORDER BY seq",
             )?;
-            let rows = stmt.query_map([tenant.as_str()], checkpoint_of(tenant))?;
+            let rows = stmt.query_map([tenant.as_str()], checkpoint_of(&chain))?;
             rows.collect::<Result<_, _>>()?
         };
         let anchors = super::tenant_retention::tenant_anchors(&tx, tenant)?;
         tx.commit()?;
-        Ok((upper, checkpoints, anchors))
+        Ok(TenantSnapshot {
+            upper,
+            checkpoints,
+            anchors,
+            chain,
+        })
     }
 
     /// The entries of `tenant`'s chain with `after < seq <= upper` (from seq 1 when `after` is
@@ -768,8 +1092,13 @@ impl AuditChainsIn for SqliteAudit {
     }
 
     fn chain_verify(&self, tenant: &TenantId) -> Result<VerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (upper, _, anchors) = self.tenant_snapshot(tenant)?;
+        tenant_chain(tenant)?;
+        let TenantSnapshot {
+            upper,
+            anchors,
+            chain,
+            ..
+        } = self.tenant_snapshot(tenant)?;
         match anchors.last() {
             None => verify_entries_in(&chain, self.tenant_entries_through(tenant, None, upper)),
             // From the newest anchor, unchecked without keys, as for the default chain.
@@ -794,9 +1123,16 @@ impl AuditChainsIn for SqliteAudit {
         tenant: &TenantId,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (upper, checkpoints, anchors) = self.tenant_snapshot(tenant)?;
-        self.tenant_verify_signed_from(&chain, tenant, upper, &checkpoints, &anchors, keys)
+        tenant_chain(tenant)?;
+        let snap = self.tenant_snapshot(tenant)?;
+        self.tenant_verify_signed_from(
+            &snap.chain,
+            tenant,
+            snap.upper,
+            &snap.checkpoints,
+            &snap.anchors,
+            keys,
+        )
     }
 
     /// Asked of the signer, as [`AuditLog::checkpoint_signed`](crate::AuditLog) for the
@@ -820,6 +1156,7 @@ impl AuditChainsIn for SqliteAudit {
             let mut ttx = TenantTx::new(&tx, &chain)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             let (seq, hash) = ttx.head_link()?;
+            refuse_imported_head(ttx.stored()?, seq)?;
             match ttx.checkpoint_at(seq)? {
                 Some(cp) if cp.head_hash == hash => return Ok(cp),
                 // Never sign over a conflict: the log and an earlier checkpoint disagree.
@@ -838,7 +1175,8 @@ impl AuditChainsIn for SqliteAudit {
         // reader is not used, so a closed store leaves no write-ahead log behind.
         let found = {
             let conn = self.inner.conn.lock()?;
-            covering_in(&conn, tenant, i64::try_from(head).unwrap_or(i64::MAX))?
+            let stored = stored_chain(&conn, tenant)?;
+            covering_in(&conn, &stored, i64::try_from(head).unwrap_or(i64::MAX))?
         };
         found.ok_or_else(|| {
             AuditError::Signer(attenuo_token::SignerError::new(
@@ -867,7 +1205,9 @@ impl AuditChainsIn for SqliteAudit {
                 [tenant.as_str()],
                 |r| r.get(0),
             )?;
-            (head, last)
+            // An imported section is the source's to have signed: nothing is new there.
+            let floor = meta_in(&conn, tenant)?.map_or(0, signed_floor);
+            (head, last.max(i64::try_from(floor).unwrap_or(i64::MAX)))
         };
         if head == 0 || head <= last {
             return Ok(None);
@@ -895,6 +1235,7 @@ impl AuditChainsIn for SqliteAudit {
     ) -> Result<Vec<Checkpoint>, AuditError> {
         tenant_chain(tenant)?;
         let conn = self.read_conn()?;
+        let stored = stored_chain(&conn, tenant)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
              WHERE tenant = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
@@ -905,7 +1246,7 @@ impl AuditChainsIn for SqliteAudit {
                 i64::try_from(before).unwrap_or(i64::MAX),
                 usize_to_i64(limit)
             ],
-            checkpoint_of(tenant),
+            checkpoint_of(&stored),
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -920,7 +1261,8 @@ impl AuditChainsIn for SqliteAudit {
             return Ok(None);
         };
         let conn = self.read_conn()?;
-        covering_in(&conn, tenant, seq)
+        let stored = stored_chain(&conn, tenant)?;
+        covering_in(&conn, &stored, seq)
     }
 
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
@@ -971,6 +1313,7 @@ impl AuditChainsIn for SqliteAudit {
     ) -> Result<Vec<Checkpoint>, AuditError> {
         tenant_chain(tenant)?;
         let conn = self.read_conn()?;
+        let stored = stored_chain(&conn, tenant)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
              WHERE tenant = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq",
@@ -981,7 +1324,7 @@ impl AuditChainsIn for SqliteAudit {
                 i64::try_from(from).unwrap_or(i64::MAX),
                 i64::try_from(to).unwrap_or(i64::MAX)
             ],
-            checkpoint_of(tenant),
+            checkpoint_of(&stored),
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1019,6 +1362,14 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
+            let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+            let trust = self
+                .inner
+                .chain_keys
+                .given_trust(tenant)
+                .map(|t| (*t).clone())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
         }
         // The store's set of known keys excuses a missing row of the default chain only, so a
         // tenant's key never joins it: a tenant key must not vouch for the default chain.
@@ -1047,6 +1398,13 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
+        let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+        crate::chains::refuse_source_key_promoted(
+            tenant,
+            &imported,
+            &plan.clone().without_ceilings(),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
         self.inner.chain_keys.put_trust(tenant, plan);
         Ok(())
     }
@@ -1102,6 +1460,42 @@ impl AuditChainsIn for SqliteAudit {
         self.inner.chain_keys.require_own();
     }
 
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {
+        tenant_chain(tenant)?;
+        meta_in(&*self.read_conn()?, tenant)
+    }
+
+    /// Under the writer's connection lock and the write gate, in one synced `BEGIN IMMEDIATE`
+    /// transaction (`import_in`); refused while the single-writer latch is on.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        import: &ChainImport,
+        keys: &CheckpointKeys,
+    ) -> Result<ChainMeta, AuditError> {
+        let (meta, chain) = check_import(tenant, import, keys)?;
+        // No change of the chain's keys between the check below and the write.
+        let _changing = self.inner.chain_keys.changing();
+        crate::chains::refuse_own_kid(
+            tenant,
+            import,
+            &self.chain_trust(tenant),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
+        let inner = &self.inner;
+        inner.single.refuse_if_latched()?;
+        let mut conn = inner.conn.lock()?;
+        inner.end_open_transaction(&conn)?;
+        let _gate = inner.gate.hold();
+        super::connection::with_full_sync(&mut conn, inner.relaxed_sync, |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            import_in(&tx, &chain, import)?;
+            tx.commit()?;
+            Ok::<_, AuditError>(())
+        })??;
+        Ok(meta)
+    }
+
     /// As the default chain's (`log.rs`), on `tenant_audit` with the tenant bound as `?1` and
     /// `tenant_retained!` in place of the default chain's floor. The seq range is the primary
     /// key `(tenant, seq)`; the columns narrow it with `=` and escaped `LIKE`s only, and every
@@ -1144,6 +1538,7 @@ impl AuditChainsIn for SqliteAudit {
         let until = filter.until.map(fmt_time).transpose()?;
         let batch = i64::try_from(limit).unwrap_or(i64::MAX);
         let t = tenant.as_str();
+        let stored = stored_chain(&*self.read_conn()?, tenant)?;
         let mut lo = i64::try_from(lo).unwrap_or(i64::MAX);
         let mut hi = i64::try_from(hi).unwrap_or(i64::MAX);
         while lo <= hi {
@@ -1171,7 +1566,7 @@ impl AuditChainsIn for SqliteAudit {
                     ],
                 )?
             };
-            let rows = own_entries(tenant, rows)?;
+            let rows = own_entries(&stored, rows)?;
             let read_all = rows.len() < limit;
             for entry in rows {
                 let seq = seq_to_i64(entry.seq)?;
@@ -1202,7 +1597,7 @@ impl AuditChainsIn for SqliteAudit {
         tenant_chain(tenant)?;
         let conn = self.read_conn()?;
         let found = own_entries(
-            tenant,
+            &stored_chain(&conn, tenant)?,
             query_entries(&conn, BY_RECORD_ID, &[&tenant.as_str(), &id])?,
         )?;
         Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
@@ -1235,7 +1630,7 @@ impl AuditChainsIn for SqliteAudit {
                 &after,
             ],
         )?;
-        Ok(own_entries(tenant, found)?.pop())
+        Ok(own_entries(&stored_chain(&conn, tenant)?, found)?.pop())
     }
 
     /// Through `tenant_audit_chain_id_idx (tenant, chain_id, seq)`.
@@ -1248,7 +1643,10 @@ impl AuditChainsIn for SqliteAudit {
         tenant_chain(tenant)?;
         let conn = self.read_conn()?;
         let rows = query_entries(&conn, ISSUANCE, &[&tenant.as_str(), &chain_id])?;
-        Ok(issuance_of(own_entries(tenant, rows)?, leases))
+        Ok(issuance_of(
+            own_entries(&stored_chain(&conn, tenant)?, rows)?,
+            leases,
+        ))
     }
 }
 
@@ -1333,17 +1731,139 @@ const ISSUANCE: &str = concat!(
     " ORDER BY seq"
 );
 
-/// The oldest checkpoint of `tenant`'s chain at or past `seq`, read on `conn`.
+/// The oldest checkpoint of the tenant chain `chain` (in its stored form) at or past `seq`,
+/// read on `conn`.
 fn covering_in(
     conn: &Connection,
-    tenant: &TenantId,
+    chain: &ChainRef,
     seq: i64,
 ) -> Result<Option<Checkpoint>, AuditError> {
+    let Some(tenant) = chain.tenant() else {
+        return Ok(None);
+    };
     Ok(conn
         .prepare_cached(
             "SELECT seq, head_hash, at, kid, signature FROM tenant_checkpoints \
              WHERE tenant = ?1 AND seq >= ?2 ORDER BY seq LIMIT 1",
         )?
-        .query_row(params![tenant.as_str(), seq], checkpoint_of(tenant))
+        .query_row(params![tenant.as_str(), seq], checkpoint_of(chain))
         .optional()?)
+}
+
+/// Write `import` as the imported chain `chain` (named with the form [`check_import`] gave it)
+/// in the open write transaction `conn`, and read it back: the `chain_meta` row, the anchors
+/// oldest first (`done`, as the source stored them), the rows, then the checkpoints. The
+/// tables' guards hold each to the imported form (migration 19). Nothing is committed here.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] when the tenant holds any row of a chain already, or when
+/// what was read back is not what was written; a database fault, including a guard's refusal.
+pub(crate) fn import_in(
+    conn: &Connection,
+    chain: &ChainRef,
+    import: &ChainImport,
+) -> Result<(), AuditError> {
+    let tenant = chain
+        .tenant()
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the chain is not of the imported form",
+        ));
+    }
+    let t = tenant.as_str();
+    let used: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = ?1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = ?1) \
+             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = ?1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = ?1)",
+        [t],
+        |r| r.get(0),
+    )?;
+    if used {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the tenant holds a chain already",
+        ));
+    }
+    conn.execute(
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            t,
+            meta.genesis_version(),
+            seq_to_i64(meta.v2_from_seq())?,
+            GENESIS_HASH,
+            seq_to_i64(meta.base_seq())?
+        ],
+    )?;
+    for s in &import.anchors {
+        let a = &s.anchor;
+        conn.prepare_cached(&format!(
+            "INSERT INTO tenant_audit_anchors (tenant, {}) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            super::retention::ANCHOR_COLUMNS
+        ))?
+        .execute(params![
+            t,
+            seq_to_i64(a.through_seq)?,
+            a.through_hash,
+            seq_to_i64(a.prune_seq)?,
+            a.prune_entry_hash,
+            a.previous_through_seq.map(seq_to_i64).transpose()?,
+            a.archive_sha256,
+            a.at,
+            a.kid,
+            a.signature,
+            s.state.as_str(),
+            s.shipped_at,
+        ])?;
+    }
+    let mut ttx = TenantTx::new(conn, chain)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    for entry in &import.entries {
+        let json = crate::log::canonical_record_json(&entry.record);
+        ttx.insert_entry(entry, &json)?;
+    }
+    for cp in &import.checkpoints {
+        conn.prepare_cached(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            t,
+            seq_to_i64(cp.seq)?,
+            cp.head_hash,
+            cp.at,
+            cp.kid,
+            cp.signature
+        ])?;
+    }
+    // Read back in the same transaction: the form, the head and the counts.
+    let head = import.entries.last().map(|e| (e.seq, e.entry_hash.clone()));
+    let (rows, cps, anchors): (i64, i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM tenant_audit WHERE tenant = ?1), \
+                (SELECT count(*) FROM tenant_checkpoints WHERE tenant = ?1), \
+                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = ?1)",
+        [t],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let found_head = ttx.head_link()?;
+    let found_meta = meta_in(conn, tenant)?;
+    let counts = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    if found_meta != Some(meta)
+        || head != Some(found_head)
+        || rows != counts(import.entries.len())
+        || cps != counts(import.checkpoints.len())
+        || anchors != counts(import.anchors.len())
+    {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "what was read back is not what was written",
+        ));
+    }
+    Ok(())
 }

@@ -1062,8 +1062,8 @@ fn the_reader_version_is_a_short_decimal_integer() {
     set("999999999").unwrap();
 }
 
-/// A guard function of schema 18 that is not the one the migration made is refused at open,
-/// each of the three: its body replaced (here by one that passes every row), made `SECURITY
+/// A guard function of schema 18 or 19 that is not the one the migration made is refused at
+/// open, each of the eight: its body replaced (here by one that passes every row), made `SECURITY
 /// DEFINER` (its owner check would then be true for every role) with its body kept, its
 /// `search_path` removed, or a second function of the same name added. Put back as it was,
 /// the schema opens again.
@@ -1084,6 +1084,11 @@ fn a_replaced_guard_function_is_refused_at_open() {
         "audit_meta_guard",
         "audit_format_guard",
         "tenant_names_guard",
+        "chain_meta_insert_guard",
+        "tenant_audit_head_start",
+        "tenant_audit_chain_check",
+        "tenant_checkpoint_insert_guard",
+        "tenant_audit_anchor_insert_guard",
     ] {
         let made = schema
             .admin
@@ -1372,6 +1377,50 @@ fn a_key_the_file_no_longer_lists_is_no_longer_trusted() {
     standby.append(record(1)).unwrap();
     assert_eq!(standby.checkpoint_signed(now()).unwrap().seq, 2);
     assert_eq!(newest(&standby), Some(2));
+}
+
+/// A key the store keeps under a ceiling stays so for the store's own chain when it is also
+/// given as a source store's key, however it is given: in a plan with the source's keys added,
+/// as keys marked as the source's to trust, or to plan from. The rows it signed at or below
+/// its ceiling keep counting, and it is never trusted for every row.
+#[test]
+fn a_capped_key_given_as_a_source_key_keeps_its_ceiling() {
+    let Some(schema) = setup("a_capped_key_given_as_a_source_key_keeps_its_ceiling") else {
+        return;
+    };
+    let (first, rotated) = (issuer(), issuer());
+    let newest = |log: &PostgresAudit| log.last_checkpoint().unwrap().map(|c| c.seq);
+    let standby = signed(&schema, &rotated, 100).with_trusted_keys(&keys(&first));
+    let other = signed(&schema, &first, 1);
+    for i in 0..2 {
+        other.append(record(i)).unwrap();
+        other.settle_checkpoints().unwrap();
+    }
+    standby.trust_checkpoint_keys(&keys(&rotated)).unwrap();
+    let capped = |log: &PostgresAudit, how: &str| {
+        let trust = log.checkpoint_trust();
+        assert_eq!(trust.ceiling(&first.key_id()), Some(2), "{how}");
+        assert_eq!(trust.source_kids().count(), 0, "{how}");
+        assert_eq!(newest(log), Some(2), "{how}");
+    };
+    capped(&standby, "dropped");
+    let plan = standby
+        .plan_checkpoint_trust(&keys(&rotated))
+        .unwrap()
+        .with_source_keys(&keys(&first));
+    standby.apply_checkpoint_trust(plan);
+    capped(&standby, "a plan with the source's keys added");
+    standby
+        .trust_checkpoint_keys(&keys(&first).as_source())
+        .unwrap();
+    capped(&standby, "planned from keys marked as the source's");
+    let standby = standby.with_trusted_keys(&keys(&first).as_source());
+    capped(&standby, "trusted as keys marked as the source's");
+    // The rows it signed past its ceiling do not count.
+    other.append(record(2)).unwrap();
+    other.settle_checkpoints().unwrap();
+    assert_eq!(newest(&other), Some(3));
+    capped(&standby, "after a row past the ceiling");
 }
 
 /// A key the file dropped stays trusted only for the rows that were in the log when it was

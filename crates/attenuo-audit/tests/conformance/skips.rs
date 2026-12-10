@@ -224,6 +224,46 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "imported_chains_an_imported_chain_goes_on_as_the_tenants",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_unpruned_import_starts_at_the_genesis",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_import_that_is_not_as_stored_is_refused",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_import_no_key_authenticates_is_refused",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_imported_section_the_store_cannot_check_is_never_left_out",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_import_signed_by_a_key_of_the_chain_is_refused",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_a_source_key_never_vouches_for_the_tenants_own_rows",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "imported_chains_an_imported_section_with_no_head_checkpoint_is_never_left_out",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "chain_keys_a_chain_given_its_own_key_is_signed_by_it_alone",
         reason: NO_SIGNED_LOG,
     },
@@ -427,7 +467,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 47),
+            ("memory", 55),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -435,7 +475,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 62);
+    assert_eq!(SKIPS.len(), 70);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

@@ -246,7 +246,6 @@ impl<T: Default> ChainKeys<T> {
     }
 
     /// The trust the chain of `tenant` was given, if it was given keys.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn given_trust(&self, tenant: &TenantId) -> Option<Arc<T>> {
         self.chains
             .read()

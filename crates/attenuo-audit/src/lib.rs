@@ -66,12 +66,15 @@ pub use audit_store::{
     TenantAuditStore,
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
-pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
+pub use chain::{
+    genesis_v2, ChainMeta, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2, IMPORTED_GENESIS_VERSION,
+    IMPORTED_HEAD_MAX,
+};
 pub use chain_share::{
     is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
     CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{tenant_chain, AuditChainsIn};
+pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport, Start,

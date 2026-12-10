@@ -293,8 +293,27 @@ fn the_head_triggers_keep_each_tenants_head_on_its_own_rows() {
         "23514",
         "chain_meta",
     );
+    // The form of schema 19: a version 1 chain's imported section ends below its first
+    // version 2 seq; a version 2 chain has no imported section; the version is 1 or 2.
+    for (version, v2_from, base) in [(1, 1, 1), (1, 3, 5), (2, 4, 3), (2, 1, 1), (3, 1, 0)] {
+        refused_with(
+            sql(
+                &schema,
+                &format!(
+                    "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+                     VALUES ('chain-d', {version}, {v2_from}, {base})"
+                ),
+            ),
+            "23514",
+            "chain_meta",
+        );
+    }
     refused_with(
-        sql(&schema, "INSERT INTO chain_meta VALUES ('chain-d', 1, 1)"),
+        sql(
+            &schema,
+            "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+             VALUES ('chain-d', 1, 4, -1)",
+        ),
         "23514",
         "chain_meta",
     );
@@ -1435,4 +1454,551 @@ fn a_flood_of_one_tenants_units_leaves_the_pool_to_another() {
     assert!(log.chain_verify(&a).unwrap().ok);
     // Every place and the turn were given back.
     unit_of(&a, 4).unwrap();
+}
+
+/// What a single-tenant SQLite log signed by `issuer` every two entries retains after four
+/// entries, never pruned: an import of seqs 1 to 4 and their checkpoints.
+fn sqlite_source(issuer: &attenuo_token::Issuer) -> attenuo_audit::ChainImport {
+    let source = attenuo_audit::SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    for i in 0..4 {
+        source.append(record(i)).unwrap();
+        source.settle_checkpoints().unwrap();
+    }
+    attenuo_audit::ChainImport {
+        entries: source.range(1, 100).unwrap(),
+        checkpoints: source.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    }
+}
+
+/// `stmt`, which reads its source rows from `pg_temp.src`, as the runtime role with the tenant
+/// `tenant` set, in one transaction: `src` holds the rows `query` reads as the superuser, so
+/// that row-level security does not empty the source and pass the insert for nothing.
+fn runtime_from(tenant: &str, query: &str, stmt: &str) -> String {
+    format!(
+        "CREATE TEMP TABLE src ON COMMIT DROP AS {query}; \
+         GRANT SELECT ON src TO attenuo_runtime; \
+         SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = '{tenant}'; {stmt}"
+    )
+}
+
+/// A source of [`runtime_from`]: the rows of `table` of `tenant`, with `rest`.
+fn src_of(table: &str, tenant: &str, rest: &str) -> (String, String) {
+    (
+        format!("SELECT * FROM {table} WHERE tenant = '{tenant}' {rest}"),
+        format!("FROM {table} WHERE tenant = '{tenant}' {rest}"),
+    )
+}
+
+/// The imported section of a tenant's chain (schema 19) is written only by a member of the
+/// schema owner's role: its `chain_meta` row, the head at its base, its rows, its checkpoints
+/// and its anchors are each refused to the runtime role, with its tenant set. The owner's
+/// writes are held to the form: a row of the section names no tenant, the head starts at the
+/// base, an imported anchor is done and at or below the base, and a row at or past
+/// `v2_from_seq` names its tenant. The guards hold with `standard_conforming_strings` off.
+#[test]
+fn an_imported_section_is_written_only_by_the_owner() {
+    let Some(schema) = ready("an_imported_section_is_written_only_by_the_owner") else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    let log = signed(&schema, &target, 2);
+    let a = t("chain-a");
+    let both = crate::audit::keys_of(&[&source, &target]);
+    let import = sqlite_source(&source);
+    let meta = log
+        .chain_import(&a, &import, &crate::audit::keys_of(&[&source]))
+        .unwrap();
+    assert_eq!((meta.base_seq(), meta.v2_from_seq()), (0, 5));
+    assert!(log.chain_verify_signed(&a, &both).unwrap().ok);
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+    let owner = "attenuo: the chain_meta row of the imported chain";
+    let x_meta = "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+                  VALUES ('chain-x', 1, 3, 0)";
+
+    // chain_meta: a version 1 row is the owner's; a version 2 row the runtime's as before.
+    refused_with(as_tenant(&schema, "chain-x", x_meta), "P0001", owner);
+    as_tenant(
+        &schema,
+        "chain-v",
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq) VALUES ('chain-v', 2, 1)",
+    )
+    .unwrap();
+    sql(&schema, x_meta).unwrap();
+
+    // The head of an imported chain: started by the owner only, at its base and the genesis.
+    let zeros = "repeat('0', 64)";
+    let head = |seq: u64, hash: &str| {
+        format!(
+            "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+             VALUES ('chain-x', {seq}, {hash}, {EPOCH})"
+        )
+    };
+    refused_with(
+        as_tenant(&schema, "chain-x", &head(0, zeros)),
+        "P0001",
+        "is started only by the schema's owner",
+    );
+    for (seq, hash) in [(1, zeros), (0, "tenant_genesis('chain-x')")] {
+        refused_with(
+            sql(&schema, &head(seq, hash)),
+            "P0001",
+            "starts at its base_seq",
+        );
+    }
+    sql(&schema, &head(0, zeros)).unwrap();
+
+    // Rows below v2_from_seq: the owner's only, and naming no tenant.
+    let row = |from_seq: u64, seq: u64, prev: &str| {
+        format!(
+            "{}; {}",
+            copy_row("chain-a", from_seq, "chain-x", seq, prev, true),
+            head_to_top("chain-x")
+        )
+    };
+    refused_with(
+        sql(
+            &schema,
+            &runtime_from(
+                "chain-x",
+                "SELECT * FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 1",
+                &row(1, 1, zeros).replace(
+                    "FROM tenant_audit a WHERE a.tenant = 'chain-a' AND a.seq = 1",
+                    "FROM pg_temp.src a",
+                ),
+            ),
+        ),
+        "P0001",
+        "written only by the schema's owner",
+    );
+    refused_with(
+        sql(&schema, &row(5, 1, zeros)),
+        "P0001",
+        "is in the imported section",
+    );
+    sql(&schema, &row(1, 1, zeros)).unwrap();
+    sql(&schema, &row(2, 2, &hash_of("chain-x", 1))).unwrap();
+    // At v2_from_seq a row names its tenant: a row of the imported section is refused there.
+    refused_with(
+        sql(&schema, &row(3, 3, &hash_of("chain-x", 2))),
+        "P0001",
+        "names another tenant",
+    );
+
+    // Checkpoints below v2_from_seq: the owner's only.
+    let checkpoint = |seq: u64, hash: &str| {
+        format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             SELECT 'chain-x', {seq}, {hash}, at, kid, signature FROM tenant_checkpoints \
+             WHERE tenant = 'chain-a' AND seq = 2"
+        )
+    };
+    refused_with(
+        {
+            let (query, from) = src_of("tenant_checkpoints", "chain-a", "AND seq = 2");
+            sql(
+                &schema,
+                &runtime_from(
+                    "chain-x",
+                    &query,
+                    &checkpoint(2, &hash_of("chain-x", 2)).replace(&from, "FROM pg_temp.src"),
+                ),
+            )
+        },
+        "P0001",
+        "written only by the schema's owner",
+    );
+    sql(&schema, &checkpoint(0, zeros)).unwrap();
+    sql(&schema, &checkpoint(2, &hash_of("chain-x", 2))).unwrap();
+
+    // Anchors below v2_from_seq: the owner's only, done, at or below the base, before any
+    // row; none on a chain that is not imported.
+    sql(
+        &schema,
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+         VALUES ('chain-y', 1, 9, 4)",
+    )
+    .unwrap();
+    let anchor = |tenant: &str, through: u64, state: &str| {
+        format!(
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) SELECT '{tenant}', {through}, entry_hash, 6, entry_hash, NULL, NULL, \
+             at, 'k', 's', '{state}', NULL FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 1"
+        )
+    };
+    refused_with(
+        {
+            let (query, from) = src_of("tenant_audit", "chain-a", "AND seq = 1");
+            sql(
+                &schema,
+                &runtime_from(
+                    "chain-y",
+                    &query,
+                    &anchor("chain-y", 4, "done").replace(&from, "FROM pg_temp.src"),
+                ),
+            )
+        },
+        "P0001",
+        "is written only by the schema's owner",
+    );
+    refused_with(
+        sql(&schema, &anchor("chain-y", 5, "done")),
+        "P0001",
+        "is an imported one",
+    );
+    refused_with(
+        sql(&schema, &anchor("chain-y", 4, "deleting")),
+        "P0001",
+        "an imported anchor is done",
+    );
+    refused_with(
+        sql(&schema, &anchor("chain-x", 0, "done")),
+        "P0001",
+        "is an imported one",
+    );
+    sql(&schema, &anchor("chain-y", 4, "done")).unwrap();
+
+    // With standard_conforming_strings off, on a fresh connection: the same rules.
+    let fresh = attenuo_audit::PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
+    let old_strings = |stmt: &str| {
+        fresh.with_write_tx(|_, tx| {
+            tx.batch(&format!(
+                "SET LOCAL standard_conforming_strings = off; {stmt}"
+            ))
+        })
+    };
+    sql(
+        &schema,
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+         VALUES ('chain-z', 1, 3, 0); \
+         INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+         VALUES ('chain-z', 0, repeat('0', 64), (SELECT epoch FROM cluster_epoch WHERE id = 1))",
+    )
+    .unwrap();
+    let z_row = |from_seq: u64, seq: u64, prev: &str| {
+        format!(
+            "{}; {}",
+            copy_row("chain-a", from_seq, "chain-z", seq, prev, true),
+            head_to_top("chain-z")
+        )
+    };
+    refused_with(
+        old_strings(&z_row(5, 1, zeros)),
+        "P0001",
+        "is in the imported section",
+    );
+    refused_with(
+        old_strings(&runtime_from(
+            "chain-z",
+            "SELECT * FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 1",
+            &z_row(1, 1, zeros).replace(
+                "FROM tenant_audit a WHERE a.tenant = 'chain-a' AND a.seq = 1",
+                "FROM pg_temp.src a",
+            ),
+        )),
+        "P0001",
+        "written only by the schema's owner",
+    );
+    old_strings(&z_row(1, 1, zeros)).unwrap();
+
+    // The imported chain the store wrote still verifies, and goes on.
+    assert!(log.chain_verify_signed(&a, &both).unwrap().ok);
+    let six = log.chain_append(&a, record(10), PLAIN).unwrap();
+    assert_eq!(six.seq, 6);
+}
+
+/// A schema at version 18, or at 17 (both steps in one run), with the chain of a tenant, three
+/// rows long and checkpointed: migration 19 adds `base_seq` (0 in every row) and the form of
+/// `chain_meta`, replaces the chain's guards, and rewrites no table; the chain goes on from its
+/// head, native.
+#[test]
+fn migration_19_loosens_chain_meta_and_rewrites_no_table() {
+    let Some(base) = base("migration_19_loosens_chain_meta_and_rewrites_no_table") else {
+        return;
+    };
+    for from in [18, 17] {
+        migration_19_from(&base, from);
+    }
+}
+
+/// [`migration_19_loosens_chain_meta_and_rewrites_no_table`] from version `from`.
+fn migration_19_from(base: &attenuo_audit::PostgresConfig, from: u32) {
+    let schema = Schema::new(base.clone());
+    let mut config = base.clone();
+    config.schema = crate::fresh("pgimported");
+    let at = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, from).unwrap();
+    assert_eq!(at.version, from);
+    let s = config.schema.clone();
+    let admin = &schema.admin;
+    let next_row = "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, \
+         decision, reason, originating_subject, agents, chain_depth, chain_digest, leases, \
+         server, tool, arguments_digest, session_id, policy_ids, record_json, kind, \
+         chain_id, epoch) \
+         SELECT 'aa', x.s, x.p, audit_entry_hash(x.s, x.p, x.j), 'r' || x.s, \
+         x.j::json ->> 'at', 'allow', 'r', 's', '[]', 0, 'd', '[]', 'srv', 'tool', 'ad', \
+         NULL, '[]', x.j, 'decision', NULL, (SELECT epoch FROM cluster_epoch) FROM (SELECT \
+         h.seq + 1 AS s, h.entry_hash AS p, '{\"at\":\"2026-10-22T21:00:00Z\",\"id\":\"r' \
+         || (h.seq + 1) || '\",\"tenant\":\"aa\"}' AS j FROM tenant_audit_heads h \
+         WHERE h.tenant = 'aa') x; \
+         UPDATE tenant_audit_heads SET seq = t.seq, entry_hash = t.entry_hash, \
+         epoch = t.epoch FROM (SELECT seq, entry_hash, epoch FROM tenant_audit \
+         WHERE tenant = 'aa' ORDER BY seq DESC LIMIT 1) t WHERE tenant = 'aa';";
+    admin
+        .execute_batch(&format!(
+            "SET search_path TO {s};
+             INSERT INTO chain_meta VALUES ('aa', 2, 1);
+             INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch)
+                 VALUES ('aa', 0, tenant_genesis('aa'), (SELECT epoch FROM cluster_epoch));
+             {next_row} {next_row} {next_row}
+             INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature)
+                 SELECT 'aa', 2, entry_hash, at, 'k', 's' FROM tenant_audit
+                 WHERE tenant = 'aa' AND seq = 2;
+             RESET search_path;"
+        ))
+        .unwrap();
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let tables = [
+        "chain_meta",
+        "tenant_audit",
+        "tenant_audit_heads",
+        "tenant_checkpoints",
+        "tenant_audit_anchors",
+        "audit",
+    ];
+    let filenodes = || -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let rows = |t: &str| int(&format!("SELECT count(*) FROM {s}.{t}"));
+    let counts_before: Vec<i64> = tables.iter().map(|t| rows(t)).collect();
+    assert_eq!(counts_before[1], 3);
+    let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!((done.version, done.migrated_from), (19, Some(from)));
+    assert_eq!(filenodes(), before, "a migration rewrote a table");
+    assert_eq!(
+        tables.iter().map(|t| rows(t)).collect::<Vec<_>>(),
+        counts_before
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM {s}.chain_meta WHERE base_seq = 0 AND genesis_version = 2 \
+             AND v2_from_seq = 1"
+        )),
+        1
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = '{s}.chain_meta'::regclass \
+             AND conname IN ('chain_meta_genesis_version_check', 'chain_meta_v2_from_seq_check', \
+             'chain_meta_base_seq_check', 'chain_meta_form_check')"
+        )),
+        4
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal \
+             AND t.tgname = 'chain_meta_insert' AND t.tgrelid = '{s}.chain_meta'::regclass"
+        )),
+        1
+    );
+    // The store opens at version 19 with its expected triggers and guards; the chain goes on.
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let log = attenuo_audit::PostgresAudit::open(&config, &fence).unwrap();
+    let aa = t("aa");
+    assert_eq!(
+        log.chain_meta(&aa).unwrap(),
+        Some(attenuo_audit::ChainMeta::NATIVE)
+    );
+    // The rows written here hold a short record, which the triggers hash but no reader
+    // parses: the chain goes on from its head, linked to it.
+    let head = int(&format!(
+        "SELECT count(*) FROM {s}.tenant_audit_heads WHERE tenant = 'aa' AND seq = 3"
+    ));
+    assert_eq!(head, 1);
+    let four = log.chain_append(&aa, record(4), PLAIN).unwrap();
+    assert_eq!(four.seq, 4);
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM {s}.tenant_audit WHERE tenant = 'aa' AND seq = 3 \
+             AND entry_hash = '{}'",
+            four.prev_hash
+        )),
+        1
+    );
+    drop(log);
+    crate::drop_schema(admin, &config);
+}
+
+/// The checks of `chain_meta` keep the imported form in range (schema 19): at least one
+/// imported row, an imported head of at most `IMPORTED_HEAD_MAX`, and never the platform
+/// chain, for the owner as for anyone. A forged imported section, which only the owner can
+/// write here, holds up the tenant's first own record until its head has a checkpoint.
+#[test]
+fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_signed() {
+    let Some(schema) =
+        ready("chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_signed")
+    else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    let log = signed(&schema, &target, 2);
+    log.chain_import(
+        &t("chain-a"),
+        &sqlite_source(&source),
+        &crate::audit::keys_of(&[&source]),
+    )
+    .unwrap();
+    let meta = |tenant: &str, v2_from: u64, base: u64| {
+        format!(
+            "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+             VALUES ('{tenant}', 1, {v2_from}, {base})"
+        )
+    };
+    let max = attenuo_audit::IMPORTED_HEAD_MAX;
+    for (tenant, v2_from, base) in [
+        ("chain-e", 1, 0),
+        ("chain-e", 5, 4),
+        ("chain-g", max + 2, 0),
+        ("chain-g", 1 << 62, 0),
+        ("platform", 3, 0),
+    ] {
+        refused_with(
+            sql(&schema, &meta(tenant, v2_from, base)),
+            "23514",
+            "chain_meta",
+        );
+    }
+    sql(&schema, &meta("chain-g", max + 1, 0)).unwrap();
+
+    // A forged section of two rows for a tenant with no chain, written as the owner.
+    let zeros = "repeat('0', 64)";
+    sql(
+        &schema,
+        &format!(
+            "{}; INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+             VALUES ('victim', 0, {zeros}, {EPOCH})",
+            meta("victim", 3, 0)
+        ),
+    )
+    .unwrap();
+    for (from, seq, prev) in [(1, 1, zeros.to_string()), (2, 2, hash_of("victim", 1))] {
+        sql(
+            &schema,
+            &format!(
+                "{}; {}",
+                copy_row("chain-a", from, "victim", seq, &prev, true),
+                head_to_top("victim")
+            ),
+        )
+        .unwrap();
+    }
+    let victim = t("victim");
+    let r = log.chain_append(&victim, record(9), PLAIN);
+    assert!(
+        matches!(&r, Err(e) if e.to_string().contains("needs the checkpoint of its head")),
+        "{r:?}"
+    );
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             SELECT 'victim', 2, {}, at, kid, signature FROM tenant_checkpoints \
+             WHERE tenant = 'chain-a' AND seq = 2",
+            hash_of("victim", 2)
+        ),
+    )
+    .unwrap();
+    assert_eq!(log.chain_append(&victim, record(9), PLAIN).unwrap().seq, 3);
+}
+
+/// A source's key vouches for the imported section only (`CheckpointTrust::with_source_keys`):
+/// a version 2 checkpoint of the tenant's own section that it signed, written by the owner with
+/// a good signature, is passed over by the reads that keep to the chain's trust, and reported
+/// by a verify under it. A trust that holds the same key for every row is refused.
+#[test]
+fn a_source_key_vouches_for_the_imported_section_only() {
+    let Some(schema) = ready("a_source_key_vouches_for_the_imported_section_only") else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    // A wide interval: the store signs only when asked, so seq 6 is the owner's row.
+    let log = signed(&schema, &target, 100);
+    let a = t("chain-s");
+    let source_keys = crate::audit::keys_of(&[&source]);
+    log.chain_import(&a, &sqlite_source(&source), &source_keys)
+        .unwrap();
+    let scoped = attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, scoped).unwrap();
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 5);
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let six = log.chain_append(&a, record(10), PLAIN).unwrap();
+    let chain =
+        attenuo_audit::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let forged = attenuo_audit::Checkpoint::sign_in(
+        &source.detached_signer(),
+        &chain,
+        6,
+        &six.entry_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('chain-s', 6, '{}', '{}', '{}', '{}')",
+            forged.head_hash, forged.at, forged.kid, forged.signature
+        ),
+    )
+    .unwrap();
+    let seqs = |log: &attenuo_audit::PostgresAudit| {
+        log.chain_checkpoints_between(&a, 0, u64::MAX)
+            .unwrap()
+            .iter()
+            .map(|c| c.seq)
+            .collect::<Vec<_>>()
+    };
+    // The imported section's checkpoints at 2 and 4 count under the source's key; its
+    // version 2 checkpoint at 6 does not.
+    assert_eq!(seqs(&log), vec![2, 4, 5]);
+    let report = log
+        .chain_verify_signed(&a, &log.chain_trust(&a).uncapped_keys())
+        .unwrap();
+    assert_eq!(
+        report
+            .bad_checkpoints
+            .iter()
+            .map(|b| (b.seq, b.reason.contains("for the imported section only")))
+            .collect::<Vec<_>>(),
+        vec![(6, true)],
+        "{report:?}"
+    );
+    // The source's key is never trusted for every row of the chain: such a trust is refused,
+    // and one that holds it for every row and as a source's key keeps it to the section.
+    let full = attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&source, &target]));
+    let r = log.chain_apply_trust(&a, full.clone());
+    assert!(
+        matches!(&r, Err(attenuo_audit::AuditError::ChainNotServed(m)) if m.contains("as a source's key only")),
+        "{r:?}"
+    );
+    log.chain_apply_trust(&a, full.with_source_keys(&source_keys))
+        .unwrap();
+    assert_eq!(seqs(&log), vec![2, 4, 5]);
+    // The store's own chain is given no source's key: its rows are all version 1.
+    attenuo_audit::AuditLog::apply_checkpoint_trust(
+        &log,
+        attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&target]))
+            .with_source_keys(&source_keys),
+    );
+    let store = attenuo_audit::AuditLog::checkpoint_trust(&log);
+    assert!(!store.kids().any(|k| k == source.key_id()), "{store:?}");
+    assert!(store.kids().any(|k| k == target.key_id()), "{store:?}");
 }
