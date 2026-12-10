@@ -328,6 +328,8 @@ pub(crate) async fn reload_tenants(
                 |d| {
                     d.set_tenants(&next);
                     d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
+                    // A tenant's keys reload recorded ahead of its swap stays named.
+                    crate::cluster_status::settle_keys(s, d);
                 },
                 None,
                 None,

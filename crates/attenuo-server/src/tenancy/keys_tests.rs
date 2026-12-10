@@ -2617,3 +2617,25 @@ fn platform_issuer_config() -> IssuerConfig {
         default_ttl: time::Duration::minutes(5),
     }
 }
+
+/// A tenant held because its chain could not be judged keeps, for the cluster's digests, the
+/// keys its entry had: the keys in force, or the keys an earlier hold kept (a hold at start of
+/// a tenant already held). Any other error holds none.
+#[test]
+fn a_hold_keeps_the_keys_the_entry_had() {
+    let keys = Arc::new(
+        crate::issuer_keys::IssuerKeys::new(Issuer::generate(platform_issuer_config())).unwrap(),
+    );
+    let digest = crate::cluster_status::keys_digest(&keys);
+    let held = Unjudged::holding(Ok(Arc::clone(&keys)), "first".into());
+    assert_eq!(held.read_digest(), Some(digest.as_str()));
+    let again = KeyLoadError::Unjudged(held);
+    let held = Unjudged::holding(Err(&again), "second".into());
+    assert_eq!(held.read_digest(), Some(digest.as_str()));
+    assert_eq!(KeyLoadError::Unjudged(held).to_string(), "second");
+    let shared = KeyLoadError::Shared("another tenant's".into());
+    assert_eq!(
+        Unjudged::holding(Err(&shared), "third".into()).read_digest(),
+        None
+    );
+}

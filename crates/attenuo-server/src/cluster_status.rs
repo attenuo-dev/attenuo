@@ -18,14 +18,18 @@
 //!
 //! **The keys of the tenants and of the platform chain** (with `[tenancy]` on): one digest per
 //! tenant, `tenant-keys:<name>` ([`TENANT_KEYS_PREFIX`]), and one of the platform chain's key,
-//! `platform-keys` ([`PLATFORM_KEYS`]). With key files, the digest of the signing `kid` and
-//! every verifying `kid`, as the `keys` set's (`keys_digest`); with Vault, the digest of the
-//! pin (`key_version` and `expected_kids`), which needs no Vault call (`pin_digest`);
-//! [`NOKEY`] for a tenant without keys (disabled, or its keys refused). A tenant held because
-//! its chain could not be judged keeps the digest of the keys it read and holds. No digest
-//! holds a key or a `kid`: each is a SHA-256 of `kid`s, which are themselves digests of
-//! public keys, or of a pin. They are compared as the sets are, and a takeover whose keys
-//! differ from the ones in force is refused, with the same override.
+//! `platform-keys` ([`PLATFORM_KEYS`]): the digest of the signing `kid` and every verifying
+//! `kid` of the keys loaded, as the `keys` set's (`keys_digest`), with key files and with Vault
+//! alike, so two nodes that loaded different versions of a Vault key differ; [`NOKEY`] for a
+//! tenant without keys (disabled, or its keys refused as shared). A tenant held because its
+//! chain could not be judged keeps the digest of the keys it read and holds. A tenant whose
+//! keys this node could not read, or not in time, is [`UNREADABLE`] in memory; at a takeover
+//! it is held with no keys and keeps the digest in force, so it neither refuses the takeover
+//! nor changes what the next takeover compares. On disk, a Vault key is [`UNCHECKED`] (reading
+//! it connects to Vault). No digest holds a key or a `kid`: each is a SHA-256 of `kid`s, which
+//! are themselves digests of public keys. They are compared as the sets are, and a takeover
+//! whose keys differ from the ones in force is refused, with the same override. The platform
+//! chain's key is compared before the takeover puts it on the chain.
 //!
 //! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
 //! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
@@ -77,13 +81,13 @@ pub const TENANT_PREFIX: &str = "tenant:";
 pub const GUARD: &str = "guard";
 
 /// The prefix of a tenant's keys digest: `tenant-keys:<name>`, one per tenant other than the
-/// default that is loaded, with `[tenancy]` on (`keys_digest` or `pin_digest` of the keys
-/// it holds, [`NOKEY`] without keys). Compared after the tenants.
+/// default that is loaded, with `[tenancy]` on (`keys_digest` of the keys it holds, [`NOKEY`]
+/// without keys). Compared after the tenants.
 pub const TENANT_KEYS_PREFIX: &str = "tenant-keys:";
 
-/// The digest of the platform chain's key, with `[tenancy]` on: `keys_digest` or
-/// `pin_digest` of the key the platform chain signs with, [`NOKEY`] without one. Compared
-/// after the guard and before the tenants.
+/// The digest of the platform chain's key, with `[tenancy]` on: `keys_digest`'s form of the
+/// key the platform chain signs with and trusts, [`NOKEY`] without one. Compared after the
+/// guard and before the tenants.
 pub const PLATFORM_KEYS: &str = "platform-keys";
 
 /// The keys digest of a tenant, or of the platform chain, with no keys.
@@ -129,11 +133,14 @@ pub fn drift_set(digest: &str) -> Option<usize> {
 pub const NONE: &str = "none";
 
 /// The digest of a tenant whose files this node could not read for its report (the reason is
-/// in the report's `tenant_errors`). It differs from any digest, so it shows as drift.
+/// in the report's `tenant_errors`, or `key_errors` for key files), and in memory of a tenant
+/// whose keys could not be read or not in time. It differs from any digest, so it shows as
+/// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]`, between
-/// takeovers: reading them connects to Vault).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]` and of
+/// `[tenancy.vault]`, between takeovers: reading them connects to Vault; a tenant's key files
+/// a report did not read in time).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.
@@ -322,78 +329,56 @@ fn sha_hex(bytes: &[u8]) -> String {
 }
 
 /// The keys' digest: the signing `kid`, then every verifying `kid` in order. A `kid` is the
-/// digest of its public key, so the same digest means the same keys.
+/// digest of its public key, so the same digest means the same keys. Of the keys loaded, with
+/// key files and Vault alike.
 pub(crate) fn keys_digest(keys: &crate::issuer_keys::IssuerKeys) -> String {
     kids_digest(&keys.issuer.key_id(), keys.kids())
 }
 
-/// [`keys_digest`] of the signing `kid` `signing` and the verifying `kids`.
+/// [`keys_digest`] of the signing `kid` `signing` and the verifying `kids`, in any order.
 fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
     kids.sort();
     sha_hex(format!("signing {signing}\nverifying {}", kids.join(" ")).as_bytes())
 }
 
-/// The digest of a Vault key's pin: its `key_version` and its `expected_kids`, in order. Made
-/// under a text of its own, so it never equals a [`keys_digest`].
-pub(crate) fn pin_digest(pin: &crate::config::TenantVaultKey) -> String {
-    let version = match pin.key_version {
-        crate::config::VaultKeyVersion::Latest => "latest".to_owned(),
-        crate::config::VaultKeyVersion::Number(n) => n.to_string(),
-    };
-    let mut kids = pin.expected_kids.clone();
-    kids.sort();
-    sha_hex(
-        format!(
-            "vault pin\nkey_version {version}\nexpected_kids {}",
-            kids.join(" ")
-        )
-        .as_bytes(),
-    )
-}
-
-/// The keys digest of a tenant's `entry` in the keyring, from `source`: of the keys in force,
-/// or of the keys it read and holds while its chain is not judged
-/// ([`crate::tenancy::keys::Unjudged`]); [`NOKEY`] for a tenant whose keys were refused or
-/// could not be read. With Vault, the digest of the tenant's pin ([`NOKEY`] without one).
+/// The keys digest of the tenant `name`'s `entry` in the keyring, from `source`: of the keys
+/// in force (loaded from files or from Vault), or of the keys it read and holds while its
+/// chain is not judged ([`crate::tenancy::keys::Unjudged`]); [`UNREADABLE`] for a tenant
+/// whose keys could not be read, or not in time (a key file that cannot be read or is not a
+/// key, Vault's answer); [`NOKEY`] for a tenant whose keys were refused as another's, held
+/// with none read, or that has no Vault key (no pin: its files give none either).
 pub(crate) fn tenant_keys_digest(
     source: &crate::tenancy::keys::KeySource,
     name: &str,
     entry: &crate::tenancy::keys::TenantKeys,
 ) -> String {
-    let read = match entry.keys() {
-        Ok(keys) => Some(keys_digest(&keys)),
-        Err(crate::tenancy::keys::KeyLoadError::Unjudged(held)) => {
-            held.read_digest().map(str::to_owned)
+    use crate::tenancy::keys::KeyLoadError;
+    match entry.keys() {
+        Ok(keys) => keys_digest(&keys),
+        Err(KeyLoadError::Unjudged(held)) => held.read_digest().unwrap_or(NOKEY).to_owned(),
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
+            NOKEY.to_owned()
         }
-        Err(_) => None,
-    };
-    match (read, source.is_vault()) {
-        (None, _) => NOKEY.to_owned(),
-        (Some(_), true) => attenuo_core::TenantId::parse(name)
-            .ok()
-            .and_then(|t| source.vault_pin(&t))
-            .map_or_else(|| NOKEY.to_owned(), pin_digest),
-        (Some(d), false) => d,
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
+        Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
     }
 }
 
-/// The digest of the platform chain's key in force in `audit`, from `source`: of the `kid`
-/// the chain signs with and every `kid` its trust holds ([`keys_digest`]'s form, so it equals
-/// the digest of the key files that were put on it), or of the pin with Vault; [`NOKEY`] when
-/// the chain has no signer.
-fn platform_keys_in_memory(
-    source: &crate::tenancy::keys::KeySource,
-    audit: &dyn attenuo_audit::AuditStore,
-) -> String {
+/// Whether the config gives the tenant `name` a key: always with key files (a file that is
+/// missing is a key that cannot be read); with Vault, only with a pin.
+fn has_key(source: &crate::tenancy::keys::KeySource, name: &str) -> bool {
+    !source.is_vault()
+        || attenuo_core::TenantId::parse(name).is_ok_and(|t| source.vault_pin(&t).is_some())
+}
+
+/// The digest of the platform chain's key in force in `audit`: of the `kid` the chain signs
+/// with and every `kid` its trust holds ([`keys_digest`]'s form, so it equals the digest of
+/// the keys that were put on it, from files or Vault); [`NOKEY`] when the chain has no signer.
+fn platform_keys_in_memory(audit: &dyn attenuo_audit::AuditStore) -> String {
     let platform = attenuo_core::TenantId::platform();
     let Some(signing) = audit.chain_signer_kid(&platform) else {
         return NOKEY.to_owned();
     };
-    if source.is_vault() {
-        return source
-            .vault_pin(&platform)
-            .map_or_else(|| NOKEY.to_owned(), pin_digest);
-    }
     let kids = audit
         .chain_trust(&platform)
         .kids()
@@ -429,19 +414,50 @@ pub fn in_memory(state: &AppState) -> Digests {
     );
     d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
-    if let Some(tenancy) = state.tenancy() {
+    if state.tenancy().is_some() {
         d.set(GUARD, guard_digest(&state.tenants().guard_in_force()));
         d.set(
             PLATFORM_KEYS,
-            platform_keys_in_memory(tenancy.key_source(), &**state.unscoped_audit()),
+            platform_keys_in_memory(&**state.unscoped_audit()),
         );
     }
     let others = state.tenants().others();
     d.set_tenants(&others);
     if let Some(tenancy) = state.tenancy() {
         d.set_tenant_keys(tenancy.key_source(), &others, &state.tenants().keyring());
+        settle_keys(state, &mut d);
     }
     d
+}
+
+/// What the digests of the tenants' keys in `d` say for the digests in force, on this node:
+/// a tenant whose keys it could not read ([`UNREADABLE`]) keeps the digest its last takeover
+/// found in force (`Leadership::kept_keys`; dropped once the tenant is not unreadable), and a
+/// keys change recorded ahead of its swap ([`record_ahead`]) names its new keys.
+pub(crate) fn settle_keys(state: &AppState, d: &mut Digests) {
+    {
+        let mut kept = state
+            .leadership
+            .kept_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|name, _| d.0.get(name).is_none_or(|now| now == UNREADABLE));
+        for (name, digest) in kept.iter() {
+            if let Some(now) = d.0.get_mut(name) {
+                now.clone_from(digest);
+            }
+        }
+    }
+    let ahead = state
+        .leadership
+        .in_force_ahead
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (name, digest) in ahead.iter() {
+        if let Some(now) = d.0.get_mut(name) {
+            now.clone_from(digest);
+        }
+    }
 }
 
 /// The [`GUARD`] digest of `guard`: the SHA-256 of the file it was loaded from, [`NONE`]
@@ -490,9 +506,10 @@ pub(crate) struct OnDisk {
     /// it could not.
     pub(crate) guard_error: Option<String>,
     /// Each tenant whose key files could not be read, and `platform` when the platform chain's
-    /// could not, with why (its keys digest is [`UNREADABLE`]). Paths under the keys
-    /// directory are shown as `<keys>`; no text holds a key.
-    pub(crate) key_errors: BTreeMap<String, String>,
+    /// could not, with the error code of why (`key_file_unreadable`, `key_file_invalid`,
+    /// `key_duplicate`, `keys_signer_failed`; its keys digest is [`UNREADABLE`]). A code
+    /// only: no path, no `kid`, no key.
+    pub(crate) key_errors: BTreeMap<String, &'static str>,
 }
 
 impl OnDisk {
@@ -613,15 +630,12 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             });
         d.set(GUARD, guard);
         let scrub = Arc::clone(&tenancy);
-        let (found, keys) = state
-            .blocking(move |s| {
-                tenancy.files_states().map(|found| {
-                    let keys = keys_on_disk(&tenancy, &found, &s.metrics);
-                    (found, keys)
-                })
-            })
+        let reading = Arc::clone(&tenancy);
+        let found = state
+            .blocking(move |_| reading.files_states())
             .await
             .map_err(|e| format!("tenants: {e}"))?;
+        let keys = keys_on_disk(state, &tenancy, &found).await;
         d.0.retain(|k, _| !k.starts_with(TENANT_PREFIX) && !k.starts_with(TENANT_KEYS_PREFIX));
         for (name, state) in found {
             let digest = state.map(|(digest, _)| digest).unwrap_or_else(|e| {
@@ -632,8 +646,8 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         }
         // The keys: each tenant's, and the platform chain's, as their files are now.
         for (name, read) in keys {
-            let digest = read.unwrap_or_else(|e| {
-                key_errors.insert(name.clone(), e);
+            let digest = read.unwrap_or_else(|code| {
+                key_errors.insert(name.clone(), code);
                 UNREADABLE.to_owned()
             });
             if name == attenuo_core::tenant::PLATFORM {
@@ -663,58 +677,175 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     })
 }
 
-/// The keys digests of this node's key files, as they are on disk now (blocking): for each
-/// tenant of `found` (the tenants directory read now), the digest of its key files when its
+/// The keys digests of this node's key files, as they are on disk now: for each tenant of
+/// `found` (the tenants directory read now), the digest of its key files when its
 /// `tenant.toml` enables it, [`NOKEY`] when it disables it or there is no signing key file,
-/// [`UNREADABLE`] (with why) when its files cannot be read; then the platform chain's, under
-/// the name `platform`. With Vault, the digest of each pin read at start: nothing asks Vault.
-/// A key is never made here, and only `kid`s leave this function, never a key.
-fn keys_on_disk(
-    tenancy: &crate::tenancy::Tenancy,
+/// [`UNREADABLE`] when its `tenant.toml` cannot be read (said in `tenant_errors`) or, with the
+/// error code of why, when its key files cannot be read; then the platform chain's, under the
+/// name `platform`. With Vault, [`UNCHECKED`] for a key with a pin (reading it connects to
+/// Vault) and [`NOKEY`] for one without.
+///
+/// Bounded, as this runs every few seconds and at each `GET /admin/cluster`: only an enabled
+/// tenant's files are read, at most [`crate::tenancy::key_reload::KEY_READS_AT_ONCE`] at a
+/// time and all within [`crate::tenancy::key_reload::KEY_READ_DEADLINE`]; a read not ended by
+/// then is [`UNCHECKED`], and goes on on its thread. A tenant whose files a read of an earlier
+/// report still reads is [`UNCHECKED`] too, and not read again, so late reads never pile up.
+/// A key is never made here, and only `kid`s leave a read, never a key.
+async fn keys_on_disk(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
     found: &BTreeMap<String, Result<(String, bool), String>>,
-    metrics: &Arc<crate::metrics::Metrics>,
-) -> BTreeMap<String, Result<String, String>> {
-    let source = tenancy.key_source();
-    let scrub = |e: &dyn std::fmt::Display| source.scrub(&e.to_string());
-    let config = crate::state::issuer_config(tenancy.platform()).map_err(|e| scrub(&e));
-    let of = |tenant: &attenuo_core::TenantId| -> Result<String, String> {
-        if let Some(pin) = source.vault_pin(tenant) {
-            return Ok(pin_digest(pin));
-        }
-        let config = config.clone()?;
-        match source.read_files_for_report(tenant, config) {
-            // Vault, and no pin: no key.
-            None => Ok(NOKEY.to_owned()),
-            Some(Ok(None)) => Ok(NOKEY.to_owned()),
-            Some(Ok(Some(keys))) => Ok(keys_digest(&keys)),
-            Some(Err(e)) => Err(scrub(&e)),
-        }
-    };
-    let mut out = BTreeMap::new();
-    for (name, state) in found {
-        let digest = match (state, attenuo_core::TenantId::parse(name)) {
-            (Ok((_, true)), Ok(tenant)) => of(&tenant),
-            (Ok((_, false)), _) => Ok(NOKEY.to_owned()),
-            // The tenant's own files cannot be read (said in `tenant_errors`).
-            (Err(_), _) => Ok(UNREADABLE.to_owned()),
-            (Ok(_), Err(e)) => Err(e.to_string()),
+) -> BTreeMap<String, Result<String, &'static str>> {
+    use crate::tenancy::key_reload::{KEY_READS_AT_ONCE, KEY_READ_DEADLINE};
+    let (mut out, to_read) = keys_to_read(tenancy.key_source(), found);
+    #[cfg(not(test))]
+    let deadline = KEY_READ_DEADLINE;
+    #[cfg(test)]
+    let deadline = tenancy
+        .report_key_reads_deadline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(KEY_READ_DEADLINE);
+    let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
+    let mut reads = tokio::task::JoinSet::new();
+    for name in to_read {
+        // Not read until a read ends with its digest.
+        out.insert(name.clone(), Ok(UNCHECKED.to_owned()));
+        let Some(reading) = ReportKeyRead::start(tenancy, &name) else {
+            continue;
         };
-        out.insert(name.clone(), digest);
+        let (state, permits) = (Arc::clone(state), Arc::clone(&permits));
+        reads.spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            state
+                .blocking(move |s| (reading.name.clone(), reading.read(&s.metrics)))
+                .await
+        });
     }
-    let platform = attenuo_core::TenantId::platform();
-    let digest = match source.vault_pin(&platform) {
-        Some(pin) => Ok(pin_digest(pin)),
-        None if source.is_vault() => Ok(NOKEY.to_owned()),
-        None => config
-            .clone()
-            .and_then(|config| match source.read_platform(config, metrics) {
-                Ok(None) => Ok(NOKEY.to_owned()),
-                Ok(Some(keys)) => Ok(keys_digest(&keys)),
-                Err(e) => Err(scrub(&e)),
-            }),
-    };
-    out.insert(attenuo_core::tenant::PLATFORM.to_owned(), digest);
+    let until = tokio::time::Instant::now() + deadline;
+    loop {
+        match tokio::time::timeout_at(until, reads.join_next()).await {
+            Ok(Some(Ok((name, digest)))) => {
+                out.insert(name, digest);
+            }
+            // A read that panicked: its tenant stays not read.
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                reads.abort_all();
+                break;
+            }
+        }
+    }
     out
+}
+
+/// The keys digests of [`keys_on_disk`] that need no read, and the names whose key files it
+/// reads (each enabled tenant's and the platform chain's, with key files).
+fn keys_to_read(
+    source: &crate::tenancy::keys::KeySource,
+    found: &BTreeMap<String, Result<(String, bool), String>>,
+) -> (BTreeMap<String, Result<String, &'static str>>, Vec<String>) {
+    let platform = attenuo_core::tenant::PLATFORM;
+    let mut out: BTreeMap<String, Result<String, &'static str>> = BTreeMap::new();
+    let mut to_read = Vec::new();
+    // What a Vault key is on disk: not read.
+    let vault = |tenant: &attenuo_core::TenantId| {
+        if source.vault_pin(tenant).is_some() {
+            UNCHECKED.to_owned()
+        } else {
+            NOKEY.to_owned()
+        }
+    };
+    for (name, files) in found {
+        let digest = match (files, attenuo_core::TenantId::parse(name)) {
+            (Ok((_, false)), _) => NOKEY.to_owned(),
+            // The tenant's own files cannot be read (said in `tenant_errors`).
+            (Err(_), _) | (Ok(_), Err(_)) => UNREADABLE.to_owned(),
+            (Ok((_, true)), Ok(tenant)) if source.is_vault() => vault(&tenant),
+            (Ok((_, true)), Ok(_)) => {
+                to_read.push(name.clone());
+                continue;
+            }
+        };
+        out.insert(name.clone(), Ok(digest));
+    }
+    if source.is_vault() {
+        out.insert(
+            platform.to_owned(),
+            Ok(vault(&attenuo_core::TenantId::platform())),
+        );
+    } else {
+        to_read.push(platform.to_owned());
+    }
+    (out, to_read)
+}
+
+/// A cluster report's read of one tenant's key files (or the platform chain's, `platform`),
+/// in [`crate::tenancy::Tenancy::report_key_reads`] while it lives: dropped when the read ends,
+/// or when it is given up before it began.
+struct ReportKeyRead {
+    tenancy: Arc<crate::tenancy::Tenancy>,
+    name: String,
+}
+
+impl ReportKeyRead {
+    /// The read of `name`'s key files, `None` while an earlier one still runs.
+    fn start(tenancy: &Arc<crate::tenancy::Tenancy>, name: &str) -> Option<Self> {
+        tenancy
+            .report_key_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_owned())
+            .then(|| Self {
+                tenancy: Arc::clone(tenancy),
+                name: name.to_owned(),
+            })
+    }
+
+    /// Read the key files (blocking): their keys digest, [`NOKEY`] with no signing key file, or
+    /// the error code of why they cannot be read.
+    fn read(&self, metrics: &Arc<crate::metrics::Metrics>) -> Result<String, &'static str> {
+        #[cfg(test)]
+        {
+            let hook = self
+                .tenancy
+                .before_report_key_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(h) = hook {
+                h(&self.name);
+            }
+        }
+        let source = self.tenancy.key_source();
+        let config = crate::state::issuer_config(self.tenancy.platform())
+            .map_err(|_| "keys_signer_failed")?;
+        let read = if self.name == attenuo_core::tenant::PLATFORM {
+            source.read_platform(config, metrics)
+        } else {
+            let tenant =
+                attenuo_core::TenantId::parse(&self.name).map_err(|_| "key_file_unreadable")?;
+            source
+                .read_files_for_report(&tenant, config)
+                .unwrap_or(Ok(None))
+        };
+        match read {
+            Ok(None) => Ok(NOKEY.to_owned()),
+            Ok(Some(keys)) => Ok(keys_digest(&keys)),
+            Err(e) => Err(e.code()),
+        }
+    }
+}
+
+impl Drop for ReportKeyRead {
+    fn drop(&mut self) {
+        self.tenancy
+            .report_key_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.name);
+    }
 }
 
 /// The rollback checks of a takeover (ADR-0037 section 7, plan PR 8), its first step after
@@ -1050,8 +1181,6 @@ async fn promote_on_postgres(
     held: Vec<Pending>,
     rollback_check: Value,
 ) -> Result<(), String> {
-    let memory = in_memory(state);
-    let combined = memory.combined();
     let found = state
         .blocking(|s| {
             s.leadership
@@ -1069,6 +1198,19 @@ async fn promote_on_postgres(
         .keys()
         .checkpoint_keys
         .clone();
+    // A tenant whose keys this node could not read, or not in time, is held with no keys and
+    // keeps the keys digest in force (part one's rule: that tenant fails closed, the takeover
+    // goes on), so neither this takeover nor the next one compares keys it never read.
+    keep_in_force_keys(
+        state,
+        found
+            .as_ref()
+            .filter(|row| row.verify(&keys).is_ok())
+            .and_then(|row| Digests::parse(&row.digests))
+            .as_ref(),
+    );
+    let memory = in_memory(state);
+    let combined = memory.combined();
     // What differs from the digests in force: every set when their record does not verify
     // under a key the file lists, or does not parse.
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
@@ -1259,6 +1401,96 @@ async fn promote_on_postgres(
     Ok(())
 }
 
+/// A takeover's comparison of the platform chain's key it read (`keys`) with the newest record
+/// of the digests in force, before it puts that key on the platform chain or writes a record
+/// with it: the key cannot be taken off the chain again if the takeover is then refused. Passes
+/// when there is no record (the first leader), when the record does not verify under the
+/// default tenant's keys in memory or does not parse (the default keys may have changed on
+/// disk: the promotion compares every set under the keys its reload reads, and refuses), when
+/// the digests match, and when an operator accepted files over exactly that record (the
+/// promotion checks they are these files). Otherwise refused as the promotion refuses a set
+/// (`cluster_digest_mismatch`, counted as `platform_keys`), leaving the value that accepts
+/// these files when nothing but the platform chain's key differs.
+///
+/// # Errors
+///
+/// Why the takeover may not go on, as text.
+#[cfg(feature = "postgres")]
+pub(crate) fn platform_keys_before_install(
+    state: &AppState,
+    keys: &crate::issuer_keys::IssuerKeys,
+) -> Result<(), String> {
+    let Some(store) = state.leadership.cluster_store() else {
+        return Ok(());
+    };
+    let Some(row) = store
+        .newest_in_force()
+        .map_err(|e| format!("the digests in force could not be read: {e}"))?
+    else {
+        return Ok(());
+    };
+    let default_keys = state.tenants().default_tenant().keys();
+    let Some(old) = row
+        .verify(&default_keys.checkpoint_keys)
+        .ok()
+        .and_then(|()| Digests::parse(&row.digests))
+    else {
+        return Ok(());
+    };
+    let read = keys_digest(keys);
+    if old.0.get(PLATFORM_KEYS) == Some(&read) {
+        return Ok(());
+    }
+    if state
+        .leadership
+        .accepted_digests()
+        .is_some_and(|a| a.epoch == row.epoch && a.seq == row.seq)
+    {
+        return Ok(());
+    }
+    count_refused_takeover(&state.leadership.counters(), &[PLATFORM_KEYS.to_owned()]);
+    let mut files = in_memory(state);
+    files.set(PLATFORM_KEYS, read);
+    let wanted = DigestOverride {
+        combined: files.combined(),
+        epoch: row.epoch,
+        seq: row.seq,
+    };
+    tracing::error!(
+        differing = PLATFORM_KEYS,
+        accept_value = %wanted.value(),
+        "takeover refused before the platform chain's key is put on it: the key read differs \
+         from the one the last leader enforced (cluster_digest_mismatch); copy the leader's key \
+         files here, or, for keys changed on purpose, start this node with \
+         --accept-cluster-digests <accept_value>"
+    );
+    state.leadership.note_refused_override(Some(wanted));
+    Err(format!(
+        "cluster_digest_mismatch: this node's files differ from the digests in force in \
+         {PLATFORM_KEYS}"
+    ))
+}
+
+/// Keep the tenants' keys digests of `in_force` (the newest record of the digests in force,
+/// verified; `None` keeps none) for the tenants whose keys this node could not read
+/// ([`settle_keys`]).
+#[cfg(feature = "postgres")]
+fn keep_in_force_keys(state: &AppState, in_force: Option<&Digests>) {
+    let kept = in_force
+        .map(|d| {
+            d.0.iter()
+                .filter(|(name, _)| name.starts_with(TENANT_KEYS_PREFIX))
+                .map(|(name, digest)| (name.clone(), digest.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    *state
+        .leadership
+        .kept_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
+}
+
 /// The record of a leader's reload in the digests in force, held from the reload's record
 /// (written with it) to its swap ([`record_reload`]). Dropped without [`done`](Self::done) (the
 /// reload failed after the record), the digests of what is in memory are recorded again.
@@ -1343,6 +1575,99 @@ pub(crate) fn record_in_force_now(state: &AppState) {
         }
     }
     let _ = state;
+}
+
+/// A change recorded in the digests in force ahead of its swap ([`record_ahead`]): while it
+/// lives, every record of the digests in force names its digest. Dropped, the change was made
+/// or given up: the digest leaves the overlay and the digests of what this node enforces are
+/// recorded again (a failure logged). So a change given up is not left in force, and one made
+/// is recorded with what it changed beside its own digest (another tenant that lost a key).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct InForceAhead<'a> {
+    state: &'a AppState,
+    name: String,
+}
+
+impl Drop for InForceAhead<'_> {
+    fn drop(&mut self) {
+        {
+            let _lock = self
+                .state
+                .leadership
+                .in_force_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.state
+                .leadership
+                .in_force_ahead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.name);
+        }
+        record_in_force_now(self.state);
+    }
+}
+
+/// Record the digests in force with the digest named `name` (a tenant's keys) set to
+/// `digest`, before the change that puts it in force writes its record or makes its swap: on
+/// a leader on Postgres serving a term. For a change whose record goes in a tenant's own
+/// chain, which cannot commit with the digests in force: no such change is in force on any
+/// node, or recorded, before the digests in force name it. A crash at any point after leaves
+/// the digests in force naming the new digest: a standby whose files give the old one is
+/// refused at its takeover; one whose files give the new one takes over and judges the
+/// tenant's chain under the keys it reads, as every takeover does. Elsewhere nothing, and
+/// `None`. The returned write keeps `digest` in every record of the digests in force made
+/// until it is dropped ([`InForceAhead`]). Takes the in-force lock for the write only, so
+/// it may be called with no keyring lock held and the keyring lock taken after.
+///
+/// # Errors
+///
+/// `503 cluster_in_force_unrecorded` when the digests in force could not be written: the
+/// change is refused, and nothing was written.
+pub(crate) fn record_ahead<'a>(
+    state: &'a AppState,
+    name: &str,
+    digest: String,
+) -> Result<Option<InForceAhead<'a>>, ApiError> {
+    #[cfg(feature = "postgres")]
+    if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
+        state.leadership.cluster_store(),
+        crate::cluster::Scope::current(),
+    ) {
+        let _lock = state
+            .leadership
+            .in_force_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ahead = || {
+            state
+                .leadership
+                .in_force_ahead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        ahead().insert(name.to_owned(), digest);
+        let digests = in_memory(state);
+        if let Err(e) = store.record_in_force(
+            epoch,
+            &digests.json(),
+            &state
+                .tenants()
+                .default_tenant()
+                .keys()
+                .issuer
+                .detached_signer(),
+        ) {
+            ahead().remove(name);
+            return Err(in_force_refused(name, &e));
+        }
+        return Ok(Some(InForceAhead {
+            state,
+            name: name.to_owned(),
+        }));
+    }
+    let _ = (state, name, digest);
+    Ok(None)
 }
 
 /// The audit record of an `/admin/*/reload` that passed its checks, as [`record_reload`]
@@ -2307,13 +2632,8 @@ mod tests {
     /// pin's digest is made under a text of its own: it never equals a keys digest, and
     /// neither holds a key, a `kid` or a version as text.
     #[test]
-    fn a_keys_digest_holds_kids_only_and_a_pin_digest_is_its_own() {
-        let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
-            issuer: "https://attenuo.example".into(),
-            audience: "attenuo-test".into(),
-            max_depth: 4,
-            default_ttl: time::Duration::minutes(5),
-        });
+    fn a_keys_digest_holds_kids_only_in_any_order() {
+        let issuer = test_issuer();
         let kid = issuer.key_id();
         let pem = issuer.private_key_pem();
         let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
@@ -2323,22 +2643,191 @@ mod tests {
             sha_hex(format!("signing {kid}\nverifying {kid}").as_bytes()),
             "the keys set's digest changed"
         );
-        let pin = crate::config::TenantVaultKey {
-            key_version: crate::config::VaultKeyVersion::Number(3),
-            expected_kids: vec![kid.clone()],
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!digest.contains(&kid) && !pem.contains(digest.as_str()));
+        // The verifying `kid`s in any order: the platform chain's trust lists them in its own
+        // order, the key files in theirs.
+        let (a, b) = ("kid-a".to_owned(), "kid-b".to_owned());
+        assert_eq!(
+            kids_digest(&a, vec![a.clone(), b.clone()]),
+            kids_digest(&a, vec![b.clone(), a.clone()])
+        );
+        assert_ne!(
+            kids_digest(&a, vec![a.clone(), b.clone()]),
+            kids_digest(&b.clone(), vec![a, b]),
+            "the signing kid counts"
+        );
+    }
+
+    fn test_issuer() -> attenuo_token::Issuer {
+        attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+    }
+
+    /// A tenant's keys digest in memory is of the keys it loaded, whatever their source: two
+    /// nodes that loaded two versions of one Vault key (`key_version = "latest"`, read at two
+    /// times) differ. A tenant whose keys could not be read, or not in time, is `unreadable`;
+    /// one refused a key as another's is `nokey`; one held keeps the digest of what it read.
+    #[test]
+    fn a_tenants_keys_digest_is_of_the_keys_it_loaded() {
+        use crate::tenancy::keys::{KeyLoadError, KeySource, TenantKeys, Unjudged};
+        let files = KeySource::Directory("/keys".into());
+        let (k1, k2) = (test_issuer(), test_issuer());
+        let k1 = crate::issuer_keys::IssuerKeys::new(k1).unwrap();
+        let k2 = crate::issuer_keys::IssuerKeys::new(k2).unwrap();
+        let loaded = |k: &crate::issuer_keys::IssuerKeys| {
+            let again = crate::issuer_keys::IssuerKeys::new(
+                attenuo_token::Issuer::from_pem(
+                    k.issuer.config().clone(),
+                    &k.issuer.private_key_pem(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Ok(again)))
         };
-        let pinned = pin_digest(&pin);
-        assert_ne!(pinned, digest);
-        let latest = crate::config::TenantVaultKey {
-            key_version: crate::config::VaultKeyVersion::Latest,
-            ..pin.clone()
-        };
-        assert_ne!(pin_digest(&latest), pinned, "the version is pinned");
-        for d in [&digest, &pinned] {
-            assert_eq!(d.len(), 64);
-            assert!(d.bytes().all(|b| b.is_ascii_hexdigit()));
-            assert!(!d.contains(&kid) && !pem.contains(d.as_str()));
+        assert_eq!(loaded(&k1), keys_digest(&k1));
+        assert_ne!(
+            loaded(&k1),
+            loaded(&k2),
+            "two versions loaded do not compare equal"
+        );
+        let unreadable = KeyLoadError::File(
+            crate::issuer_keys::KeyFileError::Unreadable {
+                path: "signing.pem".into(),
+                why: "gone".into(),
+            },
+            String::new(),
+        );
+        let late = KeyLoadError::Signer("not read in time".into());
+        for e in [unreadable, late] {
+            assert_eq!(
+                tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(e))),
+                UNREADABLE
+            );
         }
+        let shared = KeyLoadError::Shared("another tenant's".into());
+        assert_eq!(
+            tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(shared))),
+            NOKEY
+        );
+        let held = KeyLoadError::Unjudged(Unjudged::of("held".into(), Some(&k2)));
+        assert_eq!(
+            tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(held))),
+            keys_digest(&k2)
+        );
+        let none = KeyLoadError::Unjudged("held".into());
+        assert_eq!(
+            tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(none))),
+            NOKEY
+        );
+
+        // With Vault: acme pinned to `latest`, beta with no pin. What acme loaded counts, not
+        // its pin; beta has no key to read.
+        let pin = crate::config::TenantVaultKey {
+            key_version: crate::config::VaultKeyVersion::Latest,
+            expected_kids: Vec::new(),
+        };
+        let vault = KeySource::Vault {
+            prefix: "tenant-".into(),
+            pins: [("acme".to_owned(), pin)].into(),
+            platform: None,
+            connection: None,
+        };
+        let from_vault = |k: &crate::issuer_keys::IssuerKeys| {
+            let again = attenuo_token::Issuer::from_pem(
+                k.issuer.config().clone(),
+                &k.issuer.private_key_pem(),
+            )
+            .unwrap();
+            tenant_keys_digest(
+                &vault,
+                "acme",
+                &TenantKeys::for_tests(Ok(crate::issuer_keys::IssuerKeys::new(again).unwrap())),
+            )
+        };
+        assert_eq!(from_vault(&k1), keys_digest(&k1));
+        assert_ne!(from_vault(&k1), from_vault(&k2));
+        let failed = || KeyLoadError::Signer("Vault did not answer".into());
+        assert_eq!(
+            tenant_keys_digest(&vault, "acme", &TenantKeys::for_tests(Err(failed()))),
+            UNREADABLE
+        );
+        assert_eq!(
+            tenant_keys_digest(&vault, "beta", &TenantKeys::for_tests(Err(failed()))),
+            NOKEY
+        );
+    }
+
+    /// The platform chain's digest in memory is of the key on the chain (its signer and its
+    /// trust), the form of the key files' digest, whatever their source; `nokey` with none.
+    #[test]
+    fn the_platform_keys_digest_is_of_the_key_on_the_chain() {
+        let audit = attenuo_audit::SqliteAudit::open_in_memory().unwrap();
+        assert_eq!(platform_keys_in_memory(&audit), NOKEY);
+        let retired = test_issuer();
+        let mut signing = test_issuer();
+        let config = signing.config().clone();
+        signing
+            .trust_previous_key(&retired.private_key_pem())
+            .unwrap();
+        let keys = crate::issuer_keys::IssuerKeys::new(signing).unwrap();
+        assert_eq!(keys.kids().len(), 2);
+        crate::tenancy::platform::install(&audit, &keys).unwrap();
+        assert_eq!(platform_keys_in_memory(&audit), keys_digest(&keys));
+        let other =
+            crate::issuer_keys::IssuerKeys::new(attenuo_token::Issuer::generate(config)).unwrap();
+        crate::tenancy::platform::install(&audit, &other).unwrap();
+        assert_eq!(platform_keys_in_memory(&audit), keys_digest(&other));
+        assert_ne!(keys_digest(&other), keys_digest(&keys));
+    }
+
+    /// On disk, a Vault key is not read: `unchecked` with a pin (reading it connects to Vault),
+    /// for a pinned tenant and a pinned platform alike, `nokey` without one. With key files,
+    /// each enabled tenant's files and the platform chain's are read; a disabled tenant's are
+    /// not.
+    #[test]
+    fn on_disk_a_vault_key_is_not_read_and_key_files_are() {
+        use crate::tenancy::keys::KeySource;
+        let found: BTreeMap<String, Result<(String, bool), String>> = [
+            ("acme".to_owned(), Ok(("d1".to_owned(), true))),
+            ("beta".to_owned(), Ok(("d2".to_owned(), true))),
+            ("gone".to_owned(), Ok(("d3".to_owned(), false))),
+            ("torn".to_owned(), Err("cannot be read".to_owned())),
+        ]
+        .into();
+        let pin = crate::config::TenantVaultKey {
+            key_version: crate::config::VaultKeyVersion::Number(2),
+            expected_kids: Vec::new(),
+        };
+        let vault = |platform: Option<crate::config::TenantVaultKey>| KeySource::Vault {
+            prefix: "tenant-".into(),
+            pins: [("acme".to_owned(), pin.clone())].into(),
+            platform,
+            connection: None,
+        };
+        let digest = |out: &BTreeMap<String, Result<String, &'static str>>, name: &str| {
+            out[name].clone().unwrap()
+        };
+        let (out, to_read) = keys_to_read(&vault(Some(pin.clone())), &found);
+        assert!(to_read.is_empty(), "{to_read:?}");
+        assert_eq!(digest(&out, "acme"), UNCHECKED);
+        assert_eq!(digest(&out, "beta"), NOKEY);
+        assert_eq!(digest(&out, "gone"), NOKEY);
+        assert_eq!(digest(&out, "torn"), UNREADABLE);
+        assert_eq!(digest(&out, attenuo_core::tenant::PLATFORM), UNCHECKED);
+        let (out, _) = keys_to_read(&vault(None), &found);
+        assert_eq!(digest(&out, attenuo_core::tenant::PLATFORM), NOKEY);
+
+        let (out, to_read) = keys_to_read(&KeySource::Directory("/keys".into()), &found);
+        assert_eq!(to_read, ["acme", "beta", attenuo_core::tenant::PLATFORM]);
+        assert_eq!(digest(&out, "gone"), NOKEY);
+        assert_eq!(digest(&out, "torn"), UNREADABLE);
     }
 
     #[test]

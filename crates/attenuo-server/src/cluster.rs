@@ -344,6 +344,16 @@ pub struct Leadership {
     /// ([`crate::cluster_status`]).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
+    /// Digests a leader's change records in force before it puts them in force, by digest
+    /// name, from that record until the change is made or given up: every record of the
+    /// digests in force made meanwhile names them (`crate::cluster_status::record_ahead`).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) in_force_ahead: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The keys digests of the digests in force that this node's last takeover kept for the
+    /// tenants whose keys it could not read, by digest name
+    /// (`crate::cluster_status::settle_keys`).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) kept_keys: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// The files an operator accepted over one record of the digests in force
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
     accepted_digests: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
@@ -409,6 +419,8 @@ impl Leadership {
             backoff,
             reload_timeout: std::sync::Mutex::new(reload_timeout),
             in_force_lock: std::sync::Mutex::new(()),
+            in_force_ahead: std::sync::Mutex::default(),
+            kept_keys: std::sync::Mutex::default(),
             accepted_digests: std::sync::Mutex::new(None),
             refused_override: std::sync::Mutex::new(None),
             held_records: std::sync::Mutex::new(None),

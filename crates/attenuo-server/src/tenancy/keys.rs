@@ -184,6 +184,17 @@ impl Unjudged {
         }
     }
 
+    /// A tenant held now, with why as `shown`, whose entry had the keys `before`: the keys it
+    /// had are the ones held, and a tenant already held keeps the keys it holds. Any other
+    /// error holds none.
+    pub(crate) fn holding(before: Result<Arc<IssuerKeys>, &KeyLoadError>, shown: String) -> Self {
+        match before {
+            Ok(keys) => Self::of(shown, Some(&keys)),
+            Err(KeyLoadError::Unjudged(held)) => held.with_shown(shown),
+            Err(_) => shown.into(),
+        }
+    }
+
     /// The cluster digest of the keys held, when keys were read.
     pub(crate) fn read_digest(&self) -> Option<&str> {
         self.read.as_deref()
@@ -1176,6 +1187,16 @@ impl TenantKeys {
             issuer_url,
             keys: keys.map(SharedKeys::new),
             reload: Arc::clone(&self.reload),
+        }
+    }
+
+    /// Tests: an entry with `keys`, or why it has none.
+    #[cfg(test)]
+    pub(crate) fn for_tests(keys: Result<IssuerKeys, KeyLoadError>) -> Self {
+        Self {
+            issuer_url: String::new(),
+            keys: keys.map(SharedKeys::new),
+            reload: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

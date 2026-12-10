@@ -1817,13 +1817,7 @@ impl TenancyAtStart {
                 );
                 // The keys read and now held, for the cluster's digests (or those an earlier
                 // hold kept).
-                let held = match k.keys() {
-                    Ok(keys) => crate::tenancy::keys::Unjudged::of(shown, Some(&keys)),
-                    Err(crate::tenancy::keys::KeyLoadError::Unjudged(before)) => {
-                        before.with_shown(shown)
-                    }
-                    Err(_) => shown.into(),
-                };
+                let held = crate::tenancy::keys::Unjudged::holding(k.keys(), shown);
                 let refused = k.replaced(
                     k.issuer_url().to_owned(),
                     Err(crate::tenancy::keys::KeyLoadError::Unjudged(held)),

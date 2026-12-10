@@ -645,6 +645,25 @@ pub async fn reload_tenant_keys(
                 return Ok(Err(refusal));
             }
             let stores = s.stores_of(id.clone());
+            // The new keys in the digests in force first, on a leader on Postgres serving a
+            // term: the record goes in the tenant's chain, which cannot commit with them. So no
+            // node has the new keys in force, and no record names them, before the digests in
+            // force do; a reload whose digests in force cannot be written is refused
+            // (`cluster_in_force_unrecorded`) with nothing changed. Until `ahead` is dropped
+            // every record of the digests in force names the new keys; dropped, the digests of
+            // what is in force are recorded again: the old keys when the reload is given up,
+            // the new ones and the tenants that lost a key to them once it is made. A crash in
+            // between leaves the new keys in force: a standby with the old key files is
+            // refused at its takeover, one with the new ones judges the chain under them.
+            let ahead = if swapped {
+                crate::cluster_status::record_ahead(
+                    s,
+                    &format!("{}{name}", crate::cluster_status::TENANT_KEYS_PREFIX),
+                    crate::cluster_status::keys_digest(&new),
+                )?
+            } else {
+                None
+            };
             // A reload that passed its checks stands even when it cannot be recorded (logged
             // and counted), as the default tenant's, with two exceptions, applied only with
             // their record and refused when it cannot be written: a reload sent with
@@ -795,12 +814,11 @@ pub async fn reload_tenant_keys(
                 // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
                 crate::tenancy::forget_unserved(s);
             }
-            // The tenants' keys digests in the digests in force: on a leader on Postgres serving
-            // a term, after the swap (the record went in the tenant's own chain). A failure is
-            // logged, and the digests in force then name the keys before the change, so a
-            // standby with the new key files is refused at a takeover until they are recorded
-            // or accepted (fail closed).
-            crate::cluster_status::record_in_force_now(s);
+            // The digests in force once more, with every tenant whose keys the swap changed
+            // (a tenant that lost a key to this one has none). A failure is logged: the
+            // digests in force already name this tenant's new keys, and a standby whose files
+            // still give the loser its key is refused at its takeover (fail closed).
+            drop(ahead);
             tracing::info!(
                 tenant = %name,
                 signing_kid = %new_signing,
@@ -1211,9 +1229,10 @@ fn record_hook(state: &AppState, tenant: &str) {
 /// is never made. The overrides of a keys reload's checks are waived, as for the default
 /// tenant's keys in a takeover: the chain trusts exactly the keys read.
 ///
-/// What the last leader had in force for a tenant is not compared: the cluster records no
-/// digest of a tenant's keys (plan PR 7, owed), so a standby whose tenant key files differ
-/// from the leader's serves with its own.
+/// What the last leader had in force for a tenant is compared after this, at the promotion
+/// (`tenant-keys:<name>` in `crate::cluster_status`): a standby whose tenant key files give
+/// other keys is refused until an operator accepts them. A tenant whose key cannot be read,
+/// or not in time, is held with no keys and keeps the digest in force: the takeover goes on.
 ///
 /// The keys are read under every tenant's reload lock but with no keyring lock held; the
 /// keyring lock is taken only for the checks and the swap. Each re-read entry is a new one, so

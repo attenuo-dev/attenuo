@@ -113,6 +113,18 @@ pub struct Tenancy {
     /// meanwhile waits for it.
     pub(crate) head_reads:
         std::sync::Mutex<std::collections::BTreeMap<String, readiness::InFlightRead>>,
+    /// The tenants (and `platform`) whose key files a cluster report is reading now
+    /// (`crate::cluster_status::on_disk`): a report reads at most one tenant's files once at a
+    /// time, so reads that end late never pile up.
+    pub(crate) report_key_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Tests: run with the tenant's name on the blocking thread of a cluster report's read of
+    /// its key files, before it reads, so a test can hold a read past the report's bound.
+    #[cfg(test)]
+    pub(crate) before_report_key_read: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: the bound of a cluster report's reads of key files, in place of
+    /// [`key_reload::KEY_READ_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) report_key_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
     /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
     /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
     #[cfg(test)]
@@ -193,6 +205,11 @@ impl Tenancy {
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
             head_reads: std::sync::Mutex::default(),
+            report_key_reads: std::sync::Mutex::default(),
+            #[cfg(test)]
+            before_report_key_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            report_key_reads_deadline: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_head_read: std::sync::Mutex::new(None),
             #[cfg(test)]

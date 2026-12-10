@@ -462,8 +462,9 @@ pub(crate) fn finish_at_start(
 
 /// The takeover's re-run of the rules (D18 of the tenancy design), right after the version
 /// check and the rollback check and before the DPoP fence: the rules of a start, the platform
-/// key read again (made on a pending store with an empty platform chain), the platform chain
-/// judged under it, then, on a pending store, the step, with no checkpoint asked for (the
+/// key read again (made on a pending store with an empty platform chain), compared with the
+/// one the digests in force name (`crate::cluster_status::platform_keys_before_install`), the
+/// platform chain judged under it, then, on a pending store, the step, with no checkpoint asked for (the
 /// signer does not sign at the new term before the takeover's keys are in force). Nothing
 /// outside a state the test seams started.
 ///
@@ -566,6 +567,11 @@ fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resu
             &others,
         )?,
     };
+    // The key read against the one the last leader enforced, before it is judged, put on the
+    // platform chain or named by a record: none of that can be undone if the takeover is then
+    // refused for its digests.
+    #[cfg(feature = "postgres")]
+    crate::cluster_status::platform_keys_before_install(s, &keys).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "postgres")]
     if let Some(check) = s.leadership.full_check() {
         check
