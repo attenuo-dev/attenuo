@@ -15,7 +15,7 @@ authors:
 repository-code: "https://github.com/attenuo-dev/attenuo"
 license: Apache-2.0
 version: "0.3.0"
-date-released: "2026-12-09"
+date-released: "2026-12-10"
 keywords:
   - authorization
   - AI agents

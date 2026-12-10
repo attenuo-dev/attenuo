@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "attenuo-kms"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "attenuo-core",
  "attenuo-kms",

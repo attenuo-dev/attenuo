@@ -8,7 +8,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-09
+## [0.3.0] - 2026-12-10
 
 Upgrading from 0.2.1 migrates the database from schema version 5 to 20, and that cannot be undone: back up the database first. Many entries below are marked BREAKING; read them and the [upgrade notes](docs/release/0.3.0.md#upgrade-from-021) before you upgrade. The Security section has fixes that change what some clients and MCP servers see. Postgres with high availability, and console sign-in through an identity provider, are experimental. Multi-tenancy is partly built but cannot be turned on in this release. Customer-held encryption keys are partly built too, and `[encryption]` is refused at start. attenuo is still pre-alpha and has not been used in production.
 
