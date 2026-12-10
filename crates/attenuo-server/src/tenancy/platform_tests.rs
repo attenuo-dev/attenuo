@@ -573,28 +573,28 @@ fn a_key_found_where_the_step_makes_it_is_checked() {
     assert!(matches!(pending, TenancyState::Pending(_)));
     std::fs::copy(f.root.join("issuer.pem"), f.key_file()).unwrap();
     let default_kid = f.kid_on_disk();
-    let e = make_checked(
+    let Err(e) = make_checked(
         &pending,
         tenancy.key_source(),
         tenancy.platform(),
         &state.metrics,
         &[default_kid].into(),
-    )
-    .err()
-    .expect("refused");
+    ) else {
+        panic!("refused");
+    };
     assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
     // And a key the first record does not name.
     let enabled = state.unscoped_audit().tenancy_state().unwrap();
     std::fs::write(f.key_file(), f.new_key_pem().as_bytes()).unwrap();
-    let e = make_checked(
+    let Err(e) = make_checked(
         &enabled,
         tenancy.key_source(),
         tenancy.platform(),
         &state.metrics,
         &BTreeSet::new(),
-    )
-    .err()
-    .expect("refused");
+    ) else {
+        panic!("refused");
+    };
     assert!(format!("{e:#}").contains(PLATFORM_KEY_MISMATCH), "{e:#}");
 }
 

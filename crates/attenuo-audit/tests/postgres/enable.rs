@@ -299,11 +299,8 @@ fn a_first_record_the_runtime_role_plants_is_checked() {
         .unwrap()
         .unwrap()
         .entry_hash;
-    let forged = if head.starts_with('0') {
-        format!("1{}", &head[1..])
-    } else {
-        format!("0{}", &head[1..])
-    };
+    let mut forged = head.clone();
+    forged.replace_range(0..1, if head.starts_with('0') { "1" } else { "0" });
     let info = attenuo_core::TenancyInfo {
         step: attenuo_core::TenancyStep::PlatformStart,
         platform_genesis: attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM),
