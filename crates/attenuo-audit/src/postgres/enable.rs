@@ -53,7 +53,7 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
         .map(|r| get(&r, 0))
         .transpose()?;
     let tenant_chains: bool = get(
-        &tx.query_one("SELECT EXISTS (SELECT 1 FROM chain_meta)", &[])?,
+        &tx.query_one("SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)", &[])?,
         0,
     )?;
     let platform_rows: bool = get(

@@ -37,8 +37,11 @@ pub(super) fn facts_in(conn: &mut Connection) -> Result<TenancyFacts, AuditError
 /// The facts, read on `conn` (in the caller's transaction).
 fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
     let marker = meta(conn, TENANCY_MARKER_KEY)?;
-    let tenant_chains: bool =
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM chain_meta)", [], |r| r.get(0))?;
+    let tenant_chains: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
     let platform_rows: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = ?1)",
         [PLATFORM],
