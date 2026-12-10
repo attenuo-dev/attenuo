@@ -255,6 +255,8 @@ macro_rules! with_cases {
             imported_chains_an_import_no_key_authenticates_is_refused => cases::imported_chains::an_import_no_key_authenticates_is_refused, [SignedLog];
             imported_chains_an_imported_section_the_store_cannot_check_is_never_left_out => cases::imported_chains::an_imported_section_the_store_cannot_check_is_never_left_out, [SignedLog];
             imported_chains_an_import_signed_by_a_key_of_the_chain_is_refused => cases::imported_chains::an_import_signed_by_a_key_of_the_chain_is_refused, [SignedLog];
+            imported_chains_a_source_key_never_vouches_for_the_tenants_own_rows => cases::imported_chains::a_source_key_never_vouches_for_the_tenants_own_rows, [SignedLog];
+            imported_chains_an_imported_section_with_no_head_checkpoint_is_never_left_out => cases::imported_chains::an_imported_section_with_no_head_checkpoint_is_never_left_out, [SignedLog, RawEdit];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).

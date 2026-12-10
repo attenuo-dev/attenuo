@@ -607,6 +607,115 @@ pub fn an_import_signed_by_a_key_of_the_chain_is_refused(f: &dyn Factory) {
     );
 }
 
+/// A source's key never vouches for the tenant's own rows, whichever order the keys and the
+/// import come in: after the import, the chain refuses it as its signer and refuses a trust
+/// that holds it for every row (the store reads the keys that signed the imported section,
+/// so this holds before the chain is given the source's keys, and after a restart); given
+/// first as a source's key, it is refused as the signer too. Held for every row and as a
+/// source's key in one trust, the mark wins, so the trust is taken.
+pub fn a_source_key_never_vouches_for_the_tenants_own_rows(f: &dyn Factory) {
+    let name = f.name();
+    let (source, import) = unpruned_source(f);
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let promoted = |r: Result<(), AuditError>, why: &str| match r {
+        Err(AuditError::ChainNotServed(m)) => assert!(m.contains(why), "{name}: {m}"),
+        other => panic!("{name}: {other:?} (wanted: {why})"),
+    };
+    let as_signer = "it is a source's key";
+    let for_every_row = "it signed a row of the chain's imported section";
+    // The import first, with no trust given yet.
+    let h = tenant("chain-h");
+    log.chain_import(&h, &import, &keys(&source)).unwrap();
+    promoted(
+        log.chain_set_signer(&h, Some(source.detached_signer()))
+            .map(drop),
+        as_signer,
+    );
+    promoted(
+        log.chain_apply_trust(&h, CheckpointTrust::of_keys(&keys_of(&[&source, &issuer]))),
+        for_every_row,
+    );
+    let all =
+        CheckpointTrust::of_keys(&keys_of(&[&source, &issuer])).with_source_keys(&keys(&source));
+    log.chain_apply_trust(&h, all).unwrap();
+    assert_eq!(
+        log.chain_trust(&h).source_kids().collect::<Vec<_>>(),
+        vec![source.key_id().as_str()],
+        "{name}"
+    );
+    promoted(
+        log.chain_set_signer(&h, Some(source.detached_signer()))
+            .map(drop),
+        as_signer,
+    );
+    // A signer that is no source's key is taken.
+    let (_other_switch, other) = switched_issuer();
+    log.chain_set_signer(&h, Some(other.detached_signer()))
+        .unwrap();
+    // The source's key first, the signer after.
+    let i = tenant("chain-i");
+    log.chain_apply_trust(&i, scoped(&issuer, &source)).unwrap();
+    promoted(
+        log.chain_set_signer(&i, Some(source.detached_signer()))
+            .map(drop),
+        as_signer,
+    );
+    log.chain_import(&i, &import, &keys(&source)).unwrap();
+    assert_eq!(log.chain_signer_kid(&i), Some(issuer.key_id()), "{name}");
+}
+
+/// While the imported section is there, its head's checkpoint is what vouches for it: with no
+/// checkpoint at `v2_from_seq - 1` to judge, a prune and an export that reaches into the
+/// section are refused, as for one that does not verify. An export from `v2_from_seq` on holds
+/// nothing of the section and goes on.
+pub fn an_imported_section_with_no_head_checkpoint_is_never_left_out(f: &dyn Factory) {
+    let name = f.name();
+    let (source, import) = unpruned_source(f);
+    // The source's checkpoints at 2 and 4 stay; its head's at 5 is removed from the chain
+    // after the import (the import itself needs it), as someone who can write the store could.
+    let (_switch, issuer, db) = signed(f, 3);
+    let log = db.raw_audit();
+    let a = tenant("chain-j");
+    log.chain_import(&a, &import, &keys(&source)).unwrap();
+    log.chain_apply_trust(&a, scoped(&issuer, &source)).unwrap();
+    log.chain_append(&a, record(20), PLAIN).unwrap();
+    assert_eq!(
+        log.chain_checkpoint_signed(&a, now()).unwrap().seq,
+        6,
+        "{name}"
+    );
+    let ra = log.chain_retention(&a).unwrap();
+    let export = |from: u64| {
+        let mut out = Vec::new();
+        ra.write_export(from, 6, "2026-01-01T00:00:00Z".into(), &mut out)
+            .map(|_| ())
+    };
+    // With the head's checkpoint, both go on; from v2_from_seq the check is not needed.
+    export(1).unwrap();
+    export(6).unwrap();
+    f.edit(
+        &db.in_tenant("chain-j"),
+        crate::factory::Edit::DeleteCheckpoint(5),
+    );
+    let r = export(1);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(CANNOT_CHECK) && m.contains("at seq 5")),
+        "{name}: {r:?}"
+    );
+    export(6).unwrap();
+    let any_age = attenuo_audit::PruneLimits {
+        min_age: time::Duration::ZERO,
+        ..limits()
+    };
+    let r = ra.prune_through_expecting(6, None, &Default::default(), &any_age, &prune_record);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains("at seq 5")),
+        "{name}: {r:?}"
+    );
+    assert_eq!(log.chain_range(&a, 1, 1).unwrap()[0].seq, 1, "{name}");
+}
+
 /// Every store answers the form of a chain: none before its first write, the native form for
 /// a chain it started; the default tenant has no `chain_meta`. An import onto a tenant in use,
 /// or of nothing, is refused on every store, the memory store included, which keeps no
