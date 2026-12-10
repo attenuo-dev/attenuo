@@ -122,13 +122,18 @@ export function mockFetch(handler: (seen: Seen) => Response | Promise<Response>)
       body: typeof raw === "string" ? JSON.parse(raw) : undefined,
     };
     calls.push(seen);
+    const id = (seen.body as { id?: unknown } | undefined)?.id;
+    if (typeof id === "number") answeredId = id;
     return handler(seen);
   };
   return { fetch, calls };
 }
 
+/** The id of the last JSON-RPC request a `mockFetch` saw: `rpcOk` and `rpcErr` answer it. */
+let answeredId = 1;
+
 export function rpcOk(result: unknown, headers: Record<string, string> = {}) {
-  return jsonResponse({ jsonrpc: "2.0", id: 1, result }, 200, headers);
+  return jsonResponse({ jsonrpc: "2.0", id: answeredId, result }, 200, headers);
 }
 
 export function rpcErr(
@@ -138,5 +143,9 @@ export function rpcErr(
   status = 200,
   headers: Record<string, string> = {},
 ) {
-  return jsonResponse({ jsonrpc: "2.0", id: 1, error: { code, message, data } }, status, headers);
+  return jsonResponse(
+    { jsonrpc: "2.0", id: answeredId, error: { code, message, data } },
+    status,
+    headers,
+  );
 }

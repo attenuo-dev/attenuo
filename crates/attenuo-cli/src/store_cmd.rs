@@ -209,7 +209,7 @@ mod imp {
             }
             Err(e @ ImportError::Refused { .. }) => {
                 let code = e.code().unwrap_or_default();
-                let text = render::escape_controls(&e.to_string());
+                let text = render::escape_quoted(&e.to_string());
                 if json {
                     print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
                 } else {
@@ -230,7 +230,7 @@ mod imp {
                 Ok(Outcome::Exit(UNFINISHED))
             }
             Err(e @ ImportError::NotConfirmed { committed, .. }) => {
-                let text = render::escape_controls(&e.to_string());
+                let text = render::escape_quoted(&e.to_string());
                 if json {
                     print_json(&json!({"ok": false, "not_confirmed": text,
                                        "committed": committed}))?;
@@ -330,7 +330,7 @@ mod imp {
         };
         if let ImportError::Refused { .. } = **inner {
             let code = inner.code().unwrap_or_default();
-            let text = render::escape_controls(&inner.to_string());
+            let text = render::escape_quoted(&inner.to_string());
             let v = json!({"ok": false, "code": code,
                            "unfinished": format!("a check refused during the copy: {text}"),
                            "refused": {"code": code, "detail": text}});
@@ -347,7 +347,7 @@ mod imp {
                 ],
             );
         }
-        let text = render::escape_controls(&e.to_string());
+        let text = render::escape_quoted(&e.to_string());
         (
             json!({"ok": false, "unfinished": text, "code": e.code()}),
             vec![

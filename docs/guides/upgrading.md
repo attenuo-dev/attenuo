@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 20 |
+| 0.3.0 | prepared on `main`, not tagged yet | 20 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -79,11 +79,21 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 | **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
 | **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
 
-## Upgrading from 0.2.1 to the next release
+## Upgrading from 0.3.0 to the next release
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
-### Every BREAKING change since 0.2.1
+### Every BREAKING change since 0.3.0
+
+- `attenuo_server::operators::ScopeKind::PlatformUnprefixed` is gone: `POST /admin/keys/reload` and `POST /admin/audit/prune` are `ScopeKind::Tenant` (remove the arm from a `match`).
+
+## Upgrading from 0.2.1 to 0.3.0
+
+The CHANGELOG's 0.3.0 section is the full record, and the [0.3.0 release notes](../release/0.3.0.md#upgrade-from-021) have the steps. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` checks this list against that section too.
+
+**The database goes from schema 5 to schema 20.** 0.2.1 wrote schema 5. The first start of 0.3.0 on the file migrates it one step at a time, 6 to 20, each step in its own transaction, before the server listens ([How the database is upgraded](#how-the-database-is-upgraded)). No step rewrites an audit row. **Back up the database and the issuer key first**, with the server stopped: once 0.3.0 has migrated the file, 0.2.1 refuses it, and the backup is the only way back ([Downgrade](#downgrade)). 0.2.1 had no Postgres store, so an upgrade from 0.2.1 is always on SQLite; the Postgres notes in the list below are for deployments that ran a build of `main` between the two releases.
+
+### Every BREAKING change in 0.3.0
 
 For operators, in the order of an upgrade:
 
@@ -164,6 +174,11 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditChainsIn::chain_shares` (required): the store's `ChainShares`, each tenant's share of the audit writer. A store you implement holds one (`ChainShares::default()`) and calls `ChainShares::hold` in `chain_append` before the append waits for anything, keeping the `ShareHold` it returns until the append is done.
 - `AuditError::TenantQuotaExceeded` (add the arm to a `match` without a wildcard) and `LeaseRegistryIn::tenant_quotas` (required): a store you implement holds a `TenantQuotas` and checks it in the transaction of each write that adds a live lease or a pending approval; `LeaseRegistryIn::check_quota` (required) reads the same count without writing, for the server to refuse a request before it spends a single-use credential.
 - Each tenant's notifiers and export sinks: a store you implement implements `NoticeOutboxIn` (each method takes the tenant first; `NoticeOutbox` is then implemented for it, as the default tenant's) in place of `NoticeOutbox` for `ServerStore` and `TenantServerStore`, and `AuditChainsIn::chain_export_cursors` (required); `BackgroundJob` has the variants `Notify` and `Export` (add the arms to a `match` without a wildcard); `TenantState::audit_export`, `approval_notifier` and `lease_notifier` hold an `Arc`; `NotifySection::secret_path` and `TransportParts::egress` are new fields (set them to `None`); `Prepared::start` takes the log as an `Arc<dyn TenantAuditStore>`.
+- `ProxyConfig::resource_metadata` and `ProxyConfig::offer_dpop` (set them with `ProxyConfig::with_challenges`), `AuthError::challenges`, and `Config::oauth_discovery` (`OAuthDiscoverySection`) in `attenuo-server`.
+- `AgentConfig::tls_client_crl_paths`, `tls_client_crl_issuer_pem_path`, `tls_client_crl_stale` and `tls_client_crl_missing` (CRL files; `None` for none).
+- `AgentConfig::tls_client_cert_from_jwks` (`false` to keep it off).
+- `AgentConfig::tls_client_spiffe_bundle_url` and `tls_client_spiffe_bundle_ca_pem_path` (`None` for none).
+- `AgentConfig::tls_client_spiffe_bundle_profile`, `tls_client_spiffe_bundle_endpoint_spiffe_id`, `tls_client_spiffe_bundle_bootstrap_path` and `tls_client_spiffe_bundle_state_path` (`None` for none).
 - `SingleWriterInfo::chain` (`Option<String>`, set it to `None` for the default chain).
 - `attenuo_server::tenancy::keys::KeyLoadError::Unjudged` (add the arm to a `match` without a wildcard; its code is `tenant_chain_unjudged`).
 - `attenuo_server::tenancy::key_reload::TenantKeysReloadBody::allow_hold_unjudged` (`bool`, set it to `false`, or keep `..Default::default()`).
@@ -176,7 +191,6 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `attenuo_server::tenancy::egress`: `Egress::apply` and `EgressResolver::new` are gone; make a tenant client from `Egress::for_urls(urls)` (or `Egress::for_fetches()`) and its `ClientEgress::apply`, and check each request's URL with `ClientEgress::check_target`.
 - `AuditChainsIn::chain_meta` and `AuditChainsIn::chain_import` (required): a store that keeps no imported chain answers `ChainMeta::NATIVE` for a chain it holds and refuses the import with `AuditError::ChainNotServed`. `version_problem` takes the seq of the checkpoint or anchor as its second argument.
 - `KeyCeiling::chain` (`Option<String>`, set it to `None` for the default chain); `ClusterStore::key_ceilings` lists the default chain's rows only (read a tenant's or the platform's with `chain_key_ceilings`).
-- `attenuo_server::operators::ScopeKind::PlatformUnprefixed` is gone: `POST /admin/keys/reload` and `POST /admin/audit/prune` are `ScopeKind::Tenant` (remove the arm from a `match`).
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

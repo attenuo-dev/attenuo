@@ -30,25 +30,87 @@ fn fmt_span(secs: u64) -> String {
     }
 }
 
-/// `s` with its control characters escaped (`\u{1b}`) and everything else as it is, for text
+/// `s` with its control characters escaped (`\u{1b}`), its backslashes doubled so that text
+/// spelling an escape does not read as one, and everything else as it is, for text
 /// that a child or a caller chose and a terminal would otherwise act on (SR-59, SR-72), and for
 /// what the server, or an upstream MCP server through the proxy, sends to be printed (SR-118).
+/// The C0 and C1 controls and `DEL` are escaped, and so are the bidirectional formatting
+/// characters, the Unicode line and paragraph separators and the other invisible characters
+/// of [`is_hidden_format`]: they reorder or break a line, or hide text, without being seen.
 pub(crate) fn escape_controls(s: &str) -> String {
-    escape_controls_but(s, &[])
+    escape_controls_but(s, &[], true)
+}
+
+/// As [`escape_controls`], with backslashes left as they are: for text already in a quoted
+/// form whose own escapes tell a backslash from an escape (Rust's `Debug` of a string), for a
+/// line whose parts were escaped as it was built, and for the offline commands' error texts,
+/// which go into their `--json` answer as well, unchanged from before.
+pub(crate) fn escape_quoted(s: &str) -> String {
+    escape_controls_but(s, &[], false)
 }
 
 /// As [`escape_controls`], but line feeds and tabs are kept, for text that may run over several
 /// lines, such as a tool's output or description (SR-118). A carriage return is escaped: it
-/// would let a line overwrite itself.
+/// would let a line overwrite itself. Backslashes are kept as they are, so that code and paths
+/// in such text read as sent.
 pub(crate) fn escape_controls_keep_lines(s: &str) -> String {
-    escape_controls_but(s, &['\n', '\t'])
+    escape_controls_but(s, &['\n', '\t'], false)
 }
 
-fn escape_controls_but(s: &str, keep: &[char]) -> String {
+/// The characters that change how a line reads without showing themselves: the bidirectional
+/// marks, embeddings, overrides and isolates (U+061C, U+200E, U+200F, U+202A to U+202E,
+/// U+2066 to U+2069), the line and paragraph separators (U+2028, U+2029), the invisible
+/// format characters (U+00AD, U+180E, U+2060 to U+2064, U+206A to U+206F, U+FEFF), the
+/// interlinear annotation marks (U+FFF9 to U+FFFB) and the tag characters (U+E0000 to
+/// U+E007F), which can carry hidden text.
+pub(crate) fn is_hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// JSON text with the characters a terminal would act on written as `\uXXXX`. The encoder
+/// escapes the C0 controls already; this adds `DEL`, the C1 controls and the characters of
+/// [`is_hidden_format`]. Outside its strings the encoder writes ASCII only, and of the controls
+/// only the line feeds between members, which stay; inside a string a line feed is already
+/// `\n`. So each character escaped here is inside a string, where its escape reads back as the
+/// same character: the output stays valid JSON with the same values. A character outside the
+/// Basic Multilingual Plane (the tag characters) is written as its UTF-16 surrogate pair,
+/// `\uXXXX\uXXXX`, as JSON requires.
+pub(crate) fn escape_json_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && (c.is_control() || is_hidden_format(c)) {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn escape_controls_but(s: &str, keep: &[char], double_backslash: bool) -> String {
     s.chars()
         .map(|c| {
-            if c.is_control() && !keep.contains(&c) {
+            if (c.is_control() || is_hidden_format(c)) && !keep.contains(&c) {
                 c.escape_default().collect()
+            } else if c == '\\' && double_backslash {
+                // So that text which spells an escape (`\u{1b}`) does not read as one.
+                "\\\\".to_owned()
             } else {
                 c.to_string()
             }
@@ -60,13 +122,19 @@ fn fmt_constraint(arg: &str, c: &ArgConstraint) -> String {
     // A child names the arguments of the constraints it adds (SR-72).
     let arg = escape_controls(arg);
     match c {
-        ArgConstraint::Equals(v) => format!("{arg} == {v}"),
+        // The values are JSON, which escapes only C0 controls, and Rust's `Debug`: both go
+        // through an escape too, one that leaves their own backslash escapes alone.
+        ArgConstraint::Equals(v) => format!("{arg} == {}", json_text(v)),
         ArgConstraint::OneOf(vs) => {
-            let items: Vec<String> = vs.iter().map(|v| v.to_string()).collect();
+            let items: Vec<String> = vs.iter().map(json_text).collect();
             format!("{arg} in [{}]", items.join(", "))
         }
-        ArgConstraint::Prefix(p) => format!("{arg} starts with {p:?}"),
-        ArgConstraint::PathPrefix(p) => format!("{arg} is a path under {p:?}"),
+        ArgConstraint::Prefix(p) => {
+            format!("{arg} starts with {}", escape_quoted(&format!("{p:?}")))
+        }
+        ArgConstraint::PathPrefix(p) => {
+            format!("{arg} is a path under {}", escape_quoted(&format!("{p:?}")))
+        }
         ArgConstraint::Range { min, max } => match (min, max) {
             (Some(lo), Some(hi)) => format!("{lo} <= {arg} <= {hi}"),
             (Some(lo), None) => format!("{arg} >= {lo}"),
@@ -77,9 +145,14 @@ fn fmt_constraint(arg: &str, c: &ArgConstraint) -> String {
 }
 
 /// `github:read_file`, or `github:create_issue {repo starts with "acme/"}`, with run limits
-/// (ADR-0010) after them: `banking:send_money [calls <= 1, sum(amount) <= 10]`.
+/// (ADR-0010) after them: `banking:send_money [calls <= 1, sum(amount) <= 10]`. Every name in
+/// it comes from a token or the server, so each is printed with its control characters escaped.
 pub(crate) fn fmt_capability(c: &Capability) -> String {
-    let mut out = format!("{}:{}", c.server, c.tool);
+    let mut out = format!(
+        "{}:{}",
+        escape_controls(&c.server),
+        escape_controls(&c.tool)
+    );
     if !c.constraints.is_empty() {
         let cs: Vec<String> = c
             .constraints
@@ -94,13 +167,21 @@ pub(crate) fn fmt_capability(c: &Capability) -> String {
         ls.push(format!("calls <= {n}"));
     }
     if let Some(s) = &l.sum {
-        ls.push(format!("sum({}) <= {}", s.arg, s.max));
+        ls.push(format!("sum({}) <= {}", escape_controls(&s.arg), s.max));
     }
     if let Some(p) = &l.calls_per {
-        ls.push(format!("calls per {} <= {}", p.counted(), p.max));
+        ls.push(format!(
+            "calls per {} <= {}",
+            escape_controls(&p.counted()),
+            p.max
+        ));
     }
     if let Some(d) = &l.distinct {
-        ls.push(format!("distinct {} <= {}", d.counted(), d.max));
+        ls.push(format!(
+            "distinct {} <= {}",
+            escape_controls(&d.counted()),
+            d.max
+        ));
     }
     if !ls.is_empty() {
         out.push_str(&format!(" [{}]", ls.join(", ")));
@@ -123,7 +204,11 @@ pub(crate) fn fmt_capabilities(set: &CapabilitySet) -> String {
 /// capabilities, expiry and lease. The last hop is the agent that holds the token.
 pub(crate) fn render_chain_tree(chain: &DelegationChain, now: OffsetDateTime) -> String {
     let user = &chain.originating_user;
-    let mut out = format!("user {}  (issuer {})\n", user.subject, user.issuer);
+    let mut out = format!(
+        "user {}  (issuer {})\n",
+        escape_controls(&user.subject.to_string()),
+        escape_controls(&user.issuer.to_string())
+    );
     out.push_str(&format!(
         "  authenticated {}\n",
         fmt_time(user.authenticated_at)
@@ -132,7 +217,7 @@ pub(crate) fn render_chain_tree(chain: &DelegationChain, now: OffsetDateTime) ->
         let attrs: Vec<String> = user
             .attributes
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| escape_controls(&format!("{k}={v}")))
             .collect();
         out.push_str(&format!("  attributes {}\n", attrs.join(", ")));
     }
@@ -144,7 +229,10 @@ pub(crate) fn render_chain_tree(chain: &DelegationChain, now: OffsetDateTime) ->
         } else {
             ""
         };
-        out.push_str(&format!("{pad}└─ agent {}{acting}\n", hop.agent));
+        out.push_str(&format!(
+            "{pad}└─ agent {}{acting}\n",
+            escape_controls(&hop.agent.to_string())
+        ));
         out.push_str(&format!(
             "{pad}     can   {}\n",
             fmt_capabilities(&hop.capabilities)
@@ -154,7 +242,10 @@ pub(crate) fn render_chain_tree(chain: &DelegationChain, now: OffsetDateTime) ->
             fmt_time(hop.expires_at),
             fmt_relative(hop.expires_at, now)
         ));
-        out.push_str(&format!("{pad}     lease {}\n", hop.lease.0));
+        out.push_str(&format!(
+            "{pad}     lease {}\n",
+            escape_controls(&hop.lease.0)
+        ));
     }
     out
 }
@@ -190,7 +281,7 @@ pub(crate) fn fmt_kids(kid: Option<&str>, ou_kid: Option<&str>) -> Option<String
         .into_iter()
         .filter_map(|(name, v)| {
             v.filter(|v| !v.is_empty())
-                .map(|v| format!("{name} {}", v.escape_debug()))
+                .map(|v| format!("{name} {}", escape_quoted(&v.escape_debug().to_string())))
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("   "))
@@ -201,18 +292,33 @@ pub(crate) fn fmt_kids(kid: Option<&str>, ou_kid: Option<&str>) -> Option<String
 // These read the server's JSON as `Value` rather than typed structs: a field the server adds
 // later should not break an older CLI, and a missing one prints as `-`.
 
-/// `v[key]` as text, `-` when absent or not a string.
-fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+/// `v[key]` as text, `-` when absent or not a string, with its control characters escaped:
+/// every string of an answer can come from a token, an agent or an upstream (SR-118).
+fn s(v: &Value, key: &str) -> String {
+    escape_controls(v[key].as_str().unwrap_or("-"))
+}
+
+/// `v[key]` as it was sent, `-` when absent or not a string: for comparing, never for printing
+/// (print [`s`]).
+fn raw<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("-")
 }
 
-/// The strings of a JSON array.
-fn strs(v: &Value) -> Vec<&str> {
+/// The strings of a JSON array, each escaped as [`s`] escapes.
+fn strs(v: &Value) -> Vec<String> {
     v.as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(escape_controls)
         .collect()
+}
+
+/// A JSON value as compact JSON text for a reader, escaped as [`s`] escapes but for its
+/// backslashes: JSON escapes only the C0 controls, and its own escapes already tell a
+/// backslash from an escape.
+pub(crate) fn json_text(v: &Value) -> String {
+    escape_quoted(&v.to_string())
 }
 
 /// One line per audit entry.
@@ -226,7 +332,9 @@ fn strs(v: &Value) -> Vec<&str> {
 /// Control characters are escaped: `server`, `tool` and the names in a record are the
 /// caller's, and a terminal would act on them (SR-59).
 pub(crate) fn fmt_audit_entry(e: &Value) -> String {
-    escape_controls(&audit_entry_line(e))
+    // The fields are escaped as the line is built; this catches anything that was not, and
+    // leaves the backslashes of those escapes alone.
+    escape_quoted(&audit_entry_line(e))
 }
 
 fn audit_entry_line(e: &Value) -> String {
@@ -289,7 +397,9 @@ fn audit_entry_line(e: &Value) -> String {
         // The follow-up `deny` of a call stopped after its allow was recorded (ADR-0037
         // section 11) names that allow: the only `decision` record with a `decision_id`.
         let stops = match r["decision_id"].as_str() {
-            Some(allow) if kind == "decision" => format!("  stops allow {allow}"),
+            Some(allow) if kind == "decision" => {
+                format!("  stops allow {}", escape_controls(allow))
+            }
             _ => String::new(),
         };
         return format!(
@@ -330,7 +440,7 @@ fn fmt_lease_state(l: &Value) -> String {
         return format!(
             "REVOKED {} ({})",
             s(l, "revoked_at"),
-            l["revoke_reason"].as_str().unwrap_or("no reason")
+            escape_controls(l["revoke_reason"].as_str().unwrap_or("no reason"))
         );
     }
     if l["active"] == true {
@@ -354,7 +464,7 @@ fn fmt_record_budget(b: &Value) -> String {
             "hop {} cap {}  {}{}",
             n(v, "hop"),
             n(v, "cap"),
-            escape_controls(s(v, "kind")),
+            s(v, "kind"),
             arg
         )
     };
@@ -392,7 +502,7 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
     let mut out = format!("{}\n", fmt_audit_entry(e));
     out.push_str(&format!("kind        {}\n", s(r, "kind")));
     if let Some(chain) = r["chain_id"].as_str() {
-        out.push_str(&format!("chain       {chain}\n"));
+        out.push_str(&format!("chain       {}\n", escape_controls(chain)));
     }
     let policies = strs(&r["policy_ids"]);
     if !policies.is_empty() {
@@ -409,7 +519,7 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
         // ADR-0029: an `approval_declined` decision names the declined approval.
         out.push_str(&format!(
             "declined    approval {}: asking again for this call is blocked until {}\n",
-            escape_controls(s(&r["approval"], "id")),
+            s(&r["approval"], "id"),
             escape_controls(until)
         ));
     }
@@ -432,7 +542,7 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
     } else {
         out.push_str(&format!(
             "checkpoint  seq {} at {} (kid {}); `audit verify` checks its signature\n",
-            cp["seq"],
+            json_text(&cp["seq"]),
             s(cp, "at"),
             s(cp, "kid")
         ));
@@ -481,7 +591,7 @@ pub(crate) fn render_checkpoints(v: &Value, flags: &str) -> String {
     for c in &cps {
         out.push_str(&format!(
             "seq {:<6} {}  kid {}  head {}\n",
-            c["seq"],
+            json_text(&c["seq"]),
             s(c, "at"),
             s(c, "kid"),
             s(c, "head_hash")
@@ -489,7 +599,8 @@ pub(crate) fn render_checkpoints(v: &Value, flags: &str) -> String {
     }
     if let Some(next) = v["next_cursor"].as_str() {
         out.push_str(&format!(
-            "older: audit checkpoints{flags} --cursor {next}\n"
+            "older: audit checkpoints{flags} --cursor {}\n",
+            escape_controls(next)
         ));
     }
     out
@@ -504,7 +615,7 @@ fn fmt_tree_node(n: &Value) -> String {
     format!(
         "{}  {}  {}{issued}",
         s(n, "lease_id"),
-        n["agent"].as_str().unwrap_or("(agent unknown)"),
+        escape_controls(n["agent"].as_str().unwrap_or("(agent unknown)")),
         fmt_lease_state(n)
     )
 }
@@ -514,7 +625,7 @@ fn num(v: &Value) -> String {
     if v.is_null() {
         "-".to_string()
     } else {
-        v.to_string()
+        json_text(v)
     }
 }
 
@@ -614,7 +725,7 @@ fn tree_budget(
     children: &Children,
     windows: Option<&Value>,
 ) {
-    let has_kids = children.contains_key(s(n, "lease_id"));
+    let has_kids = children.contains_key(raw(n, "lease_id"));
     let mut lines = fmt_budget(&n["budget"]);
     lines.extend(windows.map(fmt_user_windows).unwrap_or_default());
     for line in lines {
@@ -630,9 +741,9 @@ fn tree_budget(
 /// lines under it, indented to stay inside its branch, and the run's root lease (the last
 /// ancestor, or the first node when there is none) has the user's window lines after them.
 pub(crate) fn render_lease_tree(v: &Value) -> String {
-    let root = s(v, "root");
+    let root = raw(v, "root");
     // A server older than `user_windows` sends no member: no lines, not "not recorded".
-    let windows = |n: &Value| v.get("user_windows").filter(|_| s(n, "lease_id") == root);
+    let windows = |n: &Value| v.get("user_windows").filter(|_| raw(n, "lease_id") == root);
     let nodes = v["nodes"].as_array().cloned().unwrap_or_default();
     let mut out = String::new();
     let ancestors = v["ancestors"].as_array().cloned().unwrap_or_default();
@@ -656,10 +767,13 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     // map drawn from the first node reaches every listed lease.
     let mut children: Children = Default::default();
     for n in nodes.iter().skip(1) {
-        children.entry(s(n, "parent")).or_default().push(n);
+        children.entry(raw(n, "parent")).or_default().push(n);
     }
     fn draw(out: &mut String, n: &Value, prefix: &str, children: &Children) {
-        let kids = children.get(s(n, "lease_id")).cloned().unwrap_or_default();
+        let kids = children
+            .get(raw(n, "lease_id"))
+            .cloned()
+            .unwrap_or_default();
         for (i, k) in kids.iter().enumerate() {
             let last = i + 1 == kids.len();
             out.push_str(&format!(
@@ -679,7 +793,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
     }
     out.push_str(&format!(
         "would revoke {} lease(s) if revoked now\n",
-        v["would_revoke"]
+        json_text(&v["would_revoke"])
     ));
     if v["truncated"] == true {
         out.push_str(&format!(
@@ -693,7 +807,7 @@ pub(crate) fn render_lease_tree(v: &Value) -> String {
 /// `budget refund`: what was given back and the audit record that says so.
 pub(crate) fn render_refund(v: &Value) -> String {
     let audit = match v["audit_id"].as_str() {
-        Some(id) => id.to_string(),
+        Some(id) => escape_controls(id),
         None => "- (the refund stands, but its audit record was not written; see the server log)"
             .to_string(),
     };
@@ -713,8 +827,12 @@ pub(crate) fn render_selector_revocation(v: &Value) -> String {
     let sel = &v["selector"];
     let session = sel["session_tag"].as_str();
     let selector = match (session, sel.as_object().and_then(|o| o.iter().next())) {
-        (Some(tag), _) => format!("session {tag}"),
-        (None, Some((k, val))) => format!("{k} {}", val.as_str().unwrap_or("-")),
+        (Some(tag), _) => format!("session {}", escape_controls(tag)),
+        (None, Some((k, val))) => format!(
+            "{} {}",
+            escape_controls(k),
+            escape_controls(val.as_str().unwrap_or("-"))
+        ),
         (None, None) => "-".to_string(),
     };
     let mut out = String::new();
@@ -723,12 +841,7 @@ pub(crate) fn render_selector_revocation(v: &Value) -> String {
     }
     out.push_str(&format!("selector  {selector}\n"));
     if session.is_some() {
-        let chains: Vec<&str> = sel["chain_ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let chains = strs(&sel["chain_ids"]);
         if chains.is_empty() {
             out.push_str("chains    none recorded for this session\n");
         } else {
@@ -742,7 +855,10 @@ pub(crate) fn render_selector_revocation(v: &Value) -> String {
     let verb = if preview { "would revoke" } else { "revoked" };
     out.push_str(&format!("{verb} {} lease(s)\n", num(&v["revoked_count"])));
     for id in v["revoked"].as_array().into_iter().flatten() {
-        out.push_str(&format!("  {}\n", id.as_str().unwrap_or("-")));
+        out.push_str(&format!(
+            "  {}\n",
+            escape_controls(id.as_str().unwrap_or("-"))
+        ));
     }
     if v["truncated"].as_bool().unwrap_or(false) {
         out.push_str("  (list cut short; the counts are complete, see --json)\n");
@@ -750,7 +866,7 @@ pub(crate) fn render_selector_revocation(v: &Value) -> String {
     if !preview {
         out.push_str(&format!("reason    {}\n", s(v, "reason")));
         let audit = match v["audit_id"].as_str() {
-            Some(id) => id.to_string(),
+            Some(id) => escape_controls(id),
             None => "- (the revocation stands, but its audit record was not written; see the \
                      server log)"
                 .to_string(),
@@ -769,10 +885,10 @@ pub(crate) fn render_approvals(v: &Value, flags: &str) -> String {
     }
     let mut out = String::new();
     for a in &list {
-        let state = if a["expired"] == true && matches!(s(a, "state"), "pending" | "granted") {
+        let state = if a["expired"] == true && matches!(raw(a, "state"), "pending" | "granted") {
             format!("{} (expired)", s(a, "state"))
         } else {
-            s(a, "state").to_string()
+            s(a, "state")
         };
         out.push_str(&format!(
             "{}  {:<18} {}/{}  run {}  expires {}  holder {}\n",
@@ -788,7 +904,8 @@ pub(crate) fn render_approvals(v: &Value, flags: &str) -> String {
     }
     if let Some(next) = v["next_cursor"].as_str() {
         out.push_str(&format!(
-            "more: approval list{flags} --cursor {next}, or --all\n"
+            "more: approval list{flags} --cursor {}, or --all\n",
+            escape_controls(next)
         ));
     }
     out
@@ -836,7 +953,7 @@ pub(crate) fn render_approval(a: &Value) -> String {
         },
         s(&a["call"], "server"),
         s(&a["call"], "tool"),
-        a["call"]["arguments"],
+        json_text(&a["call"]["arguments"]),
         s(a, "call_hash"),
     );
     out.push_str(&format!(
@@ -858,7 +975,7 @@ pub(crate) fn render_approval(a: &Value) -> String {
                 "{}{} (audit seq {})\n",
                 if i == 0 { "labels     " } else { "           " },
                 s(l, "source"),
-                l["seq"],
+                json_text(&l["seq"]),
             ));
         }
     }
@@ -887,7 +1004,7 @@ pub(crate) fn render_policies(v: &Value) -> String {
     let ids = strs(&v["policy_ids"]);
     let mut out = format!(
         "path       {}\nsha256     {}\nloaded at  {}\npolicies   {}: {}\n",
-        v["path"].as_str().unwrap_or("(no policy file configured)"),
+        escape_controls(v["path"].as_str().unwrap_or("(no policy file configured)")),
         s(v, "sha256"),
         s(v, "loaded_at"),
         ids.len(),
@@ -900,7 +1017,8 @@ pub(crate) fn render_policies(v: &Value) -> String {
         out.push_str(&format!(
             "\n// {}\n{}\n",
             s(p, "id"),
-            s(p, "text").trim_end()
+            // The policy file runs over many lines: only its line breaks and tabs are kept.
+            escape_controls_keep_lines(p["text"].as_str().unwrap_or("-")).trim_end()
         ));
     }
     out
@@ -918,7 +1036,7 @@ pub(crate) fn render_policy_check(v: &Value) -> String {
         };
         let id = i["policy_id"]
             .as_str()
-            .map(|p| format!(" ({p})"))
+            .map(|p| format!(" ({})", escape_controls(p)))
             .unwrap_or_default();
         out.push_str(&format!(
             "{loc}: {}[{}]{id}: {}\n",
@@ -931,8 +1049,8 @@ pub(crate) fn render_policy_check(v: &Value) -> String {
     out.push_str(&format!(
         "{path}: {n} polic{}, {} error(s), {} warning(s)\n",
         if n == 1 { "y" } else { "ies" },
-        v["error_count"],
-        v["warning_count"]
+        json_text(&v["error_count"]),
+        json_text(&v["warning_count"])
     ));
     let differs = if v["differs_from_loaded"] == true {
         "differs from the loaded policy set"
@@ -955,7 +1073,7 @@ pub(crate) fn render_evaluation(v: &Value) -> String {
     if !pols.is_empty() {
         out.push_str(&format!("policies     {}\n", pols.join(", ")));
     }
-    let source = match s(v, "chain_source") {
+    let source = match raw(v, "chain_source") {
         "token" if v["token_expired"] == true => {
             "token (expired; verified as of its last valid second)"
         }
@@ -963,7 +1081,7 @@ pub(crate) fn render_evaluation(v: &Value) -> String {
         "admin_supplied" => "admin supplied (shape checked only, not shown to be issued here)",
         other => other,
     };
-    out.push_str(&format!("chain from   {source}\n"));
+    out.push_str(&format!("chain from   {}\n", escape_controls(source)));
     out.push_str(&format!(
         "lease check  {} (dry run: nothing audited)\n",
         s(v, "lease_check")
@@ -971,7 +1089,7 @@ pub(crate) fn render_evaluation(v: &Value) -> String {
     for d in v["diagnostics"].as_array().into_iter().flatten() {
         match d.as_str() {
             Some(text) => out.push_str(&format!("diagnostic: {}\n", escape_controls(text))),
-            None => out.push_str(&format!("diagnostic: {d}\n")),
+            None => out.push_str(&format!("diagnostic: {}\n", json_text(d))),
         }
     }
     out
@@ -1311,6 +1429,56 @@ mod tests {
         let line = fmt_audit_entry(&e);
         assert!(!line.chars().any(char::is_control), "{line:?}");
         assert!(line.contains("x\\u{1b}[2J\\ny/authzen.search"), "{line:?}");
+    }
+
+    /// C1 controls (U+009B is a one-character CSI), the bidirectional formatting characters
+    /// and the Unicode line separators are escaped like the C0 controls; other text is not.
+    #[test]
+    fn escape_covers_c1_bidi_and_separators() {
+        let hidden = [
+            '\u{1b}',
+            '\r',
+            '\n',
+            '\u{7}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{61c}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{ad}',
+            '\u{180e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ];
+        for c in hidden {
+            let s = format!("a{c}b");
+            let e = escape_controls(&s);
+            assert!(!e.contains(c), "{e:?}");
+            assert_eq!(e, format!("a{}b", c.escape_default()));
+            assert_eq!(escape_controls_keep_lines(&s).contains(c), c == '\n');
+        }
+        for kept in ["résumé", "日本語", "a\u{200b}b", "→ ✓", "\u{1f600}"] {
+            assert_eq!(escape_controls(kept), kept);
+        }
+        // A backslash is doubled, so text that spells an escape differs from an escape.
+        assert_eq!(escape_controls("\\u{1b}"), "\\\\u{1b}");
+        assert_ne!(escape_controls("\\u{1b}"), escape_controls("\u{1b}"));
+        // Free text keeps its backslashes: a tool's output or a description is shown as sent.
+        assert_eq!(escape_controls_keep_lines("a\\b\n"), "a\\b\n");
     }
 
     #[test]
@@ -1909,6 +2077,87 @@ would revoke 1 lease(s) if revoked now
         assert!(text.contains("labels     none\n"), "{text}");
         assert!(text.contains("used by    decision d-2\n"), "{text}");
         assert!(text.contains("state      granted (expired)\n"), "{text}");
+    }
+
+    /// Every string of an approval answer can come from a token, an agent or an upstream:
+    /// `approval show` and `approval list` print each escaped, on the line it belongs to, so
+    /// an operator deciding cannot be shown a forged line or text reordered by bidi controls.
+    #[test]
+    fn approval_views_escape_every_string_of_the_answer() {
+        fn hostile(v: &mut Value) {
+            match v {
+                Value::String(t) => {
+                    t.push_str("\u{1b}[2K\r\n\u{7}\u{9b}2K\u{202e}\u{2066}state      granted")
+                }
+                Value::Array(a) => a.iter_mut().for_each(hostile),
+                Value::Object(m) => m.values_mut().for_each(hostile),
+                _ => {}
+            }
+        }
+        let mut a = approval();
+        a["same_call_waiting"] = json!(["a-2"]);
+        a["consumed_by"] = json!("d-2");
+        a["seq"] = json!("7");
+        let plain = render_approval(&a);
+        let list = render_approvals(&json!({"approvals": [a.clone()]}), "");
+        hostile(&mut a);
+        let text = render_approval(&a);
+        let listed = render_approvals(&json!({"approvals": [a]}), "");
+        for (before, after) in [(plain, text), (list, listed)] {
+            assert!(
+                !after
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\n') || is_hidden_format(c)),
+                "{after:?}"
+            );
+            assert_eq!(before.lines().count(), after.lines().count(), "{after}");
+            assert!(
+                after.contains("\\u{9b}2K\\u{202e}\\u{2066}state"),
+                "{after}"
+            );
+        }
+    }
+
+    /// The JSON the CLI prints stays JSON with the same values, with no character a terminal
+    /// acts on written raw.
+    #[test]
+    fn json_text_is_escaped_and_reads_back_the_same() {
+        let v = json!({"a\u{9b}": ["x\u{1b}[2K\r\n\u{7}\u{7f}\u{9b}\u{202e}\u{2066}\u{2028}y", 1],
+                       "b": {"c": "plain é → ✓"}});
+        for text in [
+            serde_json::to_string_pretty(&v).unwrap(),
+            serde_json::to_string(&v).unwrap(),
+        ] {
+            let out = escape_json_text(&text);
+            assert!(
+                !out.chars()
+                    .any(|c| (c.is_control() && c != '\n') || is_hidden_format(c)),
+                "{out:?}"
+            );
+            assert!(out.contains("\\u009b") && out.contains("\\u202e"), "{out}");
+            assert!(out.contains("plain é → ✓"), "{out}");
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), v);
+        }
+    }
+
+    /// The tag characters are outside the Basic Multilingual Plane: each is written as its
+    /// surrogate pair, which reads back as the same character.
+    #[test]
+    fn json_text_writes_a_surrogate_pair_outside_the_bmp() {
+        let v = json!({"k": "a\u{e0041}\u{e007f}\u{feff}\u{ad}b \u{1f600}"});
+        for text in [
+            serde_json::to_string_pretty(&v).unwrap(),
+            serde_json::to_string(&v).unwrap(),
+        ] {
+            let out = escape_json_text(&text);
+            assert!(
+                out.contains("\\udb40\\udc41\\udb40\\udc7f\\ufeff\\u00adb"),
+                "{out}"
+            );
+            assert!(out.contains('\u{1f600}'), "{out}");
+            assert!(!out.chars().any(is_hidden_format), "{out:?}");
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), v);
+        }
     }
 
     #[test]

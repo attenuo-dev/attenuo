@@ -560,3 +560,35 @@ async def test_stream_refuses_an_invalid_deadline_at_the_call_sr82(deadline: flo
     async with AsyncClient(BASE) as aob:
         with pytest.raises(ValueError, match="deadline"):
             aob.call_tool_stream("TOK", "srv", "t", deadline=deadline)
+
+
+async def test_stream_takes_only_its_own_id_as_the_answer(make: Any) -> None:  # noqa: F811
+    # ``True == 1`` in Python: an answer under ``true`` is another request's, which the proxy
+    # does not label as this call's result; so is one under ``"1"``. ``1.0`` is the same
+    # number as the call's id, and the proxy labels it as the call's answer.
+    foreign = [
+        {**result("as a boolean"), "id": True},
+        {**result("as a string"), "id": "1"},
+        {**result("as null"), "id": None},
+    ]
+    body = "".join(event(m) for m in foreign) + event({**result("mine"), "id": 1.0})
+    client, _ = make(lambda r: httpx.Response(200, text=body, headers=SSE))
+    events = await collect(client.call_tool_stream("TOK", "github", "read_file"))
+    assert [e.is_final for e in events] == [False, False, False, True]
+    assert events[-1].result is not None and events[-1].result.text == "mine"
+    # Without its own answer the stream has none, whatever the others say.
+    body = "".join(event(m) for m in foreign)
+    client, _ = make(lambda r: httpx.Response(200, text=body, headers=SSE))
+    seen, err = await collect_until_error(client.call_tool_stream("TOK", "github", "read_file"))
+    assert len(seen) == 3 and not any(e.is_final for e in seen)
+    assert isinstance(err, AttenuoError) and "ended before" in str(err)
+
+
+async def test_plain_answer_under_a_boolean_id_is_refused(make: Any) -> None:  # noqa: F811
+    for wrong in (True, "1"):
+        client, _ = make(lambda r, w=wrong: httpx.Response(200, json={**result("x"), "id": w}))
+        _, err = await collect_until_error(client.call_tool_stream("TOK", "github", "read_file"))
+        assert isinstance(err, AttenuoError) and "no JSON-RPC response" in str(err), err
+    client, _ = make(lambda r: httpx.Response(200, json={**result("same number"), "id": 1.0}))
+    events = await collect(client.call_tool_stream("TOK", "github", "read_file"))
+    assert events[-1].result is not None and events[-1].result.text == "same number"

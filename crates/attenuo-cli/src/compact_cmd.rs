@@ -30,7 +30,7 @@ pub(crate) fn audit_compact(db: &Path, dry_run: bool, json: bool) -> Result<Outc
             Ok(Outcome::Ok)
         }
         Err(CompactError::Refused { code, detail }) => {
-            let detail = render::escape_controls(&detail);
+            let detail = render::escape_quoted(&detail);
             if json {
                 print_json(&json!({"ok": false, "refused": {"code": code, "detail": detail}}))?;
             } else {
@@ -42,7 +42,7 @@ pub(crate) fn audit_compact(db: &Path, dry_run: bool, json: bool) -> Result<Outc
         Err(CompactError::PostCheck { mismatches }) => {
             let mismatches: Vec<String> = mismatches
                 .iter()
-                .map(|m| render::escape_controls(m))
+                .map(|m| render::escape_quoted(m))
                 .collect();
             if json {
                 print_json(&json!({"ok": false, "post_check_failed": mismatches}))?;
@@ -59,7 +59,7 @@ pub(crate) fn audit_compact(db: &Path, dry_run: bool, json: bool) -> Result<Outc
             Ok(Outcome::Exit(POST_CHECK_FAILED))
         }
         Err(e @ CompactError::Unverified { .. }) => {
-            let detail = render::escape_controls(&e.to_string());
+            let detail = render::escape_quoted(&e.to_string());
             if json {
                 print_json(&json!({"ok": false, "unverified": detail}))?;
             } else {

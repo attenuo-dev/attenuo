@@ -171,6 +171,13 @@ pub(super) async fn handle(
         return unauthorized_recorded(e, id);
     }
     if method != Method::POST {
+        // As at `/mcp/{server}`: nothing decides on the body of a `GET` or `DELETE`, so one
+        // that carries a body is refused, not allowed undecided.
+        match read_request_body(&headers, body, state.max_request_body).await {
+            Ok(b) if b.is_empty() => {}
+            Ok(_) => return body_not_allowed(&method),
+            Err(resp) => return resp,
+        }
         // As `GET`/`DELETE /mcp/{server}` before it is forwarded: a live lease, recorded when
         // it is not.
         if let Err(e) = state.authorizer.check_active(&who.chain, now).await {

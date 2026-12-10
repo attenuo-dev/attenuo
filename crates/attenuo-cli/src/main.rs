@@ -101,7 +101,12 @@ async fn main() -> ExitCode {
         Ok(Outcome::No) => ExitCode::from(2),
         Ok(Outcome::Exit(code)) => ExitCode::from(code),
         Err(e) => {
-            errln!("error: {e:#}");
+            // An error can quote what a server or a token sent: no control character of it
+            // reaches the terminal. The CLI's own hints keep their line breaks.
+            errln!(
+                "error: {}",
+                render::escape_controls_keep_lines(&format!("{e:#}"))
+            );
             ExitCode::FAILURE
         }
     }
@@ -138,7 +143,10 @@ fn outcome(status: policy_cmd::Status, error: &str) -> Result<Outcome> {
 }
 
 fn print_json(v: &Value) -> Result<()> {
-    outln!("{}", serde_json::to_string_pretty(v).unwrap_or_default())
+    outln!(
+        "{}",
+        render::escape_json_text(&serde_json::to_string_pretty(v).unwrap_or_default())
+    )
 }
 
 async fn run(cli: Cli) -> Result<Outcome> {
@@ -483,9 +491,9 @@ async fn run(cli: Cli) -> Result<Outcome> {
             } else {
                 outln!(
                     "revoked {} lease(s) starting at {} (reason: {})",
-                    resp["revoked"],
-                    resp["lease_id"].as_str().unwrap_or(&id),
-                    resp["reason"].as_str().unwrap_or("-")
+                    render::json_text(&resp["revoked"]),
+                    render::escape_controls(resp["lease_id"].as_str().unwrap_or(&id)),
+                    render::escape_controls(resp["reason"].as_str().unwrap_or("-"))
                 )?;
             }
             Ok(Outcome::Ok)
@@ -581,7 +589,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
             if json {
                 print_json(&resp)?;
             } else {
-                let s = |k: &str| resp[k].as_str().unwrap_or("-").to_string();
+                let s = |k: &str| render::escape_controls(resp[k].as_str().unwrap_or("-"));
                 outln!("lease    {}", s("lease_id"))?;
                 outln!(
                     "active   {}",
@@ -739,8 +747,10 @@ async fn run(cli: Cli) -> Result<Outcome> {
             if json {
                 print_json(&resp)?;
             } else {
+                // The lines escape what they quote; this catches anything else, and leaves
+                // the backslashes of those escapes alone.
                 for line in verify_lines(&resp) {
-                    outln!("{line}")?;
+                    outln!("{}", render::escape_quoted(&line))?;
                 }
             }
             Ok(if ok { Outcome::Ok } else { Outcome::No })
@@ -962,10 +972,16 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 let ids = resp["policy_ids"].as_array().cloned().unwrap_or_default();
                 outln!("reloaded {} policies", ids.len())?;
                 for id in ids {
-                    outln!("  {}", id.as_str().unwrap_or_default())?;
+                    outln!(
+                        "  {}",
+                        render::escape_controls(id.as_str().unwrap_or_default())
+                    )?;
                 }
                 for w in resp["warnings"].as_array().into_iter().flatten() {
-                    outln!("warning: {}", w.as_str().unwrap_or_default())?;
+                    outln!(
+                        "warning: {}",
+                        render::escape_controls(w.as_str().unwrap_or_default())
+                    )?;
                 }
             }
             Ok(Outcome::Ok)
@@ -1003,14 +1019,18 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 outln!(
                     "{}  {}",
                     if allow { "ALLOW" } else { "DENY" },
-                    ctx["reason"].as_str().unwrap_or("-")
+                    render::escape_controls(ctx["reason"].as_str().unwrap_or("-"))
                 )?;
-                outln!("decision {}", ctx["decision_id"].as_str().unwrap_or("-"))?;
-                let pols: Vec<&str> = ctx["policy_ids"]
+                outln!(
+                    "decision {}",
+                    render::escape_controls(ctx["decision_id"].as_str().unwrap_or("-"))
+                )?;
+                let pols: Vec<String> = ctx["policy_ids"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
+                    .map(render::escape_controls)
                     .collect();
                 if !pols.is_empty() {
                     outln!("policies {}", pols.join(", "))?;
@@ -1071,15 +1091,17 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 for r in &results {
                     outln!(
                         "{}/{}",
-                        r["properties"]["server"].as_str().unwrap_or(&server),
-                        r["name"].as_str().unwrap_or("-")
+                        render::escape_controls(
+                            r["properties"]["server"].as_str().unwrap_or(&server)
+                        ),
+                        render::escape_controls(r["name"].as_str().unwrap_or("-"))
                     )?;
                 }
                 if results.is_empty() {
                     outln!("no permitted tools on this page")?;
                 }
                 if let Some(t) = next {
-                    outln!("next page: --page-token {t}")?;
+                    outln!("next page: --page-token {}", render::escape_controls(&t))?;
                 }
             }
             Ok(Outcome::Ok)
@@ -1156,28 +1178,38 @@ fn print_token(resp: &Value, only: Option<Field>, json: bool) -> Result<()> {
         Some(Field::Lease) => outln!("{}", resp["lease"].as_str().unwrap_or_default())?,
         None if json => print_json(resp)?,
         None => {
-            outln!("lease       {}", resp["lease"].as_str().unwrap_or("-"))?;
-            outln!("expires_in  {}s", resp["expires_in"])?;
-            outln!(
-                "token       {}",
-                resp["access_token"].as_str().unwrap_or("-")
-            )?;
-            // The MCP endpoints the token is bound to (ADR-0032), as the token says: read
-            // without checking its signature, for the reader only.
-            let resources = resp["access_token"]
-                .as_str()
-                .and_then(resource::of_token)
-                .unwrap_or_default();
-            if !resources.is_empty() {
-                let shown: Vec<String> = resources
-                    .iter()
-                    .map(|r| render::escape_controls(r))
-                    .collect();
-                outln!("resources   {}", shown.join(" "))?;
+            for line in token_lines(resp) {
+                outln!("{line}")?;
             }
         }
     }
     Ok(())
+}
+
+/// The labelled view of a token answer. `--print` is for scripts and stays as sent; this view
+/// is for a reader and escapes what the server sent (a token is base64url, so a real one reads
+/// the same).
+fn token_lines(resp: &Value) -> Vec<String> {
+    let s = |k: &str| render::escape_controls(resp[k].as_str().unwrap_or("-"));
+    let mut out = vec![
+        format!("lease       {}", s("lease")),
+        format!("expires_in  {}s", render::json_text(&resp["expires_in"])),
+        format!("token       {}", s("access_token")),
+    ];
+    // The MCP endpoints the token is bound to (ADR-0032), as the token says: read without
+    // checking its signature, for the reader only.
+    let resources = resp["access_token"]
+        .as_str()
+        .and_then(resource::of_token)
+        .unwrap_or_default();
+    if !resources.is_empty() {
+        let shown: Vec<String> = resources
+            .iter()
+            .map(|r| render::escape_controls(r))
+            .collect();
+        out.push(format!("resources   {}", shown.join(" ")));
+    }
+    out
 }
 
 async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> Result<Outcome> {
@@ -1188,7 +1220,10 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
     } else {
         args.jwt.trim().to_string()
     };
-    let decoded = jwt::decode_unverified(&token)?;
+    // A decoding error can quote the token (an unknown member's value): escaped whole, line
+    // breaks included, so it cannot draw a line of its own either.
+    let decoded = jwt::decode_unverified(&token)
+        .map_err(|e| anyhow::anyhow!(render::escape_controls(&format!("{e:#}"))))?;
     let now = OffsetDateTime::now_utc();
     let mut verdict: Option<Result<attenuo_token::VerifiedToken>> = None;
     if args.verify {
@@ -1215,10 +1250,18 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
         let c = &decoded.claims;
         out!("{}", render::render_chain_tree(&c.chain, now))?;
         outln!()?;
-        outln!("iss {}   aud {}   jti {}", c.iss, c.aud, c.jti)?;
+        // Without --verify nothing vouches for these claims, and with it they print before
+        // the verdict: escaped, so a token cannot draw its own "verified" line.
+        let esc = |s: &dyn std::fmt::Display| render::escape_controls(&s.to_string());
+        outln!(
+            "iss {}   aud {}   jti {}",
+            esc(&c.iss),
+            esc(&c.aud),
+            esc(&c.jti)
+        )?;
         // RFC 8707 (ADR-0032): the MCP endpoints a bound token is accepted at.
         if !c.resources.is_empty() {
-            outln!("resources {}", c.resources.join(" "))?;
+            outln!("resources {}", esc(&c.resources.join(" ")))?;
         }
         if let Some(kids) = render::fmt_kids(decoded.header["kid"].as_str(), Some(&c.ou_kid)) {
             outln!("{kids}")?;
@@ -1238,12 +1281,16 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
         outln!("{}", render::fmt_may_act(may_act))?;
         match &c.cnf {
             Some(attenuo_token::Confirmation::Jkt(jkt)) => {
-                outln!("bound to DPoP key jkt {jkt} (needs a proof by that key)")?;
+                outln!(
+                    "bound to DPoP key jkt {} (needs a proof by that key)",
+                    esc(jkt)
+                )?;
             }
             Some(attenuo_token::Confirmation::X5tS256(t)) => {
                 outln!(
-                    "bound to TLS client certificate x5t#S256 {t} (needs a connection that \
-                     shows that certificate)"
+                    "bound to TLS client certificate x5t#S256 {} (needs a connection that \
+                     shows that certificate)",
+                    esc(t)
                 )?;
             }
             None => {}
@@ -1251,7 +1298,11 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
         match &verdict {
             None => outln!("signature NOT verified (decoded only; pass --verify to check it)")?,
             Some(Ok(_)) => outln!("verified: signature, type, issuer, audience, expiry, chain")?,
-            Some(Err(e)) => outln!("verification FAILED: {e}")?,
+            // The reason can quote the token (an unknown `kid`, an agent or lease id).
+            Some(Err(e)) => outln!(
+                "verification FAILED: {}",
+                render::escape_quoted(&e.to_string())
+            )?,
         }
     }
     match verdict {
@@ -1418,7 +1469,9 @@ async fn approval_verify(
             "error": error,
         }))?;
     } else {
-        let s = |k: &str| claims[k].as_str().unwrap_or("-").to_string();
+        // The claims print before the verdict and nothing vouches for them yet: escaped, so a
+        // token cannot draw its own "VALID" line.
+        let s = |k: &str| render::escape_controls(claims[k].as_str().unwrap_or("-"));
         let exp = claims["exp"]
             .as_i64()
             .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
@@ -1434,16 +1487,16 @@ async fn approval_verify(
         outln!("call hash {}", s("ch"))?;
         outln!("expires   {exp}")?;
         match claims["cnf"]["x5t#S256"].as_str() {
-            Some(t) => outln!("cnf.x5t#S256 {t}")?,
+            Some(t) => outln!("cnf.x5t#S256 {}", render::escape_controls(t))?,
             None => outln!(
                 "cnf.jkt   {}",
-                claims["cnf"]["jkt"].as_str().unwrap_or("- (bearer hop)")
+                render::escape_controls(claims["cnf"]["jkt"].as_str().unwrap_or("- (bearer hop)"))
             )?,
         }
         outln!("iss {}   aud {}", s("iss"), s("aud"))?;
         match &error {
             None => outln!("VALID (signature, typ, iss, aud, exp and the given binding)")?,
-            Some(e) => outln!("INVALID: {e}")?,
+            Some(e) => outln!("INVALID: {}", render::escape_quoted(e))?,
         }
     }
     Ok(if verdict.is_ok() {
@@ -1504,8 +1557,9 @@ fn call_text(resp: &Value) -> PrintedText {
     for item in result["content"].as_array().into_iter().flatten() {
         out.stdout.push(match item["text"].as_str() {
             Some(t) if item["type"] == "text" => render::escape_controls_keep_lines(t),
-            // JSON, whose strings escape their control characters.
-            _ => item.to_string(),
+            // JSON, whose encoder escapes only the C0 controls: the rest of what a terminal
+            // would act on is written as `\uXXXX` too, and it stays valid JSON.
+            _ => render::escape_json_text(&item.to_string()),
         });
     }
     if result["isError"] == true {
@@ -1515,11 +1569,11 @@ fn call_text(resp: &Value) -> PrintedText {
 }
 
 /// `error <code>: <message>` for a JSON-RPC error, its message escaped (SR-118). The code is
-/// printed as JSON.
+/// printed as JSON, escaped as well: a server may send a string or an object there.
 fn rpc_error_line(err: &Value) -> String {
     format!(
         "error {}: {}",
-        err["code"],
+        render::escape_json_text(&err["code"].to_string()),
         render::escape_controls(err["message"].as_str().unwrap_or("-"))
     )
 }
@@ -1632,14 +1686,14 @@ fn verify_lines(resp: &Value) -> Vec<String> {
         out.push(format!(
             "checkpoint at seq {} INVALID: {}",
             bad["seq"],
-            bad["reason"].as_str().unwrap_or("unknown")
+            render::escape_controls(bad["reason"].as_str().unwrap_or("unknown"))
         ));
     }
     for bad in resp["bad_anchors"].as_array().into_iter().flatten() {
         out.push(format!(
             "prune anchor through seq {} INVALID: {}",
             bad["through_seq"],
-            bad["reason"].as_str().unwrap_or("unknown")
+            render::escape_controls(bad["reason"].as_str().unwrap_or("unknown"))
         ));
     }
     // Not part of the chain verdict above: a span count is lease-store state. A server from
@@ -1724,8 +1778,11 @@ async fn audit_export(
     let path = export_path(from, to, filter);
     let resp = client.admin_get_stream(&path).await?;
     let Some(out) = out else {
+        // A terminal gets each line escaped; a pipe or a file gets the bytes as the server
+        // sent them, which `audit verify --file` checks.
+        let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let mut sink = std::io::BufWriter::new(out::Stdout);
-        write_export(resp, format, &mut sink).await?;
+        write_export(resp, format, terminal, &mut sink).await?;
         sink.flush()?;
         return Ok(Outcome::Ok);
     };
@@ -1747,8 +1804,10 @@ async fn audit_export(
     if special_dir || existing.as_ref().is_some_and(|m| !m.file_type().is_file()) {
         let file =
             std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
+        // `--out /dev/tty` is a terminal too.
+        let terminal = std::io::IsTerminal::is_terminal(&file);
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, &mut sink).await?;
+        write_export(resp, format, terminal, &mut sink).await?;
         sink.flush()?;
         return Ok(Outcome::Ok);
     }
@@ -1756,7 +1815,7 @@ async fn audit_export(
     let file = create_partial(&tmp, false)?;
     let written = async {
         let mut sink = std::io::BufWriter::new(file);
-        write_export(resp, format, &mut sink).await?;
+        write_export(resp, format, false, &mut sink).await?;
         let file = sink.into_inner().map_err(|e| e.into_error())?;
         if let Some(m) = &existing {
             file.set_permissions(m.permissions())?;
@@ -1775,24 +1834,34 @@ async fn audit_export(
     Ok(Outcome::Ok)
 }
 
-/// Copy an export body to `sink`: the JSON Lines as they come, or one JSON object.
+/// Copy an export body to `sink`: the JSON Lines as they come, or one JSON object. With
+/// `terminal`, each JSON line is escaped as [`render::escape_json_text`] escapes (it stays
+/// JSON with the same values); without, the lines are the server's bytes.
 async fn write_export(
     mut resp: reqwest::Response,
     format: ExportFormat,
+    terminal: bool,
     sink: &mut impl std::io::Write,
 ) -> Result<()> {
     match format {
         ExportFormat::Jsonl => {
+            let mut lines = terminal.then(JsonlEscape::default);
             // Stop reading once the reader of stdout has gone (`audit export | head`).
             while let Some(chunk) = resp
                 .chunk()
                 .await
                 .context("the server ended the export early")?
             {
-                sink.write_all(&chunk)?;
+                match &mut lines {
+                    Some(l) => l.write(&chunk, sink)?,
+                    None => sink.write_all(&chunk)?,
+                }
                 if out::closed() {
                     break;
                 }
+            }
+            if let Some(l) = lines {
+                l.finish(sink)?;
             }
         }
         ExportFormat::Json => {
@@ -1801,11 +1870,37 @@ async fn write_export(
                 .await
                 .context("the server ended the export early")?;
             let export = attenuo_audit::parse_export(&text)?;
-            serde_json::to_writer_pretty(&mut *sink, &attenuo_audit::to_json_form(&export))?;
-            writeln!(sink)?;
+            // The records quote tokens, agents and upstreams; the export can go to a terminal.
+            let text = serde_json::to_string_pretty(&attenuo_audit::to_json_form(&export))?;
+            writeln!(sink, "{}", render::escape_json_text(&text))?;
         }
     }
     Ok(())
+}
+
+/// JSON Lines escaped line by line for a terminal: the records quote tokens, agents and
+/// upstreams. A chunk may end inside a line, or inside a character: the rest waits for the
+/// next chunk.
+#[derive(Default)]
+struct JsonlEscape {
+    pending: Vec<u8>,
+}
+
+impl JsonlEscape {
+    fn write(&mut self, chunk: &[u8], sink: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.pending.extend_from_slice(chunk);
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return Ok(());
+        };
+        let rest = self.pending.split_off(end + 1);
+        let whole = std::mem::replace(&mut self.pending, rest);
+        sink.write_all(render::escape_json_text(&String::from_utf8_lossy(&whole)).as_bytes())
+    }
+
+    /// The last line, when no line feed ended it.
+    fn finish(self, sink: &mut impl std::io::Write) -> std::io::Result<()> {
+        sink.write_all(render::escape_json_text(&String::from_utf8_lossy(&self.pending)).as_bytes())
+    }
 }
 
 /// The temporary name an export to `out` is written under first:
@@ -1944,7 +2039,7 @@ async fn audit_verify_files(
             print_json(v)?;
         } else {
             for line in file_report_lines(v) {
-                outln!("{line}")?;
+                outln!("{}", render::escape_quoted(&line))?;
             }
         }
         return Ok(if ok { Outcome::Ok } else { Outcome::No });
@@ -1990,19 +2085,9 @@ async fn audit_verify_files(
             "links": links_json,
         }))?;
     } else {
-        for (v, f) in reports.iter().zip(files) {
-            outln!("{}:", render::escape_controls(&f.display().to_string()))?;
-            for line in file_report_lines(v) {
-                outln!("  {line}")?;
-            }
-        }
-        for l in &links {
-            outln!(
-                "files do NOT link: {} then {}: {}",
-                render::escape_controls(&name(l.earlier)),
-                render::escape_controls(&name(l.later)),
-                l.reason
-            )?;
+        let names: Vec<String> = (0..files.len()).map(name).collect();
+        for line in files_report_lines(&reports, &names, &links) {
+            outln!("{line}")?;
         }
         let first = head["first_seq"].as_u64();
         let last = reports.last().and_then(|v| v["last_seq"].as_u64());
@@ -2035,6 +2120,33 @@ async fn audit_verify_files(
     Ok(if ok { Outcome::Ok } else { Outcome::No })
 }
 
+/// The text of each file's verification under its name, then what does not link, for a set
+/// of files (`audit verify --file a --file b`). Every line is escaped, as for one file: the
+/// names are the caller's and the reasons quote what the files hold.
+fn files_report_lines(
+    reports: &[Value],
+    names: &[String],
+    links: &[attenuo_audit::LinkProblem],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (v, name) in reports.iter().zip(names) {
+        out.push(format!("{}:", render::escape_controls(name)));
+        for line in file_report_lines(v) {
+            out.push(format!("  {}", render::escape_quoted(&line)));
+        }
+    }
+    let name = |i: usize| render::escape_controls(names.get(i).map_or("?", String::as_str));
+    for l in links {
+        out.push(format!(
+            "files do NOT link: {} then {}: {}",
+            name(l.earlier),
+            name(l.later),
+            render::escape_controls(&l.reason)
+        ));
+    }
+    out
+}
+
 /// The text of one file's verification, with the shipped cross-checks when they ran.
 fn file_report_lines(v: &Value) -> Vec<String> {
     let mut out = export_lines(v);
@@ -2059,7 +2171,7 @@ fn shipped_lines(v: &Value) -> Vec<String> {
             "shipped checkpoint seq {} (line {}) MISMATCH: {}",
             m["seq"],
             m["line"],
-            m["reason"].as_str().unwrap_or_default()
+            render::escape_controls(m["reason"].as_str().unwrap_or_default())
         ));
     }
     if let Some(n) = v["beyond_range"].as_u64().filter(|n| *n > 0) {
@@ -2096,7 +2208,7 @@ fn shipped_anchor_lines(v: &Value) -> Vec<String> {
             "shipped anchor through seq {} (line {}) MISMATCH: {}",
             m["seq"],
             m["line"],
-            m["reason"].as_str().unwrap_or_default()
+            render::escape_controls(m["reason"].as_str().unwrap_or_default())
         ));
     }
     out.push(if v["ok"] == true {
@@ -2168,7 +2280,7 @@ async fn audit_tail(
 ) -> Result<Outcome> {
     let show = |e: &Value| {
         if json {
-            outln!("{e}")
+            outln!("{}", render::escape_json_text(&e.to_string()))
         } else {
             outln!("{}", fmt_audit_entry(e))
         }
@@ -2556,7 +2668,10 @@ mod tests {
         let no_controls = |t: &PrintedText, keep: &[char]| {
             for line in t.stdout.iter().chain(&t.stderr) {
                 assert!(
-                    !line.chars().any(|c| c.is_control() && !keep.contains(&c)),
+                    !line
+                        .chars()
+                        .any(|c| (c.is_control() || render::is_hidden_format(c))
+                            && !keep.contains(&c)),
                     "{line:?}"
                 );
             }
@@ -2601,6 +2716,106 @@ mod tests {
         assert_eq!(
             call_text(&json!({"error": {"code": -32000, "message": "x\u{1b}"}})).stderr,
             ["error -32000: x\\u{1b}"]
+        );
+        // JSON that is not a text item, and a code that is not a number, escape C1 and the
+        // bidirectional characters too, and stay JSON.
+        let call = call_text(&json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [
+            {"type": "image", "data": "\u{9b}2J\u{202e}\u{e0041}"},
+        ]}}));
+        assert_eq!(
+            call.stdout,
+            [
+                "ALLOWED",
+                r#"{"type":"image","data":"\u009b2J\u202e\udb40\udc41"}"#
+            ]
+        );
+        no_controls(&call, &[]);
+        let err = call_text(&json!({"error": {"code": "\u{9b}\u{202e}x", "message": "m"}}));
+        assert_eq!(err.stderr, [r#"error "\u009b\u202ex": m"#]);
+        no_controls(&err, &[]);
+    }
+
+    /// A set of files prints each file's report and what does not link escaped, as one file
+    /// does: the names and the reasons can quote what the files hold.
+    #[test]
+    fn a_set_of_files_prints_its_reports_escaped() {
+        let report = json!({"first_seq": 1, "last_seq": 2, "ok": false,
+            "shipped": {"shipped": 1, "in_range": 1, "matched": 0, "below_range": 0, "ok": false,
+                        "mismatches": [{"seq": 2, "line": 1, "reason": "x\u{1b}[2J\u{202e}y"}]}});
+        let names = [
+            "a\u{1b}]52;c;aGk=\u{7}.jsonl".to_string(),
+            "b\u{9b}.jsonl".to_string(),
+        ];
+        let links = [attenuo_audit::LinkProblem {
+            earlier: 0,
+            later: 1,
+            reason: "seq 3\u{1b}[1A\u{2066} then 9".into(),
+        }];
+        let lines = files_report_lines(&[report.clone(), report], &names, &links);
+        for line in &lines {
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || render::is_hidden_format(c)),
+                "{line:?}"
+            );
+        }
+        let text = lines.join("\n");
+        for want in [
+            "a\\u{1b}]52;c;aGk=\\u{7}.jsonl:",
+            "MISMATCH: x\\u{1b}[2J\\u{202e}y",
+            "files do NOT link: a\\u{1b}]52;c;aGk=\\u{7}.jsonl then b\\u{9b}.jsonl: seq 3",
+        ] {
+            assert!(text.contains(want), "{want} not in {text}");
+        }
+    }
+
+    /// An export shown on a terminal is escaped line by line, whatever the chunks; each line
+    /// stays JSON with the same values.
+    #[test]
+    fn an_export_on_a_terminal_is_escaped_line_by_line() {
+        let lines = [
+            json!({"seq": 1, "record": {"tool": "x\u{1b}]52;c;aGk=\u{7}\u{9b}\u{202e}\u{e0041}é"}}),
+            json!({"seq": 2, "record": {"tool": "plain"}}),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        for step in [1, 3, 7, body.len()] {
+            let mut out = Vec::new();
+            let mut esc = JsonlEscape::default();
+            for chunk in body.as_bytes().chunks(step) {
+                esc.write(chunk, &mut out).unwrap();
+            }
+            esc.finish(&mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\n') || render::is_hidden_format(c)),
+                "{text:?}"
+            );
+            let read: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(read, lines, "chunks of {step}");
+        }
+    }
+
+    /// The labelled view of a token answer escapes what the server sent.
+    #[test]
+    fn the_token_view_is_escaped() {
+        let lines = token_lines(&json!({
+            "lease": "l\u{1b}[2K\u{202e}",
+            "expires_in": "9\u{9b}",
+            "access_token": "t\u{7}\r",
+        }));
+        assert_eq!(
+            lines,
+            [
+                "lease       l\\u{1b}[2K\\u{202e}",
+                "expires_in  \"9\\u{9b}\"s",
+                "token       t\\u{7}\\r",
+            ]
         );
     }
 

@@ -14,7 +14,8 @@ pub(crate) fn path(ready: bool) -> &'static str {
 }
 
 /// Judge one answer from [`path`]. `Ok` carries the line to print (and the body, for
-/// `--json`); `Err` the reason the server is not healthy (or ready).
+/// `--json`); `Err` the reason the server is not healthy (or ready). What the line and the
+/// reason quote of the body is escaped (SR-118).
 ///
 /// Healthy is a 200 whose JSON body says `"status": "ok"` (`/healthz`) or `"ready": true`
 /// (`/readyz`): a 200 from something that is not an attenuo server (another service on the
@@ -31,7 +32,7 @@ pub(crate) fn judge(
         let checks = parsed
             .as_ref()
             .and_then(|v| v.get("checks"))
-            .map(|c| format!(" {c}"))
+            .map(|c| format!(" {}", crate::render::json_text(c)))
             .unwrap_or_default();
         return Err(format!("{what} answered {status}{checks}"));
     }
@@ -42,12 +43,15 @@ pub(crate) fn judge(
         if v["ready"] != Value::Bool(true) {
             return Err(format!("{what} answered 200 without \"ready\": true"));
         }
-        Ok((format!("ready {}", v["checks"]), v))
+        Ok((
+            format!("ready {}", crate::render::json_text(&v["checks"])),
+            v,
+        ))
     } else {
         if v["status"] != "ok" {
             return Err(format!("{what} answered 200 without \"status\": \"ok\""));
         }
-        let version = v["version"].as_str().unwrap_or("unknown").to_string();
+        let version = crate::render::escape_controls(v["version"].as_str().unwrap_or("unknown"));
         Ok((format!("ok (attenuo-server {version})"), v))
     }
 }
@@ -69,6 +73,23 @@ mod tests {
         assert!(judge(false, StatusCode::OK, r#"{"status":"starting"}"#).is_err());
         let err = judge(false, StatusCode::NOT_FOUND, "").unwrap_err();
         assert_eq!(err, "/healthz answered 404 Not Found");
+    }
+
+    /// The version and the checks are the body's: printed escaped, as JSON for the checks.
+    #[test]
+    fn what_the_body_says_is_escaped() {
+        let (line, _) = judge(
+            false,
+            StatusCode::OK,
+            "{\"status\":\"ok\",\"version\":\"1\\u001b[2J\\u202e\"}",
+        )
+        .unwrap();
+        assert_eq!(line, "ok (attenuo-server 1\\u{1b}[2J\\u{202e})");
+        let checks = "{\"ready\":true,\"checks\":{\"a\\u009b\":\"ok\\u2066\"}}";
+        let (line, _) = judge(true, StatusCode::OK, checks).unwrap();
+        assert_eq!(line, r#"ready {"a\u{9b}":"ok\u{2066}"}"#);
+        let err = judge(true, StatusCode::SERVICE_UNAVAILABLE, checks).unwrap_err();
+        assert!(err.ends_with(r#" {"a\u{9b}":"ok\u{2066}"}"#), "{err}");
     }
 
     #[test]
