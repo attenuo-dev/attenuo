@@ -892,7 +892,8 @@ fn a_stalled_turn_makes_its_waiters_fail_busy() {
 /// pool of 4 (2 for a tenant, 3 for the tenants together), two calls of A and one of B wait
 /// with a connection each (replay markers, on a lock of the markers' table: calls that take a
 /// place and no turn), the rest of both tenants' calls are refused (`CONNECTIONS_FULL`), and
-/// the default tenant's unit still gets the last connection and commits.
+/// the default tenant's unit, and then the platform chain's append, still get the last
+/// connection.
 #[test]
 fn two_tenants_flooding_leave_the_default_tenant_a_connection() {
     use attenuo_audit::ReplayStore;
@@ -962,6 +963,10 @@ fn two_tenants_flooding_leave_the_default_tenant_a_connection() {
         unit.commit()
             .map_err(|f| f.error)
             .expect("the default tenant's unit gets the connection left");
+        // The platform chain is not a tenant's: it takes no place among the tenants'
+        // connections either.
+        log.chain_append(&TenantId::platform(), record(201), PLAIN)
+            .expect("the platform chain gets the connection left");
         held.finish();
         for h in waiting {
             h.join().unwrap().unwrap();

@@ -781,3 +781,84 @@ fn a_cluster_change_chains_the_default_pending_records_first() {
     assert_eq!(db.value("SELECT count(*) FROM audit_pending"), 0);
     assert!(audit.verify_chain().unwrap().ok);
 }
+
+/// A change unit of the cluster tables in a chain of the tenant tables
+/// (`ClusterStore::begin_change_in`): the platform's promotion writes the digests in force, a
+/// ceiling of the platform chain and its record in one transaction. The record goes on the
+/// platform chain, the ceiling row names that chain, and the default chain is untouched; a
+/// commit that fails leaves none of them. For the default tenant it is the unit of
+/// `begin_change`, whose ceiling is the default chain's.
+#[test]
+fn a_change_unit_in_the_platform_chain_commits_its_rows_with_its_record_or_none() {
+    use attenuo_audit::postgres::CommitFault;
+    use attenuo_audit::{AuditChainsIn as _, ChainOptions, PostgresAudit};
+    use attenuo_core::TenantId;
+    let Some(db) =
+        Bare::new("a_change_unit_in_the_platform_chain_commits_its_rows_with_its_record_or_none")
+    else {
+        return;
+    };
+    let (lease, store) = led(&db, "a");
+    let audit = std::sync::Arc::new(PostgresAudit::open(&db.config, &lease.fence()).unwrap());
+    let opts = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let platform = TenantId::platform();
+    audit.chain_append(&platform, record(0), opts).unwrap();
+    audit.append(record(1)).unwrap();
+    let store = store.with_records(std::sync::Arc::clone(&audit));
+    let signer = issuer().detached_signer();
+    let dropped = issuer().detached_signer();
+    let rows = || {
+        (
+            db.value("SELECT count(*) FROM cluster_in_force"),
+            db.value("SELECT count(*) FROM audit_key_ceilings WHERE chain = 'platform'"),
+            db.value("SELECT count(*) FROM audit_key_ceilings WHERE chain IS NULL"),
+            db.value("SELECT count(*) FROM tenant_audit WHERE tenant = 'platform'"),
+            db.value("SELECT count(*) FROM audit"),
+        )
+    };
+    let own = record(2);
+    let change = |fault: Option<CommitFault>| {
+        let change = store.begin_change_in(&platform).unwrap();
+        assert_eq!(change.tenant(), Some(&platform));
+        change.record_in_force(1, "{}", &signer).unwrap();
+        change
+            .record_key_ceiling(&dropped.kid(), &dropped.public_key(), 1, &signer)
+            .unwrap();
+        change.chain(vec![own.clone()], opts).unwrap();
+        if let Some(fault) = fault {
+            audit.fail_next_commit(fault, true);
+        }
+        change.commit()
+    };
+    for fault in [CommitFault::ServerRefused, CommitFault::LostBeforeCommit] {
+        change(Some(fault)).expect_err("the commit fails");
+        assert_eq!(
+            rows(),
+            (0, 0, 0, 1, 1),
+            "{fault:?}: a row without the others"
+        );
+    }
+    change(None).unwrap();
+    assert_eq!(rows(), (1, 1, 0, 2, 1));
+    let entry = audit
+        .chain_entry_by_record_id(&platform, &own.id.to_string())
+        .unwrap()
+        .expect("the record is on the platform chain");
+    assert_eq!(entry.seq, 2);
+    assert!(audit
+        .entry_by_record_id(&own.id.to_string())
+        .unwrap()
+        .is_none());
+    // The default tenant's unit is `begin_change`'s: its ceiling is the default chain's.
+    let change = store.begin_change_in(&TenantId::default_tenant()).unwrap();
+    assert_eq!(change.tenant(), None);
+    let other = issuer().detached_signer();
+    change
+        .record_key_ceiling(&other.kid(), &other.public_key(), 1, &signer)
+        .unwrap();
+    change.commit().unwrap();
+    assert_eq!(rows(), (1, 1, 1, 2, 1));
+}
