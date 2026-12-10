@@ -381,33 +381,21 @@ pub(crate) fn refuse_platform_tool_elsewhere(
     audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     tool: &str,
 ) -> Result<(), ApiError> {
-    refuse_platform_tool_in(state, audit.tenant(), tool)
+    refuse_platform_tool_in_unit(state, Some(audit.tenant()), tool)
 }
 
 /// [`refuse_platform_tool_elsewhere`] for a record of a change unit in the chain `chain`
 /// (`None`: the default chain), as a takeover's promotion and a leader's reload write them.
-#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) fn refuse_platform_tool_in_unit(
     state: &AppState,
     chain: Option<&attenuo_core::TenantId>,
     tool: &str,
 ) -> Result<(), ApiError> {
-    match chain {
-        Some(t) => refuse_platform_tool_in(state, t, tool),
-        None => refuse_platform_tool_in(state, &attenuo_core::TenantId::default_tenant(), tool),
-    }
-}
-
-/// The rule of [`refuse_platform_tool_elsewhere`], for a record bound for the chain `chain`.
-fn refuse_platform_tool_in(
-    state: &AppState,
-    chain: &attenuo_core::TenantId,
-    tool: &str,
-) -> Result<(), ApiError> {
     if is_platform_tool(tool)
-        && !chain.is_platform()
+        && !chain.is_some_and(attenuo_core::TenantId::is_platform)
         && (state.platform_chain().is_enabled() || state.platform_records_required())
     {
+        let chain = chain.map_or("default", attenuo_core::TenantId::as_str);
         tracing::error!(
             tool,
             chain = %chain,

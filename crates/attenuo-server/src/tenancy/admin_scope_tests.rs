@@ -2435,6 +2435,26 @@ async fn a_default_tenant_drop_flag_needs_its_record_but_the_platforms_does_not(
     assert_eq!(key_id(), next);
 }
 
+/// The guard of the change units (a takeover's promotion, a leader's reload): a platform tool
+/// bound for any chain but the platform's is refused on an enabled store; another tool, or the
+/// platform chain, passes.
+#[tokio::test]
+async fn a_change_unit_of_a_platform_tool_in_another_chain_is_refused() {
+    let f = Fixture::new();
+    let (_app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let beta = attenuo_core::TenantId::parse("beta").unwrap();
+    let unit = |chain: Option<&attenuo_core::TenantId>, tool: &str| {
+        crate::routes::refuse_platform_tool_in_unit(&state, chain, tool).is_ok()
+    };
+    for tool in ["admin.tenants.reload", attenuo_audit::PROMOTE_TOOL] {
+        assert!(!unit(None, tool), "{tool} in the default chain");
+        assert!(!unit(Some(&beta), tool), "{tool} in a tenant's chain");
+        assert!(unit(Some(&platform), tool), "{tool} in the platform chain");
+    }
+    assert!(unit(None, "admin.keys.reload"));
+}
+
 /// The platform chain's handle is named in one choice point (`crate::routes::platform_audit`,
 /// through `AppState::platform_record_chain`) and by the promotion: no other module of the
 /// server writes to it.
