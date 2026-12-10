@@ -819,6 +819,19 @@ fn a_ceiling_naming_another_chains_key_never_takes_that_key() {
             )
             .unwrap();
     }
+    // A checkpoint row of A that names Z's key, with a signature Z never made (as the schema's
+    // owner could add it): it does not make Z's key one A used.
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             SELECT 'acme', 2, entry_hash, (SELECT at FROM tenant_checkpoints \
+             WHERE tenant = 'acme' AND seq = 3), '{}', 'not-a-signature' FROM tenant_audit \
+             WHERE tenant = 'acme' AND seq = 2",
+            z_key.key_id()
+        ),
+    )
+    .unwrap();
     // B already holds its key when A is given its keys: A leaves it out.
     log.chain_set_signer(&early, Some(e_key.detached_signer()))
         .unwrap();
