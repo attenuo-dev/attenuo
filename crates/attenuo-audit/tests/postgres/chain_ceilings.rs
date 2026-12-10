@@ -983,10 +983,11 @@ fn a_retired_or_source_key_signs_no_ceiling_that_counts() {
     log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
     assert!(!log.chain_trust(&a).kids().any(|k| k == k0.key_id()));
     assert_eq!(counted(&log, &a), base);
-    // `rogue` given as a source store's key: it signs nothing that counts either.
+    // `rogue` listed and given as a source store's key, where the mark wins: it signs nothing
+    // that counts either.
     log.chain_apply_trust(
         &a,
-        CheckpointTrust::of_keys(&keys(&k2)).with_source_keys(&keys(&rogue)),
+        CheckpointTrust::of_keys(&keys_of(&[&k2, &rogue])).with_source_keys(&keys(&rogue)),
     )
     .unwrap();
     assert!(!log.chain_trust(&a).kids().any(|k| k == k0.key_id()));
