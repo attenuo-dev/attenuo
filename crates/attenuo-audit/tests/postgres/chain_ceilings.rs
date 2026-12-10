@@ -1245,6 +1245,66 @@ fn a_key_a_chain_used_goes_to_another_only_as_its_signer() {
     assert_eq!(counted(&signer_first, &acme), counted(&started, &acme));
 }
 
+/// A stored ceiling leaves out a key that another chain also used and holds under a ceiling
+/// (the first chain given its keys keeps it, and each chain's trust can then be put back), and
+/// the store's own key, which signed a chain's rows while the chain had no key of its own.
+#[test]
+fn a_key_another_chain_holds_capped_or_the_stores_is_left_out() {
+    let Some(schema) = ready("a_key_another_chain_holds_capped_or_the_stores_is_left_out") else {
+        return;
+    };
+    let store_key = issuer();
+    let log = signed(&schema, &store_key, 3);
+    let (a, b, c) = (t("chain-a"), t("chain-b"), t("chain-c"));
+    // C's rows signed by the store's key, before C had keys of its own.
+    for i in 0..3 {
+        log.chain_append(&c, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&c).unwrap();
+    log.chains_require_own_keys();
+    let (k, a_new, b_new, c_own) = (issuer(), issuer(), issuer(), issuer());
+    // `k` signed rows of A, then of B, and each dropped it.
+    chain_moved_on(&log, &a, &k, &a_new);
+    chain_moved_on(&log, &b, &k, &b_new);
+    let store = cluster(&schema);
+    for (tenant, signer) in [(&a, &a_new), (&b, &b_new)] {
+        store
+            .record_chain_key_ceiling(
+                tenant,
+                &k.key_id(),
+                &k.detached_signer().public_key(),
+                6,
+                &signer.detached_signer(),
+            )
+            .unwrap();
+    }
+    log.chain_set_signer(&c, Some(c_own.detached_signer()))
+        .unwrap();
+    give(&log, &c, &keys(&c_own));
+    store
+        .record_chain_key_ceiling(
+            &c,
+            &store_key.key_id(),
+            &store_key.detached_signer().public_key(),
+            3,
+            &c_own.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &a, &keys(&a_new));
+    give(&log, &b, &keys(&b_new));
+    give(&log, &c, &keys(&c_own));
+    assert_eq!(log.chain_trust(&a).ceiling(&k.key_id()), Some(6));
+    assert!(!log.chain_trust(&b).kids().any(|kid| kid == k.key_id()));
+    assert!(!log
+        .chain_trust(&c)
+        .kids()
+        .any(|kid| kid == store_key.key_id()));
+    for tenant in [&a, &b, &c] {
+        log.chain_apply_trust(tenant, log.chain_trust(tenant))
+            .unwrap();
+    }
+}
+
 /// A store fault while a chain's signer is set fails as one while its trust is given: the
 /// chain is left trusting its signer's key alone (here the signer it had, since the new one is
 /// not taken), not the trust it had. The runtime role cannot cause such a fault by locking the
