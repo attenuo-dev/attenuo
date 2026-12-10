@@ -125,9 +125,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 
 /// The platform tenant is made only by its constructor in `tenant.rs`, and named only by the
 /// code that turns tenancy on and keeps the platform chain: the step that finishes it
-/// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs`,
-/// `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane (`tenancy/workers.rs`) and its rollback
-/// check (`rollback.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
+/// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
+/// (`tenancy/workers.rs`) and its rollback check (`rollback.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -140,6 +140,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
         "attenuo-server/src/tenancy/platform.rs",
+        "attenuo-server/src/tenancy/platform_tests.rs",
         "attenuo-server/src/tenancy/workers.rs",
     ];
     let defined = |(f, _): &(String, usize)| !ALLOWED.contains(&f.as_str());

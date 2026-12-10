@@ -341,6 +341,10 @@ key_prefix = "tenant-"
 [tenancy.vault.tenants.acme]
 key_version = 2
 expected_kids = ["acme-v1", "acme-v2"]
+
+[tenancy.vault.platform]
+key_version = 1
+expected_kids = ["platform-v1"]
 "#;
 
 fn page() -> String {
