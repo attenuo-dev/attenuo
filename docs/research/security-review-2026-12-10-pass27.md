@@ -1,7 +1,7 @@
 # Security review, pass 27
 
 - Date: 2026-12-10
-- Branch: `feat/tenancy-enable-command` (read at `0af3955c`, fixed on top of main `d2d42d9f` merged in; read again at `e2f1ef29`, fixed on top of main `a374e66a` merged in)
+- Branch: `feat/tenancy-enable-command` (read at `0af3955c`, fixed on top of main `d2d42d9f` merged in; read again at `e2f1ef29`, fixed on top of main `a374e66a` merged in; read a third time at `4e4dcfce`, fixed on top of it)
 - Related: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) sections 6 and 7, [enabling tenancy and importing tenants](../design/tenancy-enable-and-import.md) (sections 3.1, 3.3, 3.4 and 3.13), [config reference](../reference/config.md#tenancyvaultplatform), [threat model](../spec/threat-model.md)
 
 ## Scope and method
@@ -18,7 +18,7 @@ The questions asked:
 4. What happens when nodes do not share the platform key, or the key is rotated, or found in place, or the first record is pruned?
 5. Does the Postgres command see a migration that held the lock as a whole, and does the marker say what the store held?
 
-Ten findings came from the first reading (SR-X01 to SR-X10); four more were found while fixing them (SR-X11 to SR-X14). The second reading confirmed six of the first fixes closed (SR-X01, SR-X02, SR-X05, SR-X07, SR-X09, SR-X10), found what was left of SR-X03, corrected SR-X11 and SR-X14, and found SR-X15 to SR-X21; SR-X22 and SR-X23 were found while fixing them. The ids are placeholders: the maintainer numbers them when the branch is merged.
+Ten findings came from the first reading (SR-X01 to SR-X10); four more were found while fixing them (SR-X11 to SR-X14). The second reading confirmed six of the first fixes closed (SR-X01, SR-X02, SR-X05, SR-X07, SR-X09, SR-X10), found what was left of SR-X03, corrected SR-X11 and SR-X14, and found SR-X15 to SR-X21; SR-X22 and SR-X23 were found while fixing them. The third reading found SR-X24 to SR-X28: what was left of the step's state (SR-X24), of the directory rule (SR-X25, which also corrects SR-X17), of the full check (SR-X26), of the Postgres command's lock (SR-X27, which also corrects SR-X19) and of the install (SR-X28, which also corrects SR-X21). Each was checked in the code first, and each held. The ids are placeholders: the maintainer numbers them when the branch is merged.
 
 ## Summary
 
@@ -26,12 +26,12 @@ Ten findings came from the first reading (SR-X01 to SR-X10); four more were foun
 |---|---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 |
-| Medium | 6 | 5 (SR-X01, SR-X02, SR-X15, SR-X16, SR-X22) | 1 (SR-X03) | 0 | 0 |
-| Low | 10 | 9 (SR-X05 to SR-X09, SR-X17 to SR-X20) | 1 (SR-X04) | 0 | 0 |
-| Info | 7 | 3 (SR-X10, SR-X11, SR-X21) | 0 | 1 (SR-X13) | 3 (SR-X12, SR-X14, SR-X23) |
-| **Total** | **23** | **17** | **2** | **1** | **3** |
+| Medium | 8 | 7 (SR-X01, SR-X02, SR-X15, SR-X16, SR-X22, SR-X24, SR-X25) | 1 (SR-X03) | 0 | 0 |
+| Low | 12 | 10 (SR-X05 to SR-X09, SR-X17 to SR-X20, SR-X26) | 2 (SR-X04, SR-X27) | 0 | 0 |
+| Info | 8 | 4 (SR-X10, SR-X11, SR-X21, SR-X28) | 0 | 1 (SR-X13) | 3 (SR-X12, SR-X14, SR-X23) |
+| **Total** | **28** | **21** | **3** | **1** | **3** |
 
-The review rated SR-X02 and SR-X03 low to medium, and SR-X15 medium to low; they are counted as Medium here. A finding fixed in part is counted apart from the fixed ones.
+The review rated SR-X02, SR-X03, SR-X24 and SR-X25 low to medium, and SR-X15 medium to low; they are counted as Medium here. A finding fixed in part is counted apart from the fixed ones.
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -51,13 +51,18 @@ The review rated SR-X02 and SR-X03 low to medium, and SR-X15 medium to low; they
 | SR-X14 | Info | `load_missing_key` | At a reconnect the key is read on the lease thread | Accepted: a file read only; the Vault case cannot happen |
 | SR-X15 | Medium | `complete_enable` | A found first record had to name the default head as it is, which a default row between the records turned into a store that never starts | Fixed |
 | SR-X16 | Medium | platform key directory | The directory rule refused the usual ways a key is mounted (a root-owned directory of mode 0755, a Kubernetes Secret) | Fixed: the rule is about who may change the key |
-| SR-X17 | Low | platform key directory | The directory was checked by path and then read by path | Fixed: one open, checked as opened, and the path held to it after the read; the files are still opened by path |
+| SR-X17 | Low | platform key directory | The directory was checked by path and then read by path | Fixed: one open, checked as opened, and the path held to it after the read; the files are read through the open directory since SR-X25 |
 | SR-X18 | Low | `before_signer` | A start held the platform key against the default tenant's keys only, not the tenants' | Fixed |
 | SR-X19 | Low | `postgres::enable_tenancy` | An unlock that answered that the lock was not held was taken as done | Fixed: the connection is closed |
 | SR-X20 | Low | platform chain retention | A prune of the platform chain would leave the store unable to start | Fixed: the store refuses it |
 | SR-X21 | Info | `install`, `enable_mark` | The platform key could be left with a signer and no trust; the marker answered could differ from the one stored | Fixed |
 | SR-X22 | Medium | `FullCheck`, `judge_tenant` | The platform chain was read as absent from the database, so a checkpoint of it in the sink was taken for a lost chain | Fixed |
 | SR-X23 | Info | `load_missing_key` | A standby that started while the store was pending, and whose tenant still signs in memory with the key the platform chain now uses, cannot install that key before its takeover reads the tenant's keys again | Accepted: it fails closed; a restart of the standby reads both again |
+| SR-X24 | Medium | `enable::judge` | A planted `P1` alone read as enabled on a store pruned before the mark, so `E` was never written | Fixed: the marker keeps the head at the mark, and `E` counts as pruned only when rows after `P1`'s head were deleted |
+| SR-X25 | Medium | platform key directory | `previous/`, the key files and the directory that holds a real `platform` were not checked, and the files were read by path | Fixed: each is checked, and the files are read through the open directory |
+| SR-X26 | Low | `FullCheck::judge_platform` | Whether the database holds the platform chain was read before the loader could install a key, so a `P1` written in between was taken for a lost chain | Fixed: read again before a rollback is called |
+| SR-X27 | Low | `postgres::enable_tenancy` | Through a pooler in transaction mode, the lock and the transaction could run on two server sessions | Fixed in part: refused when the session moved before the write; the unlock can still land elsewhere |
+| SR-X28 | Info | `install` | For a key that replaces another, a refused trust left the chain with no signer and its old trust with the refused key added | Fixed: the old trust is put back as it was, and the text says the chain is left with no signer |
 
 ## Findings
 
@@ -77,7 +82,7 @@ The review rated SR-X02 and SR-X03 low to medium, and SR-X15 medium to low; they
 
 - **What it was.** A test on a real Postgres server shows it: on a pending store, a session as the runtime role can append the platform chain's row at seq 1 (`a_first_record_the_runtime_role_plants_is_checked`). `judge` took such a record on its content: the marker's id and digest, the step, the tool and server, and the genesis. Its subject and its default head were not checked, so it could name any head.
 - **Fix.** Each record must be the one the server writes for the marker, member for member (`enable_record` with the record's own `tenancy` member, stamped for its chain, compared whole): the decision, the reason, the arguments' digest and the subject, and also its labels, agents, session, policies and every other member, which the first fix left free. Only its time is free: nothing the store holds bounds it (the marker's time is the operator's clock). `P1` must name a head the default chain holds: the store reads the default chain's row at that seq (`TenancyFacts::default_at_head`) and its hash must match, a head of 0 must be the genesis hash, and only a row pruned under an anchor is past checking, whatever hash `P1` names for it. `E` must come after that head. The server's own key check still requires `P1`'s `kid` to be one it holds for the platform chain. The first fix also required a `P1` found with `E` not written to name the default chain's head as it is then; that turned a stop between the records into a store that never starts once a row landed between them, and is gone (SR-X15).
-- **The limit, documented.** Records are not signed one by one; a checkpoint signs a chain's head. Before a checkpoint covers them, a `P1`, or a `P1` and an `E`, written by a role that may append to both chains (on Postgres, the runtime role) is taken when it passes every check above. Such records are in the server's own form but may name an earlier head of the default chain than the server would have, and carry any time; a pair naming head 0 is taken on a store whose default chain had rows, since rows can land between the records (SR-X15). Refusing every `P1` with no checkpoint unless this process wrote it would make the crash point "`P1` written, `E` not" a store that never starts, so that was not done. With a key file source and no key on disk, a planted `P1` that names any key id refuses every start for good: the refusal names the key id and says how to recover (put the key back, or restore the store from a backup made before tenancy was turned on and turn it on again), since the server keeps no list of the keys it made. The `enable` module's text, the design notes and the config reference say this.
+- **The limit, documented.** Records are not signed one by one; a checkpoint signs a chain's head. Before a checkpoint covers them, a `P1`, or a `P1` and an `E`, written by a role that may append to both chains (on Postgres, the runtime role) is taken when it passes every check above. Such records are in the server's own form but may name an earlier head of the default chain than the server would have, and carry any time; since SR-X24, never a head older than the one the store held when it was marked, and a `P1` alone never stands for the step done (the server still writes `E`), unless rows after its head were deleted, which only the prune role does. Refusing every `P1` with no checkpoint unless this process wrote it would make the crash point "`P1` written, `E` not" a store that never starts, so that was not done. With a key file source and no key on disk, a planted `P1` that names any key id refuses every start for good: the refusal names the key id and says how to recover (put the key back, or restore the store from a backup made before tenancy was turned on and turn it on again), since the server keeps no list of the keys it made. The `enable` module's text, the design notes and the config reference say this.
 - **Tests.** `the_platform_record_names_a_head_the_default_chain_holds`, `the_records_carry_the_markers_subject_and_form` (`enable/tests.rs`); the conformance cases `a_first_record_naming_another_head_is_refused`, `records_not_in_the_servers_form_are_refused` (a record bound to a proof key or a session, or with a delegation depth, on either chain, is refused; the same pair unchanged is taken), `a_head_past_the_chain_or_pruned_is_judged_as_found` and `a_first_record_found_may_name_an_older_head` on SQLite, SQLite in memory and Postgres; `a_first_record_the_runtime_role_plants_is_checked` (Postgres, as the runtime role).
 
 ### SR-X04: nodes with their own key directories (Low, fixed in part)
@@ -152,7 +157,7 @@ The loader of SR-X01 runs inside the full check, which a reconnect runs on the l
 
 - **What it was.** `check_platform_dir` read the directory's metadata by path, and the key files were then read by path: a directory put in the checked one's place between the two was read unchecked.
 - **Fix.** The directory is resolved and opened once with `O_DIRECTORY` and `O_NOFOLLOW`, its owner and mode are read from the open directory, and after the key files are read the configured path must still name that directory (same device and inode), or the read is refused.
-- **Not closed.** The files are still opened by path, not relative to the open directory: the standard library has no `openat`, and reading them through the open directory would mean a second key file reader beside the issuer's. A file swapped inside the checked directory between the check and the read is therefore not caught; the rule leaves no account that may do so but root and the server's own.
+- **Corrected by SR-X25.** This said the files were still opened by path and that the rule left no account but root and the server's that could swap one. That was wrong twice: `previous/` and the key files had no owner, mode or link check of their own, and the directory that holds a real `platform` was not checked, so its other writers could rename another directory into its place between the reads. SR-X25 closes both.
 - **Tests.** `a_platform_key_directory_others_may_change_is_refused` (the path made to name another directory after the check is refused).
 
 ### SR-X18: a start held the platform key against the default tenant's keys only (Low, fixed)
@@ -163,7 +168,7 @@ The loader of SR-X01 runs inside the full check, which a reconnect runs on the l
 
 ### SR-X19: an unlock that freed nothing was taken as done (Low, fixed)
 
-`pg_advisory_unlock` answers `false` when the session did not hold the lock, which happens when a pooler in transaction mode moved the session. Only an error was treated as a failure. A `false` now closes the connection too, and the CLI reference says the command needs a direct connection or a pooler in session mode. No test can tell the unlock apart from the end of the session, which frees the lock as well (see the mutations).
+`pg_advisory_unlock` answers `false` when the session did not hold the lock, which happens when a pooler in transaction mode moved the session. Only an error was treated as a failure. A `false` now closes the connection too, and the CLI reference says the command needs a direct connection or a pooler in session mode. This did not stop the write itself running on a session that held no lock; SR-X27 refuses that. No test can tell the unlock apart from the end of the session, which frees the lock as well (see the mutations).
 
 ### SR-X20: a prune of the platform chain would leave the store unable to start (Low, fixed)
 
@@ -171,7 +176,7 @@ SR-X06 refuses every platform key once the platform chain's first record is gone
 
 ### SR-X21: a signer without its trust, and the marker answered (Info, fixed)
 
-- `install` set the platform chain's signer, then its trust. When the trust was refused, the signer stayed: the full check's loader, which returned early on a signer, and the check, which calls the loader when the chain trusts no key, then disagreed, and the node could not judge the platform chain until a restart. The signer is now taken off again when the trust is refused, and the loader runs on the same test as the check (no key trusted). Test: `a_platform_key_whose_trust_is_refused_leaves_no_signer`.
+- `install` set the platform chain's signer, then its trust. When the trust was refused, the signer stayed (SR-X28 corrects what the fix said for a key that replaces another): the full check's loader, which returned early on a signer, and the check, which calls the loader when the chain trusts no key, then disagreed, and the node could not judge the platform chain until a restart. The signer is now taken off again when the trust is refused, and the loader runs on the same test as the check (no key trusted). Test: `a_platform_key_whose_trust_is_refused_leaves_no_signer`.
 - `enable_mark` wrote a copy of the marker with the store's `reader_before` and answered nothing, so a caller's marker could differ from the one stored once the store's `min_reader_version` is not this build's. It now answers the marker as stored.
 
 ### SR-X22: the platform chain was read as absent from the database (Medium, fixed)
@@ -183,6 +188,38 @@ SR-X06 refuses every platform key once the platform chain's first record is gone
 ### SR-X23: a tenant's key the standby still holds, read as the platform key (Info, accepted)
 
 Found while writing the test of the loader's rule (SR-X18). The takeover runs the full check, and with it the loader, before it reads the tenants' keys again. A standby that started while the store was pending, and whose tenant still signs in memory with a key it has since given up on the leader, refuses that key when the leader made it the platform chain's key: the full check fails, and so does each later try, until the standby is restarted and reads both again. Taking the key would put one key on two chains in the standby's store, which the store refuses anyway. It needs a tenant's key given up and reused as the platform key while such a standby runs; the refusal is closed, and the restart is the way out.
+
+### SR-X24: a planted first record read as enabled on a store pruned before the mark (Medium, fixed)
+
+- **What it was.** Checked in the code: `E` counted as done when the default chain's newest anchor was past the head `P1` names, or when the platform chain had an anchor. On a store whose default chain was pruned before the command marked it, the runtime role could append a `P1` in the server's form that named a head below that anchor: the store then read enabled, so no server wrote `E`, and nothing the default key signs bound `P1`. The same held for an anchor row alone, which the runtime role may insert on Postgres (the anchor insert guards check the boundary, the prune record and a checkpoint row of that hash, not a signature).
+- **Fix.** The marker keeps `default_head`, the default chain's head seq read in the command's write transaction, and `judge` refuses a `P1` that names an older head (`tenancy_records_mismatch`). `E` counts as pruned only when the anchor is past `P1`'s head and the rows after that head are gone: the row one past it is not there and a later one is (`TenancyFacts::default_pruned_after_head`). Only the prune role deletes rows on Postgres. The platform chain's anchor no longer counts for `E`: the platform chain is never pruned (SR-X20). The `enable` module's text said "enabled (the marker and both records)" and "a prune past that head passed `E`"; both now say what is read.
+- **Tests.** `a_first_record_naming_a_head_older_than_the_mark_is_refused` and `a_prune_past_the_records_keeps_the_store_enabled` (an anchor past the head with the rows kept, and a platform anchor, are pending) in `enable/tests.rs`; the conformance case `a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused` (head below the anchor, no `E`) on SQLite, SQLite in memory and Postgres; `a_head_past_the_chain_or_pruned_is_judged_as_found` now prunes after the mark; `an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record` (Postgres, as the runtime role: a `P1` in the server's form, then rows, a checkpoint row and an anchor of the default chain past `P1`'s head, all of which the guards take; the store stays pending).
+
+### SR-X25: the key files, `previous/` and the directory that holds `platform` (Medium, fixed)
+
+- **What it was.** Checked in the code: the directory rule of SR-X16 covered `platform` only. `previous/` and each `.pem` had no owner, mode or link check, so a `signing.pem` its group may write, or another account's, inside a directory that passes was read. The directory that holds a real `platform` (not a link) was not checked, and a rename there between the by-path reads defeated the device and inode check, which looks at the path only before and after.
+- **Fix.** The directory that holds `platform` is held to the rule of a link's directory, always (`parent_refusal`). `previous/` and every key file are opened relative to the open `platform` directory (`openat`, with `O_NOFOLLOW` unless the entry is a link, and `O_NONBLOCK` for a file so that a FIFO cannot hold the read up), and checked as opened: `previous/` under the directory rule, each key file a regular file owned by the server's account or root that neither its group nor others may write (`file_refusal`). A link among them is followed when the directory that holds it passes `link_dir_refusal`, so the files of a Secret mounted at `platform` itself, which link into `..data`, are read; the kernel follows the rest of the link's path, and what it opens is checked. The issuer's key parsing is shared (`read_key_text`, `trust_key_pems`), not copied.
+- **Kept as it was.** A volume root of mode 1777 at `platform` itself is still refused: the rule for the key directory allows no group or other write, sticky bit or not. The config reference says to mount the volume at `keys_directory`, as before.
+- **Tests.** `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused` (the signing key file writable by its group or others, a retired key file writable by its group, `previous/` writable by its group, others, or with mode 1777, a directory or a FIFO in the signing key's place, a file in `previous/`'s place, and another owner of each where the test may give a file away), `a_platform_key_directory_in_a_directory_others_may_change_is_refused` (modes 0770 and 0777 refused, 1777 and 0755 taken, another owner), `a_platform_key_directory_swapped_after_the_check_gives_none_of_its_files` (a directory renamed into its place after the check: the files read are the checked directory's, and the path is refused), `a_platform_key_directory_of_linked_files_is_read` (the `..data` layout, a linked file or `previous/` its group may write refused, a link to a file others may write refused, a volume root of mode 1777 refused), and `a_platform_key_mounted_as_a_secret_is_taken` unchanged.
+
+### SR-X26: the platform chain read as absent before a key was installed (Low, fixed)
+
+- **What it was.** Checked in the code: the full check reads whether the database holds the platform chain, then calls the loader, then reads the sink. A run on a node that does not hold the lease (a standby's reconnect run, or a start) can read "absent", then see the leader write `P1` and ship its checkpoint, and call the sink's checkpoint a chain the database lost. At a reconnect the run then fails and the standby renews nothing until a later run.
+- **Fix.** When the platform chain was read as absent and the sink's newest checkpoint of it verifies, the check reads the facts again; a chain the database now holds is judged as one it holds. An error of that read is unavailable, not a rollback.
+- **Tests.** `a_platform_chain_born_during_a_standbys_check_is_no_rollback` (Postgres: a test hook holds the standby's reconnect run after its first read while the leader writes `P1` and its checkpoint reaches the reference; the run then finds no rollback and the standby holds the key). Without the second read it fails as described.
+
+### SR-X27: the lock and the transaction on two server sessions (Low, fixed in part)
+
+- **What it was.** Checked in the code: through a pooler in transaction mode, the command's `pg_try_advisory_lock` can run on one server session and its transaction on another, which holds no lock; SR-X19 caught only the unlock's `false`, after the write.
+- **Fix.** The command reads `pg_backend_pid()` with the lock and again first in its transaction, and refuses `session_moved` before any check or write when they differ. The comment on the unlock and the CLI reference say so.
+- **Not closed.** The unlock after the commit can still land on another session; it answers `false` there and the connection is closed (SR-X19). The lock itself stays on the session that took it until the pooler ends it.
+- **Tests.** None: no test here can stage a pooler. The mutation row says so.
+
+### SR-X28: a replacing key whose trust is refused (Info, fixed)
+
+- **What it was.** Checked in the code: SR-X21 took the signer off when the new trust was refused, and its text spoke of a chain with no key before. For an install that replaces a key, the signer became none and the old signer was not put back; the refused trust call changes nothing, but setting the signer had already added the new key to the chain's trust, and taking the signer off does not remove it. So the chain kept its old trust plus the key whose trust was just refused. No signer was left, so it signed nothing, but the text said the refused trust was not in force.
+- **Fix.** `install` reads the chain's trust first and, when the new trust is refused, takes the signer off and puts that trust back as it was. The chain then has no signer and its old trust: it fails closed, and the old signer is not put back, since a node that cannot install the key it read should not go on signing with an older one. The doc comment and the design notes say this.
+- **Tests.** `a_platform_key_whose_trust_is_refused_leaves_no_signer` now installs over a signer and a trust already in force, and checks that the trust after the refusal is exactly the one before, without the refused key.
 
 ## Pinned checks
 
@@ -198,7 +235,7 @@ What the second reading asked to be pinned, and how:
 What the reviewer said the two readings did not check, and what this branch did about it:
 
 - `rollback.rs` itself: `judge_chain`, `judge_within`, `judge_unborn` and `unverified` were not read. The claim that the unsigned anchor reads of the enable command (`postgres/enable.rs`) are covered by the rollback check of the start and the takeover rests on them, and was not verified by the review. It was not verified here either, beyond what the tests show; SR-X22 is a fault found in that code's inputs, not in those functions.
-- The insert triggers of the tenant tables and of the anchors, on both stores, and the SQLite schema 18 triggers.
+- The insert triggers of the tenant tables and of the anchors, on both stores, and the SQLite schema 18 triggers. The third reading asked whether the runtime role can insert an anchor of the platform chain; checked for SR-X24: it can, on both chains (it has `INSERT` on `audit_anchors` and `tenant_audit_anchors`, and the insert guards check the prune record at the head, written in the same transaction, the boundary's order, and a checkpoint row of the boundary's hash, which it may also insert; no signature is checked in the database). It cannot delete a row: only the prune role may. The rest of those triggers was not read again.
 - The Vault signer path of the platform key, beyond the pin's settings (`a_vault_platform_key_is_pinned_and_never_made`).
 - `WriterFence` and `walk_entries`, which the SQLite command and the hash walk rely on.
 - Most test bodies: the review read the tests' names and a few bodies, not whether each asserts what its name says.
@@ -280,8 +317,34 @@ The second round's checks, each broken the same way (on SQLite and on the Postgr
 
 Of the 28, 21 fail a named test. Four are equivalent for the reasons given, and three survive: the recheck after the read, the marker answered, and the unlock.
 
+The third round's checks, broken the same way (SQLite, SQLite in memory, and the Postgres primary with its standby):
+
+| Rule broken | Test that failed |
+|---|---|
+| A `P1` naming a head older than the mark taken (SR-X24) | `a_first_record_naming_a_head_older_than_the_mark_is_refused`, `a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused` (SQLite, SQLite in memory, both for a second tenant) |
+| An anchor past `P1`'s head counts for `E`, rows kept or not | `a_prune_past_the_records_keeps_the_store_enabled` (`enable/tests.rs`) |
+| The platform chain's anchor counts for `E` again | `a_prune_past_the_records_keeps_the_store_enabled` (`enable/tests.rs`) |
+| SQLite reads the rows after the head as deleted | none: survived. Only an anchor written by hand shows it, and on SQLite a writer of the file may write `E` itself; the Postgres row below is pinned |
+| SQLite marks `default_head` 0 | `a_first_record_found_may_name_an_older_head`, `a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused` |
+| Postgres reads the rows after the head as deleted | `an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record` |
+| Postgres marks `default_head` 0 | `postgres::postgres_backend` (the conformance cases on Postgres) |
+| No second read before a rollback is called (SR-X26) | `a_platform_chain_born_during_a_standbys_check_is_no_rollback` |
+| No check that the transaction runs on the lock's session (SR-X27) | none: survived. No test here can stage a pooler in transaction mode |
+| The old trust not put back when the new one is refused (SR-X28) | `a_platform_key_whose_trust_is_refused_leaves_no_signer` |
+| A key file its group may write taken (SR-X25) | `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused`, `a_platform_key_directory_of_linked_files_is_read` |
+| A key file of another owner taken | `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused` |
+| A key file that is not a regular file taken by the rule | `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused` |
+| `previous/` not checked as opened | `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused`, `a_platform_key_directory_of_linked_files_is_read` |
+| The directory that holds a real `platform` not checked | `a_platform_key_directory_in_a_directory_others_may_change_is_refused` |
+| The signing key file read by path | `a_platform_key_directory_swapped_after_the_check_gives_none_of_its_files` |
+| A key file opened without `O_NONBLOCK` | `a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused` never ends: the read of the FIFO waits for good |
+| A link among the key files followed whatever directory holds it | none: equivalent. The links checked are inside `platform` or `previous/`, which have passed the directory rule: owned by the server's account or root and writable by neither group nor others, sticky bit or not, so the link rule cannot refuse there |
+
+Of the 18, 15 fail a named test, one is equivalent, and two survive: the SQLite read of the deleted rows and the session check.
+
 ## Not changed
 
 - No schema change, and neither migration list changed. The new fact (`default_at_head`) is read from the `audit` table as it is.
-- No new HTTP error code, no new route, no new external dependency. The refusals use the existing codes `platform_key_unavailable`, `platform_key_mismatch`, `platform_key_shared`, `tenancy_records_mismatch` and `in_use`.
+- No new HTTP error code, no new route, no new external dependency. The refusals use the existing codes `platform_key_unavailable`, `platform_key_mismatch`, `platform_key_shared`, `tenancy_records_mismatch` and `in_use`, and one new refusal code of the command, `session_moved` (SR-X27), which no HTTP route answers.
+- The marker gained one member, `default_head` (SR-X24). The marker is written only by the command, which answers `not_available` in this release, so no stored marker lacks it.
 - Tenancy is still refused at start, the shipped `READER_VERSION` is still 1, the CLI still answers `not_available`, and with `[tenancy]` absent no start reads the marker. The golden logs verify byte for byte.
