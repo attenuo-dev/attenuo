@@ -425,7 +425,8 @@ impl Client {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let body =
+            json!({"jsonrpc": "2.0", "id": MCP_REQUEST_ID, "method": method, "params": params});
         let path = format!("/mcp/{server}");
         let url = self.url(&path);
         let Reply {
@@ -448,6 +449,7 @@ impl Client {
             .is_some_and(|v| v.contains("event-stream"));
         // A refusal before the proxy (`{"error": code}`, not JSON-RPC) is an API error.
         match parse_rpc_body(&text, is_sse)
+            .filter(|v| answers(v, MCP_REQUEST_ID))
             .filter(|v| status.is_success() || v.get("jsonrpc").is_some())
         {
             Some(v) => Ok(v),
@@ -664,15 +666,47 @@ pub(crate) fn api_error(status: StatusCode, body: &str) -> anyhow::Error {
     })
 }
 
-/// The JSON-RPC response in a plain JSON or `text/event-stream` body.
+/// The id of the one JSON-RPC request [`Client::mcp`] sends.
+const MCP_REQUEST_ID: i64 = 1;
+
+/// Is `v` the answer to request `id`? It must be an object with a `result` or an `error`
+/// and no `method`, and its id must be that number, as the proxy matches it (`1.0` is `1`;
+/// `true` and `"1"` are not), or it is an error with a null or no id (the proxy's own
+/// refusals, and a REST refusal such as `{"error": "no_root_grant"}`). An MCP server can
+/// answer under another id, and the proxy does not record or label such a message as the
+/// call's result.
+fn answers(v: &Value, id: i64) -> bool {
+    if !is_response(v) {
+        return false;
+    }
+    match v.get("id") {
+        None | Some(Value::Null) => v.get("error").is_some(),
+        #[allow(clippy::cast_precision_loss)]
+        Some(Value::Number(n)) => n.as_i64() == Some(id) || n.as_f64() == Some(id as f64),
+        Some(_) => false,
+    }
+}
+
+/// An object with a `result` or an `error`, and no `method`: a response, not a request, a
+/// notification, an array or a value.
+fn is_response(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        !o.contains_key("method") && (o.contains_key("result") || o.contains_key("error"))
+    })
+}
+
+/// The JSON-RPC response in a plain JSON or `text/event-stream` body: a plain body only when
+/// it is a response ([`is_response`]), and in a stream the first response to request
+/// [`MCP_REQUEST_ID`] (see [`answers`]). [`Client::mcp`] then checks a plain body's id too;
+/// `attenuo init` checks the id of its own requests.
 pub(crate) fn parse_rpc_body(text: &str, sse: bool) -> Option<Value> {
     if !sse {
-        return serde_json::from_str(text).ok();
+        return serde_json::from_str(text).ok().filter(is_response);
     }
     text.lines()
         .filter_map(|l| l.strip_prefix("data:"))
         .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .find(|v| answers(v, MCP_REQUEST_ID))
 }
 
 /// Percent-encode a query value or a path segment (everything but unreserved characters).
@@ -700,6 +734,58 @@ mod tests {
         assert_eq!(parse_rpc_body(sse, true).unwrap()["result"]["a"], 1);
         assert!(parse_rpc_body("event: ping\n\n", true).is_none());
         assert!(parse_rpc_body("<html>", false).is_none());
+    }
+
+    /// Only the answer under the request's own id counts, as the proxy matches it: a response
+    /// under a boolean, a string or another number comes first in the stream and is passed over.
+    #[test]
+    fn only_the_answer_to_its_own_id_is_taken() {
+        let event = |id: &str, text: &str| {
+            format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"t\":\"{text}\"}}}}\n\n")
+        };
+        let sse = [
+            event("true", "bool"),
+            event("\"1\"", "string"),
+            event("2", "other"),
+            event("null", "null"),
+            event("1.0", "mine"),
+        ]
+        .concat();
+        assert_eq!(parse_rpc_body(&sse, true).unwrap()["result"]["t"], "mine");
+        let refusal = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001}}\n\n";
+        assert_eq!(
+            parse_rpc_body(refusal, true).unwrap()["error"]["code"],
+            -32001
+        );
+        for (plain, taken) in [
+            (r#"{"jsonrpc":"2.0","id":true,"result":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":"1","result":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":null,"result":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1.0,"result":{}}"#, true),
+            (r#"{"jsonrpc":"2.0","id":null,"error":{}}"#, true),
+            (r#"{"error":"no_root_grant"}"#, true),
+            // Not a response: an array, an object with neither result nor error, a request.
+            (r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#, false),
+            (r#"{"jsonrpc":"2.0"}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1}"#, false),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"x","result":{}}"#,
+                false,
+            ),
+            (r#""text""#, false),
+        ] {
+            let v: Value = serde_json::from_str(plain).unwrap();
+            assert_eq!(answers(&v, MCP_REQUEST_ID), taken, "{plain}");
+        }
+        // The plain branch takes only a response, whatever its id (`init` checks that).
+        for (plain, taken) in [
+            (r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#, false),
+            (r#"{"jsonrpc":"2.0"}"#, false),
+            (r#"{"jsonrpc":"2.0","id":7,"result":{}}"#, true),
+            (r#"{"error":"no_root_grant"}"#, true),
+        ] {
+            assert_eq!(parse_rpc_body(plain, false).is_some(), taken, "{plain}");
+        }
     }
 
     #[test]

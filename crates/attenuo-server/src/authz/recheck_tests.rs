@@ -660,12 +660,18 @@ impl Server {
         let mut conn = tokio::net::TcpStream::connect(self.server.addr)
             .await
             .unwrap();
+        // An empty body goes chunked, as its one empty chunk: the server still reads a body,
+        // and asks for it with `100 Continue`, but nothing of it is there to decide on.
+        let length = if body.is_empty() {
+            "transfer-encoding: chunked".to_string()
+        } else {
+            format!("content-length: {}", body.len())
+        };
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
-             accept: application/json, text/event-stream\r\ncontent-length: {}\r\n\
+             accept: application/json, text/event-stream\r\n{length}\r\n\
              expect: 100-continue\r\nconnection: close\r\n",
             self.server.addr,
-            body.len()
         );
         for (name, value) in headers {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -681,6 +687,7 @@ impl Server {
         let interim = String::from_utf8(got).unwrap();
         assert!(interim.starts_with("HTTP/1.1 100"), "{interim}");
         pending();
+        let body = if body.is_empty() { "0\r\n\r\n" } else { body };
         conn.write_all(body.as_bytes()).await.unwrap();
         let mut answer = String::new();
         conn.read_to_string(&mut answer).await.unwrap();
@@ -914,8 +921,9 @@ async fn a_batch_without_allowed_calls_is_checked_again_after_its_decisions() {
     s.upstream_saw_nothing();
 }
 
-/// `GET /mcp/github` with a body the client paces: the lease is revoked after the first
-/// check, while the body is on its way. The check just before the send refuses it, and the
+/// `GET /mcp/github` whose (empty, chunked) body the client paces: the lease is revoked after
+/// the first check, while the body is on its way. A `GET` with a non-empty body is refused
+/// with `400` before this check. The check just before the send refuses it, and the
 /// upstream sees no request. With a live lease the same request is forwarded.
 #[tokio::test]
 async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
@@ -930,11 +938,11 @@ async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
             .filter(|r| r.method == "GET")
             .count()
     };
-    let _ = s.paced("GET", "/mcp/github", &auth, "{}", || {}).await;
+    let _ = s.paced("GET", "/mcp/github", &auth, "", || {}).await;
     assert_eq!(gets(), 1, "the live request was forwarded");
 
     let (status, answer) = s
-        .paced("GET", "/mcp/github", &auth, "{}", || {
+        .paced("GET", "/mcp/github", &auth, "", || {
             s.state
                 .tenants()
                 .default_tenant()
@@ -951,7 +959,7 @@ async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
     assert_eq!(records.last().map(|r| r.tool.as_str()), Some("http.GET"));
 }
 
-/// `GET /mcp/github` whose lease expires while the client sends the body: the check just
+/// `GET /mcp/github` whose lease expires while the client sends its (empty, chunked) body: the check just
 /// before the send is made at the time of the send, and refuses it.
 #[tokio::test]
 async fn a_get_whose_lease_expires_during_its_body_is_not_forwarded() {
@@ -964,7 +972,7 @@ async fn a_get_whose_lease_expires_during_its_body_is_not_forwarded() {
             "GET",
             "/mcp/github",
             &[("authorization", bearer.as_str())],
-            "{}",
+            "",
             || s.clock.advance(std::time::Duration::from_secs(120)),
         )
         .await;

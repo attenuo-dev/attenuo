@@ -849,12 +849,31 @@ export function rpcRequest(method: string, params: Json, id: number): Json {
   return { jsonrpc: "2.0", id, method, params };
 }
 
-/** The JSON-RPC response in a plain JSON or `text/event-stream` body. */
-export function parseRpcBody(text: string, sse: boolean): Json | undefined {
+/**
+ * Is `msg` a response to request `requestId`? With `nullError`, an error may also carry a null
+ * id; a stream passes `false`, as a null-id error there does not end the call. The id matches
+ * as the proxy matches it: as a number (`1.0` is `1` once parsed); a boolean or a string never
+ * does.
+ */
+export function answersRequest(msg: Json, requestId?: number, nullError = true): boolean {
+  if (requestId === undefined) return true;
+  if (msg.id === null || msg.id === undefined) return nullError && !("result" in msg);
+  return typeof msg.id === "number" && msg.id === requestId;
+}
+
+/**
+ * The JSON-RPC response in a plain JSON or `text/event-stream` body: with `requestId`, only a
+ * response to that request (an error may also carry a null id). An upstream can answer under
+ * another id; the proxy records no tool result for such a message, so taking it as the call's
+ * answer would hand over text that was never labelled.
+ */
+export function parseRpcBody(text: string, sse: boolean, requestId?: number): Json | undefined {
+  const answers = (v: Json): boolean => answersRequest(v, requestId);
   const asMessage = (s: string): Json | undefined => {
     try {
       const v: unknown = JSON.parse(s);
-      return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined;
+      if (typeof v !== "object" || v === null || Array.isArray(v)) return undefined;
+      return answers(v as Json) ? (v as Json) : undefined;
     } catch {
       return undefined;
     }
@@ -901,10 +920,13 @@ function proxyDecisionId(headerValue: string | undefined, data: Json): string | 
  * with `-32006` throws `UnavailableError` and HTTP 429 with `-32007` `RateLimitedError`, when the
  * answer carries `Retry-After`; any other JSON-RPC error throws `RpcError`.
  */
-export async function rpcResult(res: Response): Promise<{ result: Json; decisionId?: string }> {
+export async function rpcResult(
+  res: Response,
+  requestId?: number,
+): Promise<{ result: Json; decisionId?: string }> {
   const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
   const text = await res.text();
-  return rpcMessageResult(res, parseRpcBody(text, sse), text);
+  return rpcMessageResult(res, parseRpcBody(text, sse, requestId), text);
 }
 
 /**

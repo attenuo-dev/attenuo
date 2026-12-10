@@ -303,9 +303,9 @@ class CallStream:
         if len(body) > self.parser.max_event_bytes:
             raise AttenuoError(f"response over {self.parser.max_event_bytes} bytes refused")
         whole = httpx.Response(self.resp.status_code, headers=self.resp.headers, content=body)
-        result, decision_id = w.rpc_result(whole)
+        result, decision_id = w.rpc_result(whole, request_id=self.request_id)
         self.done = True
-        msg = w.parse_rpc_body(whole.text, self.sse) or {}
+        msg = w.parse_rpc_body(whole.text, self.sse, self.request_id) or {}
         return [StreamEvent(msg, None, decision_id, w.tool_result(result, decision_id))]
 
     def _events(self, sse: Iterable[SseEvent]) -> Iterator[StreamEvent]:
@@ -330,7 +330,7 @@ class CallStream:
         if cut is not None:
             self.done = True
             raise cut
-        if msg.get("id") != self.request_id:
+        if not w.answers(msg, self.request_id, null_error=False):
             return StreamEvent(msg, last_event_id, self.decision_id)
         self.done = True
         result, decision_id = w.rpc_result(self.resp, msg)

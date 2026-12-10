@@ -333,12 +333,13 @@ export class AttenuoClient {
     const headers = mcpHeaders(jwt, sessionId, { contentHeaders: true });
     delete headers.Authorization; // replaced by `auth` (lowercase), with a proof when keyed
     const auth = this.auth(jwt, path);
+    const requestId = this.nextId++;
     const res = await this.post(
       path,
       async (nonce) => ({ ...headers, ...(await auth(nonce)) }),
-      w.rpcRequest(method, params, this.nextId++),
+      w.rpcRequest(method, params, requestId),
     );
-    return { ...(await w.rpcResult(res)), response: res };
+    return { ...(await w.rpcResult(res, requestId)), response: res };
   }
 
   /** MCP `initialize`; returns the `Mcp-Session-Id` the upstream assigned, if any. */

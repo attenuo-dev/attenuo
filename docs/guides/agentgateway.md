@@ -101,6 +101,7 @@ Nothing but the URL: the agent sends its MCP requests to the gateway with its at
 - JSON-RPC batches are refused (`ext_authz_batch_unsupported`).
 - Bodies that parsers can read differently (a member named twice, two member names that differ only in case such as `name` and `Name`, a number written in a form serde_json would write differently, such as `1e3` or `1.50`) are refused (`ext_authz_ambiguous_body`), because the MCP server receives the gateway's reading of the agent's bytes, not attenuo's. agentgateway v1.7.0 parses each message and sends its own encoding of it (it adds `params._meta`, moves members and writes `1e3` as `1000.0`); for the bodies tried, its reading matched attenuo's, but nothing ties a gateway version to that.
 - An approval token in `params._meta["dev.attenuo/approval"]` reaches the MCP server, which the proxy would have removed. The gateway kept the agent's `params._meta` members in the run.
+- attenuo's proxy sends the MCP server `Content-Type: application/json` with no `charset`, whatever the agent sent. The gateway forwards the request itself, so attenuo cannot do that here: a `charset` of the agent's that reaches the server could make it read the body as other text than the UTF-8 attenuo decided on. Use an MCP server that reads JSON as UTF-8 only, or have the gateway set the header itself (not run).
 
 The full list, with the reasons: [design note](../design/agentgateway-ext-authz.md#4-what-is-not-covered). Refusals and their codes: [HTTP API](../reference/http-api.md#gateway-external-authorization).
 

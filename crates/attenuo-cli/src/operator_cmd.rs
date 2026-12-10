@@ -106,7 +106,10 @@ pub(crate) fn new_output(
             "expires_at": expires_at.map(rfc3339),
             "toml": entry,
         });
-        format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default())
+        format!(
+            "{}\n",
+            crate::render::escape_json_text(&serde_json::to_string_pretty(&v).unwrap_or_default())
+        )
     } else {
         format!("{token}\n\n{entry}")
     };

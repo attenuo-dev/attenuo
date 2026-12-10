@@ -268,7 +268,7 @@ export async function* callStream(
       }
       finished = true;
       const text = new TextDecoder().decode(concat(parts, total));
-      const msg = w.parseRpcBody(text, sse);
+      const msg = w.parseRpcBody(text, sse, requestId);
       const { result, decisionId } = w.rpcMessageResult(res, msg, text);
       yield streamEvent(msg ?? {}, undefined, decisionId, w.toolResult(result, decisionId));
       return;
@@ -297,7 +297,7 @@ export async function* callStream(
         }
         const cut = streamEndError(m);
         if (cut !== undefined) throw cut;
-        if (m.id !== requestId) {
+        if (!w.answersRequest(m, requestId, false)) {
           yield streamEvent(m, ev.lastEventId, headerId);
           continue;
         }

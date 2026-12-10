@@ -854,7 +854,10 @@ pub(crate) async fn run(args: InitArgs) -> Result<()> {
             if !d.skipped.is_empty() {
                 outln!(
                     "Left out, because the name breaks attenuo's naming rules ([A-Za-z0-9_.-]) and cannot be called through the proxy: {}",
-                    d.skipped.join(", ")
+                    // The MCP server's names, quoted by `{:?}`, which escapes the control and
+                    // bidirectional characters already; this escapes any other character
+                    // `is_hidden_format` names, without doubling `{:?}`'s backslashes.
+                    crate::render::escape_quoted(&d.skipped.join(", "))
                 )?;
             }
             if d.nameless > 0 || d.duplicates > 0 {
