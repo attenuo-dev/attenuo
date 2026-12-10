@@ -264,6 +264,18 @@ impl AuditChainsIn for MemoryAudit {
         let _changing = self.keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
+            // The memory store holds no imported chain: only a source's key it trusts counts.
+            let trust = self
+                .keys
+                .given_trust(tenant)
+                .map(|t| (*t).clone())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(
+                tenant,
+                &std::collections::BTreeSet::new(),
+                &trust,
+                Some(&s.kid()),
+            )?;
         }
         Ok(self.keys.set_signer_plain(tenant, signer))
     }
@@ -284,6 +296,12 @@ impl AuditChainsIn for MemoryAudit {
         let _changing = self.keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
+        crate::chains::refuse_source_key_promoted(
+            tenant,
+            &std::collections::BTreeSet::new(),
+            &plan,
+            self.keys.own_kid(tenant).as_deref(),
+        )?;
         self.keys.put_trust(tenant, plan);
         Ok(())
     }

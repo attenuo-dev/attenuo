@@ -1169,6 +1169,20 @@ fn bound_of(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+impl PostgresAudit {
+    /// The `kid`s that signed a row of the imported section of the chain of `tenant`
+    /// (`trust::tenant_imported_kids`).
+    fn imported_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
+            trust::tenant_imported_kids(tx, &chain)
+        })
+    }
+}
+
 impl AuditChainsIn for PostgresAudit {
     fn chain_set_signer(
         &self,
@@ -1179,6 +1193,14 @@ impl AuditChainsIn for PostgresAudit {
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
+            let imported = self.imported_kids(tenant)?;
+            let trust = self
+                .inner
+                .chain_keys
+                .given_trust(tenant)
+                .map(|t| t.state())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
         }
         Ok(self.inner.chain_keys.set_signer_pg(tenant, signer))
     }
@@ -1205,6 +1227,13 @@ impl AuditChainsIn for PostgresAudit {
         let _changing = self.inner.chain_keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
+        let imported = self.imported_kids(tenant)?;
+        crate::chains::refuse_source_key_promoted(
+            tenant,
+            &imported,
+            &plan.clone().without_ceilings(),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
         self.inner.chain_keys.put_trust_pg(tenant, plan);
         Ok(())
     }
@@ -1596,6 +1625,8 @@ impl AuditChainsIn for PostgresAudit {
         keys: &CheckpointKeys,
     ) -> Result<ChainMeta, AuditError> {
         let (meta, chain) = check_import(tenant, import, keys)?;
+        // No change of the chain's keys between the check below and the write.
+        let _changing = self.inner.chain_keys.changing();
         crate::chains::refuse_own_kid(
             tenant,
             import,

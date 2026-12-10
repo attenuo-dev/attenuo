@@ -67,7 +67,8 @@ fn scoped(own: &Issuer, source: &Issuer) -> CheckpointTrust {
 }
 
 /// The refusal of an export or a prune of an imported section the store cannot check.
-const CANNOT_CHECK: &str = "of its imported section does not verify under the keys trusted";
+const CANNOT_CHECK: &str =
+    "of its imported section is missing or does not verify under the keys trusted";
 
 /// The refusal of what the source's keys do not authenticate.
 const UNVERIFIED: &str = "does not verify under the keys given";

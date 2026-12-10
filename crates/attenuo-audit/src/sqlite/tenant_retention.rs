@@ -116,6 +116,33 @@ fn imported_unverified_in(
     ))
 }
 
+/// The `kid`s that signed a checkpoint or an anchor of the imported section of the chain of
+/// `tenant` (its rows below `v2_from_seq`); empty for a chain that is not imported. The keys
+/// of a chain refuse them as its signer, or trusted for every row
+/// ([`crate::chains::refuse_source_key_promoted`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn imported_kids_in(
+    conn: &Connection,
+    tenant: &TenantId,
+) -> Result<std::collections::BTreeSet<String>, AuditError> {
+    let chain = stored_chain(conn, tenant)?;
+    if !chain.meta().is_imported() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let v2_from = seq_to_i64(chain.meta().v2_from_seq())?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT kid FROM tenant_checkpoints WHERE tenant = ?1 AND seq < ?2 \
+         UNION SELECT kid FROM tenant_audit_anchors WHERE tenant = ?1 AND through_seq < ?2",
+    )?;
+    let kids = stmt
+        .query_map(params![tenant.as_str(), v2_from], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(kids)
+}
+
 /// Every anchor of `tenant`'s chain, oldest first.
 pub(super) fn tenant_anchors(
     conn: &Connection,

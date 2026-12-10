@@ -705,6 +705,44 @@ pub(crate) fn refuse_own_kid(
     Ok(())
 }
 
+/// Refuse a change of the keys of the chain of `tenant` that would let a source store's key
+/// vouch for the tenant's own rows: `signer` (the chain's signer after the change) a key of
+/// `imported` (the `kid`s that signed a checkpoint or anchor of its imported section, read from
+/// the store) or a source's key of `trust` (what the chain trusts after the change); or a key of
+/// `imported` that `trust` holds for every row and not as a source's key. Both orders are
+/// covered: a signer or a trust given after the import is refused here, and an import signed
+/// by the chain's signer or a key it trusts for every row by [`refuse_own_kid`]. A key of the
+/// imported section may be trusted for that section only
+/// ([`crate::CheckpointTrust::with_source_keys`]).
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] naming the key; nothing changes.
+pub(crate) fn refuse_source_key_promoted(
+    tenant: &TenantId,
+    imported: &std::collections::BTreeSet<String>,
+    trust: &crate::CheckpointTrust,
+    signer: Option<&str>,
+) -> Result<(), AuditError> {
+    if let Some(kid) = signer.filter(|k| imported.contains(*k) || trust.is_source_only(k)) {
+        return Err(AuditError::ChainNotServed(format!(
+            "the key `{kid}` may not sign the chain of tenant `{tenant}`: it is a source's \
+             key, which vouches for the chain's imported section only"
+        )));
+    }
+    if let Some(kid) = imported
+        .iter()
+        .find(|k| trust.keys.contains_key(*k) && !trust.is_source_only(k))
+    {
+        return Err(AuditError::ChainNotServed(format!(
+            "the chain of tenant `{tenant}` may not trust the key `{kid}` for every row: it \
+             signed a row of the chain's imported section, so it may be trusted as a source's \
+             key only"
+        )));
+    }
+    Ok(())
+}
+
 /// The seq below which a checkpoint of a tenant's chain is not the store's to sign: one before
 /// `v2_from_seq` of an imported chain (its imported section was signed by the source, and its
 /// head is covered by the chain's first version 2 checkpoint), 0 otherwise. The newest
@@ -738,8 +776,10 @@ pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), Au
 /// the tenant chain `chain` (named with its stored form: those below its `v2_from_seq`), that
 /// does not verify under `keys` (what the store trusts for the chain,
 /// [`AuditChainsIn::chain_trust`], with no ceiling); `None` when each one does, and for a chain
-/// that is not imported. The anchors count only while `own_anchor` is false: until the chain
-/// has an anchor of its own, it still starts at an imported one. The prune of every store
+/// that is not imported. The anchors, and the checkpoint of the imported head at
+/// `v2_from_seq - 1` (missing, it is reported at that seq), count only while `own_anchor` is
+/// false: until the chain has an anchor of its own, it still starts at an imported one, and
+/// its imported section is still there. The prune of every store
 /// (through `chain_engine::PruneTx::imported_unverified`) and its export of a range that
 /// reaches below `v2_from_seq` are refused on it ([`imported_unverified_refused`]): what the
 /// store cannot check is never deleted, nor exported as if it were checked.
@@ -762,19 +802,26 @@ pub(crate) fn imported_unverified(
     if own_anchor {
         return None;
     }
-    anchors
+    if let Some(a) = anchors
         .iter()
         .find(|a| keys.verify_anchor_in(chain, a).is_err())
-        .map(|a| a.through_seq)
+    {
+        return Some(a.through_seq);
+    }
+    // The checkpoint of the imported head vouches for the whole section: with none to judge,
+    // nothing of it is checked. A prune past the section deletes it, and leaves the chain an
+    // anchor of its own, so this holds until the section is gone.
+    let head = chain.meta().v2_from_seq().saturating_sub(1);
+    (!checkpoints.iter().any(|cp| cp.seq == head)).then_some(head)
 }
 
 /// The refusal of `what` (an export, a prune) of `chain` while the row at `seq` of its
 /// imported section does not verify ([`imported_unverified`]).
 pub(crate) fn imported_unverified_refused(chain: &ChainRef, seq: u64, what: &str) -> AuditError {
     AuditError::ChainNotServed(format!(
-        "{what} of {} is refused: the signature at seq {seq} of its imported section does not \
-         verify under the keys trusted for the chain (trust the source's keys for its imported \
-         section)",
+        "{what} of {} is refused: the checkpoint or anchor at seq {seq} of its imported \
+         section is missing or does not verify under the keys trusted for the chain (trust the \
+         source's keys for its imported section)",
         chain.describe()
     ))
 }

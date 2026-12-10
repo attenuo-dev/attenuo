@@ -97,12 +97,12 @@ pub(super) struct Trust {
 
 impl Trust {
     /// Trust `key` under `kid` from now on, for every seq (a ceiling it had goes). A row that
-    /// did not verify may now: the ones remembered as not verified are forgotten.
+    /// did not verify may now: the ones remembered as not verified are forgotten. A source's
+    /// key stays one ([`CheckpointTrust::with_source_keys`]): the mark wins.
     pub(super) fn add(&self, kid: String, key: Vec<u8>) {
         {
             let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
             t.ceilings.remove(&kid);
-            t.source.remove(&kid);
             t.keys.insert(kid, key);
             self.generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -128,9 +128,8 @@ impl Trust {
         self.keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .keys
-            .keys()
-            .cloned()
+            .kids()
+            .map(str::to_owned)
             .collect()
     }
 
@@ -175,15 +174,11 @@ impl Trust {
                         }
                     }
                 }
-                // A source store's key stays one (it vouches for an imported section only).
-                next.source = plan
-                    .source
-                    .into_iter()
-                    .filter(|kid| next.keys.contains_key(kid))
-                    .collect();
+                // A source store's key stays one (it vouches for an imported section only),
+                // kept apart from the keys above, whatever they hold.
+                next.source = plan.source;
                 if let Some((kid, key)) = own {
                     next.ceilings.remove(&kid);
-                    next.source.remove(&kid);
                     next.keys.insert(kid, key);
                 }
                 next
@@ -213,6 +208,16 @@ impl Trust {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_source_only(kid)
+    }
+
+    /// Whether `kid` may vouch for a row of a tenant's chain whose payload names `tenant`
+    /// ([`CheckpointTrust::vouches_in_tenant_chain`]): a source store's key for the imported
+    /// section only, any other key only with no ceiling.
+    fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .vouches_in_tenant_chain(kid, tenant)
     }
 
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
@@ -245,13 +250,7 @@ impl Trust {
     pub(super) fn tenant_checkpoint(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
-            && !self
-                .keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ceilings
-                .contains_key(&cp.kid)
-            && !self.source_only_for(&cp.kid, cp.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&cp.kid, cp.tenant.as_deref())
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -283,15 +282,7 @@ impl Trust {
     pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
         let ceiling_ok = match chain.tenant() {
             None => !self.above_ceiling(&d.kid, d.seq),
-            Some(t) => {
-                !self
-                    .keys
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .ceilings
-                    .contains_key(&d.kid)
-                    && !self.source_only_for(&d.kid, Some(t.as_str()))
-            }
+            Some(t) => self.vouches_in_tenant_chain(&d.kid, Some(t.as_str())),
         };
         ceiling_ok
             && self.verifies(
@@ -342,7 +333,7 @@ impl Trust {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (ok, generation) = {
             let t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-            let ok = t.keys.get(kid).is_some_and(|key| {
+            let ok = t.key_of(kid).is_some_and(|key| {
                 attenuo_token::verify_detached(key, context, payload, signature)
             });
             (ok, self.generation.load(Ordering::SeqCst))
@@ -1048,6 +1039,32 @@ pub(super) fn tenant_newest_signed_seq(
     Ok(0)
 }
 
+/// The `kid`s named by the checkpoint and anchor rows of the imported section of the tenant
+/// chain `chain` (named with its stored form: below its `v2_from_seq`); empty for a chain that
+/// is not imported. Only a member of the schema owner's role writes those rows. The keys of a
+/// chain refuse them as its signer, or trusted for every row
+/// ([`crate::chains::refuse_source_key_promoted`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_imported_kids(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+) -> Result<BTreeSet<String>, AuditError> {
+    if !chain.meta().is_imported() {
+        return Ok(BTreeSet::new());
+    }
+    let t = tenant_of(chain)?;
+    let v2_from = big(chain.meta().v2_from_seq(), "seq")?;
+    let rows = tx.query(
+        "SELECT kid FROM tenant_checkpoints WHERE tenant = $1 AND seq < $2 \
+         UNION SELECT kid FROM tenant_audit_anchors WHERE tenant = $1 AND through_seq < $2",
+        &[&t, &v2_from],
+    )?;
+    rows.iter().map(|row| get::<String>(row, 0)).collect()
+}
+
 /// The seq of the first checkpoint or anchor row of the imported section of the tenant chain
 /// `chain` (named with its stored form: below its `v2_from_seq`) whose signature does not
 /// verify under `trust`; `None` when each one does, and for a chain that is not imported: the
@@ -1401,13 +1418,7 @@ impl Trust {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, a.through_seq, a.tenant.as_deref())
                 .is_none()
-            && !self
-                .keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ceilings
-                .contains_key(&a.kid)
-            && !self.source_only_for(&a.kid, a.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&a.kid, a.tenant.as_deref())
             && self.verifies(&a.kid, a.context(), &a.signing_payload(), &a.signature)
     }
 
@@ -2408,5 +2419,75 @@ mod tests {
         "##;
         let found: Vec<bool> = literals(src).iter().map(|t| names_a_table(t)).collect();
         assert_eq!(found, [false, true, true, true, true, false]);
+    }
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::super::deliveries::{Delivery, DeliveryKind};
+    use super::Trust;
+    use crate::chain::{ChainMeta, ChainRef};
+    use crate::checkpoint::{Anchor, Checkpoint, CheckpointTrust};
+    use crate::CheckpointKeys;
+    use attenuo_core::TenantId;
+
+    const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn signer() -> attenuo_token::DetachedSigner {
+        attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer()
+    }
+
+    fn keys_of(s: &attenuo_token::DetachedSigner) -> CheckpointKeys {
+        use base64::Engine;
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.public_key());
+        CheckpointKeys::from_jwks(&serde_json::json!({"keys": [
+            {"kty": "OKP", "crv": "Ed25519", "kid": s.kid(), "x": x}
+        ]}))
+        .unwrap()
+    }
+
+    /// A source store's key vouches for a tenant's imported section only, in every read of a
+    /// trust: a version 2 checkpoint, anchor or delivery row it signed counts for nothing on a
+    /// tenant's chain, though its signature is good, and trusting the key again (`add`, or a
+    /// plan applied with it as the own signer) does not lift the mark. A version 1 checkpoint
+    /// of the imported section counts; the same key with no mark counts for every row.
+    #[test]
+    fn a_source_key_vouches_for_nothing_of_a_tenants_own_section() {
+        let (own, source) = (signer(), signer());
+        let acme = TenantId::parse("acme").unwrap();
+        let chain = ChainRef::with_meta(&acme, ChainMeta::imported(0, 5).unwrap()).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let v1 = Checkpoint::sign(&source, 4, HASH, now).unwrap();
+        let v2 = Checkpoint::sign_in(&source, &chain, 6, HASH, now).unwrap();
+        let a2 = Anchor::sign_in(&source, &chain, 6, HASH, 7, HASH, None, None, now).unwrap();
+        let d2 = Delivery::signed_in(&chain, DeliveryKind::Checkpoint, 6, HASH, "sink-a", &source)
+            .unwrap();
+        let counts = |t: &Trust| {
+            [
+                t.tenant_checkpoint(&chain, &v2),
+                t.tenant_anchor(&chain, &a2),
+                t.delivery(&chain, &d2),
+            ]
+        };
+        let plan = CheckpointTrust::of_keys(&keys_of(&own)).with_source_keys(&keys_of(&source));
+        let trust = Trust::default();
+        trust.apply(plan.clone(), None);
+        assert!(trust.tenant_checkpoint(&chain, &v1));
+        assert_eq!(counts(&trust), [false; 3]);
+        trust.add(source.kid(), source.public_key());
+        assert_eq!(counts(&trust), [false; 3], "`add` lifted the mark");
+        let again = Trust::default();
+        again.apply(plan, Some((source.kid(), source.public_key())));
+        assert_eq!(counts(&again), [false; 3], "the own signer lifted the mark");
+        // Unmarked, the same rows count.
+        let full = Trust::default();
+        full.apply(CheckpointTrust::of_keys(&keys_of(&source)), None);
+        assert_eq!(counts(&full), [true; 3]);
     }
 }

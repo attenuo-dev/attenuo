@@ -488,7 +488,7 @@ fn a_forged_imported_section_holds_up_the_tenants_first_row() {
         .unwrap();
     assert_eq!((cp.seq, cp.tenant.as_deref()), (3, Some("victim")));
     let ra = log.chain_retention(&victim).unwrap();
-    let cannot = "of its imported section does not verify under the keys trusted";
+    let cannot = "of its imported section is missing or does not verify under the keys trusted";
     let r = ra.prune_through_expecting(3, None, &Default::default(), &limits(), &prune_record);
     assert!(
         matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(cannot)),

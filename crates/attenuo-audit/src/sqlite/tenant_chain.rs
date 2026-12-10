@@ -1362,6 +1362,14 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
+            let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+            let trust = self
+                .inner
+                .chain_keys
+                .given_trust(tenant)
+                .map(|t| (*t).clone())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
         }
         // The store's set of known keys excuses a missing row of the default chain only, so a
         // tenant's key never joins it: a tenant key must not vouch for the default chain.
@@ -1390,6 +1398,13 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
+        let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+        crate::chains::refuse_source_key_promoted(
+            tenant,
+            &imported,
+            &plan.clone().without_ceilings(),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
         self.inner.chain_keys.put_trust(tenant, plan);
         Ok(())
     }
@@ -1459,6 +1474,8 @@ impl AuditChainsIn for SqliteAudit {
         keys: &CheckpointKeys,
     ) -> Result<ChainMeta, AuditError> {
         let (meta, chain) = check_import(tenant, import, keys)?;
+        // No change of the chain's keys between the check below and the write.
+        let _changing = self.inner.chain_keys.changing();
         crate::chains::refuse_own_kid(
             tenant,
             import,
