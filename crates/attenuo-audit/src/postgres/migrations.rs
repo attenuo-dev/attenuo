@@ -1193,13 +1193,21 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   row whose record has a `sealed` member is an envelope, hashed with v3, and only
 ///   `attenuo-sealed-record-v1` is one; every other row is hashed with v2, as before. The
 ///   envelope carries `id`, `at` and `tenant` under the record's names, so the other checks
-///   read it as they read a record. A sealed row is taken only when its envelope's `dek`
-///   names a `dek` key row of its tenant (`default` for the default chain), read when the row
-///   is inserted: a sealed row cannot be written before the tenant has a key, and a row
-///   written before a shred stays as it is. The lookup reads under the writer's row-level
-///   security: the store appends to the default chain in the default tenant's scope, and a
-///   writer in another scope sees no key row of `default`, so its sealed row is refused. `audit_pending_check` refuses a pending envelope
-///   of another form, or under a key the store does not hold, the same way; the delete guard
+///   read it as they read a record. Its `dek` must be a JSON string. A sealed row is taken
+///   only once `audit_meta.min_reader_version` is at least 3, the record format of sealed
+///   records, which only the schema's owner raises (`attenuo store enable-encryption`, as
+///   ADR-0040 section 8 says): before that the runtime role cannot write one, whatever key
+///   rows it writes. It is taken only when its envelope's `dek` also names a `dek` key row of
+///   its tenant (`default` for the default chain), read when the row is inserted and locked
+///   `FOR KEY SHARE` until the row commits, so a shred of that key waits for the insert, and
+///   an insert waits for a shred of its key and is then refused. A row written before a shred
+///   stays as it is. A key row the runtime role writes itself passes this second check: it
+///   says only that the store holds a key of that id, and the signer checks that the key
+///   opens the row. The lookup reads under the writer's row-level security: the store appends
+///   to the default chain in the default tenant's scope, and a writer in another scope sees
+///   (or locks) no key row of `default`, so its sealed row is refused. `audit_pending_check`
+///   refuses a pending envelope of another form, before the format is raised, or under a key
+///   the store does not hold, the same way; the delete guard
 ///   of the pending records is unchanged (the same text moves into the chain). Nothing in
 ///   attenuo computes v3 yet: the verify of a chain that holds a sealed row comes with the
 ///   code that writes them.
@@ -1219,7 +1227,10 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   tenant's forget marker in the same call. `values_sealed_at`, once set, never
 ///   changes, and no `encryption_state` row is deleted (`encryption_state_guard`); a forget
 ///   marker starts at 1, moves up by exactly one, and is never deleted
-///   (`encryption_forget_guard`). The times are RFC 3339 as `audit.at` is, and `claimed_by`
+///   (`encryption_forget_guard`). The times are RFC 3339 as `audit.at` is: a check of their
+///   form, and a cast to `timestamptz` in `encryption_keys_guard` and
+///   `encryption_state_guard` that refuses a time of that form that is no time (a month 99,
+///   an offset past 15:59). `claimed_by`
 ///   is a node id (`<name>/<32 hex digits>`). The key rows of `default` and `platform` are
 ///   never shredded, so a key row the runtime role writes for them stays: a wrong one fails
 ///   its unwrap or its commitment check when read, which refuses the tenant's use of it (it
@@ -1280,15 +1291,21 @@ BEGIN
             RAISE EXCEPTION 'attenuo: the audit row at seq % does not hash to its entry_hash',
                 NEW.seq;
         END IF;
-    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1' THEN
+    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+          OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string' THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed in a form this schema does not know',
             NEW.seq;
     ELSIF NEW.entry_hash IS DISTINCT FROM
           {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % does not hash to its entry_hash',
             NEW.seq;
+    ELSIF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed, and a sealed record needs '
+            'min_reader_version 3', NEW.seq;
     ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = 'default'
-                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                      FOR KEY SHARE) THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed under a key the store does not hold',
             NEW.seq;
     END IF;
@@ -1352,15 +1369,21 @@ BEGIN
             RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
                 'entry_hash', NEW.tenant, NEW.seq;
         END IF;
-    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1' THEN
+    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+          OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string' THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed in a form this '
             'schema does not know', NEW.tenant, NEW.seq;
     ELSIF NEW.entry_hash IS DISTINCT FROM
           {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
             'entry_hash', NEW.tenant, NEW.seq;
+    ELSIF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed, and a sealed '
+            'record needs min_reader_version 3', NEW.tenant, NEW.seq;
     ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
-                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                      FOR KEY SHARE) THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed under a key the '
             'store does not hold', NEW.tenant, NEW.seq;
     END IF;
@@ -1418,7 +1441,8 @@ BEGIN
         RAISE EXCEPTION 'attenuo: a pending record names another record id';
     END IF;
     IF (NEW.record_json::json -> 'sealed') IS NOT NULL
-       AND (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1' THEN
+       AND ((NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+            OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string') THEN
         RAISE EXCEPTION 'attenuo: a pending record is sealed in a form this schema does not know';
     END IF;
     IF (NEW.tenant = 'default' AND (NEW.record_json::json ->> 'tenant') IS NOT NULL)
@@ -1428,8 +1452,15 @@ BEGIN
             NEW.tenant;
     END IF;
     IF (NEW.record_json::json -> 'sealed') IS NOT NULL
+       AND COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: a pending record is sealed, and a sealed record needs '
+            'min_reader_version 3';
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
-                       AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')) THEN
+                       AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                       FOR KEY SHARE) THEN
         RAISE EXCEPTION 'attenuo: a pending record is sealed under a key the store does not hold';
     END IF;
     RETURN NEW;
@@ -1564,6 +1595,14 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'attenuo: encryption_state rows are never deleted';
     END IF;
+    BEGIN
+        PERFORM NEW.values_sealed_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: values_sealed_at of tenant % is not a time', NEW.tenant;
+    END;
+    IF TG_OP = 'INSERT' THEN
+        RETURN NEW;
+    END IF;
     IF NEW.tenant IS DISTINCT FROM OLD.tenant THEN
         RAISE EXCEPTION 'attenuo: encryption_state rows are never renamed';
     END IF;
@@ -1594,8 +1633,21 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
-CREATE TRIGGER encryption_state_changes BEFORE UPDATE OR DELETE ON encryption_state
+CREATE TRIGGER encryption_state_changes BEFORE INSERT OR UPDATE OR DELETE ON encryption_state
     FOR EACH ROW EXECUTE FUNCTION encryption_state_guard();
+CREATE FUNCTION encryption_keys_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    BEGIN
+        PERFORM NEW.created_at::timestamptz, NEW.retired_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: a key row of tenant % holds a time that is not a time',
+            NEW.tenant;
+    END;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER encryption_keys_times BEFORE INSERT OR UPDATE ON encryption_keys
+    FOR EACH ROW EXECUTE FUNCTION encryption_keys_guard();
 CREATE TRIGGER encryption_state_no_truncate BEFORE TRUNCATE ON encryption_state
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
 CREATE TRIGGER encryption_forget_changes BEFORE INSERT OR UPDATE OR DELETE ON encryption_forget
@@ -1859,8 +1911,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
                       `encryption_state` and `encryption_forget` with row-level security, key \
                       rows deleted only through `encryption_shred` (`SECURITY DEFINER`); record \
-                      ids unique among a chain's rows; the v3 entry hash of a sealed record, under a key \
-                      row of its tenant, in both chain checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
+                      ids unique among a chain's rows; the v3 entry hash of a sealed record, taken \
+                      once min_reader_version is 3 and under a key row of its tenant, in both \
+                      chain checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
                       a migration only; `blind_key_wrapped` beside a nullable `blind_key` on \
                       both export cursor tables, kept as written; no row is rewritten",
         // A build of version 20 compares `audit_meta_guard` with the body version 18 wrote
@@ -2320,6 +2373,7 @@ const IMPORTED_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
 /// The triggers of version 21: the guards of the encryption state and of the forget markers.
 #[rustfmt::skip]
 const ENCRYPTION_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("encryption_keys_times", "encryption_keys", "encryption_keys_guard"),
     ("encryption_state_changes", "encryption_state", "encryption_state_guard"),
     ("encryption_state_no_truncate", "encryption_state", "audit_refuse"),
     ("encryption_forget_changes", "encryption_forget", "encryption_forget_guard"),
@@ -2498,6 +2552,7 @@ const V21_GUARDS: &[(&str, &str)] = &[
     ("audit_meta_guard", "audit_meta"),
     ("audit_export_cursor_guard", "audit_export_cursors"),
     ("tenant_export_cursor_guard", "tenant_export_cursors"),
+    ("encryption_keys_guard", "encryption_keys"),
     ("encryption_state_guard", "encryption_state"),
     ("encryption_forget_guard", "encryption_forget"),
 ];

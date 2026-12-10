@@ -249,8 +249,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       gets `entry_hash_sealed`; `audit_export_cursors` and \
                       `tenant_export_cursors` made again with `blind_key_wrapped` beside a \
                       nullable `blind_key`, exactly one of them set, their rows copied as they \
-                      are; a sealed audit row refused in a form the schema does not know or \
-                      under a key the file does not hold; no row of a chain is written",
+                      are; a sealed audit row refused in a form the schema does not know, \
+                      before min_reader_version is 3, or under a key the file does not hold; no row of a chain is written",
         apply: v21_customer_keys,
     },
 ];
@@ -923,15 +923,20 @@ fn v20_key_ceilings_per_chain(_conn: &Connection) -> Result<(), AuditError> {
 /// has them; on SQLite, which has no roles, the guards catch mistakes only.
 ///
 /// `encryption_keys` holds the wrapped DEKs and index keys, one row per `(tenant, dek_id)`;
-/// it has no trigger: a key row changes state and is deleted by a shred. `encryption_state`
+/// it has no trigger of its own: a key row changes state and is deleted by a shred. `encryption_state`
 /// holds the time each tenant's values were all sealed: a row is written once, never renamed
 /// or deleted, and `values_sealed_at` once set never changes. `encryption_forget` holds each
 /// tenant's forget marker: written once at 1, never renamed or deleted, its generation moved
-/// up by exactly one. The times are RFC 3339 as `audit.at` is on Postgres, and `claimed_by`
+/// up by exactly one. The times are RFC 3339 and real times, as Postgres's cast takes them: a
+/// date that `strftime` gives back unchanged (so no month 13 or 30 February), not the year 0,
+/// and an offset of at most 15:59. `claimed_by`
 /// is a node id (`<name>/<32 hex digits>`). `audit_sealed_form` and `tenant_audit_sealed_form`
 /// refuse a row whose record has a `sealed` member other than the string
-/// `attenuo-sealed-record-v1`, and a sealed row whose envelope's `dek` names no `dek` key row
-/// of its tenant (`default` for the default chain), read when the row is inserted.
+/// `attenuo-sealed-record-v1` or a `dek` that is not a string, a sealed row while
+/// `audit_meta.min_reader_version` is below 3 (the format of sealed records), and a sealed row
+/// whose envelope's `dek` names no `dek` key row of its tenant (`default` for the default
+/// chain), read when the row is inserted. On SQLite a writer of the file can do all of that
+/// itself; the triggers stop mistakes.
 /// SQLite runs no delete trigger for a row that a `REPLACE` conflict removes, so the second
 /// insert of a tenant is refused before SQLite resolves the conflict, and a row is changed only
 /// by an `UPDATE`. All three are `WITHOUT ROWID`.
@@ -959,26 +964,34 @@ CREATE TABLE encryption_keys (
                                           AND substr(claimed_by, 1, length(claimed_by) - 33)
                                               NOT GLOB '*[^!-~]*'),
     claimed_epoch INTEGER NULL CHECK (claimed_epoch >= 0),
-    created_at    TEXT    NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) BETWEEN 20 AND 35
-                    AND substr(created_at, 1, 19) GLOB
-                        '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
-                    AND substr(created_at, 12, 2) <= '23'
-                    AND (substr(created_at, 20) = 'Z'
-                         OR substr(created_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
-                         OR (substr(created_at, 20) GLOB '.[0-9]*Z' AND length(created_at) <= 30
-                             AND substr(created_at, 21, length(created_at) - 21) NOT GLOB '*[^0-9]*')
-                         OR (substr(created_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
-                             AND substr(created_at, 21, length(created_at) - 26) NOT GLOB '*[^0-9]*'))),
-    retired_at    TEXT    NULL CHECK (retired_at IS NULL OR typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
-                    AND substr(retired_at, 1, 19) GLOB
-                        '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
-                    AND substr(retired_at, 12, 2) <= '23'
-                    AND (substr(retired_at, 20) = 'Z'
-                         OR substr(retired_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
-                         OR (substr(retired_at, 20) GLOB '.[0-9]*Z' AND length(retired_at) <= 30
-                             AND substr(retired_at, 21, length(retired_at) - 21) NOT GLOB '*[^0-9]*')
-                         OR (substr(retired_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
-                             AND substr(retired_at, 21, length(retired_at) - 26) NOT GLOB '*[^0-9]*'))),
+    created_at    TEXT    NOT NULL CHECK (
+    (typeof(created_at) = 'text' AND length(created_at) BETWEEN 20 AND 35
+        AND substr(created_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(created_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(created_at, 1, 10)) IS substr(created_at, 1, 10)
+        AND substr(created_at, 12, 2) <= '23'
+        AND (substr(created_at, 20) = 'Z'
+             OR (substr(created_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(created_at, 21, 2) <= '15')
+             OR (substr(created_at, 20) GLOB '.[0-9]*Z' AND length(created_at) <= 30
+                 AND substr(created_at, 21, length(created_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(created_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(created_at, -5, 2) <= '15'
+                 AND substr(created_at, 21, length(created_at) - 26) NOT GLOB '*[^0-9]*')))),
+    retired_at    TEXT    NULL CHECK (retired_at IS NULL OR
+    (typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
+        AND substr(retired_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(retired_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(retired_at, 1, 10)) IS substr(retired_at, 1, 10)
+        AND substr(retired_at, 12, 2) <= '23'
+        AND (substr(retired_at, 20) = 'Z'
+             OR (substr(retired_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(retired_at, 21, 2) <= '15')
+             OR (substr(retired_at, 20) GLOB '.[0-9]*Z' AND length(retired_at) <= 30
+                 AND substr(retired_at, 21, length(retired_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(retired_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(retired_at, -5, 2) <= '15'
+                 AND substr(retired_at, 21, length(retired_at) - 26) NOT GLOB '*[^0-9]*')))),
     PRIMARY KEY (tenant, dek_id),
     CHECK (state <> 'spare' OR (claimed_by IS NOT NULL AND claimed_epoch IS NOT NULL)),
     CHECK ((state = 'retired') = (retired_at IS NOT NULL))
@@ -987,16 +1000,20 @@ CREATE TABLE encryption_state (
     tenant           TEXT NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
                                                      AND tenant GLOB '[a-z]*'
                                                      AND tenant NOT GLOB '*[^a-z0-9-]*'),
-    values_sealed_at TEXT NULL CHECK (values_sealed_at IS NULL OR typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
+    values_sealed_at TEXT NULL CHECK (values_sealed_at IS NULL OR
+    (typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
         AND substr(values_sealed_at, 1, 19) GLOB
             '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(values_sealed_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(values_sealed_at, 1, 10)) IS substr(values_sealed_at, 1, 10)
         AND substr(values_sealed_at, 12, 2) <= '23'
         AND (substr(values_sealed_at, 20) = 'Z'
-             OR substr(values_sealed_at, 20) GLOB '[+-][0-9][0-9]:[0-9][0-9]'
+             OR (substr(values_sealed_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(values_sealed_at, 21, 2) <= '15')
              OR (substr(values_sealed_at, 20) GLOB '.[0-9]*Z' AND length(values_sealed_at) <= 30
                  AND substr(values_sealed_at, 21, length(values_sealed_at) - 21) NOT GLOB '*[^0-9]*')
-             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
-                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 26) NOT GLOB '*[^0-9]*')))
+             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(values_sealed_at, -5, 2) <= '15'
+                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 26) NOT GLOB '*[^0-9]*'))))
 ) WITHOUT ROWID;
 CREATE TABLE encryption_forget (
     tenant     TEXT    NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
@@ -1039,7 +1056,11 @@ WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS N
 BEGIN
     SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
         WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
-           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1';
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1'
+           OR json_type(NEW.record_json, '$.dek') IS NOT 'text';
+    SELECT RAISE(ABORT, 'attenuo: a sealed record needs min_reader_version 3')
+        WHERE COALESCE((SELECT CAST(m.value AS INTEGER) FROM audit_meta m
+                        WHERE m.key = 'min_reader_version'), 1) < 3;
     SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
         WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = 'default'
                           AND k.purpose = 'dek'
@@ -1050,7 +1071,11 @@ WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS N
 BEGIN
     SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
         WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
-           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1';
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1'
+           OR json_type(NEW.record_json, '$.dek') IS NOT 'text';
+    SELECT RAISE(ABORT, 'attenuo: a sealed record needs min_reader_version 3')
+        WHERE COALESCE((SELECT CAST(m.value AS INTEGER) FROM audit_meta m
+                        WHERE m.key = 'min_reader_version'), 1) < 3;
     SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
         WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = NEW.tenant
                           AND k.purpose = 'dek'
