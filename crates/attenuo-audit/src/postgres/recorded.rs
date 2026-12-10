@@ -181,7 +181,7 @@ impl<'a> ClusterChange<'a> {
         ceiling: u64,
         signer: &attenuo_token::DetachedSigner,
     ) -> Result<super::CeilingWrite, AuditError> {
-        let row = super::nodes::signed_ceiling(kid, public_key, ceiling, signer)?;
+        let row = super::nodes::signed_ceiling(None, kid, public_key, ceiling, signer)?;
         let signer_key = signer.public_key();
         self.unit
             .step(|tx| super::nodes::insert_ceiling(tx, &row, &signer_key).map(End::Commit))

@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 19;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 20;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1077,6 +1077,103 @@ BEGIN
 END $$;
 "#;
 
+/// Version 20: key ceilings per chain (the tenancy design, section 4.8).
+///
+/// `audit_key_ceilings` gets `chain` (text, null: NULL is the default chain, every row there),
+/// and its key becomes the unique index `audit_key_ceilings_key` on
+/// `(COALESCE(chain, ''), kid, signer_kid)`, in place of the primary key `(kid, signer_kid)`.
+/// The column is added with no default, so no row is written; the index is built from the
+/// rows, which the table bounds (one per dropped key and signer).
+///
+/// `audit_key_ceiling_guard` is made again: a row of the default chain is capped at the audit
+/// head, as before; a row of another chain names a chain other than `default` and is capped at
+/// that chain's head, which the inserting transaction must see (its tenant set, as a change of
+/// that chain is, or the platform scope), or the row is refused. The runtime role keeps its
+/// grant to insert; no role may change or delete a row (`audit_refuse`, as before). The
+/// signature, which names the chain for a row of another chain, is checked by every reader.
+///
+/// The guard and the `chain` column catch mistakes only; they are not where the security
+/// lies. `audit_key_ceilings` has no row-level security, and the runtime role sets its own
+/// scope, so a holder of the runtime credential can store a row for any chain whose head it
+/// can make itself see. What keeps a ceiling from counting where it should not is its
+/// signature (a key of that chain, over bytes that name the chain) and the readers' rules.
+///
+/// The platform scope is set first (the rule of version 13); no tenant row is read or
+/// written.
+const V20: &str = r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+ALTER TABLE audit_key_ceilings ADD COLUMN chain TEXT NULL;
+ALTER TABLE audit_key_ceilings DROP CONSTRAINT audit_key_ceilings_pkey;
+CREATE UNIQUE INDEX audit_key_ceilings_key ON audit_key_ceilings
+    ((COALESCE(chain, '')), kid, signer_kid);
+CREATE OR REPLACE FUNCTION audit_key_ceiling_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    top BIGINT;
+BEGIN
+    IF length(NEW.kid) > 64 OR length(NEW.signer_kid) > 64 OR length(NEW.signature) > 256
+       OR length(NEW.chain) > 64 THEN
+        RAISE EXCEPTION 'attenuo: a key ceiling row is too long';
+    END IF;
+    IF NEW.chain IS NULL THEN
+        SELECT * INTO h FROM {schema}.audit_head_row();
+        top := h.head_seq;
+    ELSE
+        IF NEW.chain = '' OR NEW.chain = 'default' THEN
+            RAISE EXCEPTION 'attenuo: a key ceiling of the default chain has no chain name';
+        END IF;
+        SELECT t.seq INTO top FROM {schema}.tenant_audit_heads t WHERE t.tenant = NEW.chain;
+        IF top IS NULL THEN
+            RAISE EXCEPTION 'attenuo: a key ceiling of chain % needs the head of that chain, seen in the scope of its tenant',
+                NEW.chain;
+        END IF;
+    END IF;
+    IF NEW.ceiling > top THEN
+        NEW.ceiling := top;
+    END IF;
+    NEW.recorded_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END $$;
+"#;
+
+/// Tests only (`testing` feature): SQL that takes a schema at version 20 back to version 19 as
+/// a migration to 19 makes it: the guard of `audit_key_ceilings` as version 5 made it, the
+/// unique index dropped, the primary key `(kid, signer_kid)` made again and the `chain`
+/// column dropped, and the version row of 20 deleted. It refuses, and changes nothing, when a
+/// key ceiling of another chain than the default is stored: such a row has no form at
+/// version 19. Run with the schema first on the `search_path`. A dropped column stays in the
+/// catalogue as a dropped attribute, which no read of the table sees.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
+    let triggers = include_str!("triggers.sql");
+    let start = triggers
+        .find("CREATE FUNCTION audit_key_ceiling_guard()")
+        .expect("version 5 makes the guard");
+    let end = start
+        + triggers[start..]
+            .find("END $$;")
+            .expect("the guard has an end")
+        + "END $$;".len();
+    let guard = triggers[start..end]
+        .replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+        .replace("{schema}", schema);
+    format!(
+        "DO $undo$ BEGIN
+             IF EXISTS (SELECT 1 FROM audit_key_ceilings WHERE chain IS NOT NULL) THEN
+                 RAISE EXCEPTION 'attenuo: a key ceiling of a chain other than the default is stored: schema 20 is not undone';
+             END IF;
+         END $undo$;
+         DROP INDEX audit_key_ceilings_key;
+         ALTER TABLE audit_key_ceilings DROP COLUMN chain;
+         ALTER TABLE audit_key_ceilings ADD CONSTRAINT audit_key_ceilings_pkey
+             PRIMARY KEY (kid, signer_kid);
+         {guard}
+         DELETE FROM schema_migrations WHERE version = 20;"
+    )
+}
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1287,6 +1384,22 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // plain (`SchemaTooNew`).
         compatible_from: 19,
         sql: V19,
+    },
+    Migration {
+        version: 20,
+        description:
+            "key ceilings per chain (tenancy design section 4.8): `audit_key_ceilings` gets \
+                      `chain` (text, null: the default chain, every existing row), keyed by \
+                      the unique index `audit_key_ceilings_key` on `(COALESCE(chain, ''), kid, \
+                      signer_kid)` in place of its primary key; `audit_key_ceiling_guard` made \
+                      again to cap a row of another chain at that chain's head, which the \
+                      inserting transaction must see; a row of another chain is signed over \
+                      bytes that name it; no row is rewritten",
+        // A build of version 19 reads every row of `audit_key_ceilings` as a ceiling of the
+        // default chain, and its insert names the primary key this step drops; marking the
+        // step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 20,
+        sql: V20,
     },
 ];
 
@@ -1879,12 +1992,20 @@ const V19_GUARDS: &[(&str, &str)] = &[
     ("tenant_audit_anchor_insert_guard", "tenant_audit_anchors"),
 ];
 
+/// The trigger functions of version 20 the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: the guard of `audit_key_ceilings` holds a ceiling to the head of its chain,
+/// so it must be the one the migration made.
+const V20_GUARDS: &[(&str, &str)] = &[("audit_key_ceiling_guard", "audit_key_ceilings")];
+
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
 /// the migration that made it last.
 fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all: Vec<_> = V18_GUARDS.iter().map(|(n, t)| (*n, *t, V18)).collect();
     if version >= 19 {
         all.extend(V19_GUARDS.iter().map(|(n, t)| (*n, *t, V19)));
+    }
+    if version >= 20 {
+        all.extend(V20_GUARDS.iter().map(|(n, t)| (*n, *t, V20)));
     }
     all
 }
@@ -1938,8 +2059,9 @@ fn guard_verdict(rows: &[GuardRow], body: Option<&str>, search_path: Option<&str
         && row.owned_by_table_owner
 }
 
-/// Refuse a schema whose guards of version 18 ([`V18_GUARDS`]) and, from version 19, of
-/// version 19 ([`V19_GUARDS`]) are not the migration's.
+/// Refuse a schema whose guards of version 18 ([`V18_GUARDS`]), from version 19 those of
+/// version 19 ([`V19_GUARDS`]), and from version 20 those of version 20 ([`V20_GUARDS`]), are
+/// not the migration's.
 fn guard_bodies_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditError> {
     let schema: String = get(
         &tx.query_one("SELECT pg_catalog.current_schema()::text", &[])?,

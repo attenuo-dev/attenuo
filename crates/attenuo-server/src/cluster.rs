@@ -3433,8 +3433,9 @@ mod tests {
             (
                 "state.rs",
                 "chain_set_signer(",
-                2,
-                "install_chain_key: run only after the keys it installs were put in force \
+                3,
+                "install_chain_key (its signer, and the signer set to none when the store \
+                 refuses its trust, which only takes a key away): run only after the keys it installs were put in force \
                  through change_memory (a tenants or tenant keys reload, which return first when \
                  it refuses, or a takeover's re-read and its platform keys step), \
                  put_back_memory (a failed takeover, which also puts the tenants' chain keys \

@@ -701,7 +701,8 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
 
     /// For a tenant's chain: every key of `keys`, with no ceiling, and nothing read
     /// ([`crate::chain_keys`]): a key `keys` leaves out counts for none of the chain's
-    /// checkpoints.
+    /// checkpoints unless the chain has a ceiling stored for it, which the store adds when the
+    /// plan is put in force (Postgres, [`AuditChainsIn::chain_apply_trust`]).
     fn plan_checkpoint_trust(
         &self,
         keys: &crate::CheckpointKeys,

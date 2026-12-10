@@ -124,7 +124,7 @@ pub use postgres::{
     KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
     PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
     RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT,
+    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
