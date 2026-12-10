@@ -117,17 +117,17 @@ Each was applied, the named test run on a real Postgres 16 server, and the chang
 | Mutation | Test that failed |
 |---|---|
 | The retained rule answers yes for every key | `a_ceiling_naming_another_chains_key_never_takes_that_key`, `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing` |
-| The retained rule's checkpoint read at any seq, not at or below the ceiling | MUT_R02 |
+| The retained rule's checkpoint read at any seq, not at or below the ceiling | `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing` |
 | The retained rule's checkpoint arm without the signature check | `a_ceiling_naming_another_chains_key_never_takes_that_key` |
-| The retained rule's anchor arm without the signature check | MUT_R04 |
+| The retained rule's anchor arm without the signature check | `a_ceiling_naming_another_chains_key_never_takes_that_key` (the anchor row in Z's name) |
 | The retained rule's anchor arm by `through_seq` | `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing` |
 | The Postgres anchor check of a capped key by seq 0 for `prune_seq` | `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing` |
 | The keys under a ceiling not dropped before the rows are read again | `a_running_node_and_a_started_one_agree_on_a_chains_ceilings` |
 | A chain's plan keeps a running node's lower ceiling | `a_running_node_and_a_started_one_agree_on_a_chains_ceilings` |
 | A capped key signs ceilings (`own_uncapped_keys` without `!self.ceilings.contains_key`) | `a_retired_or_source_key_signs_no_ceiling_that_counts`, `a_running_node_and_a_started_one_agree_on_a_chains_ceilings` |
-| A source store's key signs ceilings (`own_uncapped_keys` without the source check) | MUT_R08 |
-| A capped key vouches for a tenant's delivery row | MUT_R09 |
-| A source store's key vouches for a tenant's delivery row | MUT_R10 |
+| A source store's key signs ceilings (`own_uncapped_keys` without the source check) | `a_retired_or_source_key_signs_no_ceiling_that_counts` |
+| A capped key vouches for a tenant's delivery row | `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_no_tenant_delivery` |
+| A source store's key vouches for a tenant's delivery row | `a_source_key_vouches_for_nothing_of_a_tenants_own_section` |
 | `verify_in` takes a chain named `""` | `a_chain_ceiling_row_verifies_for_its_own_chain_only` |
 | The guard without the chain length | `the_runtime_role_cannot_raise_remove_or_move_a_chain_ceiling` |
 | The default chain's read without `chain IS NULL` | `another_chains_rows_never_fill_a_chains_read_of_its_ceilings` |
