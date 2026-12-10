@@ -218,6 +218,9 @@ pub struct FullCheck {
     /// What installs the platform chain's key when the node holds none
     /// ([`FullCheck::load_platform_key_with`]).
     platform_key: std::sync::OnceLock<PlatformKeyLoad>,
+    /// Tests: called right after a run read whether the database holds the platform chain.
+    #[cfg(test)]
+    pub(crate) after_platform_read: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// What holds the tenants a reconnect's run of the check held: it starts taking their keys and
@@ -277,6 +280,8 @@ impl FullCheck {
             holds: false,
             platform: false,
             platform_key: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_platform_read: std::sync::OnceLock::new(),
         }
     }
 
@@ -412,6 +417,10 @@ impl FullCheck {
                 ))
             })?;
             all.insert(TenantId::platform(), held);
+            #[cfg(test)]
+            if let Some(hook) = self.after_platform_read.get() {
+                hook();
+            }
         }
         all.extend(listed.into_iter().map(|t| (t, true)));
         for (t, in_database) in all {
@@ -734,9 +743,22 @@ impl FullCheck {
             return Err(RollbackVerdict::Unavailable(why));
         }
         if in_database {
-            self.judge_chain(chain, keys).map(|_| ())
-        } else {
-            self.judge_unborn(chain, keys)
+            return self.judge_chain(chain, keys).map(|_| ());
+        }
+        match self.judge_unborn(chain, keys) {
+            // Whether the database holds the chain was read before the sink. Another node may
+            // have written the chain's first record since, and its checkpoint reached the sink
+            // (the loader then read the key that node made): read it again, now that the sink
+            // was read, before a rollback is called. A checkpoint the sink held then was made
+            // after a record this read sees.
+            Err(RollbackVerdict::Rollback(why)) => match self.platform_in_database() {
+                Ok(true) => self.judge_chain(chain, keys).map(|_| ()),
+                Ok(false) => Err(RollbackVerdict::Rollback(why)),
+                Err(e) => Err(RollbackVerdict::Unavailable(format!(
+                    "whether the database holds the platform chain could not be read: {e}"
+                ))),
+            },
+            other => other,
         }
     }
 

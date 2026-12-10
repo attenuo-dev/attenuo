@@ -2719,3 +2719,92 @@ async fn a_platform_key_read_for_a_node_started_while_pending_is_not_a_tenants_k
         "a key a tenant signs with is not installed"
     );
 }
+
+/// A standby that started while the store was pending reads whether the database holds the
+/// platform chain, and only then does its full check read the key another node made since. When
+/// the leader wrote the chain's first record and its checkpoint reached the sink in between, the
+/// chain is not taken for one the database lost: whether the database holds it is read again,
+/// after the sink, before a rollback is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_chain_born_during_a_standbys_check_is_no_rollback() {
+    let Some(db) = Db::new("a_platform_chain_born_during_a_standbys_check_is_no_rollback").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let key = new_key();
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    let platform = attenuo_core::TenantId::platform();
+    assert_eq!(b.state().unscoped_audit().chain_signer_kid(&platform), None);
+    // b's next run stops right after it read whether the database holds the platform chain.
+    let (go, went) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go);
+    let released = std::sync::Mutex::new(released);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    let check = b
+        .state()
+        .leadership
+        .full_check()
+        .expect("b has the full check");
+    assert!(check
+        .after_platform_read
+        .set(Box::new(move || {
+            if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                go.lock().unwrap().send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+            }
+        }))
+        .is_ok());
+    let state = Arc::clone(b.state());
+    tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap()
+    .expect("b's lease runs");
+    let reconnect = {
+        let state = Arc::clone(b.state());
+        tokio::task::spawn_blocking(move || state.leadership.tick_now().map_err(|e| e.to_string()))
+    };
+    tokio::task::spawn_blocking(move || went.recv().unwrap())
+        .await
+        .unwrap();
+    // Meanwhile the leader makes the platform chain under the key found in place, and its
+    // checkpoint over the chain's head reaches the sink.
+    std::fs::create_dir_all(db.platform_key().parent().unwrap()).unwrap();
+    std::fs::write(db.platform_key(), key.private_key_pem()).unwrap();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let head = {
+        let state = Arc::clone(a.state());
+        let (term, epoch) = state.leadership.serving().expect("a serves");
+        let platform = platform.clone();
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move { state.unscoped_audit().chain_head(&platform) },
+        )
+        .await
+        .unwrap()
+        .expect("the platform chain has its first record")
+    };
+    reference.plant_at(
+        attenuo_core::tenant::PLATFORM,
+        &key,
+        head.seq,
+        &head.entry_hash,
+    );
+    release.send(()).unwrap();
+    let _ = reconnect.await.unwrap();
+    let found = b.state().leadership.rollback_detected();
+    assert!(found.is_none(), "{found:?}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(key.key_id()),
+        "the run installed the key the leader made"
+    );
+}
