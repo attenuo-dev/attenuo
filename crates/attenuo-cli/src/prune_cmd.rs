@@ -54,7 +54,7 @@ fn refusal(e: &anyhow::Error) -> Option<(String, String)> {
     let code = api.code.as_deref().filter(|c| REFUSALS.contains(c))?;
     Some((
         code.to_string(),
-        render::escape_controls(api.detail.as_deref().unwrap_or_default()),
+        render::escape_quoted(api.detail.as_deref().unwrap_or_default()),
     ))
 }
 
@@ -67,8 +67,9 @@ fn no(json: bool, body: Value, lines: &[String]) -> Result<Outcome> {
         }
         print_json(&v)?;
     } else {
+        // The lines quote the server's answer: escaped here, once for all of them.
         for line in lines {
-            errln!("{line}");
+            errln!("{}", render::escape_quoted(line));
         }
     }
     Ok(Outcome::No)
@@ -106,7 +107,7 @@ pub(crate) async fn audit_prune(client: &Client, args: &PruneArgs, json: bool) -
             print_json(&json!({"ok": false, "plan": plan}))?;
         } else {
             for line in plan_lines(&plan) {
-                outln!("{line}")?;
+                outln!("{}", render::escape_quoted(&line))?;
             }
         }
         return Ok(Outcome::No);
@@ -116,7 +117,7 @@ pub(crate) async fn audit_prune(client: &Client, args: &PruneArgs, json: bool) -
             print_json(&json!({"ok": true, "plan": plan}))?;
         } else {
             for line in plan_lines(&plan) {
-                outln!("{line}")?;
+                outln!("{}", render::escape_quoted(&line))?;
             }
             outln!("dry run: nothing was exported or pruned")?;
         }
@@ -332,7 +333,7 @@ async fn export_archive(client: &Client, from: u64, through: u64, tmp: &Path) ->
     );
     let resp = client.admin_get_stream(&path).await?;
     let mut sink = std::io::BufWriter::new(file);
-    write_export(resp, ExportFormat::Jsonl, &mut sink).await?;
+    write_export(resp, ExportFormat::Jsonl, false, &mut sink).await?;
     sink.flush()?;
     let file = sink.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
@@ -569,7 +570,6 @@ async fn post_prune(
                 } else {
                     lines.push(repeat.clone());
                 }
-                let lines: Vec<String> = lines.iter().map(|l| render::escape_controls(l)).collect();
                 return no(
                     json,
                     json!({"refused": {"code": code, "detail": detail}}),
@@ -614,7 +614,7 @@ async fn post_prune(
         }))?;
     } else {
         for line in prune_lines(&resp) {
-            outln!("{line}")?;
+            outln!("{}", render::escape_quoted(&line))?;
         }
     }
     Ok(Outcome::Ok)

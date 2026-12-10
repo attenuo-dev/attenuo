@@ -397,6 +397,15 @@ fn parse_public_jwk(jwk: &Value) -> Result<(PublicJwk, String), DpopError> {
     match (field("kty"), field("crv")) {
         (Some("OKP"), Some("Ed25519")) => {
             let (x, raw) = b64_field(obj, "x", 32)?;
+            // Under a small-order key a constant signature verifies for every message, so
+            // the token would be bound to a key anyone can make proofs for.
+            if raw
+                .as_slice()
+                .try_into()
+                .is_ok_and(crate::is_weak_ed25519_key)
+            {
+                return Err(DpopError::BadKey("a weak Ed25519 key".into()));
+            }
             let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#);
             Ok((PublicJwk::Ed25519 { x: raw }, thumbprint_of(&canonical)))
         }

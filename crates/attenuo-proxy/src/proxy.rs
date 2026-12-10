@@ -135,9 +135,11 @@ const REASON_CAPABILITY_DENIED: &str = "capability_denied";
 /// `Mcp-Session-Id`: the proxy inserts the one value it checked ([`session_id_of`],
 /// [`with_session_header`]), never the client's headers as sent (SR-27). `Mcp-Protocol-Version`
 /// is not on the list either: it goes to the upstream only as the one value
-/// [`protocol_version_of`] accepts ([`upstream_request_headers`]). Every other header of the
-/// client is dropped.
-const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event-id"];
+/// [`protocol_version_of`] accepts ([`upstream_request_headers`]). Nor is `Content-Type`: the
+/// body is screened as UTF-8 JSON and sent re-encoded, so it goes out as `application/json`
+/// and never with the client's `charset`, which could make the upstream decode another call
+/// than the one decided. Every other header of the client is dropped.
+const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "last-event-id"];
 
 const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
@@ -1343,6 +1345,20 @@ async fn delete_upstream_session(
     }
 }
 
+/// `400` for a `GET`, `HEAD` or `DELETE` with a body: the proxy decides only on a `POST`'s
+/// body, so it sends none on these methods and refuses one rather than drop it unseen.
+pub(super) fn body_not_allowed(method: &Method) -> Response {
+    tracing::warn!(%method, "request rejected: body on a method that carries none");
+    let body = attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        "invalid_request",
+        format!("attenuo: a {method} request carries no body"),
+        None,
+    );
+    json_response(StatusCode::BAD_REQUEST, &body)
+}
+
 /// Read a client request body, at most `limit` bytes. Over the limit is `413` (checked against
 /// `Content-Length` first, then while reading); a broken body is `400`.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
@@ -1661,10 +1677,14 @@ async fn passthrough_request(
     {
         return resp;
     }
-    let body = match read_request_body(&headers, body, state.max_request_body).await {
-        Ok(b) => b,
+    // Nothing decides on the body of a `GET` (the listen stream, `HEAD` too) or a `DELETE`
+    // (the session end): one would reach the upstream undecided, so a non-empty one is
+    // refused and none is sent.
+    match read_request_body(&headers, body, state.max_request_body).await {
+        Ok(b) if b.is_empty() => {}
+        Ok(_) => return body_not_allowed(&method),
         Err(resp) => return resp,
-    };
+    }
     let span = request_span(&state, &server, &chain, session_id.as_deref());
     async move {
         let owner =
@@ -1690,12 +1710,15 @@ async fn passthrough_request(
         let mut req_headers =
             upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
-        let req = upstream.request(method, req_headers).body(body);
+        let req = upstream.request(method, req_headers);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
         let mut response = match send_upstream(up, req, deadline).await {
             Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
+            }
+            Ok(resp) if has_two_content_types(resp.headers()) => {
+                return two_content_types_response(&server);
             }
             // Refused for attenuo's own credentials, not the agent's token: `502`, the body
             // unread, and the session left as it is (a `DELETE` did not end it).
@@ -2261,12 +2284,10 @@ async fn handle_post_inner(
         }
     };
     let mut req_headers = upstream_request_headers(headers, session_id, protocol_version);
-    if !req_headers.contains_key(header::CONTENT_TYPE) {
-        req_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-    }
+    req_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     // The upstream may answer an allowed call on the `GET` listen stream instead (after a
     // `202`, or on a resumed stream), or in the body of a later `POST` of the session:
     // remember it before the upstream can see it. List requests likewise (SR-87), so their
@@ -2323,6 +2344,13 @@ async fn handle_post_inner(
             chain,
             &screened.decision_ids,
         );
+    }
+    if has_two_content_types(resp.headers()) {
+        // The calls stay awaited, as on a transport failure: their answers may still come on
+        // the listen stream, where they are labelled like any late answer.
+        let mut resp = two_content_types_response(server);
+        add_decision_header(&mut resp, &screened.decision_ids);
+        return resp;
     }
     let headers_in = Instant::now();
     timing.upstream = Some(headers_in - sent);
@@ -2665,12 +2693,17 @@ async fn screen_message(
             )
         }
         // `completion/complete` and unknown methods: the whole params object is the input.
-        _ => (
-            method.clone(),
-            params
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Default::default())),
-        ),
+        _ => match params {
+            None | Some(Value::Null) => (method.clone(), Value::Object(Default::default())),
+            Some(v @ Value::Object(_)) => (method.clone(), v.clone()),
+            Some(_) => {
+                // As for `tools/call` arguments: policy would decide "no arguments" and the
+                // upstream would get the array.
+                out.replies
+                    .push(invalid(&format!("{method} params must be an object")));
+                return;
+            }
+        },
     };
 
     let mut call = ToolCall::new(server, tool.clone(), arguments)
@@ -3350,8 +3383,57 @@ fn build_response(status: StatusCode, upstream_headers: &HeaderMap, body: Body) 
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = forward_headers(upstream_headers, FORWARD_RESPONSE_HEADERS);
+    plain_content_type(response.headers_mut());
     sanitize_session_header(response.headers_mut());
     response
+}
+
+/// Does an upstream answer carry more than one `Content-Type`? The proxy reads the first to
+/// decide how to filter and label the body, and a client may read another, so such an answer
+/// is refused rather than relayed.
+fn has_two_content_types(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .nth(1)
+        .is_some()
+}
+
+/// HTTP 502, `-32005` [`REASON_UPSTREAM_INVALID_RESPONSE`]: the upstream answered with more
+/// than one `Content-Type` ([`has_two_content_types`]).
+fn two_content_types_response(server: &str) -> Response {
+    tracing::error!(
+        server = ?server,
+        "upstream answer refused: it carries more than one Content-Type"
+    );
+    let body = attenuo_error(
+        Value::Null,
+        CODE_UPSTREAM,
+        REASON_UPSTREAM_INVALID_RESPONSE,
+        "attenuo: upstream answered with more than one Content-Type",
+        Some(serde_json::json!({ "reason": REASON_UPSTREAM_INVALID_RESPONSE })),
+    );
+    json_response(StatusCode::BAD_GATEWAY, &body)
+}
+
+/// Replace a JSON or SSE `Content-Type` with the bare media type. The proxy reads both as
+/// UTF-8, so an upstream's `charset` (or any other parameter) must not reach a client that
+/// would decode the body by it and read an answer the proxy never read.
+fn plain_content_type(headers: &mut HeaderMap) {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return;
+    };
+    let media_type = String::from_utf8_lossy(value.as_bytes())
+        .trim_start()
+        .to_ascii_lowercase();
+    let plain = if media_type.starts_with("application/json") {
+        "application/json"
+    } else if media_type.starts_with("text/event-stream") {
+        "text/event-stream"
+    } else {
+        return;
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(plain));
 }
 
 fn add_decision_header(response: &mut Response, ids: &[Uuid]) {

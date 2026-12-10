@@ -624,6 +624,8 @@ impl Dpop {
     ///
     /// [`DpopFailure::Invalid`] when the proof does not verify (signature, `htm`, `htu`, `iat`
     /// window, `ath`), is from before the restart fence, or its `jti` was already used,
+    /// or it is a sign-off, which names a child key or agent and is never a request's own
+    /// proof,
     /// [`DpopFailure::UseNonce`] when it lacks a current server nonce that `[token] dpop_nonce`
     /// asks for, [`DpopFailure::Unavailable`] when the replay cache is full of live entries, and
     /// [`DpopFailure::LivenessStale`] when the liveness marker cannot be kept ahead of the
@@ -638,6 +640,7 @@ impl Dpop {
         now: OffsetDateTime,
     ) -> Result<VerifiedProof, DpopFailure> {
         let verified = self.check(proof, method, url, access_token, now)?;
+        not_a_sign_off(&verified)?;
         self.use_once(&[&verified], tenant, now)?;
         Ok(verified)
     }
@@ -803,6 +806,7 @@ impl Dpop {
             DpopFailure::Required("the token is bound to a key: send a DPoP proof".into())
         })?;
         let verified = self.check(proof, method, url, Some(token), now)?;
+        not_a_sign_off(&verified)?;
         if verified.jkt != jkt {
             // Checked before the `jti` is recorded: the holder of a stolen token, who can make
             // proofs only with keys of its own, must not be able to fill the cache (SR-41).
@@ -835,7 +839,9 @@ impl Dpop {
             )),
             (DpopMode::Optional, None) => Ok(None),
             (_, Some(p)) => {
-                let v = self.verify(p, method, url, None, tenant, now)?;
+                let v = self.check(p, method, url, None, now)?;
+                not_a_sign_off(&v)?;
+                self.use_once(&[&v], tenant, now)?;
                 Ok(Some(Confirmation::jkt(v.jkt)))
             }
         }
@@ -863,7 +869,9 @@ impl Dpop {
         match (self.mode, header) {
             (DpopMode::Off, _) | (_, None) => Ok(()),
             (_, Some(p)) => {
-                self.check(p, "POST", url, None, now)?;
+                // The binding refuses a sign-off sent as the header: so does this, before
+                // the assertion is spent.
+                not_a_sign_off(&self.check(p, "POST", url, None, now)?)?;
                 // The binding would refuse a stale marker too: refuse it first, before the
                 // assertion is spent. Reads only.
                 self.admits(now)
@@ -927,6 +935,7 @@ impl Dpop {
             ));
         };
         let child = self.check(header, "POST", url, None, now)?;
+        not_a_sign_off(&child)?;
         if child.jkt == parent_jkt {
             // One proof by the parent's key: it must cover the subject token.
             if !child.covers(subject_token) {
@@ -958,6 +967,18 @@ impl Dpop {
         }
         Ok(Some(Confirmation::jkt(child.jkt)))
     }
+}
+
+/// Refuse a sign-off (a proof that names a child key or agent) used as a request's own proof.
+/// A sign-off agrees to one key and one agent, and is taken only as `subject_token_dpop`; as
+/// the `DPoP` header or a bearer's proof it would pass as a plain proof by its key and let
+/// another agent use it. Checked before its `jti` is recorded, so the agent it names can still
+/// use it.
+fn not_a_sign_off(proof: &VerifiedProof) -> Result<(), DpopFailure> {
+    if proof.child_jkt.is_some() || proof.child_actor.is_some() {
+        return Err(DpopError::SignOffMismatch.into());
+    }
+    Ok(())
 }
 
 /// Stateless server nonces (RFC 9449 §8): HMAC-SHA256 over a time bucket.
@@ -1731,6 +1752,46 @@ mod tests {
         );
     }
 
+    /// A sign-off is a valid proof by the parent's key that covers the subject token. Sent as
+    /// the `DPoP` header, it must not let an agent it does not name exchange with it.
+    #[test]
+    fn a_sign_off_is_not_a_header_proof() {
+        let d = Dpop::new(DpopMode::Optional, 300, 100, None);
+        let (parent, child) = (DpopKey::generate().unwrap(), DpopKey::generate().unwrap());
+        let now = t(1_000_000);
+        let url = d.expected_url(None, "/token");
+        let cnf = Confirmation::jkt(parent.thumbprint());
+        let sign_off = parent.sign_off(&url, "sub", child.thumbprint(), "coder", now);
+        assert_eq!(
+            d.bind_exchange(
+                Some(&cnf),
+                "sub",
+                "other",
+                Some(&sign_off),
+                None,
+                &url,
+                &dt(),
+                now
+            ),
+            Err(DpopError::SignOffMismatch.into())
+        );
+        // Refused before its `jti` is recorded: the agent it names can still use it.
+        let header = child.proof("POST", &url, None, now);
+        assert_eq!(
+            d.bind_exchange(
+                Some(&cnf),
+                "sub",
+                "coder",
+                Some(&header),
+                Some(&sign_off),
+                &url,
+                &dt(),
+                now
+            ),
+            Ok(Some(Confirmation::jkt(child.thumbprint())))
+        );
+    }
+
     #[test]
     fn nonce_is_ignored_when_off() {
         let d = Dpop::new(DpopMode::Optional, 300, 100, None)
@@ -1879,6 +1940,48 @@ mod tests {
         assert_eq!(
             d.check_header_first(Some(&key.proof("POST", &url, None, t(marker))), &url, now),
             Err(before)
+        );
+    }
+
+    /// A sign-off is refused as the header before a client assertion is spent, as a new
+    /// token's header proof, and as the proof of a presented token, and stays usable for the
+    /// exchange it names.
+    #[test]
+    fn a_sign_off_is_refused_wherever_a_request_proof_is_taken() {
+        let d = Dpop::new(DpopMode::Optional, 300, 100, None);
+        let (parent, child) = (DpopKey::generate().unwrap(), DpopKey::generate().unwrap());
+        let now = t(1_000_000);
+        let url = d.expected_url(None, "/token");
+        let sign_off = parent.sign_off(&url, "sub", child.thumbprint(), "coder", now);
+        let refused = Err(DpopError::SignOffMismatch.into());
+        assert_eq!(d.check_header_first(Some(&sign_off), &url, now), refused);
+        assert_eq!(
+            d.verify(&sign_off, "POST", &url, Some("sub"), &dt(), now)
+                .map(|_| ()),
+            refused
+        );
+        assert_eq!(
+            d.bind_new(Some(&sign_off), "POST", &url, &dt(), now),
+            refused.clone().map(|()| None)
+        );
+        let cnf = Confirmation::jkt(parent.thumbprint());
+        assert_eq!(
+            d.check_presented(Some(&cnf), "sub", Some(&sign_off), "POST", &url, &dt(), now),
+            refused.map(|()| false)
+        );
+        let header = child.proof("POST", &url, None, now);
+        assert_eq!(
+            d.bind_exchange(
+                Some(&cnf),
+                "sub",
+                "coder",
+                Some(&header),
+                Some(&sign_off),
+                &url,
+                &dt(),
+                now
+            ),
+            Ok(Some(Confirmation::jkt(child.thumbprint())))
         );
     }
 

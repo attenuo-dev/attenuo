@@ -277,12 +277,13 @@ class Client:
         path = f"/mcp/{w.path_segment(server, 'server')}"
         jwt = w.bearer(token, self.token)
         auth = self._auth(jwt, path)
+        request_id = next(self._ids)
         resp = self._post(
             path,
             lambda nonce: {**w.mcp_headers(jwt, session_id), **auth(nonce)},
-            json=w.rpc_request(method, params, next(self._ids)),
+            json=w.rpc_request(method, params, request_id),
         )
-        result, decision_id = w.rpc_result(resp)
+        result, decision_id = w.rpc_result(resp, request_id=request_id)
         return result, decision_id, resp
 
     def initialize(
@@ -831,12 +832,13 @@ class AsyncClient:
         path = f"/mcp/{w.path_segment(server, 'server')}"
         jwt = w.bearer(token, self.token)
         auth = self._auth(jwt, path)
+        request_id = next(self._ids)
         resp = await self._post(
             path,
             lambda nonce: {**w.mcp_headers(jwt, session_id), **auth(nonce)},
-            json=w.rpc_request(method, params, next(self._ids)),
+            json=w.rpc_request(method, params, request_id),
         )
-        result, decision_id = w.rpc_result(resp)
+        result, decision_id = w.rpc_result(resp, request_id=request_id)
         return result, decision_id, resp
 
     async def initialize(

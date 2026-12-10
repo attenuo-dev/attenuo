@@ -179,12 +179,17 @@ pub fn to_chain_and_call(
                 .map(str::to_string)
         })
         .ok_or_else(|| PolicyError::Parse("authzen: cannot determine the server".into()))?;
-    let input = req
-        .context
-        .as_ref()
-        .and_then(|c| c.get("input"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    // `ToolCall::new` reads anything but an object as no arguments, so an array or a string
+    // would be decided as a call without the arguments the enforcement point then forwards.
+    let input = match req.context.as_ref().and_then(|c| c.get("input")) {
+        None | Some(Value::Null) => json!({}),
+        Some(input @ Value::Object(_)) => input.clone(),
+        Some(_) => {
+            return Err(PolicyError::Parse(
+                "authzen: context.input must be an object".into(),
+            ))
+        }
+    };
     let mut call = ToolCall::new(server, req.action.name.clone(), input);
     if let Some(sid) = req
         .context
