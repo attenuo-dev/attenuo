@@ -142,6 +142,10 @@ const MIGRATION_21_OBJECTS: &[&str] = &[
     "trigger encryption_state_update",
 ];
 
+/// The number of tables migration 21 adds (`encryption_keys`, `encryption_state`,
+/// `encryption_forget`), new and empty in every migrated file.
+const TABLES_OF_21: usize = 3;
+
 /// [`MIGRATION_18_OBJECTS`] and [`MIGRATION_21_OBJECTS`], sorted as [`objects`] sorts them.
 fn objects_of_18_and_21() -> Vec<&'static str> {
     let mut all: Vec<&str> = MIGRATION_18_OBJECTS
@@ -2272,7 +2276,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 6);
+    assert_eq!(after.len(), rows.len() + 6 + TABLES_OF_21);
     for table in [
         "chain_meta",
         "tenant_audit",
@@ -2370,7 +2374,7 @@ fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
     assert_rows_kept(&rows, &after);
     // Migration 17's table of the tenants' export cursors and migration 18's of the names of
     // tenants are new, and empty.
-    assert_eq!(after.len(), rows.len() + 2);
+    assert_eq!(after.len(), rows.len() + 2 + TABLES_OF_21);
     assert!(after["tenant_export_cursors"].1.is_empty());
     assert!(after["tenant_names"].1.is_empty());
     assert_eq!(after["tenant_audit"].1.len(), 3);
@@ -2511,7 +2515,7 @@ fn migration_16_keeps_every_row() {
     // Every old row kept; the added `tenant` of a marker is the text `default`.
     assert_rows_kept(&rows, &after);
     assert_eq!(after["used_credentials"].0, ["key", "expires_at", "tenant"]);
-    assert_eq!(after.len(), rows.len() + 2);
+    assert_eq!(after.len(), rows.len() + 2 + TABLES_OF_21);
     assert_eq!(tenant_answers(&store), answers);
     let default = attenuo_core::TenantId::default_tenant();
     let mut live = store.live_markers_of(&default, now).unwrap();
@@ -2727,7 +2731,7 @@ fn migration_17_keeps_every_notice_as_the_default_tenants() {
     let after = dump(&path);
     // Every old row kept, the added `tenant` of each notice the text `default`.
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 2);
+    assert_eq!(after.len(), rows.len() + 2 + TABLES_OF_21);
     assert!(after["tenant_export_cursors"].1.is_empty());
     assert_eq!(head(&path), head_before);
     let c = log.export_cursor("siem").unwrap().unwrap();
@@ -2872,7 +2876,7 @@ fn migration_18_keeps_every_row_and_adds_the_gate() {
     assert_eq!(added, objects_of_18_and_21());
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 1);
+    assert_eq!(after.len(), rows.len() + 1 + TABLES_OF_21);
     assert!(after["tenant_names"].1.is_empty());
     assert_eq!(head(&path), head_before);
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
@@ -3016,7 +3020,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
     );
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len());
+    assert_eq!(after.len(), rows.len() + TABLES_OF_21);
     assert_eq!(
         after["chain_meta"].0.last().map(String::as_str),
         Some("base_seq")
@@ -3231,11 +3235,9 @@ fn migration_20_moves_only_the_version_on_sqlite() {
         conn.pragma_update(None, "user_version", 19).unwrap();
     }
     let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
-    let state = attenuo_audit::sqlite::migrate_to_for_tests(
-        &mut Connection::open(&path).unwrap(),
-        20,
-    )
-    .unwrap();
+    let state =
+        attenuo_audit::sqlite::migrate_to_for_tests(&mut Connection::open(&path).unwrap(), 20)
+            .unwrap();
     assert_eq!((state.version, state.migrated_from), (20, Some(19)));
     assert_eq!(objects(&path), objects_before);
     assert_eq!(dump(&path), rows);
@@ -3308,7 +3310,10 @@ fn migration_21_keeps_every_row_and_makes_record_ids_unique() {
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     for t in ["audit_export_cursors", "tenant_export_cursors"] {
-        assert_eq!(after[t].0.last().map(String::as_str), Some("blind_key_wrapped"));
+        assert_eq!(
+            after[t].0.last().map(String::as_str),
+            Some("blind_key_wrapped")
+        );
         assert_eq!(after[t].1.len(), 1, "{t}");
     }
     for t in ["encryption_keys", "encryption_state", "encryption_forget"] {
@@ -3355,11 +3360,18 @@ fn migration_21_refuses_a_record_id_twice_in_a_chain() {
     use rusqlite::OptionalExtension;
     let dir = tempfile::tempdir().unwrap();
     let issuer = issuer();
-    for (table, chain) in [("audit", "the default chain"), ("tenant_audit", "tenant chain-a")] {
+    for (table, chain) in [
+        ("audit", "the default chain"),
+        ("tenant_audit", "tenant chain-a"),
+    ] {
         let path = dir.path().join(format!("{table}.sqlite"));
         v20_file_with_cursors(&path, &issuer);
         let conn = Connection::open(&path).unwrap();
-        let filter = if table == "audit" { "" } else { "AND tenant = 'chain-a'" };
+        let filter = if table == "audit" {
+            ""
+        } else {
+            "AND tenant = 'chain-a'"
+        };
         // The guard of the tenants' rows is put aside for the change, then made again as it
         // was.
         let guard: Option<String> = conn

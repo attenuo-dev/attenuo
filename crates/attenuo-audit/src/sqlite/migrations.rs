@@ -1167,9 +1167,10 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
-/// The SQL of [`undo_customer_keys_sql`]: the file as migration 20 left it.
+/// The SQL of [`undo_customer_keys_sql`] but for the export cursor tables: the encryption
+/// tables dropped, `entry_hash_sealed` deleted, the record id indexes not unique.
 #[cfg(any(test, feature = "testing"))]
-macro_rules! undo_customer_keys {
+macro_rules! undo_customer_keys_tables {
     () => {
         "DROP TABLE encryption_keys; DROP TABLE encryption_state; DROP TABLE encryption_forget;
          DELETE FROM audit_meta WHERE key = 'entry_hash_sealed';
@@ -1177,8 +1178,15 @@ macro_rules! undo_customer_keys {
          CREATE INDEX audit_record_id_idx ON audit(CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);
          DROP INDEX tenant_audit_record_id_idx;
          CREATE INDEX tenant_audit_record_id_idx ON tenant_audit
-             (tenant, CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);
-         CREATE TABLE audit_export_cursors_v20 (
+             (tenant, CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`] for `audit_export_cursors`.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_audit_cursors_wrapped {
+    () => {
+        "CREATE TABLE audit_export_cursors_v20 (
              name              TEXT PRIMARY KEY,
              delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
              delivered_hash    TEXT NULL,
@@ -1200,8 +1208,15 @@ macro_rules! undo_customer_keys {
              last_drop_through, last_drop_at, max_lag_records, active, delivered_at, created_at,
              blind_key FROM audit_export_cursors ORDER BY rowid;
          DROP TABLE audit_export_cursors;
-         ALTER TABLE audit_export_cursors_v20 RENAME TO audit_export_cursors;
-         CREATE TABLE tenant_export_cursors_v20 (
+         ALTER TABLE audit_export_cursors_v20 RENAME TO audit_export_cursors;"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`] for `tenant_export_cursors`.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenant_cursors_wrapped {
+    () => {
+        "CREATE TABLE tenant_export_cursors_v20 (
              tenant            TEXT    NOT NULL,
              name              TEXT    NOT NULL,
              delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
@@ -1225,7 +1240,21 @@ macro_rules! undo_customer_keys {
              last_drop_from, last_drop_through, last_drop_at, max_lag_records, active,
              delivered_at, created_at, blind_key FROM tenant_export_cursors ORDER BY rowid;
          DROP TABLE tenant_export_cursors;
-         ALTER TABLE tenant_export_cursors_v20 RENAME TO tenant_export_cursors; "
+         ALTER TABLE tenant_export_cursors_v20 RENAME TO tenant_export_cursors;"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`]: the file as migration 20 left it.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_customer_keys {
+    () => {
+        concat!(
+            undo_customer_keys_tables!(),
+            " ",
+            undo_audit_cursors_wrapped!(),
+            " ",
+            undo_tenant_cursors_wrapped!()
+        )
     };
 }
 
@@ -1564,7 +1593,13 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
     };
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
     if table_exists_rusqlite(conn, "encryption_keys")? {
-        conn.execute_batch(undo_customer_keys!())?;
+        conn.execute_batch(undo_customer_keys_tables!())?;
+        if table_exists_rusqlite(conn, "audit_export_cursors")? {
+            conn.execute_batch(undo_audit_cursors_wrapped!())?;
+        }
+        if table_exists_rusqlite(conn, "tenant_export_cursors")? {
+            conn.execute_batch(undo_tenant_cursors_wrapped!())?;
+        }
     }
     // Migration 18's table, triggers and key, where the copy has them.
     conn.execute_batch(

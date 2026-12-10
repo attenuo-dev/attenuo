@@ -34,7 +34,10 @@ fn a_record_id_is_in_each_chain_once() {
     let plain = ChainOptions::default();
     log.chain_append(&a, r.clone(), plain).unwrap();
     log.chain_append(&b, r.clone(), plain).unwrap();
-    let err = log.chain_append(&a, r.clone(), plain).unwrap_err().to_string();
+    let err = log
+        .chain_append(&a, r.clone(), plain)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("tenant_audit_record_id_idx"), "{err}");
     assert!(log.verify_chain().unwrap().ok);
     for t in [&a, &b] {
@@ -75,7 +78,10 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "UPDATE encryption_state SET values_sealed_at = NULL",
             "values_sealed_at never changes",
         ),
-        ("UPDATE encryption_state SET tenant = 'zeta'", "never renamed"),
+        (
+            "UPDATE encryption_state SET tenant = 'zeta'",
+            "never renamed",
+        ),
         ("DELETE FROM encryption_state", "never deleted"),
         (
             "INSERT INTO encryption_state VALUES ('acme', NULL)",
@@ -90,7 +96,10 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
             "written once",
         ),
         ("UPDATE encryption_forget SET generation = 2", "only grows"),
-        ("UPDATE encryption_forget SET tenant = 'zeta'", "never renamed"),
+        (
+            "UPDATE encryption_forget SET tenant = 'zeta'",
+            "never renamed",
+        ),
         ("DELETE FROM encryption_forget", "never deleted"),
         (
             "INSERT OR REPLACE INTO encryption_forget VALUES ('acme', 1)",
@@ -150,9 +159,30 @@ fn a_key_row_holds_what_the_store_writes() {
             row("d3", "dek", "lost", "NULL, NULL", "NULL", hex),
             row("d3", "dek", "spare", "NULL, NULL", "NULL", hex),
             row("d3", "dek", "retired", "NULL, NULL", "NULL", hex),
-            row("d3", "dek", "active", "NULL, NULL", "'2026-12-10T01:00:00Z'", hex),
-            row("d3", "dek", "active", "NULL, NULL", "NULL", "upper(hex(randomblob(32)))"),
-            row("d3", "dek", "active", "NULL, NULL", "NULL", "lower(hex(randomblob(31)))"),
+            row(
+                "d3",
+                "dek",
+                "active",
+                "NULL, NULL",
+                "'2026-12-10T01:00:00Z'",
+                hex,
+            ),
+            row(
+                "d3",
+                "dek",
+                "active",
+                "NULL, NULL",
+                "NULL",
+                "upper(hex(randomblob(32)))",
+            ),
+            row(
+                "d3",
+                "dek",
+                "active",
+                "NULL, NULL",
+                "NULL",
+                "lower(hex(randomblob(31)))",
+            ),
             row("d 3", "dek", "active", "NULL, NULL", "NULL", hex),
         ] {
             assert!(conn.execute_batch(&sql).is_err(), "{sql}");

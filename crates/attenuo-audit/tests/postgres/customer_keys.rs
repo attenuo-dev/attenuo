@@ -34,8 +34,8 @@ struct Vector {
 
 /// The sealed records of the vectors, read from the file.
 fn vectors() -> Vec<Vector> {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/sealed-v1.json");
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/sealed-v1.json");
     let file: Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("the vectors")).unwrap();
     file["records"]
@@ -102,7 +102,7 @@ fn head_to(chain: Option<&str>, seq: u64) -> String {
 fn head_at(chain: Option<&str>, seq: u64, hash: &str) -> String {
     let set = match chain {
         None => format!(
-            "UPDATE audit_head SET seq = {seq}, entry_hash = {h} WHERE id = 1",
+            "UPDATE audit_head SET seq = {seq}, entry_hash = {h}, epoch = {EPOCH} WHERE id = 1",
             h = lit(hash)
         ),
         Some(t) => format!(
@@ -121,7 +121,11 @@ fn head_at(chain: Option<&str>, seq: u64, hash: &str) -> String {
 
 /// Run `stmts` as the runtime role with the tenant of `chain` set (none for the default
 /// chain), in one transaction.
-fn runtime(schema: &Schema, chain: Option<&str>, stmts: &str) -> Result<(), attenuo_audit::AuditError> {
+fn runtime(
+    schema: &Schema,
+    chain: Option<&str>,
+    stmts: &str,
+) -> Result<(), attenuo_audit::AuditError> {
     let tenant = chain.map_or(String::new(), |t| {
         format!("SET LOCAL attenuo.tenant = {};", lit(t))
     });
@@ -192,9 +196,9 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
             "does not hash to its entry_hash",
         );
         // A form of sealing the schema does not know, whatever its hash.
-        let unknown = v
-            .envelope
-            .replacen("attenuo-sealed-record-v1", "attenuo-sealed-record-v2", 1);
+        let unknown =
+            v.envelope
+                .replacen("attenuo-sealed-record-v1", "attenuo-sealed-record-v2", 1);
         assert_ne!(unknown, v.envelope);
         refused_with(
             append(&unknown, "audit_entry_hash_sealed(x.s, x.p, x.j)"),
@@ -276,9 +280,9 @@ fn a_pending_record_is_checked_in_its_envelope() {
                 ),
             )
         };
-        let unknown = v
-            .envelope
-            .replacen("attenuo-sealed-record-v1", "attenuo-sealed-record-v2", 1);
+        let unknown =
+            v.envelope
+                .replacen("attenuo-sealed-record-v1", "attenuo-sealed-record-v2", 1);
         assert_ne!(unknown, v.envelope);
         refused_with(
             pending(tenant, &v.id, &unknown),
@@ -322,11 +326,7 @@ fn a_record_id_is_in_each_chain_once() {
         "23505",
         "audit_record_id_idx",
     );
-    refused_with(
-        sql(&schema, &copy),
-        "23505",
-        "audit_record_id_idx",
-    );
+    refused_with(sql(&schema, &copy), "23505", "audit_record_id_idx");
     let json = |chain: Option<&str>, n: u64| match chain {
         None => format!(r#"{{"at":"2026-10-22T21:00:00Z","id":"dup","n":{n}}}"#),
         Some(t) => format!(r#"{{"at":"2026-10-22T21:00:00Z","id":"dup","n":{n},"tenant":"{t}"}}"#),
@@ -341,8 +341,14 @@ fn a_record_id_is_in_each_chain_once() {
                     .to_string(),
             ),
             Some(t) => (
-                format!("SELECT entry_hash FROM tenant_audit_heads WHERE tenant = {}", lit(t)),
-                format!("SELECT seq + 1 FROM tenant_audit_heads WHERE tenant = {}", lit(t)),
+                format!(
+                    "SELECT entry_hash FROM tenant_audit_heads WHERE tenant = {}",
+                    lit(t)
+                ),
+                format!(
+                    "SELECT seq + 1 FROM tenant_audit_heads WHERE tenant = {}",
+                    lit(t)
+                ),
                 format!(
                     "UPDATE tenant_audit_heads SET seq = a.seq, entry_hash = a.entry_hash, \
                      epoch = a.epoch FROM (SELECT seq, entry_hash, epoch FROM tenant_audit \
@@ -432,12 +438,19 @@ fn entry_hash_sealed_is_written_by_a_migration_only() {
         "never deleted or renamed",
     );
     refused_with(
-        runtime(&schema, None, "DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'"),
+        runtime(
+            &schema,
+            None,
+            "DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'",
+        ),
         "42501",
         "permission denied",
     );
     refused_with(
-        sql(&schema, "DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'"),
+        sql(
+            &schema,
+            "DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'",
+        ),
         "P0001",
         "never deleted or renamed",
     );
@@ -448,7 +461,10 @@ fn entry_hash_sealed_is_written_by_a_migration_only() {
                 DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'; \
                 SET LOCAL session_replication_role = origin;";
     refused_with(
-        sql(&schema, &format!("{gone} SET LOCAL ROLE attenuo_runtime; {insert}")),
+        sql(
+            &schema,
+            &format!("{gone} SET LOCAL ROLE attenuo_runtime; {insert}"),
+        ),
         "P0001",
         "audit_meta entry_hash_sealed is written by a migration",
     );
@@ -577,7 +593,11 @@ fn key_rows_are_deleted_only_through_the_shred() {
         (tenant("acme"), "Acme", "other than the default"),
     ] {
         let err = shred(&scope, t).unwrap_err();
-        assert_eq!(crate::sqlstate(&err).as_deref(), Some("P0001"), "{scope} {t}: {err}");
+        assert_eq!(
+            crate::sqlstate(&err).as_deref(),
+            Some("P0001"),
+            "{scope} {t}: {err}"
+        );
         assert!(err.to_string().contains(text), "{scope} {t}: {err}");
     }
     assert_eq!((count("acme"), count("other")), (3, 1));
@@ -634,12 +654,21 @@ fn the_shred_function_is_checked_at_open() {
             format!("ALTER FUNCTION {f} SECURITY INVOKER"),
             format!("ALTER FUNCTION {f} SECURITY DEFINER"),
         ),
-        (format!("ALTER FUNCTION {f} SET search_path = public"), fixed.clone()),
-        (format!("ALTER FUNCTION {f} RESET search_path"), fixed.clone()),
+        (
+            format!("ALTER FUNCTION {f} SET search_path = public"),
+            fixed.clone(),
+        ),
+        (
+            format!("ALTER FUNCTION {f} RESET search_path"),
+            fixed.clone(),
+        ),
     ] {
         schema.admin.execute_batch(&change).unwrap();
         let err = open().unwrap_err();
-        assert!(err.to_string().contains("encryption_shred"), "{change}: {err}");
+        assert!(
+            err.to_string().contains("encryption_shred"),
+            "{change}: {err}"
+        );
         schema.admin.execute_batch(&undo).unwrap();
         open().unwrap_or_else(|e| panic!("put back after {change}: {e}"));
     }
@@ -695,8 +724,14 @@ fn the_sealing_time_and_the_forget_marker_are_kept() {
     for (stmt, text) in [
         ("DELETE FROM encryption_state", "never deleted"),
         ("DELETE FROM encryption_forget", "never deleted"),
-        ("UPDATE encryption_state SET tenant = 'zeta'", "never renamed"),
-        ("UPDATE encryption_forget SET tenant = 'zeta'", "never renamed"),
+        (
+            "UPDATE encryption_state SET tenant = 'zeta'",
+            "never renamed",
+        ),
+        (
+            "UPDATE encryption_forget SET tenant = 'zeta'",
+            "never renamed",
+        ),
         ("TRUNCATE encryption_state", "attenuo"),
         ("TRUNCATE encryption_forget", "attenuo"),
     ] {
@@ -727,7 +762,12 @@ fn a_cursor_keeps_its_blind_key_clear_or_wrapped() {
     let other = "pg_catalog.decode(pg_catalog.repeat('33', 32), 'hex')";
     for (table, chain, cols, vals) in [
         ("audit_export_cursors", None, "", ""),
-        ("tenant_export_cursors", Some("acme"), "tenant, ", "'acme', "),
+        (
+            "tenant_export_cursors",
+            Some("acme"),
+            "tenant, ",
+            "'acme', ",
+        ),
     ] {
         let insert = |name: &str, key: &str, wrap: &str| {
             format!(
@@ -747,12 +787,22 @@ fn a_cursor_keeps_its_blind_key_clear_or_wrapped() {
         }
         for (name, set) in [
             ("plain", format!("blind_key = {other}")),
-            ("plain", format!("blind_key = NULL, blind_key_wrapped = {wrapped}")),
+            (
+                "plain",
+                format!("blind_key = NULL, blind_key_wrapped = {wrapped}"),
+            ),
             ("sealed", format!("blind_key_wrapped = {other}")),
-            ("sealed", format!("blind_key = {clear}, blind_key_wrapped = NULL")),
+            (
+                "sealed",
+                format!("blind_key = {clear}, blind_key_wrapped = NULL"),
+            ),
         ] {
             let stmt = format!("UPDATE {table} SET {set} WHERE name = {}", lit(name));
-            refused_with(runtime(&schema, chain, &stmt), "P0001", "only moves forward");
+            refused_with(
+                runtime(&schema, chain, &stmt),
+                "P0001",
+                "only moves forward",
+            );
             refused_with(sql(&schema, &stmt), "P0001", "only moves forward");
         }
         // The cursor still moves.
@@ -856,7 +906,9 @@ fn migration_21_rewrites_no_table() {
     assert_eq!(counts(), want);
     for index in ["audit_record_id_idx", "tenant_audit_record_id_idx"] {
         let def = admin
-            .with_raw_tx(|tx| tx.value_text(&format!("SELECT pg_get_indexdef('{s}.{index}'::regclass)")))
+            .with_raw_tx(|tx| {
+                tx.value_text(&format!("SELECT pg_get_indexdef('{s}.{index}'::regclass)"))
+            })
             .unwrap();
         assert!(def.starts_with("CREATE UNIQUE INDEX"), "{def}");
     }
@@ -877,7 +929,10 @@ fn migration_21_rewrites_no_table() {
     let s = config.schema.clone();
     let err = PostgresLeaseStore::migrate(&config).unwrap_err();
     assert_eq!(crate::sqlstate(&err).as_deref(), Some("23505"), "{err}");
-    assert!(err.to_string().contains("tenant_audit_record_id_idx"), "{err}");
+    assert!(
+        err.to_string().contains("tenant_audit_record_id_idx"),
+        "{err}"
+    );
     assert_eq!(
         int(&format!("SELECT max(version) FROM {s}.schema_migrations")),
         20

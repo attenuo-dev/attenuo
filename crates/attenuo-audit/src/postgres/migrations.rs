@@ -1174,7 +1174,6 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
     )
 }
 
-
 /// Version 21: the schema of customer-held encryption keys (ADR-0040 section 8), as SQLite's
 /// version 21 has it. Nothing writes the new forms yet: with `[encryption]` absent (the only
 /// setting a server starts with) every row is written as before.
@@ -3268,7 +3267,11 @@ mod tests {
             ["encryption_keys", "encryption_state", "encryption_forget"]
         );
         for t in super::super::ENCRYPTION_TENANT_TABLES {
-            assert_eq!(V21.matches(&format!("CREATE TABLE {t} (")).count(), 1, "{t}");
+            assert_eq!(
+                V21.matches(&format!("CREATE TABLE {t} (")).count(),
+                1,
+                "{t}"
+            );
             for line in [
                 format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
                 format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),

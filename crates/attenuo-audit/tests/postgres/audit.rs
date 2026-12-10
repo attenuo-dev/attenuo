@@ -109,6 +109,15 @@ pub(crate) fn copy_row(from: u64, to: u64) -> String {
     )
 }
 
+/// `r` as [`copy_row`] copies it to the row at `to`: its record id ends in `to` in place of
+/// its last twelve digits.
+pub(crate) fn copied_record(r: &DecisionRecord, to: u64) -> DecisionRecord {
+    let id = r.id.to_string();
+    let mut copy = r.clone();
+    copy.id = format!("{}{to:012x}", &id[..24]).parse().unwrap();
+    copy
+}
+
 /// The rows of `table`, each with a record id (in `record_id` and in its record) that ends in
 /// `n` in place of its last twelve digits: a copy that keeps the record of the row it copies
 /// would be refused as a second row of that record id.
@@ -120,7 +129,11 @@ pub(crate) fn fresh_id_rows(table: &str, n: u64) -> String {
          pg_catalog.replace(c.record_json, c.record_id, i.id) AS record_json, c.kind, \
          c.chain_id, c.epoch{} FROM {table} c, LATERAL (SELECT pg_catalog.left(c.record_id, 24) \
          || pg_catalog.lpad(pg_catalog.to_hex({n}::bigint), 12, '0') AS id) i",
-        if table == "tenant_audit" { ", c.tenant" } else { "" }
+        if table == "tenant_audit" {
+            ", c.tenant"
+        } else {
+            ""
+        }
     )
 }
 

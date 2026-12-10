@@ -651,10 +651,7 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
     let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
     assert_eq!(
         (done.version, done.migrated_from),
-        (
-            attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION,
-            Some(from)
-        )
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(from))
     );
     assert_eq!(filenodes(), before, "a migration rewrote a table");
     assert_eq!(
