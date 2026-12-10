@@ -123,15 +123,29 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
     );
 }
 
-/// The platform tenant is made only by its constructor in `tenant.rs`: no shipped code
-/// outside it names it yet (the platform chain comes with turning tenancy on). `platform` is
-/// also an ordinary word in code (a field, a variable, a module), so what counts is the
-/// constructor named as a path segment (`TenantId::platform()`, `Self::platform`, or the path
-/// passed as a function, `.map(TenantId::platform)`), or the test `is_platform`, called or
-/// passed.
+/// The platform tenant is made only by its constructor in `tenant.rs`, and named only by the
+/// code that turns tenancy on and keeps the platform chain: the step that finishes it
+/// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
+/// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
+/// (`tenancy/workers.rs`), its rollback check (`rollback.rs`) and the store's refusal to prune
+/// it (`chains.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// module), so what counts is the constructor named as a path segment
+/// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
+/// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
 #[test]
 fn the_platform_tenant_is_named_only_where_it_is_defined() {
-    let defined = |(f, _): &(String, usize)| f != "attenuo-core/src/tenant.rs";
+    const ALLOWED: &[&str] = &[
+        "attenuo-core/src/tenant.rs",
+        "attenuo-audit/src/chains.rs",
+        "attenuo-audit/src/enable.rs",
+        "attenuo-server/src/rollback.rs",
+        "attenuo-server/src/tenancy/key_reload.rs",
+        "attenuo-server/src/tenancy/keys.rs",
+        "attenuo-server/src/tenancy/platform.rs",
+        "attenuo-server/src/tenancy/platform_tests.rs",
+        "attenuo-server/src/tenancy/workers.rs",
+    ];
+    let defined = |(f, _): &(String, usize)| !ALLOWED.contains(&f.as_str());
     let constructor = named_in_code_where("platform", path_end);
     let test = named_in_code("is_platform");
     let found: Vec<(String, usize)> = constructor
@@ -182,4 +196,20 @@ fn the_platform_scan_sees_every_form_of_the_constructor() {
     ] {
         assert_eq!(hits(not_found), 0, "{not_found}");
     }
+}
+
+/// The marker of `attenuo store enable-tenancy` is written only by the command: no server
+/// code calls `enable_mark`, so a server never turns tenancy on by itself.
+#[test]
+fn no_server_code_writes_the_tenancy_marker() {
+    let found: Vec<String> = named_in_code("enable_mark")
+        .into_iter()
+        .map(|(f, _)| f)
+        .filter(|f| !f.starts_with("attenuo-audit/src/"))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The scan sees the stores' own definitions.
+    assert!(named_in_code("enable_mark")
+        .iter()
+        .any(|(f, _)| f == "attenuo-audit/src/enable.rs"));
 }

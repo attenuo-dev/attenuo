@@ -212,6 +212,15 @@ pub struct FullCheck {
     /// Whether a tenant this check cannot judge under its keys is held rather than failing
     /// the run ([`FullCheck::holding`]): only where the caller takes its keys away.
     holds: bool,
+    /// Whether the platform chain is judged at every run, listed or not
+    /// ([`FullCheck::judging_platform`]).
+    platform: bool,
+    /// What installs the platform chain's key when the node holds none
+    /// ([`FullCheck::load_platform_key_with`]).
+    platform_key: std::sync::OnceLock<PlatformKeyLoad>,
+    /// Tests: called right after a run read whether the database holds the platform chain.
+    #[cfg(test)]
+    pub(crate) after_platform_read: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// What holds the tenants a reconnect's run of the check held: it starts taking their keys and
@@ -219,6 +228,12 @@ pub struct FullCheck {
 /// on a task of its own, so the lease's thread that runs the check never waits on a lock of the
 /// server. The run that starts it fails; a later run passes once the keys are gone.
 pub type ReconnectHold = Box<dyn Fn(std::collections::BTreeMap<TenantId, String>) + Send + Sync>;
+
+/// What puts the platform chain's key on the store when the node holds none yet: the key a
+/// node started without (the store was pending, its key not made yet), read, checked and
+/// installed before the platform chain is judged (`crate::tenancy::platform::load_missing_key`).
+/// The error is why it could not be, and the run fails with it.
+pub type PlatformKeyLoad = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
 pub type RegisteredNow = Arc<dyn Fn() -> Vec<TenantId> + Send + Sync>;
@@ -263,7 +278,32 @@ impl FullCheck {
             reconnect_hold: std::sync::OnceLock::new(),
             held: Mutex::new(std::collections::BTreeMap::new()),
             holds: false,
+            platform: false,
+            platform_key: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_platform_read: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The same check, judging the platform chain at every run when `on`, whether the
+    /// database lists it or not, with the default chain's rules: it is never held and never
+    /// passed unjudged. A chain with no key, or whose newest checkpoint in the sink does not
+    /// verify under its key, fails the run; a database that holds no platform chain while the
+    /// sink holds a checkpoint of it fails the run too. Set by a start with tenancy on.
+    #[must_use]
+    pub fn judging_platform(mut self, on: bool) -> Self {
+        self.platform = on;
+        self
+    }
+
+    /// From now on, a run that finds no key on the platform chain first calls `load`, which
+    /// reads, checks and installs it, and judges the chain under what is then installed: a
+    /// node that started while the store was pending holds no platform key, and another node
+    /// may have made it and started the chain since. Set once, by a server with tenancy on; a
+    /// second call changes nothing. Without it, or when `load` fails, a platform chain the
+    /// database holds and the node has no key for fails the run, as before.
+    pub fn load_platform_key_with(&self, load: PlatformKeyLoad) {
+        let _ = self.platform_key.set(load);
     }
 
     /// The same check, holding a tenant whose chain it cannot judge under its keys when `on`,
@@ -370,13 +410,36 @@ impl FullCheck {
         })?;
         let mut all: std::collections::BTreeMap<TenantId, bool> =
             self.registered().into_iter().map(|t| (t, false)).collect();
+        if self.platform {
+            let held = self.platform_in_database().map_err(|e| {
+                RollbackVerdict::Unavailable(format!(
+                    "whether the database holds the platform chain could not be read: {e}"
+                ))
+            })?;
+            all.insert(TenantId::platform(), held);
+            #[cfg(test)]
+            if let Some(hook) = self.after_platform_read.get() {
+                hook();
+            }
+        }
         all.extend(listed.into_iter().map(|t| (t, true)));
         for (t, in_database) in all {
             if t.is_default() {
                 continue;
             }
             let chain = ChainRef::of(&t);
-            let keys = self.keys_for(&chain);
+            let mut keys = self.keys_for(&chain);
+            if t.is_platform() {
+                if keys.is_empty() {
+                    if let Some(load) = self.platform_key.get() {
+                        load().map_err(|why| named(&t, RollbackVerdict::Unavailable(why)))?;
+                        keys = self.keys_for(&chain);
+                    }
+                }
+                self.judge_platform(&chain, &keys, in_database)
+                    .map_err(|v| named(&t, v))?;
+                continue;
+            }
             if keys.is_empty() {
                 self.pass_unjudged(&chain, in_database)
                     .map_err(|v| named(&t, v))?;
@@ -554,6 +617,12 @@ impl FullCheck {
         let out = self
             .audit
             .tenant_chains()
+            .and_then(|mut listed| {
+                if tenant.is_platform() && self.platform_in_database()? {
+                    listed.push(TenantId::platform());
+                }
+                Ok(listed)
+            })
             .map_err(|e| {
                 RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
             })
@@ -626,6 +695,71 @@ impl FullCheck {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Whether the database holds the platform chain: a row or an anchor of it. The listing of
+    /// the tenant chains names no platform chain (`platform` is not a tenant name), so it is
+    /// read from the store's tenancy facts.
+    fn platform_in_database(&self) -> Result<bool, attenuo_audit::AuditError> {
+        let facts = attenuo_audit::AuditTenancy::tenancy_facts(&*self.audit)?;
+        Ok(facts.platform_rows || facts.platform_anchor.is_some())
+    }
+
+    /// The platform chain's check: the default chain's rules, never a tenant's. With a key, as
+    /// any chain: its newest checkpoint in the sink must verify under the key, and the chain
+    /// is judged against it (or, when the database holds no platform chain, a checkpoint of
+    /// it in the sink is a rollback). With no key (a store whose platform key is made at the
+    /// end of turning tenancy on), the database must hold no platform chain and the sink no
+    /// checkpoint of it, or the run fails: such a chain cannot be judged.
+    fn judge_platform(
+        &self,
+        chain: &ChainRef,
+        keys: &CheckpointKeys,
+        in_database: bool,
+    ) -> Result<(), RollbackVerdict> {
+        if keys.is_empty() {
+            if in_database {
+                return Err(RollbackVerdict::Unavailable(
+                    "the platform chain has no key to judge it by; it is never served unjudged"
+                        .into(),
+                ));
+            }
+            let tenant = chain.tenant().map(TenantId::as_str);
+            return match self.reference.as_ref().map(|r| r.newest_in(tenant, 0)) {
+                None | Some(Ok(None)) => Ok(()),
+                Some(Ok(Some(s))) => Err(RollbackVerdict::Unavailable(format!(
+                    "the sink holds a checkpoint of the platform chain (seq {}), but the \
+                     database holds no platform chain and this node no platform key",
+                    s.checkpoint.seq
+                ))),
+                Some(Err(_)) if !self.required => Ok(()),
+                Some(Err(why)) => Err(RollbackVerdict::Unavailable(format!(
+                    "the sink's newest checkpoint of the platform chain could not be read \
+                     ({why}), and a rollback reference is required"
+                ))),
+            };
+        }
+        if let Some(why) = self.unverified(chain, keys) {
+            return Err(RollbackVerdict::Unavailable(why));
+        }
+        if in_database {
+            return self.judge_chain(chain, keys).map(|_| ());
+        }
+        match self.judge_unborn(chain, keys) {
+            // Whether the database holds the chain was read before the sink. Another node may
+            // have written the chain's first record since, and its checkpoint reached the sink
+            // (the loader then read the key that node made): read it again, now that the sink
+            // was read, before a rollback is called. A checkpoint the sink held then was made
+            // after a record this read sees.
+            Err(RollbackVerdict::Rollback(why)) => match self.platform_in_database() {
+                Ok(true) => self.judge_chain(chain, keys).map(|_| ()),
+                Ok(false) => Err(RollbackVerdict::Rollback(why)),
+                Err(e) => Err(RollbackVerdict::Unavailable(format!(
+                    "whether the database holds the platform chain could not be read: {e}"
+                ))),
+            },
+            other => other,
+        }
     }
 
     /// The part of the check that needs no reference: what the database holds of `chain` (its

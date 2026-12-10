@@ -126,7 +126,11 @@ fn report_lines(r: &SingleWriterReport) -> Vec<String> {
         lines.push(format!("{path}: LATCHED (single writer)"));
         lines.push(format!("latched at:      {}", esc(&m.at)));
         if let Some(chain) = &m.chain {
-            lines.push(format!("chain:           tenant `{}`", esc(chain)));
+            if chain == attenuo_core::tenant::PLATFORM {
+                lines.push("chain:           platform".to_string());
+            } else {
+                lines.push(format!("chain:           tenant `{}`", esc(chain)));
+            }
         }
         lines.push(format!(
             "server's head:   seq {} ({})",
@@ -211,4 +215,49 @@ fn report_lines(r: &SingleWriterReport) -> Vec<String> {
         )),
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(chain: Option<&str>) -> SingleWriterReport {
+        SingleWriterReport {
+            path: "audit.sqlite".into(),
+            marker: Some(attenuo_audit::SingleWriterMarker {
+                expected_seq: 3,
+                expected_hash: "a".repeat(64),
+                found_seq: 4,
+                found_hash: "b".repeat(64),
+                at: "2026-12-01T10:00:00Z".into(),
+                chain: chain.map(str::to_owned),
+            }),
+            unreadable_marker: None,
+            head: Some((4, "b".repeat(64))),
+            rows_after_expected: 1,
+            foreign_rows: Vec::new(),
+            expected_row_intact: true,
+            pending_acknowledgements: 0,
+            outcome: attenuo_audit::Acknowledged::NotAsked,
+        }
+    }
+
+    /// The chain a marker names: a tenant by name, the platform chain as the platform's.
+    #[test]
+    fn the_chain_a_marker_names_is_shown_plainly() {
+        let line = |chain| {
+            report_lines(&report(chain))
+                .into_iter()
+                .find(|l| l.starts_with("chain:"))
+        };
+        assert_eq!(line(None), None);
+        assert_eq!(
+            line(Some("acme")).as_deref(),
+            Some("chain:           tenant `acme`")
+        );
+        assert_eq!(
+            line(Some("platform")).as_deref(),
+            Some("chain:           platform")
+        );
+    }
 }

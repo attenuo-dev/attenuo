@@ -90,10 +90,12 @@ pub(crate) fn install(state: &Arc<AppState>) {
             state.admin_access.clear();
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
-            // nothing may be chained onto a database that lost commits), then the DPoP fence
-            // (section 2, step 5).
+            // nothing may be chained onto a database that lost commits), then the store's
+            // tenancy rules again, with the end of turning tenancy on (ADR-0039 section 6),
+            // then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
+            crate::tenancy::platform::at_takeover(&state).await?;
             take_dpop_fence(&state).await?;
             *kept
                 .lock()
@@ -128,6 +130,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
             }
         }));
     install_reconnect_hold(state);
+    install_platform_key_load(state);
 }
 
 /// With tenancy on, have the full rollback check hold a tenant whose chain it cannot judge
@@ -155,6 +158,30 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
                     .blocking(move |s| crate::tenancy::hold_tenants(s, held))
                     .await;
             });
+        }));
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = state;
+}
+
+/// With tenancy on, have the full rollback check install the platform chain's key when it
+/// finds none, before it judges that chain (`FullCheck::load_platform_key_with`), at a
+/// takeover and at a reconnect alike: a node that started while the store was pending holds
+/// no platform key, and another node may have made it since. The key is held to the rules of
+/// a start (`crate::tenancy::platform::load_missing_key`); the check still judges the chain
+/// under it, and fails when it cannot be installed.
+fn install_platform_key_load(state: &Arc<AppState>) {
+    #[cfg(feature = "postgres")]
+    {
+        let (Some(_), Some(check)) = (state.store_rules(), state.leadership.full_check()) else {
+            return;
+        };
+        let weak = Arc::downgrade(state);
+        check.load_platform_key_with(Box::new(move || {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            crate::tenancy::platform::load_missing_key(&state)
         }));
     }
     #[cfg(not(feature = "postgres"))]

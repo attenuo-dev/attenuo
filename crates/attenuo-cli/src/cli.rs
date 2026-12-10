@@ -297,6 +297,37 @@ pub(crate) enum StoreCmd {
         #[arg(long, value_name = "N")]
         reader_version: u32,
     },
+    /// Turn tenancy on for a store, with every server stopped. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will check the
+    /// store (no server on it, its schema current, no tenant chain, the audit log verifying by
+    /// hash), write the tenancy marker and raise the store's `min_reader_version` to 2 in one
+    /// transaction, and leave the rest to the first server that starts with
+    /// `[tenancy] enabled = true`.
+    EnableTenancy {
+        /// The stopped server's SQLite file: its `[audit] sqlite_path`.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "url",
+            required_unless_present = "url"
+        )]
+        db: Option<std::path::PathBuf>,
+        /// The Postgres database URL, without a password, as for `store migrate`.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// The Postgres schema that holds the store.
+        #[arg(long, value_name = "NAME", default_value = "attenuo", requires = "url")]
+        schema: String,
+        /// Who turns tenancy on: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in
+        /// the marker and in the records the first server writes.
+        #[arg(long, value_name = "NAME")]
+        operator: String,
+        /// Make every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Where the Postgres store is, for `attenuo store`. The password never goes in the URL.

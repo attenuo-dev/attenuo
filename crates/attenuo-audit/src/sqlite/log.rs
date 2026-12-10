@@ -2008,7 +2008,8 @@ impl SqliteAudit {
     /// before it). [`AuditError::Database`] when the schema cannot be read or written (a
     /// read-only or foreign database, for example).
     pub fn from_connection(conn: Connection) -> Result<Self, AuditError> {
-        Self::from_connection_reading(conn, crate::READER_VERSION)
+        let reader = super::reader_of(&conn);
+        Self::from_connection_reading(conn, reader)
     }
 
     /// Tests only (`testing` feature): [`open`](Self::open) as a build whose reader version

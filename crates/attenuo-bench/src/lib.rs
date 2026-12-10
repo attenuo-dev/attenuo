@@ -394,18 +394,37 @@ fn find_bin(dir: &Path, name: &str) -> Result<PathBuf> {
     )
 }
 
+/// A directory of its own for one run's files, removed when dropped.
+///
+/// The tests of one binary run in one process, at the same moment. A name made of the process
+/// id and the clock alone was the same for two runs whenever the clock read the same for both:
+/// the second run then wrote its config and binary over the first's, the first server listened
+/// on the second's port, and the first run to end removed the other's directory with its log.
+/// So the name also carries a number this process never hands out twice, and the directory
+/// must be new: one that is already there is never taken.
 struct WorkDir(PathBuf);
 impl WorkDir {
     fn new() -> Result<Self> {
-        let p = std::env::temp_dir().join(format!(
-            "attenuo-bench-{}-{}",
-            std::process::id(),
+        Self::new_in(
+            &std::env::temp_dir(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos())
-        ));
-        std::fs::create_dir_all(&p)?;
-        Ok(Self(p))
+                .map_or(0, |d| d.subsec_nanos()),
+        )
+    }
+
+    /// [`WorkDir::new`] under `base`, with the clock's reading `stamp` given.
+    fn new_in(base: &Path, stamp: u32) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = base.join(format!("attenuo-bench-{}-{stamp}-{n}", std::process::id()));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 impl Drop for WorkDir {
@@ -1501,6 +1520,72 @@ pub async fn run(opts: Opts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two runs that read the same clock get two directories, and the end of one leaves the
+    /// other's files in place (the closed loop exchange smoke test lost its server's directory
+    /// to another test's run that way).
+    #[test]
+    fn work_dirs_made_at_the_same_clock_reading_are_apart() {
+        let base = std::env::temp_dir().join(format!("attenuo-bench-wd-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let a = WorkDir::new_in(&base, 7).unwrap();
+        let b = WorkDir::new_in(&base, 7).unwrap();
+        assert_ne!(a.0, b.0);
+        std::fs::write(a.0.join("server.log"), "a").unwrap();
+        drop(b);
+        assert_eq!(
+            std::fs::read_to_string(a.0.join("server.log")).unwrap(),
+            "a"
+        );
+        // Many at once, from many threads, at one reading: each its own.
+        let dirs: Vec<WorkDir> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..32)
+                .map(|_| s.spawn(|| WorkDir::new_in(&base, 7).unwrap()))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let names: std::collections::BTreeSet<_> = dirs.iter().map(|d| d.0.clone()).collect();
+        assert_eq!(names.len(), 32);
+        drop(dirs);
+        drop(a);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A directory already there under a name the next run would take is passed over, never
+    /// shared.
+    #[test]
+    fn a_work_dir_already_there_is_not_taken() {
+        let base = std::env::temp_dir().join(format!("attenuo-bench-wd2-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        // Hold every name the next few numbers would give at this reading.
+        let first = WorkDir::new_in(&base, 9).unwrap();
+        let n: u64 = first
+            .0
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        for k in n + 1..n + 50 {
+            std::fs::create_dir_all(
+                base.join(format!("attenuo-bench-{}-9-{k}", std::process::id())),
+            )
+            .unwrap();
+            std::fs::write(
+                base.join(format!("attenuo-bench-{}-9-{k}", std::process::id()))
+                    .join("held"),
+                "",
+            )
+            .unwrap();
+        }
+        let next = WorkDir::new_in(&base, 9).unwrap();
+        assert!(!next.0.join("held").exists(), "{}", next.0.display());
+        drop(next);
+        drop(first);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     const ID: &str = "0b8f3d1e-3c55-4b47-9a43-0d6c3f0f7a10";
 

@@ -74,6 +74,24 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/enable.rs",
+        "SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)",
+        "the store's tenancy state: whether any tenant chain exists, whatever its tenant, so \
+         that tenant rows without a tenancy marker are refused; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/enable.rs",
+        "OR EXISTS (SELECT 1 FROM tenant_audit)",
+        "the enable command's write: the same check again inside the transaction that writes \
+         the marker, over every tenant's chain rows; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/enable.rs",
+        "SELECT EXISTS (SELECT 1 FROM tenant_audit)",
+        "the enable command's checks: a store with any tenant chain row, of any tenant, is \
+         refused (`tenant_rows`); it reads no row's data",
+    ),
+    (
         "attenuo-audit/src/sqlite/signer.rs",
         "SELECT EXISTS (SELECT 1 FROM chain_meta)",
         "the signer's pass: whether the store holds any tenant chain at all, so that a store \
@@ -131,6 +149,24 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
 
 /// `(file under crates, snippet, why it needs no tenant)`, for the Postgres store.
 const PG_NO_TENANT: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)",
+        "the store's tenancy state: whether any tenant chain exists, whatever its tenant, so \
+         that tenant rows without a tenancy marker are refused; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "OR EXISTS (SELECT 1 FROM tenant_audit)",
+        "the enable command's write: the same check again inside the transaction that writes \
+         the marker, over every tenant's chain rows; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "SELECT EXISTS (SELECT 1 FROM tenant_audit)",
+        "the enable command's checks: a store with any tenant chain row, of any tenant, is \
+         refused (`tenant_rows`); it reads no row's data",
+    ),
     (
         "attenuo-audit/src/postgres/retention.rs",
         "FROM leases l WHERE l.parent IS NULL",
@@ -382,6 +418,27 @@ fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
 /// times, why)`. Comments and strings do not count. Anything else that names it fails
 /// [`platform_scope_is_named_only_where_listed`].
 const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "Scope::Platform",
+        1,
+        "the enable command's transaction, which checks that no tenant chain of any tenant \
+         exists and writes the marker in `audit_meta`; it writes no tenant table",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "platform_snapshot",
+        1,
+        "the store's tenancy state: the marker, whether any tenant chain exists, and the \
+         platform chain's first record and anchor, read in one snapshot",
+    ),
+    (
+        "attenuo-audit/src/postgres/enable.rs",
+        "platform_write_with",
+        1,
+        "`enable_mark`, the store's write of the marker: it checks that no tenant chain of \
+         any tenant exists and writes `audit_meta` only; it writes no tenant table",
+    ),
     (
         "attenuo-audit/src/postgres/import.rs",
         "Scope::Platform",

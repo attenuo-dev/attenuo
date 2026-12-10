@@ -23,6 +23,7 @@ pub mod run_state;
 pub mod selectors;
 pub mod signed_log;
 pub mod spans;
+pub mod tenancy;
 pub mod tenants;
 pub mod tree;
 pub mod two_handles;

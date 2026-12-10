@@ -1517,6 +1517,41 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
     assert_eq!(sink.lane_tenants(), ["beta"]);
 }
 
+/// The platform chain's lane of the checkpoint sink is no tenant's: every reconcile of the
+/// tenants keeps it, while a tenant no longer served loses its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_lane_survives_every_tenants_reload() {
+    let mut f = fixture();
+    f.config.audit.sink = Some(
+        toml::from_str(&format!(
+            "kind = \"file\"\npath = \"{}\"\n",
+            f._tmp.path().join("checkpoints.jsonl").display()
+        ))
+        .unwrap(),
+    );
+    let (_app, state) = f.server();
+    let sink = state.checkpoint_sink.as_ref().expect("a sink");
+    for (tenant, seq) in [("alpha", 1), ("platform", 1)] {
+        sink.handle().push(&attenuo_audit::Checkpoint {
+            seq,
+            head_hash: format!("{seq:064x}"),
+            at: "2026-10-23T00:00:00Z".into(),
+            kid: "k1".into(),
+            signature: "sig".into(),
+            tenant: Some(tenant.into()),
+        });
+    }
+    assert_eq!(sink.lane_tenants(), ["alpha", "platform"]);
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["alpha", "platform"]);
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["platform"]);
+    f.edit_tenant("alpha", |t| t.replacen("enabled = false\n", "", 1));
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["platform"]);
+}
+
 /// A tenant that loses its keys to another tenant's keys reload (it lists among its retired
 /// keys the key the other now signs with) stops its notifiers and export sinks at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

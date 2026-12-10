@@ -212,6 +212,12 @@ pub struct TenancyVaultSection {
     /// closed, and the other tenants are not affected.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tenants: std::collections::BTreeMap<String, TenantVaultKey>,
+    /// `[tenancy.vault.platform]`: the version that signs and the `kid`s trusted of the
+    /// platform chain's own key, the Vault Transit key `<key_prefix>platform`. The operator
+    /// makes that key and pins it here; the server never makes a Vault key. Without it, a store
+    /// enabled for tenancy has no platform key and does not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<TenantVaultKey>,
 }
 
 /// `[tenancy.vault.tenants.<tenant>]`: what the platform pins of one tenant's Vault key.
@@ -895,6 +901,14 @@ impl TenancySection {
                     .as_ref()
                     .and_then(|pv| pv.key.strip_prefix(v.key_prefix.as_str()))
                 {
+                    if rest == attenuo_core::tenant::PLATFORM {
+                        anyhow::bail!(
+                            "[tenancy.vault] key_prefix `{}` names the platform's own key \
+                             ([issuer.vault] key) as the platform chain's key: the platform \
+                             chain signs with a key of its own only",
+                            v.key_prefix
+                        );
+                    }
                     if attenuo_core::TenantId::parse(rest).is_ok_and(|t| !t.is_default()) {
                         anyhow::bail!(
                             "[tenancy.vault] key_prefix `{}` names the platform's own key \
@@ -902,6 +916,17 @@ impl TenancySection {
                              with a key of its own only",
                             v.key_prefix
                         );
+                    }
+                }
+                if let Some(pin) = &v.platform {
+                    if pin.expected_kids.is_empty() {
+                        anyhow::bail!(
+                            "[tenancy.vault.platform] expected_kids must list the kid of every \
+                             version that may be trusted"
+                        );
+                    }
+                    if pin.key_version == super::VaultKeyVersion::Number(0) {
+                        anyhow::bail!("[tenancy.vault.platform] key_version starts at 1");
                     }
                 }
                 for (name, pin) in &v.tenants {
@@ -1098,6 +1123,7 @@ mod tests {
             s.vault = Some(TenancyVaultSection {
                 key_prefix: "ok_prefix-".into(),
                 tenants: [(name.to_string(), pin(kids))].into(),
+                platform: None,
             });
             let e = s.check_enabled(&platform).unwrap_err().to_string();
             assert!(e.contains(want), "{name}: {e}");
@@ -1105,6 +1131,7 @@ mod tests {
         s.vault = Some(TenancyVaultSection {
             key_prefix: "ok_prefix-".into(),
             tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),
+            platform: None,
         });
         s.check_enabled(&platform).unwrap();
         // Version 0 is not a Vault key version.
@@ -1118,6 +1145,7 @@ mod tests {
                 },
             )]
             .into(),
+            platform: None,
         });
         let e = s.check_enabled(&platform).unwrap_err().to_string();
         assert!(e.contains("key_version starts at 1"), "{e}");
@@ -1146,6 +1174,7 @@ mod tests {
         s.vault = Some(TenancyVaultSection {
             key_prefix: "ok_prefix-".into(),
             tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),
+            platform: None,
         });
         // The guard must be a file outside the tenants' directory.
         let guard = tmp.path().join("guard.cedar");

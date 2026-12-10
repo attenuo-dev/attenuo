@@ -787,6 +787,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         prefix: "tenant-".into(),
         pins: [("alpha".to_string(), pin)].into(),
         connection: Some(Box::new(connection.clone())),
+        platform: None,
     };
     let alpha = TenantId::parse("alpha").unwrap();
     let s = source.vault_section(&alpha).unwrap();
@@ -806,6 +807,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         prefix: "tenant-".into(),
         pins: Default::default(),
         connection: None,
+        platform: None,
     };
     assert!(none.vault_section(&alpha).is_err());
     // A tenant whose key name would be the platform's own is refused.
@@ -822,6 +824,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         )]
         .into(),
         connection: Some(Box::new(platform_named)),
+        platform: None,
     };
     assert_eq!(
         clash.vault_section(&alpha).unwrap_err().code(),
@@ -1747,7 +1750,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
         "{refused:#}"
     );
     for _ in 0..2 {
-        let state = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kz.key_id());
         let entry = state.tenants().tenant_keys("acme").unwrap();
         let err = entry.keys().unwrap_err();
@@ -1777,7 +1780,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
     let kx = Issuer::generate(platform);
     plant(&f, "acme", "x.pem", &kx);
     plant(&f, "zeta", "x.pem", &kx);
-    let state = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+    let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
     for t in ["acme", "zeta"] {
         let entry = state.tenants().tenant_keys(t).unwrap();
         let err = entry.keys().unwrap_err();
@@ -1906,7 +1909,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
 
         // A restart, through the real start: acme's files still hold the refused rotation.
         drop(state);
-        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         let both = keys_state(&restarted, &names);
         assert_eq!(both[0].1, Err("tenant_key_shared".into()), "{both:?}");
         assert_eq!(both[1].1, Err("tenant_key_shared".into()), "{both:?}");
@@ -1914,7 +1917,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
         // acme's files as in force again: the state before the rotation.
         std::fs::remove_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
         std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
-        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_state(&restarted, &names), before);
     }
 }
@@ -2141,4 +2144,476 @@ fn the_registered_tenants_include_the_disabled_ones() {
     let names: Vec<String> = now().iter().map(|t| t.as_str().to_owned()).collect();
     assert_eq!(names, ["alpha", "beta"]);
     assert!(state.tenants().tenant_keys("beta").is_none());
+}
+
+/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// by the command before the first start (a start with tenancy on refuses a store that is not).
+fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
+    let mut config = config.clone();
+    let dir = root.join("store");
+    if dir.exists() {
+        config.audit.sqlite_path = dir.join("audit.db").to_string_lossy().into_owned();
+    } else {
+        std::fs::create_dir(&dir).unwrap();
+        crate::tenancy::platform::platform_tests::pending_sqlite_for_tests(&mut config, &dir);
+    }
+    AppState::from_config_accepting_tenancy_for_tests(&config)
+}
+
+/// The platform key's directory is made with its missing parents, each mode 0700, and each
+/// new directory's entry is synced into its parent; a directory already there is not made or
+/// synced again.
+#[cfg(unix)]
+#[test]
+fn the_platform_key_directory_is_made_private_and_synced() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let dir = root.join("a/b/platform");
+    let _ = synced::take();
+    make_platform_dir(&dir).unwrap();
+    assert_eq!(
+        synced::take(),
+        [root.clone(), root.join("a"), root.join("a/b")],
+        "each new directory is synced into its parent, from the top down"
+    );
+    for d in [root.join("a"), root.join("a/b"), dir.clone()] {
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", d.display());
+    }
+    make_platform_dir(&dir).unwrap();
+    assert!(synced::take().is_empty(), "nothing made, nothing synced");
+}
+
+/// A platform key directory is refused when it is not a directory, owned by an account that
+/// is neither the server's nor root, or writable by its group or others; reading by them is
+/// allowed. A symbolic link is followed when the directory that holds it is one no other
+/// account may change.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_others_may_change_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let me = rustix::process::geteuid().as_raw();
+    let other = me.wrapping_add(1).max(1);
+    for ok in [0o40700, 0o40750, 0o40755, 0o40500, 0o42755] {
+        assert_eq!(dir_refusal(true, me, ok, me), None, "{ok:o}");
+        assert_eq!(dir_refusal(true, 0, ok, me), None, "root owns it: {ok:o}");
+    }
+    assert_eq!(
+        dir_refusal(false, me, 0o100600, me),
+        Some("is not a directory")
+    );
+    assert_eq!(
+        dir_refusal(true, other, 0o40700, me),
+        if other == 0 {
+            None
+        } else {
+            Some("is owned by neither the server's user nor root")
+        }
+    );
+    for open in [0o40720, 0o40702, 0o40775, 0o40757, 0o41777] {
+        assert!(dir_refusal(true, me, open, me).is_some(), "{open:o}");
+    }
+    // The directory that holds a link.
+    assert_eq!(link_dir_refusal(me, 0o40755, me, me), None);
+    assert_eq!(
+        link_dir_refusal(0, 0o41777, 0, me),
+        None,
+        "sticky, link root's"
+    );
+    assert_eq!(
+        link_dir_refusal(me, 0o41777, me, me),
+        None,
+        "sticky, link the server's"
+    );
+    if other != 0 && me != other {
+        assert!(
+            link_dir_refusal(0, 0o41777, other, me).is_some(),
+            "sticky, link another's"
+        );
+        assert!(
+            link_dir_refusal(other, 0o40755, me, me).is_some(),
+            "another's directory"
+        );
+    }
+    assert!(
+        link_dir_refusal(me, 0o40777, me, me).is_some(),
+        "writable, no sticky bit"
+    );
+    assert!(
+        link_dir_refusal(me, 0o40775, me, me).is_some(),
+        "group writable"
+    );
+    // The same on the file system.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = root.join("private");
+    make_platform_dir(&private).unwrap();
+    check_platform_dir(&private).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&private, &link).unwrap();
+    let found = check_platform_dir(&link).unwrap().id();
+    assert_eq!(
+        found,
+        check_platform_dir(&private).unwrap().id(),
+        "the link names the same"
+    );
+    make_platform_dir(&link).unwrap();
+    let refused = |d: &std::path::Path| check_platform_dir(d).unwrap_err().to_string();
+    let file = root.join("file");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(refused(&file), "is not a directory");
+    let open = root.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(refused(&open).contains("group or others"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    check_platform_dir(&open).unwrap();
+    // A link in a directory anyone may change, without the sticky bit.
+    let shared = root.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(&private, shared.join("platform")).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(refused(&shared.join("platform")).contains("symbolic link in a directory"));
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    check_platform_dir(&shared.join("platform")).unwrap();
+    // The path that came to name another directory after the check.
+    let moved = root.join("moved");
+    make_platform_dir(&moved).unwrap();
+    let before = check_platform_dir(&link).unwrap().id();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&moved, &link).unwrap();
+    assert!(same_platform_dir(&link, before)
+        .unwrap_err()
+        .to_string()
+        .contains("changed while"));
+    // Another owner, where this process may give a directory away.
+    if me == 0 {
+        let theirs = root.join("theirs");
+        make_platform_dir(&theirs).unwrap();
+        std::os::unix::fs::chown(&theirs, Some(1), None).unwrap();
+        assert_eq!(
+            refused(&theirs),
+            "is owned by neither the server's user nor root"
+        );
+    }
+}
+
+/// The platform key files read through the checked directory, or why they are refused.
+#[cfg(unix)]
+fn platform_read(dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
+    let opened = check_platform_dir(dir).map_err(|e| e.to_string())?;
+    let files = read_platform_files(&opened, dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no signing key file".to_owned())?;
+    let name = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    Ok((
+        files.signing.1.to_string(),
+        files.previous.iter().map(|(p, _)| name(p)).collect(),
+    ))
+}
+
+/// A private platform key directory, with a signing key file and one retired key file, all
+/// as the server makes them; the texts stand for keys, as the read does not parse them.
+#[cfg(unix)]
+fn platform_tree() -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("platform");
+    make_platform_dir(&dir).unwrap();
+    std::fs::write(dir.join(SIGNING_FILE), "signing").unwrap();
+    std::fs::create_dir(dir.join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(dir.join(PREVIOUS_DIR).join("old.pem"), "old").unwrap();
+    for f in [
+        dir.join(SIGNING_FILE),
+        dir.join(PREVIOUS_DIR).join("old.pem"),
+    ] {
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::set_permissions(
+        dir.join(PREVIOUS_DIR),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    (tmp, dir)
+}
+
+/// `previous/` is held to the platform key directory's rule, and each key file, the signing
+/// key's and each retired key's, must be a regular file no account but the server's and
+/// root's may change.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let me = rustix::process::geteuid().as_raw();
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let (_tmp, dir) = platform_tree();
+    assert_eq!(
+        platform_read(&dir).unwrap(),
+        ("signing".to_owned(), vec!["old.pem".to_owned()])
+    );
+    // Read by group and others is allowed, as for the directory.
+    set(&dir.join(SIGNING_FILE), 0o644);
+    set(&dir.join(PREVIOUS_DIR), 0o755);
+    platform_read(&dir).unwrap();
+    // The rule as a function.
+    for ok in [0o100600, 0o100400, 0o100640, 0o100644] {
+        assert_eq!(file_refusal(true, me, ok, me), None, "{ok:o}");
+        assert_eq!(file_refusal(true, 0, ok, me), None, "root's: {ok:o}");
+    }
+    for open in [0o100620, 0o100602, 0o100666] {
+        assert!(file_refusal(true, me, open, me).is_some(), "{open:o}");
+    }
+    assert_eq!(
+        file_refusal(false, me, 0o40700, me),
+        Some("is not a regular file")
+    );
+    let other = me.wrapping_add(1).max(1);
+    if other != 0 {
+        assert_eq!(
+            file_refusal(true, other, 0o100600, me),
+            Some("is owned by neither the server's user nor root")
+        );
+    }
+    // The signing key file, writable by its group, then by others.
+    for open in [0o620, 0o602] {
+        set(&dir.join(SIGNING_FILE), open);
+        let e = platform_read(&dir).unwrap_err();
+        assert!(
+            e.contains("signing.pem") && e.contains("group or others"),
+            "{e}"
+        );
+    }
+    set(&dir.join(SIGNING_FILE), 0o600);
+    // A retired key file, writable by its group.
+    let old = dir.join(PREVIOUS_DIR).join("old.pem");
+    set(&old, 0o660);
+    let e = platform_read(&dir).unwrap_err();
+    assert!(
+        e.contains("old.pem") && e.contains("group or others"),
+        "{e}"
+    );
+    set(&old, 0o600);
+    // `previous/` writable by its group, then by others, sticky bit or not.
+    for open in [0o770, 0o707, 0o1777] {
+        set(&dir.join(PREVIOUS_DIR), open);
+        let e = platform_read(&dir).unwrap_err();
+        assert!(
+            e.contains("previous") && e.contains("group or others"),
+            "{e}"
+        );
+    }
+    set(&dir.join(PREVIOUS_DIR), 0o700);
+    platform_read(&dir).unwrap();
+    // Not a regular file in the signing key's place, nor a directory in `previous/`'s.
+    std::fs::remove_file(dir.join(SIGNING_FILE)).unwrap();
+    std::fs::create_dir(dir.join(SIGNING_FILE)).unwrap();
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("is not a regular file"), "{e}");
+    std::fs::remove_dir(dir.join(SIGNING_FILE)).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        dir.join(SIGNING_FILE),
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    let e = platform_read(&dir).unwrap_err();
+    assert!(
+        e.contains("is not a regular file"),
+        "a FIFO is not waited on: {e}"
+    );
+    std::fs::remove_file(dir.join(SIGNING_FILE)).unwrap();
+    std::fs::write(dir.join(SIGNING_FILE), "signing").unwrap();
+    set(&dir.join(SIGNING_FILE), 0o600);
+    std::fs::rename(dir.join(PREVIOUS_DIR), dir.join("kept")).unwrap();
+    std::fs::write(dir.join(PREVIOUS_DIR), "").unwrap();
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("is not a directory"), "{e}");
+    std::fs::remove_file(dir.join(PREVIOUS_DIR)).unwrap();
+    std::fs::rename(dir.join("kept"), dir.join(PREVIOUS_DIR)).unwrap();
+    platform_read(&dir).unwrap();
+    // Another owner, where this process may give a file away.
+    if me == 0 {
+        for f in [dir.join(SIGNING_FILE), old.clone(), dir.join(PREVIOUS_DIR)] {
+            std::os::unix::fs::chown(&f, Some(1), None).unwrap();
+            let e = platform_read(&dir).unwrap_err();
+            assert!(e.contains("owned by neither"), "{}: {e}", f.display());
+            std::os::unix::fs::chown(&f, Some(0), None).unwrap();
+        }
+        platform_read(&dir).unwrap();
+    }
+}
+
+/// The directory that holds a real platform key directory is held to the rule of a link's:
+/// whoever may rename its entries may put another directory in the key directory's place.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_in_a_directory_others_may_change_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let me = rustix::process::geteuid().as_raw();
+    let (tmp, dir) = platform_tree();
+    let parent = dir.parent().unwrap().to_path_buf();
+    let set = |mode: u32| {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for open in [0o770, 0o777] {
+        set(open);
+        let e = platform_read(&dir).unwrap_err();
+        assert_eq!(e, "is in a directory its group or others may change");
+    }
+    // With the sticky bit only the directory's owner may rename it, and it is the server's.
+    set(0o1777);
+    platform_read(&dir).unwrap();
+    set(0o755);
+    platform_read(&dir).unwrap();
+    assert_eq!(parent_refusal(me, 0o40755, me, me), None);
+    let other = me.wrapping_add(1).max(1);
+    if other != 0 && other != me {
+        assert_eq!(
+            parent_refusal(other, 0o40755, me, me),
+            Some("is in a directory owned by neither the server's user nor root")
+        );
+        assert!(
+            parent_refusal(0, 0o41777, other, me).is_some(),
+            "sticky, another's"
+        );
+    }
+    if me == 0 {
+        std::os::unix::fs::chown(&parent, Some(1), None).unwrap();
+        let e = platform_read(&dir).unwrap_err();
+        assert_eq!(
+            e,
+            "is in a directory owned by neither the server's user nor root"
+        );
+        std::os::unix::fs::chown(&parent, Some(0), None).unwrap();
+    }
+    drop(tmp);
+}
+
+/// The files are read through the directory as it was opened and checked: a directory renamed
+/// into the key directory's place meanwhile gives none of its files, and the path that came to
+/// name it is refused.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_swapped_after_the_check_gives_none_of_its_files() {
+    let (_tmp, dir) = platform_tree();
+    let opened = check_platform_dir(&dir).unwrap();
+    let swapped = dir.with_file_name("swapped");
+    make_platform_dir(&swapped).unwrap();
+    std::fs::write(swapped.join(SIGNING_FILE), "planted").unwrap();
+    std::fs::rename(&dir, dir.with_file_name("was")).unwrap();
+    std::fs::rename(&swapped, &dir).unwrap();
+    let files = read_platform_files(&opened, &dir).unwrap().unwrap();
+    assert_eq!(
+        files.signing.1.as_str(),
+        "signing",
+        "the file of the directory checked"
+    );
+    assert!(same_platform_dir(&dir, opened.id())
+        .unwrap_err()
+        .to_string()
+        .contains("changed while"));
+}
+
+/// A key directory whose files are symbolic links into a `..data` directory, as a Secret's
+/// files are where the system mounts one, is read: each link is followed when the directory
+/// that holds it passes, and what it opens is checked as opened.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_directory_of_linked_files_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    set(&root, 0o700);
+    let dir = root.join("platform");
+    make_platform_dir(&dir).unwrap();
+    let data = dir.join("..2026_12_10_00_00_00.000000001");
+    std::fs::create_dir_all(data.join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(data.join(SIGNING_FILE), "signing").unwrap();
+    std::fs::write(data.join(PREVIOUS_DIR).join("old.pem"), "old").unwrap();
+    for (p, mode) in [
+        (data.join(SIGNING_FILE), 0o644),
+        (data.join(PREVIOUS_DIR).join("old.pem"), 0o644),
+        (data.join(PREVIOUS_DIR), 0o755),
+        (data.clone(), 0o755),
+    ] {
+        set(&p, mode);
+    }
+    std::os::unix::fs::symlink("..2026_12_10_00_00_00.000000001", dir.join("..data")).unwrap();
+    std::os::unix::fs::symlink("..data/signing.pem", dir.join(SIGNING_FILE)).unwrap();
+    std::os::unix::fs::symlink("..data/previous", dir.join(PREVIOUS_DIR)).unwrap();
+    set(&dir, 0o755);
+    assert_eq!(
+        platform_read(&dir).unwrap(),
+        ("signing".to_owned(), vec!["old.pem".to_owned()])
+    );
+    // What a link opens is held to the rule: a key file its group may write is refused.
+    set(&data.join(SIGNING_FILE), 0o664);
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("group or others"), "{e}");
+    set(&data.join(SIGNING_FILE), 0o644);
+    set(&data.join(PREVIOUS_DIR), 0o775);
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("group or others"), "{e}");
+    set(&data.join(PREVIOUS_DIR), 0o755);
+    platform_read(&dir).unwrap();
+    // A link to a file outside, writable by others, is refused the same way.
+    let outside = root.join("outside.pem");
+    std::fs::write(&outside, "planted").unwrap();
+    set(&outside, 0o666);
+    std::fs::remove_file(dir.join(SIGNING_FILE)).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join(SIGNING_FILE)).unwrap();
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("group or others"), "{e}");
+    // The key directory itself is a volume's root here only when no other account may write
+    // it: a world-writable mount point is refused, sticky bit or not.
+    set(&dir, 0o1777);
+    let e = platform_read(&dir).unwrap_err();
+    assert!(e.contains("group or others"), "{e}");
+    // The rule for a link's directory, as a function: a sticky directory others may write
+    // holds only links of the server's account or root.
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(link_dir_refusal(0, 0o41777, 0, me), None);
+    let other = me.wrapping_add(1).max(1);
+    if other != 0 && other != me {
+        assert!(link_dir_refusal(0, 0o41777, other, me).is_some());
+    }
+}
+
+/// A key file is never written over: a key there when the step writes (made meanwhile by
+/// another process) is kept, the write answers `AlreadyExists`, and no temporary file is left.
+#[test]
+fn a_key_file_made_meanwhile_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("platform");
+    make_platform_dir(&dir).unwrap();
+    let path = dir.join(SIGNING_FILE);
+    let first = Issuer::generate(platform_issuer_config()).private_key_pem();
+    write_key_file(&path, &first).unwrap();
+    let second = Issuer::generate(platform_issuer_config()).private_key_pem();
+    let e = write_key_file(&path, &second).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no temporary file"
+    );
+}
+
+fn platform_issuer_config() -> IssuerConfig {
+    IssuerConfig {
+        issuer: PUBLIC_URL.into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    }
 }
