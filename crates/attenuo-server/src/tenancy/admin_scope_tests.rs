@@ -2441,3 +2441,37 @@ fn only_the_choice_point_names_the_platform_chains_handle() {
         .collect();
     assert_eq!(choosing, ["routes/mod.rs"]);
 }
+
+/// A node that runs the store's tenancy rules writes no platform record before its platform
+/// chain is ready (a pending store, before the step that finishes it): the record is refused
+/// and the default chain gets nothing, nor does an access grant anything.
+#[tokio::test]
+async fn a_pending_platform_record_is_refused_not_written_to_the_default_chain() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let default = tenant(&state, "default").await;
+    state.platform_chain().unmark_for_tests();
+    assert!(state.platform_records().is_none());
+    let tool = "admin.tenants.reload";
+    let refused = crate::routes::audit_platform(
+        &state,
+        &crate::operators::AdminIdentity::legacy(),
+        tool,
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        Vec::new(),
+        json!({}),
+        state.now(),
+    )
+    .unwrap_err();
+    assert!(refused.status.is_server_error(), "{refused:?}");
+    let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+    assert!(status.is_server_error(), "{status} {body}");
+    assert!(records_of(&default, tool).is_empty());
+    assert!(platform_records_of(&state, tool).is_empty());
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert!(status.is_server_error(), "{status} {body}");
+    let (status, _) = get(&app, "/t/beta/admin/audit", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(records_of(&default, crate::tenancy::access::TOOL).is_empty());
+}

@@ -100,6 +100,14 @@ impl PlatformChain {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Tests: as a node that runs the store's rules before the platform chain is ready (a
+    /// pending store, before the step that finishes it).
+    #[cfg(test)]
+    pub(crate) fn unmark_for_tests(&self) {
+        self.enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     /// Whether the store is enabled for tenancy, as this node last read it.
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(std::sync::atomic::Ordering::Acquire)
