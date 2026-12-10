@@ -2660,3 +2660,62 @@ async fn a_platform_key_read_for_a_node_started_while_pending_is_checked() {
         Some(kid)
     );
 }
+
+/// The key a node that started while the store was pending reads for the platform chain is
+/// held against the keys its tenants sign with, not only the default tenant's: a standby whose
+/// tenant still signs with the key the platform chain now uses does not install it. The
+/// leader, whose tenant moved to another key before it started, took that key for the
+/// platform chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_for_a_node_started_while_pending_is_not_a_tenants_key() {
+    let Some(db) =
+        Db::new("a_platform_key_read_for_a_node_started_while_pending_is_not_a_tenants_key").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let acme = db.keys().join("acme");
+    std::fs::create_dir_all(&acme).unwrap();
+    let shared = new_key();
+    std::fs::write(
+        acme.join(super::keys::SIGNING_FILE),
+        shared.private_key_pem(),
+    )
+    .unwrap();
+    let (_reference, _sink, url) = Reference::start().await;
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(signing_kid(&b, "acme"), shared.key_id());
+    // acme moves to another key; the key it gave up is found where the platform key goes.
+    std::fs::write(
+        acme.join(super::keys::SIGNING_FILE),
+        new_key().private_key_pem(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(db.platform_key().parent().unwrap()).unwrap();
+    std::fs::write(db.platform_key(), shared.private_key_pem()).unwrap();
+    // b, started first, took the lease; with its ticks paused it lets the lease run out.
+    db.run_out();
+    let a = db.start("a", &url).await.expect("a starts");
+    let Role::Leader { epoch } = a.tick().await else {
+        panic!("a does not lead");
+    };
+    assert_eq!(a.ready().await, Some(epoch));
+    let platform = attenuo_core::TenantId::platform();
+    assert_eq!(
+        a.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(shared.key_id())
+    );
+    let state = Arc::clone(b.state());
+    let e = tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&state))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_SHARED), "{e}");
+    assert!(e.contains("of a tenant"), "{e}");
+    assert_eq!(
+        b.state().unscoped_audit().chain_signer_kid(&platform),
+        None,
+        "a key a tenant signs with is not installed"
+    );
+}
