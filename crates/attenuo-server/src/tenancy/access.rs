@@ -11,16 +11,19 @@
 //! again and starts a new hour.
 //!
 //! **What the records hold.** The tenant, the reason and the end time are the record's
-//! arguments, which an audit record keeps as their digest only (as for every admin record):
-//! the log shows who entered and when, and the reason can be checked against the digest, but
-//! the reason's text is not in the record. Showing it to the tenant takes a readable member
-//! of the record, a change of the record's format owed to the step that gives the platform
-//! its own chain (plan PR 13).
+//! arguments, which an audit record keeps as their digest only (as for every admin record).
+//! Once the store is enabled for tenancy, both records also carry the `access` member
+//! (record format version 2; the tenancy design, sections 3.2 and 3.7): the tenant, the
+//! reason as text, the end, and the ids of the tenant's record and of the platform chain's.
+//! So the tenant reads in its own chain who entered, when, why and until when. The follow-up
+//! `deny`s carry the same member. The grant ends at the `expires_at` the records carry, never
+//! at a time taken later.
 //!
-//! **The platform's chain.** With tenancy on, platform records belong to the platform chain
-//! (ADR-0039 section 6). Until that chain exists (plan PR 13), every platform record of this
-//! server goes to the default chain, as the tenants reload's and the guard reload's do; so
-//! does this one. For the default tenant the two are one chain, and one record is written.
+//! **The platform's chain.** Platform records belong to the platform chain (ADR-0039 section
+//! 6): once the store is enabled for tenancy, the second record goes there, and for the
+//! default tenant that is two records in two chains. With a store not enabled (tenancy off,
+//! or the tests' states that run no store rules) the second record goes to the default chain
+//! as before, without the `access` member, and for the default tenant the two are one record.
 //!
 //! **Order.** The tenant's record first, then the platform's, then the grant: an access whose
 //! records cannot both be written is not granted (`admin_action_not_audited`). When the
@@ -334,8 +337,31 @@ async fn access_of(
         .blocking(move |s| {
             // A node that lost its term writes nothing and grants nothing.
             s.leadership.may_change()?;
-            let record = |decision, why: &str| {
-                crate::routes::admin_record(
+            // The platform's chain: the platform chain once the store is enabled for tenancy,
+            // the default chain otherwise.
+            let platform = crate::routes::platform_audit(s)?;
+            let enabled = platform.tenant().is_platform();
+            let tenant_chain = s.stores_of(t.clone()).audit;
+            // Two records in two chains, but for the default tenant on a store not enabled,
+            // whose two chains are one.
+            let two = enabled || !t.is_default();
+            let (tenant_record_id, platform_record_id) = if two {
+                (uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+            } else {
+                let one = uuid::Uuid::new_v4();
+                (one, one)
+            };
+            // The `access` member, once the store is enabled (a version 2 member): the reason
+            // and the end as text, and the ids of both records.
+            let access = enabled.then(|| attenuo_core::AccessInfo {
+                tenant: t.as_str().to_owned(),
+                reason: reason.clone(),
+                expires_at: until,
+                tenant_record_id,
+                platform_record_id,
+            });
+            let record = |decision, why: &str, id: Option<uuid::Uuid>| {
+                let mut r = crate::routes::admin_record(
                     &who,
                     TOOL,
                     decision,
@@ -343,50 +369,58 @@ async fn access_of(
                     Vec::new(),
                     args.clone(),
                     now,
-                )
+                );
+                if let Some(id) = id {
+                    r.id = id;
+                }
+                r.access = access.clone();
+                r
             };
-            let append = |chain: &TenantId, r| {
-                attenuo_audit::AuditSink::append(s.stores_of(chain.clone()).audit.as_ref(), r)
+            let append = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>, r| {
+                attenuo_audit::AuditSink::append(audit, r)
                     .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))
             };
-            // A follow-up `deny` in `chain`, best effort: a failure is logged.
-            let follow_up = |chain: &TenantId| {
-                if let Err(also) = append(chain, record(Decision::Deny, NOT_AUDITED)) {
+            // A follow-up `deny` in the chain of `audit`, best effort: a failure is logged.
+            let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>| {
+                if let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) {
                     tracing::error!(
                         tenant = %t,
-                        chain = %chain,
+                        chain = %audit.tenant(),
                         error = ?also.detail,
                         "the follow-up deny of a platform access not granted was not audited"
                     );
                 }
             };
-            let platform = TenantId::default_tenant();
             // The tenant's own chain first: the tenant sees the access in its log.
-            let first = record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
-            let audit_id = first.id;
-            append(&t, first)?;
-            // Then the platform's (the default chain until the platform chain exists).
-            let platform_audit_id = if t.is_default() {
-                audit_id
-            } else {
-                let second = record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
-                let id = second.id;
+            let first = record(
+                Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Some(tenant_record_id),
+            );
+            append(&tenant_chain, first)?;
+            // Then the platform's.
+            if two {
+                let second = record(
+                    Decision::Allow,
+                    crate::routes::REASON_ADMIN_ACTION,
+                    Some(platform_record_id),
+                );
                 if let Err(e) = append(&platform, second) {
-                    follow_up(&t);
+                    follow_up(&tenant_chain);
                     return Err(e);
                 }
-                id
-            };
+            }
             // The grant changes what this node enforces: only in the term that wrote the
-            // records, and only for the tenant as it was checked. Refused, both chains get
-            // their `deny`.
+            // records, and only for the tenant as it was checked, until the end the records
+            // carry. Refused, both chains get their `deny`.
             if let Err(e) = grant(s, &who, &t, mark, until, now) {
-                follow_up(&t);
-                if !t.is_default() {
+                follow_up(&tenant_chain);
+                if two {
                     follow_up(&platform);
                 }
                 return Err(e);
             }
+            let (audit_id, platform_audit_id) = (tenant_record_id, platform_record_id);
             Ok::<_, ApiError>((audit_id, platform_audit_id))
         })
         .await?;

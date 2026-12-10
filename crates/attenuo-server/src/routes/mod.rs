@@ -318,6 +318,89 @@ pub fn is_reserved_subject(subject: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_SUBJECT_PREFIX))
 }
 
+/// The tools whose records are the platform's and the platform's alone (the tenancy design,
+/// section 1.1 and rule 3 of section 3.11): with the store enabled for tenancy they go to the
+/// platform chain ([`audit_platform`], [`crate::cluster_status::record_reload`] with
+/// [`RecordChain::Platform`]), never to a tenant's chain, the default's included. With tenancy
+/// off they stay in the default chain, as before. `platform.access` is not among them: its
+/// tenant's record goes to the tenant's chain and its second record to the platform chain
+/// (`crate::tenancy::access`).
+pub(crate) const PLATFORM_TOOLS: [&str; 9] = [
+    "admin.operators.reload",
+    "admin.tls.reload",
+    "admin.tenants.reload",
+    "admin.guard.reload",
+    attenuo_audit::PROMOTE_TOOL,
+    "admin.console.login",
+    "admin.console.logout",
+    "admin.console.step_up",
+    "admin.console.sessions.revoke",
+];
+
+/// Whether `tool` is one of [`PLATFORM_TOOLS`].
+pub(crate) fn is_platform_tool(tool: &str) -> bool {
+    PLATFORM_TOOLS.contains(&tool)
+}
+
+/// Which chain a record of the platform's writers goes to (the tenancy design, section 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordChain {
+    /// The default tenant's chain: its keys, policies and agents reloads.
+    Default,
+    /// The platform's: the platform chain once the store is enabled for tenancy, the default
+    /// chain with tenancy off ([`platform_audit`]).
+    Platform,
+}
+
+/// The handle the platform's records go to (the tenancy design, section 3.5, "One choice
+/// point"): the platform chain once the store is enabled for tenancy; with tenancy off the
+/// default tenant's chain, so every byte of every record is as before.
+///
+/// # Errors
+///
+/// `500 server_error` while the store's rules run with tenancy on and the store is not yet
+/// enabled (the step that finishes turning tenancy on has not run on this node): a platform
+/// record then has nowhere to go, and is never written to the default chain.
+pub(crate) fn platform_audit(
+    state: &AppState,
+) -> Result<std::sync::Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>, ApiError> {
+    if let Some(platform) = state.platform_records() {
+        return Ok(platform);
+    }
+    if state.platform_records_required() {
+        return Err(ApiError::internal(
+            "a platform record before the store is enabled for tenancy on this node: the \
+             platform chain is not ready, and the record is not written to a tenant's chain",
+        ));
+    }
+    Ok(std::sync::Arc::clone(
+        &state.tenants().default_tenant().stores.audit,
+    ))
+}
+
+/// Refuse a record of one of [`PLATFORM_TOOLS`] appended through a chain other than the
+/// platform's while the store is enabled for tenancy (rule 3 of the tenancy design, section
+/// 3.11): a writer that names a tenant's handle for a platform record is a fault, never
+/// written.
+fn refuse_platform_tool_elsewhere(
+    state: &AppState,
+    audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    tool: &str,
+) -> Result<(), ApiError> {
+    if is_platform_tool(tool) && !audit.tenant().is_platform() && state.platform_records().is_some()
+    {
+        tracing::error!(
+            tool,
+            chain = %audit.tenant(),
+            "a platform record was sent to a tenant's chain: refused"
+        );
+        return Err(ApiError::internal(format!(
+            "the record of {tool} is the platform's: it is written to the platform chain only"
+        )));
+    }
+    Ok(())
+}
+
 /// Record an action taken by an admin credential (lease revocation, policy reload, dev root
 /// mint) in the audit log (SR-15).
 ///
@@ -327,7 +410,8 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// no agents, depth 0 and
 /// the chain digest of nothing (`sha256` of JSON `null`). `leases` holds the leases the action
 /// touched, `server` is `attenuo` and `tool` is `admin.<action>`; the arguments are stored as
-/// a digest as usual.
+/// a digest as usual. The record goes to the chain of `tenant`; a platform record goes through
+/// [`audit_platform`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_admin(
     state: &AppState,
@@ -340,6 +424,56 @@ pub(crate) fn audit_admin(
     arguments: Value,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
+    audit_admin_in(
+        state,
+        &tenant.stores.audit,
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments,
+        now,
+    )
+}
+
+/// [`audit_admin`] for a record of the platform's (one of [`PLATFORM_TOOLS`]): to the chain
+/// [`platform_audit`] names.
+///
+/// # Errors
+///
+/// As [`platform_audit`] and [`audit_admin`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_platform(
+    state: &AppState,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    let audit = platform_audit(state)?;
+    audit_admin_in(
+        state, &audit, actor, tool, decision, reason, leases, arguments, now,
+    )
+}
+
+/// [`audit_admin`] through the chain handle `audit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_admin_in(
+    state: &AppState,
+    audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    refuse_platform_tool_elsewhere(state, audit, tool)?;
     let record = admin_record(
         actor,
         tool,
@@ -358,9 +492,9 @@ pub(crate) fn audit_admin(
     ) else {
         return Ok(id);
     };
-    state.metrics.time_audit_append(|| {
-        attenuo_audit::AuditSink::append(tenant.stores.audit.as_ref(), record)
-    })?;
+    state
+        .metrics
+        .time_audit_append(|| attenuo_audit::AuditSink::append(audit, record))?;
     Ok(id)
 }
 
@@ -394,7 +528,7 @@ pub(crate) enum Slack {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_taken_action(
     state: &AppState,
-    tenant: &TenantState,
+    tenant: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     actor: &AdminIdentity,
     tool: &'static str,
     leases: Vec<LeaseId>,
@@ -428,11 +562,11 @@ pub(crate) fn audit_taken_action(
     append_taken(state, tenant, actor, tool, &arguments, record, slack)
 }
 
-/// The append of [`audit_taken_action`]: `record` with the slack `slack` allows, logged and
-/// counted when it cannot be written.
+/// The append of [`audit_taken_action`]: `record` with the slack `slack` allows, through the
+/// chain handle `audit`, logged and counted when it cannot be written.
 pub(crate) fn append_taken(
     state: &AppState,
-    tenant: &TenantState,
+    audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
     actor: &AdminIdentity,
     tool: &'static str,
     arguments: &Value,
@@ -441,9 +575,14 @@ pub(crate) fn append_taken(
 ) -> Option<uuid::Uuid> {
     let id = record.id;
     let logged = serde_json::to_string(&record).unwrap_or_default();
+    if let Err(e) = refuse_platform_tool_elsewhere(state, audit, tool) {
+        let refused = attenuo_audit::AuditError::Storage(e.detail.clone());
+        log_unaudited(state, actor, tool, arguments, &logged, &refused);
+        return None;
+    }
     let appended = state.metrics.time_audit_append(|| match slack {
-        Slack::Use => tenant.stores.audit.append_with_slack(record),
-        Slack::No => attenuo_audit::AuditSink::append(tenant.stores.audit.as_ref(), record),
+        Slack::Use => audit.append_with_slack(record),
+        Slack::No => attenuo_audit::AuditSink::append(audit, record),
     });
     match appended {
         Ok(_) => Some(id),

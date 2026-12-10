@@ -206,7 +206,7 @@ pub fn identity_for(
         who.role = role;
     };
     match (kind, prefixed) {
-        (ScopeKind::Platform | ScopeKind::PlatformUnprefixed, false) => {
+        (ScopeKind::Platform, false) => {
             if let Some(role) = roles.platform {
                 platform(&mut who, role);
             }

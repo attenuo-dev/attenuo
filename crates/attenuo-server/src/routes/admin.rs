@@ -2213,6 +2213,7 @@ pub async fn reload_policies(
                             arguments: json!({ "path": p, "sha256": d, "policy_ids": pids }),
                             now,
                             taken: None,
+                            chain: crate::routes::RecordChain::Default,
                         },
                     )?;
                     // Only while the request's term is the one served (see `change_memory`).
@@ -2305,7 +2306,8 @@ async fn policy_too_large(
 
 /// Audit a refused reload (`tool` is `admin.operators.reload`, `admin.agents.reload` or
 /// `admin.keys.reload`) as a `deny` whose reason is the refusal's code, then hand the refusal
-/// back. A failure to audit is logged; the refusal is answered either way.
+/// back: in the platform's chain for the operators reload, in the tenant's for the others. A
+/// failure to audit is logged; the refusal is answered either way.
 pub(super) async fn audited_refusal(
     state: &Arc<AppState>,
     tenant: &TenantCtx,
@@ -2335,6 +2337,20 @@ pub(super) async fn audited_refusal_with(
     let reason = refusal.stable_code().to_string();
     let _ = tenant
         .blocking(state, move |state, tenant| {
+            // A platform record (the operators reload's) to the platform's chain; the default
+            // tenant's (its keys, policies and agents reloads) to its own.
+            if super::is_platform_tool(tool) {
+                return super::audit_platform(
+                    state,
+                    &who,
+                    tool,
+                    Decision::Deny,
+                    &reason,
+                    Vec::new(),
+                    args,
+                    now,
+                );
+            }
             audit_admin(
                 state,
                 tenant,
@@ -2562,6 +2578,7 @@ pub(crate) async fn reload_operators_with(
                     arguments: args,
                     now,
                     taken: narrows.then_some(Slack::Use),
+                    chain: crate::routes::RecordChain::Platform,
                 },
             )?;
             // Only while the request's term is the one served (see `change_memory`).
@@ -2880,6 +2897,7 @@ pub async fn reload_agents(
                     arguments: args,
                     now,
                     taken: removes_only.then_some(Slack::Use),
+                    chain: crate::routes::RecordChain::Default,
                 },
             )?;
             // Only while the request's term is the one served (see `change_memory`).

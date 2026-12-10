@@ -112,21 +112,15 @@ pub enum ScopeKind {
     ///
     /// [`Tenant`]: ScopeKind::Tenant
     Caller,
-    /// A tenant's route under its prefix, and a platform route without one: the unprefixed
-    /// route changes the keys of the default chain, which holds the platform's records until
-    /// the platform has a chain of its own (plan PR 13), so an operator of the default tenant
-    /// alone does not reach it. `POST /admin/keys/reload`.
-    PlatformUnprefixed,
 }
 
 impl ScopeKind {
-    /// `tenant`, `platform`, `caller` or `platform-unprefixed`, as the docs name them.
+    /// `tenant`, `platform` or `caller`, as the docs name them.
     pub fn as_str(self) -> &'static str {
         match self {
             ScopeKind::Tenant => "tenant",
             ScopeKind::Platform => "platform",
             ScopeKind::Caller => "caller",
-            ScopeKind::PlatformUnprefixed => "platform-unprefixed",
         }
     }
 }
@@ -1087,14 +1081,12 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   of an account, a platform route of ADR-0039).
 ///
 /// The scope kinds (ADR-0039 section 4): the platform's routes are the tenant registry's, the
-/// guard reload, TLS reload, the cluster view, console session revocation, the reload of
-/// `[[admin.operators]]` (the platform config's operators) and the audit prune, which removes
-/// records of the default chain, the platform's records among them until the platform chain
-/// exists (plan PR 13); `POST /admin/keys/reload` is the platform's without a prefix (it
-/// changes the default chain's keys) and the tenant's under one
-/// ([`ScopeKind::PlatformUnprefixed`]); `GET /admin/whoami` names its caller
-/// ([`ScopeKind::Caller`]); every other route acts on the tenant of its path. With tenancy
-/// off the kinds change nothing.
+/// guard reload, TLS reload, the cluster view, console session revocation and the reload of
+/// `[[admin.operators]]` (the platform config's operators); `GET /admin/whoami` names its
+/// caller ([`ScopeKind::Caller`]); every other route acts on the tenant of its path. The
+/// default chain's keys reload and prune are the default tenant's (D4 and D5 of the tenancy
+/// design): with tenancy on the store is enabled for it, and the platform's records are in the
+/// platform chain, not in the default chain. With tenancy off the kinds change nothing.
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer, ScopeKind::Caller),
     // Mounted under a tenant's prefix only (`GET /t/{tenant}/admin/readyz`).
@@ -1230,7 +1222,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         "POST",
         "/admin/keys/reload",
         AdminRole::Admin,
-        ScopeKind::PlatformUnprefixed,
+        ScopeKind::Tenant,
     ),
     (
         "POST",
@@ -1290,7 +1282,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         "POST",
         "/admin/audit/prune",
         AdminRole::Admin,
-        ScopeKind::Platform,
+        ScopeKind::Tenant,
     ),
     (
         "GET",
@@ -1371,9 +1363,10 @@ pub fn reaches(
     );
     match (kind, prefixed) {
         (ScopeKind::Platform, true) => false,
-        (ScopeKind::Platform | ScopeKind::PlatformUnprefixed, false) => covers_platform,
-        (ScopeKind::Tenant | ScopeKind::Caller | ScopeKind::PlatformUnprefixed, true)
-        | (ScopeKind::Tenant, false) => covers_tenant(path_tenant),
+        (ScopeKind::Platform, false) => covers_platform,
+        (ScopeKind::Tenant | ScopeKind::Caller, true) | (ScopeKind::Tenant, false) => {
+            covers_tenant(path_tenant)
+        }
         (ScopeKind::Caller, false) => !matches!(identity.scope, AdminScope::Unscoped),
     }
 }
@@ -2310,18 +2303,17 @@ mod tests {
                 "/admin/tenants/{tenant}/access",
                 "/admin/guard/reload",
                 "/admin/console/sessions/revoke",
-                "/admin/audit/prune",
             ]
         );
-        // The routes that are the platform's without a prefix and a tenant's under one: the
-        // keys reload, whose unprefixed form changes the keys of the default chain, which
-        // holds the platform's records (ADR-0039 section 6).
-        let both: Vec<&str> = ROUTE_ROLES
-            .iter()
-            .filter(|(_, _, _, k)| *k == ScopeKind::PlatformUnprefixed)
-            .map(|(_, p, _, _)| *p)
-            .collect();
-        assert_eq!(both, ["/admin/keys/reload"]);
+        // The default chain's keys reload and prune are the default tenant's (D4 and D5 of
+        // the tenancy design): the platform's records are in the platform chain.
+        for (m, p) in [
+            ("POST", "/admin/keys/reload"),
+            ("POST", "/admin/audit/prune"),
+        ] {
+            let (_, _, _, kind) = entry(m, p).expect("listed");
+            assert_eq!(*kind, ScopeKind::Tenant, "{m} {p}");
+        }
     }
 
     /// `identity` without the credential it authenticated with, to compare with one made by
@@ -2408,18 +2400,18 @@ mod tests {
             // Tenancy off: everything, as ADR-0016.
             assert!(reaches(&unscoped, k, t, pre, false, none));
         }
-        // A platform route without a prefix, a tenant's under one: never the default
-        // tenant's own operator, which reaches the route only under no prefix it may use.
+        // The default chain's keys reload and prune, tenant routes: the default tenant's own
+        // operator and `[admin] token` reach them; a platform operator only with an access to
+        // the default tenant; another tenant's operator never.
         let d = who(AdminScope::Tenant(default.clone()), AdminRole::Admin);
-        let u = ScopeKind::PlatformUnprefixed;
-        assert!(r(&plat, u, &default, false, &none));
-        assert!(r(&legacy, u, &default, false, &none));
-        assert!(!r(&d, u, &default, false, &none));
-        assert!(!r(&a, u, &default, false, &none));
-        assert!(r(&a, u, &alpha, true, &none));
-        assert!(!r(&a, u, &beta, true, &none));
-        assert!(!r(&plat, u, &alpha, true, &none));
-        assert!(r(&plat, u, &alpha, true, &to_alpha));
+        let to_default = |_: &AdminIdentity, t: &TenantId| t.is_default();
+        let k = ScopeKind::Tenant;
+        assert!(r(&d, k, &default, false, &none));
+        assert!(r(&legacy, k, &default, false, &none));
+        assert!(!r(&plat, k, &default, false, &none));
+        assert!(r(&plat, k, &default, false, &to_default));
+        assert!(!r(&a, k, &default, false, &none));
+        assert!(!r(&d, ScopeKind::Platform, &default, false, &none));
         // An unlisted route is a platform route.
         assert_eq!(
             route_scope(&Method::GET, Some("/admin/something-new")),

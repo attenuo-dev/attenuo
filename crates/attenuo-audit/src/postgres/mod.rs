@@ -1738,7 +1738,9 @@ impl PostgresLeaseStore {
     /// [`tenant_slot`](Self::tenant_slot) for a call made on behalf of `tenant` whose rows
     /// are not the tenant's own (its replay markers).
     pub(crate) fn slot_of(&self, tenant: &TenantId) -> Result<Option<ConnSlot<'_>>, AuditError> {
-        if tenant.is_default() {
+        // The platform chain is not a tenant's: it takes no place among the tenants'
+        // connections, as the default chain takes none (`ChainShares::hold`).
+        if tenant.is_default() || tenant.is_platform() {
             return Ok(None);
         }
         match current_job() {

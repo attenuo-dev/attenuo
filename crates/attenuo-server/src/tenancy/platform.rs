@@ -69,6 +69,74 @@ pub(crate) enum PlatformKey {
     Make,
 }
 
+/// What a running server holds of the platform chain: its key once installed (the signer of
+/// the platform's sets, D16 of the tenancy design, and the keys a standby checks them with),
+/// and whether the store is enabled for tenancy, which sends the platform's records to the
+/// platform chain ([`crate::state::AppState::platform_records`]). Set by a start through the
+/// test seams, by a takeover and by the rollback check's loader; never by a request. Once
+/// enabled a store never goes back (its markers are immutable), so the flag is never cleared.
+#[derive(Default)]
+pub(crate) struct PlatformChain {
+    /// The platform key's signer and checkpoint keys, as last installed on the store.
+    keys: std::sync::RwLock<Option<(attenuo_token::DetachedSigner, attenuo_audit::CheckpointKeys)>>,
+    /// The store is enabled for tenancy (both enable records written).
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+impl PlatformChain {
+    /// `keys` were installed on the platform chain.
+    pub(crate) fn installed(&self, keys: &IssuerKeys) {
+        *self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((keys.issuer.detached_signer(), keys.checkpoint_keys.clone()));
+    }
+
+    /// The store is enabled for tenancy: from now on the platform's records go to the
+    /// platform chain.
+    pub(crate) fn mark_enabled(&self) {
+        self.enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the store is enabled for tenancy, as this node last read it.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The signer of the platform key installed, if any.
+    pub(crate) fn signer(&self) -> Option<attenuo_token::DetachedSigner> {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(s, _)| s.clone())
+    }
+
+    /// The checkpoint keys of the platform key installed, if any: what the platform's sets
+    /// are checked with.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn checkpoint_keys(&self) -> Option<attenuo_audit::CheckpointKeys> {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, k)| k.clone())
+    }
+
+    /// Note what the rules found at a start or a takeover: the key installed, and the store
+    /// enabled when its state says so.
+    pub(crate) fn note(&self, state: &TenancyState, keys: Option<&IssuerKeys>) {
+        if let Some(k) = keys {
+            self.installed(k);
+        }
+        if matches!(state, TenancyState::Enabled(_)) {
+            self.mark_enabled();
+        }
+    }
+}
+
 /// `code: detail`, the form of every refusal here.
 fn refused(code: &str, detail: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("{code}: {detail}")
@@ -412,12 +480,19 @@ pub(crate) fn before_signer(
 /// As [`install`]: `platform_key_shared` for a key a tenant's chain holds.
 pub(crate) fn install_at_start(
     audit: &dyn AuditStore,
+    state: &TenancyState,
     key: Option<&PlatformKey>,
+    chain: &PlatformChain,
 ) -> anyhow::Result<()> {
-    match key {
-        Some(PlatformKey::Use(keys)) => install(audit, keys),
-        _ => Ok(()),
-    }
+    let installed = match key {
+        Some(PlatformKey::Use(keys)) => {
+            install(audit, keys)?;
+            Some(&**keys)
+        }
+        _ => None,
+    };
+    chain.note(state, installed);
+    Ok(())
 }
 
 /// What a SQLite start does once the signer runs: on a pending store, make the platform key
@@ -436,6 +511,7 @@ pub(crate) fn finish_at_start(
     metrics: &Arc<crate::metrics::Metrics>,
     default_keys: &BTreeSet<String>,
     now: time::OffsetDateTime,
+    chain: &PlatformChain,
 ) -> anyhow::Result<()> {
     let TenancyState::Pending(_) = state else {
         return Ok(());
@@ -457,6 +533,8 @@ pub(crate) fn finish_at_start(
         None => return Ok(()),
     };
     complete(audit, &keys.issuer.key_id(), now, true, &rules.place)?;
+    chain.installed(&keys);
+    chain.mark_enabled();
     Ok(())
 }
 
@@ -467,12 +545,17 @@ pub(crate) fn finish_at_start(
 /// signer does not sign at the new term before the takeover's keys are in force). Nothing
 /// outside a state the test seams started.
 ///
+/// Answers whether the store was enabled for tenancy before this takeover (`false` for one it
+/// finished turning on, or with the rules not run): only then must the newest record of the
+/// digests in force be signed with the platform key (D16 of the tenancy design), since a
+/// record made before the store was enabled is signed with the `[issuer]` key.
+///
 /// # Errors
 ///
 /// Why the takeover may not go on, as text: the node steps down.
-pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<(), String> {
+pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<bool, String> {
     let Some(rules) = state.store_rules().cloned() else {
-        return Ok(());
+        return Ok(false);
     };
     state
         .blocking(move |s| {
@@ -535,6 +618,7 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
         let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
         if let PlatformKey::Use(k) = check_key(&state, read, &others_now(s, &*audit))? {
             install(&*audit, &k)?;
+            s.platform_chain().installed(&k);
             tracing::info!(
                 kid = %k.issuer.key_id(),
                 "the platform chain's key is installed: it was made after this node started"
@@ -545,12 +629,13 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     load().map_err(|e| format!("{e:#}"))
 }
 
-fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<()> {
+fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<bool> {
     let audit = Arc::clone(s.unscoped_audit());
     let state = check_store(&*audit, rules)?;
     if !rules.tenancy_on {
-        return Ok(());
+        return Ok(false);
     }
+    let was_enabled = matches!(state, TenancyState::Enabled(_));
     let tenancy = s
         .tenancy()
         .context("tenancy is on, but the server holds no tenancy")?;
@@ -582,10 +667,13 @@ fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resu
             })?;
     }
     install(&*audit, &keys)?;
+    s.platform_chain().installed(&keys);
     if matches!(state, TenancyState::Pending(_)) {
         complete(&audit, &keys.issuer.key_id(), s.now(), false, &rules.place)?;
     }
-    Ok(())
+    // Both records are written: the platform's records go to the platform chain from now on.
+    s.platform_chain().mark_enabled();
+    Ok(was_enabled)
 }
 
 /// Tests: a hook between the steps of the step that finishes turning tenancy on, per store.

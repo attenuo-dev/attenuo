@@ -494,6 +494,7 @@ pub(crate) async fn reload_guard(
                     arguments,
                     now,
                     taken: None,
+                    chain: crate::routes::RecordChain::Platform,
                 },
             )?;
             s.leadership.change_memory(|c| {
@@ -530,8 +531,9 @@ pub(crate) async fn reload_guard(
     })))
 }
 
-/// Record a refused guard reload as a `deny` in the default chain, whose reason is the
-/// refusal's code, and hand the refusal back. A failure to record is logged.
+/// Record a refused guard reload as a `deny` in the platform's chain (the platform chain once
+/// the store is enabled for tenancy), whose reason is the refusal's code, and hand the
+/// refusal back. A failure to record is logged.
 async fn refused(
     state: &Arc<AppState>,
     who: AdminIdentity,
@@ -542,9 +544,8 @@ async fn refused(
     let reason = refusal.stable_code().to_string();
     let _ = state
         .blocking(move |s| {
-            crate::routes::audit_admin(
+            crate::routes::audit_platform(
                 s,
-                s.tenants().default_tenant(),
                 &who,
                 RELOAD_TOOL,
                 Decision::Deny,

@@ -1161,11 +1161,12 @@ async fn an_operators_reload_that_takes_a_tenant_operators_token_is_refused() {
 }
 
 /// An operator of the default tenant (`tenant = "default"`) administers the default tenant's
-/// own routes, the agents reload included, but none of the platform's material: not the
-/// default chain's keys (`POST /admin/keys/reload`), not a prune of its records, not a platform
-/// route, and not another tenant. `[admin] token` keeps reaching all of them.
+/// own routes, its chain's keys reload and prune included (D4 and D5 of the tenancy design:
+/// the platform's records are in the platform chain), but no platform route and no other
+/// tenant. `[admin] token` reaches them too; a platform admin reaches the default chain's keys
+/// reload and prune only with an access to the default tenant.
 #[tokio::test]
-async fn a_default_tenant_operator_reaches_the_default_tenant_but_not_the_platforms_material() {
+async fn a_default_tenant_operator_prunes_and_reloads_its_own_chain() {
     let mut f = Fixture::new();
     f.config.admin.operators.push(AdminOperator {
         name: "home".into(),
@@ -1184,25 +1185,26 @@ async fn a_default_tenant_operator_reaches_the_default_tenant_but_not_the_platfo
         body["scope"],
         json!({"platform": false, "tenant": "default"})
     );
-    // Its own routes.
-    for (method, path) in [
+    // Its own routes, the default chain's keys reload and prune among them.
+    let own = [
         ("GET", "/admin/audit"),
         ("GET", "/admin/audit/prune/plan?through=1"),
         ("GET", "/admin/audit/anchors"),
         ("GET", "/admin/policies"),
         ("POST", "/admin/policies/reload"),
         ("POST", "/admin/agents/reload"),
-    ] {
+        ("POST", "/admin/keys/reload"),
+        ("POST", "/admin/audit/prune"),
+    ];
+    for (method, path) in own {
         let (status, body) = send(&app, method, path, Some(&home), Some(json!({}))).await;
         assert_ne!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
         assert_ne!(body["code"], "tenant_unknown", "{method} {path}");
         assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
     }
-    // The platform's material and routes, and another tenant: as if they were not there.
+    // The platform's routes, and another tenant: as if they were not there.
     let (_, unknown) = get(&app, "/t/nobody/admin/whoami", &home).await;
     for (method, path) in [
-        ("POST", "/admin/keys/reload"),
-        ("POST", "/admin/audit/prune"),
         ("POST", "/admin/operators/reload"),
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants/alpha/access"),
@@ -1214,17 +1216,30 @@ async fn a_default_tenant_operator_reaches_the_default_tenant_but_not_the_platfo
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
         assert_eq!(body, unknown, "{method} {path}");
     }
-    // `[admin] token` reaches the platform's material.
+    // `[admin] token` reaches the default chain's keys reload and prune; a platform admin
+    // only once it holds an access to the default tenant.
+    let reached = |status: StatusCode, body: &Value| {
+        status != StatusCode::NOT_FOUND && body["code"] != "tenant_unknown"
+    };
+    let platform = platform_op("admin");
     for (method, path) in [
         ("POST", "/admin/keys/reload"),
         ("POST", "/admin/audit/prune"),
     ] {
         let (status, body) = send(&app, method, path, Some(&legacy()), Some(json!({}))).await;
-        assert_ne!(
-            body["code"], "tenant_unknown",
-            "{method} {path}: {status} {body}"
-        );
-        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert!(reached(status, &body), "{method} {path}: {status} {body}");
+        let (status, body) = send(&app, method, path, Some(&platform), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert_eq!(body, unknown, "{method} {path}");
+    }
+    let (status, body) = access(&app, "default", &platform).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (method, path) in [
+        ("POST", "/admin/keys/reload"),
+        ("POST", "/admin/audit/prune"),
+    ] {
+        let (status, body) = send(&app, method, path, Some(&platform), Some(json!({}))).await;
+        assert!(reached(status, &body), "{method} {path}: {status} {body}");
     }
     // A tenant's operator still reaches its own keys reload under its prefix.
     let (status, body) = post(
