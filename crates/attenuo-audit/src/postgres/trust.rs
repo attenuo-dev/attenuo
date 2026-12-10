@@ -1022,6 +1022,82 @@ pub(super) fn tenant_newest_signed_seq(
     Ok(0)
 }
 
+/// The seq of the first checkpoint or anchor row of the imported section of the tenant chain
+/// `chain` (named with its stored form: below its `v2_from_seq`) whose signature does not
+/// verify under `trust`; `None` when each one does, and for a chain that is not imported. The
+/// anchors count while the chain has no anchor of its own (it still starts at an imported
+/// one); the checkpoints while they are kept (a prune past the imported section deletes them).
+/// The export and the prune of an imported chain fail closed on it: a read that keeps to the
+/// keys it trusts would otherwise leave the source's rows out without saying so.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_imported_unverified(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<u64>, AuditError> {
+    if !chain.meta().is_imported() {
+        return Ok(None);
+    }
+    let t = tenant_of(chain)?;
+    let v2_from = big(chain.meta().v2_from_seq(), "seq")?;
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq < $2 ORDER BY seq"
+        ),
+        &[&t, &v2_from],
+    )?;
+    for row in &rows {
+        let cp = tenant_checkpoint_of(chain, row)?;
+        if !trust.tenant_checkpoint(chain, &cp) {
+            return Ok(Some(cp.seq));
+        }
+    }
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            anchor_columns!(),
+            " FROM tenant_audit_anchors WHERE tenant = $1 AND through_seq < $2 \
+             AND NOT EXISTS (SELECT 1 FROM tenant_audit_anchors n \
+                             WHERE n.tenant = $1 AND n.through_seq >= $2) \
+             ORDER BY through_seq"
+        ),
+        &[&t, &v2_from],
+    )?;
+    for row in &rows {
+        let a = tenant_anchor_of(chain, row)?;
+        if !trust.tenant_anchor(chain, &a.anchor) {
+            return Ok(Some(a.anchor.through_seq));
+        }
+    }
+    Ok(None)
+}
+
+/// [`tenant_imported_unverified`] as a refusal of `what` (an export, a prune).
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] naming the first row that does not verify; a store fault.
+pub(super) fn refuse_imported_unverified(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    what: &str,
+) -> Result<(), AuditError> {
+    match tenant_imported_unverified(tx, trust, chain)? {
+        None => Ok(()),
+        Some(seq) => Err(AuditError::ChainNotServed(format!(
+            "{what} of {} is refused: the signature at seq {seq} of its imported section does \
+             not verify under the keys trusted for the chain (give the chain the source's keys)",
+            chain.describe()
+        ))),
+    }
+}
+
 /// The checkpoints of the tenant chain `chain` with `lo <= seq <= hi` that verify, in order.
 ///
 /// # Errors
@@ -1677,80 +1753,6 @@ pub(super) fn tenant_insert_anchor(
     Ok(())
 }
 
-/// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
-/// or an anchor. An import is refused for a tenant that does.
-///
-/// # Errors
-///
-/// A store fault.
-pub(super) fn tenant_chain_in_use(tx: &mut Tx<'_>, t: &str) -> Result<bool, AuditError> {
-    get(
-        &tx.query_one(
-            "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
-             OR EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
-             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = $1) \
-             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = $1) \
-             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = $1)",
-            &[&t],
-        )?,
-        0,
-    )
-}
-
-/// An imported anchor of the tenant chain `chain`, stored as it was held at its source: its
-/// state and its shipped time kept. The trigger lets only an anchor of the imported section,
-/// written before any row, take this path.
-///
-/// # Errors
-///
-/// A store fault; the trigger's refusal.
-pub(super) fn tenant_import_anchor(
-    tx: &mut Tx<'_>,
-    chain: &ChainRef,
-    s: &StoredAnchor,
-) -> Result<(), AuditError> {
-    let t = tenant_of(chain)?;
-    let a = &s.anchor;
-    let through = big(a.through_seq, "seq")?;
-    let prune = big(a.prune_seq, "seq")?;
-    let previous = a.previous_through_seq.map(|p| big(p, "seq")).transpose()?;
-    tx.execute(
-        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
-         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
-         shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-        &[
-            &t,
-            &through,
-            &a.through_hash,
-            &prune,
-            &a.prune_entry_hash,
-            &previous,
-            &a.archive_sha256,
-            &a.at,
-            &a.kid,
-            &a.signature,
-            &s.state.as_str(),
-            &s.shipped_at,
-        ],
-    )?;
-    Ok(())
-}
-
-/// The number of checkpoints and of anchors the tenant `t` holds: an import reads them back
-/// before it commits.
-///
-/// # Errors
-///
-/// A store fault.
-pub(super) fn tenant_import_counts(tx: &mut Tx<'_>, t: &str) -> Result<(i64, i64), AuditError> {
-    let r = tx.query_one(
-        "SELECT (SELECT count(*) FROM tenant_checkpoints WHERE tenant = $1), \
-                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1)",
-        &[&t],
-    )?;
-    Ok((get(&r, 0)?, get(&r, 1)?))
-}
-
 /// The end of a prune's deletes on the tenant chain `chain` under the anchor through `b`: its
 /// checkpoints below `b` deleted and the anchor marked done (the prune role's, schema 15).
 ///
@@ -2128,6 +2130,28 @@ mod tests {
         (
             "postgres/signer.rs",
             "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+        ),
+        // The import of a tenant's chain (schema 19), as the owner: whether the tenant holds
+        // a chain already, the imported anchors written as they were stored (`done`, in
+        // order: the trigger refuses any other), and the counts read back before the commit.
+        (
+            "postgres/tenant_chain.rs",
+            "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = $1)",
+        ),
+        (
+            "postgres/tenant_chain.rs",
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        ),
+        (
+            "postgres/tenant_chain.rs",
+            "SELECT (SELECT count(*) FROM tenant_checkpoints WHERE tenant = $1), \
+                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1)",
         ),
     ];
 

@@ -783,8 +783,10 @@ CREATE TRIGGER tenant_names_no_truncate BEFORE TRUNCATE ON tenant_names
 /// `chain_meta` gets `base_seq` (bigint, not null, default 0: catalogue only, every row a
 /// chain started here) and looser checks: a chain started here is version 2 from seq 1 with no
 /// base, as before; an imported chain is version 1, its first row `base_seq + 1`, its first
-/// record of its own tenant `v2_from_seq`, past `base_seq`. The checks are added as
-/// constraints, which read every row once and write none.
+/// record of its own tenant `v2_from_seq`, past `base_seq + 1` (at least one imported row) and
+/// at most one past [`IMPORTED_HEAD_MAX`](crate::chain::IMPORTED_HEAD_MAX); the platform
+/// chain is never imported. The checks are added as constraints, which read every row once
+/// and write none.
 ///
 /// The functions of the tenants' chains that name the chain's form are made again:
 ///
@@ -796,7 +798,8 @@ CREATE TRIGGER tenant_names_no_truncate BEFORE TRUNCATE ON tenant_names
 ///   version 1, which needs the owner too. `tenant_genesis` stays as version 14 made it: an
 ///   immutable function of the name, which reads no table.
 /// - `tenant_audit_chain_check`: a row at or past `v2_from_seq` names its tenant; a row below
-///   it names none, and needs the owner.
+///   it names none, and needs the owner. The row at `v2_from_seq` of a version 1 chain needs a
+///   checkpoint of the imported head, as SQLite's guard does.
 /// - `tenant_checkpoint_insert_guard`: at `base_seq` of a version 1 chain a checkpoint names
 ///   the genesis or the boundary anchor's hash; one below `v2_from_seq` of a version 1 chain
 ///   needs the owner.
@@ -819,7 +822,10 @@ ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_v2_from_seq_check CHECK (v2_fro
 ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_base_seq_check CHECK (base_seq >= 0);
 ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_form_check
     CHECK ((genesis_version = 2 AND v2_from_seq = 1 AND base_seq = 0)
-           OR (genesis_version = 1 AND v2_from_seq > base_seq));
+           OR (genesis_version = 1 AND v2_from_seq > base_seq + 1
+               AND v2_from_seq <= 281474976710657));
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_platform_native_check
+    CHECK (genesis_version = 2 OR tenant <> 'platform');
 CREATE FUNCTION chain_meta_insert_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 BEGIN
@@ -885,6 +891,7 @@ DECLARE
     before TEXT;
     leader BIGINT;
     v2_from BIGINT;
+    form_version INTEGER;
 BEGIN
     IF NEW.prev_hash !~ '^[0-9a-f]{64}$' OR NEW.entry_hash !~ '^[0-9a-f]{64}$' THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % has a malformed hash',
@@ -919,7 +926,8 @@ BEGIN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another record id',
             NEW.tenant, NEW.seq;
     END IF;
-    SELECT c.v2_from_seq INTO v2_from FROM {schema}.chain_meta c WHERE c.tenant = NEW.tenant;
+    SELECT c.v2_from_seq, c.genesis_version INTO v2_from, form_version FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
     IF v2_from IS NULL THEN
         RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % needs its chain_meta row',
             NEW.tenant, NEW.seq;
@@ -928,6 +936,12 @@ BEGIN
         IF NEW.tenant IS DISTINCT FROM (NEW.record_json::json ->> 'tenant') THEN
             RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another tenant in '
                 'its record', NEW.tenant, NEW.seq;
+        END IF;
+        IF form_version = 1 AND NEW.seq = v2_from
+           AND NOT EXISTS (SELECT 1 FROM {schema}.tenant_checkpoints k
+                           WHERE k.tenant = NEW.tenant AND k.seq = v2_from - 1) THEN
+            RAISE EXCEPTION 'attenuo: the first row of tenant % after its imported section needs the checkpoint of its head',
+                NEW.tenant;
         END IF;
     ELSE
         IF (NEW.record_json::json -> 'tenant') IS NOT NULL THEN

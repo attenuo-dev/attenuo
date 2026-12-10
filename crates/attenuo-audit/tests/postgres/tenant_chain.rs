@@ -1509,7 +1509,7 @@ fn an_imported_section_is_written_only_by_the_owner() {
     let both = crate::audit::keys_of(&[&source, &target]);
     let import = sqlite_source(&source);
     let meta = log.chain_import(&a, &import, &both).unwrap();
-    assert_eq!((meta.base_seq, meta.v2_from_seq), (0, 5));
+    assert_eq!((meta.base_seq(), meta.v2_from_seq()), (0, 5));
     assert!(log.chain_verify_signed(&a, &both).unwrap().ok);
     log.chain_append(&a, record(9), PLAIN).unwrap();
     let owner = "attenuo: the chain_meta row of the imported chain";
@@ -1823,4 +1823,83 @@ fn migration_19_loosens_chain_meta_and_rewrites_no_table() {
     );
     drop(log);
     crate::drop_schema(admin, &config);
+}
+
+/// The checks of `chain_meta` keep the imported form in range (schema 19): at least one
+/// imported row, an imported head of at most `IMPORTED_HEAD_MAX`, and never the platform
+/// chain, for the owner as for anyone. A forged imported section, which only the owner can
+/// write here, holds up the tenant's first own record until its head has a checkpoint.
+#[test]
+fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_signed() {
+    let Some(schema) =
+        ready("chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_signed")
+    else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    let log = signed(&schema, &target, 2);
+    let both = crate::audit::keys_of(&[&source, &target]);
+    log.chain_import(&t("chain-a"), &sqlite_source(&source), &both)
+        .unwrap();
+    let meta = |tenant: &str, v2_from: u64, base: u64| {
+        format!(
+            "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+             VALUES ('{tenant}', 1, {v2_from}, {base})"
+        )
+    };
+    let max = attenuo_audit::IMPORTED_HEAD_MAX;
+    for (tenant, v2_from, base) in [
+        ("chain-e", 1, 0),
+        ("chain-e", 5, 4),
+        ("chain-g", max + 2, 0),
+        ("chain-g", 1 << 62, 0),
+        ("platform", 3, 0),
+    ] {
+        refused_with(
+            sql(&schema, &meta(tenant, v2_from, base)),
+            "23514",
+            "chain_meta",
+        );
+    }
+    sql(&schema, &meta("chain-g", max + 1, 0)).unwrap();
+
+    // A forged section of two rows for a tenant with no chain, written as the owner.
+    let zeros = "repeat('0', 64)";
+    sql(
+        &schema,
+        &format!(
+            "{}; INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+             VALUES ('victim', 0, {zeros}, {EPOCH})",
+            meta("victim", 3, 0)
+        ),
+    )
+    .unwrap();
+    for (from, seq, prev) in [(1, 1, zeros.to_string()), (2, 2, hash_of("victim", 1))] {
+        sql(
+            &schema,
+            &format!(
+                "{}; {}",
+                copy_row("chain-a", from, "victim", seq, &prev, true),
+                head_to_top("victim")
+            ),
+        )
+        .unwrap();
+    }
+    let victim = t("victim");
+    let r = log.chain_append(&victim, record(9), PLAIN);
+    assert!(
+        matches!(&r, Err(e) if e.to_string().contains("needs the checkpoint of its head")),
+        "{r:?}"
+    );
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             SELECT 'victim', 2, {}, at, kid, signature FROM tenant_checkpoints \
+             WHERE tenant = 'chain-a' AND seq = 2",
+            hash_of("victim", 2)
+        ),
+    )
+    .unwrap();
+    assert_eq!(log.chain_append(&victim, record(9), PLAIN).unwrap().seq, 3);
 }

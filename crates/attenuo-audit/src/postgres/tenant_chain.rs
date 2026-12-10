@@ -320,7 +320,7 @@ impl ChainTx for PgTenantTx<'_, '_> {
     fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
         let meta = self.stored()?.meta();
         Ok(if meta.is_imported() {
-            meta.v2_from_seq
+            meta.v2_from_seq()
         } else {
             0
         })
@@ -903,6 +903,79 @@ pub(super) fn stored_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<ChainRef, 
     }
 }
 
+/// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
+/// or an anchor. An import is refused for a tenant that does.
+///
+/// # Errors
+///
+/// A store fault.
+fn chain_in_use(tx: &mut Tx<'_>, t: &str) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = $1)",
+            &[&t],
+        )?,
+        0,
+    )
+}
+
+/// An imported anchor of the tenant chain `chain`, stored as it was held at its source: its
+/// state and its shipped time kept. The trigger lets only an anchor of the imported section,
+/// written before any row, take this path.
+///
+/// # Errors
+///
+/// A store fault; the trigger's refusal.
+fn import_anchor(tx: &mut Tx<'_>, chain: &ChainRef, s: &StoredAnchor) -> Result<(), AuditError> {
+    let t = chain
+        .tenant()
+        .map(TenantId::as_str)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant's chain".into()))?;
+    let a = &s.anchor;
+    let through = big(a.through_seq, "seq")?;
+    let prune = big(a.prune_seq, "seq")?;
+    let previous = a.previous_through_seq.map(|p| big(p, "seq")).transpose()?;
+    tx.execute(
+        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+         shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        &[
+            &t,
+            &through,
+            &a.through_hash,
+            &prune,
+            &a.prune_entry_hash,
+            &previous,
+            &a.archive_sha256,
+            &a.at,
+            &a.kid,
+            &a.signature,
+            &s.state.as_str(),
+            &s.shipped_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The number of checkpoints and of anchors the tenant `t` holds: an import reads them back
+/// before it commits.
+///
+/// # Errors
+///
+/// A store fault.
+fn import_counts(tx: &mut Tx<'_>, t: &str) -> Result<(i64, i64), AuditError> {
+    let r = tx.query_one(
+        "SELECT (SELECT count(*) FROM tenant_checkpoints WHERE tenant = $1), \
+                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1)",
+        &[&t],
+    )?;
+    Ok((get(&r, 0)?, get(&r, 1)?))
+}
+
 /// Write `import` as the imported chain `chain` (named with the form [`check_import`] gave it)
 /// in `tx`, a fenced write transaction of its tenant, and read it back: the `chain_meta` row,
 /// the anchors oldest first (as the source stored them), the head at `base_seq` (the genesis,
@@ -933,23 +1006,23 @@ pub(super) fn import_in(
     let epoch = tx.epoch.ok_or_else(|| {
         AuditError::Storage("an imported chain written in a transaction without the fence".into())
     })?;
-    let used = trust::tenant_chain_in_use(tx, t)?;
+    let used = chain_in_use(tx, t)?;
     if used {
         return Err(crate::chains::import_refused(
             tenant,
             "the tenant holds a chain already",
         ));
     }
-    let version = i32::try_from(meta.genesis_version).unwrap_or(i32::MAX);
-    let base = big(meta.base_seq, "seq")?;
-    let v2_from = big(meta.v2_from_seq, "seq")?;
+    let version = i32::try_from(meta.genesis_version()).unwrap_or(i32::MAX);
+    let base = big(meta.base_seq(), "seq")?;
+    let v2_from = big(meta.v2_from_seq(), "seq")?;
     tx.execute(
         "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
          VALUES ($1, $2, $3, $4)",
         &[&t, &version, &v2_from, &base],
     )?;
     for s in &import.anchors {
-        trust::tenant_import_anchor(tx, chain, s)?;
+        import_anchor(tx, chain, s)?;
     }
     let start = match import.anchors.last() {
         Some(s) => s.anchor.through_hash.clone(),
@@ -984,7 +1057,7 @@ pub(super) fn import_in(
                 (SELECT entry_hash FROM tenant_audit_heads WHERE tenant = $1)",
         &[&t],
     )?;
-    let (checkpoints, anchors) = trust::tenant_import_counts(tx, t)?;
+    let (checkpoints, anchors) = import_counts(tx, t)?;
     let counts = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let head = import.entries.last().map(|e| (e.seq, e.entry_hash.clone()));
     let stored_head = (seq_of(get::<i64>(&r, 1)?)?, get::<String>(&r, 2)?);

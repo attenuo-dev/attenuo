@@ -942,7 +942,8 @@ macro_rules! undo_imported_chains {
     () => {
         "DROP TRIGGER tenant_audit_chain; DROP TRIGGER tenant_checkpoints_insert; \
          DROP TRIGGER tenant_audit_anchors_insert; DROP TRIGGER chain_meta_no_change; \
-         DROP TRIGGER chain_meta_no_delete; DROP TRIGGER chain_meta_once;
+         DROP TRIGGER chain_meta_no_delete; DROP TRIGGER chain_meta_once; \
+         DROP TRIGGER tenant_checkpoints_once;
          CREATE TABLE chain_meta_v18 (
              tenant          TEXT    NOT NULL PRIMARY KEY
                              CHECK (length(tenant) BETWEEN 1 AND 40 AND tenant <> 'default'
@@ -995,6 +996,11 @@ macro_rules! undo_imported_chains {
                      THEN (SELECT m.genesis_hash FROM chain_meta m WHERE m.tenant = NEW.tenant)
                      ELSE (SELECT a.entry_hash FROM tenant_audit a
                            WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq) END);
+         END;
+         CREATE TRIGGER tenant_checkpoints_once BEFORE INSERT ON tenant_checkpoints
+         WHEN EXISTS (SELECT 1 FROM tenant_checkpoints c WHERE c.tenant = NEW.tenant AND c.seq = NEW.seq)
+         BEGIN
+             SELECT RAISE(IGNORE);
          END;
          CREATE TRIGGER tenant_audit_anchors_insert BEFORE INSERT ON tenant_audit_anchors BEGIN
              SELECT RAISE(ABORT, 'attenuo: an anchor is stored as deleting and not shipped')

@@ -19,7 +19,7 @@ use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
 use crate::audit_store::{AuditExportCursors, AuditRetention};
-use crate::chain::{ChainMeta, ChainRef};
+use crate::chain::{ChainMeta, ChainRef, IMPORTED_HEAD_MAX};
 use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -482,22 +482,27 @@ pub(crate) fn import_refused(tenant: &TenantId, why: impl std::fmt::Display) -> 
 
 /// Check `import` as the chain of `tenant` and verify it under `keys`, before anything is
 /// written ([`AuditChainsIn::chain_import`]); the form it will have, and the chain named with
-/// it. Refused:
+/// it. The import is taken only when a key of `keys` authenticates all of it: its head carries
+/// a version 1 checkpoint whose signature verifies under `keys`, so no entry is outside what
+/// the source signed. Refused:
 ///
 /// - the default tenant, and an import with no entry (a source with no record has nothing to
 ///   import: the tenant starts its own chain);
-/// - an anchor that is not a version 1 anchor (`tenant` set), not `done`, out of order, not
-///   linked to the one before it (`previous_through_seq`), or whose prune record is not past
-///   its boundary;
+/// - an empty `keys`: nothing could authenticate the import;
+/// - an anchor that is not a version 1 anchor (`tenant` set), not `done`, through seq 0, out
+///   of order, not linked to the one before it (`previous_through_seq`), or whose prune
+///   record is not past its boundary;
 /// - entries that do not run from one past the newest anchor (seq 1 without one) to the head
-///   without a gap;
-/// - a record that names a tenant, or is of a record format past the first: the imported
-///   section is a single-tenant store's chain, written before any of these;
+///   without a gap, and a head past [`IMPORTED_HEAD_MAX`];
+/// - a record of a record format past the first, or that names a tenant: the imported section
+///   is a single-tenant store's chain, written before any of these; two records with one id;
 /// - a checkpoint that is version 2, below the newest anchor's `through_seq`, past the head,
 ///   or at a seq another checkpoint has;
 /// - anything [`verify_with_checkpoints_in`] or, with anchors, the verify of a pruned chain
 ///   reports: a break, a checkpoint or anchor that does not verify under `keys`, the newest
-///   anchor without its checkpoint at its boundary or its prune record.
+///   anchor without its checkpoint at its boundary or its prune record;
+/// - a head with no checkpoint that verifies under `keys` (no checkpoint at all, or entries
+///   past the last one).
 ///
 /// # Errors
 ///
@@ -512,6 +517,9 @@ pub(crate) fn check_import(
     let Some(last) = import.entries.last() else {
         return refuse("it holds no entry".into());
     };
+    if keys.is_empty() {
+        return refuse("no key is given to verify it under".into());
+    }
     let mut previous: Option<u64> = None;
     for s in &import.anchors {
         let a = &s.anchor;
@@ -526,6 +534,9 @@ pub(crate) fn check_import(
                 "the anchor through seq {} is still deleting its rows",
                 a.through_seq
             ));
+        }
+        if a.through_seq == 0 {
+            return refuse("an anchor is through seq 0, which prunes nothing".into());
         }
         if previous.is_some_and(|p| a.through_seq <= p) || a.previous_through_seq != previous {
             return refuse(format!(
@@ -543,6 +554,11 @@ pub(crate) fn check_import(
     }
     let base_seq = previous.unwrap_or(0);
     let head = last.seq;
+    if head > IMPORTED_HEAD_MAX {
+        return refuse(format!(
+            "its head at seq {head} is past seq {IMPORTED_HEAD_MAX}, the highest imported head"
+        ));
+    }
     let contiguous = import.entries.iter().enumerate().all(|(i, e)| {
         u64::try_from(i)
             .ok()
@@ -555,9 +571,6 @@ pub(crate) fn check_import(
             base_seq + 1
         ));
     }
-    if let Some(e) = import.entries.iter().find(|e| e.record.tenant.is_some()) {
-        return refuse(format!("the record at seq {} names a tenant", e.seq));
-    }
     if let Some(e) = import
         .entries
         .iter()
@@ -565,6 +578,16 @@ pub(crate) fn check_import(
     {
         return refuse(format!(
             "the record at seq {} is of a record format past the first",
+            e.seq
+        ));
+    }
+    if let Some(e) = import.entries.iter().find(|e| e.record.tenant.is_some()) {
+        return refuse(format!("the record at seq {} names a tenant", e.seq));
+    }
+    let mut ids = BTreeSet::new();
+    if let Some(e) = import.entries.iter().find(|e| !ids.insert(e.record.id)) {
+        return refuse(format!(
+            "the record at seq {} has the id of an earlier record",
             e.seq
         ));
     }
@@ -576,17 +599,27 @@ pub(crate) fn check_import(
                 cp.seq
             ));
         }
-        if cp.seq < base_seq || cp.seq > head || !seqs.insert(cp.seq) {
+        if cp.seq < base_seq {
             return refuse(format!(
-                "the checkpoint at seq {} is outside seq {base_seq} to {head}, or repeated",
+                "the checkpoint at seq {} is below the newest anchor, at seq {base_seq}",
+                cp.seq
+            ));
+        }
+        if cp.seq > head {
+            return refuse(format!(
+                "the checkpoint at seq {} is past the head, at seq {head}",
+                cp.seq
+            ));
+        }
+        if !seqs.insert(cp.seq) {
+            return refuse(format!(
+                "the checkpoint at seq {} is in the import twice",
                 cp.seq
             ));
         }
     }
-    let v2_from_seq = head
-        .checked_add(1)
-        .ok_or_else(|| import_refused(tenant, "its head is the last seq there is"))?;
-    let meta = ChainMeta::imported(base_seq, v2_from_seq).map_err(|e| import_refused(tenant, e))?;
+    // The head is at most IMPORTED_HEAD_MAX, so one past it is a seq.
+    let meta = ChainMeta::imported(base_seq, head + 1).map_err(|e| import_refused(tenant, e))?;
     let chain = ChainRef::with_meta(tenant, meta).map_err(|e| import_refused(tenant, e))?;
     let entries = |after: Option<u64>| {
         import
@@ -618,6 +651,13 @@ pub(crate) fn check_import(
             "it does not verify under the keys given: {report:?}"
         ));
     }
+    if report.last_signed_seq != Some(head) || report.unsigned_tail != 0 {
+        return refuse(format!(
+            "its head at seq {head} has no checkpoint that verifies under the keys given (the \
+             last one that does is at {:?}, with {} entries after it)",
+            report.last_signed_seq, report.unsigned_tail
+        ));
+    }
     Ok((meta, chain))
 }
 
@@ -628,7 +668,7 @@ pub(crate) fn check_import(
 /// the signer's targets reach into the imported section.
 pub(crate) fn signed_floor(meta: ChainMeta) -> u64 {
     if meta.is_imported() {
-        meta.v2_from_seq - 1
+        meta.v2_from_seq() - 1
     } else {
         0
     }
@@ -643,7 +683,7 @@ pub(crate) fn signed_floor(meta: ChainMeta) -> u64 {
 /// [`AuditError::ChainNotServed`].
 pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), AuditError> {
     match chain.tenant() {
-        Some(tenant) if chain.meta().is_imported() && head < chain.meta().v2_from_seq => Err(
+        Some(tenant) if chain.meta().is_imported() && head < chain.meta().v2_from_seq() => Err(
             not_served(tenant, "a checkpoint of the head of an imported section"),
         ),
         _ => Ok(()),
@@ -660,7 +700,7 @@ pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), Au
 /// [`AuditError::ChainNotServed`].
 pub(crate) fn refuse_imported_boundary(chain: &ChainRef, through: u64) -> Result<(), AuditError> {
     match chain.tenant() {
-        Some(tenant) if chain.meta().is_imported() && through < chain.meta().v2_from_seq => {
+        Some(tenant) if chain.meta().is_imported() && through < chain.meta().v2_from_seq() => {
             Err(not_served(tenant, "a prune through the imported section"))
         }
         _ => Ok(()),

@@ -68,6 +68,7 @@ pub use audit_store::{
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use chain::{
     genesis_v2, ChainMeta, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2, IMPORTED_GENESIS_VERSION,
+    IMPORTED_HEAD_MAX,
 };
 pub use chain_share::{
     is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,

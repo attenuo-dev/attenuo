@@ -1,6 +1,7 @@
 //! The chains of the tenants other than the default on SQLite (ADR-0039 section 6; plan PR 5,
-//! part 5a): schema 14's tables and guards, the chain engine's transaction over them, and
-//! [`AuditChainsIn`] for [`SqliteAudit`].
+//! part 5a): the tables of schema 14 and their guards as schemas 15, 18 and 19 left them
+//! (prunes, the record format gate, imported chains), the chain engine's transaction over
+//! them, and [`AuditChainsIn`] for [`SqliteAudit`].
 //!
 //! **Two fixed table sets.** The default chain is `audit`, `checkpoints` and `audit_anchors`,
 //! read and written as before (`log.rs`). Every other tenant's chain is the rows of its tenant
@@ -18,11 +19,13 @@
 //! automatic checkpoints yet, so at the bound its appends are refused until a checkpoint of its
 //! head is asked for), and any append while the single-writer latch is on (part 5b).
 //!
-//! **The guards** ([`TENANT_CHAIN_SCHEMA`]) are what SQLite can hold of the Postgres triggers:
-//! a row of a tenant's chain is the next seq of that tenant, links to the row before it (or to
-//! the genesis `chain_meta` names at seq 1) and names the tenant in its record; a checkpoint
-//! names a row of its tenant, or the genesis at seq 0 of an empty chain; nothing is updated or
-//! deleted, and no anchor is written. SQLite cannot hash, so the entry hash itself is the
+//! **The guards** ([`TENANT_CHAIN_SCHEMA`], made again for both forms of a chain by
+//! [`IMPORTED_CHAIN_SCHEMA`]) are what SQLite can hold of the Postgres triggers: a row of a
+//! tenant's chain is the next seq of that tenant, links to the row before it (or, as its
+//! first row, to the genesis `chain_meta` names or to the boundary of the imported anchor at
+//! `base_seq`) and names the tenant in its record (no tenant in an imported section); a
+//! checkpoint names a row of its tenant, or the genesis at seq 0 of an empty chain; nothing is
+//! updated or deleted, and an anchor is a prune's or an imported one. SQLite cannot hash, so the entry hash itself is the
 //! verify's to check, and `chain_meta` stores the genesis hash the store computed. As on the
 //! default chain, these stop a bug in this crate, not someone who can write the file: such a
 //! person can drop the triggers. A verify against the signed checkpoints is what catches that.
@@ -262,6 +265,15 @@ CREATE INDEX tenant_audit_chain_id_idx ON tenant_audit (tenant, chain_id, seq);
 ///   `done`, past the newest anchor and naming it as the previous one, with its prune record
 ///   past its boundary, and only while the chain has no row yet.
 ///
+/// The row checks hold an imported chain to at least one imported row and an imported head of
+/// at most [`IMPORTED_HEAD_MAX`](crate::chain::IMPORTED_HEAD_MAX), and keep the platform chain
+/// to the native form. The tenant's first row of its own needs a checkpoint of the imported
+/// head (SQLite cannot check its signature: a verify does).
+///
+/// A checkpoint at a seq that has one already is ignored when it names the same hash, and
+/// otherwise checked, and refused, as any other: the two triggers of `tenant_checkpoints` each
+/// say whether they run, so the outcome does not depend on the order SQLite fires them in.
+///
 /// SQLite has no roles: what keeps an imported section to the import is that it is written
 /// before any row of the chain's own tenant, and that `chain_meta` is written once. The table
 /// is `WITHOUT ROWID`, as before, so the insert guards cover every `REPLACE`.
@@ -272,6 +284,7 @@ DROP TRIGGER tenant_audit_anchors_insert;
 DROP TRIGGER chain_meta_no_change;
 DROP TRIGGER chain_meta_no_delete;
 DROP TRIGGER chain_meta_once;
+DROP TRIGGER tenant_checkpoints_once;
 
 CREATE TABLE chain_meta_v19 (
     tenant          TEXT    NOT NULL PRIMARY KEY
@@ -283,9 +296,11 @@ CREATE TABLE chain_meta_v19 (
     base_seq        INTEGER NOT NULL DEFAULT 0
                     CHECK (typeof(base_seq) = 'integer' AND base_seq >= 0),
     CHECK ((genesis_version = 2 AND v2_from_seq = 1 AND base_seq = 0)
-           OR (genesis_version = 1 AND v2_from_seq > base_seq)),
+           OR (genesis_version = 1 AND v2_from_seq > base_seq + 1
+               AND v2_from_seq <= 281474976710657)),
     CHECK (genesis_version = 2
-           OR genesis_hash = hex(zeroblob(32)))
+           OR genesis_hash = hex(zeroblob(32))),
+    CHECK (genesis_version = 2 OR tenant <> 'platform')
 ) WITHOUT ROWID;
 INSERT INTO chain_meta_v19 (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq)
     SELECT tenant, genesis_version, v2_from_seq, genesis_hash, 0 FROM chain_meta;
@@ -334,9 +349,26 @@ CREATE TRIGGER tenant_audit_chain BEFORE INSERT ON tenant_audit BEGIN
     SELECT RAISE(ABORT, 'attenuo: a row of an imported section names a tenant in its record')
         WHERE NEW.seq < (SELECT m.v2_from_seq FROM chain_meta m WHERE m.tenant = NEW.tenant)
           AND json_type(NEW.record_json, '$.tenant') IS NOT NULL;
+    SELECT RAISE(ABORT, 'attenuo: the first row of the tenant after an imported section needs the checkpoint of its head')
+        WHERE EXISTS (SELECT 1 FROM chain_meta m
+                      WHERE m.tenant = NEW.tenant AND m.genesis_version = 1
+                        AND NEW.seq = m.v2_from_seq
+                        AND NOT EXISTS (SELECT 1 FROM tenant_checkpoints c
+                                        WHERE c.tenant = NEW.tenant
+                                          AND c.seq = m.v2_from_seq - 1));
 END;
 
-CREATE TRIGGER tenant_checkpoints_insert BEFORE INSERT ON tenant_checkpoints BEGIN
+CREATE TRIGGER tenant_checkpoints_once BEFORE INSERT ON tenant_checkpoints
+WHEN EXISTS (SELECT 1 FROM tenant_checkpoints c
+             WHERE c.tenant = NEW.tenant AND c.seq = NEW.seq AND c.head_hash IS NEW.head_hash)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+
+CREATE TRIGGER tenant_checkpoints_insert BEFORE INSERT ON tenant_checkpoints
+WHEN NOT EXISTS (SELECT 1 FROM tenant_checkpoints c
+                 WHERE c.tenant = NEW.tenant AND c.seq = NEW.seq AND c.head_hash IS NEW.head_hash)
+BEGIN
     SELECT RAISE(ABORT, 'attenuo: a tenant checkpoint names another hash than the row there')
         WHERE NEW.head_hash IS NOT (SELECT CASE
             WHEN NEW.seq = 0 AND m.base_seq = 0
@@ -551,17 +583,17 @@ impl ChainTx for TenantTx<'_> {
         match link {
             None => {
                 let meta = self.stored()?.meta();
-                if meta.base_seq == 0 {
+                if meta.base_seq() == 0 {
                     return Ok((0, self.stored()?.genesis_hash()));
                 }
                 let boundary =
                     super::tenant_retention::tenant_newest_anchor(self.conn, self.tenant)?
-                        .filter(|a| a.anchor.through_seq == meta.base_seq)
+                        .filter(|a| a.anchor.through_seq == meta.base_seq())
                         .ok_or_else(|| AuditError::Corrupt {
-                            seq: meta.base_seq,
+                            seq: meta.base_seq(),
                             detail: "an imported chain has no anchor at its base_seq".into(),
                         })?;
-                Ok((meta.base_seq, boundary.anchor.through_hash))
+                Ok((meta.base_seq(), boundary.anchor.through_hash))
             }
             Some((seq, hash)) => match u64::try_from(seq) {
                 Ok(seq) => Ok((seq, hash)),
@@ -588,7 +620,7 @@ impl ChainTx for TenantTx<'_> {
     fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
         let meta = self.stored()?.meta();
         Ok(if meta.is_imported() {
-            meta.v2_from_seq
+            meta.v2_from_seq()
         } else {
             0
         })
@@ -1728,10 +1760,10 @@ pub(crate) fn import_in(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             t,
-            meta.genesis_version,
-            seq_to_i64(meta.v2_from_seq)?,
+            meta.genesis_version(),
+            seq_to_i64(meta.v2_from_seq())?,
             GENESIS_HASH,
-            seq_to_i64(meta.base_seq)?
+            seq_to_i64(meta.base_seq())?
         ],
     )?;
     for s in &import.anchors {
