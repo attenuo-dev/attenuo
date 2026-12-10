@@ -1773,8 +1773,10 @@ pub(crate) fn install_chain_key(
 }
 
 /// Put each tenant's keys in force on its audit chain (plan PR 7): a tenant of `next` with
-/// keys has its chain signed by its own signing key and trusting exactly its own keys (its
-/// JWKS: the signing key and its retired ones, with no ceiling); a tenant with no keys, and a
+/// keys has its chain signed by its own signing key and trusting its own keys (its JWKS: the
+/// signing key and its retired ones, with no ceiling) and, on Postgres, a key it dropped that
+/// signed its rows, up to a ceiling stored for its chain (schema 20, which the store adds as
+/// the trust is put in force); a tenant with no keys, and a
 /// tenant of `previous` that `next` no longer holds, has its chain signed by nothing and
 /// trusting nothing (fail closed). The default tenant's chain is the store's, never touched
 /// here.
@@ -1812,7 +1814,12 @@ pub(crate) fn install_chain_keys_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
 /// [`install_chain_keys_on`] for the one tenant `name`: `keys` its entry, `None` for a tenant
 /// gone (its chain then has no key). `false` when the store refused a key because another
 /// chain holds it (nothing of this tenant's chain changed but, when it was the trust, its
-/// signer); `true` otherwise, other failures logged.
+/// signer, which is then set to none, so a key another chain holds under a ceiling is no
+/// chain's signer while the tenant waits for its retry); `true` otherwise, other failures
+/// logged. A store fault is not retried here: the
+/// store leaves the chain failed closed (on Postgres, trusting its signer's key alone, or with
+/// no signer and no key when the fault came while the signer was set) until its keys are
+/// given again, by a keys reload, a takeover or a start.
 pub(crate) fn install_chain_key_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
     audit: &A,
     name: &str,
@@ -1836,7 +1843,27 @@ pub(crate) fn install_chain_key_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
     let set = audit
         .chain_set_signer(&tenant, signer)
         .map(drop)
-        .and_then(|()| audit.chain_apply_trust(&tenant, trust));
+        .and_then(|()| match audit.chain_apply_trust(&tenant, trust) {
+            // The trust refused, for a key of another chain or for a source's key promoted
+            // (`ChainNotServed`): the chain signs with nothing until it is given its keys again
+            // (the loop retries the first), so its new signer's key, which another chain may
+            // hold under a ceiling, counts as no chain's signer meanwhile. A store fault is not
+            // one of these: the store has then left the chain its signer's key alone.
+            Err(
+                e @ (attenuo_audit::AuditError::KeyOfAnotherChain(_)
+                | attenuo_audit::AuditError::ChainNotServed(_)),
+            ) => {
+                if let Err(unset) = audit.chain_set_signer(&tenant, None) {
+                    tracing::error!(
+                        tenant = %name,
+                        error = %unset,
+                        "the tenant's chain signer was not unset"
+                    );
+                }
+                Err(e)
+            }
+            other => other,
+        });
     match set {
         Ok(()) => true,
         Err(attenuo_audit::AuditError::KeyOfAnotherChain(_)) => false,

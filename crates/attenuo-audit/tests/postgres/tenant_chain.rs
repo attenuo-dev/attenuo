@@ -13,18 +13,18 @@ use crate::audit::{issuer, keys, log, now, refused_with, roles_ready, signed, sq
 use crate::common::record;
 use crate::{base, sqlstate, Schema};
 
-const PLAIN: ChainOptions = ChainOptions {
+pub(crate) const PLAIN: ChainOptions = ChainOptions {
     slack: false,
     synced: false,
 };
 
-fn t(name: &str) -> TenantId {
+pub(crate) fn t(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
 }
 
 /// A fresh schema whose runtime role has its grants, or `None` after saying why `test` is
 /// skipped.
-fn ready(test: &str) -> Option<Schema> {
+pub(crate) fn ready(test: &str) -> Option<Schema> {
     let config = base(test)?;
     if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
         eprintln!(
@@ -1458,7 +1458,7 @@ fn a_flood_of_one_tenants_units_leaves_the_pool_to_another() {
 
 /// What a single-tenant SQLite log signed by `issuer` every two entries retains after four
 /// entries, never pruned: an import of seqs 1 to 4 and their checkpoints.
-fn sqlite_source(issuer: &attenuo_token::Issuer) -> attenuo_audit::ChainImport {
+pub(crate) fn sqlite_source(issuer: &attenuo_token::Issuer) -> attenuo_audit::ChainImport {
     let source = attenuo_audit::SqliteAudit::open_in_memory()
         .unwrap()
         .with_checkpointing(issuer.detached_signer(), 2);
@@ -1779,7 +1779,10 @@ fn migration_19_from(base: &attenuo_audit::PostgresConfig, from: u32) {
     let counts_before: Vec<i64> = tables.iter().map(|t| rows(t)).collect();
     assert_eq!(counts_before[1], 3);
     let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
-    assert_eq!((done.version, done.migrated_from), (19, Some(from)));
+    assert_eq!(
+        (done.version, done.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(from))
+    );
     assert_eq!(filenodes(), before, "a migration rewrote a table");
     assert_eq!(
         tables.iter().map(|t| rows(t)).collect::<Vec<_>>(),
@@ -1807,7 +1810,8 @@ fn migration_19_from(base: &attenuo_audit::PostgresConfig, from: u32) {
         )),
         1
     );
-    // The store opens at version 19 with its expected triggers and guards; the chain goes on.
+    // The store opens at the current version with its expected triggers and guards; the chain
+    // goes on.
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
     let log = attenuo_audit::PostgresAudit::open(&config, &fence).unwrap();
     let aa = t("aa");

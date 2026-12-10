@@ -112,6 +112,34 @@ impl Trust {
             .clear();
     }
 
+    /// Stop trusting `kid` in any way the trust holds it: for every row, under a ceiling, or
+    /// as a source store's key; `true` when it held it. Every signature remembered as checked
+    /// is forgotten, so a row `kid` signed is checked again, and no longer verifies.
+    pub(super) fn drop_key(&self, kid: &str) -> bool {
+        {
+            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = t.keys.remove(kid).is_some() | t.source.remove(kid).is_some();
+            t.ceilings.remove(kid);
+            t.stored.remove(kid);
+            if t.ceilings.is_empty() {
+                t.ceilings_of = None;
+            }
+            if !held {
+                return false;
+            }
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        true
+    }
+
     /// What is trusted now.
     pub(super) fn state(&self) -> CheckpointTrust {
         let mut t = self
@@ -153,8 +181,13 @@ impl Trust {
                         }
                         // A ceiling stored in the database, signed by a key the file lists:
                         // trusted up to it, and never higher than this handle had it.
+                        // A tenant's or the platform's chain (`ceilings_of` set) takes the
+                        // ceiling the stored rows give now, as a node that starts reads it:
+                        // the rows only ever add a lower one, and a row whose signer the keys
+                        // dropped no longer counts, on a running node as after a restart.
                         Some(&ceiling) if plan.stored.contains(&kid) => {
                             let ceiling = match (t.keys.get(&kid), t.ceilings.get(&kid)) {
+                                _ if plan.ceilings_of.is_some() => ceiling,
                                 (Some(k), Some(&c)) if *k == key => c.min(ceiling),
                                 _ => ceiling,
                             };
@@ -180,6 +213,12 @@ impl Trust {
                 if let Some((kid, key)) = own {
                     next.ceilings.remove(&kid);
                     next.keys.insert(kid, key);
+                }
+                // The ceilings above are of the plan's chain. With none, the trust names no
+                // chain, as a trust with no ceiling does wherever it was made, so a trust read
+                // and put back is the same.
+                if !next.ceilings.is_empty() {
+                    next.ceilings_of = plan.ceilings_of;
                 }
                 next
             };
@@ -210,14 +249,24 @@ impl Trust {
                 .is_source_only(kid)
     }
 
-    /// Whether `kid` may vouch for a row of a tenant's chain whose payload names `tenant`
-    /// ([`CheckpointTrust::vouches_in_tenant_chain`]): a source store's key for the imported
-    /// section only, any other key only with no ceiling.
-    fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>) -> bool {
+    /// Whether `kid` may vouch for a row at `seq` of a tenant's chain whose payload names
+    /// `tenant` ([`CheckpointTrust::vouches_in_tenant_chain`]): a source store's key for the
+    /// imported section only, any other key with no ceiling, or under a ceiling of that very
+    /// chain at or below it.
+    fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>, seq: u64) -> bool {
         self.keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .vouches_in_tenant_chain(kid, tenant)
+            .vouches_in_tenant_chain(kid, tenant, seq)
+    }
+
+    /// Whether `kid` is trusted under a ceiling.
+    fn capped(&self, kid: &str) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ceilings
+            .contains_key(kid)
     }
 
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
@@ -243,23 +292,24 @@ impl Trust {
     }
 
     /// Whether `cp` is a checkpoint of the tenant chain `chain` (a version 2 checkpoint naming
-    /// its tenant) with a valid signature by a trusted key that has no ceiling. A key's ceiling
-    /// is a seq of the default chain and says nothing of a tenant's seqs, so a key the keys
-    /// file dropped counts for no tenant checkpoint at all (fail closed until ceilings are kept
-    /// per chain).
+    /// its tenant, or a version 1 one of its imported section) with a valid signature by a key
+    /// that may vouch for it ([`CheckpointTrust::vouches_in_tenant_chain`]): a key the chain's
+    /// keys dropped counts only under a stored ceiling of that chain (schema 20), and only for
+    /// a checkpoint at or below it; a ceiling of the default chain counts for none.
     pub(super) fn tenant_checkpoint(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
-            && self.vouches_in_tenant_chain(&cp.kid, cp.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&cp.kid, cp.tenant.as_deref(), cp.seq)
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
     /// Whether `cp`, the checkpoint row of the tenant chain `chain` at the seq of the rollback
     /// check's reference, verifies under the rule the check applies to the reference itself
     /// ([`crate::CheckpointKeys::verify_in`]): a version 2 checkpoint of that chain signed by a
-    /// key this handle trusts, whatever its ceiling. A ceiling is a seq of the default chain,
-    /// so [`Trust::tenant_checkpoint`] refuses such a key outright; judging the row so while
-    /// the reference signed by the same key passes would call a healthy chain rolled back.
+    /// key this handle trusts, whatever its ceiling. [`Trust::tenant_checkpoint`] refuses a key
+    /// under a ceiling of another chain, and one above a ceiling of this chain; judging the row
+    /// so while the reference signed by the same key passes would call a healthy chain rolled
+    /// back.
     fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
@@ -275,14 +325,16 @@ impl Trust {
     }
 
     /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
-    /// a trusted key over the payload of that chain (plan PR 8; schema 15). For the default
-    /// chain its seq is at or below the key's ceiling; for a tenant's chain a key with any
-    /// ceiling counts for nothing, as for that chain's checkpoints and anchors (a ceiling is a
-    /// seq of the default chain).
+    /// a trusted key over the payload of that chain (schema 15). A delivery row is signed by
+    /// the node that recorded it, with the store's key, and every read judges it under the
+    /// store's trust, whose ceilings are of the default chain. So for the default chain its
+    /// seq is at or below the key's ceiling; for a tenant's chain a key under a ceiling counts
+    /// for nothing (a ceiling of the default chain says nothing of a tenant's seqs), nor does
+    /// a source store's key.
     pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
         let ceiling_ok = match chain.tenant() {
             None => !self.above_ceiling(&d.kid, d.seq),
-            Some(t) => self.vouches_in_tenant_chain(&d.kid, Some(t.as_str())),
+            Some(t) => !self.capped(&d.kid) && !self.source_only_for(&d.kid, Some(t.as_str())),
         };
         ceiling_ok
             && self.verifies(
@@ -1334,6 +1386,112 @@ pub(super) fn tenant_named_kids(
     Ok(out)
 }
 
+/// Rows naming one key that do not verify, of each table, a retained-row search passes over
+/// before it gives up ([`tenant_signed_at_or_below`]): the runtime role can insert a
+/// checkpoint at any retained seq that has none, naming any key with any signature, so a
+/// search that stopped at its first page could be filled. 16 pages of [`SCAN_MAX`].
+pub(super) const RETAINED_SCAN_MAX: i64 = 16 * SCAN_MAX;
+
+/// Whether `kid`, with the public key `key`, signed a retained version 2 checkpoint of the
+/// tenant chain `chain` at or below `ceiling`, or a version 2 anchor of it whose prune record
+/// is at or below `ceiling`, that verifies under that key alone. A stored ceiling of the chain
+/// is admitted only for such a key (schema 20): a ceiling names a key the chain itself used.
+/// A chain pruned past every row the key signed leaves the ceiling nothing to vouch for, so
+/// the key is not admitted.
+///
+/// The rows naming `kid` are read newest first, a page of [`SCAN_MAX`] at a time, passing
+/// over those that do not verify, up to [`RETAINED_SCAN_MAX`] rows of each table; past that
+/// the answer is `false` (fail closed: the key is not trusted), and it is logged. Each page is
+/// a read of the table's rows of the chain at or below the ceiling filtered by `kid`, which no
+/// index covers.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_at_or_below(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    kid: &str,
+    key: &[u8],
+    ceiling: u64,
+) -> Result<bool, AuditError> {
+    let t = tenant_of(chain)?;
+    let keys = CheckpointTrust::default()
+        .with_key(kid.to_owned(), key.to_vec())
+        .uncapped_keys();
+    let top = i64::try_from(ceiling).unwrap_or(i64::MAX);
+    // Checkpoints, by seq, below `below` on each page after the first.
+    let (mut below, mut read) = (i64::MAX, 0_i64);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 AND kid = $2 AND seq <= $3 \
+                 AND seq < $4 ORDER BY seq DESC LIMIT $5"
+            ),
+            &[&t, &kid, &top, &below, &SCAN_MAX],
+        )?;
+        for row in &rows {
+            let cp = tenant_checkpoint_of(chain, row)?;
+            if cp.tenant.is_some() && keys.verify_in(chain, &cp).is_ok() {
+                return Ok(true);
+            }
+            below = i64::try_from(cp.seq).unwrap_or(i64::MAX);
+        }
+        read += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < SCAN_MAX {
+            break;
+        }
+        if read >= RETAINED_SCAN_MAX {
+            retained_scan_full(t, kid, "checkpoints");
+            break;
+        }
+    }
+    // Anchors, by the seq they prune through, below `below` on each page after the first.
+    let (mut below, mut read) = (i64::MAX, 0_i64);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 AND kid = $2 AND prune_seq <= $3 \
+                 AND through_seq < $4 ORDER BY through_seq DESC LIMIT $5"
+            ),
+            &[&t, &kid, &top, &below, &SCAN_MAX],
+        )?;
+        for row in &rows {
+            let a = tenant_anchor_of(chain, row)?;
+            if a.anchor.tenant.is_some() && keys.verify_anchor_in(chain, &a.anchor).is_ok() {
+                return Ok(true);
+            }
+            below = i64::try_from(a.anchor.through_seq).unwrap_or(i64::MAX);
+        }
+        read += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < SCAN_MAX {
+            break;
+        }
+        if read >= RETAINED_SCAN_MAX {
+            retained_scan_full(t, kid, "anchors");
+            break;
+        }
+    }
+    Ok(false)
+}
+
+/// Log a retained-row search of [`tenant_signed_at_or_below`] that read its most rows of one
+/// table without finding one that verifies.
+fn retained_scan_full(tenant: &str, kid: &str, table: &str) {
+    tracing::warn!(
+        tenant = %tenant,
+        kid = %kid,
+        rows = RETAINED_SCAN_MAX,
+        "the search for a retained row a key signed read its most {table} that name the key \
+         and none verifies: the key is not trusted under its stored ceiling (rows that name \
+         it with a signature it did not make may fill the search)"
+    );
+}
+
 /// The checkpoint and anchor rows of a chain, as stored, for its verify.
 type VerifyRows = (Vec<Unverified<Checkpoint>>, Vec<Unverified<StoredAnchor>>);
 
@@ -1412,13 +1570,14 @@ fn tenant_anchor_of(chain: &ChainRef, row: &Row) -> Result<StoredAnchor, AuditEr
 
 impl Trust {
     /// Whether `a` is an anchor of the tenant chain `chain` (a version 2 anchor naming its
-    /// tenant, signed over that payload) with a valid signature by a trusted key that has no
-    /// ceiling: as [`Trust::tenant_checkpoint`], a key's ceiling is a seq of the default chain.
+    /// tenant, signed over that payload) with a valid signature by a key that may vouch for it,
+    /// as [`Trust::tenant_checkpoint`]: under a ceiling of that chain, its prune record at or
+    /// below the ceiling, as for the default chain's anchors.
     pub(super) fn tenant_anchor(&self, chain: &ChainRef, a: &Anchor) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, a.through_seq, a.tenant.as_deref())
                 .is_none()
-            && self.vouches_in_tenant_chain(&a.kid, a.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&a.kid, a.tenant.as_deref(), a.prune_seq)
             && self.verifies(&a.kid, a.context(), &a.signing_payload(), &a.signature)
     }
 
@@ -2450,6 +2609,43 @@ mod source_key_tests {
             {"kty": "OKP", "crv": "Ed25519", "kid": s.kid(), "x": x}
         ]}))
         .unwrap()
+    }
+
+    /// A key under a ceiling of a tenant's chain vouches for that chain's anchor by its prune
+    /// record: at or below the ceiling it counts, above it not, whatever its boundary. For a
+    /// delivery row, which the store's trust judges, a key under a ceiling counts for nothing
+    /// on a tenant's chain and up to its ceiling on the default chain.
+    #[test]
+    fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_no_tenant_delivery() {
+        let (own, old) = (signer(), signer());
+        let acme = TenantId::parse("acme").unwrap();
+        let chain = ChainRef::of(&acme);
+        let now = time::OffsetDateTime::now_utc();
+        let mut plan =
+            CheckpointTrust::of_keys(&keys_of(&own)).with_key(old.kid(), old.public_key());
+        plan.ceilings.insert(old.kid(), 5);
+        plan.stored.insert(old.kid());
+        plan.ceilings_of = Some(acme.clone());
+        let trust = Trust::default();
+        trust.apply(plan, None);
+        let anchor = |through: u64, prune: u64| {
+            Anchor::sign_in(&old, &chain, through, HASH, prune, HASH, None, None, now).unwrap()
+        };
+        assert!(trust.tenant_anchor(&chain, &anchor(3, 4)));
+        assert!(trust.tenant_anchor(&chain, &anchor(3, 5)));
+        assert!(!trust.tenant_anchor(&chain, &anchor(3, 6)));
+        assert!(!trust.tenant_anchor(&chain, &anchor(5, 9)));
+        // Deliveries: none on a tenant's chain, even below the ceiling.
+        let d = |c: &ChainRef, seq: u64| {
+            Delivery::signed_in(c, DeliveryKind::Checkpoint, seq, HASH, "sink-a", &old).unwrap()
+        };
+        assert!(!trust.delivery(&chain, &d(&chain, 2)));
+        let default = ChainRef::default_chain();
+        assert!(trust.delivery(&default, &d(&default, 5)));
+        assert!(!trust.delivery(&default, &d(&default, 6)));
+        let own_d =
+            Delivery::signed_in(&chain, DeliveryKind::Checkpoint, 9, HASH, "sink-a", &own).unwrap();
+        assert!(trust.delivery(&chain, &own_d));
     }
 
     /// A source store's key vouches for a tenant's imported section only, in every read of a

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use attenuo_audit::{
     AuditLog, AuditSink, CeilingWrite, ClusterStore, Fence, KeyCeiling, LeaderRole,
-    KEY_CEILING_CONTEXT,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 use serde_json::json;
 
@@ -495,6 +495,7 @@ fn a_ceiling_row_is_checked_before_its_signature() {
             )
             .unwrap();
         KeyCeiling {
+            chain: None,
             kid: kid.into(),
             signer_kid: s.kid(),
             public_key: pk,
@@ -520,6 +521,89 @@ fn a_ceiling_row_is_checked_before_its_signature() {
     let mut raised = row(&dropped.kid(), dropped.public_key(), 3);
     raised.ceiling = 30;
     assert!(raised.verify(&listed).is_err());
+}
+
+/// A key ceiling of a chain other than the default (schema 20) signs bytes that name its
+/// chain, under a context of its own: it verifies as a row of that chain only. Moved to
+/// another chain, or to the default chain, it does not verify, and neither does a row of the
+/// default chain given a chain name, whatever the name. A source store's key signs none.
+#[test]
+fn a_chain_ceiling_row_verifies_for_its_own_chain_only() {
+    let chain_key = issuer();
+    let s = chain_key.detached_signer();
+    let dropped = issuer().detached_signer();
+    let v2 = |chain: &str, ceiling: u64| KeyCeiling {
+        chain: Some(chain.into()),
+        kid: dropped.kid(),
+        signer_kid: s.kid(),
+        public_key: dropped.public_key(),
+        ceiling,
+        signature: s
+            .sign(
+                KEY_CEILING_V2_CONTEXT,
+                &KeyCeiling::signing_payload_in(
+                    chain,
+                    &dropped.kid(),
+                    &dropped.public_key(),
+                    ceiling,
+                ),
+            )
+            .unwrap(),
+        recorded_at: None,
+    };
+    let v1 = KeyCeiling {
+        chain: None,
+        kid: dropped.kid(),
+        signer_kid: s.kid(),
+        public_key: dropped.public_key(),
+        ceiling: 3,
+        signature: s
+            .sign(
+                KEY_CEILING_CONTEXT,
+                &KeyCeiling::signing_payload(&dropped.kid(), &dropped.public_key(), 3),
+            )
+            .unwrap(),
+        recorded_at: None,
+    };
+    let listed = keys(&chain_key);
+    let a = v2("chain-a", 3);
+    a.verify_in(Some("chain-a"), &listed).unwrap();
+    // Read for another chain, or for the default chain.
+    assert!(a.verify_in(Some("chain-b"), &listed).is_err());
+    assert!(a.verify_in(None, &listed).is_err());
+    assert!(a.verify(&listed).is_err());
+    // Its signature moved to a row of another chain, or of the default chain.
+    let mut moved = a.clone();
+    moved.chain = Some("chain-b".into());
+    assert!(moved.verify_in(Some("chain-b"), &listed).is_err());
+    moved.chain = None;
+    assert!(moved.verify_in(None, &listed).is_err());
+    // The default chain's row keeps its version 1 bytes, and counts for no other chain.
+    v1.verify(&listed).unwrap();
+    for name in ["chain-a", "default", ""] {
+        let mut named = v1.clone();
+        named.chain = Some(name.into());
+        assert!(named.verify_in(Some(name), &listed).is_err(), "{name}");
+    }
+    // A raised ceiling; a chain named `default` even when signed so.
+    let mut raised = v2("chain-a", 3);
+    raised.ceiling = 4;
+    assert!(raised.verify_in(Some("chain-a"), &listed).is_err());
+    for name in ["default", ""] {
+        assert!(
+            v2(name, 3).verify_in(Some(name), &listed).is_err(),
+            "{name}"
+        );
+    }
+    // The bytes signed, exactly: compact JSON, the key in lowercase hex.
+    assert_eq!(
+        KeyCeiling::signing_payload_in("chain-a", "k", &[1, 0xab], 7),
+        br#"["attenuo-key-ceiling-v2","chain-a","k","01ab",7]"#.to_vec()
+    );
+    // The same row under keys that hold its signer as a source store's key only.
+    assert!(a
+        .verify_in(Some("chain-a"), &listed.clone().as_source())
+        .is_err());
 }
 
 /// A node whose clock is further from the database's than the bound does not take the lease

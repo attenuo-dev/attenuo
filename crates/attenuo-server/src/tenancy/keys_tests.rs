@@ -1411,6 +1411,33 @@ async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key()
     assert_eq!(audit.chain_signer_kid(&ta), Some(alpha));
 }
 
+/// A tenant whose chain trust the store refuses (it lists a key another tenant's chain signs
+/// with) signs with nothing at once, not with its new signer, while it waits for the retry:
+/// that signer could be a key another chain holds under a ceiling, which a chain given its
+/// keys meanwhile would then leave out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let tb = TenantId::parse("beta").unwrap();
+    let alpha: [u8; 32] = keys_of(&state, "alpha")
+        .issuer
+        .detached_signer()
+        .public_key()
+        .try_into()
+        .unwrap();
+    let mut issuer = Issuer::generate(keys_of(&state, "beta").issuer.config().clone());
+    issuer.trust_previous_public_key(alpha).unwrap();
+    let entry = state.tenants().tenant_keys("beta").unwrap();
+    let next = entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
+    assert!(!crate::state::install_chain_key(
+        &state,
+        "beta",
+        Some(&next)
+    ));
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&tb), None);
+}
+
 /// A reconnect's hold clears the chain key of every tenant it holds, one whose keyring entry
 /// already had no keys included: a chain left with a signer and a trust its tenant's keys no
 /// longer back would be judged under them again at the check's next run, and would sign.

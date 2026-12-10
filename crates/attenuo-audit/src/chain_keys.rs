@@ -21,11 +21,13 @@
 //! **The default chain** is always the store's: its signer signs it and its keys count for it,
 //! whatever this holds.
 //!
-//! **No ceilings.** A chain's trust is the set of keys it was given, exactly: a key left out
-//! counts for none of its checkpoints, old or new. A key ceiling (ADR-0037) is a seq of the
-//! default chain, so none applies to a tenant's chain; keeping one per chain would need signed
-//! rows that name the chain. A tenant keeps its retired keys among its verifying keys for as
-//! long as its old checkpoints must verify.
+//! **Ceilings.** On SQLite and in memory a chain's trust is the set of keys it was given,
+//! exactly: a key left out counts for none of its checkpoints, old or new, and a key ceiling
+//! (ADR-0037), a seq of the default chain, never applies to a tenant's chain. On Postgres
+//! (schema 20) a chain's trust also holds the keys under a ceiling stored for that chain,
+//! signed by one of its keys over bytes that name it, and used by that chain
+//! (`PostgresAudit::chain_apply_trust`). Without such a row a tenant keeps its retired keys
+//! among its verifying keys for as long as its old checkpoints must verify.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};

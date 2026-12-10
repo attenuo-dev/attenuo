@@ -272,11 +272,17 @@ pub trait AuditChainsIn: Send + Sync {
     /// Put `plan` in force for the chain of `tenant` alone: from now on a checkpoint or anchor
     /// of that chain counts only when it verifies under a key of `plan` or the chain's own
     /// signer, with no ceiling ([`crate::chain_keys`]). Reads only the keys that signed the
-    /// chain's imported section. Nothing for the default tenant, whose trust is the store's
+    /// chain's imported section, and on Postgres the key ceilings stored for that chain
+    /// (schema 20): a key the chain's keys no longer list is trusted for the rows of that
+    /// chain at or below the lowest ceiling of the rows signed for it by a key `plan` trusts
+    /// for every row, over bytes that name the chain. A ceiling `plan` holds of another chain
+    /// (the default chain's among them) is left out with its key. Nothing for the default
+    /// tenant, whose trust is the store's
     /// ([`AuditLog::apply_checkpoint_trust`](crate::AuditLog)).
     /// On SQLite and in memory, where every stored checkpoint counts for the bound and only a
     /// verify checks signatures, the trust is kept and answered by
-    /// [`chain_trust`](Self::chain_trust).
+    /// [`chain_trust`](Self::chain_trust); they keep no key ceilings, so a key under a ceiling
+    /// is left out there.
     ///
     /// # Errors
     ///

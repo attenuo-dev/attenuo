@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -229,6 +229,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       `tenant_audit_anchors` that name it are made again for both forms; no \
                       other row is read or written",
         apply: v19_imported_chains,
+    },
+    Migration {
+        version: 20,
+        description: "key ceilings per chain (ADR-0039 section 6): a step of the version only, \
+                      in step with Postgres, whose `audit_key_ceilings` gets the chain of a \
+                      ceiling; the SQLite store keeps no key ceilings, so a key a tenant's \
+                      keys dropped is not trusted for its chain at all; nothing is read or \
+                      written",
+        apply: v20_key_ceilings_per_chain,
     },
 ];
 
@@ -886,6 +895,13 @@ fn v18_tenancy_gate(conn: &Connection) -> Result<(), AuditError> {
 /// table is rebuilt and no row of a chain is read or written.
 fn v19_imported_chains(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(IMPORTED_CHAIN_SCHEMA)?;
+    Ok(())
+}
+
+/// Migration 20: key ceilings per chain (the tenancy design, section 4.8). Only the version
+/// moves: the SQLite store keeps no key ceilings (one node, no takeover), so a tenant's chain
+/// keeps trusting no key under a ceiling, and nothing of the file is read or written.
+fn v20_key_ceilings_per_chain(_conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
