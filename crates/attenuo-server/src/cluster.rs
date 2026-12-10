@@ -3412,10 +3412,12 @@ mod tests {
             (
                 "tenancy/platform.rs",
                 "chain_set_signer(",
-                1,
+                2,
                 "install: the platform chain's key, at a start before the store's signer runs \
                  and before the state serves, or in a takeover before its promotion, while no \
-                 request is admitted to the new term; no request writes to the platform chain",
+                 request is admitted to the new term, or by the full check's loader on a node \
+                 that holds no platform key yet; the second call takes the signer just set off \
+                 again when the trust is refused; no request writes to the platform chain",
             ),
             (
                 "tenancy/platform.rs",
