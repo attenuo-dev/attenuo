@@ -129,7 +129,7 @@ attenuo is pre-alpha and has not been used in production. Release 0.2.1 was tagg
 
 - **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 22 fuzz targets with no open crash.
 - **Proof.** A Lean model of the covering rule proves that delegation never widens authority in the model. The Rust code is not verified against it; a differential test finds the two in agreement on 31,500 generated cases.
-- **Security review.** Twenty-six review passes recorded 265 findings. Each is fixed or accepted with reasons, except one Info item that states a rule for a later change; six of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
+- **Security review.** Twenty-seven review passes recorded 283 findings. Each is fixed or accepted with reasons, except one Info item that states a rule for a later change; eleven of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
 - **Unreleased and experimental: Postgres and high availability.** After 0.2.1, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
 - **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and the release workflow. No load test on reference hardware.
 

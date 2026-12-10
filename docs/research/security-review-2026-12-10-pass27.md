@@ -18,9 +18,9 @@ The questions: can a row of one chain count for another, can a stored row make a
 
 The reviewer read the source of the change and ran nothing: no build, no test, no query. Each fix below was then checked here by applying a mutation and seeing a named test fail, on a real Postgres 16 server; the list is at the end.
 
-A second reading read the fixes of the first (SR-Y01 to SR-Y09) and found six more (SR-Y10 to SR-Y15), none of them a blocker: a key that moved from one chain to another still went to whichever chain was given its keys first, a key that fell out of a chain's trust went unlogged on the server's path, the search for a key's retained row could be filled, a store fault kept a trust the new keys had dropped, the cost of the search was not stated, and two rules had no test. It too ran nothing, and could not confirm the mutation runs of the first round; its findings were checked here the same way.
+A second reading read the fixes of the first (SR-266 to SR-274) and found six more (SR-275 to SR-280), none of them a blocker: a key that moved from one chain to another still went to whichever chain was given its keys first, a key that fell out of a chain's trust went unlogged on the server's path, the search for a key's retained row could be filled, a store fault kept a trust the new keys had dropped, the cost of the search was not stated, and two rules had no test. It too ran nothing, and could not confirm the mutation runs of the first round; its findings were checked here the same way.
 
-A third reading read the fixes of the second and found three more (SR-Y16 to SR-Y18), none of them a blocker: the fix of SR-Y10 let a public key merely listed by one chain take a key another chain held under a ceiling, a store fault while a chain's signer was set kept its old trust, and the store's own chain was not covered by the rule's comment. It too ran nothing; its findings were checked here the same way.
+A third reading read the fixes of the second and found three more (SR-281 to SR-283), none of them a blocker: the fix of SR-275 let a public key merely listed by one chain take a key another chain held under a ceiling, a store fault while a chain's signer was set kept its old trust, and the store's own chain was not covered by the rule's comment. It too ran nothing; its findings were checked here the same way.
 
 ## Summary
 
@@ -28,77 +28,77 @@ A third reading read the fixes of the second and found three more (SR-Y16 to SR-
 |---|---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 |
-| Medium | 1 | 1 (SR-Y01) | 0 | 0 | 0 |
-| Low | 8 | 5 (SR-Y02, SR-Y03, SR-Y11, SR-Y16, SR-Y17) | 3 (SR-Y04, SR-Y10, SR-Y12) | 0 | 0 |
-| Info | 9 | 7 (SR-Y05, SR-Y06, SR-Y08, SR-Y09, SR-Y13, SR-Y15, SR-Y18) | 2 (SR-Y07, SR-Y14) | 0 | 0 |
+| Medium | 1 | 1 (SR-266) | 0 | 0 | 0 |
+| Low | 8 | 5 (SR-267, SR-268, SR-276, SR-281, SR-282) | 3 (SR-269, SR-275, SR-277) | 0 | 0 |
+| Info | 9 | 7 (SR-270, SR-271, SR-273, SR-274, SR-278, SR-280, SR-283) | 2 (SR-272, SR-279) | 0 | 0 |
 | **Total** | **18** | **13** | **5** | **0** | **0** |
 
-SR-Y04 is fixed for what the store reads; what the later keys reload of a tenant must do before it drops a key that signed ceilings is stated. SR-Y07 is fixed in the documents; `attenuo store migrate` still does not check for running nodes of an older build. SR-Y10 is fixed between tenants' chains, with the rule of SR-Y16; a key the platform takes is still handled by the server's own rule, which refuses or fails the tenant closed (stated). SR-Y12 is fixed up to a stated bound, past which a retired key counts for nothing (fail closed). SR-Y14 is stated; the index it would take needs a schema step.
+SR-269 is fixed for what the store reads; what the later keys reload of a tenant must do before it drops a key that signed ceilings is stated. SR-272 is fixed in the documents; `attenuo store migrate` still does not check for running nodes of an older build. SR-275 is fixed between tenants' chains, with the rule of SR-281; a key the platform takes is still handled by the server's own rule, which refuses or fails the tenant closed (stated). SR-277 is fixed up to a stated bound, past which a retired key counts for nothing (fail closed). SR-279 is stated; the index it would take needs a schema step.
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
-| SR-Y01 | Medium | `with_stored_ceilings` | A chain's stored row could name another chain's key, the platform's or the store's, and a start in name order made it the first chain's, so the owner of that key was refused its own keys | Fixed: a ceiling is given only to a key that signed a retained version 2 row of the chain at or below it |
-| SR-Y02 | Low | Postgres `Trust::delivery` | The arm that let a key under a ceiling vouch for a tenant's delivery row was never reached, and the design said it was | Fixed: on a tenant's chain a key under a ceiling counts for no delivery row; the arm says so and a test pins it |
-| SR-Y03 | Low | ceiling reads | The chain filters of the two reads were called a second layer, but past 4,096 rows they are what keeps one chain's rows from filling another's read | Fixed: both filters pinned by a test past the limit; the limit and what happens past it are stated, and a full read is logged |
-| SR-Y04 | Low | `Trust::apply`, chain trust | After the signer of the lowest row was dropped, a running node kept the lower ceiling and a restarted one took the next row's | Fixed in part: both read the rows, and agree; a key whose rows all stop counting is logged; the later reload's duty is stated |
-| SR-Y05 | Info | guard, `chain` column | The guard and the column could be read as a boundary between tenants | Fixed: the design and the migration's notes say they catch mistakes only |
-| SR-Y06 | Info | `signing_payload_in` | The payload ended in `unwrap_or_default()`, so a failure would have signed and checked an empty payload | Fixed: built from a JSON value, which cannot fail; exact bytes pinned |
-| SR-Y07 | Info | migration 20, documents | A node of schema 19 that keeps running is not stopped by the step | Fixed in part: the changelog and the upgrading guide say to stop old nodes first; `store migrate` does not check |
-| SR-Y08 | Info | tests | Five guards of the change failed no test when removed | Fixed: each is pinned (below) |
-| SR-Y09 | Info | documents | Six places in the design, the module notes, the plan and the changelog said what the code does not do | Fixed |
-| SR-Y10 | Low | `with_stored_ceilings`, `chain_check_kids` | A key chain A used and dropped, later given to chain Z, went to whichever of the two was given its keys first once A stored a ceiling for it; with A first, Z was refused | Fixed in part: a chain given the key as its signer takes it, a chain that only lists it is refused, in either order, logged (SR-Y16); the platform's keys keep the server's rule |
-| SR-Y11 | Low | `with_stored_ceilings` | A key under a ceiling that fell out of the trust was logged only when the plan held ceilings, which no server path's plan does | Fixed: compared with the trust in force; the log line is asserted |
-| SR-Y12 | Low | `tenant_signed_at_or_below` | The search read one page of 256 rows naming the key; rows the runtime role may insert with any signature could fill it and hide the key's real row at every start | Fixed in part: pages past rows that do not verify, up to 4,096 rows of each table, logged when it stops |
-| SR-Y13 | Info | `chain_apply_trust` | A store fault while a chain's ceilings were read left its old trust in force, after the new signer was set, so a key the new keys dropped stayed trusted | Fixed for the trust step: the chain trusts its signer's key alone until its keys are given again; the signer step since SR-Y17 |
-| SR-Y14 | Info | ceilings, cost | The work each put-in-force of a chain's trust does under the chains' lock was not stated | Fixed in part: stated in the design; an index on `(tenant, kid)` is left for a schema step |
-| SR-Y16 | Low | `chain_check_kids`, `release_capped_elsewhere` | The fix of SR-Y10 let a chain that merely listed a key (in its trust, or as a source store's key) take it from a chain that held it under a ceiling, so a public key planted in one chain's keys made another chain's rows read as unsigned | Fixed: only a chain given the key as its signer takes it; one that only lists it is refused, and given in the other order the holder takes it from the list |
-| SR-Y17 | Low | `chain_set_signer` | A store fault while a chain's signer was set returned before the trust step, so the chain kept its old signer and its whole old trust, a key the reload meant to drop included | Fixed: the chain is left trusting its signer's key alone, as in the trust step |
-| SR-Y18 | Info | `chain_check_kids` | Nothing said that the store's own chain may list a key a tenant's chain holds under a ceiling, and which checks hold for it | Fixed: a comment names the server's checks of the platform's keys as the contract |
-| SR-Y15 | Info | tests, design | No test pruned past every row of a capped key then started a node, none admitted a platform key by the retained rule, and the paging of the search was unpinned | Fixed: each has a test; the design says what then happens to the key and to exports it signed |
+| SR-266 | Medium | `with_stored_ceilings` | A chain's stored row could name another chain's key, the platform's or the store's, and a start in name order made it the first chain's, so the owner of that key was refused its own keys | Fixed: a ceiling is given only to a key that signed a retained version 2 row of the chain at or below it |
+| SR-267 | Low | Postgres `Trust::delivery` | The arm that let a key under a ceiling vouch for a tenant's delivery row was never reached, and the design said it was | Fixed: on a tenant's chain a key under a ceiling counts for no delivery row; the arm says so and a test pins it |
+| SR-268 | Low | ceiling reads | The chain filters of the two reads were called a second layer, but past 4,096 rows they are what keeps one chain's rows from filling another's read | Fixed: both filters pinned by a test past the limit; the limit and what happens past it are stated, and a full read is logged |
+| SR-269 | Low | `Trust::apply`, chain trust | After the signer of the lowest row was dropped, a running node kept the lower ceiling and a restarted one took the next row's | Fixed in part: both read the rows, and agree; a key whose rows all stop counting is logged; the later reload's duty is stated |
+| SR-270 | Info | guard, `chain` column | The guard and the column could be read as a boundary between tenants | Fixed: the design and the migration's notes say they catch mistakes only |
+| SR-271 | Info | `signing_payload_in` | The payload ended in `unwrap_or_default()`, so a failure would have signed and checked an empty payload | Fixed: built from a JSON value, which cannot fail; exact bytes pinned |
+| SR-272 | Info | migration 20, documents | A node of schema 19 that keeps running is not stopped by the step | Fixed in part: the changelog and the upgrading guide say to stop old nodes first; `store migrate` does not check |
+| SR-273 | Info | tests | Five guards of the change failed no test when removed | Fixed: each is pinned (below) |
+| SR-274 | Info | documents | Six places in the design, the module notes, the plan and the changelog said what the code does not do | Fixed |
+| SR-275 | Low | `with_stored_ceilings`, `chain_check_kids` | A key chain A used and dropped, later given to chain Z, went to whichever of the two was given its keys first once A stored a ceiling for it; with A first, Z was refused | Fixed in part: a chain given the key as its signer takes it, a chain that only lists it is refused, in either order, logged (SR-281); the platform's keys keep the server's rule |
+| SR-276 | Low | `with_stored_ceilings` | A key under a ceiling that fell out of the trust was logged only when the plan held ceilings, which no server path's plan does | Fixed: compared with the trust in force; the log line is asserted |
+| SR-277 | Low | `tenant_signed_at_or_below` | The search read one page of 256 rows naming the key; rows the runtime role may insert with any signature could fill it and hide the key's real row at every start | Fixed in part: pages past rows that do not verify, up to 4,096 rows of each table, logged when it stops |
+| SR-278 | Info | `chain_apply_trust` | A store fault while a chain's ceilings were read left its old trust in force, after the new signer was set, so a key the new keys dropped stayed trusted | Fixed for the trust step: the chain trusts its signer's key alone until its keys are given again; the signer step since SR-282 |
+| SR-279 | Info | ceilings, cost | The work each put-in-force of a chain's trust does under the chains' lock was not stated | Fixed in part: stated in the design; an index on `(tenant, kid)` is left for a schema step |
+| SR-281 | Low | `chain_check_kids`, `release_capped_elsewhere` | The fix of SR-275 let a chain that merely listed a key (in its trust, or as a source store's key) take it from a chain that held it under a ceiling, so a public key planted in one chain's keys made another chain's rows read as unsigned | Fixed: only a chain given the key as its signer takes it; one that only lists it is refused, and given in the other order the holder takes it from the list |
+| SR-282 | Low | `chain_set_signer` | A store fault while a chain's signer was set returned before the trust step, so the chain kept its old signer and its whole old trust, a key the reload meant to drop included | Fixed: the chain is left trusting its signer's key alone, as in the trust step |
+| SR-283 | Info | `chain_check_kids` | Nothing said that the store's own chain may list a key a tenant's chain holds under a ceiling, and which checks hold for it | Fixed: a comment names the server's checks of the platform's keys as the contract |
+| SR-280 | Info | tests, design | No test pruned past every row of a capped key then started a node, none admitted a platform key by the retained rule, and the paging of the search was unpinned | Fixed: each has a test; the design says what then happens to the key and to exports it signed |
 
 ## Findings
 
-### SR-Y01: another chain's key taken through a stored row (Medium, fixed)
+### SR-266: another chain's key taken through a stored row (Medium, fixed)
 
 - **What it was.** `with_stored_ceilings` gave a chain a ceiling for any key its stored rows named, if a key the chain trusts for every row signed the row and the key was not already another chain's (`chain_check_kids`, which counts the keys of every chain trust in force, capped ones included). At a start the server gives the chains their keys in name order (`install_chain_keys_on`). So a holder of chain A's current key (or of the runtime credential with that key's signature) could store a row of A naming the key of chain Z, which sorts after A: A took Z's key under a ceiling, and Z's own keys were then refused as another chain's. The same held for the platform chain, whose keys reload checks every tenant's trust (`lock_for_platform_keys`, `crates/attenuo-server/src/tenancy/key_reload.rs:127`). The first version of this note said it held for the store's own key too, which was too much: the store's keys are in force before any tenant's chain is given its keys, and `chain_check_kids` already left them out.
 - **Effect.** One tenant could keep another, or the platform, from loading its keys at a start or a takeover, and the order of the chains decided which. Medium: tenancy cannot be turned on yet, and a key of A is needed to sign the row.
-- **Fix.** A ceiling is given to a key only if that key signed a retained version 2 checkpoint (`seq` at or below the ceiling) or anchor (`prune_seq` at or below it) of the same chain, verified under that key alone (`trust::tenant_signed_at_or_below`). A key that never signed a row of this chain (another chain's own, the platform's, the store's) so gets nothing from a row naming it, in any order. A key this chain did use and that has since moved to another chain passes this rule; it is SR-Y10, and since that fix it too ends with the chain that lists it in any order. This is the default chain's rule for its own ceilings (`retained`), made per chain. The other checks are kept: no ceiling for a source store's key, for a key that signed the imported section, or for a key that is another chain's or the store's (`chain_check_kids`). Each row left out is logged with the reason, and the trust is not refused.
+- **Fix.** A ceiling is given to a key only if that key signed a retained version 2 checkpoint (`seq` at or below the ceiling) or anchor (`prune_seq` at or below it) of the same chain, verified under that key alone (`trust::tenant_signed_at_or_below`). A key that never signed a row of this chain (another chain's own, the platform's, the store's) so gets nothing from a row naming it, in any order. A key this chain did use and that has since moved to another chain passes this rule; it is SR-275, and since that fix it too ends with the chain that lists it in any order. This is the default chain's rule for its own ceilings (`retained`), made per chain. The other checks are kept: no ceiling for a source store's key, for a key that signed the imported section, or for a key that is another chain's or the store's (`chain_check_kids`). Each row left out is logged with the reason, and the trust is not refused.
 - **What remains.** A chain pruned past every row a key signed leaves that key's ceiling nothing to vouch for, so the key is left out; it then has no row to verify either.
 - **Tests.** `a_ceiling_naming_another_chains_key_never_takes_that_key` (Postgres: chain A stores rows naming the keys of chains that sort before and after it, the platform's and the store's, and a checkpoint row and an anchor row of A in Z's name with a signature Z never made, added past the guards; A takes none of them in either order, the others each take their own, and A's own retired key still gets its ceiling).
 
-### SR-Y02: the delivery arm was never reached (Low, fixed)
+### SR-267: the delivery arm was never reached (Low, fixed)
 
 - **What it was.** `Trust::delivery` let a key under a ceiling vouch for a tenant's delivery row at or below its ceiling. Every caller passes the store's own trust (`deliveries.rs`, `tenant_retention.rs`), whose ceilings are the default chain's, so the arm never ran for a chain's ceilings, and the design's "a delivery's seq" described nothing the code did.
 - **Fix.** Delivery rows are signed by the node that recorded them, with the store's key, and are judged under the store's trust. On a tenant's chain a key under a ceiling now counts for no delivery row (`!self.capped(..)`), and the source rule is kept. The doc comment, the design and the changelog say so.
 - **Tests.** `a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_no_tenant_delivery` (unit): a tenant delivery by a capped key fails, by the chain's own key passes; a default delivery at the ceiling passes and above it fails.
 
-### SR-Y03: the chain filters past the read limit (Low, fixed)
+### SR-268: the chain filters past the read limit (Low, fixed)
 
 - **What it was.** The reads take at most 4,096 rows (`CEILING_ROWS_MAX`). `verify_in` keeps another chain's row from counting, but without the `chain` filter such rows still take room in the read. The pull request called the filters redundant, and no test pinned them.
 - **Fix.** The limit and what happens past it are stated in the code and the design: rows past it are not read, the keys they would cap are not trusted (fail closed), and a read that comes back full is logged. A holder of the runtime credential can fill a chain's own room and make its retired keys count for less, never for more.
 - **Tests.** `another_chains_rows_never_fill_a_chains_read_of_its_ceilings` (Postgres: 4,100 rows of another chain that sort first; the default chain and the chain both still read their own row).
 
-### SR-Y04: a running node and a restarted one disagreed (Low, fixed in part)
+### SR-269: a running node and a restarted one disagreed (Low, fixed in part)
 
 - **What it was.** `Trust::apply` kept a running node's ceiling when it was lower than the stored rows' (the default chain's merge). After the signer of a chain's lowest row was dropped, that row stopped verifying: a restarted node took the next row's ceiling, the running one kept the lower value.
 - **Which value is right.** The rows that verify under the chain's keys now. A restart can show nothing else, and a lower value held in one node's memory only is lost at the next start or takeover anyway.
-- **Fix.** A chain's plan drops every key under a ceiling first and takes them again from the rows, so a running node, a put-back and a start give the same trust. A key that was under a ceiling and is no longer is logged; the first fix compared with the plan's ceilings only, which a plan from a keys file has none of, so it logged nothing on the server's path (SR-Y11).
+- **Fix.** A chain's plan drops every key under a ceiling first and takes them again from the rows, so a running node, a put-back and a start give the same trust. A key that was under a ceiling and is no longer is logged; the first fix compared with the plan's ceilings only, which a plan from a keys file has none of, so it logged nothing on the server's path (SR-276).
 - **What remains.** The later keys reload of a tenant or of the platform, before it drops a key that signed ceilings, must have every key that one keeps under a ceiling signed again by a key that stays, at the lowest ceiling now in force, in the same change. The design (4.8, "Merging") says so. The default chain keeps its running node's lower value, as before.
 - **Tests.** `a_running_node_and_a_started_one_agree_on_a_chains_ceilings` (Postgres: two rows at 3 and 6; with the signer of the lower dropped, a running node, a put-back and a second handle all give 6; with the rows removed by the owner, a put-back trusts the key for nothing).
 
-### SR-Y05: the guard is not a boundary (Info, fixed)
+### SR-270: the guard is not a boundary (Info, fixed)
 
-`audit_key_ceilings` has no row-level security, and the runtime role sets its own tenant scope, so it can store a row for any chain whose head it chooses to see. The guard and the `chain` column catch mistakes only. The signatures, `verify_in` and the rule of SR-Y01 are the defence. The design and the migration's notes now say so plainly. Row-level security was not added: it would stop nothing a holder of the runtime credential cannot get round by setting the scope.
+`audit_key_ceilings` has no row-level security, and the runtime role sets its own tenant scope, so it can store a row for any chain whose head it chooses to see. The guard and the `chain` column catch mistakes only. The signatures, `verify_in` and the rule of SR-266 are the defence. The design and the migration's notes now say so plainly. Row-level security was not added: it would stop nothing a holder of the runtime credential cannot get round by setting the scope.
 
-### SR-Y06: the payload could fall back to empty bytes (Info, fixed)
+### SR-271: the payload could fall back to empty bytes (Info, fixed)
 
 `signing_payload_in` serialized an array and ended in `.unwrap_or_default()`. Serializing a JSON value of strings and a number cannot fail, so the fallback never ran, but a later change of the types could have made it sign and check an empty payload. The payload is now built from a `serde_json::Value` and written with `to_string`, which has no error to pass on and no panic for such a value. `a_chain_ceiling_row_verifies_for_its_own_chain_only` pins the exact bytes of one row.
 
-### SR-Y07: a node of schema 19 keeps running after the step (Info, fixed in part)
+### SR-272: a node of schema 19 keeps running after the step (Info, fixed in part)
 
 `attenuo store migrate` runs the steps and checks nothing about running nodes (`crates/attenuo-cli/src/store_cmd.rs:114`). A node of an older build checks `compatible_from` at its start only, so one that keeps running after step 20 goes on serving. Read from the code, not run: its write of a default ceiling names the primary key that step 20 drops (`ON CONFLICT (kid, signer_kid)`), so its keys reload with a drop flag fails. The changelog and the upgrading guide now say to stop every node of an older build before `store migrate`, and that the command does not check.
 
-### SR-Y08: guards no test pinned (Info, fixed)
+### SR-273: guards no test pinned (Info, fixed)
 
 Each now fails a named test when removed or weakened (the mutations below):
 
@@ -108,68 +108,68 @@ Each now fails a named test when removed or weakened (the mutations below):
 - the `""` half of `Some("" | "default")` in `verify_in`, with a correctly signed version 2 row;
 - `length(NEW.chain) > 64` in the guard.
 
-### SR-Y09: what the documents said (Info, fixed)
+### SR-274: what the documents said (Info, fixed)
 
-- The design (4.8 as built) said a capped key vouches for "a delivery's seq" (SR-Y02), that "a stored row cannot stop a chain's keys from loading" and that a row naming "a key of another chain" is left out by `chain_check_kids` alone (SR-Y01).
+- The design (4.8 as built) said a capped key vouches for "a delivery's seq" (SR-267), that "a stored row cannot stop a chain's keys from loading" and that a row naming "a key of another chain" is left out by `chain_check_kids` alone (SR-266).
 - The module notes of `chain_keys.rs` said "No ceilings".
 - The comment of `tenant_checkpoint_as_reference` called a ceiling a seq of the default chain.
 - The multi-tenancy plan still listed ceilings per chain as refused.
 - The changelog and the migration's description cited a section of the decision record that does not cover ceilings; they now cite the design, section 4.8.
 
-### SR-Y10: a key that moved between chains went to the first chain given its keys (Low, fixed in part)
+### SR-275: a key that moved between chains went to the first chain given its keys (Low, fixed in part)
 
-- **What it was.** Chain A used key K and dropped it with no ceiling; chain Z was later given K; then A's current key stored a ceiling for K. A's rows signed by K are genuine, so the retained rule of SR-Y01 takes K. With Z given its keys first, `chain_check_kids` left K out of A; with A first, as a start gives them in name order, A took K under its ceiling and Z was then refused as holding another chain's key. The first round called that skip a second layer, and nothing pinned it.
+- **What it was.** Chain A used key K and dropped it with no ceiling; chain Z was later given K; then A's current key stored a ceiling for K. A's rows signed by K are genuine, so the retained rule of SR-266 takes K. With Z given its keys first, `chain_check_kids` left K out of A; with A first, as a start gives them in name order, A took K under its ceiling and Z was then refused as holding another chain's key. The first round called that skip a second layer, and nothing pinned it.
 - **Effect.** The order of a start decided whether Z could load its keys, and on the A-first path the holder of K on Z's side could sign A's rows at or below the ceiling.
-- **Fix, as it stands after SR-Y16.** Only a chain given K as its signer, which proves it holds the private key, takes it from a chain that holds it under a ceiling; that chain stops trusting K at once, logged (`release_capped_elsewhere`), and trusts it again at its next put-in-force once no chain signs with it, as a node that starts would. A chain that only lists K, in its trust or as a source store's key, is refused (`KeyOfAnotherChain`) while another chain holds K under a ceiling, and the holder keeps it; at a start the server then gives that tenant no keys. In the other order, A's stored ceiling leaves out a key that is the store's, another chain's signer or under another chain's ceiling (`held_elsewhere`), and takes a key another chain only lists, which that chain then stops trusting, logged (`take_from_listers`). So the signer wins in either order, and a lister loses in either order: refused with no keys when it came second, the key dropped from its list when it came first. Between two chains that each used K and hold it under a ceiling, the first given its keys keeps it. The second round's first fix let a lister take K; SR-Y16 is that.
+- **Fix, as it stands after SR-281.** Only a chain given K as its signer, which proves it holds the private key, takes it from a chain that holds it under a ceiling; that chain stops trusting K at once, logged (`release_capped_elsewhere`), and trusts it again at its next put-in-force once no chain signs with it, as a node that starts would. A chain that only lists K, in its trust or as a source store's key, is refused (`KeyOfAnotherChain`) while another chain holds K under a ceiling, and the holder keeps it; at a start the server then gives that tenant no keys. In the other order, A's stored ceiling leaves out a key that is the store's, another chain's signer or under another chain's ceiling (`held_elsewhere`), and takes a key another chain only lists, which that chain then stops trusting, logged (`take_from_listers`). So the signer wins in either order, and a lister loses in either order: refused with no keys when it came second, the key dropped from its list when it came first. Between two chains that each used K and hold it under a ceiling, the first given its keys keeps it. The second round's first fix let a lister take K; SR-281 is that.
 - **What remains.** The platform's keys keep the server's own rule (`lock_for_platform_keys`, `platform_keys_win`): the default tenant's keys reload is refused while a tenant's chain trusts one of the new keys, under a ceiling or not, and at a takeover such a tenant fails closed and its keys are read again after the platform's, when its ceiling leaves the key out. The store's keys are given before any tenant's at a start. Either way no key is trusted by the platform and a tenant at once; which one keeps it differs between a running node and a start. A key that moved to Z as its signer and that Z later retired but still lists goes back to A at A's next put-in-force, and Z is then refused at its next one while A holds it.
-- **Tests.** `a_key_a_chain_used_goes_to_another_only_as_its_signer` (below, under SR-Y16).
+- **Tests.** `a_key_a_chain_used_goes_to_another_only_as_its_signer` (below, under SR-281).
 
-### SR-Y11: a key that fell out of the trust went unlogged on the server's path (Low, fixed)
+### SR-276: a key that fell out of the trust went unlogged on the server's path (Low, fixed)
 
 - **What it was.** `with_stored_ceilings` logged a key under a ceiling that no stored row kept any more by comparing with the plan's ceilings. Every server path builds the plan from a keys file (`CheckpointTrust::of_keys`, `crates/attenuo-server/src/state.rs:1827`), which holds no ceiling, so on a running server the key vanished with no log.
 - **Fix.** The keys under a ceiling before are the plan's and those of the chain's trust in force (when its ceilings are that chain's); a key among them that the new trust neither caps nor lists is logged.
 - **Tests.** `a_key_that_falls_out_of_a_chains_trust_is_logged` (Postgres, with plans built from keys files as the server builds them: the signer of the row that kept the key is dropped, and the log line naming the key is asserted).
 
-### SR-Y12: the search for a key's retained row could be filled (Low, fixed in part)
+### SR-277: the search for a key's retained row could be filled (Low, fixed in part)
 
 - **What it was.** `tenant_signed_at_or_below` read the 256 newest rows naming the key, at or below the ceiling, and gave up. The tenant checkpoint guard lets the runtime role insert a checkpoint at any retained seq that has none, with the true hash and any key and signature. 256 such rows naming K above K's newest real row hid it at every start and reload, logged with a reason that blamed the key.
 - **Fix.** The search pages past rows that do not verify, a page of 256 at a time, up to 4,096 rows of each table (`RETAINED_SCAN_MAX`). When it stops there it is logged, saying rows with signatures the key did not make may fill it, and the key is left out (fail closed). The design states the bound, and that the later reload should record a ceiling at the seq of the key's newest row that verifies, so no seq lies between them.
 - **What remains.** A holder of the runtime credential who fills more than 4,096 seqs between the two still makes the key count for nothing, never for more. No test reaches that bound (it takes a chain of more than 4,096 entries).
 - **Tests.** `rows_naming_a_key_it_did_not_sign_never_hide_the_row_it_did` (Postgres: about 300 rows naming K with a signature it never made, above its real checkpoint; K keeps its ceiling, and its checkpoint counts).
 
-### SR-Y13: a store fault kept the trust the new keys dropped (Info, fixed for the trust step; the signer step in SR-Y17)
+### SR-278: a store fault kept the trust the new keys dropped (Info, fixed for the trust step; the signer step in SR-282)
 
 - **What it was.** The server sets a chain's signer, then gives its trust. A store fault while the trust read the chain's ceilings returned before anything was put in force, so the chain kept its old trust beside its new signer: a key the reload meant to drop stayed trusted until the next reload.
 - **Which behaviour is right.** Fail closed. Keeping the old trust trusts keys the operator just took away. Undoing the signer change would leave the chain signing with a key the new keys no longer name. The chain is given a trust of its signer's key alone, the fault is answered and logged, and the rows other keys signed read as unsigned until the keys are given again.
 - **Tests.** `a_store_fault_while_a_chains_keys_are_given_leaves_it_its_signer_alone` (Postgres: the ceilings table renamed away by the owner; the put-in-force fails, the chain trusts its new signer alone, the retired key is gone; with the table back, the keys given again are in force).
-- **Who can cause it.** Whoever can make the store fail at that moment can so drop every key of a chain but its signer until its next reload: fail closed, logged, a denial of the same kind as a store outage, which is accepted. The runtime role cannot do it by locking the tables these reads take (SR-Y17).
+- **Who can cause it.** Whoever can make the store fail at that moment can so drop every key of a chain but its signer until its next reload: fail closed, logged, a denial of the same kind as a store outage, which is accepted. The runtime role cannot do it by locking the tables these reads take (SR-282).
 
-### SR-Y14: the cost of the search was not stated (Info, fixed in part)
+### SR-279: the cost of the search was not stated (Info, fixed in part)
 
 Each time a chain's trust is put in force, under the lock that holds the chains' keys still, the store reads up to 4,096 ceiling rows of the chain and checks each signature, and for each key admitted so far searches the chain's checkpoints and anchors at or below its ceiling that name it. No index covers `kid`, so a key with no row walks every retained row of the chain at or below the ceiling. The design (4.8, "Cost") says so. An index on `(tenant, kid)` of `tenant_checkpoints` would make the search a probe; it needs a schema step and is not added here.
 
-### SR-Y15: two rules with no test, and the pruned chain (Info, fixed)
+### SR-280: two rules with no test, and the pruned chain (Info, fixed)
 
 - **A chain pruned past a key's rows.** After a prune past every checkpoint and anchor a key signed, the boundary checkpoint included, its ceiling has nothing to vouch for, and the key is left out, logged, on the running node at its next put-back and on a node that starts. An export made before the prune carries the checkpoints the key signed (an export reads the checkpoints that verify under the chain's trust then, `chain_checkpoints_between`), and `attenuo audit verify --file` checks a file under the JWKS it is given, not the store's ceilings, so the file still verifies with a JWKS that holds the key. The design says so. Test: `a_chain_pruned_past_a_retired_keys_rows_no_longer_trusts_it` (a prune whose boundary checkpoint the key signed keeps it; the next prune past it drops it on a node that starts, logged, and on a put-back).
 - **The platform chain.** `the_platform_chain_keeps_a_retired_key_it_used_under_its_ceiling`: a key the platform chain used keeps its ceiling, a key it never used is left out.
-- **The paging of the search.** Pinned by SR-Y12's test.
+- **The paging of the search.** Pinned by SR-277's test.
 
-### SR-Y16: a listed public key took a key another chain held under a ceiling (Low, fixed)
+### SR-281: a listed public key took a key another chain held under a ceiling (Low, fixed)
 
-- **What it was.** The second round's fix of SR-Y10 released a key from every chain that held it under a ceiling as soon as another chain was given it in any way, listed in its trust or as a source store's key included (`plan.kids()` holds the source keys). K is A's retired key under a ceiling, and its public key is public. Placed among Z's retired keys, it passed the keyring's contest (A's file no longer lists K), Z's trust was put in force, and A stopped trusting K at once: A's checkpoints and anchors K signed at or below the ceiling read as unsigned until A's next put-in-force or a start. The server's keyring rule is the opposite (`crates/attenuo-server/src/tenancy/keys.rs`, module notes): a public key planted among a tenant's retired keys refuses that tenant, never the one that signs with it.
-- **Fix.** The release runs only when a chain is given K as its signer (`chain_set_signer`), which proves it holds the private key; there, a key another chain holds only under a ceiling is no clash. `chain_apply_trust` counts every key of every other chain, keys under a ceiling included, so a chain that lists K while another holds it under a ceiling is refused with `KeyOfAnotherChain`, and the holder keeps it. In the other order the holder takes K from the list (SR-Y10). The server's install loop still settles: it sets each tenant's signer, then its trust, retries a tenant refused with `KeyOfAnotherChain` after the others, and gives a tenant still refused no keys (`install_chain_keys_on`); a key that moves from one tenant to another as its signer in one change of the keyring is refused while the old owner still lists it, and taken on the retry once the old owner's new keys are in force, under a ceiling of its or not.
+- **What it was.** The second round's fix of SR-275 released a key from every chain that held it under a ceiling as soon as another chain was given it in any way, listed in its trust or as a source store's key included (`plan.kids()` holds the source keys). K is A's retired key under a ceiling, and its public key is public. Placed among Z's retired keys, it passed the keyring's contest (A's file no longer lists K), Z's trust was put in force, and A stopped trusting K at once: A's checkpoints and anchors K signed at or below the ceiling read as unsigned until A's next put-in-force or a start. The server's keyring rule is the opposite (`crates/attenuo-server/src/tenancy/keys.rs`, module notes): a public key planted among a tenant's retired keys refuses that tenant, never the one that signs with it.
+- **Fix.** The release runs only when a chain is given K as its signer (`chain_set_signer`), which proves it holds the private key; there, a key another chain holds only under a ceiling is no clash. `chain_apply_trust` counts every key of every other chain, keys under a ceiling included, so a chain that lists K while another holds it under a ceiling is refused with `KeyOfAnotherChain`, and the holder keeps it. In the other order the holder takes K from the list (SR-275). The server's install loop still settles: it sets each tenant's signer, then its trust, retries a tenant refused with `KeyOfAnotherChain` after the others, and gives a tenant still refused no keys (`install_chain_keys_on`); a key that moves from one tenant to another as its signer in one change of the keyring is refused while the old owner still lists it, and taken on the retry once the old owner's new keys are in force, under a ceiling of its or not.
 - **Tests.** `a_key_a_chain_used_goes_to_another_only_as_its_signer` (Postgres: with A first, Z listing K in its trust or as a source store's key is refused and A keeps K; with Z first, A takes K from Z's list, logged; as Z's signer, A first, A stops trusting K at the signer change, logged; Z first, A leaves K out, logged; the end states of A are equal across orders; once Z drops K, A's next put-in-force and a node that starts agree).
 
-### SR-Y17: a store fault while the signer was set (Low, fixed)
+### SR-282: a store fault while the signer was set (Low, fixed)
 
-- **What it was.** The server calls `chain_set_signer`, then `chain_apply_trust`. The first reads the keys of the chain's imported section; a store fault there returned before the second ran, so the chain kept its old signer and its whole old trust, a key the reload meant to drop included. The fail-closed rule of SR-Y13 covered the second step only.
+- **What it was.** The server calls `chain_set_signer`, then `chain_apply_trust`. The first reads the keys of the chain's imported section; a store fault there returned before the second ran, so the chain kept its old signer and its whole old trust, a key the reload meant to drop included. The fail-closed rule of SR-278 covered the second step only.
 - **Fix.** A fault in the signer step leaves the chain trusting its signer's key alone, as one in the trust step does. The signer is the one the chain had, since the new one is not taken; the next reload gives both again.
-- **Who can cause it.** On `chain_meta`, `tenant_checkpoints` and `tenant_audit_anchors` the runtime role holds `SELECT` and `INSERT` only. Postgres takes a lock that stops a read (`ACCESS EXCLUSIVE`) only for a role with `UPDATE`, `DELETE` or `TRUNCATE` on the table (or `MAINTAIN` from version 17), so the runtime role cannot hold these reads up; the test checks that `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` is refused to it on each of the three. The prune role holds `DELETE` on `tenant_checkpoints`, so a holder of the prune credential can (read from the grants, not run). Any store outage can too. The outcome is SR-Y13's: fail closed, logged.
+- **Who can cause it.** On `chain_meta`, `tenant_checkpoints` and `tenant_audit_anchors` the runtime role holds `SELECT` and `INSERT` only. Postgres takes a lock that stops a read (`ACCESS EXCLUSIVE`) only for a role with `UPDATE`, `DELETE` or `TRUNCATE` on the table (or `MAINTAIN` from version 17), so the runtime role cannot hold these reads up; the test checks that `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` is refused to it on each of the three. The prune role holds `DELETE` on `tenant_checkpoints`, so a holder of the prune credential can (read from the grants, not run). Any store outage can too. The outcome is SR-278's: fail closed, logged.
 - **Tests.** `a_store_fault_while_a_chains_signer_is_set_leaves_it_its_signer_alone` (Postgres: `chain_meta` renamed away by the owner; the signer change fails, the chain keeps its signer and trusts its key alone, the retired key is gone; with the table back, the signer and keys given again are in force).
 
-### SR-Y18: the store's own chain and keys under a ceiling (Info, fixed)
+### SR-283: the store's own chain and keys under a ceiling (Info, fixed)
 
-`chain_check_kids` is not run for the store's own chain, whose keys may include a key a tenant's chain holds under a ceiling. A comment at `chain_check_kids` now says so, and that the server's checks of the platform's keys (`lock_for_platform_keys`, `platform_keys_win`) are the contract for those (SR-Y10, "What remains").
+`chain_check_kids` is not run for the store's own chain, whose keys may include a key a tenant's chain holds under a ceiling. A comment at `chain_check_kids` now says so, and that the server's checks of the platform's keys (`lock_for_platform_keys`, `platform_keys_win`) are the contract for those (SR-275, "What remains").
 
 ## Tried and held
 
@@ -202,17 +202,17 @@ Each was applied, the named test run on a real Postgres 16 server, and the chang
 | A chain's read without `chain = $1` | `another_chains_rows_never_fill_a_chains_read_of_its_ceilings` |
 | The skip of a key that signed the imported section | `a_chain_ceiling_never_widens_a_source_key` |
 | The order of the version 2 payload | `a_chain_ceiling_row_verifies_for_its_own_chain_only` |
-| The skip of a key another chain lists or the store's (`chain_check_kids`) | First round: none, and the note called it a second layer. It is not: a key the chain used and that moved to another chain passes the retained rule (SR-Y10). Now `a_key_a_chain_used_goes_to_another_only_as_its_signer` (below) |
+| The skip of a key another chain lists or the store's (`chain_check_kids`) | First round: none, and the note called it a second layer. It is not: a key the chain used and that moved to another chain passes the retained rule (SR-275). Now `a_key_a_chain_used_goes_to_another_only_as_its_signer` (below) |
 | The skip of a source store's key | None. The retained rule builds its keys without the source mark, so a version 2 row a source store's key signed would pass it; the skip is harmless to lose all the same, since the trust keeps the mark and the mark wins (`vouches_in_tenant_chain`): such a key under a ceiling vouches for no version 2 row |
 | The retained rule takes a version 1 row (no tenant named) | None: a second layer. A version 1 row is a row of the imported section, whose signers are skipped before, and a version 1 checkpoint of a native chain is refused by the tables |
 
-The second reading's fixes (run against the moved-key test as it then stood, `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone`; SR-Y16 replaced it with `a_key_a_chain_used_goes_to_another_only_as_its_signer` and removed the release on the trust path):
+The second reading's fixes (run against the moved-key test as it then stood, `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone`; SR-281 replaced it with `a_key_a_chain_used_goes_to_another_only_as_its_signer` and removed the release on the trust path):
 
 | Mutation | Test that failed |
 |---|---|
 | `chain_check_kids` counts another chain's key under a ceiling as a clash again | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` |
 | No release when a chain is given the key as its signer | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` |
-| No release when a chain is given the key in its trust | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` (the release itself was removed by SR-Y16) |
+| No release when a chain is given the key in its trust | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` (the release itself was removed by SR-281) |
 | The release drops nothing (`drop_capped` never called) | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` |
 | The skip of a key another chain lists removed from `with_stored_ceilings` | `a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone` |
 | The log compares with the plan's ceilings only, not the trust in force | `a_key_that_falls_out_of_a_chains_trust_is_logged` |
@@ -239,7 +239,7 @@ In the first run of this table, two rows also failed `a_chain_pruned_past_a_reti
 ## Not covered
 
 - **The reviewer ran nothing, in either reading**: no build, no test, no query on Postgres, and it could not confirm the mutation runs. The fixes and the mutations were run here on a real Postgres 16 server.
-- **The keys reload that records a ceiling.** No keys reload of a tenant or of the platform records a ceiling yet; it needs a change unit per chain. Its duty when it drops a key that signed ceilings is stated under SR-Y04.
+- **The keys reload that records a ceiling.** No keys reload of a tenant or of the platform records a ceiling yet; it needs a change unit per chain. Its duty when it drops a key that signed ceilings is stated under SR-269.
 - **The server's start with real chains.** The name order of a start was taken from `install_chain_keys_on` and reproduced in the tests by giving the chains their keys in both orders; no server was started with several chains' stored rows.
 - **Old nodes during the step.** The failure of a schema 19 node's ceiling write after step 20 was read from the code, not run.
 - **SQLite and memory** keep no ceilings and were not reviewed for them.
@@ -247,5 +247,5 @@ In the first run of this table, two rows also failed `a_chain_pruned_past_a_reti
 - **The server's contest for keys.** The contest logic of `key_reload.rs` and `judge_before_keys` were not read for ceilings. A chain with a key under a ceiling always differs from its keys file, so `judge_before_keys` judges it at every takeover.
 - **The cluster digests.** Whether the digests that compare nodes' keys include the keys under a ceiling was not checked.
 - **Files not read for this change:** `privileges.rs` and `row_security_ready`, the scan functions of `trust.rs` other than the retained search, `tenant_retention.rs`, `cluster.rs` and `cluster_status.rs`.
-- **Export and archive verification** were traced only as far as SR-Y15 states.
+- **Export and archive verification** were traced only as far as SR-280 states.
 - **The search bound.** No test fills more than 4,096 seqs to reach `RETAINED_SCAN_MAX`, and no test fills the anchor half of the search past one page.
