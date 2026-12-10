@@ -2171,14 +2171,7 @@ mod tests {
             assert!(e.contains("symbolic link"), "{e}");
             std::fs::remove_file(files.state_path()).unwrap();
             // A FIFO is refused, and does not block the open.
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                files.state_path(),
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .unwrap();
+            crate::test_mkfifo(&files.state_path());
             let e = source(&clock, url, &files).unwrap_err();
             assert!(e.contains("not a regular file"), "{e}");
             std::fs::remove_file(files.state_path()).unwrap();
@@ -2204,14 +2197,7 @@ mod tests {
         // A FIFO as the bootstrap file is refused, and does not block the open.
         #[cfg(unix)]
         {
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                files.bootstrap_path(),
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .unwrap();
+            crate::test_mkfifo(&files.bootstrap_path());
             let e = source(&clock, url, &files).unwrap_err();
             assert!(e.contains("tls_client_spiffe_bundle_bootstrap_path"), "{e}");
             assert!(e.contains("not a regular file"), "{e}");

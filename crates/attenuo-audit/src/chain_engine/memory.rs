@@ -33,6 +33,9 @@ pub(crate) struct MemoryChain {
     pub(crate) anchors: BTreeMap<u64, StoredAnchor>,
     /// The head the signer last saw ([`owed_in`]); not a row.
     pub(crate) observed: Option<u64>,
+    /// The store's `min_reader_version`; `None` reads as 1, as a store migrated to schema 18
+    /// writes it.
+    pub(crate) min_reader_version: Option<u32>,
 }
 
 fn duplicate(what: &str, key: u64) -> AuditError {
@@ -89,6 +92,10 @@ impl ChainTx for MemoryChain {
         self.checkpoints.insert(cp.seq, cp.clone());
         Ok(true)
     }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        Ok(self.min_reader_version.unwrap_or(1))
+    }
 }
 
 impl CheckpointTx for MemoryChain {
@@ -102,6 +109,11 @@ impl CheckpointTx for MemoryChain {
 }
 
 impl PruneTx for MemoryChain {
+    /// The memory store keeps no imported chain.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        Ok(())
+    }
+
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         Ok(self.anchors.get(&through).cloned())
     }
@@ -283,5 +295,129 @@ impl MemoryChain {
         if let Some(a) = self.anchors.get_mut(&through) {
             a.state = AnchorState::Done;
         }
+    }
+}
+
+#[cfg(test)]
+mod format_gate_tests {
+    use attenuo_core::{
+        AccessInfo, Decision, DecisionRecord, RecordKind, TenancyInfo, TenancyStep,
+    };
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::chain_engine::append_in;
+
+    fn plain(i: u128) -> DecisionRecord {
+        let chain = attenuo_core::DelegationChain {
+            originating_user: attenuo_core::OriginatingUser {
+                subject: "urn:attenuo:admin".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: OffsetDateTime::UNIX_EPOCH,
+                attributes: Default::default(),
+            },
+            hops: Vec::new(),
+        };
+        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit", serde_json::json!({}));
+        let mut r = DecisionRecord::new(
+            OffsetDateTime::UNIX_EPOCH,
+            Decision::Allow,
+            "admin_action",
+            &chain,
+            &call,
+            Vec::new(),
+        )
+        .with_kind(RecordKind::Admin);
+        r.id = uuid::Uuid::from_u128(i);
+        r
+    }
+
+    fn with_tenancy(i: u128) -> DecisionRecord {
+        let mut r = plain(i);
+        r.tenancy = Some(TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: "a".repeat(64),
+            platform_kid: "k".into(),
+            default_head_seq: Some(0),
+            default_head_hash: Some(GENESIS_HASH.into()),
+            platform_first_hash: None,
+            marker: "b".repeat(64),
+        });
+        r
+    }
+
+    fn with_access(i: u128) -> DecisionRecord {
+        let mut r = plain(i);
+        r.access = Some(AccessInfo {
+            tenant: "acme".into(),
+            reason: "ticket".into(),
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+            tenant_record_id: uuid::Uuid::from_u128(1),
+            platform_record_id: uuid::Uuid::from_u128(2),
+        });
+        r
+    }
+
+    /// Rule 5 of the tenancy design: a record with a member of format 2 is never appended to
+    /// a store whose `min_reader_version` is 1. The whole batch is refused, with the records
+    /// back in order and nothing written, whichever member it carries and wherever in the
+    /// batch it is; at `min_reader_version` 2 the same batch is appended.
+    #[test]
+    fn a_v2_member_is_refused_below_reader_version_2() {
+        for v2 in [with_tenancy(10), with_access(10)] {
+            let batch = vec![plain(1), v2.clone(), plain(2)];
+            let mut chain = MemoryChain::default();
+            let (err, back) = match append_in(&mut chain, batch.clone(), None, false) {
+                Err(failure) => failure,
+                Ok(_) => panic!("a format 2 record was appended below reader version 2"),
+            };
+            assert!(
+                matches!(
+                    err,
+                    AuditError::FormatGate {
+                        needed: 2,
+                        min_reader_version: 1
+                    }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(back, batch);
+            assert!(chain.entries.is_empty());
+
+            chain.min_reader_version = Some(2);
+            let appended = append_in(&mut chain, batch.clone(), None, false).unwrap();
+            assert_eq!(appended.entries.len(), 3);
+            assert_eq!(appended.entries[1].record, v2);
+        }
+    }
+
+    /// A batch of records of the first format never reads the store's gate: a store that
+    /// cannot answer it still takes them.
+    #[test]
+    fn records_of_the_first_format_never_read_the_gate() {
+        struct NoGate(MemoryChain);
+        impl ChainTx for NoGate {
+            fn head_link(&mut self) -> Result<(u64, String), AuditError> {
+                self.0.head_link()
+            }
+            fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
+                self.0.newest_checkpoint_seq()
+            }
+            fn insert_entry(&mut self, e: &AuditEntry, json: &str) -> Result<(), AuditError> {
+                self.0.insert_entry(e, json)
+            }
+            fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+                self.0.checkpoint_at(seq)
+            }
+            fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
+                self.0.insert_checkpoint_if_absent(cp)
+            }
+            fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+                panic!("the gate was read for records of the first format")
+            }
+        }
+        let mut tx = NoGate(MemoryChain::default());
+        let appended = append_in(&mut tx, vec![plain(1), plain(2)], Some(10), false).unwrap();
+        assert_eq!(appended.head, 2);
     }
 }

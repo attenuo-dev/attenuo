@@ -4,7 +4,7 @@ Thank you for considering a contribution. This document is the whole process; if
 
 ## Ground rules
 
-- No direct pushes to `main`. Every change goes through a branch and a pull request. Branch protection enforces this once the repository is public; before that it was kept by practice.
+- No direct pushes to `main`. Every change, the maintainer's own included, goes through a branch and a pull request, and CI runs on every pull request. The maintainer merges once CI is green. A second reviewer will be required once there is a second maintainer.
 - A PR is mergeable when fmt, clippy (`-D warnings`), the full test suite and the supply-chain checks pass, and new behaviour has tests.
 - Design decisions are recorded as ADRs in `docs/decisions/` (one file per decision, numbered). See [docs/decisions/README.md](docs/decisions/README.md).
 - Changes to the token format, policy request shape, audit schema or public API need an RFC first. See [docs/spec/README.md](docs/spec/README.md).
@@ -117,13 +117,13 @@ Signed-off-by: Jane Doe <jane@example.com>
 
 ### Developer Certificate of Origin
 
-We use the [DCO](https://developercertificate.org/) instead of a CLA. By signing off a commit you certify that you wrote the change or otherwise have the right to submit it under the project's Apache-2.0 licence. Sign off every commit:
+We use the [DCO](https://developercertificate.org/) instead of a CLA. By signing off a commit you certify that you wrote the change or otherwise have the right to submit it under the project's Apache-2.0 licence. If you are not a maintainer, please sign off every commit:
 
 ```sh
 git commit -s
 ```
 
-Sign-off is required from the first public release on; earlier history is exempt. This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name and email must be real and must match the commit author. A PR with unsigned commits will be asked to rebase with `git rebase --signoff`. (When the DCO GitHub App is enabled on the repository, it enforces this automatically.)
+This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine. If a commit in your PR has no sign-off, you will be asked to add it with `git rebase --signoff`. No CI check enforces this yet.
 
 ## Pull requests
 
@@ -144,7 +144,7 @@ A change is done when all of the following hold:
 4. `CHANGELOG.md` has an entry under `Unreleased` if the change is visible to users (new feature, behaviour change, fix, security fix).
 5. An ADR or RFC exists for any design decision the change embodies, and its status is updated if the change implements it.
 6. Reference docs (`docs/reference/`) and any design note, ADR or guide that described the old behaviour say what is true after the change; a note's open questions and a guide's limits lose what the change closed. The durable record of a change is its `CHANGELOG.md` entry and its pull request description, so say there what changed and why.
-7. Commits are signed off and in conventional form; the PR has at least one maintainer approval.
+7. Commits are in conventional form and, from contributors who are not maintainers, signed off. CI is green. Once there is a second maintainer, the PR also needs an approving review from someone other than its author.
 
 ## Releases
 

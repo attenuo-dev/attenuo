@@ -191,6 +191,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "socket2",
+ "subtle",
  "tempfile",
  "thiserror",
  "time",
@@ -200,6 +201,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -262,6 +264,22 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "attenuo-kms"
+version = "0.2.1"
+dependencies = [
+ "attenuo-core",
+ "attenuo-kms",
+ "base64 0.23.1",
+ "ring",
+ "rustix",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

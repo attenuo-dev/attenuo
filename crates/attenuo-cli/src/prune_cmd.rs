@@ -54,7 +54,7 @@ fn refusal(e: &anyhow::Error) -> Option<(String, String)> {
     let code = api.code.as_deref().filter(|c| REFUSALS.contains(c))?;
     Some((
         code.to_string(),
-        render::escape_controls(api.detail.as_deref().unwrap_or_default()),
+        render::escape_quoted(api.detail.as_deref().unwrap_or_default()),
     ))
 }
 
@@ -67,8 +67,9 @@ fn no(json: bool, body: Value, lines: &[String]) -> Result<Outcome> {
         }
         print_json(&v)?;
     } else {
+        // The lines quote the server's answer: escaped here, once for all of them.
         for line in lines {
-            errln!("{line}");
+            errln!("{}", render::escape_quoted(line));
         }
     }
     Ok(Outcome::No)
@@ -106,7 +107,7 @@ pub(crate) async fn audit_prune(client: &Client, args: &PruneArgs, json: bool) -
             print_json(&json!({"ok": false, "plan": plan}))?;
         } else {
             for line in plan_lines(&plan) {
-                outln!("{line}")?;
+                outln!("{}", render::escape_quoted(&line))?;
             }
         }
         return Ok(Outcome::No);
@@ -116,7 +117,7 @@ pub(crate) async fn audit_prune(client: &Client, args: &PruneArgs, json: bool) -
             print_json(&json!({"ok": true, "plan": plan}))?;
         } else {
             for line in plan_lines(&plan) {
-                outln!("{line}")?;
+                outln!("{}", render::escape_quoted(&line))?;
             }
             outln!("dry run: nothing was exported or pruned")?;
         }
@@ -332,7 +333,7 @@ async fn export_archive(client: &Client, from: u64, through: u64, tmp: &Path) ->
     );
     let resp = client.admin_get_stream(&path).await?;
     let mut sink = std::io::BufWriter::new(file);
-    write_export(resp, ExportFormat::Jsonl, &mut sink).await?;
+    write_export(resp, ExportFormat::Jsonl, false, &mut sink).await?;
     sink.flush()?;
     let file = sink.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
@@ -484,6 +485,15 @@ fn anchor_problems(
         Err(e) => return vec![format!("the answer's anchor is malformed: {e}")],
     };
     let mut out = Vec::new();
+    // This command prunes the default chain: an anchor that names a tenant is not its answer,
+    // and the keys here carry no chain form to judge one (a tenant's chain may hold a section
+    // imported from a source store, whose keys vouch for that section only).
+    if let Some(t) = &a.tenant {
+        out.push(format!(
+            "the anchor names tenant `{t}`: this command prunes the default chain only"
+        ));
+        return out;
+    }
     if let Err(why) = keys.verify_anchor(&a) {
         out.push(format!("the anchor's signature: {why}"));
     }
@@ -560,7 +570,6 @@ async fn post_prune(
                 } else {
                     lines.push(repeat.clone());
                 }
-                let lines: Vec<String> = lines.iter().map(|l| render::escape_controls(l)).collect();
                 return no(
                     json,
                     json!({"refused": {"code": code, "detail": detail}}),
@@ -605,7 +614,7 @@ async fn post_prune(
         }))?;
     } else {
         for line in prune_lines(&resp) {
-            outln!("{line}")?;
+            outln!("{}", render::escape_quoted(&line))?;
         }
     }
     Ok(Outcome::Ok)
@@ -758,6 +767,59 @@ fn prune_lines(resp: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An anchor that names a tenant is not this command's answer, however good its signature:
+    /// the keys here carry no chain form, so it is reported and nothing else of it is judged.
+    #[test]
+    fn an_anchor_of_a_tenants_chain_is_refused() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let signer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        let keys = CheckpointKeys::from_jwks(&json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "kid": signer.kid(),
+            "x": URL_SAFE_NO_PAD.encode(signer.public_key()),
+        }]}))
+        .unwrap();
+        let hash = "0".repeat(64);
+        let sign = |chain: &attenuo_audit::ChainRef| {
+            Anchor::sign_in(
+                &signer,
+                chain,
+                0,
+                &hash,
+                1,
+                &hash,
+                None,
+                Some("d".into()),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+        };
+        let export = Export {
+            header: None,
+            entries: Vec::new(),
+            checkpoints: Vec::new(),
+        };
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        let tenant = sign(&attenuo_audit::ChainRef::of(&acme));
+        assert_eq!(keys.verify_anchor(&tenant), Ok(()));
+        let problems = anchor_problems(&json!({ "anchor": tenant }), &export, "d", &keys);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("names tenant `acme`"), "{problems:?}");
+        // The same anchor of the default chain is judged as before.
+        let own = sign(&attenuo_audit::ChainRef::default_chain());
+        let problems = anchor_problems(&json!({ "anchor": own }), &export, "d", &keys);
+        assert!(
+            problems.iter().all(|p| !p.contains("tenant")),
+            "{problems:?}"
+        );
+    }
 
     #[test]
     fn a_partial_file_sits_next_to_the_archive() {

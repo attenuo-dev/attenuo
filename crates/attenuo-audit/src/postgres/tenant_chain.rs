@@ -41,9 +41,11 @@ use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
 use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
-use crate::chain::{ChainRef, CHAIN_GENESIS_VERSION};
+use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain};
-use crate::chains::{stamped, tenant_chain, AuditChainsIn};
+use crate::chains::{
+    check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
+};
 use crate::checkpoint::{
     verify_with_checkpoints_in, version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -61,6 +63,10 @@ macro_rules! tenant_entry_columns {
          policy_ids, record_json, kind, chain_id"
     };
 }
+
+/// What [`PostgresAudit::tenant_verify_snapshot`] reads: the head seq, the newest row's seq,
+/// the checkpoints and anchors as stored, and the chain in its stored form.
+pub(super) type VerifySnapshot = (u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>, ChainRef);
 
 /// Rows one page of a tenant chain's verify reads.
 const VERIFY_PAGE: i64 = 1000;
@@ -81,6 +87,8 @@ pub(super) struct PgTenantTx<'a, 'c> {
     head: Option<(u64, String)>,
     last: Option<u64>,
     rows: Vec<(AuditEntry, String)>,
+    /// The chain in its stored form, read with the head ([`PgTenantTx::stored`]).
+    stored: Option<ChainRef>,
 }
 
 impl<'a, 'c> PgTenantTx<'a, 'c> {
@@ -102,7 +110,19 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             head: None,
             last: None,
             rows: Vec::new(),
+            stored: None,
         })
+    }
+
+    /// The chain in its stored form (its `chain_meta` row, read with its head): what its
+    /// rows, checkpoints and anchors are read and checked as. [`ChainRef::of`] before the
+    /// chain's first write.
+    pub(super) fn stored(&mut self) -> Result<ChainRef, AuditError> {
+        self.head_link()?;
+        Ok(self
+            .stored
+            .clone()
+            .unwrap_or_else(|| ChainRef::of(self.tenant)))
     }
 
     /// The tenant's name, for the statements of its pending rows (`pending.rs`).
@@ -124,21 +144,28 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
     }
 
     /// The head of the chain: in a write transaction made at genesis when missing (with its
-    /// `chain_meta` row) and locked `FOR UPDATE`; in a read, `(0, genesis)` when missing.
+    /// `chain_meta` row) and locked `FOR UPDATE`; in a read, `(0, genesis)` when missing. The
+    /// chain's `chain_meta` row is read with it ([`PgTenantTx::stored`]). Neither row is made
+    /// when it is there already: the insert's guards would refuse the head of an imported
+    /// chain at genesis before `ON CONFLICT` is reached.
     fn read_head(&mut self) -> Result<(u64, String), AuditError> {
         let t = self.tenant.as_str();
         if self.lock {
             let epoch = self.epoch()?;
-            let genesis = self.chain.genesis_hash();
+            let genesis = ChainRef::of(self.tenant).genesis_hash();
             let version = i32::try_from(CHAIN_GENESIS_VERSION).unwrap_or(i32::MAX);
             self.tx.execute(
                 "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq) \
-                 VALUES ($1, $2, 1) ON CONFLICT (tenant) DO NOTHING",
+                 SELECT $1, $2, 1 \
+                 WHERE NOT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+                 ON CONFLICT (tenant) DO NOTHING",
                 &[&t, &version],
             )?;
             self.tx.execute(
                 "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
-                 VALUES ($1, 0, $2, $3) ON CONFLICT (tenant) DO NOTHING",
+                 SELECT $1, 0, $2, $3 \
+                 WHERE NOT EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+                 ON CONFLICT (tenant) DO NOTHING",
                 &[&t, &genesis, &epoch],
             )?;
             // A wait for the head that ends at `lock_timeout` or, first with the defaults,
@@ -146,19 +173,33 @@ impl<'a, 'c> PgTenantTx<'a, 'c> {
             let row = self
                 .tx
                 .query_one(
-                    "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1 FOR UPDATE",
+                    "SELECT h.seq, h.entry_hash, m.genesis_version, m.base_seq, m.v2_from_seq \
+                     FROM tenant_audit_heads h JOIN chain_meta m ON m.tenant = h.tenant \
+                     WHERE h.tenant = $1 FOR UPDATE OF h",
                     &[&t],
                 )
                 .map_err(|e| super::busy_on_wait(e, crate::chain_share::CHAIN_BUSY))?;
+            self.stored = Some(self.chain_of_row(&row, 2)?);
             return Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?));
         }
         match self.tx.query_opt(
-            "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
+            "SELECT h.seq, h.entry_hash, m.genesis_version, m.base_seq, m.v2_from_seq \
+             FROM tenant_audit_heads h JOIN chain_meta m ON m.tenant = h.tenant \
+             WHERE h.tenant = $1",
             &[&t],
         )? {
-            Some(row) => Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?)),
-            None => Ok((0, self.chain.genesis_hash())),
+            Some(row) => {
+                self.stored = Some(self.chain_of_row(&row, 2)?);
+                Ok((seq_of(get(&row, 0)?)?, get(&row, 1)?))
+            }
+            None => Ok((0, ChainRef::of(self.tenant).genesis_hash())),
         }
+    }
+
+    /// The chain of this tenant in the form the `chain_meta` columns of `row` give it, from
+    /// column `at` on (`genesis_version`, `base_seq`, `v2_from_seq`).
+    fn chain_of_row(&self, row: &tokio_postgres::Row, at: usize) -> Result<ChainRef, AuditError> {
+        chain_of_meta_row(self.tenant, row, at)
     }
 
     /// Write the buffered rows, in seq order, and move this tenant's head over them: exactly
@@ -261,14 +302,28 @@ impl ChainTx for PgTenantTx<'_, '_> {
     /// The newest checkpoint of the chain at or below its head that verifies under a key
     /// this handle trusts (`Trust::tenant_checkpoint`), among the newest [`SCAN_MAX`] rows: a
     /// row nobody signed does not shorten the unsigned tail.
+    ///
+    /// Never below one before `v2_from_seq` of an imported chain: its imported section is the
+    /// source's to have signed.
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
         if let Some(l) = self.last {
             return Ok(l);
         }
         let (head, _) = self.head_link()?;
-        let newest = trust::tenant_newest_signed_seq(self.tx, self.trust, self.chain, head)?;
+        let stored = self.stored()?;
+        let newest = trust::tenant_newest_signed_seq(self.tx, self.trust, &stored, head)?
+            .max(signed_floor(stored.meta()));
         self.last = Some(newest);
         Ok(newest)
+    }
+
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        let meta = self.stored()?.meta();
+        Ok(if meta.is_imported() {
+            meta.v2_from_seq()
+        } else {
+            0
+        })
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
@@ -282,19 +337,23 @@ impl ChainTx for PgTenantTx<'_, '_> {
     /// Only a checkpoint of this chain whose signature verifies.
     fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         self.flush()?;
-        trust::tenant_signed_checkpoint_at(self.tx, self.trust, self.chain, seq)
+        let stored = self.stored()?;
+        trust::tenant_signed_checkpoint_at(self.tx, self.trust, &stored, seq)
     }
 
     /// A checkpoint that is not a version 2 checkpoint of this chain's tenant is refused
-    /// before anything is written. A row at its seq that does not verify is refused, as for
-    /// the default chain.
+    /// before anything is written, and so is one below `v2_from_seq` of an imported chain:
+    /// the store signs no checkpoint of an imported section. A row at its seq that does not
+    /// verify is refused, as for the default chain.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
-        if let Some(problem) = version_problem(self.chain, cp.tenant.as_deref()) {
+        let stored = self.stored()?;
+        let problem = version_problem(&stored, cp.seq, cp.tenant.as_deref())
+            .or_else(|| version_problem(self.chain, cp.seq, cp.tenant.as_deref()));
+        if let Some(problem) = problem {
             return Err(AuditError::ChainNotServed(problem));
         }
         self.flush()?;
-        self.head_link()?;
-        let n = trust::tenant_insert_checkpoint(self.tx, self.chain, cp)?;
+        let n = trust::tenant_insert_checkpoint(self.tx, &stored, cp)?;
         if n {
             let newest = self.last.unwrap_or(0).max(cp.seq);
             self.last = Some(newest);
@@ -307,6 +366,10 @@ impl ChainTx for PgTenantTx<'_, '_> {
             });
         }
         Ok(false)
+    }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        super::log::min_reader_version_in(self.tx)
     }
 }
 
@@ -334,7 +397,8 @@ impl CheckpointTx for PgTenantTx<'_, '_> {
     /// (`trust::tenant_signed_anchor`).
     fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
         self.flush()?;
-        trust::tenant_signed_anchor(self.tx, self.trust, self.chain)
+        let stored = self.stored()?;
+        trust::tenant_signed_anchor(self.tx, self.trust, &stored)
     }
 }
 
@@ -637,15 +701,16 @@ impl PostgresAudit {
         )
     }
 
-    /// `(head seq, newest row seq, checkpoints and anchors as stored)` of `tenant`'s chain, in
-    /// one fenced snapshot of that tenant.
+    /// `(head seq, newest row seq, checkpoints and anchors as stored, the chain in its stored
+    /// form)` of `tenant`'s chain, in one fenced snapshot of that tenant.
     pub(super) fn tenant_verify_snapshot(
         &self,
         tenant: &TenantId,
-    ) -> Result<(u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
-        let chain = tenant_chain(tenant)?;
+    ) -> Result<VerifySnapshot, AuditError> {
+        tenant_chain(tenant)?;
         let t = tenant.as_str();
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             let r = tx.query_one(
                 "SELECT (SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
                  (SELECT COALESCE(max(seq), 0) FROM tenant_audit WHERE tenant = $1)",
@@ -662,7 +727,7 @@ impl PostgresAudit {
                 .into_iter()
                 .map(trust::Unverified::for_verify)
                 .collect();
-            Ok((head, top, cps, anchors))
+            Ok((head, top, cps, anchors, chain))
         })
     }
 
@@ -788,6 +853,230 @@ impl PostgresAudit {
     }
 }
 
+/// The chain of `tenant` in the form the `chain_meta` columns of `row` give it, from column
+/// `at` on (`genesis_version`, `base_seq`, `v2_from_seq`).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a row that is not a form this build reads.
+pub(super) fn chain_of_meta_row(
+    tenant: &TenantId,
+    row: &tokio_postgres::Row,
+    at: usize,
+) -> Result<ChainRef, AuditError> {
+    let version: i32 = get(row, at)?;
+    let meta = ChainMeta::from_row(
+        i64::from(version),
+        seq_of(get(row, at + 1)?)?,
+        seq_of(get(row, at + 2)?)?,
+    )
+    .map_err(|detail| AuditError::Corrupt { seq: 0, detail })?;
+    ChainRef::with_meta(tenant, meta).map_err(AuditError::ChainNotServed)
+}
+
+/// The `chain_meta` row of `tenant`'s chain, read on `tx` (a transaction of that tenant, or
+/// the platform's): `None` before the chain's first write.
+///
+/// # Errors
+///
+/// A store fault; [`AuditError::Corrupt`] for a row that is not a form this build reads.
+pub(super) fn meta_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {
+    let t = tenant.as_str();
+    tx.query_opt(
+        "SELECT genesis_version, base_seq, v2_from_seq FROM chain_meta WHERE tenant = $1",
+        &[&t],
+    )?
+    .map(|row| chain_of_meta_row(tenant, &row, 0).map(|c| c.meta()))
+    .transpose()
+}
+
+/// The chain of `tenant` in its stored form, read on `tx`: as the store starts it
+/// ([`ChainRef::of`]) before its first write.
+///
+/// # Errors
+///
+/// As [`meta_in`].
+pub(super) fn stored_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<ChainRef, AuditError> {
+    match meta_in(tx, tenant)? {
+        None => Ok(ChainRef::of(tenant)),
+        Some(meta) => ChainRef::with_meta(tenant, meta).map_err(AuditError::ChainNotServed),
+    }
+}
+
+/// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
+/// or an anchor. An import is refused for a tenant that does.
+///
+/// # Errors
+///
+/// A store fault.
+fn chain_in_use(tx: &mut Tx<'_>, t: &str) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM chain_meta WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_heads WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_checkpoints WHERE tenant = $1) \
+             OR EXISTS (SELECT 1 FROM tenant_audit_anchors WHERE tenant = $1)",
+            &[&t],
+        )?,
+        0,
+    )
+}
+
+/// An imported anchor of the tenant chain `chain`, stored as it was held at its source: its
+/// state and its shipped time kept. The trigger lets only an anchor of the imported section,
+/// written before any row, take this path.
+///
+/// # Errors
+///
+/// A store fault; the trigger's refusal.
+fn import_anchor(tx: &mut Tx<'_>, chain: &ChainRef, s: &StoredAnchor) -> Result<(), AuditError> {
+    let t = chain
+        .tenant()
+        .map(TenantId::as_str)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant's chain".into()))?;
+    let a = &s.anchor;
+    let through = big(a.through_seq, "seq")?;
+    let prune = big(a.prune_seq, "seq")?;
+    let previous = a.previous_through_seq.map(|p| big(p, "seq")).transpose()?;
+    tx.execute(
+        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+         shipped_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        &[
+            &t,
+            &through,
+            &a.through_hash,
+            &prune,
+            &a.prune_entry_hash,
+            &previous,
+            &a.archive_sha256,
+            &a.at,
+            &a.kid,
+            &a.signature,
+            &s.state.as_str(),
+            &s.shipped_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The number of checkpoints and of anchors the tenant `t` holds: an import reads them back
+/// before it commits.
+///
+/// # Errors
+///
+/// A store fault.
+fn import_counts(tx: &mut Tx<'_>, t: &str) -> Result<(i64, i64), AuditError> {
+    let r = tx.query_one(
+        "SELECT (SELECT count(*) FROM tenant_checkpoints WHERE tenant = $1), \
+                (SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1)",
+        &[&t],
+    )?;
+    Ok((get(&r, 0)?, get(&r, 1)?))
+}
+
+/// Write `import` as the imported chain `chain` (named with the form [`check_import`] gave it)
+/// in `tx`, a fenced write transaction of its tenant, and read it back: the `chain_meta` row,
+/// the anchors oldest first (as the source stored them), the head at `base_seq` (the genesis,
+/// or the newest anchor's boundary hash), the rows with the head moved over them, then the
+/// checkpoints. The triggers of version 19 hold each to the imported form and to the owner's
+/// role. Nothing is committed here.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] when the tenant holds any row of a chain already, or when
+/// what was read back is not what was written; a store fault, including a trigger's refusal.
+pub(super) fn import_in(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    import: &ChainImport,
+) -> Result<(), AuditError> {
+    let tenant = chain
+        .tenant()
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the chain is not of the imported form",
+        ));
+    }
+    let t = tenant.as_str();
+    let epoch = tx.epoch.ok_or_else(|| {
+        AuditError::Storage("an imported chain written in a transaction without the fence".into())
+    })?;
+    let used = chain_in_use(tx, t)?;
+    if used {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "the tenant holds a chain already",
+        ));
+    }
+    let version = i32::try_from(meta.genesis_version()).unwrap_or(i32::MAX);
+    let base = big(meta.base_seq(), "seq")?;
+    let v2_from = big(meta.v2_from_seq(), "seq")?;
+    tx.execute(
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
+         VALUES ($1, $2, $3, $4)",
+        &[&t, &version, &v2_from, &base],
+    )?;
+    for s in &import.anchors {
+        import_anchor(tx, chain, s)?;
+    }
+    let start = match import.anchors.last() {
+        Some(s) => s.anchor.through_hash.clone(),
+        None => crate::log::GENESIS_HASH.to_string(),
+    };
+    tx.execute(
+        "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) VALUES ($1, $2, $3, $4)",
+        &[&t, &base, &start, &epoch],
+    )?;
+    let trust = Trust::default();
+    let mut ctx = PgTenantTx::new(tx, chain, &trust, true)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+    for entry in &import.entries {
+        let json = crate::log::canonical_record_json(&entry.record);
+        ctx.insert_entry(entry, &json)?;
+    }
+    ctx.flush()?;
+    let found_head = ctx.head_link()?;
+    let found_chain = ctx.stored()?;
+    for cp in &import.checkpoints {
+        if !trust::tenant_insert_checkpoint(tx, chain, cp)? {
+            return Err(crate::chains::import_refused(
+                tenant,
+                "two checkpoint rows of the import share a seq",
+            ));
+        }
+    }
+    // Read back in the same transaction: the form, the head and the counts.
+    let r = tx.query_one(
+        "SELECT (SELECT count(*) FROM tenant_audit WHERE tenant = $1), \
+                (SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
+                (SELECT entry_hash FROM tenant_audit_heads WHERE tenant = $1)",
+        &[&t],
+    )?;
+    let (checkpoints, anchors) = import_counts(tx, t)?;
+    let counts = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let head = import.entries.last().map(|e| (e.seq, e.entry_hash.clone()));
+    let stored_head = (seq_of(get::<i64>(&r, 1)?)?, get::<String>(&r, 2)?);
+    if meta_in(tx, tenant)? != Some(meta)
+        || found_chain.meta() != meta
+        || head.as_ref() != Some(&found_head)
+        || head != Some(stored_head)
+        || get::<i64>(&r, 0)? != counts(import.entries.len())
+        || checkpoints != counts(import.checkpoints.len())
+        || anchors != counts(import.anchors.len())
+    {
+        return Err(crate::chains::import_refused(
+            tenant,
+            "what was read back is not what was written",
+        ));
+    }
+    Ok(())
+}
+
 /// The entry of the tenant chain `chain` at `seq`, read on `tx`.
 ///
 /// # Errors
@@ -875,9 +1164,27 @@ fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     Ok(heads)
 }
 
+/// Keys a chain takes from the other chains, each with how it holds it, for the log
+/// (`take_from_others`).
+type Taken = Vec<(String, &'static str)>;
+
 /// A seq as a `bigint`, saturating.
 fn bound_of(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+impl PostgresAudit {
+    /// The `kid`s that signed a row of the imported section of the chain of `tenant`
+    /// (`trust::tenant_imported_kids`).
+    fn imported_kids(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
+            trust::tenant_imported_kids(tx, &chain)
+        })
+    }
 }
 
 impl AuditChainsIn for PostgresAudit {
@@ -889,7 +1196,30 @@ impl AuditChainsIn for PostgresAudit {
         tenant_chain(tenant)?;
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
-            self.chain_check_kids(tenant, &[s.kid()])?;
+            // A key another chain holds only under a ceiling may be taken as a signer: the
+            // signer's private key is here, which a public key listed elsewhere never proves.
+            // That chain gives it up when this chain's trust is put in force
+            // (`chain_apply_trust`), not here, and this chain trusts it only then
+            // (`set_signer_pg`): a trust refused then leaves the other chain the key, and the
+            // server then sets this chain's signer to none.
+            self.check_kids_against(tenant, &[s.kid()], false)?;
+            // A store fault leaves the chain with no signer and no key (fail closed): neither
+            // the new signer, which is not checked, nor the old one, which the new keys may
+            // have dropped, signs or is trusted until the chain's keys are given again.
+            let imported = match self.imported_kids(tenant) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.inner.chain_keys.set_signer_pg(tenant, None);
+                    return Err(self.fail_closed(tenant, e));
+                }
+            };
+            let trust = self
+                .inner
+                .chain_keys
+                .given_trust(tenant)
+                .map(|t| t.state())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
         }
         Ok(self.inner.chain_keys.set_signer_pg(tenant, signer))
     }
@@ -914,8 +1244,47 @@ impl AuditChainsIn for PostgresAudit {
             return Ok(());
         }
         let _changing = self.inner.chain_keys.changing();
-        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
-        self.chain_check_kids(tenant, &kids)?;
+        // Only the chain's own ceilings count for it: one of another chain's is left out with
+        // its key.
+        let mut plan = plan.for_chain(tenant);
+        // The keys the plan lists with no ceiling (in its trust, or as a source store's key).
+        // One it holds under a ceiling is read again from the stored rows below.
+        let listed: Vec<String> = plan
+            .kids()
+            .filter(|k| plan.ceiling(k).is_none())
+            .map(str::to_owned)
+            .collect();
+        // The store's keys, another chain's signer, and a key another chain lists with no
+        // ceiling refuse the plan, as before schema 20; a key another chain holds under a
+        // ceiling is settled below, never refusing the plan.
+        self.check_kids_against(tenant, &listed, false)?;
+        let signer = self.chain_signer_kid(tenant);
+        let contested = self.capped_elsewhere(tenant, listed.iter().chain(signer.as_ref()));
+        // A store fault from here on puts in force a trust of the chain's signer alone and
+        // answers the fault: the keys this plan left out are no longer trusted (fail closed),
+        // and the rows other keys signed read as unsigned until the keys are given again.
+        let imported = match self.imported_kids(tenant) {
+            Ok(i) => i,
+            Err(e) => return Err(self.fail_closed(tenant, e)),
+        };
+        let mut taken = match self.settle_contested(tenant, &mut plan, signer.as_deref(), contested)
+        {
+            Ok(t) => t,
+            Err(e) => return Err(self.fail_closed(tenant, e)),
+        };
+        let (plan, from_stored) = match self.with_stored_ceilings(tenant, plan, &imported) {
+            Ok(p) => p,
+            Err(e) => return Err(self.fail_closed(tenant, e)),
+        };
+        crate::chains::refuse_source_key_promoted(tenant, &imported, &plan, signer.as_deref())?;
+        taken.extend(from_stored);
+        // The other chains give up the keys taken before this trust is put in force. Readers do
+        // not hold `changing`, so in the moment between the two a reader may see no chain
+        // trust a key taken (fail closed). Never two: the signer's key was not added at the
+        // signer step while another chain held it under a ceiling (`set_signer_pg`), and a
+        // fault on the way here takes it before the signer-alone trust (`fail_closed`); a
+        // refusal leaves it with the other chain.
+        self.take_from_others(tenant, &taken);
         self.inner.chain_keys.put_trust_pg(tenant, plan);
         Ok(())
     }
@@ -936,27 +1305,16 @@ impl AuditChainsIn for PostgresAudit {
             .collect()
     }
 
+    /// Every key of every other chain counts, one it holds under a ceiling included, for a
+    /// tenant's chain and for the store's own chain alike: the default tenant is refused a key
+    /// a tenant's chain holds under a ceiling, as the server's checks of the platform's keys
+    /// refuse it (`lock_for_platform_keys`, `platform_keys_win`). The store's own keys are
+    /// checked for a tenant's chain only. This check is the strict one, for the steps that
+    /// only plan: the steps that put keys in force (`chain_set_signer`, `chain_apply_trust`)
+    /// let a chain take a key another chain holds under a ceiling when it signs with it, or
+    /// lists it and signed a retained row of its own chain with it (`settle_contested`).
     fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
-        if !self.inner.chain_keys.own_required() {
-            return Ok(());
-        }
-        // The store's own keys matter only to a tenant's chain; for the store's own chain they
-        // are not read (a prepared swap of its signer holds the signer's lock while its trust
-        // is planned).
-        let mut store = std::collections::BTreeSet::new();
-        if !tenant.is_default() {
-            store.extend(
-                crate::AuditLog::checkpoint_trust(self)
-                    .kids()
-                    .map(str::to_owned),
-            );
-            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
-        }
-        let chains = self
-            .inner
-            .chain_keys
-            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
-        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
+        self.check_kids_against(tenant, kids, true)
     }
 
     fn chains_own_keys_required(&self) -> bool {
@@ -1070,8 +1428,7 @@ impl AuditChainsIn for PostgresAudit {
     }
 
     fn chain_verify(&self, tenant: &TenantId) -> Result<VerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, top, _, anchors) = self.tenant_verify_snapshot(tenant)?;
+        let (head, top, _, anchors, chain) = self.tenant_verify_snapshot(tenant)?;
         match anchors.last() {
             None => verify_entries_in(&chain, self.tenant_entries_through(tenant, None, head, top)),
             // Without keys the anchor's signature cannot be checked: the chain is walked from
@@ -1097,8 +1454,7 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, top, checkpoints, anchors) = self.tenant_verify_snapshot(tenant)?;
+        let (head, top, checkpoints, anchors, chain) = self.tenant_verify_snapshot(tenant)?;
         self.tenant_verify_from(&chain, tenant, (head, top), &checkpoints, &anchors, keys)
     }
 
@@ -1126,7 +1482,9 @@ impl AuditChainsIn for PostgresAudit {
                 Some(r) => (seq_of(get(&r, 0)?)?, get::<String>(&r, 1)?),
                 None => (0, chain.genesis_hash()),
             };
-            let existing = trust::tenant_checkpoint_at(tx, trust, &chain, head.0)?;
+            let stored = stored_in(tx, tenant)?;
+            crate::chains::refuse_imported_head(&stored, head.0)?;
+            let existing = trust::tenant_checkpoint_at(tx, trust, &stored, head.0)?;
             Ok((head, existing))
         })?;
         match existing {
@@ -1165,11 +1523,12 @@ impl AuditChainsIn for PostgresAudit {
         from: u64,
         to: u64,
     ) -> Result<Vec<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let (lo, hi) = (bound_of(from), bound_of(to));
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_between(tx, trust, &chain, lo, hi)
         })
     }
@@ -1181,8 +1540,8 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         now: OffsetDateTime,
     ) -> Result<Option<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
-        let (head, last) = self.tenant_head_and_newest(tenant, &chain)?;
+        tenant_chain(tenant)?;
+        let (head, last) = self.tenant_head_and_newest(tenant)?;
         if head == 0 || head <= last {
             return Ok(None);
         }
@@ -1205,10 +1564,11 @@ impl AuditChainsIn for PostgresAudit {
         before: u64,
         n: usize,
     ) -> Result<Vec<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_before(tx, trust, &chain, before, n)
         })
     }
@@ -1219,10 +1579,11 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         seq: u64,
     ) -> Result<Option<Checkpoint>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             trust::tenant_signed_covering(tx, trust, &chain, seq)
         })
     }
@@ -1232,18 +1593,28 @@ impl AuditChainsIn for PostgresAudit {
         &self,
         tenant: &TenantId,
     ) -> Result<std::collections::BTreeSet<String>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
-        self.inner
-            .store
-            .tenant_fenced_snapshot(tenant, |tx| trust::tenant_named_kids(tx, trust, &chain))
+        self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
+            trust::tenant_named_kids(tx, trust, &chain)
+        })
     }
 
     /// The chains whose head is past their newest checkpoint that verifies, read in one
     /// platform snapshot, then asked of the signer together.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
         let moved = with_chain_heads(&self.inner.store, |tx, heads| {
+            // The imported chains, with the last seq of their imported section: nothing there
+            // is the store's to sign.
+            let mut floors = std::collections::BTreeMap::new();
+            for r in tx.query(
+                "SELECT tenant, v2_from_seq - 1 FROM chain_meta WHERE genesis_version = 1",
+                &[],
+            )? {
+                floors.insert(get::<String>(&r, 0)?, seq_of(get(&r, 1)?)?);
+            }
             let mut moved = Vec::new();
             for (t, head) in heads {
                 // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
@@ -1258,7 +1629,8 @@ impl AuditChainsIn for PostgresAudit {
                 }
                 let chain = ChainRef::of(&t);
                 let trust = self.inner.trust_of(&t);
-                if trust::tenant_newest_signed_seq(tx, &trust, &chain, head)? < head {
+                let floor = floors.get(t.as_str()).copied().unwrap_or(0);
+                if trust::tenant_newest_signed_seq(tx, &trust, &chain, head)?.max(floor) < head {
                     moved.push(t);
                 }
             }
@@ -1273,6 +1645,43 @@ impl AuditChainsIn for PostgresAudit {
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
+    }
+
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {
+        tenant_chain(tenant)?;
+        self.inner
+            .store
+            .tenant_snapshot(tenant, |tx| meta_in(tx, tenant))
+    }
+
+    /// In one fenced write transaction of the tenant (`import_in`), with this handle's
+    /// appends held off as a prune holds them. The guards of version 19 let only a member of
+    /// the schema owner's role write an imported chain: a handle that logs in as the runtime
+    /// role is refused by the database.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        import: &ChainImport,
+        keys: &CheckpointKeys,
+    ) -> Result<ChainMeta, AuditError> {
+        let (meta, chain) = check_import(tenant, import, keys)?;
+        // No change of the chain's keys between the check below and the write.
+        let _changing = self.inner.chain_keys.changing();
+        crate::chains::refuse_own_kid(
+            tenant,
+            import,
+            &self.chain_trust(tenant),
+            self.chain_signer_kid(tenant).as_deref(),
+        )?;
+        let inner = &self.inner;
+        let _gate = inner
+            .gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .store
+            .tenant_write(tenant, |tx| import_in(tx, &chain, import))?;
+        Ok(meta)
     }
 
     /// As the default chain's (`log.rs`), on `tenant_audit` under the tenant's scope, with
@@ -1491,30 +1900,28 @@ impl PostgresAudit {
         sql: &'static str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        let chain = tenant_chain(tenant)?;
+        tenant_chain(tenant)?;
         let trust = &self.inner.trust;
-        let rows = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+        let (rows, chain) = self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
             let floor = bound_of(
                 trust::tenant_trusted_anchor(tx, trust, &chain)?
                     .map_or(0, |a| a.anchor.through_seq),
             );
             let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
             all.push(&floor);
-            tx.query(sql, &all)
+            Ok((tx.query(sql, &all)?, chain))
         })?;
         let entries = rows.iter().map(entry_of).collect::<Result<Vec<_>, _>>()?;
-        crate::chains::own_entries(tenant, entries)
+        crate::chains::own_entries(&chain, entries)
     }
 }
 
 impl PostgresAudit {
     /// `(head seq, newest checkpoint seq that verifies)` of `tenant`'s chain, in one fenced
-    /// snapshot of that tenant.
-    fn tenant_head_and_newest(
-        &self,
-        tenant: &TenantId,
-        chain: &ChainRef,
-    ) -> Result<(u64, u64), AuditError> {
+    /// snapshot of that tenant; never below one before `v2_from_seq` of an imported chain,
+    /// whose imported section is not the store's to sign.
+    fn tenant_head_and_newest(&self, tenant: &TenantId) -> Result<(u64, u64), AuditError> {
         let trust = self.inner.trust_of(tenant);
         let trust = &*trust;
         let t = tenant.as_str();
@@ -1526,10 +1933,9 @@ impl PostgresAudit {
                 Some(r) => seq_of(get(&r, 0)?)?,
                 None => 0,
             };
-            Ok((
-                head,
-                trust::tenant_newest_signed_seq(tx, trust, chain, head)?,
-            ))
+            let chain = stored_in(tx, tenant)?;
+            let newest = trust::tenant_newest_signed_seq(tx, trust, &chain, head)?;
+            Ok((head, newest.max(signed_floor(chain.meta()))))
         })
     }
 
@@ -1559,16 +1965,370 @@ impl PostgresAudit {
     }
 }
 
+impl PostgresAudit {
+    /// `plan` (the trust of the chain of `tenant`) with its keys under a ceiling read again
+    /// from the key ceilings stored for that chain (schema 20, `nodes::verified_chain_ceilings`),
+    /// so a node that puts a trust in force and a node that starts agree, whatever `plan` held.
+    ///
+    /// A key the chain's keys no longer list is trusted up to the lowest ceiling of the rows of
+    /// that chain signed by a key `plan` trusts for every row (not a source store's key, not a
+    /// key under a ceiling), over bytes that name the chain, and only when that key itself
+    /// signed a retained version 2 checkpoint or anchor of the chain at or below the ceiling
+    /// (`trust::tenant_signed_at_or_below`). So a ceiling counts only for the chain it was
+    /// stored for, only when a key of that chain signed it, and only for a key the chain used.
+    /// A key the chain used may since have moved. One that is the store's, another chain's
+    /// signer, listed by another chain that signed a retained row of its own with it, or under
+    /// a ceiling of another chain whose name sorts first is left out (`held_elsewhere`): a
+    /// signer holds the private key, and its holder could sign this chain's rows at or below
+    /// the ceiling. One that another chain only lists, in its trust or as a source store's key,
+    /// with no row of its own signed by it, or holds under a ceiling with a name that sorts
+    /// after this chain's, is taken: the keys given back for the caller to take from those
+    /// chains (`take_from_others`), since a public key merely listed proves nothing. In the
+    /// other order the same holds (`settle_contested`). A ceiling is never given to a key
+    /// `plan` holds as a source store's key, or to a key that signed a row of the imported
+    /// section (`imported`: such a key vouches for that section only). Each row left out is
+    /// logged, and so is a key the chain trusted under a ceiling (in force, or in `plan`) that
+    /// no stored row keeps and `plan` does not list.
+    fn with_stored_ceilings(
+        &self,
+        tenant: &TenantId,
+        mut plan: crate::CheckpointTrust,
+        imported: &std::collections::BTreeSet<String>,
+    ) -> Result<(crate::CheckpointTrust, Taken), AuditError> {
+        // The keys a stored row must be signed by: neither a source store's key nor a key
+        // under a ceiling (a retired key, which signs no ceiling of another).
+        let signers = plan.own_uncapped_keys();
+        // Every key under a ceiling comes from the stored rows, read below. The keys under a
+        // ceiling of the chain before (the trust in force, and the plan's own, since a plan
+        // built from a keys file holds none) are told apart from those after, for the log.
+        let mut before: std::collections::BTreeSet<String> =
+            std::mem::take(&mut plan.ceilings).into_keys().collect();
+        for kid in &before {
+            plan.stored.remove(kid);
+            plan.keys.remove(kid);
+        }
+        if let Some(now) = self.inner.chain_keys.given_trust(tenant).map(|t| t.state()) {
+            if now.ceilings_of() == Some(tenant) {
+                before.extend(now.ceilings().map(|(k, _, _)| k.to_owned()));
+            }
+        }
+        let found = if signers.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = stored_in(tx, tenant)?;
+                let stored = super::nodes::verified_chain_ceilings(tx, tenant, &signers)?;
+                let mut found = Vec::with_capacity(stored.len());
+                for (kid, (key, ceiling)) in stored {
+                    let why = if plan.source.contains_key(&kid) {
+                        Some("is a source store's key")
+                    } else if imported.contains(&kid) {
+                        Some("signed a row of the chain's imported section")
+                    } else if !trust::tenant_signed_at_or_below(tx, &chain, &kid, &key, ceiling)? {
+                        Some("signed no retained row of the chain at or below the ceiling")
+                    } else {
+                        None
+                    };
+                    found.push((kid, key, ceiling, why));
+                }
+                Ok(found)
+            })?
+        };
+        let mut taken = Vec::new();
+        for (kid, key, ceiling, why) in found {
+            let why = match why {
+                Some(why) => Some(why),
+                None => self.held_elsewhere(tenant, &kid)?,
+            };
+            if let Some(why) = why {
+                tracing::warn!(
+                    tenant = %tenant,
+                    kid = %kid,
+                    "a stored key ceiling of the chain names a key that {why}: the key is not \
+                     trusted under that ceiling"
+                );
+                continue;
+            }
+            plan.ceilings.insert(kid.clone(), ceiling);
+            plan.stored.insert(kid.clone());
+            plan.keys.insert(kid.clone(), key);
+            taken.push((kid, "holds it under a ceiling"));
+        }
+        for kid in before
+            .iter()
+            .filter(|k| !plan.ceilings.contains_key(*k) && !plan.keys.contains_key(*k))
+        {
+            tracing::warn!(
+                tenant = %tenant,
+                kid = %kid,
+                "a key the chain trusted under a ceiling is no longer trusted: no stored ceiling \
+                 of the chain names it that verifies under the chain's keys now (its signer was \
+                 dropped?); the rows it signed read as unsigned"
+            );
+        }
+        Ok((plan, taken))
+    }
+}
+
+impl PostgresAudit {
+    /// [`AuditChainsIn::chain_check_kids`], with another chain's keys under a ceiling counted
+    /// as a clash only when `capped` is set (a signer may take such a key).
+    fn check_kids_against(
+        &self,
+        tenant: &TenantId,
+        kids: &[String],
+        capped: bool,
+    ) -> Result<(), AuditError> {
+        if !self.inner.chain_keys.own_required() {
+            return Ok(());
+        }
+        // The store's own keys matter only to a tenant's chain; for the store's own chain they
+        // are not read (a prepared swap of its signer holds the signer's lock while its trust
+        // is planned).
+        let mut store = std::collections::BTreeSet::new();
+        if !tenant.is_default() {
+            store.extend(
+                crate::AuditLog::checkpoint_trust(self)
+                    .kids()
+                    .map(str::to_owned),
+            );
+            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
+        }
+        let chains = self.inner.chain_keys.kids_by_chain(|t| {
+            let trust = self.chain_trust(t);
+            trust
+                .kids()
+                .filter(|k| capped || trust.ceiling(k).is_none())
+                .map(str::to_owned)
+                .collect()
+        });
+        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
+    }
+
+    /// Why a key `kid` that the chain of `tenant` used may not be given a ceiling of that
+    /// chain because of another chain or the store, if it may not. In order: it is the store's;
+    /// it is another chain's signer; another chain lists it with no ceiling and signed a
+    /// retained version 2 row of its own chain with it (`chain_used`, read only here, when
+    /// another chain lists the key); another chain holds it under a ceiling and that chain's
+    /// name sorts before `tenant`'s (two chains that each used the key: the same one keeps it
+    /// whichever is given its keys first). A key another chain merely lists (in its trust with
+    /// no row of its own signed by it, or as a source store's key), or holds under a ceiling
+    /// with a name that sorts after `tenant`'s, is no reason: that chain gives it up
+    /// (`take_from_others`).
+    ///
+    /// # Errors
+    ///
+    /// A store fault while another chain's rows are read.
+    fn held_elsewhere(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+    ) -> Result<Option<&'static str>, AuditError> {
+        if !self.inner.chain_keys.own_required() {
+            return Ok(None);
+        }
+        if crate::AuditLog::checkpoint_trust(self)
+            .kids()
+            .any(|k| k == kid)
+            || crate::AuditLog::checkpoint_signer_kid(self).as_deref() == Some(kid)
+        {
+            return Ok(Some("is the store's"));
+        }
+        for other in self.inner.chain_keys.given() {
+            if other == *tenant {
+                continue;
+            }
+            if self.inner.chain_keys.own_kid(&other).as_deref() == Some(kid) {
+                return Ok(Some("is another chain's signer"));
+            }
+            let theirs = self.chain_trust(&other);
+            if theirs.ceiling(kid).is_some() {
+                if other < *tenant {
+                    return Ok(Some(
+                        "is under a ceiling of another chain whose name sorts first",
+                    ));
+                }
+                continue;
+            }
+            if let Some(key) = theirs.keys.get(kid) {
+                if self.chain_used(&other, kid, key)? {
+                    return Ok(Some(
+                        "is listed by another chain that signed a retained row of its own with it",
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `kid`, with the public key `key`, signed a retained version 2 checkpoint or
+    /// anchor of the chain of `tenant`, at any seq up to its head
+    /// (`trust::tenant_signed_at_or_below`). A row verifies under `key` alone, so only the
+    /// holder of the private key makes one; the runtime role can insert a row that names the
+    /// key, never one that verifies.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn chain_used(&self, tenant: &TenantId, kid: &str, key: &[u8]) -> Result<bool, AuditError> {
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            let chain = stored_in(tx, tenant)?;
+            trust::tenant_signed_at_or_below(tx, &chain, kid, key, u64::MAX)
+        })
+    }
+
+    /// The keys of `kids` that a chain other than `tenant`'s holds under a ceiling.
+    fn capped_elsewhere<'k>(
+        &self,
+        tenant: &TenantId,
+        kids: impl Iterator<Item = &'k String>,
+    ) -> Vec<String> {
+        if !self.inner.chain_keys.own_required() {
+            return Vec::new();
+        }
+        let others: Vec<crate::CheckpointTrust> = self
+            .inner
+            .chain_keys
+            .given()
+            .into_iter()
+            .filter(|o| o != tenant)
+            .map(|o| self.chain_trust(&o))
+            .collect();
+        let mut out: Vec<String> = kids
+            .filter(|k| others.iter().any(|t| t.ceiling(k).is_some()))
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Settle each key of `contested` (keys the chain of `tenant` signs with or lists with no
+    /// ceiling, which another chain holds under a ceiling): the chain takes the key when it
+    /// signs with it, or when `plan` lists it for every row (not as a source store's key) and
+    /// it signed a retained version 2 row of this chain (`chain_used`, read only for such a
+    /// key). Otherwise the key is left out of `plan`, logged, and the rest of the plan stands:
+    /// a public key merely listed proves nothing, and the chain holding it under a ceiling
+    /// keeps it. So a chain that lists such a key ends the same whichever chain is given its
+    /// keys first: without the key, with its other keys. The keys taken are given back, each
+    /// with how this chain holds it, for `take_from_others`.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn settle_contested(
+        &self,
+        tenant: &TenantId,
+        plan: &mut crate::CheckpointTrust,
+        signer: Option<&str>,
+        contested: Vec<String>,
+    ) -> Result<Taken, AuditError> {
+        let mut taken = Vec::with_capacity(contested.len());
+        for kid in contested {
+            if signer == Some(kid.as_str()) {
+                taken.push((kid, "signs with it"));
+                continue;
+            }
+            let used = match plan.keys.get(&kid) {
+                Some(key) if !plan.source.contains_key(&kid) => {
+                    self.chain_used(tenant, &kid, key)?
+                }
+                _ => false,
+            };
+            if !used {
+                plan.keys.remove(&kid);
+                plan.source.remove(&kid);
+                tracing::warn!(
+                    tenant = %tenant,
+                    kid = %kid,
+                    "the chain's keys list a key another chain holds under a ceiling, and it \
+                     signed no retained row of this chain: the key is left out of the chain's \
+                     trust"
+                );
+                continue;
+            }
+            taken.push((kid, "lists it and signed a retained row of its own with it"));
+        }
+        Ok(taken)
+    }
+
+    /// Each chain other than `tenant`'s stops trusting each key of `taken` in any way it holds
+    /// it (for every row, under a ceiling, or as a source store's key), logged: the chain of
+    /// `tenant` takes the key (how, with each key) by the rule of `settle_contested` and
+    /// `held_elsewhere`. Never another chain's signer, nor a key another chain lists and used:
+    /// those refuse the key or leave it out before it is taken. Called with the chains' keys
+    /// held still (`changing`), once every check passed and before this chain's trust is put
+    /// in force.
+    fn take_from_others(&self, tenant: &TenantId, taken: &[(String, &'static str)]) {
+        if !self.inner.chain_keys.own_required() {
+            return;
+        }
+        for other in self.inner.chain_keys.given() {
+            if other == *tenant {
+                continue;
+            }
+            let Some(trust) = self.inner.chain_keys.given_trust(&other) else {
+                continue;
+            };
+            for (kid, how) in taken {
+                if trust.drop_key(kid) {
+                    tracing::warn!(
+                        tenant = %other,
+                        kid = %kid,
+                        taken_by = %tenant,
+                        "another chain took a key the chain trusted (that chain {how}): the \
+                         chain no longer trusts it, and the rows it signed read as unsigned"
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl PostgresAudit {
+    /// Put in force for the chain of `tenant` a trust of its signer alone (of nothing, when it
+    /// has no signer: `chain_set_signer` leaves it none on a fault), after the store failed
+    /// while its keys were given (fail closed), and give back `e`, logged. A chain given no
+    /// keys before gets a trust of its own here, empty: it no longer trusts the store's. Nothing
+    /// retries: the chain stays so until its keys are given again (a keys reload, a takeover,
+    /// a start). The signer's key is first taken from any other chain that holds it under a
+    /// ceiling (a signer's claim is the strongest), so no two chains trust it.
+    fn fail_closed(&self, tenant: &TenantId, e: AuditError) -> AuditError {
+        tracing::error!(
+            tenant = %tenant,
+            error = %e,
+            "the chain's keys could not be given: it trusts its signer's key alone (none if \
+             its signer was being set) until they are given again"
+        );
+        if let Some(kid) = self.inner.chain_keys.own_kid(tenant) {
+            self.take_from_others(tenant, &[(kid, "signs with it")]);
+        }
+        self.inner
+            .chain_keys
+            .put_trust_pg(tenant, crate::CheckpointTrust::default());
+        e
+    }
+}
+
 impl crate::chain_keys::ChainKeys<super::trust::Trust> {
     /// [`ChainKeys::set_signer`] for the Postgres store: the chain's trust gains the new
-    /// signer's key, as the store's trust gains its signer's.
+    /// signer's key, as the store's trust gains its signer's, unless another chain holds that
+    /// key under a ceiling while own keys are required. Such a key is trusted once the chain's
+    /// trust is put in force and takes it from the other chain (`chain_apply_trust`, or
+    /// `fail_closed` on a store fault there), so no two chains trust it at once; until then a
+    /// checkpoint it signs for this chain reads as unsigned (fail closed).
     pub(crate) fn set_signer_pg(
         &self,
         tenant: &TenantId,
         signer: Option<attenuo_token::DetachedSigner>,
     ) -> Option<String> {
-        let own = signer.as_ref().map(|s| (s.kid(), s.public_key()));
-        // The key is trusted before it signs: a checkpoint it signs never reads as unsigned.
+        let own = signer
+            .as_ref()
+            .map(|s| (s.kid(), s.public_key()))
+            .filter(|(kid, _)| !self.capped_by_another(tenant, kid));
+        // The key is trusted before it signs, so a checkpoint it signs never reads as unsigned,
+        // except a key another chain holds under a ceiling (`own` is then none): that one is
+        // trusted only once the trust step has taken it.
         if let (Some((kid, key)), Some(trust)) = (&own, self.given_trust(tenant)) {
             trust.add(kid.clone(), key.clone());
         }
@@ -1581,11 +2341,24 @@ impl crate::chain_keys::ChainKeys<super::trust::Trust> {
         })
     }
 
-    /// Put `plan` in force for the chain of `tenant` (its keys with no ceiling), its own
-    /// signer's key added.
+    /// Whether a chain other than `tenant`'s holds `kid` under a ceiling, while own keys are
+    /// required (before, a key is not one chain's alone).
+    fn capped_by_another(&self, tenant: &TenantId, kid: &str) -> bool {
+        self.own_required()
+            && self.given().iter().any(|o| {
+                o != tenant
+                    && self
+                        .given_trust(o)
+                        .is_some_and(|t| t.state().ceiling(kid).is_some())
+            })
+    }
+
+    /// Put `plan` in force for the chain of `tenant`, its own signer's key added: its keys
+    /// with no ceiling, and those under a ceiling of that chain (schema 20), each no higher
+    /// than the chain had it; a key under a ceiling of another chain is left out.
     pub(crate) fn put_trust_pg(&self, tenant: &TenantId, plan: crate::CheckpointTrust) {
         let own = self.own_signer_key(tenant);
-        self.trust_entry(tenant).apply(plan.without_ceilings(), own);
+        self.trust_entry(tenant).apply(plan.for_chain(tenant), own);
     }
 }
 

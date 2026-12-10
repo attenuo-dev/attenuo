@@ -27,6 +27,7 @@ mod budgets;
 mod compact;
 mod connection;
 mod console;
+mod enable;
 #[cfg(test)]
 mod engine_tests;
 mod export_cursor;
@@ -38,6 +39,8 @@ mod golden_edge_tests;
 mod golden_tests;
 #[cfg(feature = "postgres")]
 pub(crate) mod import_source;
+#[cfg(test)]
+mod imported_chain_tests;
 mod latch_marker;
 mod leases;
 mod liveness;
@@ -78,7 +81,9 @@ pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
     TableDigest, TenantChainWalk, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
+use connection::reader_of;
 pub use connection::Durability;
+pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
@@ -100,8 +105,9 @@ pub use log::{
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use migrations::{
-    migrate_to_for_tests, undo_console_tables_sql, undo_tenant_chains_sql, undo_tenant_column,
-    undo_tenant_column_sql, undo_tenant_notify_sql, undo_tenant_prune_sql, undo_tenant_quotas_sql,
+    migrate_to_for_tests, undo_console_tables_sql, undo_imported_chains_sql, undo_tenancy_gate_sql,
+    undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql, undo_tenant_notify_sql,
+    undo_tenant_prune_sql, undo_tenant_quotas_sql,
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 /// The SQLite list, for the Postgres store's check that both lists have the same versions.

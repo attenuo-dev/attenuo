@@ -1,0 +1,624 @@
+//! The store's tenancy rules at a start and at a takeover, and the platform chain's key
+//! (ADR-0039 sections 6 and 7; the tenancy design, sections 3.1, 3.3, 3.4 and 4.10).
+//!
+//! **The rules.** A start, and a takeover again (a standby may have waited while the store
+//! changed), reads the store's tenancy state from its marker and chains
+//! ([`attenuo_audit::AuditTenancy::tenancy_state`]) and refuses:
+//!
+//! - with tenancy on, a store not enabled for it (`tenancy_store_not_enabled`);
+//! - with tenancy off, a store pending or enabled (`tenancy_required_by_store`);
+//! - a marker that does not agree with the chains (`tenant_rows_without_tenancy`,
+//!   `tenancy_marker_mismatch`, `tenancy_records_mismatch`);
+//! - with tenancy on, a platform key that cannot be read (`platform_key_unavailable`), that
+//!   lacks the `kid` the platform chain's first record names (`platform_key_mismatch`), or
+//!   that is a key of the default tenant, of a tenant, or of the store's own chain
+//!   (`platform_key_shared`). A missing key is no refusal only on a pending store whose
+//!   platform chain is empty: the step that finishes turning tenancy on makes it.
+//!
+//! **The step.** On a pending store the node that leads appends the two enable records
+//! ([`attenuo_audit::complete_enable`]): a SQLite server at its start, a Postgres node at its
+//! takeover, after the rollback check and before the DPoP fence and the reloads. Only there is
+//! the platform key made, and only on a file source.
+//!
+//! **Not reachable yet.** The rules run only on a state the test seams start
+//! (`AppState::from_config_accepting_tenancy_for_tests` and its Postgres twin): a real start
+//! refuses `[tenancy] enabled = true`, and opens no store that is pending or enabled, since
+//! the shipped reader version is 1 and the command raised the store's to 2.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use attenuo_audit::{AuditError, AuditStore, EnableOutcome, TenancyState};
+use attenuo_core::TenantId;
+
+use crate::issuer_keys::IssuerKeys;
+use crate::tenancy::keys::{kids_of, KeyLoadError, KeySource};
+
+/// Refused: tenancy is on and the store is not enabled for it.
+pub(crate) const TENANCY_STORE_NOT_ENABLED: &str = "tenancy_store_not_enabled";
+/// Refused: the store is pending or enabled and tenancy is off.
+pub(crate) const TENANCY_REQUIRED_BY_STORE: &str = "tenancy_required_by_store";
+/// Refused: the platform key cannot be read.
+pub(crate) const PLATFORM_KEY_UNAVAILABLE: &str = "platform_key_unavailable";
+/// Refused: the platform key lacks the `kid` the platform chain's first record names.
+pub(crate) const PLATFORM_KEY_MISMATCH: &str = "platform_key_mismatch";
+/// Refused: the platform key is a key of another chain.
+pub(crate) const PLATFORM_KEY_SHARED: &str = "platform_key_shared";
+
+/// The rules a start runs, and a takeover again: set by the test seams only, until the
+/// config that turns tenancy on is accepted.
+#[derive(Debug, Clone)]
+pub(crate) struct StoreRules {
+    /// `[tenancy] enabled = true`.
+    pub(crate) tenancy_on: bool,
+    /// The store: the SQLite file's canonical path, or the Postgres schema (the tests' hook
+    /// between the steps is kept by it).
+    pub(crate) place: String,
+}
+
+/// What a start read of the platform key: `Ok(None)` for a key file source without a signing
+/// key file.
+pub(crate) type PlatformRead = Result<Option<IssuerKeys>, KeyLoadError>;
+
+/// What rule 7 gives.
+pub(crate) enum PlatformKey {
+    /// The key read, to install.
+    Use(Box<IssuerKeys>),
+    /// No key, on a pending store with an empty platform chain: the step makes it.
+    Make,
+}
+
+/// `code: detail`, the form of every refusal here.
+fn refused(code: &str, detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{code}: {detail}")
+}
+
+/// A refusal of the store's tenancy state keeps its code in front.
+fn state_error(e: AuditError) -> anyhow::Error {
+    match e {
+        AuditError::Tenancy { code, detail } => refused(code, detail),
+        other => anyhow::Error::new(other).context("the store's tenancy state could not be read"),
+    }
+}
+
+/// Rules 5, 6 and 6a: the store's state, as `rules` requires it.
+///
+/// # Errors
+///
+/// `tenancy_store_not_enabled`, `tenancy_required_by_store`, the refusals of the marker
+/// checks, or a store fault.
+pub(crate) fn check_store(
+    audit: &dyn AuditStore,
+    rules: &StoreRules,
+) -> anyhow::Result<TenancyState> {
+    let state = audit.tenancy_state().map_err(state_error)?;
+    match (&state, rules.tenancy_on) {
+        (TenancyState::NotEnabled, true) => Err(refused(
+            TENANCY_STORE_NOT_ENABLED,
+            "the store is not enabled for tenancy: run `attenuo store enable-tenancy` with \
+             every server stopped",
+        )),
+        (TenancyState::Pending(_) | TenancyState::Enabled(_), false) => Err(refused(
+            TENANCY_REQUIRED_BY_STORE,
+            "the store was enabled for tenancy; set [tenancy] enabled = true",
+        )),
+        _ => Ok(state),
+    }
+}
+
+/// Rule 7: the platform key `read` against the store's `state` and the kids of the other
+/// chains (`others`: the default tenant's keys, and every key the store's own chain signs
+/// with or trusts).
+///
+/// # Errors
+///
+/// `platform_key_unavailable`, `platform_key_mismatch`, `platform_key_shared`.
+pub(crate) fn check_key(
+    state: &TenancyState,
+    read: PlatformRead,
+    others: &BTreeSet<String>,
+) -> anyhow::Result<PlatformKey> {
+    let key = judge_key(state, read, others)?;
+    if let (PlatformKey::Use(keys), Some(p)) = (&key, state.progress()) {
+        if !p.platform_done {
+            // A key already there on a store whose platform chain is empty is taken up: the
+            // step made it before a stop, or the operator put it there. It is logged here, and
+            // the first record names it, so the chain says which key started it.
+            tracing::warn!(
+                kid = %keys.issuer.key_id(),
+                "the platform chain's signing key found in place is taken up; the platform \
+                 chain's first record will name it"
+            );
+        }
+    }
+    Ok(key)
+}
+
+/// Rule 7 itself, without the log line of a key taken up.
+fn judge_key(
+    state: &TenancyState,
+    read: PlatformRead,
+    others: &BTreeSet<String>,
+) -> anyhow::Result<PlatformKey> {
+    let Some(progress) = state.progress() else {
+        return Err(refused(
+            TENANCY_STORE_NOT_ENABLED,
+            "the store is not enabled for tenancy",
+        ));
+    };
+    match read {
+        Err(e) => Err(refused(PLATFORM_KEY_UNAVAILABLE, e)),
+        Ok(None) if !progress.platform_done => Ok(PlatformKey::Make),
+        // The server keeps no list of the keys it made, so it cannot tell a key lost from one
+        // it never made (a first record someone else wrote): the text names both.
+        Ok(None) => Err(refused(
+            PLATFORM_KEY_UNAVAILABLE,
+            format!(
+                "the platform chain's signing key is missing; its first record names the key \
+                 `{}`. The key is made only once, when tenancy is turned on: put that key back \
+                 from a copy. If no copy of it exists (it was lost, or this store's servers \
+                 never made it), the store cannot start: restore it from a backup made before \
+                 tenancy was turned on and turn tenancy on again",
+                progress.platform_kid().unwrap_or("(not kept)")
+            ),
+        )),
+        Ok(Some(_)) if progress.platform_done && progress.platform_kid().is_none() => {
+            // The first record is gone (a prune past it): nothing names the key the chain was
+            // started with, so no key can be bound to the chain. This build never prunes the
+            // platform chain; a build that does must bind the key to what the prune left.
+            Err(refused(
+                PLATFORM_KEY_MISMATCH,
+                "the platform chain's first record is not kept, so the platform key cannot be \
+                 told to be the one the chain was started with",
+            ))
+        }
+        Ok(Some(keys)) => {
+            let kids = kids_of(&keys);
+            if let Some(named) = progress.platform_kid() {
+                if !kids.contains(named) {
+                    return Err(refused(
+                        PLATFORM_KEY_MISMATCH,
+                        format!(
+                            "the platform key does not hold the key `{named}` the platform \
+                             chain's first record names"
+                        ),
+                    ));
+                }
+            }
+            if let Some(k) = kids.intersection(others).next() {
+                return Err(refused(
+                    PLATFORM_KEY_SHARED,
+                    format!(
+                        "the key `{k}` of the platform chain is a key of the default tenant, \
+                         of a tenant, or of the store's own chain; the platform chain signs \
+                         with a key of its own only"
+                    ),
+                ));
+            }
+            Ok(PlatformKey::Use(Box::new(keys)))
+        }
+    }
+}
+
+/// The default tenant's kids (`keys`) and the kids of every key `audit`'s own chain signs
+/// with or trusts.
+pub(crate) fn default_kids(audit: &dyn AuditStore, keys: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = keys.clone();
+    out.extend(audit.checkpoint_signer_kid());
+    out.extend(audit.checkpoint_trust().kids().map(str::to_owned));
+    out
+}
+
+/// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone. First
+/// every kid of `keys` is held to the store's strict check
+/// ([`attenuo_audit::AuditChainsIn::chain_check_kids`]): a key another chain signs with or
+/// trusts, one it keeps under a ceiling after dropping it included, refuses the keys and
+/// nothing is set (the signer and the trust in force before stay). Setting the signer alone
+/// would let such a key through, and putting the trust in force would take it from that
+/// chain, whose rows it signed would then read as unsigned. Then [`set_keys`].
+///
+/// # Errors
+///
+/// `platform_key_shared` when the store holds the key for another chain; a store fault.
+pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
+    let kids: Vec<String> = kids_of(keys).into_iter().collect();
+    let checked = audit.chain_check_kids(&TenantId::platform(), &kids);
+    shared_or(checked).and_then(|()| set_keys(audit, keys))
+}
+
+/// The signer, then the trust, of [`install`]. When the trust cannot be set (another chain
+/// took one of the keys since the check, or a store fault), the signer just set is taken off
+/// again and the trust put back as it was, so the chain never has a signer without the trust
+/// that goes with it: the loader of the rollback check ([`load_missing_key`]) and the check
+/// itself then agree on what the chain holds. When the keys replace others (a takeover), the
+/// signer in force before is not put back (the store hands no signer out): the chain is left
+/// with no signer and the trust it had, which fails closed, and the takeover that called this
+/// is refused.
+///
+/// # Errors
+///
+/// As [`install`].
+pub(crate) fn set_keys(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
+    let platform = TenantId::platform();
+    let trust_before = audit.chain_trust(&platform);
+    let set = audit
+        .chain_set_signer(&platform, Some(keys.issuer.detached_signer()))
+        .map(drop)
+        .and_then(|()| {
+            audit
+                .chain_apply_trust(
+                    &platform,
+                    attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
+                )
+                .inspect_err(|_| {
+                    let undone = audit
+                        .chain_set_signer(&platform, None)
+                        .and_then(|_| audit.chain_apply_trust(&platform, trust_before.clone()));
+                    if let Err(e) = undone {
+                        tracing::warn!(
+                            error = %e,
+                            "the platform chain's signer and trust could not be put back after \
+                             its trust was refused"
+                        );
+                    }
+                })
+        });
+    shared_or(set)
+}
+
+/// `platform_key_shared` for a key another chain holds; any other error as a store fault.
+fn shared_or(r: Result<(), AuditError>) -> anyhow::Result<()> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(AuditError::KeyOfAnotherChain(why)) => Err(refused(PLATFORM_KEY_SHARED, why)),
+        Err(e) => Err(anyhow::Error::new(e).context("the platform chain's key was not set")),
+    }
+}
+
+/// Read the platform key from `source`, as `platform`'s `[issuer]` settings say. Blocking.
+pub(crate) fn read_key(
+    source: &KeySource,
+    platform: &crate::config::Config,
+    metrics: &Arc<crate::metrics::Metrics>,
+) -> PlatformRead {
+    let config = crate::state::issuer_config(platform)
+        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))?;
+    source.read_platform(config, metrics)
+}
+
+/// Make the platform key on `source` (files only) and read it back. Blocking.
+///
+/// # Errors
+///
+/// `platform_key_unavailable`: a Vault source, or a key that cannot be written or read.
+pub(crate) fn make_key(
+    source: &KeySource,
+    platform: &crate::config::Config,
+    metrics: &Arc<crate::metrics::Metrics>,
+) -> anyhow::Result<IssuerKeys> {
+    let config = crate::state::issuer_config(platform)?;
+    source
+        .make_platform(config, metrics)
+        .map_err(|e| refused(PLATFORM_KEY_UNAVAILABLE, e))
+}
+
+/// Make the platform key ([`make_key`]) and hold what was made, or found made meanwhile by
+/// another process, to rule 7 like a key read: it must not be a key of another chain
+/// (`others`) and must hold the key the platform chain's first record names, if any.
+///
+/// # Errors
+///
+/// The refusals of [`make_key`] and [`check_key`].
+pub(crate) fn make_checked(
+    state: &TenancyState,
+    source: &KeySource,
+    platform: &crate::config::Config,
+    metrics: &Arc<crate::metrics::Metrics>,
+    others: &BTreeSet<String>,
+) -> anyhow::Result<IssuerKeys> {
+    let made = make_key(source, platform, metrics)?;
+    match judge_key(state, Ok(Some(made)), others)? {
+        PlatformKey::Use(k) => Ok(*k),
+        PlatformKey::Make => Err(refused(
+            PLATFORM_KEY_UNAVAILABLE,
+            "the platform key made could not be read back",
+        )),
+    }
+}
+
+/// Finish turning tenancy on ([`attenuo_audit::complete_enable`]) with the platform key
+/// `kid` on the platform chain: on a pending store, the records it lacks.
+///
+/// # Errors
+///
+/// The step's refusals (`tenancy_enable_unknown` for an append whose outcome is not known),
+/// or a store fault.
+pub(crate) fn complete(
+    audit: &Arc<dyn AuditStore>,
+    kid: &str,
+    now: time::OffsetDateTime,
+    checkpoints: bool,
+    place: &str,
+) -> anyhow::Result<EnableOutcome> {
+    #[cfg(test)]
+    let mut test_hook = hooks::take(place);
+    #[cfg(not(test))]
+    let _ = place;
+    let store = Arc::clone(audit);
+    let mut hook = move |point: attenuo_audit::EnablePoint| -> Result<(), AuditError> {
+        #[cfg(test)]
+        if let Some(h) = test_hook.as_mut() {
+            return h(point, &*store);
+        }
+        let _ = (point, &store);
+        Ok(())
+    };
+    let out = attenuo_audit::complete_enable(&**audit, kid, now, checkpoints, &mut hook)
+        .map_err(state_error)?;
+    if out.wrote_platform || out.wrote_default {
+        tracing::info!(
+            platform_record = out.wrote_platform,
+            default_record = out.wrote_default,
+            "tenancy is on for this store: its enable records are written"
+        );
+    }
+    Ok(out)
+}
+
+/// What a start with the rules (`rules`) does before the store's signer starts: rules 5, 6
+/// and 6a, then, with tenancy on, rule 7 on the key `read` before the stores opened (against
+/// the default tenant's kids, `default_keys`, and, until the platform chain's first record is
+/// written, those of each tenant's key read for the start, `tenant_keys`). Answers the state
+/// and what is left to do with the key; the kids of a key to use are added to
+/// `platform_kids`, so no tenant may claim them. The key is not installed here: the start
+/// gives each tenant's chain its keys first, then installs it ([`install_at_start`]), so the
+/// store's check sees every key a tenant's chain holds, under a ceiling too.
+///
+/// # Errors
+///
+/// The rules' refusals.
+pub(crate) fn before_signer(
+    audit: &dyn AuditStore,
+    rules: &StoreRules,
+    read: Option<PlatformRead>,
+    default_keys: &BTreeSet<String>,
+    tenant_keys: &BTreeSet<String>,
+    platform_kids: &mut BTreeSet<String>,
+) -> anyhow::Result<(TenancyState, Option<PlatformKey>)> {
+    let state = check_store(audit, rules)?;
+    if !rules.tenancy_on {
+        return Ok((state, None));
+    }
+    let read = read.unwrap_or(Ok(None));
+    let mut others = default_kids(audit, default_keys);
+    // Until the platform chain's first record names the platform key, a tenant's key there is
+    // refused. Once it does, the key is the platform's, and a tenant that claims it is refused
+    // instead (`tenant_key_shared`).
+    if !state.progress().is_some_and(|p| p.platform_done) {
+        others.extend(tenant_keys.iter().cloned());
+    }
+    let key = check_key(&state, read, &others)?;
+    if let PlatformKey::Use(keys) = &key {
+        platform_kids.extend(kids_of(keys));
+    }
+    Ok((state, Some(key)))
+}
+
+/// Install the key [`before_signer`] answered to use, once each tenant's chain has its keys.
+///
+/// # Errors
+///
+/// As [`install`]: `platform_key_shared` for a key a tenant's chain holds.
+pub(crate) fn install_at_start(
+    audit: &dyn AuditStore,
+    key: Option<&PlatformKey>,
+) -> anyhow::Result<()> {
+    match key {
+        Some(PlatformKey::Use(keys)) => install(audit, keys),
+        _ => Ok(()),
+    }
+}
+
+/// What a SQLite start does once the signer runs: on a pending store, make the platform key
+/// when it is missing, install it, and finish turning tenancy on.
+///
+/// # Errors
+///
+/// The key's and the step's refusals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_at_start(
+    audit: &Arc<dyn AuditStore>,
+    rules: &StoreRules,
+    state: &TenancyState,
+    key: Option<PlatformKey>,
+    tenancy: &crate::tenancy::Tenancy,
+    metrics: &Arc<crate::metrics::Metrics>,
+    default_keys: &BTreeSet<String>,
+    now: time::OffsetDateTime,
+) -> anyhow::Result<()> {
+    let TenancyState::Pending(_) = state else {
+        return Ok(());
+    };
+    let keys = match key {
+        Some(PlatformKey::Use(k)) => *k,
+        Some(PlatformKey::Make) => {
+            let others = default_kids(&**audit, default_keys);
+            let k = make_checked(
+                state,
+                tenancy.key_source(),
+                tenancy.platform(),
+                metrics,
+                &others,
+            )?;
+            install(&**audit, &k)?;
+            k
+        }
+        None => return Ok(()),
+    };
+    complete(audit, &keys.issuer.key_id(), now, true, &rules.place)?;
+    Ok(())
+}
+
+/// The takeover's re-run of the rules (D18 of the tenancy design), right after the version
+/// check and the rollback check and before the DPoP fence: the rules of a start, the platform
+/// key read again (made on a pending store with an empty platform chain), the platform chain
+/// judged under it, then, on a pending store, the step, with no checkpoint asked for (the
+/// signer does not sign at the new term before the takeover's keys are in force). Nothing
+/// outside a state the test seams started.
+///
+/// # Errors
+///
+/// Why the takeover may not go on, as text: the node steps down.
+pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<(), String> {
+    let Some(rules) = state.store_rules().cloned() else {
+        return Ok(());
+    };
+    state
+        .blocking(move |s| {
+            takeover_step(s, &rules).map_err(|e| {
+                tracing::error!(error = %format!("{e:#}"), "takeover refused by the store's tenancy rules");
+                format!("{e:#}")
+            })
+        })
+        .await
+}
+
+/// The kids no platform key may share on a running server: the default tenant's, the
+/// store's own chain's, and those of every tenant's keys in force.
+fn others_now(s: &crate::state::AppState, audit: &dyn AuditStore) -> BTreeSet<String> {
+    let mut others = default_kids(
+        audit,
+        &kids_of(&s.tenants().default_tenant().keys.snapshot()),
+    );
+    for entry in s.tenants().keyring().values() {
+        if let Ok(k) = entry.keys() {
+            others.extend(kids_of(&k));
+        }
+    }
+    others
+}
+
+/// What the full rollback check calls when it finds no key on the platform chain
+/// ([`crate::rollback::FullCheck::load_platform_key_with`]): a node that started while the
+/// store was pending holds no platform key, and another node may have made it and started the
+/// chain since. Read the key, hold it to rules 5 to 7 as a start does, and install it; a
+/// pending store whose platform chain is still empty needs none yet (only the step makes
+/// one). Nothing outside a state the test seams started, with tenancy on.
+///
+/// # Errors
+///
+/// Why the key could not be installed, as text: the check's run fails with it.
+#[cfg(feature = "postgres")]
+pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String> {
+    let Some(rules) = s.store_rules() else {
+        return Ok(());
+    };
+    if !rules.tenancy_on {
+        return Ok(());
+    }
+    let audit = Arc::clone(s.unscoped_audit());
+    // Keyed on the trust, as the check that calls it is: a chain that trusts a key has one.
+    if audit
+        .chain_trust(&TenantId::platform())
+        .kids()
+        .next()
+        .is_some()
+    {
+        return Ok(());
+    }
+    let load = || -> anyhow::Result<()> {
+        let state = check_store(&*audit, rules)?;
+        let tenancy = s
+            .tenancy()
+            .context("tenancy is on, but the server holds no tenancy")?;
+        let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+        if let PlatformKey::Use(k) = check_key(&state, read, &others_now(s, &*audit))? {
+            install(&*audit, &k)?;
+            tracing::info!(
+                kid = %k.issuer.key_id(),
+                "the platform chain's key is installed: it was made after this node started"
+            );
+        }
+        Ok(())
+    };
+    load().map_err(|e| format!("{e:#}"))
+}
+
+fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<()> {
+    let audit = Arc::clone(s.unscoped_audit());
+    let state = check_store(&*audit, rules)?;
+    if !rules.tenancy_on {
+        return Ok(());
+    }
+    let tenancy = s
+        .tenancy()
+        .context("tenancy is on, but the server holds no tenancy")?;
+    let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+    let others = others_now(s, &*audit);
+    let keys = match check_key(&state, read, &others)? {
+        PlatformKey::Use(k) => *k,
+        PlatformKey::Make => make_checked(
+            &state,
+            tenancy.key_source(),
+            tenancy.platform(),
+            &s.metrics,
+            &others,
+        )?,
+    };
+    #[cfg(feature = "postgres")]
+    if let Some(check) = s.leadership.full_check() {
+        check
+            .judge_tenant(&TenantId::platform(), &keys.checkpoint_keys)
+            .map_err(|v| match v {
+                attenuo_audit::RollbackVerdict::Rollback(why) => {
+                    s.leadership.found_rollback(&why);
+                    anyhow::anyhow!("{}: {why}", crate::rollback::ROLLBACK_DETECTED)
+                }
+                attenuo_audit::RollbackVerdict::Unavailable(why) => refused(
+                    PLATFORM_KEY_UNAVAILABLE,
+                    format!("the platform chain cannot be judged under its key: {why}"),
+                ),
+            })?;
+    }
+    install(&*audit, &keys)?;
+    if matches!(state, TenancyState::Pending(_)) {
+        complete(&audit, &keys.issuer.key_id(), s.now(), false, &rules.place)?;
+    }
+    Ok(())
+}
+
+/// Tests: a hook between the steps of the step that finishes turning tenancy on, per store.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use attenuo_audit::{AuditError, AuditStore, EnablePoint};
+
+    /// Called at each point; an error stops the step there, as a crash would.
+    pub(crate) type Hook =
+        Box<dyn FnMut(EnablePoint, &dyn AuditStore) -> Result<(), AuditError> + Send>;
+
+    static HOOKS: Mutex<BTreeMap<String, Hook>> = Mutex::new(BTreeMap::new());
+
+    /// Run `hook` in the next step on the store at `place` (a SQLite file's canonical path,
+    /// or a Postgres schema), once.
+    pub(crate) fn set(place: &str, hook: Hook) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(place.to_owned(), hook);
+    }
+
+    pub(super) fn take(place: &str) -> Option<Hook> {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(place)
+    }
+}
+
+#[cfg(test)]
+#[path = "platform_tests.rs"]
+pub(crate) mod platform_tests;

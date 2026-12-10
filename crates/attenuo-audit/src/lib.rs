@@ -36,6 +36,7 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod enable;
 pub mod error;
 pub mod export;
 pub mod fsutil;
@@ -50,6 +51,7 @@ pub mod query;
 pub mod quota;
 pub mod replay;
 pub mod scoped;
+pub mod seal;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
@@ -65,12 +67,15 @@ pub use audit_store::{
     TenantAuditStore,
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
-pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
+pub use chain::{
+    genesis_v2, ChainMeta, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2, IMPORTED_GENESIS_VERSION,
+    IMPORTED_HEAD_MAX,
+};
 pub use chain_share::{
     is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
     CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
 };
-pub use chains::{tenant_chain, AuditChainsIn};
+pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport, Start,
@@ -80,6 +85,10 @@ pub use console::{
     taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
+};
+pub use enable::{
+    complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
+    EnableReport, TenancyFacts, TenancyMarker, TenancyProgress, TenancyState,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{
@@ -97,9 +106,13 @@ pub use lease::{
     RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
-    canonical_record_json, compute_entry_hash, entry_hash_from_json, verify_entries,
-    verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
+    canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,
+    verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION,
+    GENESIS_HASH, READER_VERSION,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use log::{read_as_tenancy_build_for_tests, TENANCY_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
@@ -111,7 +124,7 @@ pub use postgres::{
     KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
     PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
     RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT,
+    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

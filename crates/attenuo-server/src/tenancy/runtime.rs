@@ -135,7 +135,7 @@ fn build_checked(
     // Every client of the tenant is made under the egress rule.
     let egress = tenancy.egress().clone();
     let (idps, actor_trust, client_rules, clients) =
-        crate::idp::jwks::with_egress(&egress, || -> anyhow::Result<_> {
+        crate::idp::jwks::with_egress(&egress, name, || -> anyhow::Result<_> {
             let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
             let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
             let client_rules = crate::clientauth::ClientRules::from_config(&c)
@@ -144,6 +144,16 @@ fn build_checked(
             let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
             Ok((idps, actor_trust, client_rules, clients))
         })?;
+    // Every key source of the tenant fetches under its egress rule, bound to it: one made
+    // outside `with_egress` (on another thread, or lazily later) would be the platform's,
+    // with no egress rule, so the build fails rather than serve it.
+    all_bound_to(
+        name,
+        idps.bound_to()
+            .into_iter()
+            .chain(actor_trust.bound_to())
+            .chain(clients.bound_to()),
+    )?;
     clients.set_aside_stale_states();
 
     let stores = state.stores_of(spec.id.clone());
@@ -205,4 +215,38 @@ fn build_checked(
             .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
     }))
+}
+
+/// Refuse the build of the tenant `name`'s state unless every one of its key sources
+/// (`sources`: the tenant each fetches under, `None` for the platform's rule) is bound to it.
+///
+/// # Errors
+///
+/// How many are not.
+fn all_bound_to<'a>(
+    name: &str,
+    sources: impl IntoIterator<Item = Option<&'a str>>,
+) -> anyhow::Result<()> {
+    let unbound = sources.into_iter().filter(|b| *b != Some(name)).count();
+    if unbound > 0 {
+        anyhow::bail!(
+            "{unbound} key source(s) of the tenant are not bound to its egress rule; refusing \
+             to serve them"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// A state with a key source of the platform's rule, or of another tenant's, is not built.
+    #[test]
+    fn a_state_with_a_source_not_bound_to_its_tenant_is_refused() {
+        assert!(super::all_bound_to("alpha", [Some("alpha"), Some("alpha")]).is_ok());
+        assert!(super::all_bound_to("alpha", []).is_ok());
+        for bad in [None, Some("beta")] {
+            let e = super::all_bound_to("alpha", [Some("alpha"), bad]).unwrap_err();
+            assert!(e.to_string().starts_with("1 key source(s)"), "{e}");
+        }
+    }
 }

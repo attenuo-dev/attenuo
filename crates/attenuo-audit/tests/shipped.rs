@@ -164,3 +164,88 @@ fn shipped_checkpoints_past_the_export_are_counted_not_checked_sr21() {
     assert!(r.ok);
     assert_eq!((r.in_range, r.matched, r.beyond_range), (2, 2, 1));
 }
+
+/// The cross-checks take the default chain only: an export of a tenant's chain, and a shipped
+/// checkpoint or anchor that names a tenant, are reported as such and not judged. The keys
+/// they are given carry no chain form, so they could not tell a tenant's own section from one
+/// imported from a source store, whose keys vouch for that section only.
+#[test]
+fn the_cross_checks_take_the_default_chain_only() {
+    use attenuo_audit::{
+        cross_check_anchors, parse_shipped_anchors, Anchor, AuditChainsIn, ChainOptions, ChainRef,
+        Checkpoint, ShippedAnchor,
+    };
+    let iss = issuer();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let tenant_log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(iss.detached_signer(), 2);
+    tenant_log.start_checkpoint_signer();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    for i in 0..4 {
+        tenant_log.chain_append(&acme, record(i), plain).unwrap();
+    }
+    tenant_log.chain_settle_checkpoints(&acme).unwrap();
+    let mut out = Vec::new();
+    tenant_log
+        .chain_retention(&acme)
+        .unwrap()
+        .write_export(1, 4, "2026-10-23T00:00:00Z".into(), &mut out)
+        .unwrap();
+    let tenant_export = parse_export(&String::from_utf8(out).unwrap()).unwrap();
+    assert!(!tenant_export.checkpoints.is_empty());
+    let names_tenant = |reasons: Vec<String>| {
+        assert!(
+            reasons.iter().any(|r| r.contains("names tenant `acme`")),
+            "{reasons:?}"
+        );
+    };
+    let r = cross_check(&tenant_export, &[], &keys(&iss));
+    assert!(!r.ok);
+    assert_eq!(r.mismatches[0].line, 0);
+    names_tenant(r.mismatches.into_iter().map(|m| m.reason).collect());
+    let r = cross_check_anchors(&tenant_export, &[], &keys(&iss));
+    assert!(!r.ok);
+    names_tenant(r.mismatches.into_iter().map(|m| m.reason).collect());
+
+    // A shipped checkpoint or anchor that names a tenant, next to a genuine default export:
+    // well signed, but not this chain's.
+    let a = log(&iss, 0, 6);
+    let export = parse_export(&export_text(&a, 1, 6)).unwrap();
+    let head = a.range(4, 1).unwrap().remove(0);
+    let signer = iss.detached_signer();
+    let now = time::OffsetDateTime::now_utc();
+    let cp = Checkpoint::sign_in(&signer, &ChainRef::of(&acme), 4, &head.entry_hash, now).unwrap();
+    assert_eq!(keys(&iss).verify(&cp), Ok(()));
+    let shipped = ShippedCheckpoint::new(&cp, None).to_line();
+    let r = cross_check(&export, &parse_shipped(&shipped).unwrap(), &keys(&iss));
+    assert!(!r.ok);
+    names_tenant(r.mismatches.into_iter().map(|m| m.reason).collect());
+    let anchor = Anchor::sign_in(
+        &signer,
+        &ChainRef::of(&acme),
+        4,
+        &head.entry_hash,
+        5,
+        &head.entry_hash,
+        None,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(keys(&iss).verify_anchor(&anchor), Ok(()));
+    let shipped = ShippedAnchor::new(&anchor, None).to_line();
+    let r = cross_check_anchors(
+        &export,
+        &parse_shipped_anchors(&shipped).unwrap(),
+        &keys(&iss),
+    );
+    assert!(!r.ok);
+    names_tenant(r.mismatches.into_iter().map(|m| m.reason).collect());
+    // The default export alone, with nothing shipped, is fine.
+    assert!(cross_check(&export, &[], &keys(&iss)).ok);
+    assert!(cross_check_anchors(&export, &[], &keys(&iss)).ok);
+}

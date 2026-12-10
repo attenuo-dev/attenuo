@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune,
-    LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
-    NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore,
-    RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
-    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
+    LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker,
+    NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
+    ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore,
+    StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -181,11 +181,12 @@ impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
     }
 }
 
-/// The unscoped audit log a backend implements: the default tenant's chain, and every other
-/// tenant's chain by name ([`AuditChainsIn`]).
-pub trait RawLog: AuditSink + AuditChainsIn {}
+/// The unscoped audit log a backend implements: the default tenant's chain, every other
+/// tenant's chain by name ([`AuditChainsIn`]), and the store's tenancy state
+/// ([`AuditTenancy`]).
+pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy {}
 
-impl<T: AuditSink + AuditChainsIn + ?Sized> RawLog for T {}
+impl<T: AuditSink + AuditChainsIn + AuditTenancy + ?Sized> RawLog for T {}
 
 /// The lease store as the cases use it: one tenant's handle on the store, with the retention
 /// passes for that tenant and the replay markers.
@@ -444,6 +445,8 @@ pub enum Edit {
     SwapEntries(u64, u64),
     /// Set the `head_hash` of the stored checkpoint at `seq`.
     CheckpointHeadHash { seq: u64, hash: String },
+    /// Delete the stored checkpoint at `seq`.
+    DeleteCheckpoint(u64),
 }
 
 /// A backend under test.
@@ -693,7 +696,9 @@ fn sqlite_edit(db: &Db, edit: Edit) {
                     "DROP TRIGGER IF EXISTS tenant_audit_no_update; \
                      DROP TRIGGER IF EXISTS tenant_audit_no_delete; \
                      DROP TRIGGER IF EXISTS tenant_audit_delete; \
-                     DROP TRIGGER IF EXISTS tenant_checkpoints_no_update;",
+                     DROP TRIGGER IF EXISTS tenant_checkpoints_no_update; \
+                     DROP TRIGGER IF EXISTS tenant_checkpoints_no_delete; \
+                     DROP TRIGGER IF EXISTS tenant_checkpoints_delete;",
                 )?;
                 Ok(())
             })
@@ -753,6 +758,13 @@ fn sqlite_edit(db: &Db, edit: Edit) {
                 mine.replace("?9", "?3")
             ),
             &[&hash, &seq(s), &tenant],
+        ),
+        Edit::DeleteCheckpoint(s) => sql(
+            &format!(
+                "DELETE FROM {checkpoints} WHERE seq = ?1 AND {}",
+                mine.replace("?9", "?2")
+            ),
+            &[&seq(s), &tenant],
         ),
     }
 }
@@ -1099,6 +1111,9 @@ mod pg {
                 Edit::CheckpointHeadHash { seq, hash } => vec![format!(
                     "UPDATE {checkpoints} SET head_hash = {} WHERE seq = {seq} AND {mine}",
                     lit(&hash)
+                )],
+                Edit::DeleteCheckpoint(seq) => vec![format!(
+                    "DELETE FROM {checkpoints} WHERE seq = {seq} AND {mine}"
                 )],
             };
             // Each statement must change a row, or the edit is not what the case asked for.

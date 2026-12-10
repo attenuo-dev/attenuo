@@ -616,6 +616,21 @@ impl Leadership {
         }
     }
 
+    /// Run `hold`, a change that only takes keys away (a tenant held because the full
+    /// rollback check could not judge its chain under its keys at a reconnect,
+    /// `crate::tenancy::hold_tenants`), whatever the term: a hold never adds a key or a
+    /// tenant, so a request of another term cannot loosen what the node enforces through it,
+    /// and the node must hold the tenant whether it leads or not. One change at a time, as
+    /// [`change_memory`](Self::change_memory).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn hold_memory<R>(&self, hold: impl FnOnce(&Changing<'_>) -> R) -> R {
+        let _one = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hold(&Changing::new())
+    }
+
     /// Run `change`, a change of what this node enforces from memory (a reload's swap of
     /// policies, operators, agents and peps, keys and the audit signer, the TLS
     /// certificate), only when the work on this thread may still act: a request in the
@@ -1448,6 +1463,16 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/admin/whoami",
         "as /admin/whoami, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/readyz",
+        "a tenant's readiness: reads the tenant's audit head and the state of its notifiers and \
+         export sinks, which run on the leader (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/admin/readyz",
+        "mounted only in the tenants' handler router, reached through /t/{tenant}/admin/readyz \
+         (above)",
     ),
     (
         "/t/{tenant}/admin/leases/revoke",
@@ -3186,6 +3211,8 @@ mod tests {
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
+            ("tenancy/egress.rs", 1, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope"),
+            ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
             (
                 "console_oidc/mod.rs",
                 1,
@@ -3341,6 +3368,7 @@ mod tests {
             ".replace_guard(",
             "chain_set_signer(",
             "chain_apply_trust(",
+            "hold_memory(",
         ];
         // (file, mutator, how many, why it may run)
         const CALLS: &[(&str, &str, usize, &str)] = &[
@@ -3359,13 +3387,45 @@ mod tests {
             ("tenancy/admin.rs", ".replace_others(", 1, GUARDED),
             ("tenancy/admin.rs", ".replace_keyring(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
-            ("tenancy/key_reload.rs", ".replace_keyring(", 3, GUARDED),
+            ("tenancy/key_reload.rs", ".replace_keyring(", 5, GUARDED),
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
             ("tenancy/guard.rs", ".swap(", 1, GUARDED),
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
+            (
+                "tenancy/mod.rs",
+                "hold_memory(",
+                1,
+                "hold_tenants: a reconnect's hold of tenants whose chain the full rollback check \
+                 could not judge, which only takes keys away, so a request of another term \
+                 cannot loosen what the node enforces through it",
+            ),
+            (
+                "tenancy/mod.rs",
+                ".replace_keyring(",
+                1,
+                "inside Leadership::hold_memory (hold_tenants above): the held tenants' entries \
+                 lose their keys, nothing else changes",
+            ),
+            (
+                "tenancy/platform.rs",
+                "chain_set_signer(",
+                2,
+                "install: the platform chain's key, at a start before the store's signer runs \
+                 and before the state serves, or in a takeover before its promotion, while no \
+                 request is admitted to the new term, or by the full check's loader on a node \
+                 that holds no platform key yet; the second call takes the signer just set off \
+                 again when the trust is refused; no request writes to the platform chain",
+            ),
+            (
+                "tenancy/platform.rs",
+                "chain_apply_trust(",
+                2,
+                "install, as above; the second puts the trust back as it was when the new \
+                 one is refused",
+            ),
             ("state.rs", ".swap(", 2, INSTALL),
             ("state.rs", ".loaded_policies.replace(", 1, INSTALL),
             ("state.rs", ".replace_guard(", 1, INSTALL),
@@ -3373,12 +3433,15 @@ mod tests {
             (
                 "state.rs",
                 "chain_set_signer(",
-                2,
-                "install_chain_key: run only after the keys it installs were put in force \
+                3,
+                "install_chain_key (its signer, and the signer set to none when the store \
+                 refuses its trust, which only takes a key away): run only after the keys it installs were put in force \
                  through change_memory (a tenants or tenant keys reload, which return first when \
                  it refuses, or a takeover's re-read and its platform keys step), \
                  put_back_memory (a failed takeover, which also puts the tenants' chain keys \
-                 back just before, after the stores' admission was withdrawn), or \
+                 back just before, after the stores' admission was withdrawn), hold_memory (a \
+                 reconnect's hold, which installs no key: the held chains' signer and trust \
+                 taken away), or \
                  AppState::install_tenancy before the state serves; \
                  open_postgres: the tests' chain keys, given before the store starts and before \
                  the node can lead",
@@ -3441,7 +3504,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
-            ("metrics.rs", 130, "metrics, read by no decision (the tenants' notifier and export series among them)"),
+            ("metrics.rs", 134, "metrics, read by no decision (the tenants' notifier, export and egress series and each tenant's session share gauges among them)"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
             (
@@ -3452,17 +3515,22 @@ mod tests {
                  records were written; each ends by itself after its hour)",
             ),
             ("sink.rs", 17, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
-            ("state.rs", 2, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last"),
+            ("state.rs", 6, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys, the keyring installed on the store, the platform key read and the kids put on the platform chain), held by the start alone before any state serves and consumed by install_tenancy"),
+            ("rollback.rs", 5, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory); and what reads the platform chain's key for a node that holds none, set once by takeover::install with tenancy on, which installs a key only where none is, held to the rules of a start, before the chain is judged; and a test hook called after a run read whether the database holds the platform chain (cfg(test))"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
+            ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 9, "the tenants reload lock, and test hooks and test overrides (cfg(test))"),
+            ("tenancy/log_limit.rs", 1, "when each kind of log line was last written, so a flood of one is written once a window; read by no decision"),
+            ("tenancy/mod.rs", 14, "the tenants reload lock; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
             ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),
             ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),
-            ("proxy/session.rs", 1, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term"),
+            ("proxy/session.rs", 3, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term; the places a session pool holds and its most (with tenancy on, set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it; and the registries a pool sweeps, which only drops bindings already expired"),
+            ("session_shares.rs", 3, "each tenant's share of the proxy's sessions, by name, and the size of the share a tenant whose proxy is built before its share is set gets (both set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it"),
             ("proxy/testing.rs", 22, "the test upstream's own records (tests only)"),
         ];
         let mut calls = std::collections::BTreeMap::new();

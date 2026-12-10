@@ -4,7 +4,9 @@
 //! **One proxy per state of a tenant.** [`mount`] builds it right after the tenant's state
 //! ([`crate::tenancy::runtime::build`]) and before the state is kept for requests, and sets it
 //! in the state ([`TenantState::proxy`]). Everything the proxy holds in memory is then the
-//! tenant's alone: the session table (`Mcp-Session-Id` bindings and the per-principal caps),
+//! tenant's alone: the session table (`Mcp-Session-Id` bindings and the per-principal caps;
+//! its bindings count in the tenant's share of `[proxy] max_sessions`,
+//! [`crate::session_shares`]),
 //! the tool names each upstream listed, the answers awaited on listen streams with their
 //! labels, the bounded record windows, and the upstreams themselves, by the tenant's server
 //! names. Nothing is keyed by a server name or a session id across tenants, because no table
@@ -25,14 +27,17 @@
 //! across tenants), tracing, the clock and the leadership.
 //!
 //! **Egress.** Every upstream request of the tenant goes through one HTTP client made with
-//! the platform's `[tenancy] egress_allow` ([`crate::tenancy::egress::Egress::apply`]: names
-//! resolved through the allow list, no redirect, no proxy from the environment), with a
-//! credential or without. Every upstream URL is checked against the list
+//! the platform's `[tenancy] egress_allow` and bound to the origins of the tenant's upstream
+//! URLs ([`crate::tenancy::egress::Egress::for_urls`],
+//! [`crate::tenancy::egress::ClientEgress::apply`]: names resolved through the allow list, no
+//! connection to one of the server's own listeners, no redirect, no proxy from the
+//! environment), with a credential or without. Every upstream URL is checked against the list
 //! ([`crate::tenancy::egress::Egress::check_target`]) before the proxy is built, and a URL that
 //! fails stops the build: the tenant answers `tenant_unknown`. A tenants reload checked the same
 //! URLs already; an upstream's URL and the list cannot change while the proxy lives, so this
-//! check holds for each of its requests, and a name that resolves outside the list at connect
-//! is refused by the client's resolver before any connection.
+//! check holds for each of its requests, and a name that resolves outside the list, or to one
+//! of the server's own listeners, at connect is refused by the client's resolver before any
+//! connection.
 //!
 //! **When the state is rebuilt, its sessions end.** A new state (a tenants reload that changed
 //! the tenant's files, a keys entry made anew) has a new proxy with an empty session table, so
@@ -76,6 +81,18 @@ pub(crate) fn mount(
     )
 }
 
+/// The client of a tenant's upstreams, made under `egress`
+/// ([`crate::tenancy::egress::ClientEgress::apply`]: its resolver, no redirect, no proxy from
+/// the environment, no connection to this server).
+pub(crate) fn upstream_client(
+    egress: &crate::tenancy::egress::ClientEgress,
+    connect_timeout: std::time::Duration,
+) -> reqwest::Result<reqwest::Client> {
+    egress
+        .apply(reqwest::Client::builder().connect_timeout(connect_timeout))
+        .build()
+}
+
 fn mount_checked(
     app: Weak<AppState>,
     state: &AppState,
@@ -87,13 +104,19 @@ fn mount_checked(
         .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
     let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
     let egress = tenancy.egress();
+    let mut urls = Vec::with_capacity(c.upstreams.len());
     for u in &c.upstreams {
         let url = reqwest::Url::parse(&u.url)
             .map_err(|_| anyhow::anyhow!("[[upstreams]] `{}`: the URL does not parse", u.name))?;
         egress
             .check_target(&url)
-            .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}", u.name))?;
+            .map_err(|e| anyhow::anyhow!("[[upstreams]] `{}`: {e}: {}", u.name, e.detail()))?;
+        urls.push(url);
     }
+    // One client for the tenant's upstreams, bound to their origins.
+    let egress = egress
+        .for_urls(spec.id.as_str(), &urls)
+        .map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}: {}", e.detail()))?;
     let config = c
         .proxy
         .apply(attenuo_proxy::ProxyConfig::new(
@@ -101,9 +124,7 @@ fn mount_checked(
             c.upstreams.clone(),
         ))
         .with_ext_authz(c.ext_authz.clone());
-    let client = egress
-        .apply(reqwest::Client::builder().connect_timeout(config.upstream_connect_timeout))
-        .build()
+    let client = upstream_client(&egress, config.upstream_connect_timeout)
         .map_err(|e| anyhow::anyhow!("the tenant's upstream client: {e}"))?;
     let config = config
         .with_challenges(
@@ -123,6 +144,16 @@ fn mount_checked(
         .limits
         .tables_of(tenant.id())
         .ok_or_else(|| anyhow::anyhow!("the tenant is no longer served"))?;
+    // The tenant's share of `[proxy] max_sessions`, inside what all tenants may hold
+    // together, inside the whole ([`crate::session_shares`]). Kept by name, so a rebuilt
+    // state's proxy counts in the same share as the one it replaces.
+    // A share made here, before the shares are next set, is no larger than the tenant's own
+    // cap.
+    let config = config.with_session_pool(
+        state
+            .session_shares
+            .share_of(tenant.id().as_str(), spec.caps.max_sessions),
+    );
     let authorizer = crate::authz::ServerAuthorizer::new(
         tenant.keys.clone(),
         tenant.pipeline.clone(),

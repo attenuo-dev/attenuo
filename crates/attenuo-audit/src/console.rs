@@ -387,6 +387,20 @@ pub trait ConsoleSessionStore: Send + Sync {
         now: i64,
     ) -> Result<Option<ConsoleSession>, AuditError>;
 
+    /// The live session keyed by `id_sha256`, read only: nothing is written, `last_seen` is not
+    /// moved and a session that ended is not deleted (it is `None` all the same). For a check
+    /// that must decide before anything is written (the console's tenant routes).
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    fn console_peek_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleSession>, AuditError>;
+
     /// Delete the session keyed by `id_sha256`; whether there was one.
     ///
     /// # Errors
@@ -762,6 +776,21 @@ impl MemoryConsole {
             sessions: live,
             sign_ins,
         })
+    }
+
+    pub(crate) fn peek_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleSession>, AuditError> {
+        Ok(self
+            .inner
+            .lock()?
+            .sessions
+            .get(id_sha256)
+            .filter(|s| !limits.session_ended(s, now))
+            .cloned())
     }
 
     pub(crate) fn live_sessions(

@@ -2,10 +2,10 @@
 
 This guide moves a server's SQLite store into the experimental Postgres store ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), section 12). It copies everything: the audit log with its checkpoints and prune anchors, the leases and revocations, approvals, budget counters, the replay markers, the outbox and the export cursors. The copy is checked row by row before it is kept, and the SQLite file is never changed, so going back is always possible.
 
-The commands are `attenuo store migrate` and `attenuo store import` ([CLI reference](../reference/cli.md#store-migrate--import--activate-format)). They exist only in a build with the `postgres` cargo feature:
+The commands are `attenuo store migrate` and `attenuo store import` ([CLI reference](../reference/cli.md#store-migrate--import--activate-format)). They exist only in a build with the `postgres` cargo feature. The Postgres store came after 0.2.1 and is not in a release yet. The release binaries and the container image are built with the feature from the first release that has it. The crates are not yet published to crates.io, so to build the CLI yourself, install it from a checkout of the repository:
 
 ```sh
-cargo install attenuo-cli --features postgres
+cargo install --locked --path crates/attenuo-cli --features postgres
 ```
 
 A build without it prints that `attenuo store` is not available and exits 1.
@@ -133,11 +133,12 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 | `network_filesystem` | The file is on NFS or another network filesystem, where locks cannot show it is unused. | Copy it to a local disk, with the server stopped, and import the copy. |
 | `not_attenuo`, `integrity` | The file is not an attenuo database, or SQLite's integrity check found damage. | Import a backup. |
 | `schema_version` | The file, or the Postgres schema, is not at this build's version. | For the file: start this version's server on it once, stop it, then import. For the schema: run this build's `store migrate`. |
-| `unknown_schema` | A table, a column or an `audit_meta` key this build does not know, in the file or the schema. | Use the attenuo version that wrote the file; import into a schema `store migrate` made. |
+| `unknown_schema` | A table, a column or an `audit_meta` key this build does not know, in the file or the schema, or a file whose `min_reader_version` is above what this build reads (it may hold records only a newer build reads), or that has none. | Use the attenuo version that wrote the file; import into a schema `store migrate` made. |
 | `latched` | The file holds a single-writer latch marker, or an acknowledgement not in the log yet ([ADR-0038](../decisions/0038-single-writer-latch.md)). | Look into it with `attenuo audit single-writer`, start the server on the file once so it records the acknowledgement, stop it, then import. |
-| `bad_value` | A value Postgres cannot hold, or one no server writes: a NUL byte in text, a `tenant` that is not a tenant name, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head, a value a `CHECK` of the Postgres table refuses (a negative counter, a span count of 0, a blind key not 32 bytes long). The message names the table, the key and the column. | Such a log cannot be imported as it is. |
+| `bad_value` | A value Postgres cannot hold, or one no server writes: a NUL byte in text, a `tenant` that is not a tenant name, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head, a value a `CHECK` of the Postgres table refuses (a negative counter, a span count of 0, a blind key not 32 bytes long), an audit record of a format above the file's `min_reader_version` (a record no server of that file's build should have written). The message names the table, the key and the column. | Such a log cannot be imported as it is. |
 | `tail_ahead` | An entry after the last checkpoint is timed more than 10 minutes ahead of this host's clock. No checkpoint signs it, so nothing vouches for its time, and a prune would wait for it. | Check the clocks of this host and of the server that wrote the file. If the time is right, start the server on the file until it signs a checkpoint past that entry, stop it, then import. |
 | `source_unverified` | The log does not verify with the keys given. | Give the JWKS with every retired key. If it still fails, run `attenuo audit verify` on a backup: the file was changed outside attenuo. |
-| `tenant_chains` | A table of the tenants' audit chains (`chain_meta`, `tenant_audit`, `tenant_checkpoints`, `tenant_audit_anchors`) holds rows. This version imports only the default chain. No server writes these tables yet, since tenancy cannot be turned on. | Import with the attenuo version that can import tenant chains. |
+| `tenant_chains` | A table of the tenants' audit chains (`chain_meta`, `tenant_audit`, `tenant_checkpoints`, `tenant_audit_anchors`, `tenant_export_cursors`, `tenant_names`) holds rows, or `audit_meta` holds a `tenant_import:` marker. This version imports only the default chain. No server writes these tables yet, since tenancy cannot be turned on. | Import with the attenuo version that can import tenant chains. |
+| `tenancy_enabled` | The file is a store tenancy was turned on for (`audit_meta` holds the `tenancy` marker). This version does not import one. No server writes the marker yet, since tenancy cannot be turned on. | Import with the attenuo version that can import tenant chains. |
 | `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
 | `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |

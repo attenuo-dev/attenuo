@@ -180,9 +180,11 @@ pub struct AdminIdentity {
     /// (`[admin_ui.oidc]`); `None` for every bearer credential.
     pub sso: Option<Arc<SsoOperator>>,
     /// The credential the request authenticated with (the SHA-256 of its token), set by
-    /// [`authenticate_among`]; `None` for an identity made by hand (a takeover's records) and
-    /// for a console sign-in. A grant of `POST /admin/tenants/{tenant}/access` is held by
-    /// it, so a new token given the same name does not hold the old one's grant.
+    /// [`authenticate_among`]; for a request of a console sign-in session, a value derived from
+    /// the session id (`crate::console_oidc::roles::session_credential`); `None` for an identity
+    /// made by hand (a takeover's records, a sign-in's own records). A grant of `POST
+    /// /admin/tenants/{tenant}/access` is held by it, so a new token given the same name, or
+    /// a new session of the same account, does not hold the old one's grant.
     pub credential: Option<CredentialId>,
 }
 
@@ -205,6 +207,14 @@ pub enum PlatformAdmin {
 /// no digest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CredentialId([u8; 32]);
+
+impl CredentialId {
+    /// A credential id from a digest made elsewhere: a console session's access credential
+    /// (`crate::console_oidc::roles::session_credential`), which no admin token has.
+    pub(crate) fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+}
 
 impl fmt::Debug for CredentialId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1087,6 +1097,8 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// off the kinds change nothing.
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer, ScopeKind::Caller),
+    // Mounted under a tenant's prefix only (`GET /t/{tenant}/admin/readyz`).
+    ("GET", "/admin/readyz", AdminRole::Viewer, ScopeKind::Tenant),
     (
         "GET",
         "/admin/leases/{lease_id}",
@@ -1492,6 +1504,35 @@ impl AccessGrants {
             .grants
             .get(&key)
             .is_some_and(|held| now < held.until && held.term.is_some() && held.term == term)
+    }
+
+    /// The tenants `who` holds a grant for that is live at `now` in the (term, epoch) `term`,
+    /// by name, each with its end: what `GET /admin/whoami` shows.
+    pub fn held_by(
+        &self,
+        who: &AdminIdentity,
+        now: OffsetDateTime,
+        term: Option<(u64, u64)>,
+    ) -> Vec<(String, OffsetDateTime)> {
+        let Some(credential) = who.credential else {
+            return Vec::new();
+        };
+        let subject = who.subject();
+        let mut out: Vec<(String, OffsetDateTime)> = self
+            .lock()
+            .grants
+            .iter()
+            .filter(|((c, s, _), held)| {
+                *c == credential
+                    && *s == subject
+                    && now < held.until
+                    && held.term.is_some()
+                    && held.term == term
+            })
+            .map(|((_, _, t), held)| (t.clone(), held.until))
+            .collect();
+        out.sort();
+        out
     }
 
     /// End every grant for the tenant named `tenant`.
@@ -2621,6 +2662,67 @@ mod tests {
         assert!(!grants.live(&pat, &alpha, t0, None));
         grants.clear();
         assert!(grants.is_empty());
+    }
+
+    /// `held_by` lists the grants of the caller's credential and subject that are live in the
+    /// term asked, by tenant name, and no other: not another subject's on the same credential,
+    /// not another credential's, not one that ended, not one of another term or of none.
+    #[test]
+    fn held_by_lists_the_callers_live_grants_in_its_term_only() {
+        let grants = AccessGrants::default();
+        let alpha = TenantId::parse("alpha").unwrap();
+        let beta = TenantId::parse("beta").unwrap();
+        let gamma = TenantId::parse("gamma").unwrap();
+        let t0 = at("2026-12-01T10:00:00Z");
+        const T: Option<(u64, u64)> = Some((3, 5));
+        let pat = AdminIdentity {
+            name: "pat".into(),
+            ..who(AdminScope::Platform, AdminRole::Admin)
+        };
+        let renamed = AdminIdentity {
+            name: "pat2".into(),
+            ..pat.clone()
+        };
+        assert_ne!(renamed.subject(), pat.subject());
+        let other = AdminIdentity {
+            credential: Some(CredentialId([8; 32])),
+            ..pat.clone()
+        };
+        let until = t0 + ACCESS_LIFETIME;
+        assert!(grants.grant(&pat, &beta, until, t0, T));
+        assert!(grants.grant(&pat, &alpha, t0 + time::Duration::minutes(5), t0, T));
+        assert!(grants.grant(&renamed, &gamma, until, t0, T));
+        assert!(grants.grant(&other, &gamma, until, t0, T));
+        assert_eq!(
+            grants.held_by(&pat, t0, T),
+            [
+                ("alpha".to_owned(), t0 + time::Duration::minutes(5)),
+                ("beta".to_owned(), until)
+            ]
+        );
+        assert_eq!(
+            grants.held_by(&renamed, t0, T),
+            [("gamma".to_owned(), until)]
+        );
+        assert_eq!(grants.held_by(&other, t0, T), [("gamma".to_owned(), until)]);
+        // An ended grant is not listed.
+        assert_eq!(
+            grants.held_by(&pat, t0 + time::Duration::minutes(5), T),
+            [("beta".to_owned(), until)]
+        );
+        // Another term, or none.
+        assert!(grants.held_by(&pat, t0, Some((4, 5))).is_empty());
+        assert!(grants.held_by(&pat, t0, Some((3, 6))).is_empty());
+        assert!(grants.held_by(&pat, t0, None).is_empty());
+        // A grant made in no term is listed in none.
+        assert!(grants.grant(&pat, &alpha, until, t0, None));
+        assert!(grants.held_by(&pat, t0, None).is_empty());
+        // No credential, nothing.
+        let hand = AdminIdentity {
+            credential: None,
+            ..pat.clone()
+        };
+        assert!(grants.held_by(&hand, t0, T).is_empty());
     }
 
     /// The route scan (review round 2, item 2) reads the console page's `UI_PREFIX` route and

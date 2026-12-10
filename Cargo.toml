@@ -5,6 +5,7 @@ members = [
     "crates/attenuo-token",
     "crates/attenuo-policy",
     "crates/attenuo-audit",
+    "crates/attenuo-kms",
     "crates/attenuo-proxy",
     "crates/attenuo-server",
     "crates/attenuo-cli",
@@ -58,6 +59,9 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 # client key. Both are already in the lock file through reqwest's rustls.
 rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+# Constant-time comparison of key-derived values (attenuo-audit `seal`). Already in the lock
+# file through rustls and the RustCrypto hashes.
+subtle = { version = "2.6", default-features = false }
 glob-match = "0.2"
 rand = "0.8"
 ring = "0.17"

@@ -12,9 +12,15 @@ use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
-use crate::log::{verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport};
+use crate::log::{
+    check_format_gate, verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport,
+};
 use crate::pending::ChainOptions;
 use crate::query::{EntryFilter, Order};
+
+/// The `min_reader_version` of every memory log: it is never raised, so tenancy is never on
+/// for one and a record of a later format is never taken.
+const MEMORY_MIN_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_FIRST;
 
 /// A `Mutex<Vec<AuditEntry>>`. Appends are serialized by the lock, so the chain never forks.
 /// The chains of tenants other than the default ([`AuditChainsIn`]) are kept apart, one
@@ -66,7 +72,10 @@ impl MemoryAudit {
 }
 
 impl AuditSink for MemoryAudit {
+    /// The memory log's readers read the first record format only: a record of a later one is
+    /// refused ([`check_format_gate`]), as a store at `min_reader_version` 1 refuses it.
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let mut entries = self.entries.lock()?;
         let entry = AuditEntry::next(entries.last(), record);
         entries.push(entry.clone());
@@ -105,6 +114,23 @@ impl MemoryAudit {
     }
 }
 
+/// The memory store keeps no marker and no tenant chain table: it is never enabled for
+/// tenancy, and the marker cannot be written.
+impl crate::AuditTenancy for MemoryAudit {
+    fn tenancy_facts(&self) -> Result<crate::TenancyFacts, AuditError> {
+        Ok(crate::TenancyFacts::default())
+    }
+
+    fn enable_mark(
+        &self,
+        _marker: &crate::TenancyMarker,
+    ) -> Result<crate::TenancyMarker, AuditError> {
+        Err(AuditError::ChainNotServed(
+            "the memory store keeps no tenancy marker".into(),
+        ))
+    }
+}
+
 impl AuditChainsIn for MemoryAudit {
     fn chain_append(
         &self,
@@ -113,6 +139,7 @@ impl AuditChainsIn for MemoryAudit {
         opts: ChainOptions,
     ) -> Result<AuditEntry, AuditError> {
         let chain = tenant_chain(tenant)?;
+        check_format_gate(&record, MEMORY_MIN_READER_VERSION)?;
         let record = stamped(&chain, record)?;
         let _share = self.shares.hold(&chain, opts.slack)?;
         let mut tenants = self.tenants.lock()?;
@@ -254,6 +281,18 @@ impl AuditChainsIn for MemoryAudit {
         let _changing = self.keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
+            // The memory store holds no imported chain: only a source's key it trusts counts.
+            let trust = self
+                .keys
+                .given_trust(tenant)
+                .map(|t| (*t).clone())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(
+                tenant,
+                &std::collections::BTreeSet::new(),
+                &trust,
+                Some(&s.kid()),
+            )?;
         }
         Ok(self.keys.set_signer_plain(tenant, signer))
     }
@@ -274,6 +313,12 @@ impl AuditChainsIn for MemoryAudit {
         let _changing = self.keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
+        crate::chains::refuse_source_key_promoted(
+            tenant,
+            &std::collections::BTreeSet::new(),
+            &plan,
+            self.keys.own_kid(tenant).as_deref(),
+        )?;
         self.keys.put_trust(tenant, plan);
         Ok(())
     }
@@ -314,6 +359,29 @@ impl AuditChainsIn for MemoryAudit {
         self.keys.require_own();
     }
 
+    /// Every chain the memory log holds is one it started: native once written, `None`
+    /// before.
+    fn chain_meta(&self, tenant: &TenantId) -> Result<Option<crate::ChainMeta>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(self
+            .tenants
+            .lock()?
+            .contains_key(tenant)
+            .then_some(crate::ChainMeta::NATIVE))
+    }
+
+    /// The memory log keeps no signed log, so it holds no imported chain: refused, nothing
+    /// written.
+    fn chain_import(
+        &self,
+        tenant: &TenantId,
+        _import: &crate::ChainImport,
+        _keys: &CheckpointKeys,
+    ) -> Result<crate::ChainMeta, AuditError> {
+        tenant_chain(tenant)?;
+        Err(crate::chains::not_served(tenant, "the import of a chain"))
+    }
+
     /// The tenant's own list, filtered in the process. It is never pruned, so there is no
     /// anchor to clamp to.
     fn chain_entries_matching(
@@ -334,7 +402,7 @@ impl AuditChainsIn for MemoryAudit {
             entries.reverse();
         }
         entries.truncate(limit);
-        own_entries(tenant, entries)
+        own_entries(&ChainRef::of(tenant), entries)
     }
 
     fn chain_entry_by_record_id(
@@ -348,7 +416,7 @@ impl AuditChainsIn for MemoryAudit {
             .filter(|e| e.record.id.to_string() == id)
             .take(1)
             .collect();
-        Ok(own_entries(tenant, found)?.pop())
+        Ok(own_entries(&ChainRef::of(tenant), found)?.pop())
     }
 
     fn chain_first_entry_after(
@@ -370,7 +438,7 @@ impl AuditChainsIn for MemoryAudit {
             })
             .take(1)
             .collect();
-        Ok(own_entries(tenant, found)?.pop())
+        Ok(own_entries(&ChainRef::of(tenant), found)?.pop())
     }
 
     fn chain_issuance_records(
@@ -387,6 +455,82 @@ impl AuditChainsIn for MemoryAudit {
                     && matches!(e.record.kind, RecordKind::RootToken | RecordKind::Exchange)
             })
             .collect();
-        Ok(issuance_of(own_entries(tenant, rows)?, leases))
+        Ok(issuance_of(
+            own_entries(&ChainRef::of(tenant), rows)?,
+            leases,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod format_gate_tests {
+    use attenuo_core::{AccessInfo, Decision, DecisionRecord, RecordKind, TenantId};
+    use time::OffsetDateTime;
+
+    use super::MemoryAudit;
+    use crate::chains::AuditChainsIn;
+    use crate::error::AuditError;
+    use crate::log::AuditSink;
+    use crate::pending::ChainOptions;
+
+    fn record(i: u128, access: bool) -> DecisionRecord {
+        let chain = attenuo_core::DelegationChain {
+            originating_user: attenuo_core::OriginatingUser {
+                subject: "urn:attenuo:admin".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: OffsetDateTime::UNIX_EPOCH,
+                attributes: Default::default(),
+            },
+            hops: Vec::new(),
+        };
+        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit", serde_json::json!({}));
+        let mut r = DecisionRecord::new(
+            OffsetDateTime::UNIX_EPOCH,
+            Decision::Allow,
+            "admin_action",
+            &chain,
+            &call,
+            Vec::new(),
+        )
+        .with_kind(RecordKind::Admin);
+        r.id = uuid::Uuid::from_u128(i);
+        if access {
+            r.access = Some(AccessInfo {
+                tenant: "acme".into(),
+                reason: "support case".into(),
+                expires_at: OffsetDateTime::UNIX_EPOCH,
+                tenant_record_id: uuid::Uuid::from_u128(100 + i),
+                platform_record_id: uuid::Uuid::from_u128(200 + i),
+            });
+        }
+        r
+    }
+
+    fn gated<T: std::fmt::Debug>(r: Result<T, AuditError>) {
+        match r {
+            Err(AuditError::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            }) => {}
+            other => panic!("expected the format gate, got {other:?}"),
+        }
+    }
+
+    /// The memory log reads the first record format only: a record of format 2 is refused on
+    /// the default chain and on a tenant's chain, and nothing is written to either.
+    #[test]
+    fn a_format_2_record_is_refused_on_every_chain() {
+        let log = MemoryAudit::default();
+        gated(log.append(record(1, true)));
+        assert!(log.head().unwrap().is_none());
+        log.append(record(2, false)).unwrap();
+
+        let acme = TenantId::parse("acme").unwrap();
+        gated(log.chain_append(&acme, record(3, true), ChainOptions::default()));
+        assert!(log.chain_entries(&acme).unwrap().is_empty());
+        let e = log
+            .chain_append(&acme, record(4, false), ChainOptions::default())
+            .unwrap();
+        assert_eq!(e.seq, 1);
     }
 }

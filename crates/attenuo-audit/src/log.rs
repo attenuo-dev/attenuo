@@ -15,6 +15,117 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 /// record]` without a version tag; logs written that way are refused (SR-20).
 pub const ENTRY_HASH_VERSION: &str = "attenuo-audit-entry-v2";
 
+/// The record format this build reads (ADR-0037 section 9, ADR-0039 section 10): a store
+/// whose `audit_meta` `min_reader_version` is above it may hold records this build cannot
+/// read, and every store open refuses it. Record format 2 (the members `tenancy` and
+/// `access`, [`attenuo_core::RECORD_FORMAT_TENANCY`]) is read only by the build that also
+/// accepts `[tenancy] enabled = true`; until then this stays 1, so no build can open a store
+/// that tenancy was turned on for.
+pub const READER_VERSION: u32 = 1;
+
+/// Tests only (`testing` feature): the reader version of a build that reads record format 2,
+/// for the tests that open a store as such a build would. No shipped code names it.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub const TENANCY_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_TENANCY;
+
+/// The record format this build reads for the store at `place` (a SQLite file's path, or a
+/// Postgres schema's name): [`READER_VERSION`]. In a build with the `testing` feature, a
+/// place a test named with [`read_as_tenancy_build_for_tests`] is read as a build that reads
+/// format 2 would, so that a test can run a store tenancy was turned on for. A shipped build
+/// has no such list: this is the constant.
+pub(crate) fn reader_for(place: &str) -> u32 {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let key = reader_place(place);
+        let list = TENANCY_READERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if list.contains(&key) {
+            return TENANCY_READER_VERSION;
+        }
+    }
+    let _ = place;
+    READER_VERSION
+}
+
+/// Tests only: the places read as a build that reads format 2.
+#[cfg(any(test, feature = "testing"))]
+static TENANCY_READERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `place` as the list keeps it: a path that exists, made canonical.
+#[cfg(any(test, feature = "testing"))]
+fn reader_place(place: &str) -> String {
+    std::fs::canonicalize(place)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| place.to_owned())
+}
+
+/// Tests only (`testing` feature): from now on, every open of the store at `place` (a SQLite
+/// file's path, or a Postgres schema's name) in this process reads it as a build that reads
+/// record format 2 would ([`TENANCY_READER_VERSION`]): what a test does to run a store that
+/// tenancy was turned on for. Each test names a place of its own.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn read_as_tenancy_build_for_tests(place: &str) {
+    TENANCY_READERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(reader_place(place));
+}
+
+/// The record format gate of an append: refuse `record` when it needs readers of a format
+/// above the store's `min_reader_version` (`store_min`). A store calls this for every record
+/// before it is chained, so no store holds a record that a build it lets open cannot read.
+///
+/// # Errors
+///
+/// [`AuditError::FormatGate`], naming both versions. Nothing is written.
+pub fn check_format_gate(record: &DecisionRecord, store_min: u32) -> Result<(), AuditError> {
+    let needed = record.format_version();
+    if needed > store_min {
+        return Err(AuditError::FormatGate {
+            needed,
+            min_reader_version: store_min,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a store whose `min_reader_version` (`found`, `None` when it has none) is above
+/// `reader`, the record format the opening build reads, or missing. Every open of a store
+/// calls this with [`READER_VERSION`].
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] saying what was found and that a newer attenuo is needed.
+pub(crate) fn check_reader_version(found: Option<&str>, reader: u32) -> Result<(), AuditError> {
+    let min = found.and_then(parse_reader_version);
+    match min {
+        Some(v) if v <= reader => Ok(()),
+        Some(v) => Err(AuditError::Storage(format!(
+            "audit_meta min_reader_version is {v}, this build reads records of version \
+             {reader}: the store holds records only a newer attenuo reads; upgrade attenuo \
+             before it runs on this store"
+        ))),
+        None => Err(AuditError::Storage(format!(
+            "audit_meta min_reader_version is {:?}, not a version: the store was changed \
+             outside attenuo",
+            found.map(|v| v.chars().take(32).collect::<String>())
+        ))),
+    }
+}
+
+/// A `min_reader_version` value: a decimal integer from 1, with no sign and no leading zero.
+pub(crate) fn parse_reader_version(value: &str) -> Option<u32> {
+    let plain = !value.is_empty()
+        && value.len() <= 9
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && !value.starts_with('0');
+    plain.then(|| value.parse().ok()).flatten()
+}
+
 /// One link in the audit chain. Sequence numbers start at 1 and are contiguous.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -240,8 +351,8 @@ where
 }
 
 /// [`verify_entries`] for the entries of `chain`: the first must link to the chain's genesis
-/// hash, and every record must name the chain's tenant ([`ChainRef::check_record`]); a record
-/// that does not is a break at its seq.
+/// hash, and every record must name the tenant the chain has at its seq
+/// ([`ChainRef::check_record_at`]); a record that does not is a break at its seq.
 ///
 /// # Errors
 ///
@@ -257,7 +368,8 @@ where
 /// that `prev_hash` (seq 1 and the genesis hash for a whole log, `B + 1` and the hash at `B`
 /// for a log pruned through `B`); without it (an export of a window of the log) the first
 /// entry sets the expected seq and `prev_hash`, and only its own hash and everything after it
-/// is checked. Every record must name `chain`'s tenant ([`ChainRef::check_record`]). `on_ok`
+/// is checked. Every record must name the tenant `chain` has at its seq
+/// ([`ChainRef::check_record_at`]). `on_ok`
 /// sees each entry that passes, in order.
 pub(crate) fn walk_entries<I>(
     chain: &ChainRef,
@@ -297,7 +409,7 @@ where
         let good = next_seq.is_some()
             && entry.seq == expected_seq
             && entry.prev_hash == expected_prev
-            && chain.check_record(&entry.record).is_ok()
+            && chain.check_record_at(entry.seq, &entry.record).is_ok()
             && entry.hash_matches();
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {

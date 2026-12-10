@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 17;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 20;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -621,6 +621,559 @@ CREATE TRIGGER tenant_export_cursors_guard BEFORE INSERT OR UPDATE ON tenant_exp
     notify_tenant_tables!(row_security)
 );
 
+/// Version 18: the tenancy markers made owner-only and immutable, `tenant_names`, and the
+/// record format gate in the database (ADR-0039 sections 7 and 10), as SQLite's version 18
+/// has them.
+///
+/// `audit_meta_guard` is made again: on top of what version 5 made it check, an insert of the
+/// key `tenancy` (the marker that tenancy was turned on for the store) or of a key that starts
+/// with `tenant_import:` (the marker of a tenant's import) needs a member of the owner's role,
+/// as `min_reader_version` does, and an update of such a key is refused to every role, the
+/// owner too. A delete of any key was refused already. The runtime role keeps its grant on
+/// `audit_meta` (it writes the DPoP liveness marker), so the guard is what keeps the markers
+/// from it. `min_reader_version` stays as version 1 made it (1), and stays the owner's; it is
+/// now a decimal integer of at most 9 digits from 1, as the readers parse it.
+///
+/// `audit_format_guard`, on the inserts of `audit` and `tenant_audit`: a row whose record has
+/// a member of record format 2 (`tenancy` or `access`, not `null`) is refused while
+/// `min_reader_version` is below 2, whatever statement inserts it. A record that names
+/// neither key, and has no escape that could spell one, is passed without being parsed.
+/// The escape is looked for as `chr(92) || 'u'`, not as a quoted backslash, so the text does
+/// not depend on `standard_conforming_strings`; the cost is one concatenation for each row,
+/// small beside the parse it saves.
+///
+/// `tenant_names` keeps every name a tenant was served under, and whether it is retired, so
+/// that a name is not given to another party by mistake. A platform table: row-level security
+/// lets only a transaction in the platform scope (`attenuo.scope` = `platform`) read or write
+/// it, so a tenant's transaction sees no name and changes none. A row is never deleted
+/// (`audit_refuse`, and no truncate) and never renamed. A role that is not a member of the
+/// owner inserts a name as `served` and may only move it from `served` to `retired`, with its
+/// time and record: it never serves a retired name again or changes a retired row. Serving a
+/// retired name again, or repairing a row, needs the owner, and since the row-level security
+/// is forced the owner's transaction sets `attenuo.scope` to `platform` too, or its update
+/// changes 0 rows. It starts empty.
+///
+/// Three functions made or made again, one table, its policy, five triggers: no row is read
+/// or written.
+const V18: &str = r#"
+CREATE OR REPLACE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    owner BOOLEAN := pg_catalog.pg_has_role(current_user,
+        (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER');
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF NEW.key = 'min_reader_version' AND NEW.value !~ '^[1-9][0-9]{0,8}$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is a decimal integer from 1, of at most 9 digits';
+    END IF;
+    IF NEW.key = 'dpop_max_iat' AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.key IN ('entry_hash', 'min_reader_version', 'import_from_sqlite')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written by a migration', NEW.key;
+        END IF;
+        IF (NEW.key = 'tenancy' OR pg_catalog.left(NEW.key, 14) = 'tenant_import:')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written only by the schema''s owner',
+                NEW.key;
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.key IS DISTINCT FROM OLD.key THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF OLD.key = 'tenancy' OR pg_catalog.left(OLD.key, 14) = 'tenant_import:' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is written once and never changed', OLD.key;
+    END IF;
+    IF OLD.key = 'entry_hash' AND NEW.value IS DISTINCT FROM OLD.value THEN
+        RAISE EXCEPTION 'attenuo: the entry hash construction never changes';
+    END IF;
+    IF OLD.key = 'min_reader_version' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is changed by a migration';
+    END IF;
+    IF OLD.key = 'import_from_sqlite' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta import_from_sqlite is written by an import';
+    END IF;
+    IF OLD.key IN ('min_reader_version', 'dpop_max_iat')
+       AND NEW.value::bigint < OLD.value::bigint THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % only grows', OLD.key;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION audit_format_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    r jsonb;
+BEGIN
+    IF pg_catalog.strpos(NEW.record_json, 'tenancy') = 0
+       AND pg_catalog.strpos(NEW.record_json, 'access') = 0
+       AND pg_catalog.strpos(NEW.record_json, pg_catalog.chr(92) || 'u') = 0 THEN
+        RETURN NEW;
+    END IF;
+    r := NEW.record_json::jsonb;
+    IF COALESCE(pg_catalog.jsonb_typeof(r -> 'tenancy'), 'null') = 'null'
+       AND COALESCE(pg_catalog.jsonb_typeof(r -> 'access'), 'null') = 'null' THEN
+        RETURN NEW;
+    END IF;
+    IF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                 WHERE m.key = 'min_reader_version'), 1) < 2 THEN
+        RAISE EXCEPTION 'attenuo: a record of format 2 needs min_reader_version 2 (% seq %)',
+            TG_TABLE_NAME, NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER audit_format_gate BEFORE INSERT ON audit
+    FOR EACH ROW EXECUTE FUNCTION audit_format_guard();
+CREATE TRIGGER tenant_audit_format_gate BEFORE INSERT ON tenant_audit
+    FOR EACH ROW EXECUTE FUNCTION audit_format_guard();
+CREATE TABLE tenant_names (
+    tenant     TEXT        PRIMARY KEY
+               CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'
+                      AND tenant NOT IN ('default', 'platform')
+                      AND pg_catalog.left(tenant, 7) <> 'attenuo'),
+    state      TEXT        NOT NULL CHECK (state IN ('served', 'retired')),
+    changed_at TIMESTAMPTZ NOT NULL,
+    record_id  TEXT        NULL
+);
+ALTER TABLE tenant_names ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_names FORCE ROW LEVEL SECURITY;
+CREATE POLICY platform_rows ON tenant_names AS PERMISSIVE FOR ALL TO PUBLIC
+    USING (current_setting('attenuo.scope', true) = 'platform')
+    WITH CHECK (current_setting('attenuo.scope', true) = 'platform');
+CREATE FUNCTION tenant_names_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    owner BOOLEAN := pg_catalog.pg_has_role(current_user,
+        (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER');
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.tenant IS DISTINCT FROM OLD.tenant THEN
+        RAISE EXCEPTION 'attenuo: tenant_names rows are never renamed';
+    END IF;
+    IF owner THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.state IS DISTINCT FROM 'served' THEN
+            RAISE EXCEPTION 'attenuo: a tenant name is inserted as served; only the schema''s owner writes another state';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.state IS DISTINCT FROM 'served' OR NEW.state IS DISTINCT FROM 'retired' THEN
+        RAISE EXCEPTION 'attenuo: a tenant name only moves from served to retired; only the schema''s owner serves a retired name again';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER tenant_names_guard BEFORE INSERT OR UPDATE ON tenant_names
+    FOR EACH ROW EXECUTE FUNCTION tenant_names_guard();
+CREATE TRIGGER tenant_names_no_delete BEFORE DELETE ON tenant_names
+    FOR EACH ROW EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER tenant_names_no_truncate BEFORE TRUNCATE ON tenant_names
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+"#;
+
+/// Version 19: imported chains in the tenant tables (ADR-0039 section 6, point 15; the tenancy
+/// design, section 4.1), as SQLite's version 19 has them.
+///
+/// `chain_meta` gets `base_seq` (bigint, not null, default 0: catalogue only, every row a
+/// chain started here) and looser checks: a chain started here is version 2 from seq 1 with no
+/// base, as before; an imported chain is version 1, its first row `base_seq + 1`, its first
+/// record of its own tenant `v2_from_seq`, past `base_seq + 1` (at least one imported row) and
+/// at most one past [`IMPORTED_HEAD_MAX`](crate::chain::IMPORTED_HEAD_MAX); the platform
+/// chain is never imported. The checks are added as constraints, which read every row once
+/// and write none.
+///
+/// The functions of the tenants' chains that name the chain's form are made again:
+///
+/// - `chain_meta_insert_guard` (new, on the insert of `chain_meta`): a row of version 1 needs
+///   a member of the schema owner's role. The runtime role keeps its grant (it makes the row
+///   of a chain started here), so the guard is what keeps imports from it.
+/// - `tenant_audit_head_start`: a head starts at `(0, tenant_genesis)` for version 2, and at
+///   `(base_seq, the global genesis or the boundary hash of the anchor at base_seq)` for
+///   version 1, which needs the owner too. `tenant_genesis` stays as version 14 made it: an
+///   immutable function of the name, which reads no table.
+/// - `tenant_audit_chain_check`: a row at or past `v2_from_seq` names its tenant; a row below
+///   it names none, and needs the owner. The row at `v2_from_seq` of a version 1 chain needs a
+///   checkpoint of the imported head, as SQLite's guard does.
+/// - `tenant_checkpoint_insert_guard`: at `base_seq` of a version 1 chain a checkpoint names
+///   the genesis or the boundary anchor's hash; one below `v2_from_seq` of a version 1 chain
+///   needs the owner.
+/// - `tenant_audit_anchor_insert_guard`: an anchor below `v2_from_seq` is an imported one: the
+///   owner's, of a version 1 chain, at or below `base_seq`, before the chain has a row, `done`,
+///   past the newest anchor and naming it, its prune record past its boundary. An anchor at or
+///   past `v2_from_seq` is a prune's, checked as version 15 checks it.
+///
+/// The global genesis is written as `repeat('0', 64)`, and no literal holds a backslash, so
+/// the text does not depend on `standard_conforming_strings`. The platform scope is set first
+/// (the rule of version 13); no row is read under it but by the checks.
+const V19: &str = r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+ALTER TABLE chain_meta ADD COLUMN base_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE chain_meta DROP CONSTRAINT chain_meta_genesis_version_check;
+ALTER TABLE chain_meta DROP CONSTRAINT chain_meta_v2_from_seq_check;
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_genesis_version_check
+    CHECK (genesis_version IN (1, 2));
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_v2_from_seq_check CHECK (v2_from_seq >= 1);
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_base_seq_check CHECK (base_seq >= 0);
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_form_check
+    CHECK ((genesis_version = 2 AND v2_from_seq = 1 AND base_seq = 0)
+           OR (genesis_version = 1 AND v2_from_seq > base_seq + 1
+               AND v2_from_seq <= 281474976710657));
+ALTER TABLE chain_meta ADD CONSTRAINT chain_meta_platform_native_check
+    CHECK (genesis_version = 2 OR tenant <> 'platform');
+CREATE FUNCTION chain_meta_insert_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF NEW.genesis_version IS DISTINCT FROM 2
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the chain_meta row of the imported chain of tenant % is written only by the schema''s owner',
+            NEW.tenant;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER chain_meta_insert BEFORE INSERT ON chain_meta
+    FOR EACH ROW EXECUTE FUNCTION chain_meta_insert_guard();
+CREATE OR REPLACE FUNCTION tenant_audit_head_start() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    m RECORD;
+    start_hash TEXT;
+    leader BIGINT;
+BEGIN
+    SELECT c.genesis_version, c.base_seq INTO m FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attenuo: the audit head of tenant % needs its chain_meta row',
+            NEW.tenant;
+    END IF;
+    IF m.genesis_version = 2 THEN
+        IF NEW.seq IS DISTINCT FROM 0 OR NEW.seq_xid IS NOT NULL
+           OR NEW.entry_hash IS DISTINCT FROM {schema}.tenant_genesis(NEW.tenant) THEN
+            RAISE EXCEPTION 'attenuo: the audit head of tenant % starts at seq 0, at its genesis',
+                NEW.tenant;
+        END IF;
+    ELSE
+        IF NOT pg_catalog.pg_has_role(current_user,
+               (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID),
+               'MEMBER') THEN
+            RAISE EXCEPTION 'attenuo: the audit head of the imported chain of tenant % is started only by the schema''s owner',
+                NEW.tenant;
+        END IF;
+        IF m.base_seq = 0 THEN
+            start_hash := pg_catalog.repeat('0', 64);
+        ELSE
+            SELECT a.through_hash INTO start_hash FROM {schema}.tenant_audit_anchors a
+                WHERE a.tenant = NEW.tenant AND a.through_seq = m.base_seq;
+        END IF;
+        IF NEW.seq IS DISTINCT FROM m.base_seq OR NEW.seq_xid IS NOT NULL
+           OR start_hash IS NULL OR NEW.entry_hash IS DISTINCT FROM start_hash THEN
+            RAISE EXCEPTION 'attenuo: the audit head of the imported chain of tenant % starts at its base_seq %, at the genesis or its boundary anchor',
+                NEW.tenant, m.base_seq;
+        END IF;
+    END IF;
+    leader := {schema}.cluster_epoch_locked();
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: the audit head of tenant % starts at the leader epoch %, '
+            'not at %', NEW.tenant, leader, NEW.epoch;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_audit_chain_check() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    before TEXT;
+    leader BIGINT;
+    v2_from BIGINT;
+    form_version INTEGER;
+BEGIN
+    IF NEW.prev_hash !~ '^[0-9a-f]{64}$' OR NEW.entry_hash !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % has a malformed hash',
+            NEW.tenant, NEW.seq;
+    END IF;
+    leader := {schema}.cluster_epoch_locked();
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is of epoch %, the leader '
+            'epoch is %', NEW.tenant, NEW.seq, NEW.epoch, leader;
+    END IF;
+    SELECT * INTO h FROM {schema}.tenant_audit_head_row(NEW.tenant);
+    IF NEW.seq <= h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is not past the head at '
+            'seq %', NEW.tenant, NEW.seq, h.head_seq;
+    END IF;
+    IF NEW.seq - 1 = h.head_seq THEN
+        before := h.head_hash;
+    ELSE
+        SELECT a.entry_hash INTO before FROM {schema}.tenant_audit a
+            WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq - 1;
+    END IF;
+    IF before IS NULL OR before <> NEW.prev_hash THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not link to the row '
+            'before it', NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.entry_hash IS DISTINCT FROM
+       {schema}.audit_entry_hash(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
+            'entry_hash', NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another record id',
+            NEW.tenant, NEW.seq;
+    END IF;
+    SELECT c.v2_from_seq, c.genesis_version INTO v2_from, form_version FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
+    IF v2_from IS NULL THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % needs its chain_meta row',
+            NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.seq >= v2_from THEN
+        IF NEW.tenant IS DISTINCT FROM (NEW.record_json::json ->> 'tenant') THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another tenant in '
+                'its record', NEW.tenant, NEW.seq;
+        END IF;
+        IF form_version = 1 AND NEW.seq = v2_from
+           AND NOT EXISTS (SELECT 1 FROM {schema}.tenant_checkpoints k
+                           WHERE k.tenant = NEW.tenant AND k.seq = v2_from - 1) THEN
+            RAISE EXCEPTION 'attenuo: the first row of tenant % after its imported section needs the checkpoint of its head',
+                NEW.tenant;
+        END IF;
+    ELSE
+        IF (NEW.record_json::json -> 'tenant') IS NOT NULL THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is in the imported '
+                'section and names a tenant in its record', NEW.tenant, NEW.seq;
+        END IF;
+        IF NOT pg_catalog.pg_has_role(current_user,
+               (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID),
+               'MEMBER') THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is in the imported '
+                'section, written only by the schema''s owner', NEW.tenant, NEW.seq;
+        END IF;
+    END IF;
+    IF NEW.at IS NULL OR NEW.at IS DISTINCT FROM (NEW.record_json::json ->> 'at')
+       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+                     '([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another time than '
+            'its record', NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.at::timestamptz > pg_catalog.clock_timestamp() + interval '1 day'
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is dated more than a day '
+            'ahead of the clock', NEW.tenant, NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_checkpoint_insert_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    m RECORD;
+    expected TEXT;
+BEGIN
+    SELECT * INTO h FROM {schema}.tenant_audit_head_row(NEW.tenant);
+    SELECT c.genesis_version, c.base_seq, c.v2_from_seq INTO m FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attenuo: the checkpoint of tenant % at seq % needs its chain_meta row',
+            NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.seq > h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: a checkpoint of tenant % at seq % is past the head at seq %',
+            NEW.tenant, NEW.seq, h.head_seq;
+    END IF;
+    IF NEW.seq = h.head_seq THEN
+        expected := h.head_hash;
+    ELSIF m.genesis_version = 1 AND NEW.seq = m.base_seq AND m.base_seq = 0 THEN
+        expected := pg_catalog.repeat('0', 64);
+    ELSIF m.genesis_version = 1 AND NEW.seq = m.base_seq THEN
+        SELECT a.through_hash INTO expected FROM {schema}.tenant_audit_anchors a
+            WHERE a.tenant = NEW.tenant AND a.through_seq = m.base_seq;
+    ELSE
+        SELECT a.entry_hash INTO expected FROM {schema}.tenant_audit a
+            WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq;
+    END IF;
+    IF expected IS NULL OR expected IS DISTINCT FROM NEW.head_hash THEN
+        RAISE EXCEPTION 'attenuo: the checkpoint of tenant % at seq % names another hash than '
+            'the row there', NEW.tenant, NEW.seq;
+    END IF;
+    IF m.genesis_version = 1 AND NEW.seq < m.v2_from_seq
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the checkpoint of tenant % at seq % is in the imported '
+            'section, written only by the schema''s owner', NEW.tenant, NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_audit_anchor_insert_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    m RECORD;
+    newest BIGINT;
+    written_by TEXT;
+    row_hash TEXT;
+    cp_hash TEXT;
+BEGIN
+    SELECT c.genesis_version, c.base_seq, c.v2_from_seq INTO m FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attenuo: the anchor of tenant % through seq % needs its chain_meta row',
+            NEW.tenant, NEW.through_seq;
+    END IF;
+    SELECT max(a.through_seq) INTO newest FROM {schema}.tenant_audit_anchors a
+        WHERE a.tenant = NEW.tenant;
+    IF NEW.through_seq < m.v2_from_seq THEN
+        IF NOT pg_catalog.pg_has_role(current_user,
+               (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID),
+               'MEMBER') THEN
+            RAISE EXCEPTION 'attenuo: an anchor of the imported section of tenant % is written only by the schema''s owner',
+                NEW.tenant;
+        END IF;
+        IF m.genesis_version IS DISTINCT FROM 1 OR NEW.through_seq > m.base_seq
+           OR EXISTS (SELECT 1 FROM {schema}.tenant_audit a WHERE a.tenant = NEW.tenant) THEN
+            RAISE EXCEPTION 'attenuo: an anchor below v2_from_seq is an imported one: of a version 1 chain, at or below its base_seq, before any row';
+        END IF;
+        IF NEW.state IS DISTINCT FROM 'done' OR NEW.prune_seq <= NEW.through_seq
+           OR NEW.through_seq <= COALESCE(newest, 0)
+           OR NEW.previous_through_seq IS DISTINCT FROM newest THEN
+            RAISE EXCEPTION 'attenuo: an imported anchor is done, past the newest anchor and naming it as the previous one, with its prune record past its boundary';
+        END IF;
+        RETURN NEW;
+    END IF;
+    SELECT * INTO h FROM {schema}.tenant_audit_head_row(NEW.tenant);
+    IF NEW.state IS DISTINCT FROM 'deleting' OR NEW.shipped_at IS NOT NULL THEN
+        RAISE EXCEPTION 'attenuo: an anchor is stored as deleting and not shipped';
+    END IF;
+    IF NEW.prune_seq IS DISTINCT FROM h.head_seq
+       OR NEW.prune_entry_hash IS DISTINCT FROM h.head_hash THEN
+        RAISE EXCEPTION 'attenuo: an anchor''s prune record is the head of its tenant''s chain';
+    END IF;
+    SELECT a.xmin::text INTO written_by FROM {schema}.tenant_audit a
+        WHERE a.tenant = NEW.tenant AND a.seq = NEW.prune_seq;
+    IF written_by IS DISTINCT FROM
+       ((pg_catalog.pg_current_xact_id()::text::numeric % 4294967296)::bigint)::text THEN
+        RAISE EXCEPTION 'attenuo: an anchor''s prune record is written in its transaction';
+    END IF;
+    IF NEW.through_seq >= NEW.prune_seq OR NEW.through_seq <= COALESCE(newest, 0)
+       OR NEW.previous_through_seq IS DISTINCT FROM newest THEN
+        RAISE EXCEPTION 'attenuo: an anchor''s boundary is past the newest anchor and below '
+            'its prune record, and names the newest anchor as the previous one';
+    END IF;
+    SELECT a.entry_hash INTO row_hash FROM {schema}.tenant_audit a
+        WHERE a.tenant = NEW.tenant AND a.seq = NEW.through_seq;
+    SELECT c.head_hash INTO cp_hash FROM {schema}.tenant_checkpoints c
+        WHERE c.tenant = NEW.tenant AND c.seq = NEW.through_seq;
+    IF row_hash IS NULL OR row_hash IS DISTINCT FROM NEW.through_hash
+       OR cp_hash IS DISTINCT FROM NEW.through_hash THEN
+        RAISE EXCEPTION 'attenuo: an anchor''s boundary is a row with a checkpoint, of its hash';
+    END IF;
+    RETURN NEW;
+END $$;
+"#;
+
+/// Version 20: key ceilings per chain (the tenancy design, section 4.8).
+///
+/// `audit_key_ceilings` gets `chain` (text, null: NULL is the default chain, every row there),
+/// and its key becomes the unique index `audit_key_ceilings_key` on
+/// `(COALESCE(chain, ''), kid, signer_kid)`, in place of the primary key `(kid, signer_kid)`.
+/// The column is added with no default, so no row is written; the index is built from the
+/// rows, which the table bounds (one per dropped key and signer).
+///
+/// `audit_key_ceiling_guard` is made again: a row of the default chain is capped at the audit
+/// head, as before; a row of another chain names a chain other than `default` and is capped at
+/// that chain's head, which the inserting transaction must see (its tenant set, as a change of
+/// that chain is, or the platform scope), or the row is refused. The runtime role keeps its
+/// grant to insert; no role may change or delete a row (`audit_refuse`, as before). The
+/// signature, which names the chain for a row of another chain, is checked by every reader.
+///
+/// The guard and the `chain` column catch mistakes only; they are not where the security
+/// lies. `audit_key_ceilings` has no row-level security, and the runtime role sets its own
+/// scope, so a holder of the runtime credential can store a row for any chain whose head it
+/// can make itself see. What keeps a ceiling from counting where it should not is its
+/// signature (a key of that chain, over bytes that name the chain) and the readers' rules.
+///
+/// The platform scope is set first (the rule of version 13); no tenant row is read or
+/// written.
+const V20: &str = r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+ALTER TABLE audit_key_ceilings ADD COLUMN chain TEXT NULL;
+ALTER TABLE audit_key_ceilings DROP CONSTRAINT audit_key_ceilings_pkey;
+CREATE UNIQUE INDEX audit_key_ceilings_key ON audit_key_ceilings
+    ((COALESCE(chain, '')), kid, signer_kid);
+CREATE OR REPLACE FUNCTION audit_key_ceiling_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    top BIGINT;
+BEGIN
+    IF length(NEW.kid) > 64 OR length(NEW.signer_kid) > 64 OR length(NEW.signature) > 256
+       OR length(NEW.chain) > 64 THEN
+        RAISE EXCEPTION 'attenuo: a key ceiling row is too long';
+    END IF;
+    IF NEW.chain IS NULL THEN
+        SELECT * INTO h FROM {schema}.audit_head_row();
+        top := h.head_seq;
+    ELSE
+        IF NEW.chain = '' OR NEW.chain = 'default' THEN
+            RAISE EXCEPTION 'attenuo: a key ceiling of the default chain has no chain name';
+        END IF;
+        SELECT t.seq INTO top FROM {schema}.tenant_audit_heads t WHERE t.tenant = NEW.chain;
+        IF top IS NULL THEN
+            RAISE EXCEPTION 'attenuo: a key ceiling of chain % needs the head of that chain, seen in the scope of its tenant',
+                NEW.chain;
+        END IF;
+    END IF;
+    IF NEW.ceiling > top THEN
+        NEW.ceiling := top;
+    END IF;
+    NEW.recorded_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END $$;
+"#;
+
+/// Tests only (`testing` feature): SQL that takes a schema at version 20 back to version 19 as
+/// a migration to 19 makes it: the guard of `audit_key_ceilings` as version 5 made it, the
+/// unique index dropped, the primary key `(kid, signer_kid)` made again and the `chain`
+/// column dropped, and the version row of 20 deleted. It refuses, and changes nothing, when a
+/// key ceiling of another chain than the default is stored: such a row has no form at
+/// version 19. Run with the schema first on the `search_path`. A dropped column stays in the
+/// catalogue as a dropped attribute, which no read of the table sees.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
+    let triggers = include_str!("triggers.sql");
+    let start = triggers
+        .find("CREATE FUNCTION audit_key_ceiling_guard()")
+        .expect("version 5 makes the guard");
+    let end = start
+        + triggers[start..]
+            .find("END $$;")
+            .expect("the guard has an end")
+        + "END $$;".len();
+    let guard = triggers[start..end]
+        .replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+        .replace("{schema}", schema);
+    format!(
+        "DO $undo$ BEGIN
+             IF EXISTS (SELECT 1 FROM audit_key_ceilings WHERE chain IS NOT NULL) THEN
+                 RAISE EXCEPTION 'attenuo: a key ceiling of a chain other than the default is stored: schema 20 is not undone';
+             END IF;
+         END $undo$;
+         DROP INDEX audit_key_ceilings_key;
+         ALTER TABLE audit_key_ceilings DROP COLUMN chain;
+         ALTER TABLE audit_key_ceilings ADD CONSTRAINT audit_key_ceilings_pkey
+             PRIMARY KEY (kid, signer_kid);
+         {guard}
+         DELETE FROM schema_migrations WHERE version = 20;"
+    )
+}
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -794,6 +1347,60 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 17,
         sql: V17,
     },
+    Migration {
+        version: 18,
+        description: "the tenancy markers and the names of tenants (ADR-0039 sections 7 and \
+                      10): `audit_meta_guard` made again so that the keys `tenancy` and \
+                      `tenant_import:*` are inserted only by the schema's owner and never \
+                      changed; `tenant_names` (each name a tenant was served under, and whether \
+                      it is retired), a platform table that only the platform scope reads or \
+                      writes, whose rows are never deleted or renamed, empty; the record \
+                      format gate on the inserts of `audit` and `tenant_audit`; no row is \
+                      rewritten",
+        // The guards are database functions and hold whatever build runs on the schema. A
+        // build of version 17 is refused anyway: its start-up check lists the triggers a
+        // schema may have and would refuse the ones this step adds (a schema with a trigger
+        // it does not know reads as changed by hand), and its lease store does not check
+        // `min_reader_version`. Marking the step incompatible makes that refusal plain
+        // (`SchemaTooNew`) at open and at a takeover. `attenuo store migrate` does not check
+        // for a node that holds the lease: stopping the older nodes first is the operator's.
+        compatible_from: 18,
+        sql: V18,
+    },
+    Migration {
+        version: 19,
+        description: "imported chains in the tenant tables (ADR-0039 section 6, point 15): \
+                      `chain_meta` gets `base_seq` (bigint, not null, default 0) and checks \
+                      that allow a chain imported from a single-tenant store (genesis version \
+                      1, the global genesis, `v2_from_seq` past `base_seq`) beside a chain \
+                      started here (version 2 from seq 1); `chain_meta_insert_guard` lets only \
+                      the schema's owner write an imported chain's row; the head start, row, \
+                      checkpoint and anchor guards of the tenants' chains made again for both \
+                      forms, an imported section written only by the owner; no row is \
+                      rewritten",
+        // A build of version 18 reads an imported chain as one started here and would hold
+        // its imported section to version 2 (it fails closed), and its start-up check would
+        // refuse the trigger this step adds; marking the step incompatible makes that refusal
+        // plain (`SchemaTooNew`).
+        compatible_from: 19,
+        sql: V19,
+    },
+    Migration {
+        version: 20,
+        description:
+            "key ceilings per chain (tenancy design section 4.8): `audit_key_ceilings` gets \
+                      `chain` (text, null: the default chain, every existing row), keyed by \
+                      the unique index `audit_key_ceilings_key` on `(COALESCE(chain, ''), kid, \
+                      signer_kid)` in place of its primary key; `audit_key_ceiling_guard` made \
+                      again to cap a row of another chain at that chain's head, which the \
+                      inserting transaction must see; a row of another chain is signed over \
+                      bytes that name it; no row is rewritten",
+        // A build of version 19 reads every row of `audit_key_ceilings` as a ceiling of the
+        // default chain, and its insert names the primary key this step drops; marking the
+        // step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 20,
+        sql: V20,
+    },
 ];
 
 const _: () = assert!(
@@ -940,7 +1547,7 @@ pub(crate) fn activate_format(
         tx.batch("BEGIN")?;
         tx.lock_keys([("migrate", Vec::new())])?;
         let meta = super::log::format_meta(&mut tx)?;
-        super::log::format_verdict(&meta)?;
+        super::log::format_verdict(&meta, reader)?;
         let before: u32 = meta
             .get("min_reader_version")
             .and_then(|v| v.parse().ok())
@@ -1173,6 +1780,17 @@ const NOTIFY_TRIGGERS: &[(&str, &str, &str)] = &[
     ("tenant_export_cursors_guard", "tenant_export_cursors", "tenant_export_cursor_guard"),
 ];
 
+/// The triggers of version 18: the guards of `tenant_names`, and the record format gate of
+/// both chains.
+#[rustfmt::skip]
+const TENANT_NAMES_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("tenant_names_guard", "tenant_names", "tenant_names_guard"),
+    ("tenant_names_no_delete", "tenant_names", "audit_refuse"),
+    ("tenant_names_no_truncate", "tenant_names", "audit_refuse"),
+    ("audit_format_gate", "audit", "audit_format_guard"),
+    ("tenant_audit_format_gate", "tenant_audit", "audit_format_guard"),
+];
+
 /// The triggers of the tenants' audit chains (schema 14, `tenant_chains.sql`), as
 /// [`AUDIT_TRIGGERS`]: each a namesake of a version 5 trigger of the default chain, made from
 /// the same template for the tenant tables.
@@ -1225,9 +1843,16 @@ const TENANT_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
     ("tenant_audit_anchors_update", "tenant_audit_anchors", "tenant_audit_anchor_update_guard"),
 ];
 
+/// The triggers of version 19: the guard of an imported chain's `chain_meta` row.
+#[rustfmt::skip]
+const IMPORTED_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("chain_meta_insert", "chain_meta", "chain_meta_insert_guard"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
-/// with their prune guards from version 15 on, and the guard of the tenants' export cursors
-/// from version 17 on.
+/// with their prune guards from version 15 on, the guard of the tenants' export cursors from
+/// version 17 on, the guards of `tenant_names` from version 18 on, and the guard of an
+/// imported chain's `chain_meta` row from version 19 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -1237,6 +1862,12 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     }
     if version >= 17 {
         all.extend_from_slice(NOTIFY_TRIGGERS);
+    }
+    if version >= 18 {
+        all.extend_from_slice(TENANT_NAMES_TRIGGERS);
+    }
+    if version >= 19 {
+        all.extend_from_slice(IMPORTED_CHAIN_TRIGGERS);
     }
     all
 }
@@ -1332,7 +1963,145 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditErro
             (get(r, 0)?, get(r, 1)?, get(r, 2)?, get(r, 3)?, get(r, 4)?);
         found.push(row);
     }
-    triggers_verdict(&found, &expected_triggers(version))
+    triggers_verdict(&found, &expected_triggers(version))?;
+    if version >= 18 {
+        guard_bodies_ready(tx, version)?;
+    }
+    Ok(())
+}
+
+/// The trigger functions of version 18 that the start-up check compares with the
+/// migration's, each with the table whose owner must own it: a trigger that is there and
+/// fires is not enough if its function was replaced by one that passes everything, or made
+/// to run as its owner (`SECURITY DEFINER`, which makes the owner check of the guards true for
+/// every role), or to look names up on another path.
+const V18_GUARDS: &[(&str, &str)] = &[
+    ("audit_meta_guard", "audit_meta"),
+    ("audit_format_guard", "audit"),
+    ("tenant_names_guard", "tenant_names"),
+];
+
+/// The trigger functions of version 19 the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: each checks a member of the owner's role, so each must be the one the
+/// migration made, `SECURITY INVOKER`, owned by its table's owner.
+const V19_GUARDS: &[(&str, &str)] = &[
+    ("chain_meta_insert_guard", "chain_meta"),
+    ("tenant_audit_head_start", "tenant_audit_heads"),
+    ("tenant_audit_chain_check", "tenant_audit"),
+    ("tenant_checkpoint_insert_guard", "tenant_checkpoints"),
+    ("tenant_audit_anchor_insert_guard", "tenant_audit_anchors"),
+];
+
+/// The trigger functions of version 20 the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: the guard of `audit_key_ceilings` holds a ceiling to the head of its chain,
+/// so it must be the one the migration made.
+const V20_GUARDS: &[(&str, &str)] = &[("audit_key_ceiling_guard", "audit_key_ceilings")];
+
+/// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
+/// the migration that made it last.
+fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut all: Vec<_> = V18_GUARDS.iter().map(|(n, t)| (*n, *t, V18)).collect();
+    if version >= 19 {
+        all.extend(V19_GUARDS.iter().map(|(n, t)| (*n, *t, V19)));
+    }
+    if version >= 20 {
+        all.extend(V20_GUARDS.iter().map(|(n, t)| (*n, *t, V20)));
+    }
+    all
+}
+
+/// The body (between its `$$`) of the function `name` in `sql`, with the schema named.
+fn function_body(sql: &str, name: &str, schema: &str) -> Option<String> {
+    let at = sql.find(&format!("FUNCTION {name}()"))?;
+    let rest = &sql[at..];
+    let open = rest.find("$$")? + 2;
+    let close = rest[open..].find("$$")? + open;
+    Some(rest[open..close].replace("{schema}", schema))
+}
+
+/// The `search_path` the function `name` of `sql` sets (`SET search_path = ...` before its
+/// body), with the schema named, as `pg_proc.proconfig` holds it.
+fn function_search_path(sql: &str, name: &str, schema: &str) -> Option<String> {
+    let at = sql.find(&format!("FUNCTION {name}()"))?;
+    let rest = &sql[at..];
+    let head = &rest[..rest.find("$$")?];
+    let set = head.find("SET search_path = ")? + "SET search_path = ".len();
+    let value = head[set..].split(" AS").next()?.trim();
+    Some(format!("search_path={}", value.replace("{schema}", schema)))
+}
+
+/// One function of the schema as the catalogue holds it, for [`guard_verdict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuardRow {
+    source: String,
+    security_definer: bool,
+    config: Option<Vec<String>>,
+    args: i32,
+    language: String,
+    owned_by_table_owner: bool,
+}
+
+/// Whether the functions named `name` in the schema (`rows`) are exactly the one the
+/// migration made: one function, no arguments, `plpgsql`, `SECURITY INVOKER`, the body and
+/// the `search_path` the migration wrote, owned by the owner of the table it guards.
+fn guard_verdict(rows: &[GuardRow], body: Option<&str>, search_path: Option<&str>) -> bool {
+    let [row] = rows else {
+        return false;
+    };
+    let (Some(body), Some(search_path)) = (body, search_path) else {
+        return false;
+    };
+    row.source == body
+        && !row.security_definer
+        && row.config.as_deref() == Some(&[search_path.to_string()][..])
+        && row.args == 0
+        && row.language == "plpgsql"
+        && row.owned_by_table_owner
+}
+
+/// Refuse a schema whose guards of version 18 ([`V18_GUARDS`]), from version 19 those of
+/// version 19 ([`V19_GUARDS`]), and from version 20 those of version 20 ([`V20_GUARDS`]), are
+/// not the migration's.
+fn guard_bodies_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditError> {
+    let schema: String = get(
+        &tx.query_one("SELECT pg_catalog.current_schema()::text", &[])?,
+        0,
+    )?;
+    for (name, table, sql) in guards_at(version) {
+        let mut rows = Vec::new();
+        for r in tx.query(
+            "SELECT p.prosrc, p.prosecdef, p.proconfig::text[], p.pronargs::int4, \
+             l.lanname::text, \
+             p.proowner = (SELECT c.relowner FROM pg_catalog.pg_class c \
+                           WHERE c.relname = $2 AND c.relnamespace = \
+                           pg_catalog.to_regnamespace(pg_catalog.current_schema())) \
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+             WHERE p.proname = $1 \
+               AND p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema())",
+            &[&name, &table],
+        )? {
+            rows.push(GuardRow {
+                source: get(&r, 0)?,
+                security_definer: get(&r, 1)?,
+                config: get(&r, 2)?,
+                args: get(&r, 3)?,
+                language: get(&r, 4)?,
+                owned_by_table_owner: get::<Option<bool>>(&r, 5)?.unwrap_or(false),
+            });
+        }
+        let body = function_body(sql, name, &schema);
+        let search_path = function_search_path(sql, name, &schema);
+        if !guard_verdict(&rows, body.as_deref(), search_path.as_deref()) {
+            return Err(AuditError::Storage(format!(
+                "the Postgres schema's function {name} is missing or not the one its migration \
+                 made (its body, its search_path, SECURITY INVOKER, its language, its owner, or \
+                 a second function of that name): a guard of the audit tables could pass what \
+                 it must refuse; the schema was changed outside attenuo, so find out who \
+                 changed it and restore it from a backup"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The verdict on the triggers found on the schema's tables: `(name, table, function,
@@ -1447,7 +2216,84 @@ pub(super) fn row_security_problems(
             check: get(r, 6)?,
         });
     }
-    Ok(row_security_verdict(&names, &tables, &policies))
+    let mut problems = row_security_verdict(&names, &tables, &policies);
+    if version >= 18 {
+        problems.extend(platform_table_problems(tx)?);
+    }
+    Ok(problems)
+}
+
+/// The platform tables under row-level security from version 18 (`tenant_names`), and the
+/// one policy each has: read and written only in the platform scope.
+pub(crate) const PLATFORM_TABLES: &[&str] = &["tenant_names"];
+
+/// The policy of each of [`PLATFORM_TABLES`]: `(name, command, USING, WITH CHECK)`, as
+/// Postgres prints the expressions back.
+pub(crate) const PLATFORM_POLICY: (&str, char, &str, &str) = (
+    "platform_rows",
+    '*',
+    "(current_setting('attenuo.scope'::text, true) = 'platform'::text)",
+    "(current_setting('attenuo.scope'::text, true) = 'platform'::text)",
+);
+
+/// What is wrong with the row-level security of [`PLATFORM_TABLES`], one line each.
+fn platform_table_problems(tx: &mut Tx<'_>) -> Result<Vec<String>, AuditError> {
+    let mut problems = Vec::new();
+    for t in PLATFORM_TABLES {
+        let row = tx.query_opt(
+            "SELECT c.relrowsecurity, c.relforcerowsecurity FROM pg_catalog.pg_class c \
+             WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+               AND c.relkind = 'r' AND c.relname = $1",
+            &[t],
+        )?;
+        match row {
+            None => problems.push(format!("table {t} is missing")),
+            Some(r) => {
+                if !get::<bool>(&r, 0)? {
+                    problems.push(format!("row-level security is off on {t}"));
+                } else if !get::<bool>(&r, 1)? {
+                    problems.push(format!("row-level security is not forced on {t}"));
+                }
+            }
+        }
+        let rows = tx.query(
+            "SELECT p.polname::text, p.polcmd::text, p.polpermissive, \
+             p.polroles = ARRAY[0]::oid[], pg_catalog.pg_get_expr(p.polqual, p.polrelid), \
+             pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) \
+             FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid = p.polrelid \
+             WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+               AND c.relname = $1",
+            &[t],
+        )?;
+        let (name, command, using, check) = PLATFORM_POLICY;
+        let mut seen = false;
+        for r in &rows {
+            let p_name: String = get(r, 0)?;
+            let right = p_name == name
+                && get::<String>(r, 1)? == command.to_string()
+                && get::<bool>(r, 2)?
+                && get::<bool>(r, 3)?
+                && get::<Option<String>>(r, 4)?.as_deref() == Some(using)
+                && get::<Option<String>>(r, 5)?.as_deref() == Some(check);
+            if p_name == name && right && !seen {
+                seen = true;
+            } else if p_name == name {
+                problems.push(format!("policy {name} on {t} differs"));
+            } else {
+                problems.push(format!(
+                    "policy {p_name} on {t} was not made by the migration"
+                ));
+            }
+        }
+        if !seen
+            && !rows
+                .iter()
+                .any(|r| get::<String>(r, 0).ok().as_deref() == Some(name))
+        {
+            problems.push(format!("policy {name} on {t} is missing"));
+        }
+    }
+    Ok(problems)
 }
 
 /// One policy on a tenant table, as the catalogue holds it.
@@ -1608,6 +2454,22 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
             tx.batch(
                 "GRANT SELECT, INSERT, UPDATE ON tenant_export_cursors TO attenuo_runtime;
                  REVOKE DELETE, TRUNCATE ON tenant_export_cursors FROM attenuo_runtime;",
+            )?;
+        }
+        // The names of tenants (version 18): a row inserted, then only its state, time and
+        // record changed; never renamed or deleted.
+        let names: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.tenant_names') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if names {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON tenant_names FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON tenant_names TO attenuo_runtime;
+                 GRANT UPDATE (state, changed_at, record_id) ON tenant_names TO attenuo_runtime;",
             )?;
         }
     }

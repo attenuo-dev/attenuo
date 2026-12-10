@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 
@@ -117,6 +116,10 @@ pub struct SqliteLeaseStore {
     span_lookups: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
     /// Each tenant's quotas ([`crate::quota`]).
     quotas: crate::TenantQuotas,
+    /// What the opener asked this store to keep until it is closed
+    /// ([`hold_until_closed`](Self::hold_until_closed)). Declared last: dropped after the
+    /// connection is closed.
+    held: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -205,11 +208,15 @@ impl SqliteLeaseStore {
     ///
     /// [`AuditError::SchemaTooNew`] when a newer attenuo wrote the file;
     /// [`AuditError::Storage`] when a migration fails or the file holds an audit log this
-    /// version refuses to adopt, or a stored budget or span key is not hex;
+    /// version refuses to adopt, its `min_reader_version` is above what this build reads, or a
+    /// stored budget or span key is not hex;
     /// [`AuditError::Database`] when the schema cannot be read or written on `conn` (a read-only
     /// or foreign database, for example).
     pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
+        // A file that may hold records of a format this build does not read is not opened,
+        // by the lease store either.
+        super::migrations::check_reader_version(&conn, super::reader_of(&conn))?;
         let key: String = conn.query_row(
             "SELECT value FROM budget_meta WHERE key = 'value_key'",
             [],
@@ -272,6 +279,7 @@ impl SqliteLeaseStore {
             #[cfg(any(test, feature = "testing"))]
             span_lookups: Default::default(),
             quotas: crate::TenantQuotas::new(),
+            held: None,
         })
     }
 
@@ -312,6 +320,15 @@ impl SqliteLeaseStore {
             .lock()?
             .pragma_update(None, "wal_autocheckpoint", 0)?;
         Ok(self)
+    }
+
+    /// Keep `held` until this store is closed: it is dropped after the store's connection.
+    /// For what must outlive every write to the file, whoever drops the store last (a
+    /// server's single-writer fence).
+    #[must_use]
+    pub fn hold_until_closed(mut self, held: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.held = Some(held);
+        self
     }
 }
 

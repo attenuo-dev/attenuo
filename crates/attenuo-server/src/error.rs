@@ -285,7 +285,7 @@ impl IntoResponse for ApiError {
 /// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
-/// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `KeyOfAnotherChain`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
+/// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `KeyOfAnotherChain`, `FormatGate`, `Tenancy`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
 ///
@@ -426,6 +426,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::HeldByOtherTenant(_)
             | E::ChainNotServed(_)
             | E::KeyOfAnotherChain(_)
+            | E::FormatGate { .. }
             | E::Poisoned
             | E::Corrupt { .. }
             | E::Export(_)
@@ -435,7 +436,10 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::Fenced { .. }
             | E::NetworkFilesystem { .. }
             | E::Overloaded(_)
-            | E::SchemaTooNew { .. }) => ApiError::internal(e),
+            | E::SchemaTooNew { .. }
+            // The store's tenancy state: read at a start and at a takeover only, never by a
+            // route; a route that ever meets it is a server fault.
+            | E::Tenancy { .. }) => ApiError::internal(e),
             // Only the Postgres store returns these: the database's epoch is not this node's,
             // or its self-fence has come (ADR-0037 section 2). The client goes to the leader.
             E::LeaderFenced { .. } | E::NotLeader { .. } => ApiError::new(
@@ -967,6 +971,14 @@ mod tests {
                 quota: attenuo_audit::QuotaKind::LiveLeases,
                 max: 3,
             },
+            E::FormatGate {
+                needed: 2,
+                min_reader_version: 1,
+            },
+            E::Tenancy {
+                code: "tenancy_marker_mismatch",
+                detail: "the marker names other records".into(),
+            },
         ]
     }
 
@@ -1059,6 +1071,11 @@ mod tests {
                 E::KeyOfAnotherChain(_) => (35, true),
                 // A 429 naming the cap: a tenant at its quota.
                 E::TenantQuotaExceeded { .. } => (36, false),
+                // A record of a later format on a store whose gate was not raised: the
+                // server's own fault.
+                E::FormatGate { .. } => (37, true),
+                // Read at a start and at a takeover only, which it stops.
+                E::Tenancy { .. } => (38, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -1304,10 +1321,28 @@ mod tests {
                 "server_error",
                 None,
             ),
+            (
+                E::FormatGate {
+                    needed: 2,
+                    min_reader_version: 1,
+                },
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
+            (
+                E::Tenancy {
+                    code: "tenancy_marker_mismatch",
+                    detail: "the marker names other records".into(),
+                },
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 23);
+        assert_eq!(cases.len(), 25);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

@@ -376,8 +376,9 @@ impl Bridge {
     }
 
     fn debug(&self, line: impl FnOnce() -> String) {
+        // A line can name what the STDIO server sent (a method, an id): escaped.
         if self.verbose {
-            errln!("stdio-bridge: {}", line());
+            errln!("stdio-bridge: {}", crate::render::escape_quoted(&line()));
         }
     }
 

@@ -25,22 +25,47 @@
 //! Vault key has no pin, has no keys: it issues and verifies nothing, its chain is signed by
 //! nothing, and the reason is kept. The other tenants and the default tenant are not
 //! affected. A tenant whose keys share a `kid` with the platform's keys is refused the same
-//! way. When two tenants name the same `kid`, the tenant that held it before keeps it and the
-//! newcomer is refused; when neither held it, both are refused (each refusal is logged and
-//! counted in `attenuo_tenant_keys_shared_total`), so a key planted for one tenant cannot take
-//! another tenant's keys away. The platform's keys here are its verifying keys and every
-//! key the store's own chain signs with or trusts, a dropped key under a ceiling among them
-//! (`key_reload::platform_kids`); the default tenant's keys reload refuses a
-//! tenant's key in turn, and the store itself refuses a key given to two chains
+//! way. When two tenants name the same `kid`, the one tenant that signs with it keeps it and
+//! every tenant that only lists it among its retired keys is refused; when none or several
+//! sign with it, all of them are refused (`contest`; each refusal is logged and counted in
+//! `attenuo_tenant_keys_shared_total`, and a keys reload's answer names no other tenant). A
+//! refused tenant loses all its keys, not only the contested one: its chain is signed by
+//! nothing and it serves nothing. The claims are the same on every path: the keys of every
+//! enabled tenant, those with keys in force as they are in force and those with none as read
+//! now (a missing signing key made in memory only, as a tenants reload would make it, so a
+//! tenant with only retired keys claims them), so a start, a tenants reload, a takeover and a
+//! tenant's keys reload settle the same claims the same way. A keys reload that cannot read a
+//! keyless tenant's key in time is refused for now rather than settled without its claim. A
+//! tenant's keys reload changes only that tenant and the tenants with keys in force that list
+//! the key it signs with; a `kid` two other tenants share is settled by the next tenants
+//! reload, takeover or start. A start and a takeover read every tenant's files, so after a
+//! refused keys reload whose files were left as they are, they settle what the files hold.
+//!
+//! What the rule gives, and what it does not. No tenant writes key files or Vault pins, only
+//! the platform does, so every shared `kid` is the platform's mistake, and the rule says who
+//! pays for it. A public key planted among tenant A's retired keys refuses A, never the tenant
+//! that signs with it. A retired key two tenants list and none signs with refuses both. The
+//! private key A signs with, copied into tenant C's place, refuses both (two signers). A key A
+//! only lists (one it retired), copied into C's place as C's signing key, goes to C, and A
+//! loses all its keys while it still lists it. A keys reload that would leave a `kid` with no
+//! single signer is refused, and the tenant keeps what it has in force.
+//!
+//! The platform's keys here are its verifying
+//! keys and every key the store's own chain signs with or trusts, a dropped key under a
+//! ceiling among them (`key_reload::platform_kids`); the default tenant's keys reload refuses
+//! a tenant's key in turn, and the store itself refuses a key given to two chains
 //! (`AuditChainsIn::chain_check_kids`). Each check runs under the keyring lock
-//! (`TenantRegistry::lock_keyring`) against the keys in force when the new
-//! ones go in, so no tenant signs or verifies with a key of the platform's or of another
-//! tenant's. A tenant Vault key named as the platform's own is refused too.
+//! (`TenantRegistry::lock_keyring`) against the keys in force when the new ones go in, so no
+//! tenant signs or verifies with a key of the platform's or of another tenant's. A tenant Vault key named as the platform's own is refused too.
 //!
 //! **When a tenant's key is read.** At its first load in the process (or when it is enabled
-//! again), by its own keys reload, and at a takeover (which reads every tenant's keys again,
-//! failing closed). A tenants reload never changes the keys of a tenant that has them, even
-//! when its files changed: a changed `[issuer]` lifetime takes effect at its keys reload.
+//! again), at each tenants reload while it has no keys (so a tenant whose key files were fixed
+//! is put right without a restart), by its own keys reload, and at a takeover (which reads
+//! every tenant's keys again, failing closed). A tenants reload never changes the keys of a
+//! tenant that has them, even when its files changed: a changed `[issuer]` lifetime takes
+//! effect at its keys reload. It can only take them away, when a newcomer signs with a key the
+//! tenant lists among its retired keys (`contest`). A tenant's keys reload also reads the
+//! keys of every tenant with none in force, to contest over them, and makes no key file.
 //!
 //! **What follows a tenant's keys.** Its [`IssuerKeys`]: the issuer, the verifier, the JWKS
 //! and the checkpoint keys, swapped whole by its keys reload
@@ -92,6 +117,8 @@ pub enum KeySource {
         prefix: String,
         /// `[tenancy.vault.tenants]`.
         pins: BTreeMap<String, TenantVaultKey>,
+        /// `[tenancy.vault.platform]`: the pin of the platform chain's key.
+        platform: Option<TenantVaultKey>,
         /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
         /// `None` when the platform has none, and then no tenant has a key.
         connection: Option<Box<VaultSignerSection>>,
@@ -123,6 +150,9 @@ pub enum KeyLoadError {
     /// A `kid` of the tenant's keys is one of the platform's or of another tenant's
     /// (`tenant_key_shared`).
     Shared(String),
+    /// The tenant's chain could not be judged against the rollback reference under the keys
+    /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
+    Unjudged(String),
 }
 
 impl KeyLoadError {
@@ -134,6 +164,7 @@ impl KeyLoadError {
             Self::File(KeyFileError::Duplicate { .. }, _) => "key_duplicate",
             Self::Signer(_) => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
+            Self::Unjudged(_) => "tenant_chain_unjudged",
         }
     }
 }
@@ -141,7 +172,10 @@ impl KeyLoadError {
 impl std::fmt::Display for KeyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::File(_, shown) | Self::Signer(shown) | Self::Shared(shown) => f.write_str(shown),
+            Self::File(_, shown)
+            | Self::Signer(shown)
+            | Self::Shared(shown)
+            | Self::Unjudged(shown) => f.write_str(shown),
         }
     }
 }
@@ -168,6 +202,7 @@ impl KeySource {
             (None, Some(v)) => Ok(Self::Vault {
                 prefix: v.key_prefix.clone(),
                 pins: v.tenants.clone(),
+                platform: v.platform.clone(),
                 connection: config.issuer.vault.clone().map(Box::new),
             }),
             _ => anyhow::bail!(
@@ -211,6 +246,7 @@ impl KeySource {
         let Self::Vault {
             prefix,
             pins,
+            platform,
             connection,
         } = self
         else {
@@ -223,12 +259,22 @@ impl KeySource {
                     .into(),
             )
         })?;
-        let pin = pins.get(tenant.as_str()).ok_or_else(|| {
-            KeyLoadError::Signer(format!(
-                "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of each \
-                 tenant's Vault key, and a tenant with no pin has no key"
-            ))
-        })?;
+        let pin = if tenant.is_platform() {
+            platform.as_ref().ok_or_else(|| {
+                KeyLoadError::Signer(
+                    "[tenancy.vault.platform] is not set: the operator makes the platform \
+                     chain's Vault key and pins its kids there"
+                        .into(),
+                )
+            })?
+        } else {
+            pins.get(tenant.as_str()).ok_or_else(|| {
+                KeyLoadError::Signer(format!(
+                    "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of \
+                     each tenant's Vault key, and a tenant with no pin has no key"
+                ))
+            })?
+        };
         let mut section = (**connection).clone();
         let key = format!("{prefix}{tenant}");
         if key == section.key {
@@ -269,6 +315,30 @@ impl KeySource {
         }
     }
 
+    /// [`load`](Self::load) for a claim ([`Missing::Claim`]): a key file source whose signing
+    /// key file is missing answers a key made in memory, with the tenant's retired keys.
+    pub(crate) fn load_for_claim(
+        &self,
+        tenant: &TenantId,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<Issuer, KeyLoadError> {
+        let Some(dir) = self.dir_of(tenant) else {
+            return self.load(tenant, config, metrics, false);
+        };
+        if dir.join(SIGNING_FILE).exists() {
+            return self.load_files(&dir, config, false);
+        }
+        let file_error = |e: KeyFileError| {
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
+        let issuer = Issuer::generate(config);
+        let seen = vec![(issuer.key_id(), dir.join(SIGNING_FILE))];
+        crate::issuer_keys::trust_key_files(issuer, seen, &previous).map_err(file_error)
+    }
+
     fn load_files(
         &self,
         dir: &Path,
@@ -302,6 +372,572 @@ impl KeySource {
         }
         let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
         crate::issuer_keys::read_key_files_blocking(config, &signing, &previous).map_err(file_error)
+    }
+}
+
+impl KeySource {
+    /// Read the platform chain's key (its own key, never the `[issuer]` key): the signing key
+    /// `<keys_directory>/platform/signing.pem` and the retired keys in `previous/`, or the
+    /// Vault Transit key `<key_prefix>platform` pinned in `[tenancy.vault.platform]`. `Ok(None)`
+    /// when a key file source has no signing key file: only the step that finishes turning
+    /// tenancy on makes it ([`KeySource::make_platform`]), never a read. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`] for a key that cannot be read or used, with every path shown under
+    /// `<keys>`.
+    pub(crate) fn read_platform(
+        &self,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<Option<IssuerKeys>, KeyLoadError> {
+        let platform = TenantId::platform();
+        let dir_error = |dir: &Path, e: std::io::Error| {
+            let e = KeyFileError::Unreadable {
+                path: dir.to_path_buf(),
+                why: e.to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        let issuer = match self.dir_of(&platform) {
+            Some(dir) => {
+                if let Err(e) = std::fs::symlink_metadata(&dir) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(None);
+                    }
+                }
+                let opened = check_platform_dir(&dir).map_err(|e| dir_error(&dir, e))?;
+                let file_error = |e: KeyFileError| {
+                    let shown = self.scrub(&e.to_string());
+                    KeyLoadError::File(e, shown)
+                };
+                let Some(read) = read_platform_files(&opened, &dir).map_err(file_error)? else {
+                    return Ok(None);
+                };
+                // The path still names the directory the files were read from.
+                same_platform_dir(&dir, opened.id()).map_err(|e| dir_error(&dir, e))?;
+                read.issuer(config).map_err(file_error)?
+            }
+            None => self.load(&platform, config, metrics, false)?,
+        };
+        IssuerKeys::new(issuer)
+            .map(Some)
+            .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+    }
+
+    /// Make the platform chain's signing key and read it back: a new Ed25519 key written to
+    /// `<keys_directory>/platform/signing.pem` with mode 0600, through a temporary file in the
+    /// same directory (mode 0700) that is linked into place, so the file is never seen half
+    /// written and a key already there is never replaced (it is read instead). A Vault source
+    /// is refused: the operator makes a Vault key and pins it. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`]: a Vault source, a file that cannot be written or read back.
+    pub(crate) fn make_platform(
+        &self,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<IssuerKeys, KeyLoadError> {
+        let platform = TenantId::platform();
+        let Some(dir) = self.dir_of(&platform) else {
+            return Err(KeyLoadError::Signer(
+                "the platform chain's Vault key is made by the operator and pinned in \
+                 [tenancy.vault.platform]; the server makes no Vault key"
+                    .into(),
+            ));
+        };
+        let file_error = |path: &Path, e: std::io::Error| {
+            let e = KeyFileError::Unreadable {
+                path: path.to_path_buf(),
+                why: e.kind().to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        make_platform_dir(&dir).map_err(|e| {
+            let e = KeyFileError::Unreadable {
+                path: dir.clone(),
+                why: e.to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        })?;
+        let signing = dir.join(SIGNING_FILE);
+        if !signing.exists() {
+            let issuer = Issuer::generate(config.clone());
+            let pem = zeroize::Zeroizing::new(issuer.private_key_pem());
+            match write_key_file(&signing, &pem) {
+                Ok(()) => tracing::info!(
+                    key = %self.scrub(&signing.display().to_string()),
+                    kid = %issuer.key_id(),
+                    "made the platform chain's signing key"
+                ),
+                // Made meanwhile: the key there is the one read below.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(file_error(&signing, e)),
+            }
+        }
+        self.read_platform(config, metrics)?.ok_or_else(|| {
+            KeyLoadError::Signer("the platform chain's key could not be read back".into())
+        })
+    }
+}
+
+/// Write `pem` to `path` (which must not exist), mode 0600: into a new temporary file in the
+/// same directory, synced, then linked to `path` (which fails when `path` exists, so a key is
+/// never replaced) and the temporary name removed; the directory is synced last.
+fn write_key_file(path: &Path, pem: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let tmp = dir.join(format!(
+        ".{SIGNING_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let out = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)
+    });
+    let _ = std::fs::remove_file(&tmp);
+    out?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The platform key's directory `dir`, made with its missing parents (each with mode 0700)
+/// when it is not there, and checked ([`check_platform_dir`]). Each directory made is synced
+/// into its parent, so the directory that will hold the only copy of the key survives a power
+/// loss once the key is written into it and the first record that names the key is durable.
+fn make_platform_dir(dir: &Path) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        match std::fs::symlink_metadata(d) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(d.to_path_buf());
+                at = d.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !missing.is_empty() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir)?;
+        // From the top down: each new directory's entry in its parent.
+        for made in missing.iter().rev() {
+            if let Some(parent) = made.parent() {
+                sync_dir(parent)?;
+            }
+        }
+    }
+    check_platform_dir(dir).map(drop)
+}
+
+/// Sync the directory `dir`, so the entries made in it are durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    synced::push(dir);
+    Ok(())
+}
+
+/// Tests: the directories synced by this thread.
+#[cfg(test)]
+pub(crate) mod synced {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn push(dir: &Path) {
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
+/// The directory a platform key directory check found: its device and inode, read from the
+/// directory as it was opened. Compared again after the key files are read
+/// ([`same_platform_dir`]), so files read through a path that came to name another directory
+/// meanwhile are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlatformDir {
+    dev: u64,
+    ino: u64,
+}
+
+/// The platform key directory, open and checked ([`check_platform_dir`]): the key files are
+/// read through it, not by path.
+#[derive(Debug)]
+pub(crate) struct OpenPlatformDir {
+    #[cfg(unix)]
+    file: std::fs::File,
+    id: PlatformDir,
+}
+
+impl OpenPlatformDir {
+    pub(crate) fn id(&self) -> PlatformDir {
+        self.id
+    }
+}
+
+fn dir_refused(why: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
+}
+
+/// Check the platform key directory `dir`: the key in it signs the platform chain, so no
+/// account but the server's and root may change what it holds, or what the path names. The
+/// directory that holds `dir` must be one no other account may change ([`parent_refusal`];
+/// for a symbolic link, a mounted secret's layout, [`link_dir_refusal`]). The directory `dir`
+/// names is opened once, with `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the
+/// open directory's owner and mode are checked ([`dir_refusal`]); the path must still name
+/// that directory afterwards. The key files are then read through the open directory
+/// ([`read_platform_files`]). Reading by its group or others is not checked, as for the issuer
+/// key files: the rule is about who may change the key, not who may read it.
+#[cfg(unix)]
+fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
+    use std::os::unix::fs::MetadataExt as _;
+    let euid = rustix::process::geteuid().as_raw();
+    let entry = std::fs::symlink_metadata(dir)?;
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let holder = std::fs::metadata(parent)?;
+    let refusal = if entry.file_type().is_symlink() {
+        link_dir_refusal(holder.uid(), holder.mode(), entry.uid(), euid)
+    } else {
+        parent_refusal(holder.uid(), holder.mode(), entry.uid(), euid)
+    };
+    if let Some(why) = refusal {
+        return Err(dir_refused(why));
+    }
+    let resolved = std::fs::canonicalize(dir)?;
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let opened = match rustix::fs::open(&resolved, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOTDIR) => return Err(dir_refused("is not a directory")),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = opened.metadata()?;
+    if let Some(why) = dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid) {
+        return Err(dir_refused(why));
+    }
+    let id = PlatformDir {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    same_platform_dir(dir, id)?;
+    Ok(OpenPlatformDir { file: opened, id })
+}
+
+/// Off Unix: a directory of its own, not a symbolic link.
+#[cfg(not(unix))]
+fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(dir_refused("is not a directory of its own"));
+    }
+    Ok(OpenPlatformDir {
+        id: PlatformDir { dev: 0, ino: 0 },
+    })
+}
+
+/// Refuse `dir` when it no longer names the directory `found` checked.
+#[cfg(unix)]
+fn same_platform_dir(dir: &Path, found: PlatformDir) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(dir)?;
+    if (meta.dev(), meta.ino()) == (found.dev, found.ino) {
+        Ok(())
+    } else {
+        Err(dir_refused("changed while it was checked or read"))
+    }
+}
+
+#[cfg(not(unix))]
+fn same_platform_dir(_dir: &Path, _found: PlatformDir) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The platform key files, read: the signing key and the retired keys, each with the path
+/// that names it in errors.
+pub(crate) struct PlatformFiles {
+    signing: (PathBuf, zeroize::Zeroizing<String>),
+    previous: Vec<(PathBuf, zeroize::Zeroizing<String>)>,
+}
+
+impl PlatformFiles {
+    /// The issuer of these files, as [`crate::issuer_keys::read_key_files_blocking`] reads it.
+    fn issuer(&self, config: IssuerConfig) -> Result<Issuer, KeyFileError> {
+        let (path, pem) = &self.signing;
+        let issuer = crate::issuer_keys::signing_key(config, path, pem)?;
+        let seen = vec![(issuer.key_id(), path.clone())];
+        crate::issuer_keys::trust_key_pems(issuer, seen, &self.previous)
+    }
+}
+
+/// Read the platform key files through the open directory `opened` (`dir` names it in
+/// errors): `signing.pem`, and each `*.pem` in `previous/`, as [`previous_files`] lists them.
+/// `previous/` is held to the directory rule ([`dir_refusal`]), each file must be a regular
+/// file owned by the server's account or root that neither its group nor others may write
+/// ([`file_refusal`]), and each is opened relative to the directory that holds it, never by
+/// path. A symbolic link (a mounted secret's files link into its `..data` directory) is
+/// followed when the directory that holds it passes, and the link is the server's account's or
+/// root's ([`link_dir_refusal`]); what it opens is checked as opened. `None` when there is no
+/// signing key file.
+#[cfg(unix)]
+fn read_platform_files(
+    opened: &OpenPlatformDir,
+    dir: &Path,
+) -> Result<Option<PlatformFiles>, KeyFileError> {
+    let signing_path = dir.join(SIGNING_FILE);
+    let Some(file) = open_entry(&opened.file, SIGNING_FILE, false, &signing_path)? else {
+        return Ok(None);
+    };
+    let signing = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &signing_path)?);
+    let previous_dir = dir.join(PREVIOUS_DIR);
+    let mut previous = Vec::new();
+    if let Some(held) = open_entry(&opened.file, PREVIOUS_DIR, true, &previous_dir)? {
+        let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
+            path: previous_dir.clone(),
+            why: e.to_string(),
+        };
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&held).map_err(|e| unreadable(e.into()))? {
+            let entry = entry.map_err(|e| unreadable(e.into()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !name.ends_with(".pem") {
+                return Err(KeyFileError::Invalid {
+                    path: previous_dir.join(&name),
+                    why: "is in the retired keys directory but its name does not end in `.pem`",
+                    cause: None,
+                });
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in names {
+            let path = previous_dir.join(&name);
+            let Some(file) = open_entry(&held, &name, false, &path)? else {
+                // Gone since it was listed: a retired key file removed meanwhile.
+                continue;
+            };
+            let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &path)?);
+            previous.push((path, pem));
+        }
+    }
+    Ok(Some(PlatformFiles {
+        signing: (signing_path, signing),
+        previous,
+    }))
+}
+
+/// Off Unix: the files by path.
+#[cfg(not(unix))]
+fn read_platform_files(
+    _opened: &OpenPlatformDir,
+    dir: &Path,
+) -> Result<Option<PlatformFiles>, KeyFileError> {
+    let signing_path = dir.join(SIGNING_FILE);
+    if !signing_path.exists() {
+        return Ok(None);
+    }
+    let signing =
+        zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&signing_path)?);
+    let mut previous = Vec::new();
+    for path in previous_files(&dir.join(PREVIOUS_DIR))? {
+        let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&path)?);
+        previous.push((path, pem));
+    }
+    Ok(Some(PlatformFiles {
+        signing: (signing_path, signing),
+        previous,
+    }))
+}
+
+/// The entry `name` of the open directory `held`, opened relative to it and checked as
+/// opened: a directory ([`dir_refusal`]) when `want_dir`, else a key file ([`file_refusal`]).
+/// A symbolic link is followed only when `held` and the link pass [`link_dir_refusal`].
+/// `None` when there is no such entry. `path` names it in errors.
+#[cfg(unix)]
+fn open_entry(
+    held: &std::fs::File,
+    name: &str,
+    want_dir: bool,
+    path: &Path,
+) -> Result<Option<std::fs::File>, KeyFileError> {
+    use rustix::fs::{AtFlags, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: &'static str| KeyFileError::Invalid {
+        path: path.to_path_buf(),
+        why,
+        cause: None,
+    };
+    let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
+        path: path.to_path_buf(),
+        why: e.to_string(),
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let entry = match rustix::fs::statat(held, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(unreadable(e.into())),
+    };
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    if want_dir {
+        flags |= OFlags::DIRECTORY;
+    } else {
+        // A FIFO in the key file's place must not hold the read up; on a regular file the
+        // flag does nothing.
+        flags |= OFlags::NONBLOCK;
+    }
+    if rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Symlink {
+        let holder = held.metadata().map_err(unreadable)?;
+        if let Some(why) = link_dir_refusal(holder.uid(), holder.mode(), entry.st_uid, euid) {
+            return Err(refused(why));
+        }
+    } else {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let file = match rustix::fs::openat(held, name, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::NOTDIR) if want_dir => return Err(refused("is not a directory")),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(refused("changed while it was checked or read"))
+        }
+        Err(e) => return Err(unreadable(e.into())),
+    };
+    let meta = file.metadata().map_err(unreadable)?;
+    let refusal = if want_dir {
+        dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid)
+    } else {
+        file_refusal(meta.is_file(), meta.uid(), meta.mode(), euid)
+    };
+    match refusal {
+        Some(why) => Err(refused(why)),
+        None => Ok(Some(file)),
+    }
+}
+
+/// Why a platform key directory with these properties (of the directory itself, as opened)
+/// is refused, if it is: not a directory, owned by an account that is neither the server's
+/// (`euid`) nor root, or writable by its group or others. Root owns a secret mounted by the
+/// system; the server's account owns one it made. `mode` may carry the file type bits. The
+/// same holds for its `previous/` directory.
+#[cfg(unix)]
+pub(crate) fn dir_refusal(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if !is_dir {
+        Some("is not a directory")
+    } else if uid != euid && uid != 0 {
+        Some("is owned by neither the server's user nor root")
+    } else if mode & 0o022 != 0 {
+        Some("may be written by its group or others (no group or other write bit is allowed)")
+    } else {
+        None
+    }
+}
+
+/// Why a platform key file with these properties (as opened) is refused, if it is: not a
+/// regular file, owned by an account that is neither the server's (`euid`) nor root, or
+/// writable by its group or others.
+#[cfg(unix)]
+pub(crate) fn file_refusal(is_file: bool, uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if !is_file {
+        Some("is not a regular file")
+    } else if uid != euid && uid != 0 {
+        Some("is owned by neither the server's user nor root")
+    } else if mode & 0o022 != 0 {
+        Some("may be written by its group or others (no group or other write bit is allowed)")
+    } else {
+        None
+    }
+}
+
+/// Why a symbolic link owned by `link_uid`, in a directory owned by `dir_uid` with `mode`, may
+/// not be followed to the platform key directory or to one of its key files, if it may not:
+/// the directory that holds the link must be owned by the server's account or root, and not
+/// writable by its group or others, unless it has the sticky bit and the link is the server's
+/// account's or root's (only they may then replace it, as in a mounted secret's directory).
+#[cfg(unix)]
+pub(crate) fn link_dir_refusal(
+    dir_uid: u32,
+    mode: u32,
+    link_uid: u32,
+    euid: u32,
+) -> Option<&'static str> {
+    holder_refusal(dir_uid, mode, link_uid, euid).map(|own| {
+        if own {
+            "is a symbolic link in a directory owned by neither the server's user nor root"
+        } else {
+            "is a symbolic link in a directory its group or others may change"
+        }
+    })
+}
+
+/// Why the platform key directory, a directory owned by `entry_uid` in a directory owned by
+/// `dir_uid` with `mode`, is refused for where it is, if it is: as [`link_dir_refusal`], since
+/// whoever may rename entries there may put another directory in its place.
+#[cfg(unix)]
+pub(crate) fn parent_refusal(
+    dir_uid: u32,
+    mode: u32,
+    entry_uid: u32,
+    euid: u32,
+) -> Option<&'static str> {
+    holder_refusal(dir_uid, mode, entry_uid, euid).map(|own| {
+        if own {
+            "is in a directory owned by neither the server's user nor root"
+        } else {
+            "is in a directory its group or others may change"
+        }
+    })
+}
+
+/// `Some(true)` when the holding directory's owner is not trusted, `Some(false)` when others
+/// may change its entries, `None` when it passes.
+#[cfg(unix)]
+fn holder_refusal(dir_uid: u32, mode: u32, entry_uid: u32, euid: u32) -> Option<bool> {
+    let trusted = |uid: u32| uid == euid || uid == 0;
+    if !trusted(dir_uid) {
+        Some(true)
+    } else if mode & 0o022 != 0 && !(mode & 0o1000 != 0 && trusted(entry_uid)) {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -496,35 +1132,54 @@ pub fn shared_kid<'a>(
     None
 }
 
+/// What a read of a tenant's key does when its signing key file is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    /// The read fails: a keys reload and a takeover make no key.
+    Fail,
+    /// A key is made and written: a tenant's first load, at a start or a tenants reload.
+    Make,
+    /// A key is made in memory, never written and never put in force, with the tenant's
+    /// retired keys read as they are: what a tenants reload would read, for the claims a
+    /// tenant's keys reload settles against (`key_reload::keyless_claims`). The made key's
+    /// `kid` is new, so it never meets another claim.
+    Claim,
+}
+
 /// What reading one tenant's key gives: its issuer URL (empty when its issuer config could
 /// not be made) and its keys.
 pub(crate) type KeyRead = (String, Result<IssuerKeys, KeyLoadError>);
 
-/// Read the key of the tenant of `spec` from `source`, made when missing with `generate`.
-/// Blocking: it reads files or asks Vault.
+/// Read the key of the tenant of `spec` from `source`; a missing signing key file is
+/// answered as `missing` says. Blocking: it reads files or asks Vault.
 pub(crate) fn read_key(
     source: &KeySource,
     platform: &Config,
     spec: &TenantSpec,
     metrics: &Arc<Metrics>,
-    generate: bool,
+    missing: Missing,
 ) -> KeyRead {
     match issuer_config(platform, spec) {
         Err(e) => (String::new(), Err(KeyLoadError::Signer(format!("{e:#}")))),
         Ok(ic) => {
             let url = ic.issuer.clone();
-            let keys = source
-                .load(&spec.id, ic, metrics, generate)
-                .and_then(|issuer| {
-                    IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
-                });
+            let loaded = if missing == Missing::Claim {
+                source.load_for_claim(&spec.id, ic, metrics)
+            } else {
+                source.load(&spec.id, ic, metrics, missing == Missing::Make)
+            };
+            let keys = loaded.and_then(|issuer| {
+                IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            });
             (url, keys)
         }
     }
 }
 
-/// The enabled tenants of `tenants` that `old` holds no entry for: the ones whose keys a
-/// tenants reload reads ([`next_keyring`]).
+/// The enabled tenants of `tenants` whose keys a tenants reload reads ([`next_keyring`]):
+/// those `old` holds no entry for (added, or enabled again), and those whose entry in `old`
+/// holds no keys (their key could not be read, or was refused), so that a tenants reload puts
+/// right a tenant whose key files were fixed, as a restart does.
 pub(crate) fn first_loads(
     old: &Keyring,
     tenants: &crate::tenancy::Tenants,
@@ -532,21 +1187,21 @@ pub(crate) fn first_loads(
     tenants
         .entries
         .iter()
-        .filter(|(name, _)| !old.contains_key(*name))
+        .filter(|(name, _)| !old.get(*name).is_some_and(|e| e.keys().is_ok()))
         .filter_map(|(_, entry)| entry.spec.clone().filter(|_| entry.enabled()))
         .collect()
 }
 
-/// The keyring for the tenants `tenants` puts in force, from `old`. A tenant that has an entry
-/// in `old` keeps it as it is, whatever changed in its files: only its own keys reload
+/// The keyring for the tenants `tenants` puts in force, from `old`. A tenant whose entry in
+/// `old` holds keys keeps them, whatever changed in its files: only its own keys reload
 /// ([`reload_tenant_keys`](crate::tenancy::key_reload::reload_tenant_keys)) changes the keys of
-/// a tenant that has them, or reads them again for one whose keys were refused. An enabled
-/// tenant with no entry (added, or enabled again) gets the keys `read` holds for it, read with
-/// no lock held before ([`first_loads`]; one `read` does not hold fails closed). A tenant that
-/// is disabled, never loaded, or gone from `tenants` has no entry. The new keys are checked
-/// against the platform's keys (`platform_kids`) and the kept entries, then against each other
-/// ([`add_checked`]): a new key that shares a `kid` with any of them is refused, and that
-/// tenant fails closed. Reads nothing.
+/// a tenant that has them. An enabled tenant with no entry (added, or enabled again), or whose
+/// entry holds no keys, gets the keys `read` holds for it, read with no lock held before
+/// ([`first_loads`]; one `read` does not hold fails closed). A tenant that is disabled, never
+/// loaded, or gone from `tenants` has no entry. The new keys are checked against the platform's
+/// keys (`platform_kids`), then every `kid` two tenants claim is settled by [`settle`], the
+/// kept entries among the claimants: the same rule as at a start, which has no entry to keep.
+/// Reads nothing.
 pub(crate) fn next_keyring(
     platform_kids: &BTreeSet<String>,
     metrics: &Metrics,
@@ -560,7 +1215,8 @@ pub(crate) fn next_keyring(
         if entry.spec.is_none() || !entry.enabled() {
             continue;
         }
-        if let Some(kept) = old.get(name) {
+        let kept = old.get(name);
+        if let Some(kept) = kept.filter(|k| k.keys().is_ok()) {
             next.insert(name.clone(), Arc::clone(kept));
             continue;
         }
@@ -572,122 +1228,195 @@ pub(crate) fn next_keyring(
                 )),
             )
         });
-        fresh.push((
-            name.clone(),
-            Arc::new(TenantKeys {
+        let made = match kept {
+            // A tenant whose keys were refused, read again: the same reload lock.
+            Some(k) => {
+                let url = if issuer_url.is_empty() {
+                    k.issuer_url().to_owned()
+                } else {
+                    issuer_url
+                };
+                k.replaced(url, keys)
+            }
+            None => TenantKeys {
                 issuer_url,
                 keys: keys.map(SharedKeys::new),
                 reload: Arc::new(tokio::sync::Mutex::new(())),
-            }),
-        ));
+            },
+        };
+        fresh.push((name.clone(), Arc::new(made)));
     }
-    add_checked(&mut next, fresh, platform_kids, old, metrics);
+    settle(&mut next, fresh, platform_kids, metrics);
     next
 }
 
-/// Put each of `fresh` in `next`, each checked against the platform's keys (`platform_kids`),
-/// every entry already in `next` (entries in force), and the other entries of `fresh`. A
-/// `kid` of the platform's or of an entry in `next` is refused to a fresh entry. A `kid` two
-/// fresh entries claim is kept by the one that held it in `before` (the keyring in force
-/// before this one: the incumbent) when only one did, and refused to the others; when none
-/// did, it is refused to all of them. So a public key of tenant B planted among tenant A's
-/// retired keys makes A fail closed, not B, whatever their names. An entry refused a key has
-/// its keys refused ([`KeyLoadError::Shared`]) and fails closed; a refusal between tenants is
-/// logged and counted (`tenant_keys_shared_total`).
-pub(crate) fn add_checked(
+/// One tenant's claim on keys: its name, the `kid` it signs with, and every `kid` it verifies
+/// with (the signing one among them).
+#[derive(Debug, Clone)]
+pub(crate) struct Claim {
+    /// The tenant.
+    pub(crate) name: String,
+    /// The `kid` of its signing key.
+    pub(crate) signing: String,
+    /// The `kid`s of its verifying keys.
+    pub(crate) kids: BTreeSet<String>,
+}
+
+impl Claim {
+    /// The claim of `name`'s keys `keys`.
+    pub(crate) fn of(name: &str, keys: &IssuerKeys) -> Self {
+        Self {
+            name: name.to_owned(),
+            signing: keys.issuer.key_id(),
+            kids: kids_of(keys),
+        }
+    }
+}
+
+/// The owner rule for a `kid` two or more tenants claim, the same at a start, a tenants
+/// reload, a takeover's re-read and a tenant's keys reload, and with no regard to who held the
+/// `kid` before: a `kid` belongs to the one tenant that signs with it. Signing with a key
+/// needs its private half (a key file the platform keeps for the tenant, or the tenant's Vault
+/// key, whose self-test signed at the read), while a retired key is only a public key that any
+/// file can hold; and whoever holds the private half can make a token or a checkpoint that
+/// verifies under the key, so no other tenant may trust it. So:
+///
+/// - exactly one claimant signs with the `kid`: it keeps it, and every other claimant (which
+///   lists it among its retired keys) is refused;
+/// - no claimant signs with it, or two or more do: every claimant is refused.
+///
+/// A refused tenant fails closed whole. Every `kid` is settled over the claims as given, in
+/// `kid` order, so the answer does not depend on the order of the claims or on a refusal made
+/// for another `kid`. Answers each refused tenant with the reason of its first refused `kid`.
+///
+/// Who loses: a tenant that only lists a key another signs with (even when it held the key
+/// first, as one it retired); every claimant of a key no one signs with, or two sign with.
+/// Only the platform writes keys, so a shared `kid` is the platform's mistake; see the module
+/// docs for what each mistake costs.
+pub(crate) fn contest(claims: &[Claim]) -> BTreeMap<String, KeyLoadError> {
+    contest_kids(claims)
+        .into_iter()
+        .map(|(name, (_, e))| (name, e))
+        .collect()
+}
+
+/// [`contest`], with the `kid` each refused tenant is refused for (its first in `kid` order).
+pub(crate) fn contest_kids(claims: &[Claim]) -> BTreeMap<String, (String, KeyLoadError)> {
+    let mut by_kid: BTreeMap<&str, Vec<&Claim>> = BTreeMap::new();
+    for c in claims {
+        for kid in &c.kids {
+            by_kid.entry(kid.as_str()).or_default().push(c);
+        }
+    }
+    let mut refused: BTreeMap<String, (String, KeyLoadError)> = BTreeMap::new();
+    for (kid, claimants) in by_kid {
+        if claimants.len() < 2 {
+            continue;
+        }
+        let signers: Vec<&str> = claimants
+            .iter()
+            .filter(|c| c.signing == kid)
+            .map(|c| c.name.as_str())
+            .collect();
+        for c in &claimants {
+            let others: Vec<&str> = claimants
+                .iter()
+                .map(|o| o.name.as_str())
+                .filter(|n| *n != c.name)
+                .collect();
+            let why = match signers.as_slice() {
+                [owner] if *owner == c.name => continue,
+                [owner] => format!(
+                    "the key `{kid}` is the signing key of tenant `{owner}`, and this tenant \
+                     lists it among its retired keys"
+                ),
+                [] => format!(
+                    "the key `{kid}` is also a retired key of tenant `{}`, and no tenant signs \
+                     with it, so each is refused it",
+                    others.join("`, `")
+                ),
+                _ => format!(
+                    "the key `{kid}` is the signing key of tenant `{}` too, so each is refused it",
+                    others.join("`, `")
+                ),
+            };
+            refused.entry(c.name.clone()).or_insert_with(|| {
+                (
+                    kid.to_owned(),
+                    KeyLoadError::Shared(format!(
+                        "tenant `{}`: {why}; a tenant signs and verifies with keys of its own \
+                         only",
+                        c.name
+                    )),
+                )
+            });
+        }
+    }
+    refused
+}
+
+/// Put each of `fresh` in `next`, with every `kid` two tenants claim settled by [`contest`]
+/// over the entries of `next` (kept entries, in force) and of `fresh` together. A fresh entry
+/// with a `kid` of the platform's (`platform_kids`) is refused first. An entry refused a key,
+/// fresh or kept, has its keys refused ([`KeyLoadError::Shared`]) and fails closed: a kept one
+/// is replaced by a new entry with the same reload lock. A refusal between tenants is logged
+/// and counted (`tenant_keys_shared_total`).
+pub(crate) fn settle(
     next: &mut Keyring,
     fresh: Vec<(String, Arc<TenantKeys>)>,
     platform_kids: &BTreeSet<String>,
-    before: &Keyring,
     metrics: &Metrics,
 ) {
-    let kids_of_entry =
-        |e: &TenantKeys| -> BTreeSet<String> { e.keys().map(|k| kids_of(&k)).unwrap_or_default() };
-    // Who holds each `kid` now: the entries in force.
-    let mut in_force: BTreeMap<String, String> = BTreeMap::new();
-    for (name, e) in next.iter() {
-        for kid in kids_of_entry(e) {
-            in_force.entry(kid).or_insert_with(|| name.clone());
+    let mut fresh: Vec<(String, TenantKeys)> = fresh
+        .into_iter()
+        .map(|(n, e)| {
+            let e = Arc::try_unwrap(e).unwrap_or_else(|shared| {
+                shared.replaced(
+                    shared.issuer_url.clone(),
+                    Err(KeyLoadError::Signer("its entry was shared".into())),
+                )
+            });
+            (n, e)
+        })
+        .collect();
+    for (name, made) in &mut fresh {
+        let refusal = made
+            .keys()
+            .ok()
+            .and_then(|k| shared_kid(name, &kids_of(&k), platform_kids, std::iter::empty()));
+        if let Some(e) = refusal {
+            made.keys = Err(e);
         }
     }
-    // Who claims each `kid` among the fresh entries.
-    let claimed: Vec<(String, BTreeSet<String>)> = fresh
+    let claims: Vec<Claim> = next
         .iter()
-        .map(|(n, e)| (n.clone(), kids_of_entry(e)))
+        .filter_map(|(n, e)| e.keys().ok().map(|k| Claim::of(n, &k)))
+        .chain(
+            fresh
+                .iter()
+                .filter_map(|(n, e)| e.keys().ok().map(|k| Claim::of(n, &k))),
+        )
         .collect();
-    let held_before = |name: &str, kid: &str| {
-        before
-            .get(name)
-            .is_some_and(|e| kids_of_entry(e).contains(kid))
-    };
-    for (name, mut made) in fresh {
-        let mine = claimed
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, k)| k.clone())
-            .unwrap_or_default();
-        let mut refusal = shared_kid(&name, &mine, platform_kids, std::iter::empty());
-        let mut between_tenants = false;
-        if refusal.is_none() {
-            for kid in &mine {
-                if let Some(holder) = in_force.get(kid).filter(|h| **h != name) {
-                    refusal = Some(KeyLoadError::Shared(format!(
-                        "tenant `{name}`: the key `{kid}` is also a key of tenant `{holder}`, \
-                         which holds it; a tenant signs and verifies with keys of its own only"
-                    )));
-                    between_tenants = true;
-                    break;
-                }
-                let rivals: Vec<&str> = claimed
-                    .iter()
-                    .filter(|(n, k)| *n != name && k.contains(kid))
-                    .map(|(n, _)| n.as_str())
-                    .collect();
-                if rivals.is_empty() {
-                    continue;
-                }
-                let incumbents = std::iter::once(name.as_str())
-                    .chain(rivals.iter().copied())
-                    .filter(|n| held_before(n, kid))
-                    .count();
-                if incumbents == 1 && held_before(&name, kid) {
-                    continue;
-                }
-                let why = if incumbents == 1 {
-                    "which held it before"
-                } else {
-                    "and neither held it before, so each is refused it"
-                };
-                refusal = Some(KeyLoadError::Shared(format!(
-                    "tenant `{name}`: the key `{kid}` is also a key of tenant `{}`, {why}; a \
-                     tenant signs and verifies with keys of its own only",
-                    rivals.join("`, `")
-                )));
-                between_tenants = true;
-                break;
-            }
+    let refused = contest(&claims);
+    for (name, e) in &refused {
+        tracing::warn!(
+            tenant = %name,
+            error = %e,
+            "a tenant's key is another tenant's too: the tenant is refused it and fails closed"
+        );
+        metrics.tenant_key_shared();
+        if let Some(kept) = next.get(name) {
+            let lost = kept.replaced(kept.issuer_url().to_owned(), Err(e.clone()));
+            next.insert(name.clone(), Arc::new(lost));
         }
-        if let Some(e) = refusal {
-            if between_tenants {
-                tracing::warn!(
-                    tenant = %name,
-                    error = %e,
-                    "a tenant's key is another tenant's too: the tenant is refused it and fails \
-                     closed"
-                );
-                metrics.tenant_key_shared();
-            }
-            let m = Arc::get_mut(&mut made).expect("not shared yet");
-            m.keys = Err(e);
+    }
+    for (name, mut made) in fresh {
+        if let Some(e) = refused.get(&name) {
+            made.keys = Err(e.clone());
         }
         if let Err(e) = &made.keys {
             tracing::warn!(tenant = %name, error = %e, "the tenant has no keys: it fails closed");
         }
-        if let Ok(k) = made.keys() {
-            for kid in kids_of(&k) {
-                in_force.entry(kid).or_insert_with(|| name.clone());
-            }
-        }
-        next.insert(name, made);
+        next.insert(name, Arc::new(made));
     }
 }

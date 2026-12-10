@@ -136,8 +136,11 @@ async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
 
 /// The routes mounted only with `[tenancy]` on, which a real start refuses in this release:
 /// absent from every listener here. Their roles are checked by the library's tenancy tests.
+/// `/admin/readyz` is a tenant's readiness, mounted only under a tenant's prefix.
 fn tenancy_only(path: &str) -> bool {
-    path.starts_with("/admin/tenants") || path.starts_with("/admin/guard")
+    path.starts_with("/admin/tenants")
+        || path.starts_with("/admin/guard")
+        || path == "/admin/readyz"
 }
 
 #[tokio::test]
@@ -156,6 +159,8 @@ async fn every_route_answers_each_role_as_the_table_says_main_listener() {
         ("POST", "/admin/tenants/alpha/access"),
         ("POST", "/t/alpha/admin/policies/reload"),
         ("GET", "/t/alpha/admin/whoami"),
+        ("GET", "/t/alpha/admin/readyz"),
+        ("GET", "/admin/readyz"),
     ] {
         for token in [None, Some(LEGACY)] {
             let (status, body) = send(&client, &server.url(""), method, path, token).await;

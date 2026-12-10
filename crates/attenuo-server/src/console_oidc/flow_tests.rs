@@ -1923,11 +1923,14 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
 }
 
 mod step_up_tests;
+mod tenant_views_tests;
 
 /// The console's gate checks the admin scope with tenancy on (ADR-0039 section 4), for a
 /// bearer and for a sign-in session as the admin API's gate does: a tenant's operator reaches
 /// none of the default tenant's routes on the console and answers as for an unknown tenant;
-/// `[admin] token` reaches them; a sign-in session, which carries no scope, reaches nothing.
+/// `[admin] token` reaches them; a sign-in session whose claims map to the platform's role
+/// only (`scope = "platform"`) reaches `whoami`, which shows that, and none of the default
+/// tenant's routes.
 #[tokio::test]
 async fn the_console_checks_the_admin_scope_with_tenancy_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -2007,11 +2010,13 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["code"], "invalid_token", "{path}");
     }
-    // A sign-in session carries no scope: with tenancy on it reaches nothing.
+    // A sign-in session with the platform's role only: `whoami` names it and no tenant.
     let session = h.sign_in().await;
-    // Its CSRF token, which `GET /admin/whoami` would answer were it reached.
+    let (st, who) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::OK, "{who}");
+    assert_eq!(who["roles"], json!({"platform": "admin", "tenants": []}));
     let csrf = super::csrf_token_of(&super::cookie_bytes(&session).unwrap());
-    for path in ["/admin/audit", "/admin/whoami", "/admin/policies"] {
+    for path in ["/admin/audit", "/admin/policies"] {
         let r = h
             .session_req(reqwest::Method::GET, path, &session)
             .header(super::CSRF_HEADER, &csrf)
@@ -2035,6 +2040,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::IdTokenInvalid("bad_signature"),
         Refusal::NoRole,
         Refusal::SessionsFull,
+        Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,

@@ -29,6 +29,8 @@
 //! [`SingleWriterInfo`]): the marker's contents, the head acknowledged, and the time. The
 //! next store that turns the latch on appends one record per entry
 //! ([`ACKNOWLEDGE_TOOL`]) and removes the row, in one transaction, before it signs anything.
+//! A marker that names a tenant's chain (ADR-0039 section 6) is acknowledged with the head
+//! seq of that chain, its entry names the chain (`chain`), and its record goes in that chain.
 //!
 //! **Off.** A store without the latch ignores both rows: tools that read the file (verify,
 //! export, backup) and tests that share it work as before.
@@ -179,6 +181,8 @@ pub(super) fn acknowledgement_record(info: &SingleWriterInfo) -> DecisionRecord 
         upstream_credential: None,
         single_writer: Some(info.clone()),
         tenant: None,
+        tenancy: None,
+        access: None,
     }
 }
 
@@ -386,6 +390,20 @@ pub enum Acknowledged {
     Acknowledged,
 }
 
+/// Keep `acks` as the acknowledgements not yet in the log, and remove the marker, in `tx`.
+fn acknowledge(tx: &Connection, acks: &[SingleWriterInfo]) -> Result<(), AuditError> {
+    tx.execute(
+        "INSERT INTO audit_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![SINGLE_WRITER_ACK_KEY, serde_json::to_string(acks)?],
+    )?;
+    tx.execute(
+        "DELETE FROM audit_meta WHERE key = ?1",
+        [SINGLE_WRITER_MARKER_KEY],
+    )?;
+    Ok(())
+}
+
 /// Is the file at `path` an attenuo database (it has the `audit` and `audit_meta` tables)?
 /// Read through a read-only connection, before the fence's lock file is made.
 fn check_attenuo(path: &Path) -> Result<(), AuditError> {
@@ -454,22 +472,18 @@ pub fn single_writer_latch(
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A file that may hold records of a format this build does not read is neither read
+    // nor written here, as at every other open.
+    super::migrations::check_reader_version(&tx, super::reader_of(&tx))?;
     let raw = meta(&tx, SINGLE_WRITER_MARKER_KEY)?;
     let (marker, unreadable_marker) = match raw.as_deref().map(parse_marker) {
         None => (None, None),
         Some(Ok(m)) => (Some(m), None),
         Some(Err(_)) => (None, raw.clone()),
     };
-    // A latch found on a tenant's chain (ADR-0039 section 6): its rows are that chain's, and
-    // this version cannot acknowledge it, since the acknowledgement record has no field that
-    // names the chain (multi-tenancy plan PR 13 owes it; tenancy cannot be turned on before).
+    // A latch found on a tenant's chain (ADR-0039 section 6): its rows, its head and the
+    // record of its acknowledgement are that chain's.
     if let Some((m, chain)) = marker.as_ref().and_then(|m| Some((m, m.chain.clone()?))) {
-        if !matches!(ask, SingleWriterAck::Show) {
-            return Err(AuditError::ChainNotServed(format!(
-                "the latch was found on the chain of tenant `{chain}`, and this version cannot \
-                 acknowledge a latch on a tenant's chain; the file was not changed"
-            )));
-        }
         let head: Option<(u64, String)> = tx
             .query_row(
                 "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 \
@@ -514,7 +528,30 @@ pub fn single_writer_latch(
                 .optional()?
                 .as_deref()
                 == Some(m.expected_hash.as_str());
-        let pending_acknowledgements = read_acknowledgements(&tx)?.len();
+        let mut acks = read_acknowledgements(&tx)?;
+        let head_seq = head.as_ref().map_or(0, |h| h.0);
+        let outcome = match ask {
+            SingleWriterAck::Show => Acknowledged::NotAsked,
+            SingleWriterAck::Head(h) | SingleWriterAck::HeadUnreadable(h) if h != head_seq => {
+                Acknowledged::WrongHead
+            }
+            SingleWriterAck::Head(_) | SingleWriterAck::HeadUnreadable(_) => {
+                acks.push(SingleWriterInfo {
+                    expected_seq: Some(m.expected_seq),
+                    expected_hash: Some(m.expected_hash.clone()),
+                    found_seq: Some(m.found_seq),
+                    found_hash: Some(m.found_hash.clone()),
+                    latched_at: Some(m.at.clone()),
+                    unreadable_marker_sha256: None,
+                    head_seq,
+                    head_hash: head.as_ref().map(|h| h.1.clone()).unwrap_or_default(),
+                    acknowledged_at: super::fmt_time(time::OffsetDateTime::now_utc())?,
+                    chain: Some(chain.clone()),
+                });
+                acknowledge(&tx, &acks)?;
+                Acknowledged::Acknowledged
+            }
+        };
         tx.commit()?;
         return Ok(SingleWriterReport {
             path,
@@ -524,8 +561,8 @@ pub fn single_writer_latch(
             rows_after_expected: u64::try_from(after).unwrap_or(0),
             foreign_rows,
             expected_row_intact: intact,
-            pending_acknowledgements,
-            outcome: Acknowledged::NotAsked,
+            pending_acknowledgements: acks.len(),
+            outcome,
         });
     }
     let head = super::log::head_link(&tx).ok().filter(|(seq, _)| *seq > 0);
@@ -593,17 +630,10 @@ pub fn single_writer_latch(
                 head_seq,
                 head_hash: head.as_ref().map(|h| h.1.clone()).unwrap_or_default(),
                 acknowledged_at: super::fmt_time(time::OffsetDateTime::now_utc())?,
+                chain: None,
             };
             acks.push(info);
-            tx.execute(
-                "INSERT INTO audit_meta (key, value) VALUES (?1, ?2) \
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                params![SINGLE_WRITER_ACK_KEY, serde_json::to_string(&acks)?],
-            )?;
-            tx.execute(
-                "DELETE FROM audit_meta WHERE key = ?1",
-                [SINGLE_WRITER_MARKER_KEY],
-            )?;
+            acknowledge(&tx, &acks)?;
             Acknowledged::Acknowledged
         }
     };

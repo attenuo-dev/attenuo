@@ -203,6 +203,7 @@ macro_rules! with_cases {
             audit_empty_log => cases::audit_chain::empty_log_verifies_and_checkpoints_at_genesis, [];
             audit_append_and_read_back => cases::audit_chain::append_links_entries_and_verifies, [];
             audit_head_and_range => cases::audit_chain::head_and_range, [];
+            audit_v2_member_refused_below_reader_version_2 => cases::audit_chain::a_v2_member_is_refused_below_reader_version_2, [];
             audit_gap_free_under_concurrent_appends => cases::two_handles::concurrent_appends_make_one_chain, [];
             audit_verify_detects_edited_deleted_and_reordered_rows => cases::signed_log::verify_detects_edited_deleted_and_reordered_rows, [RawEdit];
             audit_checkpoints_at_boundaries => cases::signed_log::checkpoints_at_boundaries, [SignedLog];
@@ -246,6 +247,16 @@ macro_rules! with_cases {
             chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];
             chains_a_tenants_reads_never_yield_another_chains_row => cases::chains::a_tenants_reads_never_yield_another_chains_row, [];
             chains_a_tenants_reads_start_at_its_anchor => cases::chains::a_tenants_reads_start_at_its_anchor, [SignedLog];
+            // A tenant's chain imported from a single-tenant store.
+            imported_chains_the_form_of_a_chain_is_answered => cases::imported_chains::the_form_of_a_chain_is_answered, [];
+            imported_chains_an_imported_chain_goes_on_as_the_tenants => cases::imported_chains::an_imported_chain_goes_on_as_the_tenants, [SignedLog];
+            imported_chains_an_unpruned_import_starts_at_the_genesis => cases::imported_chains::an_unpruned_import_starts_at_the_genesis, [SignedLog];
+            imported_chains_an_import_that_is_not_as_stored_is_refused => cases::imported_chains::an_import_that_is_not_as_stored_is_refused, [SignedLog];
+            imported_chains_an_import_no_key_authenticates_is_refused => cases::imported_chains::an_import_no_key_authenticates_is_refused, [SignedLog];
+            imported_chains_an_imported_section_the_store_cannot_check_is_never_left_out => cases::imported_chains::an_imported_section_the_store_cannot_check_is_never_left_out, [SignedLog];
+            imported_chains_an_import_signed_by_a_key_of_the_chain_is_refused => cases::imported_chains::an_import_signed_by_a_key_of_the_chain_is_refused, [SignedLog];
+            imported_chains_a_source_key_never_vouches_for_the_tenants_own_rows => cases::imported_chains::a_source_key_never_vouches_for_the_tenants_own_rows, [SignedLog];
+            imported_chains_an_imported_section_with_no_head_checkpoint_is_never_left_out => cases::imported_chains::an_imported_section_with_no_head_checkpoint_is_never_left_out, [SignedLog, RawEdit];
             // Item 12. Pending records (Postgres only, PR 6).
             pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 12b. Recorded changes: a change and its records in one unit (PR 7b-2c).
@@ -283,6 +294,7 @@ macro_rules! with_cases {
             console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
             console_one_client_keeps_its_share => cases::console::one_client_keeps_its_share_and_a_full_table_makes_room, [];
             console_sessions_end_by_idle_absolute_and_a_clock_step => cases::console::sessions_end_by_idle_absolute_and_a_clock_step, [];
+            console_a_peek_writes_nothing => cases::console::a_peek_writes_nothing, [];
             console_account_and_total_caps => cases::console::the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses, [];
             console_the_prune_is_bounded => cases::console::the_prune_is_bounded, [];
             console_two_callbacks_with_one_state_have_one_winner => cases::console::two_callbacks_with_one_state_have_one_winner, [];
@@ -300,6 +312,20 @@ macro_rules! with_cases {
             console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
             console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
+            // The store's tenancy state and the marker of `attenuo store enable-tenancy`
+            // (ADR-0039 section 7).
+            tenancy_a_new_store_is_not_enabled => cases::tenancy::a_new_store_is_not_enabled, [];
+            tenancy_the_marker_is_written_once => cases::tenancy::the_marker_is_written_once, [SignedLog];
+            tenancy_a_tenant_chain_without_a_marker_is_refused => cases::tenancy::a_tenant_chain_without_a_marker_is_refused, [SignedLog];
+            tenancy_the_step_writes_both_records_once => cases::tenancy::the_step_writes_both_records_once, [SignedLog];
+            tenancy_a_prune_past_the_records_keeps_the_store_enabled => cases::tenancy::a_prune_past_the_records_keeps_the_store_enabled, [SignedLog];
+            tenancy_a_first_record_naming_another_head_is_refused => cases::tenancy::a_first_record_naming_another_head_is_refused, [SignedLog];
+            tenancy_a_first_record_found_may_name_an_older_head => cases::tenancy::a_first_record_found_may_name_an_older_head, [SignedLog];
+            tenancy_a_default_row_between_the_records_is_kept => cases::tenancy::a_default_row_between_the_records_is_kept, [SignedLog];
+            tenancy_records_not_in_the_servers_form_are_refused => cases::tenancy::records_not_in_the_servers_form_are_refused, [SignedLog];
+            tenancy_a_head_past_the_chain_or_pruned_is_judged_as_found => cases::tenancy::a_head_past_the_chain_or_pruned_is_judged_as_found, [SignedLog];
+            tenancy_the_platform_chain_is_not_pruned => cases::tenancy::the_platform_chain_is_not_pruned, [SignedLog];
+            tenancy_a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused => cases::tenancy::a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused, [SignedLog];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

@@ -90,6 +90,7 @@
 //! answered `401 console_session_invalid`: a removed mapping takes effect at once. The kept
 //! claims are the first sign-in's until a step-up replaces them with its own ID token's.
 
+pub mod roles;
 pub mod sessions;
 
 use std::sync::{Arc, Mutex};
@@ -118,6 +119,7 @@ use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constan
 use crate::routes::extract::Query;
 use crate::state::AppState;
 use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, StepUp};
+pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 
 /// The cookie that binds the browser that started a sign-in to it.
@@ -566,6 +568,9 @@ enum Refusal {
     NoRole,
     /// [`MAX_SESSIONS`] sessions are live.
     SessionsFull,
+    /// The sign-in's roles all come from tenant files, and such sessions hold their share of
+    /// [`MAX_SESSIONS`] ([`sessions::tenant_share`]).
+    TenantSessionsFull,
     /// [`MAX_PENDING_LOGINS`] sign-ins are in progress and every one is a callback redeeming
     /// its code: none gives way to a new one.
     SignInsFull,
@@ -596,7 +601,7 @@ impl Refusal {
             Refusal::CodeRefused => "console_login_code_refused",
             Refusal::IdTokenInvalid(_) => "console_login_id_token_invalid",
             Refusal::NoRole => "console_login_no_role",
-            Refusal::SessionsFull => "console_sessions_full",
+            Refusal::SessionsFull | Refusal::TenantSessionsFull => "console_sessions_full",
             Refusal::SignInsFull => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
             Refusal::Store => "server_error",
@@ -642,6 +647,12 @@ impl Refusal {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "console_sessions_full",
                 "too many console sessions are live; try again later",
+            ),
+            Refusal::TenantSessionsFull => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_sessions_full",
+                "too many console sessions of tenant roles are live (the rest of the session \
+                 table is kept for the platform's own roles); try again later",
             ),
             Refusal::SignInsFull => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -699,6 +710,7 @@ impl From<SessionStoreError> for Refusal {
     fn from(e: SessionStoreError) -> Self {
         match e {
             SessionStoreError::SessionsFull => Refusal::SessionsFull,
+            SessionStoreError::TenantShareFull => Refusal::TenantSessionsFull,
             SessionStoreError::SignInsFull => Refusal::SignInsFull,
             // A revocation cancelled the sign-in in progress: it must start again.
             SessionStoreError::SignInGone => Refusal::StateInvalid,
@@ -823,18 +835,16 @@ fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
 // Claims and identity
 // ---------------------------------------------------------------------------------------------
 
-/// The claims of `claims` that `mappings` read: strings, and lists of strings (at most
-/// [`MAX_CLAIM_VALUES`] kept). Kept with the session so that new mappings can be applied.
-fn mapped_claims(
-    mappings: &[ConsoleRoleMapping],
-    claims: &Map<String, Value>,
-) -> Map<String, Value> {
+/// The claims of `claims` named in `read` (the claims the mappings in force read,
+/// [`roles::claims_read`]): strings, and lists of strings (at most [`MAX_CLAIM_VALUES`] kept).
+/// Kept with the session so that new mappings can be applied.
+fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for m in mappings {
-        if out.contains_key(&m.claim) {
+    for claim in read {
+        if out.contains_key(claim) {
             continue;
         }
-        let kept = match claims.get(&m.claim) {
+        let kept = match claims.get(claim) {
             Some(Value::String(s)) => Value::String(s.clone()),
             Some(Value::Array(l)) => Value::Array(
                 l.iter()
@@ -845,23 +855,9 @@ fn mapped_claims(
             ),
             _ => continue,
         };
-        out.insert(m.claim.clone(), kept);
+        out.insert(claim.clone(), kept);
     }
     out
-}
-
-/// The highest role a mapping gives for `claims`: a mapping matches when its claim is its
-/// value, or is a list holding it. `None` when none matches.
-pub fn role_of(mappings: &[ConsoleRoleMapping], claims: &Map<String, Value>) -> Option<AdminRole> {
-    mappings
-        .iter()
-        .filter(|m| match claims.get(&m.claim) {
-            Some(Value::String(s)) => *s == m.value,
-            Some(Value::Array(l)) => l.iter().any(|v| v.as_str() == Some(m.value.as_str())),
-            _ => false,
-        })
-        .map(|m| m.role)
-        .max()
 }
 
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters
@@ -883,10 +879,9 @@ fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
         .unwrap_or_else(|| clean(sub))
 }
 
-/// The identity of a console session. Its scope is [`AdminScope::Unscoped`]: with tenancy on
-/// a console session reaches no admin route until its role mappings carry scopes (the console
-/// SSO part of ADR-0039 section 9 that the tenant views build), never the platform's by
-/// default.
+/// The identity of a console session in its audit records (sign-in, step-up, logout): the
+/// provider's account and `role`, with no scope. A request's identity is made by
+/// [`roles::identity_for`], for the route and the tenant of its path.
 fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
     AdminIdentity {
         name: if s.display.is_empty() {
@@ -1080,10 +1075,11 @@ pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
     let now = ctx.state.now().unix_timestamp();
-    let (_, session, _) = match session_of(&ctx.oidc, request_parts(&req), now).await {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
+    let (_, session, _) =
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
     match begin_sign_in(&ctx, crate::limits::peer_key(peer), Some(session.id_sha256)).await {
         Ok((url, binding)) => {
             let mut resp = Json(json!({ "authorization_url": url })).into_response();
@@ -1226,10 +1222,13 @@ async fn finish_login(
         return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
     }
     let roles = oidc.roles();
-    let kept = mapped_claims(&roles, claims);
-    let Some(role) = role_of(&roles, &kept) else {
+    let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    let mapped = roles::session_roles(&ctx.state, &roles, &kept);
+    let Some(role) = mapped.highest() else {
         return Err(refuse(Refusal::NoRole).await);
     };
+    // Roles from tenant files only: such sessions stop short of the cap (see `tenant_share`).
+    let tenant_only = ctx.state.tenancy().is_some() && !mapped.from_platform_config();
     let id = random32();
     let csrf = csrf_token_of(&id);
     let id_sha256 = sha256(&id);
@@ -1252,7 +1251,7 @@ async fn finish_login(
     // With the taken sign-in, in one transaction: a revocation since the take cancelled it.
     let ended = match oidc
         .sessions
-        .finish(pending.state_sha256, session, now_s)
+        .finish(pending.state_sha256, session, now_s, tenant_only)
         .await
     {
         Ok(ended) => ended,
@@ -1276,7 +1275,12 @@ async fn finish_login(
                 }
             }
         }
-        Err(e) => return Err(refuse(Refusal::from(e)).await),
+        Err(e) => {
+            if e == SessionStoreError::TenantShareFull {
+                ctx.state.metrics.console_tenant_share_refused();
+            }
+            return Err(refuse(Refusal::from(e)).await);
+        }
     };
     if ended > 0 {
         tracing::info!(
@@ -1378,8 +1382,8 @@ async fn finish_step_up(
     // The role from the step-up's own claims and the mappings in force, not the claims kept
     // at the first sign-in: someone removed from a group at the provider since is not raised.
     let roles = oidc.roles();
-    let kept = mapped_claims(&roles, claims);
-    let role = role_of(&roles, &kept);
+    let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    let role = roles::session_roles(&ctx.state, &roles, &kept).highest();
     let grant = role.map(|r| (kept.clone(), r.as_str().to_owned()));
     let acr = acr.map(str::to_owned);
     let raised = oidc
@@ -1515,11 +1519,12 @@ async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
 /// page), when the provider advertises one.
 pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, role) = match session_of(&ctx.oidc, request_parts(&req), now).await {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
-    let who = identity_of(&session, role);
+    let (id, session, roles) =
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+    let who = identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer));
     if let Err(r) = ctx.oidc.sessions.delete(sha256(&id)).await {
         return Refusal::from(r).into_api().into_response();
     }
@@ -1564,14 +1569,17 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
     (req.headers().clone(), read, whoami)
 }
 
-/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its role
-/// under the mappings in force, after the CSRF rules for its method and route; or the refusal
-/// (boxed: a `Response` is large).
+/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
+/// roles under the mappings in force ([`roles::session_roles`]), after the Origin and JSON
+/// rules for its method and, unless `csrf_later`, the CSRF rule ([`check_csrf`]); or the
+/// refusal (boxed: a `Response` is large).
 async fn session_of(
+    state: &AppState,
     oidc: &ConsoleOidc,
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
-) -> Result<([u8; 32], ConsoleSession, AdminRole), Box<Response>> {
+    csrf_later: bool,
+) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Response>> {
     let headers = &headers;
     let refuse = |e: ApiError| Box::new(e.into_response());
     if !read {
@@ -1598,11 +1606,11 @@ async fn session_of(
         },
         None => None,
     };
-    // The role from the kept claims and the mappings in force: none any more ends the session.
+    // The roles from the kept claims and the mappings in force: none anywhere ends the session.
     let found = match found {
-        Some((id, session)) => match role_of(&oidc.roles(), &session.claims) {
-            Some(role) => Some((id, session, role)),
-            None => {
+        Some((id, session)) => match roles::session_roles(state, &oidc.roles(), &session.claims) {
+            roles if roles.highest().is_some() => Some((id, session, roles)),
+            _ => {
                 tracing::info!(
                     issuer = %session.issuer,
                     sub = ?session.subject,
@@ -1628,20 +1636,37 @@ async fn session_of(
             .append(header::SET_COOKIE, clear_session_cookie());
         return Err(Box::new(resp));
     };
-    if !whoami {
-        let csrf_ok = headers
-            .get(CSRF_HEADER)
-            .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
-        if !csrf_ok {
-            return Err(refuse(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "console_csrf_mismatch",
-                "a request with the console session must carry its CSRF token in \
-                 X-Attenuo-CSRF (GET /admin/whoami answers it)",
-            )));
-        }
+    if !csrf_later {
+        check_csrf(headers, whoami, &session)?;
     }
     Ok((id, session, role))
+}
+
+/// 403 `console_csrf_mismatch` unless the request carries the session's CSRF token in
+/// `X-Attenuo-CSRF`; `GET /admin/whoami`, which answers the token, needs none.
+fn check_csrf(
+    headers: &HeaderMap,
+    whoami: bool,
+    session: &ConsoleSession,
+) -> Result<(), Box<Response>> {
+    if whoami {
+        return Ok(());
+    }
+    let csrf_ok = headers
+        .get(CSRF_HEADER)
+        .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
+    if csrf_ok {
+        return Ok(());
+    }
+    Err(Box::new(
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "console_csrf_mismatch",
+            "a request with the console session must carry its CSRF token in \
+             X-Attenuo-CSRF (GET /admin/whoami answers it)",
+        )
+        .into_response(),
+    ))
 }
 
 /// How a console request authenticated, in its extensions when sign-in is on.
@@ -1673,7 +1698,12 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
             )
             .into_response();
         }
-        let identity = match authenticate_bearer(&ctx.state, req.headers(), None) {
+        // As the admin API: under `/t/{tenant}/admin/` the platform's credentials and that
+        // tenant's operators are tried, and a token that is none of them answers as an
+        // unknown tenant; without a prefix, the platform's alone.
+        let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+        let routed = prefixed.then_some(&tenant);
+        let identity = match authenticate_bearer(&ctx.state, req.headers(), routed) {
             Ok(i) => i,
             Err(resp) => return *resp,
         };
@@ -1707,12 +1737,54 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         };
     }
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, role) = match session_of(&ctx.oidc, request_parts(&req), now).await {
+    // Under another tenant's prefix, whether the session reaches that tenant is decided first,
+    // from a read that writes nothing: a cookie of no live session, or a session with no role
+    // there, answers as a tenant that does not exist, whatever else is wrong with the request
+    // (`Origin`, content type, CSRF token). Only a session that reaches the tenant gets those
+    // rules' answers, and only then is the session touched. No handler runs before every
+    // check below has passed.
+    if let Some(cookie_id) = other_tenant_cookie(&req) {
+        let found = match cookie_id {
+            Some(id) => ctx.oidc.sessions.peek(sha256(&id), now).await,
+            None => Ok(None),
+        };
+        if !reaches_routed_tenant(&ctx, &req, found) {
+            return crate::tenancy::routes::tenant_unknown().into_response();
+        }
+    }
+    let parts = request_parts(&req);
+    let whoami = parts.2;
+    // The CSRF token is checked after the scope: a session that does not reach the tenant of
+    // the path answers as a tenant that does not exist, with or without the token. Nothing
+    // runs for the request before both checks pass.
+    let (id, session, roles) = match session_of(&ctx.state, &ctx.oidc, parts, now, true).await {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let identity = identity_of(&session, role);
+    // The identity for this route and the tenant of its path (the default without a prefix),
+    // which the gate then checks as it checks a bearer's.
+    let kind = crate::operators::route_scope(
+        req.method(),
+        req.extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str),
+    );
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let term = ctx.state.leadership.serving();
+    let at = ctx.state.now();
+    let identity = roles::identity_for(
+        &session,
+        &roles,
+        kind,
+        &tenant,
+        prefixed,
+        ctx.state.tenancy().is_some(),
+        |who, t| ctx.state.admin_access.live(who, t, at, term),
+    );
     if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
+        return *resp;
+    }
+    if let Err(resp) = check_csrf(req.headers(), whoami, &session) {
         return *resp;
     }
     if let Err(resp) = check_role(&identity, &req) {
@@ -1728,12 +1800,62 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         }
     }
     req.extensions_mut().insert(identity);
+    req.extensions_mut().insert(Arc::new(roles));
     req.extensions_mut().insert(ConsoleAuth::Session {
         csrf: csrf_token_of(&id),
         auth_time: session.auth_time,
         acr: session.acr,
     });
     next.run(req).await
+}
+
+/// Under the prefix of a tenant other than the default: `Some` with the session id the cookie
+/// names (`None` when it is not a well-formed one). `None` without a prefix or under the
+/// default tenant's, which the rest of [`console_auth`] answers as before.
+fn other_tenant_cookie(req: &Request) -> Option<Option<[u8; 32]>> {
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    if !prefixed || tenant.is_default() {
+        return None;
+    }
+    Some(cookie(req.headers(), SESSION_COOKIE).and_then(cookie_bytes))
+}
+
+/// Whether `found`, the session of `req`'s cookie read without a write
+/// ([`sessions::Sessions::peek`]), reaches the tenant of `req`'s path. False for no live
+/// session, a session whose claims map to no role, a session whose identity for this route
+/// the scope check refuses, and a store fault (fail closed: the tenant answers as unknown, and
+/// nothing was written).
+fn reaches_routed_tenant(
+    ctx: &Ctx,
+    req: &Request,
+    found: Result<Option<ConsoleSession>, SessionStoreError>,
+) -> bool {
+    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
+    let session = match found {
+        Ok(Some(s)) => s,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::error!(error = %e, "console: the session store failed on a tenant route");
+            return false;
+        }
+    };
+    let roles = roles::session_roles(&ctx.state, &ctx.oidc.roles(), &session.claims);
+    if roles.highest().is_none() {
+        return false;
+    }
+    let kind = crate::operators::route_scope(
+        req.method(),
+        req.extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str),
+    );
+    let term = ctx.state.leadership.serving();
+    let at = ctx.state.now();
+    let identity =
+        roles::identity_for(&session, &roles, kind, &tenant, prefixed, true, |who, t| {
+            ctx.state.admin_access.live(who, t, at, term)
+        });
+    check_scope(&ctx.state, &identity, req).is_ok()
 }
 
 /// Whether a request with `method` to the route template `route` and the query `query` needs

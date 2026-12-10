@@ -707,14 +707,34 @@ def rpc_request(method: str, params: dict[str, Any], request_id: int) -> dict[st
     return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
 
 
-def parse_rpc_body(text: str, sse: bool) -> dict[str, Any] | None:
-    """The JSON-RPC response in a plain JSON or ``text/event-stream`` body."""
+def answers(msg: dict[str, Any], request_id: int | None, null_error: bool = True) -> bool:
+    """Is ``msg`` a response to request ``request_id``? With ``null_error``, an error may also
+    carry a null id; a stream passes ``False``, as a null-id error there does not end the call.
+
+    An upstream can answer under another id; the proxy records no tool result for such a
+    message, so taking it as the call's answer would hand over text that was never labelled.
+    The id matches as the proxy matches it: as a number, so ``1.0`` answers request ``1``; a
+    boolean or a string never does (``True == 1`` in Python).
+    """
+    if request_id is None:
+        return True
+    msg_id = msg.get("id")
+    if msg_id is None:
+        return null_error and "result" not in msg
+    if isinstance(msg_id, bool) or not isinstance(msg_id, (int, float)):
+        return False
+    return msg_id == request_id
+
+
+def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[str, Any] | None:
+    """The JSON-RPC response in a plain JSON or ``text/event-stream`` body: with
+    ``request_id``, only a response to that request."""
     if not sse:
         try:
             v = json.loads(text)
         except ValueError:
             return None
-        return v if isinstance(v, dict) else None
+        return v if isinstance(v, dict) and answers(v, request_id) else None
     # An SSE event's data may span several `data:` lines; events are separated by blank lines.
     for block in text.replace("\r\n", "\n").split("\n\n"):
         data = "\n".join(
@@ -726,7 +746,7 @@ def parse_rpc_body(text: str, sse: bool) -> dict[str, Any] | None:
             v = json.loads(data)
         except ValueError:
             continue
-        if isinstance(v, dict) and ("result" in v or "error" in v):
+        if isinstance(v, dict) and ("result" in v or "error" in v) and answers(v, request_id):
             return v
     return None
 
@@ -838,7 +858,9 @@ _UNPARSED: Any = object()
 
 
 def rpc_result(
-    resp: httpx.Response, msg: dict[str, Any] | None = _UNPARSED
+    resp: httpx.Response,
+    msg: dict[str, Any] | None = _UNPARSED,
+    request_id: int | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """The ``result`` of a JSON-RPC response, or the right exception.
 
@@ -858,7 +880,7 @@ def rpc_result(
     decision_id = resp.headers.get(DECISION_ID_HEADER)
     if msg is _UNPARSED:
         sse = "event-stream" in resp.headers.get("content-type", "")
-        msg = parse_rpc_body(resp.text, sse)
+        msg = parse_rpc_body(resp.text, sse, request_id)
     if msg is None:
         if resp.is_success:
             raise AttenuoError(f"no JSON-RPC response in body: {resp.text[:200]}")

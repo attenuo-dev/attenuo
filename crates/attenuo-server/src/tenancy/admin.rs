@@ -51,9 +51,10 @@ pub(crate) fn scrub(tenancy: &Tenancy, text: &str) -> String {
     text.replace(&dir, "<tenants>")
 }
 
-fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
+/// One tenant's entry; with `ready` (its readiness, `null` when not served) when given.
+fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry, ready: Option<Value>) -> Value {
     let spec = e.spec.as_deref();
-    json!({
+    let mut entry = json!({
         "name": name,
         "display_name": spec.and_then(|s| s.file.display_name.clone()),
         "loaded": spec.is_some(),
@@ -67,16 +68,28 @@ fn entry_json(tenancy: &Tenancy, name: &str, e: &TenantEntry) -> Value {
         }),
         "loaded_at": time_text(e.loaded_at),
         "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
-    })
+        "console_roles_refused": spec.and_then(|s| s.console_roles_refused.clone()),
+    });
+    if let Some(ready) = ready {
+        entry["ready"] = ready;
+    }
+    entry
 }
 
-fn tenants_json(tenancy: &Tenancy, tenants: &Tenants) -> Value {
+fn tenants_json(
+    tenancy: &Tenancy,
+    tenants: &Tenants,
+    ready: Option<&std::collections::BTreeMap<String, Value>>,
+) -> Value {
     json!({
         "scanned_at": time_text(tenants.scanned_at),
         "tenants": tenants
             .entries
             .iter()
-            .map(|(n, e)| entry_json(tenancy, n, e))
+            .map(|(n, e)| {
+                let r = ready.map(|r| r.get(n).cloned().unwrap_or(Value::Null));
+                entry_json(tenancy, n, e, r)
+            })
             .collect::<Vec<_>>(),
         "refused_entries": tenants
             .refused
@@ -88,7 +101,9 @@ fn tenants_json(tenancy: &Tenancy, tenants: &Tenants) -> Value {
 
 /// `GET /admin/tenants` (role `admin`): every tenant other than the default as loaded last,
 /// with whether it is loaded and enabled, the digest of its files, each file by name with its
-/// digest, when it was loaded and why its last reading was refused; and the entries of the
+/// digest, when it was loaded, why its last reading was refused, and for a tenant served
+/// (loaded and enabled) its readiness (`ready`, as `GET /t/{tenant}/admin/readyz` answers it,
+/// [`crate::tenancy::readiness`]; `null` for a tenant not served); and the entries of the
 /// directory that are not tenant directories.
 ///
 /// # Errors
@@ -99,7 +114,71 @@ pub(crate) async fn list_tenants(
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = tenancy(&state)?;
     let tenants = state.tenants().others();
-    Ok(Json(tenants_json(tenancy, &tenants)))
+    let served: Vec<String> = tenants
+        .entries
+        .keys()
+        .filter(|n| crate::tenancy::serves(&tenants, n))
+        .cloned()
+        .collect();
+    // Each served tenant's chain head, read at most `HEAD_READS_AT_ONCE` at a time and each
+    // within its own bound, so one chain that stalls costs one bound, once, and never holds
+    // the list up for longer.
+    #[cfg(test)]
+    let cap = tenancy
+        .head_reads_at_once
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(crate::tenancy::readiness::HEAD_READS_AT_ONCE);
+    #[cfg(not(test))]
+    let cap = crate::tenancy::readiness::HEAD_READS_AT_ONCE;
+    let at_once = Arc::new(tokio::sync::Semaphore::new(cap));
+    let mut reads = tokio::task::JoinSet::new();
+    // Each read in a task of its own, under this request's scope (crate::cluster::Scope): a
+    // task starts with none, and on Postgres a fenced read with none is refused.
+    let scope = crate::cluster::Scope::current();
+    for name in served.clone() {
+        let Ok(id) = attenuo_core::TenantId::parse(&name) else {
+            continue;
+        };
+        let (state, at_once) = (Arc::clone(&state), Arc::clone(&at_once));
+        reads.spawn(crate::cluster::scoped(scope, async move {
+            let _place = at_once.acquire_owned().await;
+            let audit = state.stores_of(id).audit;
+            let head = crate::tenancy::readiness::read_head(&state, &name, audit).await;
+            (name, head)
+        }));
+    }
+    // The whole list within one deadline: with every chain stalled, the reads not done by
+    // then are given up (each read already started goes on, alone, until it ends), and those
+    // tenants are shown as not read.
+    #[cfg(test)]
+    let total = tenancy
+        .list_reads_deadline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(crate::tenancy::readiness::LIST_READS_DEADLINE);
+    #[cfg(not(test))]
+    let total = crate::tenancy::readiness::LIST_READS_DEADLINE;
+    let deadline = tokio::time::Instant::now() + total;
+    let mut heads = std::collections::BTreeMap::new();
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, reads.join_next()).await {
+        if let Ok((name, head)) = done {
+            heads.insert(name, head);
+        }
+    }
+    reads.abort_all();
+    let ready: std::collections::BTreeMap<String, Value> = served
+        .into_iter()
+        .filter(|n| attenuo_core::TenantId::parse(n).is_ok())
+        .map(|name| {
+            let head = heads
+                .remove(&name)
+                .unwrap_or(crate::tenancy::readiness::HeadRead::NotRead);
+            let r = crate::tenancy::readiness::of(&state, &name, head).json();
+            (name, r)
+        })
+        .collect();
+    Ok(Json(tenants_json(tenancy, &tenants, Some(&ready))))
 }
 
 fn changes_json(tenancy: &Tenancy, c: &Changes) -> Value {
@@ -167,6 +246,9 @@ pub(crate) async fn reload_tenants(
     // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
     // lock from its check to its swap, so the platform's set does not change meanwhile.
     crate::tenancy::refuse_platform_tokens(&mut scan, &state.admin_credentials.snapshot());
+    // A new tenant directory that would leave a default share no place is refused, and is
+    // not served; the directories counted before are not changed.
+    crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
     let (next, changes) = crate::tenancy::merge(&old, scan, now);
     for r in &changes.refused {
         tracing::warn!(
@@ -188,7 +270,25 @@ pub(crate) async fn reload_tenants(
     // held, each within its deadline (`key_reload::read_keys`): a slow Vault holds no other
     // change of keys off, and a tenant whose key is late fails closed.
     let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
-    let read = crate::tenancy::key_reload::read_keys(&state, &tenancy, first, true).await;
+    let read = crate::tenancy::key_reload::read_keys(
+        &state,
+        &tenancy,
+        first,
+        crate::tenancy::keys::Missing::Make,
+    )
+    .await;
+    // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
+    // judged against the rollback reference under the keys read before they go in force.
+    let read = crate::tenancy::key_reload::judge_before_keys(
+        &state,
+        read,
+        crate::tenancy::key_reload::Judge::Keyless,
+    )
+    .await;
+    // A rollback found there: the reload writes nothing.
+    if let Some(found) = crate::tenancy::key_reload::rollback_found(&state) {
+        return Err(found);
+    }
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
@@ -260,7 +360,7 @@ pub(crate) async fn reload_tenants(
         refused = changes.refused.len(),
         "tenants reloaded"
     );
-    let mut body = tenants_json(&tenancy, &tenants);
+    let mut body = tenants_json(&tenancy, &tenants, None);
     body["complete"] = json!(changes.complete());
     body["changes"] = changes_json(&tenancy, &changes);
     body["audit_id"] = json!(audit_id);

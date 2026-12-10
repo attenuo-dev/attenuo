@@ -59,7 +59,12 @@ const APPROVER_KINDS: [&str; 2] = ["user", "operator"];
 
 /// The pools the tenants share, as the `pool` label of `tenant_shares_oversubscribed` names
 /// them.
-pub(crate) const SHARE_POOLS: [&str; 3] = ["max_in_flight", "replay_capacity", "audit_queue_max"];
+pub(crate) const SHARE_POOLS: [&str; 4] = [
+    "max_in_flight",
+    "replay_capacity",
+    "audit_queue_max",
+    "max_sessions",
+];
 
 fn approver_index(by: &str) -> Option<usize> {
     APPROVER_KINDS.iter().position(|k| *k == by)
@@ -296,8 +301,8 @@ pub struct Metrics {
     approvals_expired: AtomicU64,
     /// Gated calls refused `approval_declined` (ADR-0029).
     approvals_reask_refused: AtomicU64,
-    /// Tenant keys refused because another tenant claimed the same `kid` in the same read
-    /// (plan PR 7): the tenant that held it before keeps it, a newcomer is refused.
+    /// Tenant keys refused because another tenant claimed the same `kid` (plan PR 7, PR 13):
+    /// the one tenant that signs with it keeps it, a tenant that only lists it is refused.
     tenant_keys_shared: AtomicU64,
     /// Tenant keys not read within their deadline at a takeover or a tenants reload (plan
     /// PR 7): that tenant has no keys until its keys reload.
@@ -371,6 +376,8 @@ pub struct Metrics {
     tls_reloads: [AtomicU64; 2],
     /// The node's leadership counters (Postgres), once [`Metrics::watch_cluster`] set them.
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
+    /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
+    egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
     /// Client certificates accepted through an intermediate CA the client sent that has no
     /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
     client_certificate_crl_unchecked: [AtomicU64; 2],
@@ -394,6 +401,9 @@ pub struct Metrics {
     console_sso: std::sync::atomic::AtomicBool,
     /// Logins to the console with an admin token while sign-in is on (break-glass).
     console_token_logins: AtomicU64,
+    /// Console sign-ins refused because sessions whose roles all come from tenant files had
+    /// their share of the session cap (tenancy on).
+    console_tenant_share_refusals: AtomicU64,
     /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
     /// 2 it failed (for `/readyz`).
     signer_last: std::sync::atomic::AtomicU8,
@@ -502,6 +512,7 @@ impl Default for Metrics {
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
             cluster: std::sync::OnceLock::new(),
+            egress: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
@@ -511,6 +522,7 @@ impl Default for Metrics {
             admin_actions_unaudited: Default::default(),
             console_sso: std::sync::atomic::AtomicBool::new(false),
             console_token_logins: AtomicU64::new(0),
+            console_tenant_share_refusals: AtomicU64::new(0),
             signer_last: std::sync::atomic::AtomicU8::new(0),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
@@ -704,10 +716,7 @@ impl Metrics {
     /// on. A tenant served before keeps its counts; one not in `served` loses its series. The
     /// label values are these names only, the operator's tenant directories, never a value a
     /// request sent, so the series are as many as the tenants.
-    pub(crate) fn serve_tenants(
-        &self,
-        served: &[(String, Option<Arc<attenuo_audit::ChainShare>>)],
-    ) {
+    pub(crate) fn serve_tenants(&self, served: &[TenantShares]) {
         let mut tenants = self
             .tenants
             .lock()
@@ -715,20 +724,25 @@ impl Metrics {
         let old = tenants.take().unwrap_or_default();
         let next = served
             .iter()
-            .map(|(name, audit)| {
-                let counters = match old.get(name) {
+            .map(|t| {
+                let counters = match old.get(&t.name) {
                     Some(c) => {
                         *c.audit
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = audit.clone();
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = t.audit.clone();
+                        *c.sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            t.sessions.as_ref().map(Arc::downgrade);
                         Arc::clone(c)
                     }
                     None => Arc::new(TenantCounters {
-                        audit: Mutex::new(audit.clone()),
+                        audit: Mutex::new(t.audit.clone()),
+                        sessions: Mutex::new(t.sessions.as_ref().map(Arc::downgrade)),
                         ..TenantCounters::default()
                     }),
                 };
-                (name.clone(), counters)
+                (t.name.clone(), counters)
             })
             .collect();
         *tenants = Some(next);
@@ -913,6 +927,33 @@ impl Metrics {
             let v = audit(c).map_or(0, |a| a.held() as u64);
             line(out, "tenant_audit_share_held", tenant_label(t), v);
         }
+        let sessions = |c: &TenantCounters| {
+            c.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+        };
+        header_lines(
+            out,
+            "tenant_session_share_held",
+            "MCP sessions a tenant's proxy holds bound in its share of [proxy] max_sessions, expired ones not yet swept included.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = sessions(c).map_or(0, |s| s.held() as u64);
+            line(out, "tenant_session_share_held", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_session_share_most",
+            "The most MCP sessions a tenant's proxy may hold bound: its share of [proxy] max_sessions in force.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = sessions(c).map_or(0, |s| s.most() as u64);
+            line(out, "tenant_session_share_most", tenant_label(t), v);
+        }
         header_lines(
             out,
             "tenant_decisions_total",
@@ -982,6 +1023,12 @@ impl Metrics {
         self.console_token_logins.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one console sign-in refused at the tenant sessions' share of the cap.
+    pub fn console_tenant_share_refused(&self) {
+        self.console_tenant_share_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one signature refused in the external signer's fail-fast window.
     pub fn signer_fail_fast(&self) {
         self.signer_fail_fast.fetch_add(1, Ordering::Relaxed);
@@ -1013,6 +1060,12 @@ impl Metrics {
     /// Read the leadership counters of this node at every render.
     pub fn watch_cluster(&self, counters: Arc<crate::cluster::ClusterCounters>) {
         let _ = self.cluster.set(counters);
+    }
+
+    /// Show the tenants' egress counters (`egress_own_listener_refused_total`): set once,
+    /// when tenancy is on; without it the series is not written.
+    pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
+        let _ = self.egress.set(counters);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -1985,6 +2038,20 @@ impl Metrics {
             );
             let n = self.console_token_logins.load(Ordering::Relaxed);
             let _ = writeln!(out, "{PREFIX}_console_token_logins_total {n}");
+            // Only from the first refusal on: a server that never refused one (tenancy off
+            // among them) writes the series it always wrote.
+            let n = self.console_tenant_share_refusals.load(Ordering::Relaxed);
+            if n > 0 {
+                header_lines(
+                    &mut out,
+                    "console_tenant_sessions_refused_total",
+                    "Console sign-ins refused because sessions whose roles all come from \
+                     tenant files had their share of the session cap. Written from the first \
+                     refusal on.",
+                    "counter",
+                );
+                let _ = writeln!(out, "{PREFIX}_console_tenant_sessions_refused_total {n}");
+            }
         }
         out
     }
@@ -2112,10 +2179,12 @@ impl Metrics {
         header_lines(
             out,
             "cluster_rollback_unjudged_total",
-            "Full rollback checks that found a checkpoint in the sink for a registered tenant \
-             whose chain the database does not hold and whose keys this node does not have, and \
-             passed it unjudged because no rollback reference is required (Postgres). Always 0 \
-             on SQLite.",
+            "Tenant chains a full rollback check could not judge against the sink, counted once \
+             per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
+             node holds no key of it (whether or not the database holds the chain), or, at a \
+             start or a takeover, the checkpoint does not verify under the tenant's keys. The \
+             tenant is held with no keys, and its chain is judged under its keys before they go \
+             in force. A required reference changes nothing here. Always 0 on SQLite.",
             "counter",
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
@@ -2367,9 +2436,10 @@ impl Metrics {
         simple_counter(
             out,
             "tenant_keys_shared_total",
-            "Tenant keys refused because another tenant's key files held the same kid when the \
-             keyring was read (start, tenants reload, takeover): the tenant that held it before \
-             keeps it, a tenant that did not is refused and fails closed.",
+            "Tenant keys refused because another tenant's keys held the same kid (start, \
+             tenants reload, takeover, a tenant's keys reload): the one tenant that signs with \
+             it keeps it, a tenant that only lists it among its retired keys is refused and \
+             fails closed, and with no signer, or two, each is refused.",
             &self.tenant_keys_shared,
         );
         simple_counter(
@@ -2387,6 +2457,23 @@ impl Metrics {
              tenant_unknown until a retry after a short backoff, or a reload, builds it.",
             &self.tenant_builds_failed,
         );
+        if let Some(egress) = self.egress.get() {
+            header_lines(
+                out,
+                "egress_own_listener_refused_total",
+                "Connections of a tenant's client to one of this server's own listeners that \
+                 were refused, by stage: resolve (an address a name resolved to, dropped before \
+                 any connection), target (a URL's literal address or loopback name, before the \
+                 request) or connect (a connection made, dropped before a request was written).",
+                "counter",
+            );
+            for (stage, n) in egress.by_stage() {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
+                );
+            }
+        }
         simple_counter(
             out,
             "approvals_decline_lookup_errors_total",
@@ -2517,6 +2604,19 @@ struct TenantCounters {
     decisions: [AtomicU64; 2],
     /// The tenant's share of the audit writer, read at a render.
     audit: Mutex<Option<Arc<attenuo_audit::ChainShare>>>,
+    /// The tenant's share of `[proxy] max_sessions`, read at a render. Held weakly: a share
+    /// lives while a proxy holds it or its tenant is served, never for a gauge.
+    sessions: Mutex<Option<std::sync::Weak<attenuo_proxy::SessionPool>>>,
+}
+
+/// One served tenant's shares whose sizes its gauges read ([`Metrics::serve_tenants`]).
+pub(crate) struct TenantShares {
+    /// The tenant's name.
+    pub(crate) name: String,
+    /// Its share of the audit writer, when the store has one.
+    pub(crate) audit: Option<Arc<attenuo_audit::ChainShare>>,
+    /// Its share of `[proxy] max_sessions`.
+    pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
 fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {

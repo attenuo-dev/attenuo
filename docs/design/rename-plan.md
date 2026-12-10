@@ -1,5 +1,7 @@
 # Rename plan
 
+> Status on 2026-12-09: done. The name is attenuo, and the rename has been applied. The rest of this page is the plan as it was written on 2026-10-23 and is kept as a record.
+
 - Date: 2026-10-23
 - Status: tooling ready, name not decided (candidates: Creance, Attenuo, Plenipo)
 - Tool: `scripts/rename.py` (`python3 scripts/rename.py --to <name> --dry-run`, then `--apply`)

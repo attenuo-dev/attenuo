@@ -473,6 +473,9 @@ pub(crate) struct Inner {
     /// `https_web`.
     pub(crate) endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
     pub(crate) client: reqwest::Client,
+    /// `[tenancy] egress_allow`, for a source made for a tenant
+    /// (`crate::idp::jwks::with_egress`): the URL is checked against it before each fetch.
+    egress: Option<crate::tenancy::egress::ClientEgress>,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     state: Mutex<State>,
@@ -525,6 +528,15 @@ pub(crate) const TOO_OLD: &str = "spiffe_bundle_expired";
 pub(crate) const ROOTS_OUT_OF_DATE: &str = "spiffe_bundle_roots_expired";
 
 impl BundleSource {
+    /// The tenant whose egress rule this source fetches under
+    /// ([`crate::idp::jwks::with_egress`]); `None` for a source of the platform's.
+    pub(crate) fn bound_to(&self) -> Option<&str> {
+        self.inner
+            .egress
+            .as_ref()
+            .map(crate::tenancy::egress::ClientEgress::tenant)
+    }
+
     /// A source for `url` (normalised `key`) of `trust_domain`, fetched with `client` (a
     /// [`crate::idp::jwks::fetch_client`] with [`FETCH_TIMEOUT`]).
     #[allow(clippy::too_many_arguments)]
@@ -539,6 +551,8 @@ impl BundleSource {
         clock: Arc<dyn attenuo_core::Clock>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
     ) -> Self {
+        // A tenant's source: its URL's origin is its client's, uncounted.
+        let egress = crate::idp::jwks::build_egress().map(|e| e.for_source([url.as_str()]));
         let inner = Arc::new(Inner {
             url,
             key,
@@ -547,6 +561,7 @@ impl BundleSource {
             ca_pem_sha256,
             endpoint,
             client,
+            egress,
             clock,
             metrics: metrics.clone(),
             state: Mutex::new(State {
@@ -753,6 +768,16 @@ impl Drop for FetchGuard {
 /// Fetch and read the bundle: the document, [`parse`], and the roots as trust anchors (the
 /// roots in force when they are the same, so the answers cached for them stay valid).
 async fn fetch(inner: &Inner) -> Result<(Parsed, Arc<Roots>), (FetchResult, String)> {
+    if let Some(egress) = &inner.egress {
+        // A tenant's source: the URL is checked against `[tenancy] egress_allow` before the
+        // request is made.
+        let shown = crate::idp::jwks::url_for_log(&inner.url);
+        let url = reqwest::Url::parse(&inner.url)
+            .map_err(|_| (FetchResult::Unavailable, format!("{shown}: not a URL")))?;
+        egress
+            .check_target(&url)
+            .map_err(|e| (FetchResult::Unavailable, format!("{shown}: {e}")))?;
+    }
     #[cfg(test)]
     let fake = inner.fake.lock().unwrap().clone();
     #[cfg(test)]

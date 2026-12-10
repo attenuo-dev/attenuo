@@ -296,6 +296,34 @@ pub enum AuditError {
         /// The cap.
         max: u64,
     },
+    /// A record of a later format than the store's readers read
+    /// ([`DecisionRecord::format_version`](attenuo_core::DecisionRecord::format_version) above
+    /// the store's `min_reader_version`): appended, it would be read wrong or refused by a
+    /// build the store still lets open. Nothing was written. The server writes such a record
+    /// only on a store whose gate was raised first, so this is a fault, never an answer for a
+    /// client.
+    #[error(
+        "audit record of format {needed} refused: the store's min_reader_version is \
+         {min_reader_version}, so a build that reads only that version could open it"
+    )]
+    FormatGate {
+        /// The format the record needs its readers to read.
+        needed: u32,
+        /// The store's `min_reader_version`.
+        min_reader_version: u32,
+    },
+    /// The store's tenancy state refuses what was asked ([`crate::enable`]): the marker does
+    /// not agree with the chains, a step of turning tenancy on cannot be taken, or the
+    /// marker cannot be written. `code` is a short stable name for the refusal (for example
+    /// `tenancy_marker_mismatch`); the message starts with it. Nothing was written by the
+    /// call that failed.
+    #[error("{code}: {detail}")]
+    Tenancy {
+        /// The refusal's name.
+        code: &'static str,
+        /// What was found, for people. It never holds key material.
+        detail: String,
+    },
 }
 
 impl AuditError {

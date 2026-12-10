@@ -17,12 +17,16 @@
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
 //!   this tenant only. `scope` and `tenant` are refused: a tenant file cannot define a
 //!   platform operator, an operator of another tenant, or widen its own scope.
+//! - `[[console_roles]]`, which console sign-ins get a role in this tenant (ADR-0039 section
+//!   9): `claim`, `value` and `role`, as `[[admin_ui.oidc.roles]]`, at most
+//!   [`MAX_CONSOLE_ROLES`] entries. `scope` and `tenant` are refused: a tenant's mappings
+//!   give roles in that tenant only, never on the platform or in another tenant.
 //!
 //! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
 //! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
 //! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
-//! so is any unknown key. `[[console_roles]]` and `[audit.retention]` are in the ADR's list
-//! but are refused until the PRs that define them (PR 14, PR 5).
+//! so is any unknown key. `[audit.retention]` is in the ADR's list but is refused until the
+//! PR that defines it.
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
@@ -75,6 +79,7 @@ pub const ALLOWED: &[&str] = &[
     "audit",
     "limits",
     "operators",
+    "console_roles",
 ];
 
 /// Sections of the platform config a `tenant.toml` may not set.
@@ -95,10 +100,25 @@ pub const PLATFORM_ONLY: &[&str] = &[
 ];
 
 /// Sections ADR-0039 lists for a `tenant.toml` that no PR has defined yet, with the PR.
-const LATER: &[(&str, &str)] = &[(
-    "console_roles",
-    "[[console_roles]] (console SSO, plan PR 14)",
-)];
+const LATER: &[(&str, &str)] = &[];
+
+/// The most `[[console_roles]]` entries one `tenant.toml` may hold: every console request
+/// reads every tenant's mappings, so each tenant's share of that work is bounded.
+pub const MAX_CONSOLE_ROLES: usize = 32;
+
+/// One `[[console_roles]]` entry of a `tenant.toml` (ADR-0039 section 9): a console sign-in
+/// whose ID token claim `claim` is `value` (or a list holding it) gets `role` in this tenant
+/// only. No `scope` or `tenant` key: the file cannot give a role anywhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantConsoleRole {
+    /// The claim read from the ID token.
+    pub claim: String,
+    /// The value it must have, compared exactly.
+    pub value: String,
+    /// The role given in this tenant.
+    pub role: crate::operators::AdminRole,
+}
 
 /// `[issuer]` of a tenant: lifetimes only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +175,9 @@ pub struct TenantLimits {
     /// Bytes of the policy file.
     #[serde(default)]
     pub max_policy_bytes: Option<u64>,
+    /// MCP session bindings of the tenant's proxy.
+    #[serde(default)]
+    pub max_sessions: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -217,6 +240,9 @@ pub struct TenantFile {
     /// `tenant` are refused before that, when the file is read.
     #[serde(default)]
     pub operators: Vec<crate::config::AdminOperator>,
+    /// `[[console_roles]]`: the console sign-ins that get a role in this tenant only.
+    #[serde(default)]
+    pub console_roles: Vec<TenantConsoleRole>,
 }
 
 /// A loaded, validated tenant: what the registry holds for a tenant other than the default
@@ -240,6 +266,10 @@ pub struct TenantSpec {
     /// ([`crate::operators::AdminCredentials::of_tenant`]). The admin routes authenticate them
     /// while the tenant is enabled.
     pub operators: std::sync::Arc<crate::operators::AdminCredentials>,
+    /// Why the file's `[[console_roles]]` give no role, when they map a claim the platform's
+    /// `[admin_ui.oidc] tenant_claims` does not list ([`console_roles_refusal`]): the tenant is
+    /// served all the same, with no console role, and `GET /admin/tenants` shows the reason.
+    pub console_roles_refused: Option<String>,
 }
 
 /// What [`load`] needs from the platform.
@@ -250,6 +280,9 @@ pub struct LoadContext<'a> {
     pub egress: &'a EgressAllow,
     /// The caps of `[tenancy]`.
     pub caps: TenantCaps,
+    /// The caps of the tenants `[tenancy.overrides]` names, by name, each in place of
+    /// [`caps`](Self::caps) for its tenant ([`crate::config::TenancySection::caps_of`]).
+    pub overrides: &'a std::collections::BTreeMap<String, TenantCaps>,
     /// The time the checks of time-bound files (CRLs) use.
     pub now: time::OffsetDateTime,
     /// The platform guard in force (plan PR 9): the tenant's policies are checked with it, so
@@ -265,8 +298,68 @@ pub struct LoadContext<'a> {
 /// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
 /// section and the rule; never a file's contents.
 pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    load_inner(parent, id, cx).map_err(|e| format!("tenant `{id}`: {e}"))
+    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
 }
+
+/// Why a load for a tenant's own route ([`load_for_tenant_route`]) refused the tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteLoadError {
+    /// `tenant.toml` is not the one whose digest the route checked: the files changed while
+    /// it ran. Nothing else is said.
+    FilesChanged,
+    /// The tenant does not load. The text names no reason of the egress rule: a URL the rule
+    /// refuses reads as [`crate::tenancy::egress::REFUSED`], and the reason is in the
+    /// platform's log.
+    Refused(String),
+}
+
+/// How [`load_inner`] loads: the defaults are a tenants reload's.
+#[derive(Debug, Default)]
+struct LoadMode {
+    /// The SHA-256 (hex) `tenant.toml` must have: the bytes read are checked against it
+    /// before anything in them is used, so the load works from the one read the caller
+    /// checked.
+    tenant_file_sha256: Option<String>,
+    /// Set when `tenant.toml` did not have [`tenant_file_sha256`](Self::tenant_file_sha256).
+    files_changed: std::cell::Cell<bool>,
+    /// A URL the egress rule refuses reads as the fixed text, its reason logged.
+    redact_egress: bool,
+}
+
+/// Load the tenant `id` for one of its own routes (a policy reload): as [`load`], from the
+/// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
+/// files in force), and with no reason of the egress rule in the answer. The tenant writes
+/// its files and may change them at any time; this way what it reads back cannot tell it
+/// which of its URLs reach the server's own addresses or the list's ranges.
+///
+/// # Errors
+///
+/// [`RouteLoadError::FilesChanged`] when `tenant.toml` is not that one, else
+/// [`RouteLoadError::Refused`] with why it does not load.
+pub(crate) fn load_for_tenant_route(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    tenant_file_sha256: &str,
+) -> Result<TenantSpec, RouteLoadError> {
+    let mode = LoadMode {
+        tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
+        redact_egress: true,
+        ..LoadMode::default()
+    };
+    load_inner(parent, id, cx, &mode).map_err(|e| {
+        if mode.files_changed.get() {
+            RouteLoadError::FilesChanged
+        } else {
+            RouteLoadError::Refused(format!("tenant `{id}`: {e}"))
+        }
+    })
+}
+
+/// The platform's log of the reasons a tenant's own route was not told (an egress refusal):
+/// one line per tenant a minute.
+static ROUTE_REFUSAL_LOG: crate::tenancy::log_limit::LogLimit =
+    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// The digest of the tenant `id`'s files as they are on disk now, for the periodic cluster
 /// report: `tenant.toml` and every file it names, read through the path rule, as [`load`]
@@ -329,15 +422,59 @@ fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), Strin
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: the next load on this thread finds every URL of the tenant refused by the
+    /// egress rule, as when the platform's rule changed since the tenant was loaded. Taken by
+    /// that load.
+    pub(crate) static REFUSE_URLS_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the loading thread once `tenant.toml` is read (and, for a tenant's
+    /// route, checked against its digest), before anything in it is used.
+    pub(crate) static AFTER_TENANT_FILE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests: called on the loading thread once a tenant's files are read and digested, before
     /// its sections are checked.
     pub(crate) static AFTER_DIGEST: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
+#[cfg(test)]
+thread_local! {
+    /// Tests: the tenant each key source the last check of a tenant's sections made on this
+    /// thread was bound to (`None`: the platform's rule): its IdPs' and actor issuers' key
+    /// caches, its agents' and PEPs' `jwks_url` caches and SPIFFE bundle sources.
+    pub(crate) static CHECKED_SOURCES: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn load_inner(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    mode: &LoadMode,
+) -> Result<TenantSpec, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    if let Some(want) = &mode.tenant_file_sha256 {
+        if hex::encode(sha2::Sha256::digest(&bytes)) != *want {
+            mode.files_changed.set(true);
+            return Err(format!(
+                "{TENANT_FILE} changed since its digest was checked"
+            ));
+        }
+    }
+    #[cfg(test)]
+    AFTER_TENANT_FILE.with(|h| {
+        if let Some(h) = h.borrow().as_ref() {
+            h();
+        }
+    });
     let table: toml::Table = text.parse().map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -358,12 +495,44 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
             );
         }
     }
-    let caps = tenant_caps(&cx.caps, &file.limits)?;
+    check_console_roles(&file.console_roles)?;
+    let console_roles_refused = console_roles_refusal(&file.console_roles, cx.platform);
+    if let Some(why) = &console_roles_refused {
+        tracing::warn!(tenant = %id, "{why}");
+        file.console_roles.clear();
+    }
+    // The platform's caps for this tenant: its override when the platform config has one.
+    // Never from the tenant's own files, which may only lower them below.
+    let platform_caps = cx.overrides.get(id.as_str()).unwrap_or(&cx.caps);
+    let caps = tenant_caps(platform_caps, &file.limits)?;
     let written = check_paths(&mut dir, &mut file)?;
+    #[cfg(test)]
+    let refuse_all = REFUSE_URLS_ONCE.with(|r| r.replace(false));
     for (field, url) in urls(&file) {
-        cx.egress
-            .check_url(&url)
-            .map_err(|e| format!("{field}: the URL is refused: {e}"))?;
+        let checked = cx.egress.check_url(&url);
+        // Tests: the rule refuses every URL now, as one changed since the last load would.
+        #[cfg(test)]
+        let checked = if refuse_all {
+            Err("the address reaches this server's own listeners (a test's rule)".to_owned())
+        } else {
+            checked
+        };
+        checked.map_err(|e| {
+            if mode.redact_egress {
+                if let Some(left_out) = ROUTE_REFUSAL_LOG.allow(id.as_str()) {
+                    tracing::warn!(
+                        tenant = %id,
+                        field = %field,
+                        reason = %e,
+                        left_out,
+                        "a tenant's URL is refused by the egress rule; its route is told only that"
+                    );
+                }
+                format!("{field}: {}", crate::tenancy::egress::REFUSED)
+            } else {
+                format!("{field}: the URL is refused: {e}")
+            }
+        })?;
     }
     // Every file read once, and its bytes digested; the sections are checked from those very
     // bytes, so the digest covers exactly what was validated (`crate::tenancy::files`).
@@ -389,7 +558,58 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
         file,
         caps,
         operators: std::sync::Arc::new(operators),
+        console_roles_refused,
     })
+}
+
+/// Why `roles` give no console role in this tenant: one maps a claim that the platform's
+/// `[admin_ui.oidc] tenant_claims` does not list (none is listed without `[admin_ui.oidc]`).
+/// A tenant's mapping lets every account whose claim matches sign in to the console, so only
+/// the claims the platform chose may be mapped. `None` when every mapping's claim is listed.
+pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> Option<String> {
+    let listed: &[String] = platform
+        .admin_ui
+        .oidc
+        .as_ref()
+        .map_or(&[], |o| o.tenant_claims.as_slice());
+    let (i, m) = roles
+        .iter()
+        .enumerate()
+        .find(|(_, m)| !listed.contains(&m.claim))?;
+    Some(format!(
+        "[[console_roles]] entry {i}: the claim {:?} is not in the platform's [admin_ui.oidc] \
+         tenant_claims ({}); this tenant's console roles give no role until it is",
+        m.claim,
+        if listed.is_empty() {
+            "which lists none".to_owned()
+        } else {
+            format!("{listed:?}")
+        }
+    ))
+}
+
+/// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
+fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
+    if roles.len() > MAX_CONSOLE_ROLES {
+        return Err(format!(
+            "[[console_roles]] has {} entries; at most {MAX_CONSOLE_ROLES} are allowed",
+            roles.len()
+        ));
+    }
+    for (i, m) in roles.iter().enumerate() {
+        if m.claim.is_empty() || m.value.is_empty() {
+            return Err(format!(
+                "[[console_roles]] entry {i}: claim and value must not be empty"
+            ));
+        }
+        if !crate::config::claim_name_ok(&m.claim) {
+            return Err(format!(
+                "[[console_roles]] entry {i}: the claim must be a name of 1 to 128 bytes with \
+                 no control character"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The top-level keys and the sub-keys with a rule of their own, before the file is
@@ -447,6 +667,17 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                     "[[operators]] entry {i}: {key} is refused: a tenant's operators act in \
                      that tenant only; a {TENANT_FILE} cannot define a platform operator or an \
                      operator of another tenant (ADR-0039 section 4)"
+                ));
+            }
+        }
+    }
+    for (i, m) in array_tables(table.get("console_roles")).enumerate() {
+        for key in ["scope", "tenant"] {
+            if m.contains_key(key) {
+                return Err(format!(
+                    "[[console_roles]] entry {i}: {key} is refused: a tenant's console roles \
+                     give a role in that tenant only; a {TENANT_FILE} cannot give a role on the \
+                     platform or in another tenant (ADR-0039 section 9)"
                 ));
             }
         }
@@ -598,12 +829,11 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
             limits.max_policy_bytes,
             platform.max_policy_bytes,
         )?,
-        // A share the tenant lowers is set, as one `[tenancy]` sets for every tenant.
-        explicit: crate::config::ExplicitShares {
-            max_in_flight: platform.explicit.max_in_flight || limits.max_in_flight.is_some(),
-            replay_capacity: platform.explicit.replay_capacity || limits.replay_capacity.is_some(),
-            audit_queue_max: platform.explicit.audit_queue_max || limits.audit_queue_max.is_some(),
-        },
+        max_sessions: lower("max_sessions", limits.max_sessions, platform.max_sessions)?,
+        // Only the platform sets a share by hand. A tenant's own value is an upper bound on
+        // its share and nothing else: counting it as set would let one tenant write the whole
+        // tenants' total into its own file and take it from the others.
+        explicit: platform.explicit,
     })
 }
 
@@ -847,6 +1077,9 @@ fn check_sections(
     file: &TenantFile,
 ) -> Result<(), String> {
     let c = as_config(cx.platform, file);
+    // What the checks build is built as the tenant's state builds it: every key source under
+    // the egress rule, though nothing is fetched and all of it is dropped.
+    let egress = crate::tenancy::egress::Egress::new(cx.egress.clone());
     let run = || -> anyhow::Result<()> {
         crate::state::issuer_config(&c)?;
         crate::state::lease_interval(&c)?;
@@ -877,18 +1110,38 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
-        crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+        let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            *s.borrow_mut() = idps
+                .bound_to()
+                .into_iter()
+                .chain(actor_trust.bound_to())
+                .map(|b| b.map(str::to_owned))
+                .collect();
+        });
+        drop(idps);
         if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {
             anyhow::bail!(
                 "[token] actor_auth = \"actor_token\" (the platform's) needs at least one \
                  [[actor_trust]] entry"
             );
         }
-        crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        let (_clients, _) =
+            crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            s.borrow_mut().extend(
+                _clients
+                    .bound_to()
+                    .into_iter()
+                    .map(|b| b.map(str::to_owned)),
+            );
+        });
         Ok(())
     };
-    run().map_err(|e| format!("{e:#}"))
+    crate::idp::jwks::with_egress(&egress, id.as_str(), run).map_err(|e| format!("{e:#}"))
 }
 
 /// Header names a tenant's upstream credential may not use, beyond those no credential may use

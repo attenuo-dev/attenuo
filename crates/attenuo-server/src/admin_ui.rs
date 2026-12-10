@@ -163,6 +163,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../ui/view-reload.js"),
     },
     Asset {
+        path: "view-platform.js",
+        content_type: JS,
+        bytes: include_bytes!("../ui/view-platform.js"),
+    },
+    Asset {
         path: "view-verify.js",
         content_type: JS,
         bytes: include_bytes!("../ui/view-verify.js"),
@@ -266,8 +271,9 @@ pub struct ConsoleSettings {
     pub sso_allow_token_login: Option<bool>,
 }
 
-/// `GET /admin/whoami` on the console listener: [`admin::whoami`] plus
-/// `"console": {"allow_write": bool, "audit_prune": "off" | "manual" | "auto"}`.
+/// `GET /admin/whoami` on the console listener: [`admin::whoami`] (with tenancy on, its `roles`
+/// member lists the tenants the caller has a role in, which the page's tenant picker is built
+/// from) plus `"console": {"allow_write": bool, "audit_prune": "off" | "manual" | "auto"}`.
 ///
 /// With console sign-in on, also `"auth": "token" | "session"` and `console.sso`
 /// (`{"allow_token_login": bool}`); for a session, `"csrf_token"` (the token every other
@@ -278,10 +284,11 @@ async fn console_whoami(
     State(state): State<Arc<AppState>>,
     axum::Extension(settings): axum::Extension<ConsoleSettings>,
     auth: Option<axum::Extension<crate::console_oidc::ConsoleAuth>>,
-    who: axum::Extension<AdminIdentity>,
+    session: Option<axum::Extension<Arc<crate::console_oidc::SessionRoles>>>,
+    axum::Extension(who): axum::Extension<AdminIdentity>,
 ) -> axum::Json<serde_json::Value> {
     let sso = who.sso.clone();
-    let axum::Json(mut body) = admin::whoami(who).await;
+    let mut body = admin::whoami_body(&state, &who, session.as_deref().map(AsRef::as_ref));
     let prune = match state.retention.prune {
         PruneMode::Off => "off",
         PruneMode::Manual => "manual",
@@ -356,7 +363,7 @@ pub fn read_routes() -> Router<Arc<AppState>> {
 /// `POST /admin/leases/revoke` on a console listener without `allow_write`: only the dry run
 /// (`?preview=true`) is served, so the lease page can show what revoking a chain or a user
 /// would change. A revocation is answered 404, as the write routes are when not mounted.
-async fn selector_preview_only(
+pub(crate) async fn selector_preview_only(
     state: State<Arc<AppState>>,
     tenant: crate::tenant::TenantCtx,
     who: axum::Extension<crate::operators::AdminIdentity>,
@@ -373,7 +380,7 @@ async fn selector_preview_only(
 
 /// `POST /admin/approvals/{id}` on a console listener without `allow_write`: answered 404, as
 /// the write routes are when not mounted, although `GET` on the same path is a read route.
-async fn write_disabled() -> ApiError {
+pub(crate) async fn write_disabled() -> ApiError {
     ApiError::not_found("writes are disabled on the console listener")
 }
 
@@ -396,6 +403,114 @@ pub fn write_routes() -> Router<Arc<AppState>> {
             post(crate::console_oidc::revoke_sessions),
         )
         .route_layer(middleware::from_fn(require_json))
+}
+
+/// The platform's routes of the tenant views (ADR-0039 section 4), mounted on the console
+/// listener with tenancy on only: the tenants as loaded (`GET /admin/tenants`, a read) and,
+/// with `allow_write`, a platform admin's access to one tenant (`POST
+/// /admin/tenants/{tenant}/access`, a step-up route for a console session). Both are platform
+/// routes: a tenant's operator gets the unknown tenant's `404`.
+pub fn tenancy_routes(allow_write: bool) -> Router<Arc<AppState>> {
+    let reads = Router::new().route("/admin/tenants", get(crate::tenancy::admin::list_tenants));
+    if !allow_write {
+        return reads;
+    }
+    reads.merge(
+        Router::new()
+            .route(
+                "/admin/tenants/{tenant}/access",
+                post(crate::tenancy::access::grant_access),
+            )
+            .route_layer(middleware::from_fn(require_json)),
+    )
+}
+
+/// The handlers of a tenant's admin routes on the console listener, at their unprefixed paths:
+/// what `/t/{tenant}/admin/...` reaches after the dispatch of the tenant routes resolved the
+/// tenant (`crate::tenancy::admin_routes::routes_to`). The same reads as [`read_routes`] that a
+/// tenant has, and the same writes as [`write_routes`] with `allow_write` (or the dry run and
+/// the 404s without it); behind `auth`, the console's gate ([`require_admin`], or with sign-in
+/// `console_auth`, the CSRF and step-up rules included), which runs after the dispatch, so it
+/// checks the scope against the tenant of the path.
+pub(crate) fn tenant_handlers(
+    state: &Arc<AppState>,
+    oidc: Option<crate::console_oidc::Ctx>,
+    allow_write: bool,
+) -> Router {
+    let api = tenant_reads().merge(tenant_posts(allow_write));
+    let api = match oidc {
+        Some(ctx) => api.route_layer(middleware::from_fn_with_state(
+            ctx,
+            crate::console_oidc::console_auth,
+        )),
+        None => api.route_layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+    };
+    // Added last, so it wraps the gate and its 401/403/404 answers get the headers, as the
+    // admin API's tenant routes do.
+    api.route_layer(middleware::from_fn(admin::admin_response_headers))
+        .with_state(state.clone())
+}
+
+/// The reads of [`tenant_handlers`]: those of [`read_routes`] that a tenant has, and the
+/// tenant's readiness, which only a tenant has.
+fn tenant_reads() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/admin/whoami", get(admin::whoami))
+        .route(
+            "/admin/readyz",
+            get(crate::tenancy::readiness::tenant_readyz),
+        )
+        .route("/admin/audit", get(admin::audit_range))
+        .route("/admin/audit/verify", get(admin::audit_verify))
+        .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))
+        .route("/admin/audit/checkpoints", get(admin::audit_checkpoints))
+        .route("/admin/audit/entries/{seq}", get(admin::audit_entry))
+        .route("/admin/audit/records/{id}", get(admin::audit_record))
+        .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
+        .route("/admin/leases/{lease_id}", get(admin::lease_status))
+        .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))
+        .route("/admin/policies", get(policies::get_policies))
+        .route("/admin/approvals", get(approvals::admin_list))
+}
+
+/// The `POST`s of [`tenant_handlers`], each with a JSON `Content-Type`: the dry run always;
+/// the tenant's writes with `allow_write`, else the selector dry run alone and a 404 for a
+/// decision, as on the unprefixed routes.
+fn tenant_posts(allow_write: bool) -> Router<Arc<AppState>> {
+    use crate::tenancy::{key_reload, policy_reload};
+    if allow_write {
+        Router::new()
+            .route(
+                "/admin/policies/evaluate",
+                post(policies::evaluate_policies),
+            )
+            .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))
+            .route("/admin/leases/revoke", post(admin::revoke_by_selector))
+            .route("/admin/budgets/refund", post(admin::refund_budget))
+            .route(
+                "/admin/policies/reload",
+                post(policy_reload::reload_own_policies),
+            )
+            .route("/admin/keys/reload", post(key_reload::reload_own_keys))
+            .route(
+                "/admin/approvals/{id}",
+                get(approvals::admin_get).post(approvals::admin_decide),
+            )
+            .route_layer(middleware::from_fn(require_json))
+    } else {
+        Router::new()
+            .route(
+                "/admin/policies/evaluate",
+                post(policies::evaluate_policies),
+            )
+            .route("/admin/leases/revoke", post(selector_preview_only))
+            .route(
+                "/admin/approvals/{id}",
+                get(approvals::admin_get).post(write_disabled),
+            )
+            .route_layer(middleware::from_fn(require_json))
+    }
 }
 
 /// The console listener's router over an existing state. See the module docs for what it
@@ -423,6 +538,12 @@ fn router_with(
                 .route("/admin/approvals/{id}", post(write_disabled))
                 .route_layer(middleware::from_fn(require_json)),
         );
+    }
+    // With tenancy on: the platform's tenant routes behind the console's gate below, and the
+    // tenants' admin routes, whose gate runs after their dispatch (added after the gate).
+    let tenancy = state.tenancy().is_some();
+    if tenancy {
+        api = api.merge(tenancy_routes(config.admin_ui.allow_write));
     }
     let forwarded = state.forwarded.as_ref().map(|f| f.pki.clone());
     // `require_admin` is added last so it runs first: no bearer is 401 before anything else.
@@ -457,6 +578,17 @@ fn router_with(
                     .route("/admin/ui/logout", post(sign_in_off))
                     .route("/admin/ui/step-up", post(sign_in_off)),
             ),
+    };
+
+    let api = if tenancy {
+        let ctx = oidc.as_ref().map(|oidc| crate::console_oidc::Ctx {
+            state: state.clone(),
+            oidc: oidc.clone(),
+        });
+        let handlers = tenant_handlers(&state, ctx, config.admin_ui.allow_write);
+        api.merge(crate::tenancy::admin_routes::routes_to(handlers).with_state(state.clone()))
+    } else {
+        api
     };
 
     let assets = Router::new()

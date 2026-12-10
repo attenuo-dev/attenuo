@@ -1,0 +1,571 @@
+//! Tenancy on Postgres ([`crate::enable`]): the facts read in one snapshot in the platform
+//! scope, the marker's write, and `attenuo store enable-tenancy` on a schema
+//! ([`enable_tenancy`]).
+//!
+//! **Who writes the marker.** `audit_meta_guard` lets only a member of the schema owner's role
+//! insert the `tenancy` marker or raise `min_reader_version`, and nobody change either after.
+//! The command logs in as the owner; the server's runtime role is refused by the guard, so
+//! [`AuditTenancy::enable_mark`] on a server's store fails there with nothing written.
+//!
+//! **Row-level security.** `chain_meta` and `tenant_audit` are under forced row-level
+//! security, the owner included, so every transaction here first sets the platform scope
+//! (`SET LOCAL attenuo.scope = 'platform'`): without it a read of them sees no row, and a
+//! store with tenant chains would read as one without.
+//!
+//! **The command** runs its checks and its write in one transaction (`READ ONLY` for a dry
+//! run), with the migration's advisory lock taken without waiting (`in_use` when another
+//! session holds it), so no `attenuo store migrate` or second command runs meanwhile. A real
+//! run also locks the leader lease's row (`in_use` when a node's lease is live), so a node
+//! that takes the lease meanwhile waits for the commit and then reads the raised
+//! `min_reader_version`, which a shipped build refuses. A
+//! `COMMIT` that fails, or comes with the warning of a commit that was not replicated, is not
+//! confirmed (exit code 4): the command run again reads the marker.
+
+use tokio_postgres::Row;
+
+use super::log::entry_of;
+use super::migrations::POSTGRES_SCHEMA_VERSION;
+use super::pool::Deadline;
+use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
+use crate::enable::{
+    already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, TenancyFacts,
+    TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
+    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
+};
+use crate::error::AuditError;
+use crate::log::AuditEntry;
+use crate::PostgresAudit;
+
+/// The columns of an entry, in the order [`entry_of`] reads them, on `audit` and on
+/// `tenant_audit` alike.
+macro_rules! columns {
+    () => {
+        "seq, prev_hash, entry_hash, decision, reason, originating_subject, agents, \
+         chain_depth, chain_digest, leases, server, tool, arguments_digest, session_id, \
+         policy_ids, record_json, kind, chain_id"
+    };
+}
+
+/// The facts of [`crate::enable`], read in `tx` (begun in the platform scope). The default
+/// chain's anchor is the newest one `trust` lets a read start after
+/// ([`super::trust::trusted_anchor`]): one the prune role marked done, or one still deleting
+/// whose signature verifies. The runtime role may insert an anchor row, and may move the head
+/// past a seq no row holds, which leaves a gap in `audit` with no prune; neither is taken for
+/// a prune of the default chain's record.
+pub(super) fn facts_in(
+    tx: &mut Tx<'_>,
+    trust: &super::trust::Trust,
+) -> Result<TenancyFacts, AuditError> {
+    let marker: Option<String> = tx
+        .query_opt("SELECT value FROM audit_meta WHERE key = 'tenancy'", &[])?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    let tenant_chains: bool = get(
+        &tx.query_one("SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)", &[])?,
+        0,
+    )?;
+    let platform_rows: bool = get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM tenant_audit WHERE tenant = 'platform')",
+            &[],
+        )?,
+        0,
+    )?;
+    let platform_anchor = seq_of(get(
+        &tx.query_one(
+            "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
+            &[],
+        )?,
+        0,
+    )?);
+    let default_anchor = super::trust::trusted_anchor(tx, trust)?.map(|a| a.anchor.through_seq);
+    let platform_first = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                columns!(),
+                " FROM tenant_audit WHERE tenant = 'platform' AND seq = 1"
+            ),
+            &[],
+        )?
+        .map(|r| entry_of(&r))
+        .transpose()?;
+    let ids = marker
+        .as_deref()
+        .and_then(|m| TenancyMarker::parse(m).ok())
+        .map(|m| {
+            (
+                m.platform_record_id.to_string(),
+                m.default_record_id.to_string(),
+            )
+        });
+    let (platform_record, default_record) = match ids {
+        None => (None, None),
+        Some((p, d)) => {
+            let p_rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM tenant_audit WHERE tenant = 'platform' AND record_id = $1 \
+                     ORDER BY seq"
+                ),
+                &[&p],
+            )?;
+            let d_rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM audit WHERE record_id = $1 ORDER BY seq"
+                ),
+                &[&d],
+            )?;
+            (first_with_id(&p_rows, &p)?, first_with_id(&d_rows, &d)?)
+        }
+    };
+    let head_seq = platform_record
+        .as_ref()
+        .and_then(|e| e.record.tenancy.as_ref())
+        .and_then(|t| t.default_head_seq)
+        .and_then(|s| i64::try_from(s).ok());
+    let default_at_head = match head_seq {
+        Some(seq) => tx
+            .query_opt("SELECT entry_hash FROM audit WHERE seq = $1", &[&seq])?
+            .map(|r| get::<String>(&r, 0))
+            .transpose()?,
+        None => None,
+    };
+    let default_pruned_after_head = match head_seq.and_then(|s| s.checked_add(1)) {
+        Some(next) => get(
+            &tx.query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM audit WHERE seq = $1) \
+                 AND EXISTS (SELECT 1 FROM audit WHERE seq > $1)",
+                &[&next],
+            )?,
+            0,
+        )?,
+        None => false,
+    };
+    Ok(TenancyFacts {
+        marker,
+        tenant_chains,
+        platform_rows,
+        platform_anchor,
+        platform_first,
+        platform_record,
+        default_record,
+        default_anchor,
+        default_at_head,
+        default_pruned_after_head,
+    })
+}
+
+/// The first of `rows` whose decoded record has the id `id`.
+fn first_with_id(rows: &[Row], id: &str) -> Result<Option<AuditEntry>, AuditError> {
+    for r in rows {
+        let e = entry_of(r)?;
+        if e.record.id.to_string() == id {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
+fn seq_of(v: Option<i64>) -> Option<u64> {
+    v.and_then(|s| u64::try_from(s).ok())
+}
+
+/// Write the marker and raise `min_reader_version` to 2, in `tx`: refused, with nothing
+/// written, when a marker or a tenant chain is there. The guard refuses both writes to a role
+/// that is not a member of the schema's owner.
+/// The marker's `reader_before` is set from the schema's `min_reader_version` here, and its
+/// `default_head` from the default chain's head.
+fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError> {
+    let marked: bool = get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE key = 'tenancy')",
+            &[],
+        )?,
+        0,
+    )?;
+    if marked {
+        return Err(AuditError::Tenancy {
+            code: "tenancy_marked",
+            detail: "the store already holds a tenancy marker".into(),
+        });
+    }
+    let chains: bool = get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM chain_meta) OR EXISTS (SELECT 1 FROM tenant_audit)",
+            &[],
+        )?,
+        0,
+    )?;
+    if chains {
+        return Err(AuditError::Tenancy {
+            code: REFUSED_TENANT_ROWS,
+            detail: "the store holds a tenant chain".into(),
+        });
+    }
+    marker.reader_before = tx
+        .query_opt(
+            "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+            &[],
+        )?
+        .map(|r| get::<String>(&r, 0))
+        .transpose()?
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| {
+            AuditError::Storage(
+                "audit_meta min_reader_version is missing or unreadable: the schema was \
+                 changed outside attenuo"
+                    .into(),
+            )
+        })?;
+    // The head as the store's reads take it (`audit_head`), which the server's first record
+    // names: a row above it, which no commit leaves, never raises the mark past that record.
+    let head: i64 = tx
+        .query_opt("SELECT seq FROM audit_head WHERE id = 1", &[])?
+        .map(|r| get(&r, 0))
+        .transpose()?
+        .unwrap_or(0);
+    marker.default_head = u64::try_from(head).unwrap_or(0);
+    let text = marker.to_text();
+    tx.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('tenancy', $1)",
+        &[&text],
+    )?;
+    let version = attenuo_core::RECORD_FORMAT_TENANCY.to_string();
+    let raised = tx.execute(
+        "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
+        &[&version],
+    )?;
+    if raised != 1 {
+        return Err(AuditError::Storage(
+            "audit_meta min_reader_version is missing: the schema was changed outside attenuo"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+impl AuditTenancy for PostgresAudit {
+    fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
+        let trust = std::sync::Arc::clone(&self.inner.trust);
+        self.inner
+            .store
+            .platform_snapshot(|tx| facts_in(tx, &trust))
+    }
+
+    fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {
+        self.inner.store.platform_write_with(|tx| {
+            let mut stored = marker.clone();
+            mark_in(tx, &mut stored)?;
+            Ok(super::End::Commit(stored))
+        })
+    }
+}
+
+/// `attenuo store enable-tenancy` on the Postgres schema of `config`, logged in as the
+/// schema's owner, with every node stopped. See the module's text for what it holds and
+/// writes. A store already pending or enabled is reported as it is.
+///
+/// # Errors
+///
+/// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `in_use`
+/// (a node's lease is in the future by the database's clock, or another session holds the
+/// migration's lock), `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
+/// [`judge`](crate::enable::judge), and `operator_invalid`;
+/// [`EnableCommandError::NotConfirmed`] when the commit's outcome is not known;
+/// [`EnableCommandError::Failed`] for a config this crate refuses, a connection that fails,
+/// and the database's refusal of a login that does not own the schema.
+pub fn enable_tenancy(
+    config: &PostgresConfig,
+    ask: &EnableCommand,
+) -> Result<EnableReport, EnableCommandError> {
+    crate::enable::check_operator(&ask.operator)?;
+    let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
+    let mut conn = Connector::new(config)?.connect()?;
+    let budget = config.io_timeout.max(std::time::Duration::from_secs(60));
+    let mode = if ask.dry_run {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;"
+    } else {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+    };
+    let mut tx = Tx {
+        conn: &mut conn,
+        deadline: Deadline::after(budget),
+        schema: &config.schema,
+        open: false,
+        epoch: None,
+    };
+    // The migration's lock, held by this session before the transaction begins: the
+    // transaction's snapshot is taken after it, so a migration that held it is wholly seen.
+    // The server session that holds it is noted: a pooler in transaction mode may run the
+    // transaction on another one, which the lock does not cover.
+    let migrate = lock_id(&config.schema, "migrate", &[]);
+    let row = tx.query_one(
+        "SELECT pg_try_advisory_lock($1), pg_backend_pid()",
+        &[&migrate],
+    )?;
+    let (locked, holder): (bool, i32) = (get(&row, 0)?, get(&row, 1)?);
+    if !locked {
+        return Err(in_use());
+    }
+    let result = (|| -> Result<EnableReport, EnableCommandError> {
+        let begin = format!("{mode}{}", Scope::Platform.settings_sql()?);
+        tx.batch(&begin)?;
+        tx.open = true;
+        let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
+            let now: i32 = get(&tx.query_one("SELECT pg_backend_pid()", &[])?, 0)?;
+            if now != holder {
+                return Err(session_moved());
+            }
+            checks(&mut tx, !ask.dry_run)?;
+            if let Some(report) = checks_report(&mut tx)? {
+                return Ok(Some(report));
+            }
+            if ask.dry_run {
+                return Ok(Some(EnableReport::DryRun));
+            }
+            mark_in(&mut tx, &mut marker)?;
+            Ok(None)
+        })();
+        finish(&mut tx, out, &marker)
+    })();
+    // The session's lock; a connection that cannot answer, or answers that it did not hold
+    // the lock, is closed. On a direct connection, or through a pooler in session mode, that
+    // frees it. Through a pooler in transaction mode the lock stays with the server session
+    // that took it, which closing the client connection does not end; the check above
+    // refuses before anything is written there, and the lock is then the pooler's to free.
+    let unlocked = !tx.open
+        && tx
+            .query_one("SELECT pg_advisory_unlock($1)", &[&migrate])
+            .and_then(|r| get::<bool>(&r, 0))
+            .unwrap_or(false);
+    if !unlocked {
+        tx.conn.poison();
+    }
+    result
+}
+
+/// The command's transaction ended: committed for `Ok(None)`, rolled back otherwise.
+fn finish(
+    tx: &mut Tx<'_>,
+    out: Result<Option<EnableReport>, EnableCommandError>,
+    marker: &TenancyMarker,
+) -> Result<EnableReport, EnableCommandError> {
+    match out {
+        Ok(None) => {
+            let before = tx.conn.warnings();
+            let committed = tx.batch("COMMIT");
+            tx.open = false;
+            if let Err(e) = committed {
+                tx.conn.poison();
+                return Err(EnableCommandError::NotConfirmed(e.to_string()));
+            }
+            if tx.conn.warnings() > before {
+                tx.conn.poison();
+                return Err(EnableCommandError::NotConfirmed(
+                    "the commit came with a warning that it may not be on the standby".into(),
+                ));
+            }
+            Ok(EnableReport::Marked(marker.clone()))
+        }
+        Ok(Some(report)) => {
+            end(tx);
+            Ok(report)
+        }
+        Err(e) => {
+            end(tx);
+            Err(e)
+        }
+    }
+}
+
+/// The refusal while a node leads or another session holds the migration's lock.
+fn session_moved() -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_SESSION_MOVED,
+        "the command's transaction ran on another server session than the one that took the \
+         migration's lock (a pooler in transaction mode?): connect directly, or through a \
+         pooler in session mode",
+    )
+}
+
+fn in_use() -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_IN_USE,
+        "a node holds the leader lease, or another session holds the migration's lock: stop \
+         every node first",
+    )
+}
+
+/// The advisory lock id the migration and this command hold, for a test that holds it.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn migrate_lock_id_for_tests(schema: &str) -> i64 {
+    lock_id(schema, "migrate", &[])
+}
+
+/// Roll the command's transaction back.
+fn end(tx: &mut Tx<'_>) {
+    if tx.batch("ROLLBACK").is_err() {
+        tx.conn.poison();
+    }
+    tx.open = false;
+}
+
+/// The schema, the lease and the import: refused unless current, unheld and finished. With
+/// `lock`, the lease's row stays locked to the end of the transaction, so a node's takeover
+/// waits for the marker's commit and then reads the raised `min_reader_version`.
+fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
+    let not_current = |found: Option<u32>| {
+        EnableCommandError::refused(
+            REFUSED_SCHEMA_NOT_CURRENT,
+            format!(
+                "the schema is at version {}, this build's is {POSTGRES_SCHEMA_VERSION}: run \
+                 `attenuo store migrate` first",
+                found.map_or_else(|| "none".to_owned(), |v| v.to_string())
+            ),
+        )
+    };
+    let Some((found, _)) = super::migrations::current(tx)? else {
+        return Err(not_current(None));
+    };
+    let lease = if lock {
+        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE"
+    } else {
+        "SELECT lease_until > now() FROM cluster_lease WHERE id = 1"
+    };
+    // A node that changed the lease since this transaction began is taking over.
+    let row = match tx.query_one(lease, &[]) {
+        Ok(row) => row,
+        Err(e) if super::retryable(&e) => return Err(in_use()),
+        Err(e) => return Err(e.into()),
+    };
+    let held: bool = get(&row, 0)?;
+    if held {
+        return Err(in_use());
+    }
+    if found != POSTGRES_SCHEMA_VERSION {
+        return Err(not_current(Some(found)));
+    }
+    let import: Option<String> = tx
+        .query_opt(
+            "SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'",
+            &[],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    if super::log::import_verdict(import.as_deref()).is_err() {
+        return Err(EnableCommandError::refused(
+            REFUSED_IMPORT_PENDING,
+            "an `attenuo store import` into this schema did not finish",
+        ));
+    }
+    let reader: Option<String> = tx
+        .query_opt(
+            "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+            &[],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    crate::log::check_reader_version(reader.as_deref(), attenuo_core::RECORD_FORMAT_TENANCY)
+        .map_err(|e| EnableCommandError::refused(REFUSED_SCHEMA_NOT_CURRENT, e.to_string()))
+}
+
+/// The marker and the chains: `Some` for a store already pending or enabled; refused for a
+/// tenant chain without a marker and for a default chain that does not verify.
+fn checks_report(tx: &mut Tx<'_>) -> Result<Option<EnableReport>, EnableCommandError> {
+    // The command holds no key: only an anchor the prune role marked done counts.
+    let facts = facts_in(tx, &super::trust::Trust::default())?;
+    if let Some(report) = already(&facts)? {
+        return Ok(Some(report));
+    }
+    let rows: bool = get(
+        &tx.query_one("SELECT EXISTS (SELECT 1 FROM tenant_audit)", &[])?,
+        0,
+    )?;
+    if facts.tenant_chains || rows {
+        return Err(EnableCommandError::refused(
+            REFUSED_TENANT_ROWS,
+            "the store holds a tenant chain but no tenancy marker",
+        ));
+    }
+    default_chain_verifies(tx)?;
+    Ok(None)
+}
+
+/// Refuse a default chain that does not verify by hash from its newest anchor (or its
+/// genesis). No keys: the signed verify is the server's.
+fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+    const PAGE: i64 = 1000;
+    let anchor = tx.query_opt(
+        "SELECT through_seq, through_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1",
+        &[],
+    )?;
+    let first = match anchor {
+        None => (1u64, crate::log::GENESIS_HASH.to_string()),
+        Some(r) => {
+            let through: i64 = get(&r, 0)?;
+            let hash: String = get(&r, 1)?;
+            (u64::try_from(through).unwrap_or(0).saturating_add(1), hash)
+        }
+    };
+    let mut next = i64::try_from(first.0).unwrap_or(i64::MAX);
+    let mut entries: Vec<Result<AuditEntry, AuditError>> = Vec::new();
+    // Paged into memory one page at a time, then walked: the walk needs an iterator, and a
+    // page holds at most `PAGE` rows.
+    let mut report = None;
+    let mut expected = Some(first);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                columns!(),
+                " FROM audit WHERE seq >= $1 ORDER BY seq LIMIT $2"
+            ),
+            &[&next, &PAGE],
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        entries.clear();
+        for r in &rows {
+            entries.push(entry_of(r));
+        }
+        let last = entries
+            .last()
+            .and_then(|e| e.as_ref().ok())
+            .map(|e| (e.seq, e.entry_hash.clone()));
+        let page = crate::log::walk_entries(
+            &crate::chain::ChainRef::default_chain(),
+            entries.drain(..),
+            expected.take(),
+            |_| {},
+        )?;
+        if !page.ok {
+            report = Some(page);
+            break;
+        }
+        match last {
+            Some((seq, hash)) => {
+                next = i64::try_from(seq).unwrap_or(i64::MAX).saturating_add(1);
+                expected = Some((seq.saturating_add(1), hash));
+            }
+            None => break,
+        }
+    }
+    match report {
+        None => Ok(()),
+        Some(r) => Err(EnableCommandError::refused(
+            REFUSED_CHAIN_BROKEN,
+            format!(
+                "the audit log does not verify (first bad seq {}): run `attenuo audit verify` \
+                 first",
+                r.first_bad_seq
+                    .map_or_else(|| "unknown".to_owned(), |s| s.to_string())
+            ),
+        )),
+    }
+}

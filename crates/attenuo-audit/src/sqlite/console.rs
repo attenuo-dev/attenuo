@@ -368,6 +368,24 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         Ok(Some(s))
     }
 
+    fn console_peek_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleSession>, AuditError> {
+        let conn = self.conn.lock()?;
+        let found = conn
+            .query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
+                params![id_sha256.as_slice()],
+                |r| Ok(session_row(r)),
+            )
+            .optional()?
+            .transpose()?;
+        Ok(found.filter(|s| !limits.session_ended(s, now)))
+    }
+
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
         let _gate = self.gate.hold();
         let conn = self.conn.lock()?;

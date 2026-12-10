@@ -15,7 +15,7 @@ use super::connection::{
     file_of, open_connection, open_memory_connection, relaxed_sync_of, restore_sync, Durability,
     WriteGate, BUSY_TIMEOUT, SYNC_FULL,
 };
-use super::migrations::{check_entry_hash, migrate, SchemaState};
+use super::migrations::{check_entry_hash, check_reader_version, migrate, SchemaState};
 use super::schema::RECORD_ID_EXPR;
 use super::tenant_chain::AnyTx;
 #[cfg(any(test, feature = "testing"))]
@@ -182,6 +182,7 @@ pub(super) fn insert_checkpoint_if_absent(
 ) -> Result<bool, AuditError> {
     if let Some(problem) = crate::checkpoint::version_problem(
         &crate::chain::ChainRef::default_chain(),
+        cp.seq,
         cp.tenant.as_deref(),
     ) {
         return Err(AuditError::ChainNotServed(problem));
@@ -439,6 +440,10 @@ pub struct SqliteAudit {
     pub(super) reader: Option<Mutex<Connection>>,
     /// The file's schema version and what this open did to it.
     schema: SchemaState,
+    /// What the opener asked this store to keep until it is closed
+    /// ([`hold_until_closed`](Self::hold_until_closed)). Declared last: dropped after the
+    /// threads are joined and the connections closed.
+    held: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What the writer thread and the readers share.
@@ -1500,7 +1505,7 @@ impl Inner {
     /// What follows every commit that wrote entries on `chain`, with the gate released: the
     /// unsigned tail (of the default chain), the hand-off to the signer, the WAL
     /// checkpointer's counters and kicks, and the signer's wake when a checkpoint is owed.
-    fn after_commit(
+    pub(super) fn after_commit(
         &self,
         conn: &mut Connection,
         chain: &ChainRef,
@@ -1936,6 +1941,10 @@ impl ChainTx for SqliteTx<'_> {
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
         insert_checkpoint_if_absent(self.conn, cp)
     }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        super::migrations::min_reader_version(self.conn)
+    }
 }
 
 impl CheckpointTx for SqliteTx<'_> {
@@ -1990,15 +1999,41 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::SchemaTooNew`] when a newer attenuo wrote the file. [`AuditError::Storage`]
-    /// when the log predates records with `kind` and `chain_id`, or was written with another
+    /// when its `min_reader_version` is above [`READER_VERSION`](crate::READER_VERSION) (it
+    /// holds records of a format only a newer attenuo reads), when the log predates records
+    /// with `kind` and `chain_id`, or was written with another
     /// entry hash construction than [`ENTRY_HASH_VERSION`](crate::log::ENTRY_HASH_VERSION),
     /// such as one written before RFC 8785 canonical JSON (SR-20): there is no migration for
     /// those, start a new file; or when a migration fails (the file stays at the version
     /// before it). [`AuditError::Database`] when the schema cannot be read or written (a
     /// read-only or foreign database, for example).
-    pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
+    pub fn from_connection(conn: Connection) -> Result<Self, AuditError> {
+        let reader = super::reader_of(&conn);
+        Self::from_connection_reading(conn, reader)
+    }
+
+    /// Tests only (`testing` feature): [`open`](Self::open) as a build whose reader version
+    /// is `reader` would, so that a test can open a file whose `min_reader_version` this
+    /// build refuses ([`TENANCY_READER_VERSION`](crate::TENANCY_READER_VERSION)).
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn open_reading_for_tests(path: impl AsRef<Path>, reader: u32) -> Result<Self, AuditError> {
+        Self::from_connection_reading(
+            open_connection(path.as_ref(), Durability::default())?,
+            reader,
+        )
+    }
+
+    /// [`from_connection`](Self::from_connection) for a build that reads records of the format
+    /// `reader`.
+    fn from_connection_reading(mut conn: Connection, reader: u32) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
         check_entry_hash(&conn, false)?;
+        check_reader_version(&conn, reader)?;
         let relaxed_sync = relaxed_sync_of(&conn)?;
         let file = file_of(&conn);
         // After the migration: the reader only ever sees a current file.
@@ -2056,12 +2091,23 @@ impl SqliteAudit {
             wal: None,
             reader,
             schema,
+            held: None,
         })
     }
 
     /// The file's schema version and whether this open migrated it (for the start-up log).
     pub fn schema(&self) -> SchemaState {
         self.schema
+    }
+
+    /// Keep `held` until this store is closed: it is dropped after the store's drop has
+    /// joined its threads (the writer, the checkpoint signer, the WAL checkpointer) and
+    /// closed its connections, the last close's WAL checkpoint included. For what must outlive
+    /// every write to the file, whoever drops the store last (a server's single-writer fence).
+    #[must_use]
+    pub fn hold_until_closed(mut self, held: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.held = Some(held);
+        self
     }
 
     /// The connection queries run on: the read-only reader when there is one, else the

@@ -7,6 +7,7 @@ import json
 import time
 from typing import Any
 
+import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -85,3 +86,23 @@ def token_response(jwt: str, lease: str = "lease-0", expires_in: int = 900) -> d
         "expires_in": expires_in,
         "lease": lease,
     }
+
+
+def answering(request: httpx.Request, response: httpx.Response) -> httpx.Response:
+    """``response`` under the id of ``request``, when it is a JSON-RPC message written with the
+    placeholder id 1: the mocks build their answers before they know the id the client sends."""
+    try:
+        asked, answer = json.loads(request.content), json.loads(response.content)
+    except (ValueError, httpx.StreamError):
+        return response
+    if not (
+        isinstance(asked, dict)
+        and isinstance(answer, dict)
+        and type(answer.get("id")) is int
+        and answer["id"] == 1
+    ):
+        return response
+    if not isinstance(asked.get("id"), int) or "jsonrpc" not in answer:
+        return response
+    headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+    return httpx.Response(response.status_code, headers=headers, json={**answer, "id": asked["id"]})

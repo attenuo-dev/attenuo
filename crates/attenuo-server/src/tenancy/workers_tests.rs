@@ -1028,20 +1028,21 @@ impl reqwest::dns::Resolve for Table {
     }
 }
 
-/// A listed name that resolves to the server's admin listener loads, but nothing is ever
-/// sent there: each notice and export batch is refused at connect, before a byte is written,
-/// and counted as a failure of the tenant's notifier or sink.
+/// A listed name that resolves to the server's admin listener loads, but no connection is
+/// ever opened to it: each notice and export batch is refused by the client's resolver, and
+/// counted as a failure of the tenant's notifier or sink and as an own listener refused at
+/// `resolve`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request() {
-    // The admin listener: keeps what each connection sent it. (A connection may be made: the
-    // check sees the peer it reached, and drops the connection before a request is written.
-    // Over https:// the whole TLS handshake comes first; never a request.)
+    // The admin listener: counts the connections it accepts, and keeps what each sent it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
     let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-    let keep = Arc::clone(&received);
+    let (count, keep) = (Arc::clone(&accepted), Arc::clone(&received));
     tokio::spawn(async move {
         while let Ok((mut conn, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
             let keep = Arc::clone(&keep);
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
@@ -1100,24 +1101,34 @@ async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request()
         ) >= 2
     })
     .await;
-    for bytes in received.lock().unwrap().iter() {
-        let text = String::from_utf8_lossy(bytes);
-        assert!(
-            !text.contains("POST ") && !text.contains("HTTP/1.1\r\n"),
-            "the admin listener was sent a request: {text:?}"
-        );
-        // Nothing but the start of a TLS handshake, which this listener does not answer.
-        assert!(bytes.is_empty() || bytes.first() == Some(&0x16), "{text:?}");
-    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "the admin listener accepted a connection"
+    );
+    assert!(received.lock().unwrap().is_empty());
+    assert!(
+        sample(
+            &state,
+            "attenuo_egress_own_listener_refused_total{stage=\"resolve\"}"
+        ) >= 4
+    );
+    assert_eq!(
+        sample(
+            &state,
+            "attenuo_egress_own_listener_refused_total{stage=\"connect\"}"
+        ),
+        0
+    );
     assert_eq!(open_notices(&state, "alpha"), 1, "the notice stays open");
 }
 
-/// Over `https://`, a listed name that resolves to an own listener that speaks TLS: the TLS
-/// handshake completes (the tenant's sink trusts the listener's certificate), and still no
-/// request is written on the connection. The check of the peer runs after the handshake and
-/// before any request.
+/// Over `https://`, a listed name that resolves to an own listener that speaks TLS, with a
+/// certificate the tenant's sink trusts: the listener accepts no TCP connection at all, so
+/// no TLS handshake is made, let alone a request. The client's resolver drops the address
+/// before any connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn over_tls_an_own_listener_may_see_a_handshake_but_never_a_request() {
+async fn an_own_listener_sees_no_connection_from_a_tenant_client() {
     let now = time::OffsetDateTime::now_utc();
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1148,15 +1159,21 @@ async fn over_tls_an_own_listener_may_see_a_handshake_but_never_a_request() {
         )
         .unwrap(),
     );
-    // The admin listener, over TLS: counts the handshakes that complete, and keeps what each
-    // connection sent after its handshake.
+    // The admin listener, over TLS: counts the TCP connections it accepts and the handshakes
+    // that complete, and keeps what each connection sent after its handshake.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
     let handshakes = Arc::new(AtomicUsize::new(0));
     let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-    let (h, keep) = (Arc::clone(&handshakes), Arc::clone(&received));
+    let (count, h, keep) = (
+        Arc::clone(&accepted),
+        Arc::clone(&handshakes),
+        Arc::clone(&received),
+    );
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
             let (h, keep) = (Arc::clone(&h), Arc::clone(&keep));
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
             tokio::spawn(async move {
@@ -1210,21 +1227,23 @@ async fn over_tls_an_own_listener_may_see_a_handshake_but_never_a_request() {
         ) >= 2
     })
     .await;
-    assert!(
-        handshakes.load(Ordering::SeqCst) >= 1,
-        "the handshake completes: the listener's certificate is trusted"
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "the admin listener accepted a TCP connection"
     );
-    until("each connection closed", || {
-        received.lock().unwrap().len() >= handshakes.load(Ordering::SeqCst).min(1)
-    })
-    .await;
-    for bytes in received.lock().unwrap().iter() {
-        assert!(
-            bytes.is_empty(),
-            "the admin listener was sent a request over TLS: {:?}",
-            String::from_utf8_lossy(bytes)
-        );
-    }
+    assert_eq!(
+        handshakes.load(Ordering::SeqCst),
+        0,
+        "no TLS handshake was made"
+    );
+    assert!(received.lock().unwrap().is_empty());
+    assert!(
+        sample(
+            &state,
+            "attenuo_egress_own_listener_refused_total{stage=\"resolve\"}"
+        ) >= 2
+    );
 }
 
 /// A tenant's notifier signs with the secret of its own `secret_path` file: a file without
@@ -1497,3 +1516,160 @@ async fn a_disabled_tenants_checkpoint_sink_lane_stops() {
     reload(&state).await;
     assert_eq!(sink.lane_tenants(), ["beta"]);
 }
+
+/// The platform chain's lane of the checkpoint sink is no tenant's: every reconcile of the
+/// tenants keeps it, while a tenant no longer served loses its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_lane_survives_every_tenants_reload() {
+    let mut f = fixture();
+    f.config.audit.sink = Some(
+        toml::from_str(&format!(
+            "kind = \"file\"\npath = \"{}\"\n",
+            f._tmp.path().join("checkpoints.jsonl").display()
+        ))
+        .unwrap(),
+    );
+    let (_app, state) = f.server();
+    let sink = state.checkpoint_sink.as_ref().expect("a sink");
+    for (tenant, seq) in [("alpha", 1), ("platform", 1)] {
+        sink.handle().push(&attenuo_audit::Checkpoint {
+            seq,
+            head_hash: format!("{seq:064x}"),
+            at: "2026-10-23T00:00:00Z".into(),
+            kid: "k1".into(),
+            signature: "sig".into(),
+            tenant: Some(tenant.into()),
+        });
+    }
+    assert_eq!(sink.lane_tenants(), ["alpha", "platform"]);
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["alpha", "platform"]);
+    f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["platform"]);
+    f.edit_tenant("alpha", |t| t.replacen("enabled = false\n", "", 1));
+    reload(&state).await;
+    assert_eq!(sink.lane_tenants(), ["platform"]);
+}
+
+/// A tenant that loses its keys to another tenant's keys reload (it lists among its retired
+/// keys the key the other now signs with) stops its notifiers and export sinks at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_that_loses_its_keys_to_a_keys_reload_stops_its_workers() {
+    use crate::tenancy::keys::{PREVIOUS_DIR, SIGNING_FILE};
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "beta", Some(&hook.url), Some(&hook.url));
+    tenant_export(&f, "beta", &hook.url);
+    let keys = f
+        .config
+        .tenancy
+        .as_ref()
+        .and_then(|t| t.keys_directory.clone())
+        .unwrap();
+    let k = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::create_dir_all(keys.join("beta").join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(
+        keys.join("beta").join(PREVIOUS_DIR).join("k.pem"),
+        k.public_key_pem(),
+    )
+    .unwrap();
+    let (_app, state) = f.server();
+    assert!(state.tenants().workers_of("beta").is_some());
+    // alpha now signs k, its old key retired.
+    let alpha = keys.join("alpha");
+    std::fs::create_dir_all(alpha.join(PREVIOUS_DIR)).unwrap();
+    std::fs::rename(
+        alpha.join(SIGNING_FILE),
+        alpha.join(PREVIOUS_DIR).join("0.pem"),
+    )
+    .unwrap();
+    std::fs::write(alpha.join(SIGNING_FILE), k.private_key_pem()).unwrap();
+    crate::tenancy::key_reload::reload_tenant_keys(
+        &state,
+        "alpha",
+        crate::operators::AdminIdentity::legacy(),
+        crate::tenancy::key_reload::TenantKeysReloadBody::default(),
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .tenants()
+        .tenant_keys("beta")
+        .is_some_and(|e| e.keys().is_err()));
+    assert!(
+        state.tenants().workers_of("beta").is_none(),
+        "a tenant with no keys runs workers"
+    );
+}
+
+/// A tenant held with no keys (here its key cannot be read) has no notifiers and no export
+/// sinks, though its file names them and it is enabled: nothing reads or ships its chain or
+/// its notices. Once a tenants reload, or its own keys reload, gives it keys, they start;
+/// `alpha`, with keys, has them from the start. Both files name the same receiver and sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_held_with_no_keys_runs_no_notifier_or_export_until_it_has_keys() {
+    for by_keys_reload in [false, true] {
+        held_runs_nothing(by_keys_reload).await;
+    }
+}
+
+async fn held_runs_nothing(by_keys_reload: bool) {
+    let hook = Hook::new().await;
+    let f = fixture();
+    for name in ["alpha", "nokey"] {
+        tenant_notify(&f, name, Some(&hook.url), Some(&hook.url));
+        tenant_export(&f, name, &hook.url);
+    }
+    let (_app, state) = f.server();
+    assert!(state.tenants().workers_of("alpha").is_some());
+    assert!(state
+        .tenants()
+        .tenant_keys("nokey")
+        .unwrap()
+        .keys()
+        .is_err());
+    assert!(
+        state.tenants().workers_of("nokey").is_none(),
+        "a tenant with no keys runs workers"
+    );
+    // Its key made readable: the tenants reload reads it, and its workers start.
+    let keys = f
+        .config
+        .tenancy
+        .as_ref()
+        .and_then(|t| t.keys_directory.clone())
+        .unwrap();
+    std::fs::remove_dir_all(keys.join("nokey").join(crate::tenancy::keys::SIGNING_FILE)).unwrap();
+    let key = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    std::fs::write(
+        keys.join("nokey").join(crate::tenancy::keys::SIGNING_FILE),
+        key.private_key_pem(),
+    )
+    .unwrap();
+    if by_keys_reload {
+        crate::tenancy::key_reload::reload_tenant_keys(
+            &state,
+            "nokey",
+            crate::operators::AdminIdentity::legacy(),
+            crate::tenancy::key_reload::TenantKeysReloadBody::default(),
+        )
+        .await
+        .unwrap();
+    } else {
+        super::reload(&state).await;
+    }
+    assert!(state.tenants().tenant_keys("nokey").unwrap().keys().is_ok());
+    let w = state
+        .tenants()
+        .workers_of("nokey")
+        .expect("its workers start");
+    let shown = format!("{w:?}");
+    assert!(
+        shown.contains("approval: true") && shown.contains("export: true"),
+        "{shown}"
+    );
+}
+
+#[path = "readiness_tests.rs"]
+mod readiness_tests;

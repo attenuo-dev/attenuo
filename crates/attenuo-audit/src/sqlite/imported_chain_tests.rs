@@ -1,0 +1,696 @@
+//! An imported tenant chain on SQLite (schema 19): the store writes it as its source held it,
+//! and the file holds it to its form. Each guard of migration 19 refuses what it is there for,
+//! for a writer of the file as much as for the store: a `chain_meta` row changed or replaced,
+//! a row of the imported section that names a tenant, a row of the tenant's own section that
+//! does not, a first row that does not link to the genesis or to the boundary anchor, a version
+//! 1 checkpoint once the tenant has a row of its own, an imported anchor out of its rules.
+
+use attenuo_core::TenantId;
+
+use super::log::SqliteAudit;
+use super::signer_tests::{limits, prune_record};
+use super::tests::{checkpoint_keys, issuer, record, settle, switched_log, SwitchMode};
+use crate::audit_store::{AuditLog, AuditRetention};
+use crate::chain::ChainMeta;
+use crate::chain_engine::ordinary_tail_limit;
+use crate::chains::{AuditChainsIn, ChainImport};
+use crate::error::AuditError;
+use crate::log::AuditSink;
+use crate::pending::ChainOptions;
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+fn exec(log: &SqliteAudit, sql: &str) -> Result<(), String> {
+    log.with_connection(|c| Ok(c.execute_batch(sql)?))
+        .map_err(|e| e.to_string())
+}
+
+fn refused(log: &SqliteAudit, sql: &str, text: &str) {
+    let err = exec(log, sql).expect_err(sql);
+    assert!(err.contains(text), "{sql}: {err}");
+}
+
+fn one(log: &SqliteAudit, sql: &str) -> String {
+    log.with_connection(|c| Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?))
+        .unwrap()
+}
+
+fn zeros() -> String {
+    "0".repeat(64)
+}
+
+/// A single-tenant log signing every two entries, with six entries; pruned through 4 when
+/// `prune` (so it keeps seqs 5 to 7, the prune record at 7); its head signed. What it
+/// retains, as an import.
+fn source(prune: bool) -> (attenuo_token::Issuer, ChainImport) {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    settle(&log);
+    if prune {
+        log.prune_through_expecting(
+            4,
+            Some("aa".into()),
+            &Default::default(),
+            &limits(),
+            &prune_record,
+        )
+        .unwrap();
+        while !log.prune_step(100).unwrap().done {}
+        settle(&log);
+    }
+    log.checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
+    let mut anchors = log.anchors_before(u64::MAX, 100).unwrap();
+    anchors.sort_by_key(|a| a.anchor.through_seq);
+    let import = ChainImport {
+        entries: log.range(1, 100).unwrap(),
+        checkpoints: log.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors,
+    };
+    (issuer, import)
+}
+
+/// A row of tenant `to` at `seq` made from the row of `from` at `from_seq`, linking to `prev`
+/// (an SQL expression), as a writer of the file can add it.
+fn copy_row(from: &str, from_seq: u64, to: &str, seq: u64, prev: &str) -> String {
+    format!(
+        "INSERT INTO tenant_audit SELECT '{to}', {seq}, {prev}, entry_hash, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id \
+         FROM tenant_audit WHERE tenant = '{from}' AND seq = {from_seq}"
+    )
+}
+
+fn meta_row(tenant: &str, version: i64, v2_from: u64, base: u64, genesis: &str) -> String {
+    format!(
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq) \
+         VALUES ('{tenant}', {version}, {v2_from}, '{genesis}', {base})"
+    )
+}
+
+/// The store writes an imported chain as it was stored and reads it back; the file refuses
+/// what would change its form or put a row, a checkpoint or an anchor out of it.
+#[test]
+fn an_imported_chain_is_held_to_its_form_by_the_file() {
+    let (source_issuer, import) = source(true);
+    assert_eq!(
+        import.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![5, 6, 7]
+    );
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 2);
+    let keys = checkpoint_keys(&[&source_issuer, &target]);
+    let a = t("chain-a");
+    let meta = log.chain_import(&a, &import, &keys).unwrap();
+    assert_eq!(meta, ChainMeta::imported(4, 8).unwrap());
+    assert_eq!(
+        one(
+            &log,
+            "SELECT genesis_version || ' ' || base_seq || ' ' || v2_from_seq || ' ' || \
+             genesis_hash FROM chain_meta WHERE tenant = 'chain-a'"
+        ),
+        format!("1 4 8 {}", zeros())
+    );
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+
+    // chain_meta: written once; a replace by the same row is a no-op, by another refused.
+    refused(&log, "UPDATE chain_meta SET base_seq = 0", "never changed");
+    refused(
+        &log,
+        "UPDATE OR REPLACE chain_meta SET v2_from_seq = 9",
+        "never changed",
+    );
+    refused(&log, "DELETE FROM chain_meta", "never deleted");
+    let replace = |base: u64| {
+        meta_row("chain-a", 1, 8, base, &zeros()).replace("INSERT INTO", "INSERT OR REPLACE INTO")
+    };
+    refused(&log, &replace(3), "written once");
+    exec(&log, &replace(4)).unwrap();
+    assert_eq!(log.chain_meta(&a).unwrap(), Some(meta));
+
+    // The tenant's own rows go on at seq 8, naming it; a version 1 checkpoint is refused from
+    // then on, and an imported anchor too.
+    let eight = log.chain_append(&a, record(9), PLAIN).unwrap();
+    assert_eq!(eight.seq, 8);
+    refused(
+        &log,
+        "INSERT INTO tenant_checkpoints SELECT tenant, 5, \
+         (SELECT entry_hash FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 5), at, kid, \
+         signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6",
+        "below v2_from_seq is written before",
+    );
+    refused(
+        &log,
+        "INSERT INTO tenant_audit_anchors SELECT tenant, 6, through_hash, 7, prune_entry_hash, \
+         4, archive_sha256, at, kid, signature, 'done', shipped_at FROM tenant_audit_anchors \
+         WHERE tenant = 'chain-a'",
+        "an imported one",
+    );
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+}
+
+/// Rows of a version 1 chain, written by hand: below `v2_from_seq` they name no tenant, at
+/// or past it they name theirs; the first row links to the genesis, or to the anchor at
+/// `base_seq`, and to nothing else.
+#[test]
+fn the_rows_of_an_imported_chain_keep_its_form() {
+    let (source_issuer, import) = source(true);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 2);
+    let keys = checkpoint_keys(&[&source_issuer, &target]);
+    let a = t("chain-a");
+    log.chain_import(&a, &import, &keys).unwrap();
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+
+    // The form, by the table's checks: a version 1 chain's genesis is the default chain's.
+    refused(
+        &log,
+        &meta_row("chain-x", 1, 3, 0, &"1".repeat(64)),
+        "CHECK",
+    );
+    refused(&log, &meta_row("chain-x", 1, 3, 3, &zeros()), "CHECK");
+    refused(&log, &meta_row("chain-x", 2, 3, 0, &zeros()), "CHECK");
+
+    // An imported section from the genesis: seq 1 links to it; a row naming a tenant is
+    // refused below v2_from_seq, and a row naming none at it.
+    exec(&log, &meta_row("chain-i", 1, 3, 0, &zeros())).unwrap();
+    refused(
+        &log,
+        &copy_row("chain-a", 5, "chain-i", 1, &format!("'{}'", "1".repeat(64))),
+        "does not link",
+    );
+    exec(
+        &log,
+        &copy_row("chain-a", 5, "chain-i", 1, &format!("'{}'", zeros())),
+    )
+    .unwrap();
+    let prev = |seq: u64| {
+        format!("(SELECT entry_hash FROM tenant_audit WHERE tenant = 'chain-i' AND seq = {seq})")
+    };
+    refused(
+        &log,
+        &copy_row("chain-a", 8, "chain-i", 2, &prev(1)),
+        "imported section names a tenant",
+    );
+    exec(&log, &copy_row("chain-a", 6, "chain-i", 2, &prev(1))).unwrap();
+    refused(
+        &log,
+        &copy_row("chain-a", 7, "chain-i", 3, &prev(2)),
+        "names another tenant in its record",
+    );
+    // A checkpoint at seq 0 of the imported section is of the genesis.
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints SELECT 'chain-i', 0, '{}', at, kid, signature \
+             FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6",
+            zeros()
+        ),
+    )
+    .unwrap();
+
+    // An imported section after a prune: its first row links to the anchor at base_seq, so
+    // not before the anchor is there.
+    exec(&log, &meta_row("chain-j", 1, 7, 4, &zeros())).unwrap();
+    let anchor_hash = one(
+        &log,
+        "SELECT through_hash FROM tenant_audit_anchors WHERE tenant = 'chain-a'",
+    );
+    refused(
+        &log,
+        &copy_row("chain-a", 5, "chain-j", 5, &format!("'{anchor_hash}'")),
+        "does not link",
+    );
+    let anchor = |tenant: &str, through: u64, state: &str, previous: &str| {
+        format!(
+            "INSERT INTO tenant_audit_anchors SELECT '{tenant}', {through}, through_hash, \
+             prune_seq, prune_entry_hash, {previous}, archive_sha256, at, kid, signature, \
+             '{state}', shipped_at FROM tenant_audit_anchors WHERE tenant = 'chain-a'"
+        )
+    };
+    // Past base_seq, still deleting, or naming a previous anchor there is none of: refused.
+    refused(
+        &log,
+        &anchor("chain-j", 5, "done", "NULL"),
+        "an imported one",
+    );
+    refused(
+        &log,
+        &anchor("chain-j", 4, "deleting", "NULL"),
+        "an imported anchor is done",
+    );
+    refused(
+        &log,
+        &anchor("chain-j", 4, "done", "2"),
+        "an imported anchor is done",
+    );
+    // On a native chain every anchor is a prune's: an imported one is refused as one.
+    exec(
+        &log,
+        &meta_row("chain-n", 2, 1, 0, &crate::chain::genesis_v2("chain-n")),
+    )
+    .unwrap();
+    refused(
+        &log,
+        &anchor("chain-n", 4, "done", "NULL"),
+        "stored as deleting",
+    );
+    exec(&log, &anchor("chain-j", 4, "done", "NULL")).unwrap();
+    exec(
+        &log,
+        &copy_row("chain-a", 5, "chain-j", 5, &format!("'{anchor_hash}'")),
+    )
+    .unwrap();
+    // Once the chain has a row, no imported anchor is taken.
+    refused(
+        &log,
+        &anchor("chain-j", 3, "done", "NULL"),
+        "an imported one",
+    );
+    // A checkpoint at base_seq of an imported section names the boundary anchor's hash.
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints SELECT 'chain-j', 4, '{}', at, kid, signature \
+             FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6",
+            zeros()
+        ),
+        "another hash",
+    );
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints SELECT 'chain-j', 4, '{anchor_hash}', at, kid, \
+             signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6"
+        ),
+    )
+    .unwrap();
+}
+
+/// The store refuses an import of a tenant that holds a chain, and a source that does not
+/// verify: nothing is written.
+#[test]
+fn an_import_is_refused_whole() {
+    let (source_issuer, import) = source(false);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 2);
+    let a = t("chain-a");
+    let r = log.chain_import(&a, &import, &checkpoint_keys(&[&target]));
+    assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
+    assert_eq!(log.chain_meta(&a).unwrap(), None);
+    assert_eq!(
+        one(&log, "SELECT count(*) || '' FROM tenant_audit"),
+        "0".to_string()
+    );
+    let keys = checkpoint_keys(&[&source_issuer, &target]);
+    let meta = log.chain_import(&a, &import, &keys).unwrap();
+    assert_eq!(meta, ChainMeta::imported(0, 7).unwrap());
+    let r = log.chain_import(&a, &import, &keys);
+    assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
+    assert_eq!(log.chain_range(&a, 1, 100).unwrap(), import.entries);
+}
+
+/// The bound of an append counts from the imported head: the store signs nothing of the
+/// imported section, so the imported head stands for the newest checkpoint, and a tenant's
+/// own records may run as far past it as past a checkpoint, with the signer down, and no
+/// further. Once the signer is back, the first checkpoint of the tenant's own is a version 2
+/// checkpoint that covers the imported section.
+#[test]
+fn the_bound_of_an_append_counts_from_the_imported_head() {
+    // A source of five entries signed every two, and its head, 5.
+    let source_issuer = issuer();
+    let source = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(source_issuer.detached_signer(), 2);
+    for i in 0..5 {
+        source.append(record(i)).unwrap();
+    }
+    settle(&source);
+    source
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
+    let import = ChainImport {
+        entries: source.range(1, 100).unwrap(),
+        checkpoints: source.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    };
+    assert_eq!(import.entries.last().map(|e| e.seq), Some(5));
+    assert_eq!(import.checkpoints.last().map(|c| c.seq), Some(5));
+    let every = 3;
+    let (switch, target, log) = switched_log(every);
+    let keys = checkpoint_keys(&[&source_issuer, &target]);
+    let a = t("chain-a");
+    log.chain_import(&a, &import, &keys).unwrap();
+    switch.set(SwitchMode::Down);
+    // The most entries an ordinary append leaves past the newest checkpoint.
+    let bound = ordinary_tail_limit(every) - 1;
+    let mut written = 0;
+    let refused = loop {
+        assert!(written < 50, "no bound");
+        match log.chain_append(&a, record(100 + i64::try_from(written).unwrap()), PLAIN) {
+            Ok(_) => written += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(written, bound, "the tail counts from the imported head, 5");
+    assert!(matches!(refused, AuditError::Signer(_)), "{refused:?}");
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 5 + bound);
+
+    switch.set(SwitchMode::Good);
+    let next = log.chain_append(&a, record(99), PLAIN).unwrap();
+    assert_eq!(next.seq, 6 + bound);
+    let first = log.chain_checkpoint_covering(&a, 6).unwrap().unwrap();
+    assert_eq!(first.tenant.as_deref(), Some("chain-a"));
+    assert!(first.seq >= 6);
+    log.chain_settle_checkpoints(&a).unwrap();
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+}
+
+/// The table's checks keep `chain_meta` to the two forms: an imported chain has at least one
+/// imported row and an imported head of at most `IMPORTED_HEAD_MAX`, and the platform chain
+/// is never imported. A row the checks refuse cannot be pre-seeded to hold a tenant's seqs.
+#[test]
+fn chain_meta_keeps_an_imported_chain_in_range() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let max = crate::chain::IMPORTED_HEAD_MAX;
+    for (tenant, v2_from, base) in [
+        // The empty imported form.
+        ("chain-e", 1, 0),
+        ("chain-e", 5, 4),
+        // Past the highest imported head, as far as the reach of a seq.
+        ("chain-g", max + 2, 0),
+        ("chain-g", 1 << 62, 0),
+        ("chain-g", i64::MAX.unsigned_abs(), 0),
+        // The platform chain, in the imported form.
+        ("platform", 3, 0),
+    ] {
+        refused(&log, &meta_row(tenant, 1, v2_from, base, &zeros()), "CHECK");
+    }
+    exec(&log, &meta_row("chain-g", 1, max + 1, 0, &zeros())).unwrap();
+    exec(&log, &meta_row("chain-e", 1, 6, 4, &zeros())).unwrap();
+    exec(
+        &log,
+        &meta_row("platform", 2, 1, 0, &crate::chain::genesis_v2("platform")),
+    )
+    .unwrap();
+    assert_eq!(
+        log.chain_meta(&t("chain-g")).unwrap(),
+        Some(ChainMeta::imported(0, max + 1).unwrap())
+    );
+}
+
+/// A history forged into a never-written tenant by a writer of the file, with the triggers in
+/// place: a `chain_meta` row of the imported form and rows that name no tenant, then the
+/// store's first append. The append, and a row added by hand at `v2_from_seq`, are refused
+/// until the imported head has a checkpoint; one added by hand is then what a verify judges,
+/// under the keys the store trusts.
+#[test]
+fn a_forged_imported_section_holds_up_the_tenants_first_row() {
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 2);
+    let keys = checkpoint_keys(&[&target]);
+    let (source_issuer, import) = source(false);
+    // Rows to copy from: an imported chain of another tenant.
+    log.chain_import(
+        &t("chain-a"),
+        &import,
+        &checkpoint_keys(&[&source_issuer, &target]),
+    )
+    .unwrap();
+    let victim = t("victim");
+    exec(&log, &meta_row("victim", 1, 3, 0, &zeros())).unwrap();
+    exec(
+        &log,
+        &copy_row("chain-a", 1, "victim", 1, &format!("'{}'", zeros())),
+    )
+    .unwrap();
+    exec(
+        &log,
+        &copy_row(
+            "chain-a",
+            2,
+            "victim",
+            2,
+            "(SELECT entry_hash FROM tenant_audit WHERE tenant = 'victim' AND seq = 1)",
+        ),
+    )
+    .unwrap();
+    let r = log.chain_append(&victim, record(9), PLAIN);
+    assert!(
+        matches!(&r, Err(e) if e.to_string().contains("needs the checkpoint of its head")),
+        "{r:?}"
+    );
+    assert_eq!(log.chain_head(&victim).unwrap().unwrap().seq, 2);
+    // A checkpoint of the head added by hand, signed by a key the store does not trust: the
+    // store's rows then go on, and the verify reports the forged signature.
+    exec(
+        &log,
+        "INSERT INTO tenant_checkpoints SELECT 'victim', 2, \
+         (SELECT entry_hash FROM tenant_audit WHERE tenant = 'victim' AND seq = 2), at, kid, \
+         signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 2",
+    )
+    .unwrap();
+    log.chain_append(&victim, record(9), PLAIN).unwrap();
+    let report = log.chain_verify_signed(&victim, &keys).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert!(
+        report.bad_checkpoints.iter().any(|b| b.seq == 2),
+        "{report:?}"
+    );
+    // The store signs over the forged section from its first own checkpoint on, but neither
+    // prunes it nor exports it: the checkpoint added by hand does not verify under the keys
+    // it trusts for the chain, so the prune that would delete it, and any export that reaches
+    // below the tenant's own section, are refused. The tenant's own section exports.
+    log.chain_apply_trust(&victim, crate::CheckpointTrust::of_keys(&keys))
+        .unwrap();
+    let cp = log
+        .chain_checkpoint_signed(&victim, time::OffsetDateTime::now_utc())
+        .unwrap();
+    assert_eq!((cp.seq, cp.tenant.as_deref()), (3, Some("victim")));
+    let ra = log.chain_retention(&victim).unwrap();
+    let cannot = "of its imported section is missing or does not verify under the keys trusted";
+    let r = ra.prune_through_expecting(3, None, &Default::default(), &limits(), &prune_record);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(cannot)),
+        "{r:?}"
+    );
+    let mut out = Vec::new();
+    let r = ra.write_export(1, 3, "2026-01-01T00:00:00Z".into(), &mut out);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains(cannot)),
+        "{r:?}"
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        ra.write_export(3, 3, "2026-01-01T00:00:00Z".into(), &mut out)
+            .unwrap(),
+        1
+    );
+    assert_eq!(log.chain_range(&victim, 1, 1).unwrap()[0].seq, 1);
+    // A planted imported anchor that does not verify refuses a prune the same, while it
+    // starts the chain.
+    let planted = t("planted");
+    exec(&log, &meta_row("planted", 1, 4, 2, &zeros())).unwrap();
+    exec(
+        &log,
+        "INSERT INTO tenant_audit_anchors SELECT 'planted', 2, entry_hash, 3, entry_hash, NULL, \
+         NULL, at, 'k', 's', 'done', NULL FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 2",
+    )
+    .unwrap();
+    log.chain_apply_trust(&planted, crate::CheckpointTrust::of_keys(&keys))
+        .unwrap();
+    let r = log
+        .chain_retention(&planted)
+        .unwrap()
+        .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record);
+    assert!(
+        matches!(&r, Err(AuditError::ChainNotServed(m)) if m.contains("at seq 2 of its imported")),
+        "{r:?}"
+    );
+}
+
+/// A source's key vouches for the imported section only: a version 2 checkpoint of the
+/// tenant's own section that it signed, added by hand with a good signature, is reported by a
+/// verify under what the chain trusts, and counts only under keys that trust the source's key
+/// for every row.
+#[test]
+fn a_source_key_vouches_for_the_imported_section_only() {
+    let (source_issuer, import) = source(false);
+    let target = issuer();
+    // A wide interval: the store's signer signs seq 8 only when asked, so the row added by
+    // hand is the one stored there.
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source_issuer]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, trust.clone()).unwrap();
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 7);
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let eight = log.chain_append(&a, record(10), PLAIN).unwrap();
+    let chain =
+        crate::chain::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let forged = crate::checkpoint::Checkpoint::sign_in(
+        &source_issuer.detached_signer(),
+        &chain,
+        8,
+        &eight.entry_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    assert_eq!(forged.tenant.as_deref(), Some("chain-a"));
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('chain-a', 8, '{}', '{}', '{}', '{}')",
+            forged.head_hash, forged.at, forged.kid, forged.signature
+        ),
+    )
+    .unwrap();
+    let stored: String = one(
+        &log,
+        "SELECT kid FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 8",
+    );
+    assert_eq!(
+        stored, forged.kid,
+        "the row added by hand is the one stored at seq 8"
+    );
+    let report = log
+        .chain_verify_signed(&a, &log.chain_trust(&a).uncapped_keys())
+        .unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(
+        report
+            .bad_checkpoints
+            .iter()
+            .map(|b| (b.seq, b.reason.contains("for the imported section only")))
+            .collect::<Vec<_>>(),
+        vec![(8, true)],
+        "{report:?}"
+    );
+    // Under keys that trust the source's key for every row, the same row counts.
+    assert!(
+        log.chain_verify_signed(&a, &checkpoint_keys(&[&source_issuer, &target]))
+            .unwrap()
+            .ok
+    );
+}
+
+/// A checkpoint at a seq that has one: ignored when it names the same hash, refused when it
+/// names another, whichever trigger SQLite fires first. A version 1 checkpoint of the imported
+/// section sent again after the tenant's own rows is the same row: ignored, not refused.
+#[test]
+fn a_repeated_checkpoint_is_ignored_only_when_it_is_the_same() {
+    let (source_issuer, import) = source(true);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 2);
+    let keys = checkpoint_keys(&[&source_issuer, &target]);
+    let a = t("chain-a");
+    log.chain_import(&a, &import, &keys).unwrap();
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+    let again = |hash: &str| {
+        format!(
+            "INSERT INTO tenant_checkpoints SELECT tenant, seq, {hash}, at, kid, signature \
+             FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6"
+        )
+    };
+    let check = || {
+        exec(&log, &again("head_hash")).unwrap();
+        exec(
+            &log,
+            &again("head_hash").replace("INSERT INTO", "INSERT OR IGNORE INTO"),
+        )
+        .unwrap();
+        refused(
+            &log,
+            &again(&format!("'{}'", "1".repeat(64))),
+            "another hash",
+        );
+        refused(
+            &log,
+            &again(&format!("'{}'", "1".repeat(64)))
+                .replace("INSERT INTO", "INSERT OR IGNORE INTO"),
+            "another hash",
+        );
+    };
+    check();
+    // Each trigger made again as it is stored, the other way round: the outcome is the same.
+    for name in ["tenant_checkpoints_once", "tenant_checkpoints_insert"] {
+        let sql = one(
+            &log,
+            &format!("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = '{name}'"),
+        );
+        exec(&log, &format!("DROP TRIGGER {name}; {sql};")).unwrap();
+        check();
+    }
+    assert_eq!(
+        one(
+            &log,
+            "SELECT count(*) || '' FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 6"
+        ),
+        "1"
+    );
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+}
+
+/// An anchor needs its tenant's `chain_meta` row; a checkpoint at seq 0 is of the genesis of
+/// a chain with no row yet, and of nothing once it has one.
+#[test]
+fn an_anchor_needs_its_chain_and_seq_zero_is_the_genesis() {
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 2);
+    let n = t("chain-n");
+    log.chain_append(&n, record(1), PLAIN).unwrap();
+    log.chain_checkpoint_signed(&n, time::OffsetDateTime::now_utc())
+        .unwrap();
+    refused(
+        &log,
+        "INSERT INTO tenant_audit_anchors SELECT 'chain-none', 1, entry_hash, 2, entry_hash, \
+         NULL, NULL, at, 'k', 's', 'deleting', NULL FROM tenant_audit WHERE tenant = 'chain-n'",
+        "needs its chain_meta row",
+    );
+    let genesis = crate::chain::genesis_v2("chain-m");
+    exec(&log, &meta_row("chain-m", 2, 1, 0, &genesis)).unwrap();
+    let at_zero = |tenant: &str, hash: &str| {
+        format!(
+            "INSERT INTO tenant_checkpoints SELECT '{tenant}', 0, '{hash}', at, kid, signature \
+             FROM tenant_checkpoints WHERE tenant = 'chain-n' LIMIT 1"
+        )
+    };
+    refused(&log, &at_zero("chain-m", &zeros()), "another hash");
+    exec(&log, &at_zero("chain-m", &genesis)).unwrap();
+    // chain-n has a row: seq 0 names nothing there.
+    refused(
+        &log,
+        &at_zero("chain-n", &crate::chain::genesis_v2("chain-n")),
+        "another hash",
+    );
+}

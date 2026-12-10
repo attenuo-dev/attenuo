@@ -5489,6 +5489,56 @@ async fn a_reference_url_that_ignores_the_tenant_is_no_reference_for_a_tenant_ch
     assert!(!err.contains("audit_rollback_detected"), "{err}");
 }
 
+/// A tenant chain whose checkpoint in the sink cannot be judged under its keys is still
+/// checked within the database: a recorded delivery of its checkpoints above its head is a
+/// rollback, whatever the sink holds at its place, as for a chain with no key. Here the
+/// receiver answers the default chain's checkpoint at acme's place (no reference for acme),
+/// and the database lost acme's newest entries after they were shipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_the_sink_cannot_judge_is_still_checked_within_the_database() {
+    let Some(mut db) =
+        Db::new("a_chain_the_sink_cannot_judge_is_still_checked_within_the_database").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    db.tenant_key("acme");
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    assert_eq!(three_entries_in(&a, &["acme"]).await, vec![3]);
+    let shipped = || {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter(|v| v["checkpoint"]["tenant"].as_str() == Some("acme"))
+            .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        eventually(|| shipped() == 3).await,
+        "acme's checkpoint was not shipped: {:?}",
+        hook.accepted()
+    );
+    drop(a);
+    db.admin
+        .execute_batch(
+            "SET session_replication_role = replica; \
+             DELETE FROM tenant_checkpoints WHERE tenant = 'acme' AND seq > 1; \
+             DELETE FROM tenant_audit WHERE tenant = 'acme' AND seq > 1; \
+             UPDATE tenant_audit_heads SET seq = 1, entry_hash = (SELECT entry_hash FROM \
+             tenant_audit WHERE tenant = 'acme' AND seq = 1) WHERE tenant = 'acme'; \
+             SET session_replication_role = origin",
+        )
+        .unwrap();
+    hook.ignore_tenant();
+    let err = db.try_node("d").await.err().expect("d must not start");
+    assert!(err.contains("audit_rollback_detected"), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+}
+
 /// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread
 /// steps down. Here the lease thread is stalled, so the fence still admits the term; the
 /// node serves nothing all the same and answers `503 audit_rollback_detected`.
@@ -6610,7 +6660,8 @@ fn keys_of(db: &Db, file: &str) -> attenuo_audit::CheckpointKeys {
 /// The full check judges the registered tenants too, not only the chains the database lists
 /// (plan PR 5, part 5c): a database restored from before a tenant's chain was born holds no
 /// row of it. A checkpoint of that chain in the sink that verifies is a rollback; a sink that
-/// holds nothing for it passes; a checkpoint that does not verify for it is no reference.
+/// holds nothing for it passes; a checkpoint that does not verify for it is no reference, and
+/// the run fails, required or not, unless the check holds the tenant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
     use attenuo_audit::{ChainRef, Checkpoint, RollbackVerdict, ShippedCheckpoint};
@@ -6697,77 +6748,160 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         check(vec![("acme", signed_for("acme", 3))], vec![], true).await,
         Ok(None)
     );
-    // A checkpoint in acme's place that is beta's does not verify for acme: no reference.
-    let out = check(
-        vec![("acme", signed_for("beta", 3))],
-        vec![acme.clone()],
-        true,
-    )
-    .await;
-    assert!(
-        matches!(out, Err(RollbackVerdict::Unavailable(_))),
-        "{out:?}"
-    );
-    assert_eq!(
-        check(
+    // A checkpoint in acme's place that is beta's does not verify for acme: whether acme's
+    // chain was lost cannot be told, with a reference required or not.
+    for required in [true, false] {
+        let out = check(
             vec![("acme", signed_for("beta", 3))],
             vec![acme.clone()],
-            false
+            required,
         )
-        .await,
-        Ok(None)
-    );
+        .await;
+        assert!(
+            matches!(out, Err(RollbackVerdict::Unavailable(_))),
+            "required {required}: {out:?}"
+        );
+    }
+    // A check that holds (a start with tenancy on) holds acme instead, for the start to take
+    // its keys away, and the run passes.
+    for required in [true, false] {
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("acme".to_owned()), signed_for("beta", 3))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![acme.clone()];
+        let (out, held) = tokio::task::spawn_blocking(move || {
+            let check = FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                SharedFacts::default(),
+                registered,
+            )
+            .holding(true);
+            (check.run(When::Start), check.take_held())
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, Ok(None), "required {required}");
+        assert_eq!(
+            held.keys().cloned().collect::<Vec<_>>(),
+            vec![acme.clone()],
+            "required {required}"
+        );
+    }
+    // At a reconnect the run starts the hold and still fails, every run, until the hold has
+    // taken acme's keys: a hold that does nothing leaves the check owed and the node renewing
+    // nothing (the lease's gate turns the failure into no renewal).
+    for required in [true, false] {
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("acme".to_owned()), signed_for("beta", 3))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![acme.clone()];
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let outs = tokio::task::spawn_blocking(move || {
+            let check = FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                SharedFacts::default(),
+                registered,
+            )
+            .holding(true);
+            check.hold_at_reconnect(Box::new(move |held| {
+                assert_eq!(
+                    held.keys().map(TenantId::as_str).collect::<Vec<_>>(),
+                    ["acme"]
+                );
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+            [check.run(When::Reconnect), check.run(When::Reconnect)]
+        })
+        .await
+        .unwrap();
+        for out in outs {
+            let Err(RollbackVerdict::Unavailable(why)) = &out else {
+                panic!("required {required}: {out:?}");
+            };
+            assert!(why.contains("tenant `acme`"), "{why}");
+            assert!(why.contains("held with no keys"), "{why}");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
     // A checkpoint of acme's chain signed by the platform's key, which the node trusts for
     // the default chain, is no reference for acme either (plan PR 7).
-    let out = check(
-        vec![("acme", signed_with("k1.pem", "acme", 3))],
-        vec![acme.clone()],
-        true,
-    )
-    .await;
-    assert!(
-        matches!(out, Err(RollbackVerdict::Unavailable(_))),
-        "{out:?}"
-    );
-    assert_eq!(
-        check(
+    for required in [true, false] {
+        let out = check(
             vec![("acme", signed_with("k1.pem", "acme", 3))],
-            vec![acme],
-            false
+            vec![acme.clone()],
+            required,
         )
-        .await,
-        Ok(None)
-    );
+        .await;
+        assert!(
+            matches!(out, Err(RollbackVerdict::Unavailable(_))),
+            "required {required}: {out:?}"
+        );
+    }
     // Beta is registered with no key (its key could not be read: its chain trusts nothing),
-    // and the sink holds a checkpoint of its chain: there is no key to judge it by. With a
-    // reference required the check cannot pass.
+    // and the sink holds a checkpoint of its chain: there is no key to judge it by, so it is
+    // not judged here, with a reference required or not. Beta has no keys and fails closed,
+    // and its chain is judged under its keys before they go in force; an object a writer to
+    // the sink planted at a keyless tenant's place does not refuse the whole node. Logged and
+    // counted.
     let beta = TenantId::parse("beta").unwrap();
-    let out = check(
-        vec![("beta", signed_for("beta", 2))],
-        vec![beta.clone()],
-        true,
-    )
-    .await;
-    let Err(RollbackVerdict::Unavailable(why)) = out else {
-        panic!("{out:?}");
-    };
-    assert!(why.contains("no key of the chain"), "{why}");
-    // With none required, an object a writer to the sink planted at a keyless tenant's place
-    // does not refuse the whole node: it passes, logged and counted.
+    for required in [true, false] {
+        let counters = Arc::new(attenuo_server::cluster::ClusterCounters::default());
+        let facts = SharedFacts::counted(Arc::clone(&counters));
+        let checked = Arc::clone(&audit);
+        let sink = MapReference(
+            [(Some("beta".to_owned()), signed_for("beta", 2))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = keys.clone();
+        let registered = vec![beta.clone()];
+        let out = tokio::task::spawn_blocking(move || {
+            FullCheck::new(
+                checked,
+                Some(Box::new(sink)),
+                keys,
+                required,
+                facts,
+                registered,
+            )
+            .run(When::Start)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, Ok(None), "required {required}");
+        assert_eq!(
+            counters
+                .rollback_unjudged
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "required {required}"
+        );
+    }
+    // With the sink holding nothing for beta, nothing is counted.
     let counters = Arc::new(attenuo_server::cluster::ClusterCounters::default());
     let facts = SharedFacts::counted(Arc::clone(&counters));
     let checked = Arc::clone(&audit);
-    let sink = MapReference(
-        [(Some("beta".to_owned()), signed_for("beta", 2))]
-            .into_iter()
-            .collect(),
-    );
     let out = tokio::task::spawn_blocking(move || {
         FullCheck::new(
             checked,
-            Some(Box::new(sink)),
+            Some(Box::new(MapReference(Default::default()))),
             keys,
-            false,
+            true,
             facts,
             vec![beta],
         )
@@ -6780,6 +6914,6 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
         counters
             .rollback_unjudged
             .load(std::sync::atomic::Ordering::Relaxed),
-        1
+        0
     );
 }

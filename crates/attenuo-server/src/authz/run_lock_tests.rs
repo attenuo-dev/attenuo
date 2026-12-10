@@ -30,7 +30,11 @@ pub(super) struct Rendezvous {
     pub(super) inner: MemoryLeaseStore,
     readers: Mutex<usize>,
     window_readers: Mutex<usize>,
+    /// Signalled when a budget read arrives; waited on with `readers` only.
     arrived: Condvar,
+    /// Signalled when a window read arrives; waited on with `window_readers` only. A
+    /// condition variable is used with one mutex: macOS panics on a second.
+    window_arrived: Condvar,
     /// Budget reads see empty counters, as if another process had not charged yet; only
     /// the store's charge transaction sees what was spent.
     stale: std::sync::atomic::AtomicBool,
@@ -57,6 +61,7 @@ impl Rendezvous {
             readers: Mutex::new(0),
             window_readers: Mutex::new(0),
             arrived: Condvar::new(),
+            window_arrived: Condvar::new(),
             stale: false.into(),
             no_windows: false.into(),
             no_declined: false.into(),
@@ -320,9 +325,9 @@ impl RunLimits for Rendezvous {
         // their windows before either charges unless the user lock serialises them.
         let mut readers = self.window_readers.lock().unwrap();
         *readers += 1;
-        self.arrived.notify_all();
+        self.window_arrived.notify_all();
         let (readers, _) = self
-            .arrived
+            .window_arrived
             .wait_timeout_while(readers, std::time::Duration::from_millis(300), |r| *r < 2)
             .unwrap();
         drop(readers);
@@ -405,6 +410,7 @@ fn runs_with_audit(
         readers: Mutex::new(0),
         window_readers: Mutex::new(0),
         arrived: Condvar::new(),
+        window_arrived: Condvar::new(),
         stale: stale.into(),
         no_windows: no_windows.into(),
         no_declined: false.into(),
@@ -757,6 +763,7 @@ fn declining_run_with_policy(
         readers: Mutex::new(0),
         window_readers: Mutex::new(0),
         arrived: Condvar::new(),
+        window_arrived: Condvar::new(),
         stale: false.into(),
         no_windows: false.into(),
         no_declined: false.into(),

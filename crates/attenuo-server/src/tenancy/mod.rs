@@ -24,8 +24,9 @@
 //! and gateway route are a proxy router of its own, built with its state (`proxy`).
 //!
 //! **Not reachable from a real config.** `[tenancy] enabled = true` is refused at start until
-//! PR 13 ([`crate::config::TenancySection::refuse_at_start`]); the tests build a server with
-//! tenancy through a test-only constructor.
+//! PR 13 accepts it ([`crate::config::TenancySection::refuse_at_start`]); the tests build a
+//! server with tenancy through a test-only constructor, or run the real start with only that
+//! refusal skipped (`AppState::from_config_accepting_tenancy_for_tests`).
 
 pub(crate) mod access;
 pub(crate) mod admin;
@@ -35,9 +36,12 @@ pub(crate) mod files;
 pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
+pub(crate) mod log_limit;
 pub mod paths;
+pub(crate) mod platform;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
+pub(crate) mod readiness;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -60,6 +64,10 @@ pub struct Tenancy {
     egress: egress::Egress,
     keys: keys::KeySource,
     caps: TenantCaps,
+    /// The caps of each tenant `[tenancy.overrides]` names, in place of `caps`.
+    overrides: BTreeMap<String, TenantCaps>,
+    /// What all tenants may hold together of each shared pool.
+    totals: crate::config::TenantTotals,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
@@ -100,7 +108,32 @@ pub struct Tenancy {
     /// a test can reload the tenants in between.
     #[cfg(test)]
     pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
+    /// The tenants whose chain head a readiness read is reading now, each with its read
+    /// ([`readiness::read_head`]): at most one read per tenant runs at a time, and a caller
+    /// meanwhile waits for it.
+    pub(crate) head_reads:
+        std::sync::Mutex<std::collections::BTreeMap<String, readiness::InFlightRead>>,
+    /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
+    /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
+    #[cfg(test)]
+    pub(crate) before_head_read: std::sync::Mutex<Option<HeadHook>>,
+    /// Tests: the bound of a readiness read of a chain head in place of
+    /// [`readiness::HEAD_READ_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) head_read_timeout: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: how many chain heads `GET /admin/tenants` reads at once, in place of
+    /// [`readiness::HEAD_READS_AT_ONCE`].
+    #[cfg(test)]
+    pub(crate) head_reads_at_once: std::sync::Mutex<Option<usize>>,
+    /// Tests: how long `GET /admin/tenants` waits for the chain heads, in place of
+    /// [`readiness::LIST_READS_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
 }
+
+/// Tests: a hook of [`Tenancy::before_head_read`].
+#[cfg(test)]
+pub(crate) type HeadHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Tests: a hook of [`Tenancy::before_keyring_lock`].
 #[cfg(test)]
@@ -130,12 +163,17 @@ impl Tenancy {
         let directory = section.check_enabled(config)?;
         let allow = egress::EgressAllow::parse(&section.egress_allow)
             .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?
-            .with_own_listeners(egress::OwnListeners::of(config));
+            .with_own_listeners(
+                egress::OwnListeners::of(config)
+                    .map_err(|e| anyhow::anyhow!("[tenancy] own_addresses: {e}"))?,
+            );
         Ok(Some(Self {
             directory,
             egress: egress::Egress::new(allow),
             keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
+            overrides: section.override_caps(config)?,
+            totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -154,6 +192,15 @@ impl Tenancy {
             fail_access_grant: Default::default(),
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
+            head_reads: std::sync::Mutex::default(),
+            #[cfg(test)]
+            before_head_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_read_timeout: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            head_reads_at_once: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            list_reads_deadline: std::sync::Mutex::new(None),
         }))
     }
 
@@ -192,6 +239,13 @@ impl Tenancy {
         &self.caps
     }
 
+    /// Tests: what all tenants other than the default may hold together of each shared pool,
+    /// as the fit check counts it.
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> &crate::config::TenantTotals {
+        &self.totals
+    }
+
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
     /// `old_keys` ([`keys::next_keyring`]): a tenant with an entry keeps it, an enabled tenant
     /// with none gets its first keys from `read` ([`Tenancy::read_first_loads`]), and a
@@ -210,8 +264,8 @@ impl Tenancy {
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no
     /// entry for, made when missing ([`keys::first_loads`]). Blocking; for the start, where
     /// nothing else waits. A reload reads them with deadlines
-    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `AppState::install_tenancy`,
-    /// which a real start reaches once plan PR 13 accepts `[tenancy] enabled = true`.
+    /// ([`crate::tenancy::key_reload::read_keys`]). Called by `TenancyAtStart::prepare`, which
+    /// a start with tenancy on runs before the stores open.
     pub(crate) fn read_first_loads(
         &self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -221,7 +275,13 @@ impl Tenancy {
         keys::first_loads(old_keys, next)
             .into_iter()
             .map(|spec| {
-                let read = keys::read_key(&self.keys, &self.platform, &spec, metrics, true);
+                let read = keys::read_key(
+                    &self.keys,
+                    &self.platform,
+                    &spec,
+                    metrics,
+                    keys::Missing::Make,
+                );
                 (spec.id.as_str().to_owned(), read)
             })
             .collect()
@@ -252,19 +312,26 @@ impl Tenancy {
         Ok(out)
     }
 
-    /// Load the tenant `id` from its directory, as a tenants reload loads it, its policies
-    /// checked with `guard`. Blocking.
+    /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
+    /// the `tenant.toml` whose SHA-256 is `tenant_file_sha256`, with no egress reason in the
+    /// answer. Blocking.
     ///
     /// # Errors
     ///
-    /// Why the tenant is refused ([`spec::load`]).
-    pub(crate) fn load_one(
+    /// As [`spec::load_for_tenant_route`].
+    pub(crate) fn load_for_tenant_route(
         &self,
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-    ) -> Result<TenantSpec, String> {
-        spec::load(&self.directory, id, &self.load_context(now, guard))
+        tenant_file_sha256: &str,
+    ) -> Result<TenantSpec, spec::RouteLoadError> {
+        spec::load_for_tenant_route(
+            &self.directory,
+            id,
+            &self.load_context(now, guard),
+            tenant_file_sha256,
+        )
     }
 
     /// What a tenant is loaded with: the platform's config, egress rule and caps, `now`, and
@@ -278,6 +345,7 @@ impl Tenancy {
             platform: &self.platform,
             egress: self.egress.allow(),
             caps: self.caps,
+            overrides: &self.overrides,
             now,
             guard,
         }
@@ -417,6 +485,61 @@ impl Changes {
     }
 }
 
+/// Hold the tenants of `held`, whose chain the full rollback check could not judge under
+/// their keys at a reconnect (the reason of each): each that has keys loses them
+/// ([`keys::KeyLoadError::Unjudged`]), whatever the term (`Leadership::hold_memory`), and its
+/// workers stop; each, with keys or not, loses its chain's signer and trust. Its chain is judged under the keys read
+/// before they go in force again: a tenants reload, its keys reload, a takeover's re-read.
+#[cfg(feature = "postgres")]
+pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<TenantId, String>) {
+    let taken: Vec<String> = {
+        let _keyring = state.tenants().lock_keyring();
+        let mut next = (*state.tenants().keyring()).clone();
+        let mut taken = Vec::new();
+        for (tenant, why) in &held {
+            let name = tenant.as_str();
+            if let Some(k) = next.get(name).filter(|k| k.keys().is_ok()) {
+                let refused = k.replaced(
+                    k.issuer_url().to_owned(),
+                    Err(keys::KeyLoadError::Unjudged(format!(
+                        "its audit chain could not be judged against the rollback reference \
+                         under its keys when the node's database connection was opened again: \
+                         {why}; it has no keys until a reload judges it"
+                    ))),
+                );
+                next.insert(name.to_owned(), Arc::new(refused));
+                taken.push(name.to_owned());
+            }
+        }
+        if !taken.is_empty() {
+            state.leadership.hold_memory(|c| {
+                state.tenants().replace_keyring(c, Arc::new(next));
+            });
+        }
+        // Every held tenant's chain, with keys taken just now or none before: a chain that
+        // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
+        // the check's next run finds it with no keys.
+        for tenant in held.keys() {
+            crate::state::install_chain_key(state, tenant.as_str(), None);
+        }
+        taken
+    };
+    for (tenant, why) in held
+        .iter()
+        .filter(|(t, _)| taken.iter().any(|n| n == t.as_str()))
+    {
+        tracing::error!(
+            tenant = %tenant,
+            reason = %why,
+            "the full rollback check could not judge a tenant's chain under its keys when the \
+             database connection was opened again: the tenant is held with no keys"
+        );
+    }
+    if !taken.is_empty() {
+        forget_unserved(state);
+    }
+}
+
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
@@ -498,6 +621,18 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
     )
 }
 
+/// Every tenant of `tenants` that was loaded (enabled or not): the tenants the full rollback
+/// check judges besides the chains the database lists.
+#[cfg(feature = "postgres")]
+pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
+    tenants
+        .entries
+        .iter()
+        .filter(|(_, e)| e.spec.is_some())
+        .filter_map(|(n, _)| attenuo_core::TenantId::parse(n).ok())
+        .collect()
+}
+
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.
 pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
     tenants.entries.get(name).is_some_and(TenantEntry::enabled)
@@ -556,6 +691,81 @@ pub(crate) fn tenant_operators_in(
     }
     taken.sort();
     taken
+}
+
+/// Part of the reason a tenants reload gives a directory it refuses because it does not fit
+/// ([`refuse_unfit_dirs`]): such a directory is checked again at each reload.
+pub(crate) const DOES_NOT_FIT: &str = "the tenant directory does not fit in the tenants' shares";
+
+/// Whether `e` is a directory a tenants reload refused because it did not fit: never loaded,
+/// and refused for that.
+fn refused_for_fit(e: &TenantEntry) -> bool {
+    e.spec.is_none()
+        && e.last_error
+            .as_deref()
+            .is_some_and(|r| r.contains(DOES_NOT_FIT))
+}
+
+impl Tenancy {
+    /// The caps the platform gives the tenant `name`, whatever its own files say: its
+    /// `[tenancy.overrides.<name>]` when it has one, else `[tenancy]`'s.
+    pub(crate) fn platform_caps_of(&self, name: &str) -> &TenantCaps {
+        self.overrides.get(name).unwrap_or(&self.caps)
+    }
+
+    /// Whether the default shares fit for the tenant directories `names`
+    /// ([`crate::config::default_shares_fit`]), each counted at the platform's value: its
+    /// override, or one place for a default share. Every directory counts, enabled or not,
+    /// loaded or refused, so nothing in a tenant's own files (`enabled`, `[limits]`) changes
+    /// the answer: only the platform's directories, overrides and totals do.
+    ///
+    /// # Errors
+    ///
+    /// The first pool that does not fit.
+    pub(crate) fn dirs_fit<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), crate::config::Unfit> {
+        let caps: Vec<TenantCaps> = names
+            .into_iter()
+            .map(|n| *self.platform_caps_of(n))
+            .collect();
+        crate::config::default_shares_fit(&self.totals, &caps)
+    }
+}
+
+/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, or
+/// refused by an earlier reload because it did not fit) and does not fit
+/// ([`Tenancy::dirs_fit`]), before [`merge`]. The directories counted before stay counted,
+/// whatever their tenants' files now say; the new ones are taken in name order, each refused
+/// (and so not served) if it does not fit beside those counted. A directory gone from the
+/// disk is no longer counted. Nothing else changes: no tenant served is refused here.
+pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenancy) {
+    let counted_before = |name: &str| old.entries.get(name).is_some_and(|e| !refused_for_fit(e));
+    let mut counted: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| counted_before(n))
+        .cloned()
+        .collect();
+    let new: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| !counted_before(n))
+        .cloned()
+        .collect();
+    for name in new {
+        counted.push(name.clone());
+        if let Err(why) = tenancy.dirs_fit(counted.iter().map(String::as_str)) {
+            counted.pop();
+            if let Some(slot) = scan.tenants.get_mut(&name) {
+                *slot = Err(format!(
+                    "tenant `{name}`: {DOES_NOT_FIT}: {why}; give a tenant a smaller \
+                     override, or remove a tenant directory"
+                ));
+            }
+        }
+    }
 }
 
 /// The lock that keeps an operators reload and a tenants reload apart, so that each checks
@@ -651,6 +861,10 @@ mod registry_tests;
 
 #[cfg(test)]
 mod admin_scope_tests;
+
+// Runs in a process of its own: it sets the proxy variables (see the file).
+#[cfg(test)]
+mod egress_proxy_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]

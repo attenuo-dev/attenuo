@@ -326,11 +326,70 @@ fn the_single_writer_latch_closes_on_a_tenant_chain_moved_by_another_writer() {
         Err(AuditError::SingleWriterLatched { .. })
     ));
     drop(again);
-    // This version shows a latch on a tenant's chain but does not acknowledge it.
     let shown = super::single_writer_latch(&path, super::SingleWriterAck::Show).unwrap();
     assert_eq!(shown.marker.unwrap().chain.as_deref(), Some("acme"));
-    let r = super::single_writer_latch(&path, super::SingleWriterAck::Head(3));
-    assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
+    assert_eq!(shown.head.map(|h| h.0), Some(3), "the head of acme's chain");
+}
+
+/// A latch found on a tenant's chain is acknowledged with that chain's head seq, not the
+/// default chain's: the next store writes the record of the acknowledgement into that chain,
+/// naming it, and every chain is written again. The default chain gets no record.
+#[test]
+fn a_latch_on_a_tenant_chain_is_acknowledged_in_that_chain() {
+    use super::{Acknowledged, SingleWriterAck};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let a = t("acme");
+    let b = t("beta");
+    {
+        let ours = SqliteAudit::open(&path)
+            .unwrap()
+            .with_single_writer()
+            .unwrap();
+        ours.append(record(0)).unwrap();
+        ours.chain_append(&a, record(1), PLAIN).unwrap();
+        ours.chain_append(&b, record(2), PLAIN).unwrap();
+        let theirs = SqliteAudit::open(&path).unwrap();
+        theirs.chain_append(&a, record(3), PLAIN).unwrap();
+        assert!(ours.chain_append(&a, record(4), PLAIN).is_err());
+    }
+    // Same name and seq in another chain: the default chain's head (1) and beta's (1) are
+    // not acme's (2).
+    for wrong in [1, 3] {
+        let r = super::single_writer_latch(&path, SingleWriterAck::Head(wrong)).unwrap();
+        assert_eq!(r.outcome, Acknowledged::WrongHead, "head {wrong}");
+    }
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(2)).unwrap();
+    assert_eq!(r.outcome, Acknowledged::Acknowledged);
+    assert_eq!((r.rows_after_expected, r.expected_row_intact), (1, true));
+    assert_eq!(r.pending_acknowledgements, 1);
+    let again = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    let entries = again.chain_range(&a, 1, 10).unwrap();
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    let ack = &entries[2].record;
+    assert_eq!(ack.tool, super::ACKNOWLEDGE_TOOL);
+    assert_eq!(ack.tenant.as_deref(), Some("acme"));
+    let info = ack.single_writer.as_ref().unwrap();
+    assert_eq!(info.chain.as_deref(), Some("acme"));
+    assert_eq!(
+        (info.expected_seq, info.found_seq, info.head_seq),
+        (Some(1), Some(2), 2)
+    );
+    assert_eq!(info.head_hash, entries[1].entry_hash);
+    // Nothing in the default chain or in beta's.
+    assert_eq!(again.head().unwrap().map(|e| e.seq), Some(1));
+    assert_eq!(again.chain_head(&b).unwrap().map(|e| e.seq), Some(1));
+    // Every chain is written again, and acme's verifies.
+    assert_eq!(again.chain_append(&a, record(5), PLAIN).unwrap().seq, 4);
+    again.chain_append(&b, record(6), PLAIN).unwrap();
+    again.append(record(7)).unwrap();
+    assert!(again.chain_verify(&a).unwrap().ok, "acme's chain verifies");
+    drop(again);
+    let r = super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+    assert_eq!((r.marker, r.pending_acknowledgements), (None, 0));
 }
 
 /// A store reopened with the latch on remembers each tenant's head as the file holds it, so a

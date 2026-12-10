@@ -350,6 +350,8 @@ fn world() -> &'static World {
                     resource_binding: Default::default(),
                     // The proxy's own clients, as the default tenant's proxy has.
                     upstream_client: None,
+                    // Only `max_sessions` bounds the sessions, as on a server without tenants.
+                    session_pool: None,
                 };
                 attenuo_proxy::router(config, auth.clone())
             })

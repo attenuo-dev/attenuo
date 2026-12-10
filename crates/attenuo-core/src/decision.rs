@@ -252,6 +252,107 @@ pub struct DecisionRecord {
     /// a record whose `tenant` is not the chain's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// For the two records that turn tenancy on for a store (ADR-0039 section 7): which step
+    /// the record is and what it binds the platform chain and the default chain to. A member
+    /// of record format 2 ([`RECORD_FORMAT_TENANCY`]): a store appends a record that carries
+    /// it only when its readers must read format 2. Absent on every other record, which keeps
+    /// their bytes and hashes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenancy: Option<TenancyInfo>,
+    /// For a `platform.access` record and the records that follow it: which tenant a
+    /// platform admin was let in to, why, and until when (ADR-0039 section 4). A member of
+    /// record format 2 ([`RECORD_FORMAT_TENANCY`]), as [`DecisionRecord::tenancy`]. Absent on
+    /// every other record, which keeps their bytes and hashes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessInfo>,
+}
+
+/// The record format of a record with no member of a later format: what every build reads.
+pub const RECORD_FORMAT_FIRST: u32 = 1;
+
+/// The record format of a record that carries [`DecisionRecord::tenancy`] or
+/// [`DecisionRecord::access`]. A build reads it only when its reader version is at least this,
+/// and a store holds such a record only when its `min_reader_version` is at least this, so a
+/// build that cannot read it refuses the store rather than read the record wrong.
+pub const RECORD_FORMAT_TENANCY: u32 = 2;
+
+impl DecisionRecord {
+    /// The record format this record needs its readers to read: [`RECORD_FORMAT_TENANCY`]
+    /// when it carries [`DecisionRecord::tenancy`] or [`DecisionRecord::access`], otherwise
+    /// [`RECORD_FORMAT_FIRST`].
+    pub fn format_version(&self) -> u32 {
+        if self.tenancy.is_some() || self.access.is_some() {
+            RECORD_FORMAT_TENANCY
+        } else {
+            RECORD_FORMAT_FIRST
+        }
+    }
+}
+
+/// Which of the two records that turn tenancy on a record is (see [`TenancyInfo::step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TenancyStep {
+    /// The first record of the platform chain. It names the default chain's head as it was
+    /// read just before.
+    PlatformStart,
+    /// The record of the default chain that says tenancy is on. It names the entry hash of
+    /// the platform chain's first record.
+    DefaultMark,
+}
+
+impl TenancyStep {
+    /// The wire string, `platform_start` or `default_mark`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TenancyStep::PlatformStart => "platform_start",
+            TenancyStep::DefaultMark => "default_mark",
+        }
+    }
+}
+
+/// What a record that turns tenancy on says (see [`DecisionRecord::tenancy`]). The two records
+/// name each other, so that neither chain can be swapped for one made later: the platform
+/// chain's first record names the default chain's head, and the default chain's record names
+/// the entry hash of the platform chain's first record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenancyInfo {
+    /// Which of the two records this is.
+    pub step: TenancyStep,
+    /// The genesis hash of the platform chain (64 hex).
+    pub platform_genesis: String,
+    /// The key id that signs the platform chain.
+    pub platform_kid: String,
+    /// On the platform chain's first record: the seq of the default chain's head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_head_seq: Option<u64>,
+    /// On the platform chain's first record: the entry hash of that head (64 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_head_hash: Option<String>,
+    /// On the default chain's record: the entry hash of the platform chain's first record
+    /// (64 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_first_hash: Option<String>,
+    /// SHA-256 (64 hex) of the store's tenancy marker as it was written.
+    pub marker: String,
+}
+
+/// What a record of a platform admin's access to a tenant says (see
+/// [`DecisionRecord::access`]). The tenant's record and the platform chain's record carry the
+/// same member, with the ids of both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessInfo {
+    /// The tenant the access is to.
+    pub tenant: String,
+    /// Why the access was asked for, as the platform admin wrote it.
+    pub reason: String,
+    /// When the access ends.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// The id of the record in the tenant's chain.
+    pub tenant_record_id: Uuid,
+    /// The id of the record in the platform chain.
+    pub platform_record_id: Uuid,
 }
 
 /// What a single-writer acknowledgement record says (see [`DecisionRecord::single_writer`]):
@@ -284,6 +385,12 @@ pub struct SingleWriterInfo {
     pub head_hash: String,
     /// When the operator acknowledged (RFC 3339).
     pub acknowledged_at: String,
+    /// The tenant whose audit chain the latch was found on, and whose head `head_seq` and
+    /// `head_hash` are (ADR-0039 section 6); the record of the acknowledgement is in that
+    /// chain. Absent for the default chain, so an acknowledgement of the default chain keeps
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
 }
 
 /// What a [`RecordKind::Search`] record says about one action search (see
@@ -677,6 +784,8 @@ impl DecisionRecord {
             upstream_credential,
             single_writer: None,
             tenant: None,
+            tenancy: None,
+            access: None,
         }
     }
 
@@ -808,5 +917,142 @@ mod tests {
         assert!(!serde_json::to_string(&call)
             .unwrap()
             .contains("upstream_credential"));
+    }
+
+    fn admin_record() -> DecisionRecord {
+        let mut r = DecisionRecord::new(
+            OffsetDateTime::UNIX_EPOCH,
+            Decision::Allow,
+            "admin_action",
+            &chain(),
+            &ToolCall::new("attenuo", "admin.operators.reload", serde_json::json!({})),
+            vec![],
+        )
+        .with_kind(RecordKind::Admin);
+        r.id = Uuid::from_u128(7);
+        r
+    }
+
+    fn tenancy() -> TenancyInfo {
+        TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: "a".repeat(64),
+            platform_kid: "platform-1".into(),
+            default_head_seq: Some(41230),
+            default_head_hash: Some("b".repeat(64)),
+            platform_first_hash: None,
+            marker: "c".repeat(64),
+        }
+    }
+
+    fn access() -> AccessInfo {
+        AccessInfo {
+            tenant: "acme".into(),
+            reason: "ticket 12".into(),
+            expires_at: OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1),
+            tenant_record_id: Uuid::from_u128(1),
+            platform_record_id: Uuid::from_u128(2),
+        }
+    }
+
+    /// A record without the members of format 2 is written exactly as before they existed:
+    /// neither key is present and the canonical bytes are the ones pinned here, so every
+    /// record a store with tenancy off writes keeps its hash.
+    #[test]
+    fn a_record_without_the_format_2_members_keeps_its_bytes() {
+        let r = admin_record();
+        assert_eq!(r.format_version(), RECORD_FORMAT_FIRST);
+        let text = crate::jcs::to_string(&r).unwrap();
+        assert_eq!(
+            text,
+            "{\"agents\":[],\"arguments_digest\":\
+             \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\
+             \"at\":\"1970-01-01T00:00:00Z\",\"chain_depth\":0,\"chain_digest\":\
+             \"1715d774927527c04b4165e91c68b9bd8d372e331b6291f4ddedef372acbb230\",\
+             \"decision\":\"allow\",\"id\":\"00000000-0000-0000-0000-000000000007\",\
+             \"kind\":\"admin\",\"leases\":[],\"originating_subject\":\"user:a\",\
+             \"reason\":\"admin_action\",\"server\":\"attenuo\",\
+             \"tool\":\"admin.operators.reload\"}"
+        );
+        assert!(!text.contains("tenancy") && !text.contains("access"));
+        let back: DecisionRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, r);
+    }
+
+    /// Each member of format 2 alone makes the record format 2, and both are written under
+    /// their names with exactly the members the design gives, and read back the same.
+    #[test]
+    fn the_format_2_members_round_trip_and_raise_the_format() {
+        let mut platform = admin_record();
+        platform.tenancy = Some(tenancy());
+        assert_eq!(platform.format_version(), RECORD_FORMAT_TENANCY);
+        let v = serde_json::to_value(&platform).unwrap();
+        let mut keys: Vec<&str> = v["tenancy"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "default_head_hash",
+                "default_head_seq",
+                "marker",
+                "platform_genesis",
+                "platform_kid",
+                "step"
+            ]
+        );
+        assert_eq!(v["tenancy"]["step"], "platform_start");
+        let back: DecisionRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(back, platform);
+
+        let mut mark = admin_record();
+        mark.tenancy = Some(TenancyInfo {
+            step: TenancyStep::DefaultMark,
+            default_head_seq: None,
+            default_head_hash: None,
+            platform_first_hash: Some("d".repeat(64)),
+            ..tenancy()
+        });
+        let v = serde_json::to_value(&mark).unwrap();
+        assert_eq!(v["tenancy"]["step"], TenancyStep::DefaultMark.as_str());
+        assert!(v["tenancy"].get("default_head_seq").is_none());
+        assert_eq!(serde_json::from_value::<DecisionRecord>(v).unwrap(), mark);
+
+        let mut granted = admin_record();
+        granted.access = Some(access());
+        assert_eq!(granted.format_version(), RECORD_FORMAT_TENANCY);
+        let v = serde_json::to_value(&granted).unwrap();
+        assert_eq!(
+            v["access"],
+            serde_json::json!({
+                "tenant": "acme",
+                "reason": "ticket 12",
+                "expires_at": "1970-01-01T01:00:00Z",
+                "tenant_record_id": "00000000-0000-0000-0000-000000000001",
+                "platform_record_id": "00000000-0000-0000-0000-000000000002",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<DecisionRecord>(v).unwrap(),
+            granted
+        );
+    }
+
+    /// A step this build does not know is not read as one it knows: the record does not
+    /// decode, so a store refuses the row rather than read it wrong.
+    #[test]
+    fn an_unknown_tenancy_step_does_not_decode() {
+        let mut v = serde_json::to_value({
+            let mut r = admin_record();
+            r.tenancy = Some(tenancy());
+            r
+        })
+        .unwrap();
+        v["tenancy"]["step"] = "platform_stop".into();
+        assert!(serde_json::from_value::<DecisionRecord>(v).is_err());
     }
 }

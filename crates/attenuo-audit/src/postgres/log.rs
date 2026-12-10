@@ -59,10 +59,7 @@ use crate::log::{
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order};
 
-/// The record format this build reads and writes: a database whose `audit_meta`
-/// `min_reader_version` is above it holds records this build cannot read, and is refused at
-/// open (ADR-0037 section 9).
-pub const READER_VERSION: u32 = 1;
+pub use crate::log::READER_VERSION;
 
 /// The columns of an entry, in the order [`entry_of`] reads them.
 macro_rules! entry_columns {
@@ -332,15 +329,20 @@ pub(super) fn format_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, A
 /// Refuse a record format this build cannot write or read: an entry hash construction other
 /// than [`ENTRY_HASH_VERSION`], or a `min_reader_version` above [`READER_VERSION`] (or none);
 /// and a schema an `attenuo store import` began to fill and did not finish
-/// ([`import_verdict`]).
-pub(super) fn format_verdict(meta: &BTreeMap<String, String>) -> Result<(), AuditError> {
-    format_verdict_ignoring_import(meta)?;
+/// ([`import_verdict`]). `reader` is the record format this build reads for the schema
+/// ([`crate::log::reader_for`]).
+pub(super) fn format_verdict(
+    meta: &BTreeMap<String, String>,
+    reader: u32,
+) -> Result<(), AuditError> {
+    format_verdict_ignoring_import(meta, reader)?;
     import_verdict(meta.get(super::IMPORT_MARKER_KEY).map(String::as_str))
 }
 
 /// [`format_verdict`] without the import's marker, for the import itself.
 pub(super) fn format_verdict_ignoring_import(
     meta: &BTreeMap<String, String>,
+    reader: u32,
 ) -> Result<(), AuditError> {
     match meta.get("entry_hash").map(String::as_str) {
         Some(ENTRY_HASH_VERSION) => {}
@@ -351,14 +353,7 @@ pub(super) fn format_verdict_ignoring_import(
             )))
         }
     }
-    let min: Option<u32> = meta.get("min_reader_version").and_then(|v| v.parse().ok());
-    match min {
-        Some(v) if v <= READER_VERSION => Ok(()),
-        other => Err(AuditError::Storage(format!(
-            "audit_meta min_reader_version is {other:?}, this build reads records of \
-             version {READER_VERSION}: upgrade attenuo before it runs on this database"
-        ))),
-    }
+    crate::log::check_reader_version(meta.get("min_reader_version").map(String::as_str), reader)
 }
 
 /// Refuse a schema whose import marker (`import_from_sqlite`) is there and not `done`: an
@@ -396,7 +391,7 @@ impl PostgresAudit {
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
         let mut store = PostgresLeaseStore::open(config, fence)?;
         let meta = store.read(format_meta)?;
-        format_verdict(&meta)?;
+        format_verdict(&meta, crate::log::reader_for(&config.schema))?;
         let shares = crate::chain_share::ChainShares::default();
         store.share_job_connections(shares.job_connections_shared());
         Ok(Self {
@@ -1192,6 +1187,7 @@ impl ChainTx for PgChainTx<'_, '_> {
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
         if let Some(problem) = crate::checkpoint::version_problem(
             &crate::chain::ChainRef::default_chain(),
+            cp.seq,
             cp.tenant.as_deref(),
         ) {
             return Err(AuditError::ChainNotServed(problem));
@@ -1224,6 +1220,36 @@ impl ChainTx for PgChainTx<'_, '_> {
         }
         Ok(false)
     }
+
+    fn min_reader_version(&mut self) -> Result<u32, AuditError> {
+        min_reader_version_in(self.tx)
+    }
+}
+
+/// The schema's `min_reader_version`, read in `tx`: the record format gate of an append
+/// ([`chain_engine::append_in`]).
+///
+/// # Errors
+///
+/// A database fault, or [`AuditError::Storage`] for a value that is missing or not a version.
+pub(super) fn min_reader_version_in(tx: &mut Tx<'_>) -> Result<u32, AuditError> {
+    let value: Option<String> = tx
+        .query_opt(
+            "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+            &[],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    value
+        .as_deref()
+        .and_then(crate::log::parse_reader_version)
+        .ok_or_else(|| {
+            AuditError::Storage(
+                "audit_meta min_reader_version is missing or not a version: the schema was \
+                 changed outside attenuo"
+                    .into(),
+            )
+        })
 }
 
 impl CheckpointTx for PgChainTx<'_, '_> {
@@ -1844,7 +1870,9 @@ impl AuditLog for PostgresAudit {
             .as_ref()
             .map(|c| c.signer())
             .map(|s| (s.kid(), s.public_key()));
-        self.inner.trust.apply(plan, own);
+        // A source store's key vouches for a tenant's imported section only: the store's own
+        // chain is given none.
+        self.inner.trust.apply(plan.without_source_keys(), own);
     }
 
     fn checkpoint_trust(&self) -> crate::CheckpointTrust {

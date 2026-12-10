@@ -24,6 +24,7 @@ body:
         - attenuo-token
         - attenuo-policy
         - attenuo-audit
+        - attenuo-kms
         - attenuo-proxy
         - attenuo-server
         - docs

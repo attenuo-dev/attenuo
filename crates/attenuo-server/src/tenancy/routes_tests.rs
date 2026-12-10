@@ -2196,6 +2196,17 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         Some(hex::encode(sha2::Sha256::digest(policy_text.as_bytes())).as_str())
     );
     assert_eq!(alpha.clients.snapshot().crl_sets().count(), 1);
+    // Every key source of the state fetches under the tenant's egress rule: the IdP, the
+    // actor issuer, the `jwks_url` agent and both SPIFFE bundle sources.
+    let clients = alpha.clients.snapshot();
+    let sources: Vec<Option<&str>> = alpha
+        .idps
+        .bound_to()
+        .into_iter()
+        .chain(alpha.actor_trust.bound_to())
+        .chain(clients.bound_to())
+        .collect();
+    assert_eq!(sources, vec![Some("alpha"); 5]);
     let credential = alpha
         .upstream_credentials
         .get("github")
@@ -2594,4 +2605,34 @@ async fn a_restart_restores_each_tenants_replay_count() {
     let (_app, state) = f.server();
     assert_eq!(state.replay.share_held("alpha", state.now()), Some(2));
     assert_eq!(state.replay.share_held("beta", state.now()), Some(0));
+}
+
+/// A tenant state whose key sources are not bound to its egress rule is not built: the build
+/// fails, naming how many, and the tenant does not get a state. Shown by making the sources
+/// of one build on its thread as if they were made outside `with_egress`.
+#[tokio::test]
+async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
+    let f = Fixture::new();
+    let (_app, state) = f.server();
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let (spec, keys) = state.tenants().routable(&id).expect("alpha has routes");
+    let (s, k) = (Arc::clone(&spec), Arc::clone(&keys));
+    let e = state
+        .blocking(move |app| {
+            crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(true));
+            let r = crate::tenancy::runtime::build(app, &s, &k);
+            crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(false));
+            r.map(drop)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("not bound to its egress rule"),
+        "{e:#}"
+    );
+    // The same build, bound: it is built.
+    state
+        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys).map(drop))
+        .await
+        .unwrap();
 }

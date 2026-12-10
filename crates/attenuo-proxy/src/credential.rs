@@ -11,10 +11,11 @@
 //! What the proxy does with it ([`crate::proxy`]):
 //!
 //! - it sets the header on every request it sends to that upstream, last, replacing any value
-//!   of the same name. The agent's own headers are not forwarded except `Accept`,
-//!   `Content-Type` and `Last-Event-ID`, and the agent's `Authorization` never is. Next to
-//!   them go the `Mcp-Session-Id` the proxy checked and bound to the caller, and the
-//!   `Mcp-Protocol-Version` it checked (one header, `YYYY-MM-DD`). That is safe: all these
+//!   of the same name. The agent's own headers are not forwarded except `Accept` and
+//!   `Last-Event-ID`, and the agent's `Authorization` never is. Next to them go the
+//!   `Mcp-Session-Id` the proxy checked and bound to the caller, the `Mcp-Protocol-Version`
+//!   it checked (one header, `YYYY-MM-DD`), and on a `POST` the proxy's own
+//!   `Content-Type: application/json`. That is safe: all these
 //!   names are in [`RESERVED_HEADERS`], so no credential can use one of them, and the
 //!   credential is set last, so none of them can replace or shadow it. The session id is
 //!   one the upstream itself assigned to this caller, and the version is a ten-byte date,

@@ -851,6 +851,15 @@ impl TenantRegistry {
         Arc::new(move |name: &str| crate::tenancy::serves(&others.snapshot(), name))
     }
 
+    /// The tenants registered now (every tenant the registry loaded, enabled or not), read
+    /// from the tenants in force at each call: what the full rollback check judges besides
+    /// the chains the database lists (`crate::rollback::FullCheck::follow_registry`).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn registered_check(&self) -> crate::rollback::RegisteredNow {
+        let others = Arc::clone(&self.others);
+        Arc::new(move || crate::tenancy::registered(&others.snapshot()))
+    }
+
     /// Put `tenants` in force in place of the others; returns what it replaces.
     pub(crate) fn replace_others(
         &self,
@@ -1020,6 +1029,8 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The store's tenancy rules at a start and at a takeover, and the platform key.
+        "tenancy/platform.rs",
         // The platform guard's reload (plan PR 9), a platform route (`POST /admin/guard/reload`),
         // and a tenant's policy reload, which names the tenant it changes in the registry: the
         // tenant's own route (`POST /t/{tenant}/admin/policies/reload`, plan PR 10) gives it the
@@ -1039,6 +1050,10 @@ mod tests {
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
         "tenancy/routes.rs",
         "tenancy/runtime.rs",
+        // A tenant's readiness: `GET /admin/tenants` (a platform route) reads it for each
+        // served tenant from the registry, and the tenant's own route
+        // (`GET /t/{tenant}/admin/readyz`) reads it for the name of its `TenantCtx` only.
+        "tenancy/readiness.rs",
         // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
         "tenancy/routes_tests.rs",
     ];
@@ -1116,6 +1131,9 @@ mod tests {
         // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to
         // its own handles (`stores_of`), for a tenant that has no `TenantState` yet.
         "tenancy/key_reload.rs",
+        // The store's tenancy rules at a start and at a takeover: platform code that reads the
+        // store's tenancy state and writes the platform chain, never for a request.
+        "tenancy/platform.rs",
     ];
 
     fn src() -> PathBuf {

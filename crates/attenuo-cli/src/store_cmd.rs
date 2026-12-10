@@ -1,7 +1,8 @@
 //! `attenuo store`: set up a Postgres store offline (ADR-0037; plan PR 9): `migrate`, `import`
 //! (a stopped server's SQLite file, `attenuo_audit::postgres::import_sqlite`) and
 //! `activate-format`. Built only with the `postgres` feature; without it each command says so
-//! and exits 1.
+//! and exits 1. `enable-tenancy` is in every build and is not available yet: it answers the
+//! refusal `not_available` and exits 2, having checked and written nothing.
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -21,8 +22,30 @@ pub(crate) const UNFINISHED: u8 = 3;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) const NOT_CONFIRMED: u8 = 4;
 
+/// The refusal `store enable-tenancy` answers in this release.
+pub(crate) const NOT_AVAILABLE: &str = "not_available";
+
+/// `store enable-tenancy`: not available in this release, in every build. It checks nothing
+/// and writes nothing.
+fn enable_tenancy(json: bool) -> anyhow::Result<Outcome> {
+    let detail = "turning tenancy on is not available in this release: nothing was checked or \
+                  written";
+    if json {
+        crate::print_json(&serde_json::json!({
+            "ok": false,
+            "refused": {"code": NOT_AVAILABLE, "detail": detail},
+        }))?;
+    } else {
+        errln!("store enable-tenancy refused ({NOT_AVAILABLE}): {detail}");
+    }
+    Ok(Outcome::No)
+}
+
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
 pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
+    if let StoreCmd::EnableTenancy { .. } = cmd {
+        return enable_tenancy(json);
+    }
     #[cfg(feature = "postgres")]
     {
         tokio::task::spawn_blocking(move || imp::run(cmd, json))
@@ -82,6 +105,7 @@ mod imp {
             StoreCmd::ActivateFormat { pg, reader_version } => {
                 activate(&config(&pg), reader_version, json)
             }
+            StoreCmd::EnableTenancy { .. } => super::enable_tenancy(json),
         }
     }
 
@@ -185,7 +209,7 @@ mod imp {
             }
             Err(e @ ImportError::Refused { .. }) => {
                 let code = e.code().unwrap_or_default();
-                let text = render::escape_controls(&e.to_string());
+                let text = render::escape_quoted(&e.to_string());
                 if json {
                     print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
                 } else {
@@ -206,7 +230,7 @@ mod imp {
                 Ok(Outcome::Exit(UNFINISHED))
             }
             Err(e @ ImportError::NotConfirmed { committed, .. }) => {
-                let text = render::escape_controls(&e.to_string());
+                let text = render::escape_quoted(&e.to_string());
                 if json {
                     print_json(&json!({"ok": false, "not_confirmed": text,
                                        "committed": committed}))?;
@@ -306,7 +330,7 @@ mod imp {
         };
         if let ImportError::Refused { .. } = **inner {
             let code = inner.code().unwrap_or_default();
-            let text = render::escape_controls(&inner.to_string());
+            let text = render::escape_quoted(&inner.to_string());
             let v = json!({"ok": false, "code": code,
                            "unfinished": format!("a check refused during the copy: {text}"),
                            "refused": {"code": code, "detail": text}});
@@ -323,7 +347,7 @@ mod imp {
                 ],
             );
         }
-        let text = render::escape_controls(&e.to_string());
+        let text = render::escape_quoted(&e.to_string());
         (
             json!({"ok": false, "unfinished": text, "code": e.code()}),
             vec![

@@ -80,7 +80,7 @@ use crate::sink::{
     Backoff, Deliver, Queue, QueueHandle, QueueItem, QueueOwner, QueueRole, Settle, Settled,
     SinkLimits, SinkStatus,
 };
-use crate::tenancy::egress::Egress;
+use crate::tenancy::egress::{ClientEgress, Egress};
 
 /// The signature header: `t=<unix seconds>,v1=<hex HMAC-SHA-256 of "<t>.<body>">`.
 pub const SIGNATURE_HEADER: &str = "x-attenuo-signature";
@@ -1246,9 +1246,9 @@ pub struct WebhookNotify {
     headers: reqwest::header::HeaderMap,
     /// Zeroed when the notifier is dropped.
     secret: zeroize::Zeroizing<Vec<u8>>,
-    /// A tenant's notifier: the egress rule its client was built under, and that each
-    /// request's URL is checked against first.
-    egress: Option<Egress>,
+    /// A tenant's notifier: the egress rule its client was built under, bound to the URL's
+    /// origin, and that each request's URL is checked against first.
+    egress: Option<ClientEgress>,
 }
 
 impl std::fmt::Debug for WebhookNotify {
@@ -1317,16 +1317,17 @@ impl WebhookNotify {
     }
 
     /// A tenant's webhook (no extra header: a tenant's file names none): as
-    /// [`new_for`](Self::new_for), with the client built under `egress`
-    /// ([`Egress::apply`]: its resolver, no redirect, no proxy, and no connection to one of
-    /// the server's own listeners), and each request's URL checked first
-    /// ([`Egress::check_target`]).
+    /// [`new_for`](Self::new_for), with the client built under `egress` bound to the URL's
+    /// origin ([`Egress::for_urls`], [`ClientEgress::apply`]: its resolver, no redirect, no
+    /// proxy, and no connection to one of the server's own listeners), and each request's
+    /// URL checked first ([`ClientEgress::check_target`]).
     ///
     /// # Errors
     ///
-    /// As [`new_for`](Self::new_for).
+    /// As [`new_for`](Self::new_for), and when `egress` refuses the URL.
     pub fn for_tenant(
         stream: NoticeStream,
+        tenant: &str,
         url: &str,
         secret: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
@@ -1335,6 +1336,9 @@ impl WebhookNotify {
         let parsed = reqwest::Url::parse(url)
             .map_err(|_| anyhow::anyhow!("{} url does not parse", stream.section()))?;
         let host = parsed.host_str().unwrap_or_default().to_string();
+        let egress = egress
+            .for_urls(tenant, [&parsed])
+            .map_err(|why| anyhow::anyhow!("{} url: {why}: {}", stream.section(), why.detail()))?;
         let client = egress
             .apply(reqwest::Client::builder().timeout(timeout))
             .build()?;
@@ -1377,8 +1381,8 @@ impl Deliver<Notice> for WebhookNotify {
         if let Some(e) = &self.egress {
             let url = reqwest::Url::parse(&self.url)
                 .map_err(|_| format!("the url of {} does not parse", self.host))?;
-            e.check_target(&url)
-                .map_err(|why| format!("refused by [tenancy] egress_allow: {why}"))?;
+            // The reason is in the platform's log (`ClientEgress::check_target`).
+            e.check_target(&url).map_err(|why| why.to_string())?;
         }
         let sig = signature(&self.secret, unix_now(), &n.body);
         let resp = self
@@ -1392,8 +1396,12 @@ impl Deliver<Notice> for WebhookNotify {
             .body(n.body.clone())
             .send()
             .await
-            // The URL is left out of the error: its path or query may hold a credential.
-            .map_err(|e| format!("request to {} failed: {}", self.host, e.without_url()))?;
+            // The URL is left out of the error: its path or query may hold a credential. A
+            // refusal by the egress rule shows only as that, whatever its reason.
+            .map_err(|e| match crate::tenancy::egress::refusal_in(&e) {
+                Some(r) => format!("request to {} failed: {r}", self.host),
+                None => format!("request to {} failed: {}", self.host, e.without_url()),
+            })?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -1502,6 +1510,7 @@ fn webhook_for_tenant<K: NotifyTarget>(
     }
     let deliver = WebhookNotify::for_tenant(
         stream,
+        t.owner.tenant.as_ref().map_or("", TenantId::as_str),
         &cfg.url,
         t.secret.clone(),
         Duration::from_secs(cfg.timeout_seconds),
@@ -2109,6 +2118,17 @@ impl ApprovalNotifier {
     #[cfg(test)]
     fn draining(&self) -> bool {
         self.emit.backlog.is_draining()
+    }
+
+    /// Tests: whether the delivery thread has begun the term `term` and read through the rows
+    /// open when it began (`OutboxSettle::begin_term`). A row stored without being queued after
+    /// this is read only at the next sweep or the next term.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn drained_in_term(&self, term: (u64, u64)) -> bool {
+        // `begin_term` sets the term and starts the drain under the cursor's lock, so a term
+        // seen here with no drain running is one whose first read is through.
+        let begun = self.emit.backlog.lock().term == Some(term);
+        begun && !self.emit.backlog.is_draining()
     }
 }
 
@@ -2923,6 +2943,8 @@ mod tests {
         fail_last: std::sync::atomic::AtomicU32,
         /// Backlog reads asked for so far, refused or not.
         reads: std::sync::atomic::AtomicU32,
+        /// When each backlog read was asked for, and the term it ran under (`None`: none).
+        read_at: Mutex<Vec<(Instant, Option<crate::cluster::Scope>)>>,
         /// When set, the next backlog read, once done, says so and waits to be let go.
         hold_read: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
@@ -2953,6 +2975,10 @@ mod tests {
             through: i64,
             limit: usize,
         ) -> Result<Vec<OutboxNotice>, AuditError> {
+            self.read_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), crate::cluster::Scope::current()));
             self.reads.fetch_add(1, Ordering::AcqRel);
             Self::refuse(&self.fail_reads)?;
             let rows = self
@@ -3010,6 +3036,7 @@ mod tests {
             fail_settles: fail_settles.into(),
             fail_last: 0.into(),
             reads: 0.into(),
+            read_at: Mutex::new(Vec::new()),
             hold_read: Mutex::new(None),
         });
         let settle = OutboxSettle {
@@ -3837,19 +3864,39 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let allow = crate::tenancy::egress::EgressAllow::parse(&["10.0.0.0/8".to_owned()]).unwrap();
+        let secret = || zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]);
+        // The client is never made for a URL the rule refuses.
+        let Err(why) = WebhookNotify::for_tenant(
+            NoticeStream::Approvals,
+            "alpha",
+            &format!("http://{addr}/hook"),
+            secret(),
+            Duration::from_secs(5),
+            Egress::new(allow.clone()),
+        ) else {
+            panic!("a notifier was made for a URL outside egress_allow");
+        };
+        assert!(why.to_string().contains("egress_allow"), "{why}");
+        // One made for an allowed URL checks each request's URL again before it sends.
         let w = WebhookNotify::for_tenant(
             NoticeStream::Approvals,
-            &format!("http://{addr}/hook"),
-            zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),
+            "alpha",
+            "http://10.1.2.3/hook",
+            secret(),
             Duration::from_secs(5),
             Egress::new(allow),
         )
         .unwrap();
         // The secret is held where it is zeroed when the notifier is dropped.
         let _: &zeroize::Zeroizing<Vec<u8>> = &w.secret;
+        let w = WebhookNotify {
+            url: format!("http://{addr}/hook"),
+            ..w
+        };
         let notice = Notice::new(NoticeKind::Pending, &approval(ApprovalState::Pending));
         let why = w.deliver(&notice).await.unwrap_err();
-        assert!(why.contains("egress_allow"), "{why}");
+        // The one text of every refusal: nothing of the reason.
+        assert_eq!(why, crate::tenancy::egress::REFUSED);
         assert_eq!(
             listener.accept().map(drop).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
@@ -3891,6 +3938,11 @@ mod tests {
 
     /// Gated (every node of a cluster), a backlog read refused for now waits out its backoff
     /// too: the term is looked at often, the store is not read again before the wait is over.
+    ///
+    /// The delivery thread starts before the queue is gated, and a notifier that drains at
+    /// start reads once ungated; the new term then reads at once, with its count of refused
+    /// reads started again (`OutboxSettle::begin_term`). The test makes that read happen
+    /// every time, and measures the waits between the reads of the term only.
     #[test]
     fn a_gated_backlog_read_refused_for_now_waits_out_its_backoff() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3911,17 +3963,31 @@ mod tests {
             QueueOwner::default(),
         )
         .unwrap();
-        queue.gate(crate::cluster::Workers::of(&l));
+        // The read before the gate, refused too.
         wait_until(|| busy.reads.load(Ordering::Acquire) >= 1);
-        let first = Instant::now();
-        // Three more reads: after 100, 200 and 400 ms, not one every look at the term.
-        wait_until(|| busy.reads.load(Ordering::Acquire) >= 4);
-        let took = first.elapsed();
+        queue.gate(crate::cluster::Workers::of(&l));
+        let in_term = || {
+            busy.read_at
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, scope)| scope.is_some())
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>()
+        };
+        // The term's first read, then three more: after 100, 200 and 400 ms, not one every
+        // look at the term.
+        wait_until(|| in_term().len() >= 4);
         queue.shutdown(Duration::from_secs(1));
-        assert!(
-            took >= Duration::from_millis(600),
-            "read again after {took:?}"
-        );
+        let at = in_term();
+        for (i, want) in [100, 200, 400].into_iter().enumerate() {
+            let gap = at[i + 1] - at[i];
+            assert!(
+                gap >= Duration::from_millis(want),
+                "read {} of the term came {gap:?} after the one before, not {want} ms",
+                i + 2
+            );
+        }
         assert!(recorder.got.lock().unwrap().is_empty());
     }
 
@@ -4144,7 +4210,11 @@ mod tests {
     /// tenant's: its bounds and URL rule are checked there, whoever calls.
     #[test]
     fn a_tenant_webhook_is_built_only_from_settings_that_hold_as_a_tenants() {
-        let allow = crate::tenancy::egress::EgressAllow::parse(&["0.0.0.0/0".to_owned()]).unwrap();
+        let allow = crate::tenancy::egress::EgressAllow::parse(&[
+            "0.0.0.0/0".to_owned(),
+            "hook.test".to_owned(),
+        ])
+        .unwrap();
         let t = TenantNotifier {
             owner: NotifierOwner::default(),
             secret: zeroize::Zeroizing::new(vec![b's'; NOTIFY_SECRET_MIN_LEN]),

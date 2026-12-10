@@ -49,6 +49,9 @@
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
 - [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
 - [Multi-tenancy and console SSO plan (proposed)](design/multi-tenancy-plan.md)
+  - [Enabling tenancy and importing a tenant (proposed)](design/tenancy-enable-and-import.md)
+- [Customer-held encryption keys plan (proposed)](design/byok-plan.md)
+- [Cloud KMS and HSM signers plan (proposed)](design/kms-signer-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -124,6 +127,8 @@
   - [ADR-0037: Postgres and high availability](decisions/0037-postgres-and-high-availability.md)
   - [ADR-0038: Single-writer latch](decisions/0038-single-writer-latch.md)
   - [ADR-0039: Multi-tenancy and console SSO](decisions/0039-multi-tenancy-and-console-sso.md)
+  - [ADR-0040: Customer-held encryption keys](decisions/0040-customer-held-encryption-keys.md)
+  - [ADR-0041: Cloud KMS and HSM signers](decisions/0041-cloud-kms-and-hsm-signers.md)
 
 # Research
 
@@ -155,6 +160,14 @@
   - [Security review, pass 18](research/security-review-2026-11-15-pass18.md)
   - [Security review, pass 19](research/security-review-2026-11-15-pass19.md)
   - [Security review, pass 20](research/security-review-2026-11-16-pass20.md)
+  - [Security review, pass 21](research/security-review-2026-12-09-pass21.md)
+  - [Security review, pass 22](research/security-review-2026-12-09-pass22.md)
+  - [Security review, pass 23](research/security-review-2026-12-09-pass23.md)
+  - [Security review, pass 24](research/security-review-2026-12-09-pass24.md)
+  - [Security review, pass 25](research/security-review-2026-12-09-pass25.md)
+  - [Security review, pass 26](research/security-review-2026-12-10-pass26.md)
+  - [Security review, pass 27](research/security-review-2026-12-10-pass27.md)
+  - [Security review, pass 28](research/security-review-2026-12-10-pass28.md)
 - [Open-source project practices](research/oss-project-practices.md)
 - [Secret scan of the full history, 2026-11-05](research/secret-scan-2026-11-05.md)
 - [CI minutes, 2026-11-05](research/ci-minutes-2026-11-05.md)

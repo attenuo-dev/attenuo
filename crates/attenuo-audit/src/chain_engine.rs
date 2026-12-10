@@ -164,6 +164,16 @@ pub(crate) trait ChainTx {
     /// A store fault.
     fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError>;
 
+    /// The first seq this store signs a checkpoint at: `v2_from_seq` of an imported tenant
+    /// chain, whose imported section only the source signed; 0 for every other chain.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn first_signed_seq(&mut self) -> Result<u64, AuditError> {
+        Ok(0)
+    }
+
     /// Insert `entry`, whose record serializes to `record_json`.
     ///
     /// # Errors
@@ -188,6 +198,16 @@ pub(crate) trait ChainTx {
     ///
     /// A store fault.
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError>;
+
+    /// The store's `min_reader_version` (`audit_meta`), read in this transaction: the record
+    /// format every build that may open the store reads. [`append_in`] asks for it only when a
+    /// record of the batch needs a later format than the first, so an ordinary append reads
+    /// nothing more.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or [`AuditError::Storage`] for a value that is missing or not a version.
+    fn min_reader_version(&mut self) -> Result<u32, AuditError>;
 }
 
 /// What the signer needs beyond [`ChainTx`]: the entries it signs and the newest anchor.
@@ -210,6 +230,18 @@ pub(crate) trait CheckpointTx: ChainTx {
 
 /// What a prune needs beyond [`CheckpointTx`].
 pub(crate) trait PruneTx: CheckpointTx {
+    /// `Err` while a checkpoint or anchor of the imported section of the chain does not verify
+    /// under the keys the store trusts for the chain ([`crate::chains::imported_unverified`],
+    /// refused with [`crate::chains::imported_unverified_refused`]): [`prune_prepare`] refuses
+    /// every prune then, on every store, so that nothing the store cannot check is deleted. A
+    /// chain that is not imported, and the default chain, have nothing to check. No default:
+    /// each store says what it does.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`]; a store fault.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError>;
+
     /// The anchor of the prune through `through`, if there is one.
     ///
     /// # Errors
@@ -369,15 +401,24 @@ pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
 /// past the prefix come back in [`Appended::rest`], unwritten. Without `every` nothing is
 /// bounded.
 ///
-/// In order: the head link is read, then the newest checkpoint seq (only with `every`); each
-/// record taken is serialized once, canonically (the same text is hashed and stored), chained
-/// and inserted. The first error ends the batch.
+/// The record format gate comes first: when a record needs readers of a later format than the
+/// first ([`DecisionRecord::format_version`]), the store's `min_reader_version` is read and a
+/// record above it refuses the whole batch ([`AuditError::FormatGate`]), before anything is
+/// read or written for it. So no store holds a record that a build it still lets open cannot
+/// read.
+///
+/// Then, in order: the head link is read, then the newest checkpoint seq (only with `every`);
+/// each record taken is serialized once, canonically (the same text is hashed and stored),
+/// chained and inserted. The first error ends the batch.
 pub(crate) fn append_in<T: ChainTx + ?Sized>(
     tx: &mut T,
     mut records: Vec<DecisionRecord>,
     every: Option<u64>,
     slack: bool,
 ) -> Result<Appended, AppendFailure> {
+    if let Err(e) = format_gate(tx, &records) {
+        return Err((e, records));
+    }
     let (mut seq, mut prev_hash) = match tx.head_link() {
         Ok(h) => h,
         Err(e) => return Err((e, records)),
@@ -445,6 +486,24 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         last,
         boundary,
     })
+}
+
+/// The format gate of [`append_in`]: nothing is read for a batch of records of the first
+/// format.
+fn format_gate<T: ChainTx + ?Sized>(
+    tx: &mut T,
+    records: &[DecisionRecord],
+) -> Result<(), AuditError> {
+    if records
+        .iter()
+        .all(|r| r.format_version() <= attenuo_core::RECORD_FORMAT_FIRST)
+    {
+        return Ok(());
+    }
+    let min = tx.min_reader_version()?;
+    records
+        .iter()
+        .try_for_each(|r| crate::log::check_format_gate(r, min))
 }
 
 fn records_of(entries: Vec<AuditEntry>) -> Vec<DecisionRecord> {
@@ -969,7 +1028,8 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
 /// What a checkpoint of the head of a tenant's chain needs ([`head_target_in`]).
 #[derive(Debug)]
 pub(crate) enum HeadCheckpoint {
-    /// The head has a checkpoint already, of its hash.
+    /// The head has a checkpoint already, of its hash; or the head is in the imported section
+    /// of an imported chain, which the store does not sign.
     Stored,
     /// The head has none: what to sign.
     Owed(Target),
@@ -991,6 +1051,10 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
     now: OffsetDateTime,
 ) -> Result<HeadCheckpoint, AuditError> {
     let (head, head_hash) = tx.head_link()?;
+    // The head of an imported section is the source's to have signed: nothing is owed.
+    if head < tx.first_signed_seq()? {
+        return Ok(HeadCheckpoint::Stored);
+    }
     match tx.checkpoint_at(head)? {
         Some(cp) if cp.head_hash == head_hash => return Ok(HeadCheckpoint::Stored),
         Some(_) => {
@@ -1016,7 +1080,7 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
 }
 
 /// [`checked_entry`] for the chain `chain`: the entry at `seq` hashes to its `entry_hash`, its
-/// record names the chain's tenant ([`ChainRef::check_record`]), and its `prev_hash` is the
+/// record names the chain's tenant ([`ChainRef::check_record_at`]), and its `prev_hash` is the
 /// entry before's hash; when that entry is pruned, the head hash of the checkpoint at
 /// `seq - 1`, which a prune keeps; at seq 1, the chain's genesis ([`ChainRef::genesis_hash`]).
 ///
@@ -1036,7 +1100,7 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
     if !entry.hash_matches() {
         return Err(corrupt(fault::HASH));
     }
-    if chain.check_record(&entry.record).is_err() {
+    if chain.check_record_at(seq, &entry.record).is_err() {
         return Err(corrupt(fault::TENANT));
     }
     let before = if seq <= 1 {
@@ -1557,7 +1621,8 @@ fn guards_and_expect<T: PruneTx + ?Sized>(
 
 /// The first part of a prune through `through` (ADR-0015, ADR-0037 section 6), in a read of
 /// `tx` that writes nothing: what a prune signs. In order: a repeat of a prune made already
-/// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise the guards are checked
+/// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise an imported section the store
+/// cannot check refuses it ([`PruneTx::refuse_imported_unverified`]), the guards are checked
 /// ([`check_guards`]) and `expect` against the log; the head `H` is read with its checkpoint
 /// (a stored one that disagrees with the head is [`AuditError::Corrupt`]); and the prune
 /// record that `record` builds from [`Anchor::prune_arguments`] is chained at `P = H + 1`.
@@ -1577,6 +1642,7 @@ pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
     if let Some(outcome) = repeat_of(tx, through, archive_sha256.as_ref(), expect)? {
         return Ok(PruneStart::Already(Box::new(outcome)));
     }
+    tx.refuse_imported_unverified()?;
     let (previous, cp_b) = guards_and_expect(tx, through, expect, limits)?;
     let (head, head_hash) = tx.head_link()?;
     let before = match tx.checkpoint_at(head)? {

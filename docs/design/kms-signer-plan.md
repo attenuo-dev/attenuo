@@ -1,0 +1,162 @@
+# Cloud KMS and HSM signers: plan
+
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Nothing here is built. Revised 2026-12-09 after an architecture review.
+- Date: 2026-12-09. Base: `main` at a5861082.
+- Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
+- Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
+
+Section 1 lists what the work touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. **PR 0 and PR 1 gate the rest**: their results can change the token-signing decision on AWS (ADR section 2) and the determinism design (ADR section 5).
+
+## 1. Inventory
+
+| What | Where today | Becomes |
+|---|---|---|
+| Signer trait, error kinds | `attenuo-token/src/signer.rs` | Trait unchanged; `SignerErrorKind::Throttled` (PR 2b) |
+| Self-test, secret material | `Issuer::self_test`, `Issuer::secret_material` (`issuer.rs`) | Equality check per backend; `secret_material_path` fallback (PR 2b) |
+| Runner, fail-fast, wait bound, pins, metrics | `vault_signer.rs` | `external_signer/core.rs` (PR 2a), classes and limiter (PR 2b) |
+| Vault calls; `429` as `Unavailable` | `vault_signer.rs` | `external_signer/vault.rs` (PR 2a); `429` as `Throttled` (PR 2b) |
+| Audit signer seam | `issuer.detached_signer()` into `open_storage` (`state.rs`) | The audit key's signer (PR 4) |
+| Checkpoint keys, audit `kid` check | `IssuerKeys::checkpoint_keys`, `check_external_audit_kids` (skips file keys) | The audit key set; key history for every source (PR 4) |
+| JWKS | `IssuerKeys::jwks`, from the snapshot | Plus delegated keys from the store (PR 3) |
+| SigV4, S3 credentials | `sink.rs` (`sigv4_authorization`; `S3Deliver::from_config`) | `cloud/aws/sigv4.rs`, `cloud/aws/creds.rs` (PR 5) |
+| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Shared provider and limiter, per-tenant rate shares (PR 2b, PR 9a, PR 9b) |
+| Egress | `tenancy/egress.rs` (`is_public` refuses `169.254.0.0/16`) | Start refused when `egress_allow` covers a credential endpoint (PR 5) |
+| Approval tokens | signed each time a granted approval is shown | Cached (PR 11) |
+
+## 2. Rules for every PR
+
+- Independently mergeable. With no new section in the config, behaviour is unchanged and the existing suites pass without edits other than added cases. PR 2b is the one exception and lists its behaviour change (Vault `429`) in the CHANGELOG.
+- A new section is refused at start until the PR that makes it work; `[issuer.aws_kms]` and `[issuer.gcp_kms]` are refused with tenancy on until PR 9a and PR 9b.
+- `Refs: ADR-0041` in each commit. New error codes in `ERROR_CODES` and the docs table; new metric labels in the metrics guard; new config keys in `config.md` and the reference config.
+- No literal that looks like a key, an ARN with an account number, a token or a credential in tests or docs: build them at run time.
+- **Mutation checks.** Each PR lists hand-made mutations and the test that fails for each; applied and reverted locally, never committed. The standard set:
+  1. skip the backend's check of a returned signature against the pinned key;
+  2. accept a public key whose `kid` is not in `expected_kids`;
+  3. accept a key of the wrong type, algorithm, Region or partition;
+  4. retry a `bad_signature` or a non-throttling `4xx`;
+  5. let a token-class failure open the audit-class window, or the reverse;
+  6. let the wait of one signature exceed the bound, or let a token-class request wait for the bucket;
+  7. follow a redirect, send a credential or bearer token over plain HTTP off the allowed literal addresses, or to an endpoint outside the allowed hosts;
+  8. put a credential, token or delegated private key into a log line, error, audit record or `Debug` output;
+  9. publish the audit key in the token JWKS.
+- **Must not break, for all PRs.** The file key path byte for byte; the Vault suite (with PR 2b's stated change); `scripts/live-vault-smoke.sh` and `scripts/live-minio-tls-sts-smoke.sh` where they can run; the audit signer thread's bounds (ADR-0035 amendment).
+- Security-critical PRs (marked below) get their own review pass under `docs/research/`, linked from `docs/status.md`.
+
+## 3. Phased plan
+
+```
+PR 0 (live probe) --+
+PR 1 (sizes) -------+--> decision gate (ADR section 2, section 5)
+PR 2a (move) --> PR 2b (classes, limiter) --+--> PR 3 (delegated keys) --+
+                                            +--> PR 4 (audit key) -------+
+PR 5 (AWS creds) ---------------------------+--> PR 6 (AWS KMS) ---------+--> PR 9a (AWS tenants)
+PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR 9b (GCP tenants)
+PR 2b --> PR 10 (PKCS#11)
+PR 11 (approval cache) independent
+PR 12 (docs, runbooks, live runs) last
+```
+
+1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
+2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last.
+
+### PR 0. A live probe against real accounts
+
+- **Scope.** `scripts/kms-probe.sh` (not in CI): with AWS or GCP credentials present it creates one Ed25519 key, and for each backend found reports: determinism (one message signed 20 times); the AWS 4,096-byte boundary and the GCP `data` limit (bisect up to 64 KiB); latency (p50, p99 of 200 signatures); the throttling error's shape at a small burst within a set cost cap; the KMS JSON headers, the STS answer shape, the container and metadata answer shapes; `GetPublicKey` on a disabled key; the multi-Region key id prefix; whether a `Sign` or `asymmetricSign` appears in CloudTrail or Cloud Audit Logs with default settings (polling with a deadline). It deletes or schedules deletion of what it made and prints a summary that goes into ADR section 10. Skips with exit 0 without credentials.
+- **Tests.** The script's own dry run with no credentials (skips cleanly).
+- **Must not break.** Nothing.
+
+### PR 1. Measure signing-input sizes (gate)
+
+- **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
+- **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
+- **Must not break.** Nothing; it adds a test.
+
+### PR 2a. Move the core out of the Vault backend (refactor)
+
+- **Scope.** `external_signer/core.rs` and `external_signer/vault.rs` from `vault_signer.rs`, with the private `Backend` trait (`read_listing` with `Wanted::Latest` or named versions, so Vault's listing messages and `"latest"` stay). No behaviour change: same messages, metrics, kinds, and Vault's `429` still `Unavailable`.
+- **Tests.** `tests/vault_signer.rs` and the moved unit tests, unchanged and green.
+- **Mutations.** Standard 1 and 2 on the moved pin code.
+- **Must not break.** Every Vault message, metric and refusal, byte for byte.
+
+### PR 2b. Classes, rate limiter, throttling, determinism fallback. Security review.
+
+- **Scope.** Signature classes (audit, token) with a fail-fast window each; a token-bucket limiter (`max_signatures_per_second`) with a reserved audit share; per-tenant rate shares for the token class; `SignerErrorKind::Throttled`, which opens its class's window; Vault `429` as `Throttled`; a message-too-large refusal that never opens a window; the self-test's equality check made per backend and `secret_material_path`; `/readyz` `checks.signer` per class.
+- **Tests.** A token-class outage leaves checkpoints signing; an exhausted bucket fails token signatures at once and leaves the audit share; one tenant at its share cannot take another's; throttling opens only its class's window and a probe closes it; an over-long message counts nothing; a hedged in-memory signer passes with `secret_material_path` and is refused without it.
+- **Mutations.** Standard 4, 5, 6; give the audit class no reserve; let an over-long message open the window.
+- **Must not break.** The Vault suite except the `429` cases, which are updated and listed.
+
+### PR 3. Delegated token keys. Security review.
+
+- **Scope.** Key made with `ring`, certified by the KMS key under the reserved context `attenuo-delegation-v1`, recorded in the audit log and published at `/.well-known/attenuo-key-certificates.json`; a store table of listed keys (both stores, a schema version, a conformance case); the JWKS built from it; publish-ahead and retire-after timers; takeover makes a new key. Built against Vault and an in-memory signer; reachable only with `token_signing = "delegated"`, which only PR 6 and PR 8 accept.
+- **Tests.** Tokens signed by the delegated key verify through the JWKS alone (both SDKs' tests, `attenuo audit verify` unaffected); the next key is listed `jwks_publish_ahead_seconds` before it signs; a key leaves the JWKS only after `not_after` plus the longest token lifetime; a restart and a takeover keep listing the old keys; the private key never appears in any output; a certification that does not verify is refused and nothing is published.
+- **Mutations.** Standard 8; sign with the next key before its publish time; drop a key from the JWKS at `not_after`; skip the certification check.
+- **Must not break.** Direct signing for Vault.
+
+### PR 4. The audit key and the rollback guard. Security review.
+
+- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted.
+- **Tests.** Checkpoints signed by the audit key verify with `audit verify --jwks <audit set>`; a token signed by the audit key is refused; a move from Vault back to a file key that forgets the Vault keys is refused at start, and one that keeps them starts; a file-only history is not refused (today's behaviour).
+- **Mutations.** Standard 9; skip the history check for file keys when the `kid` signed as external.
+- **Must not break.** Deployments without an audit key: the same JWKS and checkpoint keys.
+
+### PR 5. AWS: shared SigV4 and credentials. Security review.
+
+- **Scope.** SigV4 moved to `cloud/aws/sigv4.rs` (the S3 sink's requests unchanged). `cloud/aws/creds.rs`: `web_identity` (`POST` to a configured `sts_endpoint`, token file re-read each refresh, strict XML extractor), `container` (configured URL and token file), `static` (files, with a warning). One provider per connection, single-flight background refresh, `checks.signer_credentials`. `cloud/http.rs` with the client rules. Start refused when `[tenancy] egress_allow` covers a credential endpoint.
+- **Tests.** The AWS SigV4 vectors, moved; fake STS and container endpoint: refresh before expiry, the token file re-read, concurrent callers sharing one refresh, failures on `/readyz`; the extractor's edge cases and a fuzz target; plain HTTP refused off the allowed literal addresses; the egress refusal.
+- **Mutations.** Standard 7 and 8; read the token once at start; two concurrent refreshes.
+- **Must not break.** The S3 sink's requests byte for byte.
+
+### PR 6. `[issuer.aws_kms]`. Security review.
+
+- **Scope.** `external_signer/aws_kms.rs`: strict `region`, partition from the ARN, ARN Region equal to `region`, aliases and multi-Region keys refused, `GetPublicKey` and `Sign` checks, error mapping. Delegated mode only. Refused with tenancy on. `tests/fake_aws_kms/`. The migration test: a server on a file key with a signed audit log moves to AWS KMS through `previous_key_paths`, old tokens and the chain verify, then moves back with the guard of PR 4. `scripts/live-aws-kms-smoke.sh`.
+- **Tests.** The backend suite (as `tests/vault_signer.rs`): checkpoints and certifications signed and verified; outage, throttling and recovery per class; wrong signature, `KeyId`, algorithm, `KeySpec`, SPKI; an alias, a multi-Region id, a Region mismatch, a partition mismatch; rotation to a new key ARN; credential expiry.
+- **Mutations.** Standard 1 to 8; skip the `KeyId` check; send `ED25519_PH_SHA_512`.
+- **Must not break.** The Vault suite.
+
+### PR 7. GCP: access tokens from the metadata server. Security review.
+
+- **Scope.** `cloud/gcp/token.rs`: `metadata` at `http://169.254.169.254` only (no names), shared provider, single-flight refresh.
+- **Tests.** A fake metadata server: token read and refreshed, a name in place of the address refused, failures on `/readyz`.
+- **Mutations.** Standard 7 and 8.
+- **Must not break.** Nothing outside it.
+
+### PR 8. `[issuer.gcp_kms]`. Security review.
+
+- **Scope.** `external_signer/gcp_kms.rs`: `endpoint` limited to `googleapis.com` hosts or a loopback address; `getPublicKey` and `asymmetricSign` checks with CRC32C; protection level logged and optionally pinned; delegated and direct modes. Refused with tenancy on. `tests/fake_gcp_kms/`. `scripts/live-gcp-kms-smoke.sh`.
+- **Tests.** The backend suite, with wrong `name`, wrong CRC (one retry), `verifiedDataCrc32c` false, a protection level that does not match its pin, an endpoint outside the allowed hosts.
+- **Mutations.** Standard 1 to 8; skip the `name` check; ignore `verifiedDataCrc32c`.
+- **Must not break.** The Vault and AWS suites.
+
+### PR 9a. Tenant keys on AWS. Security review.
+
+- **Scope.** `[tenancy.aws_kms.tenants.<tenant>]`; the shared provider and limiter; tenancy accepted with `[issuer.aws_kms]`.
+- **Tests.** Two tenants with the same agent, user and IdP names: own delegated keys, own JWKS, own audit key or the platform's as configured; a tenant with no pin has no keys; `tenant_key_shared`; one tenant at its rate share does not slow the other or the audit class.
+- **Mutations.** Use the platform's key where the tenant's belongs; drop the per-tenant pin; one rate share for all tenants.
+- **Must not break.** `[tenancy.vault]` and `keys_directory`.
+
+### PR 9b. Tenant keys on GCP. Security review.
+
+- **Scope.** `[tenancy.gcp_kms]` with `key_ring`, `key_prefix` and per-tenant pins; the platform-key collision refusal.
+- **Tests and mutations.** As PR 9a, plus the key path built without the prefix.
+- **Must not break.** As PR 9a.
+
+### PR 10. `[issuer.pkcs11]` behind the `pkcs11` feature (Linux). Security review.
+
+- **Scope.** `cryptoki`; open, check, hash and load one descriptor; key attribute checks; `CKM_EDDSA`; session pool; PIN file; delegated and direct modes; `[tenancy.pkcs11]`. `deny.toml` checked. A CI job with a software token if one supports Ed25519 (PR 0 or this PR finds out); otherwise this PR waits (ADR open question 5). `scripts/live-pkcs11-smoke.sh`.
+- **Tests.** Signing and verification; a module replaced between open and load still loads the hashed file (the test swaps the path after open); a wrong digest refused before loading; an extractable key refused; a stuck call abandoned at the bound.
+- **Mutations.** Load by path after hashing; accept an extractable key; standard 1 to 3 and 6.
+- **Must not break.** The default build has no `cryptoki`, `libloading` or new `unsafe` (`cargo tree` check in CI).
+
+### PR 11. Cache approval tokens
+
+- **Scope.** A granted approval's token is signed once and kept with the approval until its expiry, so polling (`GET /approvals/{id}`) does not sign again (ADR-0035 follow-up 8). Needed for direct mode (Vault, GCP direct, PKCS#11 direct), where each poll is a KMS call; with delegated keys it saves only local CPU.
+- **Tests.** Two polls sign once; a key reload signs again; a revoked or expired approval shows no token.
+- **Mutations.** Serve a cached token after a key reload.
+- **Must not break.** The approval token's bytes and lifetime.
+
+### PR 12. Docs, runbooks and the live runs
+
+- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to `previous_key_paths`, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
+- **Tests.** `check-links.py`, `check-public-hygiene.py`.
+- **Must not break.** The docs build.

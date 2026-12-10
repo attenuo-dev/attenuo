@@ -40,6 +40,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("policy.catalog", Some("<server>")),
     ("policy.catalog.*", Some("<tool>")),
     ("tenancy.vault.tenants", Some("<tenant>")),
+    ("tenancy.overrides", Some("<tenant>")),
     ("policy.catalog.*.*.inputs", None),
     ("policy.user_attributes", None),
     ("telemetry.resource_attributes", None),
@@ -82,11 +83,13 @@ session_max_hours = 8
 step_up_max_age_seconds = 300
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
+tenant_claims = ["groups"]
 
 [[admin_ui.oidc.roles]]
 claim = "groups"
 value = "attenuo-admins"
 scope = "platform"
+tenant = "default"
 role = "admin"
 
 [server.forwarded_client_cert]
@@ -313,6 +316,7 @@ guard_policies = "/etc/attenuo/guard.cedar"
 guard_allow_empty = true
 keys_directory = "/etc/attenuo/tenant-keys"
 egress_allow = ["*.example.com", "10.20.0.0/16"]
+own_addresses = ["203.0.113.10", "10.30.0.0/16"]
 max_in_flight = 64
 rate_limit_max_keys = 1000
 replay_capacity = 1000
@@ -320,6 +324,17 @@ audit_queue_max = 1000
 max_live_leases = 1000
 max_pending_approvals = 100
 max_policy_bytes = 1048576
+max_sessions = 1000
+
+[tenancy.overrides.acme]
+max_in_flight = 32
+rate_limit_max_keys = 500
+replay_capacity = 500
+audit_queue_max = 500
+max_live_leases = 2000
+max_pending_approvals = 50
+max_policy_bytes = 65536
+max_sessions = 500
 
 [tenancy.vault]
 key_prefix = "tenant-"
@@ -327,6 +342,10 @@ key_prefix = "tenant-"
 [tenancy.vault.tenants.acme]
 key_version = 2
 expected_kids = ["acme-v1", "acme-v2"]
+
+[tenancy.vault.platform]
+key_version = 1
+expected_kids = ["platform-v1"]
 "#;
 
 fn page() -> String {

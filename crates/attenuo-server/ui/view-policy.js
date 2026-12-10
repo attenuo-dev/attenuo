@@ -6,7 +6,7 @@
 import {
   h, append, replace, mono, time, pill, decisionPill, table, empty, loading, kv, explainReason, jsonTree, modal,
 } from './dom.js';
-import { api, showNotice, showError, roleAllows, writesAllowed } from './api.js';
+import { api, showNotice, showError, roleAllows, writesAllowed, routeAvailable } from './api.js';
 import { refusal, refusalLine, auditLink, inFlight, QUIET } from './view-reload.js';
 
 // GET /admin/policies, fetched once per login. Lock forgets it with the token.
@@ -72,7 +72,14 @@ function checkPanel(afterReload) {
   const reloadBtn = writes === false
     ? null
     : h('button', { type: 'button', class: 'primary', disabled: true, on: { click: () => confirmReload(checked, done, reloadBtn) } }, 'Reload…');
-  const checkBtn = h('button', { type: 'button', on: { click: check } }, 'Check file on disk');
+  // A tenant other than the default has no lint of its file on disk (the server checks the
+  // file at the reload itself): Reload is offered at once, and there is no check.
+  const lint = routeAvailable('/admin/policies/check');
+  const checkBtn = lint ? h('button', { type: 'button', on: { click: check } }, 'Check file on disk') : null;
+  if (!lint && reloadBtn) reloadBtn.disabled = !roleAllows('admin');
+  if (!lint && writes !== false && roleAllows('admin')) {
+    reloadNote.textContent = 'The server checks the file when it reloads it; a file that does not load leaves the old policies in force.';
+  }
   // The answer of the last check, which the confirmation shows.
   let checked = null;
 

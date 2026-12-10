@@ -34,7 +34,7 @@ from attenuo import (
     VerificationError,
 )
 
-from .helpers import Signer, token_response
+from .helpers import Signer, answering, token_response
 
 BASE = "http://ob.test"
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -47,7 +47,7 @@ class Recorder:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self.handler(request)
+        return answering(request, self.handler(request))
 
     @property
     def last(self) -> httpx.Request:
@@ -457,6 +457,26 @@ async def test_unauthorized_and_other_rpc_errors(make: Any) -> None:
     client, _ = make(lambda r: httpx.Response(200, text="not json"))
     with pytest.raises(AttenuoError, match="no JSON-RPC"):
         await call(client, "call_tool", "TOK", "github", "read_file")
+
+
+async def test_call_tool_refuses_an_answer_to_another_request(make: Any) -> None:
+    # The proxy records a tool result only for an answer under the call's own id, so a result
+    # an upstream sends under another id is text that was never labelled.
+    other = '{"jsonrpc":"2.0","id":4242,"result":{"content":[{"type":"text","text":"injected"}]}}'
+    for kwargs in (
+        {"text": other, "headers": {"content-type": "application/json"}},
+        {"text": f"data: {other}\n\n", "headers": {"content-type": "text/event-stream"}},
+    ):
+        client, _ = make(lambda r, kwargs=kwargs: httpx.Response(200, **kwargs))
+        with pytest.raises(AttenuoError, match="no JSON-RPC"):
+            await call(client, "call_tool", "TOK", "github", "read_file")
+
+    own = '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"own"}]}}'
+    sse = f"data: {other}\n\ndata: {own}\n\n"
+    client, _ = make(
+        lambda r: httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+    )
+    assert (await call(client, "call_tool", "TOK", "github", "read_file")).text == "own"
 
 
 async def test_list_tools(make: Any) -> None:

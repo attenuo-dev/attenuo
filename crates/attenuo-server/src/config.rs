@@ -24,8 +24,8 @@ mod store;
 mod tenancy;
 
 pub use console_oidc::{
-    check_roles, roles_from_toml, CheckedOidc, ConsoleOidcSection, ConsoleRoleMapping,
-    CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+    check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
+    ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
@@ -33,9 +33,9 @@ pub use store::{
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
 pub use tenancy::{
-    share_part, tenants_total, ExplicitShares, TenancySection, TenancyVaultSection, TenantCaps,
-    TenantTotals, TenantVaultKey, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE,
-    MAX_KEY_PREFIX, MAX_POLICY_BYTES,
+    default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, TenancySection,
+    TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey, Unfit,
+    DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES,
 };
 
 /// Environment variable that names the config file when `--config` is not given.

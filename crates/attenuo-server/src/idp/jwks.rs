@@ -275,34 +275,70 @@ pub(crate) fn entry_client_and_ca_digest(
 
 thread_local! {
     /// The egress rule of the tenant whose clients are being made on this thread
-    /// ([`with_egress`]); `None` for the platform's.
-    static BUILD_EGRESS: std::cell::RefCell<Option<crate::tenancy::egress::Egress>> =
+    /// ([`with_egress`]), bound to the origins those clients learn; `None` for the
+    /// platform's.
+    static BUILD_EGRESS: std::cell::RefCell<Option<crate::tenancy::egress::ClientEgress>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with every key-fetch client it makes on this thread ([`fetch_client`],
 /// [`fetch_client_only`], [`fetch_client_with_tls`]) made under `egress`
-/// ([`crate::tenancy::egress::Egress::apply`]: names resolved through the allow list, no
-/// redirect, no proxy), and every key cache it makes ([`JwksCache`]) checking each URL against
-/// it before the fetch ([`crate::tenancy::egress::Egress::check_target`]): so a tenant's IdPs,
-/// agents, PEPs, actor trust and SPIFFE bundle sources reach only what `[tenancy]
-/// egress_allow` allows (ADR-0039 section 2, "Egress"; plan PR 8). What `f` made keeps the
-/// rule after it returns; the thread goes back to the rule it had.
-pub(crate) fn with_egress<R>(egress: &crate::tenancy::egress::Egress, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<crate::tenancy::egress::Egress>);
+/// ([`crate::tenancy::egress::ClientEgress::apply`]: names resolved through the allow list,
+/// no connection to one of the server's own listeners, no redirect, no proxy), and every key
+/// cache and SPIFFE bundle source it makes ([`JwksCache`], `crate::client_spiffe`) checking
+/// each URL against it before the fetch
+/// ([`crate::tenancy::egress::ClientEgress::check_target`]): so a tenant's IdPs, agents,
+/// PEPs, actor trust and SPIFFE bundle sources reach only what `[tenancy] egress_allow`
+/// allows (ADR-0039 section 2, "Egress"; plan PR 8). The clients of one call share one set of
+/// origins, made for `tenant` alone ([`crate::tenancy::egress::Egress::for_fetches`]): each
+/// key source adds the origins of the URLs its entry names, and learns a few more as it
+/// fetches ([`crate::tenancy::egress::ClientEgress::for_source`]); a client resolves a name
+/// only for an origin in the set. What `f` made keeps the rule after it returns; the thread
+/// goes back to the rule it had. A key source made on this thread outside such a call is the
+/// platform's: [`JwksCache::bound_to`] tells which, and a tenant's state checks that all of
+/// its sources are bound to it.
+pub(crate) fn with_egress<R>(
+    egress: &crate::tenancy::egress::Egress,
+    tenant: &str,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<crate::tenancy::egress::ClientEgress>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
             BUILD_EGRESS.with(|e| *e.borrow_mut() = previous);
         }
     }
-    let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.clone()));
+    #[cfg(test)]
+    if UNBOUND_FOR_TESTS.with(std::cell::Cell::get) {
+        // As if `f` were run outside this call: its sources get the platform's rule.
+        let previous = BUILD_EGRESS.with(|e| e.borrow_mut().take());
+        let _restore = Restore(previous);
+        return f();
+    }
+    let previous = BUILD_EGRESS.with(|e| e.borrow_mut().replace(egress.for_fetches(tenant)));
     let _restore = Restore(previous);
     f()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: when set, [`with_egress`] on this thread runs `f` with no egress rule, so the key
+    /// sources it makes are the platform's (what a source made off the thread would be).
+    pub(crate) static UNBOUND_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The discovery document's URL of the issuer `issuer`.
+fn discovery_url(issuer: &str) -> String {
+    format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    )
+}
+
 /// The egress rule clients made on this thread now are made under ([`with_egress`]).
-fn build_egress() -> Option<crate::tenancy::egress::Egress> {
+pub(crate) fn build_egress() -> Option<crate::tenancy::egress::ClientEgress> {
     BUILD_EGRESS.with(|e| e.borrow().clone())
 }
 
@@ -486,7 +522,7 @@ struct Inner<K> {
     done: watch::Sender<u64>,
     /// `[tenancy] egress_allow`, for a cache made for a tenant ([`with_egress`]): every URL is
     /// checked against it before it is fetched. `None` for the platform's caches.
-    egress: Option<crate::tenancy::egress::Egress>,
+    egress: Option<crate::tenancy::egress::ClientEgress>,
     #[cfg(test)]
     fake: Option<FakeFetch<K>>,
 }
@@ -549,6 +585,12 @@ impl<K: Clone + Send + Sync + 'static> JwksCache<K> {
         on_failure: FailurePolicy,
         parse: ParseKeys<K>,
     ) -> Self {
+        // A tenant's cache: the origins its entry names are its client's, and it learns at
+        // most a few more (a discovered `jwks_uri`).
+        let egress = build_egress().map(|e| match &jwks_url {
+            Some(url) => e.for_source([url.as_str()]),
+            None => e.for_source([discovery_url(&label).as_str()]),
+        });
         Self {
             inner: Arc::new(Inner {
                 client,
@@ -571,11 +613,20 @@ impl<K: Clone + Send + Sync + 'static> JwksCache<K> {
                     task: None,
                 }),
                 done: watch::channel(0).0,
-                egress: build_egress(),
+                egress,
                 #[cfg(test)]
                 fake: None,
             }),
         }
+    }
+
+    /// The tenant whose egress rule this cache fetches under ([`with_egress`]); `None` for a
+    /// cache of the platform's.
+    pub(crate) fn bound_to(&self) -> Option<&str> {
+        self.inner
+            .egress
+            .as_ref()
+            .map(crate::tenancy::egress::ClientEgress::tenant)
     }
 
     /// The key `pick` chooses from the cached keys. `pick` answers `Ok(None)` for "not in
@@ -796,10 +847,7 @@ impl<K> Inner<K> {
     }
 
     async fn discover(&self) -> Result<String, JwksError> {
-        let url = format!(
-            "{}/.well-known/openid-configuration",
-            self.issuer.trim_end_matches('/')
-        );
+        let url = discovery_url(&self.issuer);
         let doc = self.get_json(&url).await?;
         if doc.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
             return Err(JwksError::Unavailable(format!(
@@ -819,6 +867,7 @@ impl<K> Inner<K> {
             let parsed = reqwest::Url::parse(url).map_err(|e| {
                 JwksError::Unavailable(format!("{}: not a URL ({e})", url_for_log(url)))
             })?;
+            // The reason is in the platform's log (`ClientEgress::check_target`).
             egress
                 .check_target(&parsed)
                 .map_err(|e| JwksError::Unavailable(format!("{}: {e}", url_for_log(url))))?;
@@ -1125,7 +1174,7 @@ mod tests {
             )
         };
         let elsewhere = only(&["idp.example"]);
-        let refused = with_egress(&elsewhere, || cache("i", Some(format!("{base}/jwks"))));
+        let refused = with_egress(&elsewhere, "t", || cache("i", Some(format!("{base}/jwks"))));
         let Err(JwksError::Unavailable(msg)) =
             refused.key_for(Some("a"), Algorithm::EdDSA).bounded().await
         else {
@@ -1134,13 +1183,13 @@ mod tests {
         assert!(!msg.contains("idp.example"), "{msg}");
         // Loopback allowed: the direct URL is fetched, the discovered off-list `jwks_uri` is not.
         let loopback = only(&["127.0.0.1/32"]);
-        let direct = with_egress(&loopback, || cache("i", Some(format!("{base}/jwks"))));
+        let direct = with_egress(&loopback, "t", || cache("i", Some(format!("{base}/jwks"))));
         direct
             .key_for(Some("a"), Algorithm::EdDSA)
             .bounded()
             .await
             .unwrap();
-        let discovered = with_egress(&loopback, || cache(&base, None));
+        let discovered = with_egress(&loopback, "t", || cache(&base, None));
         let Err(JwksError::Unavailable(msg)) = discovered
             .key_for(Some("a"), Algorithm::EdDSA)
             .bounded()

@@ -1,0 +1,39 @@
+[package]
+name = "attenuo-kms"
+description = "Key wrapping for attenuo's customer-held encryption keys: the KeyWrapper interface, the file backend and the per-tenant key cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+keywords = ["encryption", "kms", "key-wrapping", "agents"]
+categories = ["cryptography"]
+
+[features]
+default = []
+# A fake key wrapper with failure hooks and a clock the test moves by hand, for this crate's
+# tests and for the tests of the crates that will use it. Never on in a release build.
+testing = []
+
+[dependencies]
+# The canonical JSON of the wrap context (the associated data) and tenant names.
+attenuo-core = { workspace = true }
+base64 = { workspace = true }
+ring = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+# The boot clock (`CLOCK_BOOTTIME`), the key file's owner and opening it without blocking,
+# and marking the process not dumpable, all without `unsafe`. The version the workspace
+# already uses.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "time"] }
+
+[dev-dependencies]
+# Enables the `testing` hooks for this crate's own integration tests.
+attenuo-kms = { path = ".", features = ["testing"] }
+tempfile = { workspace = true }

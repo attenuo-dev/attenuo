@@ -125,6 +125,7 @@ mod cluster;
 mod console;
 mod deliveries;
 pub(crate) mod digest;
+mod enable;
 mod export_cursor;
 pub(crate) mod import;
 mod leases;
@@ -174,6 +175,9 @@ pub use cluster::{
 };
 pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 pub use digest::TableDigest;
+pub use enable::enable_tenancy;
+#[cfg(any(test, feature = "testing"))]
+pub use enable::migrate_lock_id_for_tests;
 pub use import::{
     import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
     DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
@@ -181,10 +185,12 @@ pub use import::{
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
+#[cfg(any(test, feature = "testing"))]
+pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
     CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    KEY_CEILING_CONTEXT,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
@@ -826,9 +832,14 @@ pub(crate) enum Scope<'a> {
     None,
     /// The rows of one tenant, to read and write.
     Tenant(&'a TenantId),
-    /// Every tenant's rows, to read only (the policies let no write through): the audit
-    /// retention floor, which counts the leases of every tenant, since the audit chain is
-    /// shared. `attenuo store import` sets it in its own transactions (`import.rs`).
+    /// Every tenant's rows, to read only (the policies of the tenant tables let no write
+    /// through): the audit retention floor, which counts the leases of every tenant, since
+    /// the audit chain is shared. `attenuo store import` sets it in its own transactions
+    /// (`import.rs`). It is also the only scope in which the platform table `tenant_names`
+    /// is read or written, by any role: its row-level security is forced, so the schema's
+    /// owner too must set it, or the owner's update of a name (serving a retired name again,
+    /// repairing a row) changes 0 rows with no error. Those two changes are the owner's alone
+    /// (`tenant_names_guard`); the runtime role only inserts a served name and retires one.
     Platform,
 }
 
@@ -1584,6 +1595,21 @@ impl PostgresLeaseStore {
                     None => None,
                 };
                 log::import_verdict(marker.as_deref())?;
+                // A schema that may hold records of a format this build does not read is not
+                // opened, by the lease store either.
+                let reader = conn.query(
+                    "SELECT value FROM audit_meta WHERE key = 'min_reader_version'",
+                    &[],
+                    deadline,
+                )?;
+                let reader: Option<String> = match reader.first() {
+                    Some(r) => Some(r.try_get(0).map_err(db_error)?),
+                    None => None,
+                };
+                crate::log::check_reader_version(
+                    reader.as_deref(),
+                    crate::log::reader_for(&config.schema),
+                )?;
                 let rows = conn.query(
                     "SELECT key, value FROM budget_meta \
                      WHERE key IN ('value_key', 'span_key', 'user_key')",

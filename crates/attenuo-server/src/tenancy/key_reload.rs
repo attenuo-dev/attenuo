@@ -50,7 +50,9 @@ use crate::error::ApiError;
 use crate::issuer_keys::IssuerKeys;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
-use crate::tenancy::keys::{kids_of, shared_kid, KeyLoadError, KeyRead};
+use crate::tenancy::keys::{
+    contest_kids, kids_of, shared_kid, Claim, KeyLoadError, KeyRead, Missing,
+};
 
 /// The audit record's tool, as the default tenant's keys reload.
 const TOOL: &str = "admin.keys.reload";
@@ -59,7 +61,8 @@ const TOOL: &str = "admin.keys.reload";
 const UNCHANGED: &str = "the tenant's signing key and verifying keys in force are unchanged";
 
 /// The body of a tenant's keys reload: empty, or overrides of two refusals, as for the
-/// default tenant (`allow_mismatch` has no meaning here: no config file is read).
+/// default tenant (`allow_mismatch` has no meaning here: no config file is read), and the
+/// hold of a tenant whose dropped key the sink cannot rule out.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantKeysReloadBody {
@@ -71,6 +74,13 @@ pub struct TenantKeysReloadBody {
     /// tenant's chain holds, or signs them now (`keys_reload_drops_audit_key` without it).
     #[serde(default)]
     pub allow_drop_audit_key: bool,
+    /// Drop the keys anyway when the sink's checkpoint of the tenant's chain does not verify
+    /// under the new keys, or the sink cannot be read to tell (`keys_reload_drops_reference_key`
+    /// without it): the dropped keys are trusted no more, and the tenant is held with no keys
+    /// until a reload judges its chain under the keys it reads. For a key that must go at once,
+    /// such as a stolen one, while the sink is down.
+    #[serde(default)]
+    pub allow_hold_unjudged: bool,
 }
 
 /// `POST /t/{tenant}/admin/keys/reload` (role `admin`, a tenant route, mounted only with
@@ -99,13 +109,18 @@ pub(crate) async fn reload_own_keys(
 
 /// The `kid`s of the platform's keys, which no tenant may use: the default tenant's verifying
 /// keys (its JWKS, the signing key and the retired ones), the key that signs the store's own
-/// chain, and every key that chain trusts, a dropped key kept under a ceiling among them. Read
+/// chain, and every key that chain trusts, a dropped key kept under a ceiling among them, and
+/// the platform chain's key and the keys it trusts. Read
 /// under the keyring lock ([`crate::tenant::TenantRegistry::lock_keyring`]).
 pub(crate) fn platform_kids(state: &AppState) -> BTreeSet<String> {
     let audit = state.unscoped_audit();
     let mut kids = kids_of(&state.tenants().default_tenant().keys());
     kids.extend(audit.checkpoint_signer_kid());
     kids.extend(audit.checkpoint_trust().kids().map(str::to_owned));
+    // The platform chain's key, which no tenant may claim either.
+    let platform = TenantId::platform();
+    kids.extend(audit.chain_signer_kid(&platform));
+    kids.extend(audit.chain_trust(&platform).kids().map(str::to_owned));
     kids
 }
 
@@ -134,15 +149,147 @@ pub(crate) fn lock_for_platform_keys<'a>(
     (guard, clash)
 }
 
-/// The `kid`s of every tenant's keys but `tenant`'s, by tenant.
-fn other_tenants_kids(state: &AppState, tenant: &str) -> Vec<(String, BTreeSet<String>)> {
-    state
-        .tenants()
-        .keyring()
+/// The claims of the enabled tenants other than `except` that have no keys in force: their
+/// keys read now from where the platform keeps them, as a tenants reload reads them (a
+/// missing signing key made, but in memory only and never put in force: [`Missing::Claim`],
+/// so a tenant with only retired keys claims them as it would there). A tenant's keys reload
+/// contests over these too, so it settles a `kid` the way the next tenants reload, takeover
+/// or start will: the claim set is every registered tenant's keys, keyless ones included. A
+/// read that fails, or holds a key of the platform's, is no claim, as there.
+///
+/// # Errors
+///
+/// A read that was late (a slow Vault): a tenants reload might read it in time and find a
+/// claim, so the keys reload is refused for now rather than settled without it.
+async fn keyless_claims(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    except: &str,
+) -> Result<Vec<Claim>, String> {
+    let keyring = state.tenants().keyring();
+    let others = state.tenants().others();
+    let specs: Vec<Arc<crate::tenancy::spec::TenantSpec>> = keyring
+        .iter()
+        .filter(|(name, entry)| name.as_str() != except && entry.keys().is_err())
+        .filter_map(|(name, _)| {
+            others
+                .entries
+                .get(name)
+                .filter(|e| e.enabled())
+                .and_then(|e| e.spec.clone())
+        })
+        .collect();
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let platform = platform_kids(state);
+    let (read, late) = read_keys_noting_late(state, tenancy, specs, Missing::Claim).await;
+    if let Some(name) = late.first() {
+        // A tenants reload could read it and find a claim: no claim is left out for being
+        // slow. The other tenant is not named to this tenant's admin.
+        tracing::warn!(
+            tenant = %except,
+            late = %name,
+            "a tenant's keys reload is refused for now: another tenant's key, which the \
+             reload must settle against, was not read in time"
+        );
+        return Err(
+            "the key of another tenant, which these keys are settled against, was not read \
+             in time"
+                .to_owned(),
+        );
+    }
+    Ok(read
+        .into_iter()
+        .filter_map(|(name, (_, keys))| {
+            let k = keys.ok()?;
+            let kids = kids_of(&k);
+            kids.is_disjoint(&platform).then(|| Claim::of(&name, &k))
+        })
+        .collect())
+}
+
+/// Settle the keys `new` of `tenant` against the platform's keys and every other registered
+/// tenant's keys: those in force, and `keyless` (the keys read now of the tenants with none in
+/// force, [`keyless_claims`]; one that has keys in force by now is taken as in force). A `kid`
+/// of the platform's refuses the tenant; a `kid` another tenant claims too is settled by
+/// [`contest`](crate::tenancy::keys::contest), the rule of a start, a tenants reload and a
+/// takeover, over the same claims.
+///
+/// A tenant's keys reload changes only that tenant and the tenants that lose a key to it:
+/// those with keys in force that list among their retired keys the key `tenant` signs with.
+/// Any other `kid` the claims share (between two other tenants, a keyless one among them) is
+/// left as it is in force, and settled by the next tenants reload, takeover or start, which
+/// read every tenant's files; so one tenant's reload never takes keys from a tenant it does
+/// not take a key from.
+///
+/// # Errors
+///
+/// Why `tenant` is refused the keys ([`KeyLoadError::Shared`]): the answer names no other
+/// tenant (the log does, and the refusal is counted). Otherwise answers the tenants with keys
+/// in force that lose a key to it (each lists among its retired keys the key `tenant` signs
+/// with), with why.
+fn settle_against(
+    state: &AppState,
+    tenant: &str,
+    new: &IssuerKeys,
+    keyless: &[Claim],
+) -> Result<BTreeMap<String, KeyLoadError>, KeyLoadError> {
+    if let Some(e) = shared_kid(
+        tenant,
+        &kids_of(new),
+        &platform_kids(state),
+        std::iter::empty(),
+    ) {
+        return Err(e);
+    }
+    let keyring = state.tenants().keyring();
+    let in_force: Vec<Claim> = keyring
         .iter()
         .filter(|(n, _)| n.as_str() != tenant)
-        .filter_map(|(n, k)| k.keys().ok().map(|k| (n.clone(), kids_of(&k))))
-        .collect()
+        .filter_map(|(n, k)| k.keys().ok().map(|k| Claim::of(n, &k)))
+        .collect();
+    let mut others: Vec<Claim> = keyless
+        .iter()
+        .filter(|c| c.name != tenant && !in_force.iter().any(|f| f.name == c.name))
+        .cloned()
+        .collect();
+    others.extend(in_force);
+    let mine = Claim::of(tenant, new);
+    let claims: Vec<Claim> = others
+        .iter()
+        .cloned()
+        .chain(std::iter::once(mine.clone()))
+        .collect();
+    let mut refused = contest_kids(&claims);
+    match refused.remove(tenant) {
+        Some((kid, e)) => {
+            tracing::warn!(
+                tenant = %tenant,
+                error = %e,
+                "a tenant's keys reload is refused a key another tenant claims too"
+            );
+            state.metrics.tenant_key_shared();
+            Err(KeyLoadError::Shared(format!(
+                "tenant `{tenant}`: the key `{kid}` is claimed by another tenant too, and a \
+                 `kid` belongs only to the one tenant that signs with it, so these keys are \
+                 refused; a tenant signs and verifies with keys of its own only"
+            )))
+        }
+        None => {
+            // Only the tenants with keys in force that list the key `tenant` signs with.
+            Ok(refused
+                .into_iter()
+                .filter(|(name, _)| {
+                    others
+                        .iter()
+                        .any(|o| o.name == *name && o.kids.contains(&mine.signing))
+                        && keyring.get(name).is_some_and(|k| k.keys().is_ok())
+                })
+                .map(|(name, (_, e))| (name, e))
+                .collect())
+        }
+    }
 }
 
 /// Reload the keys of `tenant` (a tenant other than the default) for the operator `who`, and
@@ -232,14 +379,42 @@ pub async fn reload_tenant_keys(
                 })
         })
         .await;
+    // A tenant with no keys gets them only once its chain is judged under them
+    // ([`judge_before_keys`]).
+    let read = if current.is_none() {
+        let judged = judge_before_keys(
+            state,
+            [(tenant.to_owned(), (String::new(), read))]
+                .into_iter()
+                .collect(),
+            Judge::Keyless,
+        )
+        .await;
+        // A rollback found there: nothing is written, not even a `deny` into the chain.
+        if let Some(found) = rollback_found(state) {
+            return Err(found);
+        }
+        judged
+            .into_values()
+            .next()
+            .map_or_else(|| Err(KeyLoadError::Signer("not read".into())), |(_, r)| r)
+    } else {
+        read
+    };
     let new = match read {
         Ok(new) => new,
         Err(e) => {
-            let refusal = ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                e.code(),
-                format!("tenant `{tenant}`: {e}; {UNCHANGED}"),
-            );
+            let text = format!("tenant `{tenant}`: {e}; {UNCHANGED}");
+            let refusal = if matches!(e, KeyLoadError::Unjudged(_)) {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    text,
+                )
+                .with_description("tenant_chain_unjudged")
+            } else {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), text)
+            };
             return Err(refused(state, &id, who, json!({}), refusal, now).await);
         }
     };
@@ -254,14 +429,23 @@ pub async fn reload_tenant_keys(
             "verifying_kids": new_kids,
         })
     };
-    // Never a key of the platform's or of another tenant's.
-    let others = other_tenants_kids(state, tenant);
-    if let Some(e) = shared_kid(
-        tenant,
-        &kids_of(&new),
-        &platform_kids(state),
-        others.iter().map(|(n, k)| (n.as_str(), k.clone())),
-    ) {
+    // Never a key of the platform's, and a `kid` another tenant claims too goes to the one
+    // that signs with it ([`contest`]), over the keys of every registered tenant, those with
+    // none in force included. Checked again under the keyring lock.
+    let keyless = match keyless_claims(state, &tenancy, tenant).await {
+        Ok(claims) => claims,
+        Err(why) => {
+            let refusal = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                format!("tenant `{tenant}`: {why}; {UNCHANGED}"),
+            )
+            .with_description("tenant_keys_unsettled")
+            .with_retry_after(1);
+            return Err(refused(state, &id, who, kid_args(), refusal, now).await);
+        }
+    };
+    if let Err(e) = settle_against(state, tenant, &new, &keyless) {
         let refusal = shared_refusal(&e);
         return Err(refused(state, &id, who, kid_args(), refusal, now).await);
     }
@@ -315,6 +499,43 @@ pub async fn reload_tenant_keys(
         return Err(refused(state, &id, who, args, refusal, now).await);
     }
     let changed = new_kids != old_kids;
+    let removed: Vec<String> = old_kids
+        .iter()
+        .filter(|k| !new_kids.contains(k))
+        .cloned()
+        .collect();
+    // On Postgres, keys that do not verify the newest checkpoint of the tenant's chain in the
+    // sink are never put in force by a reload that drops a key, `allow_drop_audit_key` or
+    // not: at the next takeover, restart or reconnect the chain could not be judged against
+    // the sink, the tenant would be held with no keys, and with no keys no checkpoint under
+    // the new key would ever reach the sink. Drop the key once a checkpoint signed with a key
+    // that stays has been delivered.
+    // With `allow_hold_unjudged` the keys go anyway and the tenant is held with no keys
+    // instead: its chain is judged under the keys a later reload reads before any go in force.
+    let hold = if removed.is_empty() {
+        None
+    } else {
+        match reference_unverified(state, &id, &new).await {
+            Some(why) if opts.allow_hold_unjudged => Some(why),
+            Some(why) => {
+                let mut args = kid_args();
+                args["removed"] = json!(removed);
+                let refusal = ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "keys_reload_drops_reference_key",
+                    format!(
+                        "tenant `{tenant}`: {why}. Keep the key that signed it among the \
+                         tenant's retired keys until a checkpoint signed with a key that stays \
+                         has reached the sink, or send {{\"allow_hold_unjudged\": true}} to drop \
+                         it now and hold the tenant with no keys until a reload judges its chain; \
+                         {UNCHANGED}"
+                    ),
+                );
+                return Err(refused(state, &id, who, args, refusal, now).await);
+            }
+            None => None,
+        }
+    };
     // The `iss`, `aud` and lifetimes changed in the tenant's spec in force: put in force too,
     // with the same keys, so a changed `default_ttl_seconds` takes effect at this reload on
     // every node that makes it.
@@ -324,11 +545,6 @@ pub async fn reload_tenant_keys(
     let added: Vec<String> = new_kids
         .iter()
         .filter(|k| !old_kids.contains(k))
-        .cloned()
-        .collect();
-    let removed: Vec<String> = old_kids
-        .iter()
-        .filter(|k| !new_kids.contains(k))
         .cloned()
         .collect();
     let mut warnings: Vec<String> = removed
@@ -347,8 +563,14 @@ pub async fn reload_tenant_keys(
                 .join(", ")
         ));
     }
+    if let Some(why) = &hold {
+        warnings.push(format!(
+            "tenant `{tenant}` is held with no keys ({why}): it serves nothing until a reload \
+             judges its chain under the keys it reads"
+        ));
+    }
     let issuer = new.issuer.config().issuer.clone();
-    let args = json!({
+    let mut args = json!({
         "tenant": tenant,
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -358,15 +580,27 @@ pub async fn reload_tenant_keys(
         "added": added,
         "removed": removed,
     });
+    if let Some(why) = &hold {
+        args["held"] = json!(true);
+        args["held_reason"] = json!(why);
+    }
     let name = tenant.to_owned();
     let answer_signing = new_signing.clone();
-    let swapped = changed || config_changed || current.is_none();
+    let was_keyless = current.is_none();
+    let swapped = changed || config_changed || was_keyless;
     let drops = !removed.is_empty();
     // A reload sent with a flag that waives a refusal (`allow_drop_current`,
-    // `allow_drop_audit_key`) overrides a check that guards the tenant's trust: it is applied
-    // only with its record.
-    let overrides = opts.allow_drop_current || opts.allow_drop_audit_key;
-    let new_kid_set = kids_of(&new);
+    // `allow_drop_audit_key`, `allow_hold_unjudged`) overrides a check that guards the
+    // tenant's trust: it is applied only with its record.
+    let overrides =
+        opts.allow_drop_current || opts.allow_drop_audit_key || opts.allow_hold_unjudged;
+    let held = hold.is_some();
+    let hold_text = hold.map(|why| {
+        format!(
+            "its keys reload dropped a key the rollback reference could not be judged without \
+             ({why}): it has no keys until a reload judges its chain"
+        )
+    });
     let refusal_args = args.clone();
     #[cfg(test)]
     let hook = tenancy
@@ -452,54 +686,99 @@ pub async fn reload_tenant_keys(
                 s.tenants().note_reload();
                 return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)));
             }
+            let mut holders_changed = was_keyless;
             let refusal = {
                 // From the checks to the swap, under the keyring lock: every other change of a
                 // tenant's keys or the platform's waits, so the checks hold when the keys go in
                 // force. Nothing in here waits on a chain.
                 let _keyring = s.tenants().lock_keyring();
-                let refusal = if registered(s) {
-                    // Checked again against the keys in force now: another tenant's keys
-                    // reload, or the platform's, may have put the same key in force since the
-                    // first check.
-                    shared_kid(
-                        &name,
-                        &new_kid_set,
-                        &platform_kids(s),
-                        other_tenants_kids(s, &name)
-                            .iter()
-                            .map(|(n, k)| (n.as_str(), k.clone())),
-                    )
-                    .map(|e| shared_refusal(&e))
-                } else {
-                    Some(gone())
-                };
-                if refusal.is_none() {
-                    // The verifying set first, then the chain's signer and trust: a checkpoint
-                    // signed with the new key is never checked against a set without it.
-                    s.leadership.change_memory(|c| match entry.shared() {
-                        Some(shared) => {
-                            shared.swap(new, c);
-                            // In place: no new keys entry, so say that the keys changed.
-                            s.tenants().note_reload();
-                        }
-                        None => {
-                            let mut next = (*s.tenants().keyring()).clone();
-                            next.insert(name.clone(), Arc::new(entry.with_keys(new)));
-                            s.tenants().replace_keyring(c, Arc::new(next));
-                        }
-                    })?;
-                    let now_in_force = s.tenants().tenant_keys(&name);
-                    if !crate::state::install_chain_key(s, &name, now_in_force.as_deref()) {
-                        // Not expected: the checks above hold under the keyring lock.
-                        tracing::error!(
-                            tenant = %name,
-                            "the tenant's chain keys are another chain's: its chain has no key \
-                             and fails closed"
+                if let Some(text) = hold_text.filter(|_| registered(s)) {
+                    // Held: the tenant's entry has no keys and its chain neither signs nor
+                    // trusts, so nothing the dropped keys signed counts, and the new keys go
+                    // in force only through a reload that judges the chain. No other tenant
+                    // loses a key to keys that are not put in force.
+                    s.leadership.change_memory(|c| {
+                        let mut next = (*s.tenants().keyring()).clone();
+                        next.insert(
+                            name.clone(),
+                            Arc::new(entry.replaced(
+                                entry.issuer_url().to_owned(),
+                                Err(KeyLoadError::Unjudged(text)),
+                            )),
                         );
-                        crate::state::install_chain_key(s, &name, None);
+                        s.tenants().replace_keyring(c, Arc::new(next));
+                    })?;
+                    crate::state::install_chain_key(s, &name, None);
+                    holders_changed = true;
+                    None
+                } else {
+                    let settled = if registered(s) {
+                        // Checked again against the keys in force now: another tenant's keys
+                        // reload, a tenants reload, or the platform's keys reload may have put the
+                        // same key in force since the first check. The keyless claims are those of
+                        // the first check (a read cannot wait under this lock), so they can only
+                        // repeat its answer; they are passed so that both checks settle one claim
+                        // set.
+                        settle_against(s, &name, &new, &keyless).map_err(|e| shared_refusal(&e))
+                    } else {
+                        Err(gone())
+                    };
+                    let refusal = settled.as_ref().err().cloned();
+                    if let Ok(losers) = settled {
+                        // The tenants that list among their retired keys a key this one signs with
+                        // lose their keys first ([`contest`]), so the store never sees one key on
+                        // two chains. Then the verifying set, then the chain's signer and trust: a
+                        // checkpoint signed with the new key is never checked against a set
+                        // without it.
+                        s.leadership.change_memory(|c| {
+                            if !losers.is_empty() {
+                                let mut next = (*s.tenants().keyring()).clone();
+                                for (lost, why) in &losers {
+                                    if let Some(k) = next.get(lost) {
+                                        let refused =
+                                            k.replaced(k.issuer_url().to_owned(), Err(why.clone()));
+                                        next.insert(lost.clone(), Arc::new(refused));
+                                    }
+                                }
+                                s.tenants().replace_keyring(c, Arc::new(next));
+                            }
+                            match entry.shared() {
+                                Some(shared) => {
+                                    shared.swap(new, c);
+                                    // In place: no new keys entry, so say that the keys changed.
+                                    s.tenants().note_reload();
+                                }
+                                None => {
+                                    let mut next = (*s.tenants().keyring()).clone();
+                                    next.insert(name.clone(), Arc::new(entry.with_keys(new)));
+                                    s.tenants().replace_keyring(c, Arc::new(next));
+                                }
+                            }
+                        })?;
+                        holders_changed |= !losers.is_empty();
+                        for (lost, why) in &losers {
+                            tracing::warn!(
+                                tenant = %lost,
+                                error = %why,
+                                "a tenant's key is another tenant's signing key: the tenant is \
+                                 refused it and fails closed"
+                            );
+                            s.metrics.tenant_key_shared();
+                            crate::state::install_chain_key(s, lost, None);
+                        }
+                        let now_in_force = s.tenants().tenant_keys(&name);
+                        if !crate::state::install_chain_key(s, &name, now_in_force.as_deref()) {
+                            // Not expected: the checks above hold under the keyring lock.
+                            tracing::error!(
+                                tenant = %name,
+                                "the tenant's chain keys are another chain's: its chain has no key \
+                                 and fails closed"
+                            );
+                            crate::state::install_chain_key(s, &name, None);
+                        }
                     }
+                    refusal
                 }
-                refusal
             };
             if let Some(refusal) = refusal {
                 // After the keyring lock is released: the `deny` waits on the chain as any
@@ -508,6 +787,10 @@ pub async fn reload_tenant_keys(
                 deny_args["allow_audit_id"] = json!(audit_id);
                 write_refusal(s, &id, who, deny_args, &refusal, now);
                 return Ok(Err(refusal));
+            }
+            if holders_changed {
+                // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
+                crate::tenancy::forget_unserved(s);
             }
             tracing::info!(
                 tenant = %name,
@@ -530,6 +813,7 @@ pub async fn reload_tenant_keys(
         "verifying_kids": new_kids,
         "added": added,
         "removed": removed,
+        "held": held,
         "audit_signing_kid": audit_signing_kid,
         "warnings": warnings,
         "audit_id": audit_id,
@@ -611,7 +895,7 @@ pub const KEY_READS_AT_ONCE: usize = 16;
 /// 60 s limit, so a slow Vault cannot make the takeover itself time out.
 pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 
-/// Read the keys of the tenants of `specs` (made when missing, with `generate`), with no lock
+/// Read the keys of the tenants of `specs` (a missing key answered as `missing` says), with no lock
 /// held, at most [`KEY_READS_AT_ONCE`] at a time, each within [`KEY_READ_DEADLINE`] and all
 /// within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an error (it fails closed),
 /// logged and counted (`tenant_key_reads_late_total`). A read that is late goes on on its
@@ -620,8 +904,20 @@ pub(crate) async fn read_keys(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
-    generate: bool,
+    missing: Missing,
 ) -> BTreeMap<String, KeyRead> {
+    read_keys_noting_late(state, tenancy, specs, missing)
+        .await
+        .0
+}
+
+/// [`read_keys`], with the tenants whose read was late.
+async fn read_keys_noting_late(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
+    missing: Missing,
+) -> (BTreeMap<String, KeyRead>, BTreeSet<String>) {
     #[cfg(not(test))]
     let deadline = KEY_READ_DEADLINE;
     #[cfg(test)]
@@ -641,6 +937,7 @@ pub(crate) async fn read_keys(
     let late = |why: String| Err(KeyLoadError::Signer(why));
     let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
+    let mut was_late: BTreeSet<String> = BTreeSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
     let mut reads = tokio::task::JoinSet::new();
     for spec in specs {
@@ -685,7 +982,7 @@ pub(crate) async fn read_keys(
                         tenancy.platform(),
                         &spec,
                         &s.metrics,
-                        generate,
+                        missing,
                     )
                 }),
             )
@@ -699,6 +996,7 @@ pub(crate) async fn read_keys(
             Ok(Some(Ok((name, url, read)))) => {
                 pending.remove(&name);
                 let read = read.unwrap_or_else(|_| {
+                    was_late.insert(name.clone());
                     tracing::warn!(
                         tenant = %name,
                         deadline_ms = deadline.as_millis(),
@@ -732,11 +1030,147 @@ pub(crate) async fn read_keys(
                     );
                     state.metrics.tenant_key_read_late();
                 }
+                was_late.extend(pending);
                 break;
             }
         }
     }
-    out
+    (out, was_late)
+}
+
+/// Why the keys `new` of `tenant` do not verify the newest checkpoint of its chain in the
+/// sink (`crate::rollback::FullCheck::reference_verifies`), on Postgres with a full check;
+/// `None` when they do, and elsewhere.
+async fn reference_unverified(
+    state: &Arc<AppState>,
+    tenant: &TenantId,
+    new: &IssuerKeys,
+) -> Option<String> {
+    #[cfg(feature = "postgres")]
+    {
+        let check = state.leadership.full_check().cloned()?;
+        let (tenant, keys) = (tenant.clone(), new.checkpoint_keys.clone());
+        state
+            .blocking(move |_| check.reference_verifies(&tenant, &keys).err())
+            .await
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (state, tenant, new);
+        None
+    }
+}
+
+/// `503 audit_rollback_detected` once the node found the database rolled back (by
+/// [`judge_before_keys`] or any other check): what judged keys may no longer do. A reload that
+/// judged a chain asks it before it writes anything, so it writes no record into a chain of a
+/// database found rolled back; `Leadership::may_change` alone would not say why.
+pub(crate) fn rollback_found(state: &AppState) -> Option<ApiError> {
+    #[cfg(feature = "postgres")]
+    if let Some(why) = state.leadership.rollback_detected() {
+        return Some(ApiError::from(attenuo_audit::AuditError::RollbackDetected(
+            why,
+        )));
+    }
+    let _ = state;
+    None
+}
+
+/// Which tenants' chains [`judge_before_keys`] judges.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Judge {
+    /// Those whose chain has no key in the store now (a tenants reload's first loads, the
+    /// keys reload of a tenant with no keys).
+    #[default]
+    Keyless,
+    /// At a takeover's re-read: those whose chain has no key, those whose keys read differ
+    /// from the keys their chain holds now (the keys the takeover's full check judged it
+    /// under), and the tenants that check held (`crate::rollback::FullCheck::take_held`).
+    /// Read only on Postgres, the one store with a full check.
+    Takeover(#[cfg_attr(not(feature = "postgres"), allow(dead_code))] BTreeSet<String>),
+}
+
+/// The hold of a tenant whose chain the full rollback check did not judge under the keys it
+/// is about to be given: each read of `read` that holds keys, for a tenant `which` names, has
+/// its chain judged under the keys read before they can go in force
+/// (`crate::rollback::FullCheck::judge_tenant`). A chain that is not judged (rolled back, its
+/// checkpoint in the sink does not verify under those keys, or the check cannot be made)
+/// leaves the tenant with no keys ([`KeyLoadError::Unjudged`]): it fails closed, and a later
+/// reload judges it again. A rollback found here is kept and the lease gives the lead up
+/// (`crate::cluster::Leadership::found_rollback`), as at a takeover's check. Only on Postgres
+/// with a full check; elsewhere `read` as it is. Called with no lock held: it reads the sink
+/// and the database.
+pub(crate) async fn judge_before_keys(
+    state: &Arc<AppState>,
+    read: BTreeMap<String, KeyRead>,
+    which: Judge,
+) -> BTreeMap<String, KeyRead> {
+    #[cfg(feature = "postgres")]
+    {
+        let Some(check) = state.leadership.full_check().cloned() else {
+            return read;
+        };
+        state
+            .blocking(move |s| {
+                let audit = s.unscoped_audit();
+                let due = |name: &str, t: &TenantId, k: &IssuerKeys| {
+                    let trust: BTreeSet<String> =
+                        audit.chain_trust(t).kids().map(str::to_owned).collect();
+                    match &which {
+                        Judge::Keyless => trust.is_empty(),
+                        Judge::Takeover(held) => {
+                            trust.is_empty()
+                                || held.contains(name)
+                                || trust
+                                    != k.checkpoint_keys
+                                        .kids()
+                                        .map(str::to_owned)
+                                        .collect::<BTreeSet<_>>()
+                        }
+                    }
+                };
+                read.into_iter()
+                    .map(|(name, (url, keys))| {
+                        let keys = keys.and_then(|k| match TenantId::parse(&name) {
+                            Ok(t) if due(&name, &t, &k) => {
+                                match check.judge_tenant(&t, &k.checkpoint_keys) {
+                                    Ok(()) => Ok(k),
+                                    Err(v) => {
+                                        if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
+                                            s.leadership.found_rollback(why);
+                                        }
+                                        Err(KeyLoadError::Unjudged(unjudged(&v)))
+                                    }
+                                }
+                            }
+                            _ => Ok(k),
+                        });
+                        (name, (url, keys))
+                    })
+                    .collect()
+            })
+            .await
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (state, which);
+        read
+    }
+}
+
+/// Why a tenant's chain was not judged, for its keys entry and the logs.
+#[cfg(feature = "postgres")]
+fn unjudged(v: &attenuo_audit::RollbackVerdict) -> String {
+    match v {
+        attenuo_audit::RollbackVerdict::Rollback(why) => format!(
+            "its audit chain was found rolled back before its keys went in force: {why}; this \
+             node does not lead again until it restarts"
+        ),
+        attenuo_audit::RollbackVerdict::Unavailable(why) => format!(
+            "its audit chain could not be judged against the rollback reference before its \
+             keys went in force: {why}; it has no keys until a reload judges it"
+        ),
+    }
 }
 
 /// Tests: run [`crate::tenancy::Tenancy::before_tenant_record`].
@@ -759,7 +1193,7 @@ fn record_hook(state: &AppState, tenant: &str) {
 /// is not read in time ([`read_keys`]), leaves the tenant with no keys (its chain then has no
 /// signer and trusts nothing), not with the keys it had; a key that shares a `kid` with the
 /// platform's keys (checked first) or another tenant's is refused the same way, the tenant
-/// that held a `kid` before keeping it ([`crate::tenancy::keys::add_checked`]); a missing key
+/// that signs with a `kid` keeping it ([`crate::tenancy::keys::contest`]); a missing key
 /// is never made. The overrides of a keys reload's checks are waived, as for the default
 /// tenant's keys in a takeover: the chain trusts exactly the keys read.
 ///
@@ -794,7 +1228,16 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 .and_then(|e| e.spec.clone())
         })
         .collect();
-    let mut read = read_keys(state, &tenancy, specs, false).await;
+    let read = read_keys(state, &tenancy, specs, Missing::Fail).await;
+    // A tenant whose chain the takeover's full check did not judge under the keys read (it
+    // had none, they changed since, or the check held it) is judged under them before they
+    // go in force.
+    let held_by_check = held_at_takeover(state);
+    let mut read = judge_before_keys(state, read, Judge::Takeover(held_by_check)).await;
+    // A rollback found while judging gives the lease up: this takeover serves nothing.
+    if let Some(found) = rollback_found(state) {
+        return Err(found);
+    }
     state
         .blocking(move |s| {
             let _held = held;
@@ -820,18 +1263,14 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 };
                 fresh.push((name.clone(), Arc::new(entry.replaced(url, keys))));
             }
-            crate::tenancy::keys::add_checked(
-                &mut next,
-                fresh,
-                &platform_kids(s),
-                &before,
-                &s.metrics,
-            );
+            crate::tenancy::keys::settle(&mut next, fresh, &platform_kids(s), &s.metrics);
             let next = Arc::new(next);
             s.leadership.change_memory(|c| {
                 s.tenants().replace_keyring(c, Arc::clone(&next));
             })?;
             crate::state::install_chain_keys(s, &next, &before);
+            // Each tenant's workers follow who has keys now.
+            crate::tenancy::forget_unserved(s);
             tracing::info!(
                 tenants = next.len(),
                 "takeover: every tenant's keys were read again"
@@ -839,6 +1278,21 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
             Ok::<_, ApiError>(())
         })
         .await
+}
+
+/// The tenants the takeover's full check held (`crate::rollback::FullCheck::take_held`),
+/// taken.
+fn held_at_takeover(state: &AppState) -> BTreeSet<String> {
+    #[cfg(feature = "postgres")]
+    if let Some(check) = state.leadership.full_check() {
+        return check
+            .take_held()
+            .into_keys()
+            .map(|t| t.as_str().to_owned())
+            .collect();
+    }
+    let _ = state;
+    BTreeSet::new()
 }
 
 /// At a takeover, the platform's keys win over a tenant's stale ones: every tenant whose keys,

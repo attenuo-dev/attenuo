@@ -232,6 +232,31 @@ fn a_reload_checks_the_bytes_it_digests() {
     assert!(e.contains("polic"), "{e}");
 }
 
+/// The load-time checks build a tenant's key sources as its state does: under the tenant's
+/// own egress rule, never the platform's.
+#[test]
+fn the_load_checks_build_key_sources_under_the_tenants_rule() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    // An agent with a `jwks_url`, so an agent's key source is checked too.
+    let file = f.root("acme").join("tenant.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{text}\n[[agents]]\nid = \"keyed\"\njwks_url = \"https://idp.example.com/agent-keys\"\n"),
+    )
+    .unwrap();
+    spec::CHECKED_SOURCES.with(|s| s.borrow_mut().clear());
+    f.load("acme").unwrap();
+    let seen = spec::CHECKED_SOURCES.with(|s| s.borrow().clone());
+    // The IdP's key cache and the agent's.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen.iter().all(|b| b.as_deref() == Some("acme")),
+        "{seen:?}"
+    );
+}
+
 /// A tenant file that sets a platform-only section is refused, naming the tenant, the section
 /// and the rule.
 #[test]
@@ -287,18 +312,13 @@ fn an_unknown_section_or_key_is_refused() {
     assert!(e.contains("policies_paht"), "{e}");
     f.write("acme", "[limits]\nmax_in_flight = 1\nmax_inflight = 2\n");
     assert!(f.refused("acme").contains("max_inflight"));
-    // Sections the ADR lists that no release defines yet.
-    for (toml, what) in [
-        (
-            "[[console_roles]]\nclaim = \"groups\"\n",
-            "[[console_roles]]",
-        ),
-        ("[audit.retention]\nprune = \"off\"\n", "[audit.retention]"),
-    ] {
-        f.write("acme", toml);
-        let e = f.refused("acme");
-        assert!(e.contains(what) && e.contains("not accepted"), "{e}");
-    }
+    // A section the ADR lists that no release defines yet.
+    f.write("acme", "[audit.retention]\nprune = \"off\"\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[audit.retention]") && e.contains("not accepted"),
+        "{e}"
+    );
 }
 
 /// A tenant's `[[operators]]` act in that tenant only: an entry with `scope` or `tenant` (a
@@ -342,6 +362,129 @@ fn a_tenant_file_cannot_define_a_platform_operator() {
         &format!("[[operators]]\nname = \"ops\"\ntoken_sha256 = \"{digest}\"\nrole = \"admin\"\n"),
     );
     f.load("acme").unwrap();
+}
+
+/// A tenant's `[[console_roles]]` give roles in that tenant only (ADR-0039 section 9): an entry with `scope` or `tenant` is refused, and so is an empty
+/// claim or value, a claim name with a control character or over 128 bytes, an unknown role,
+/// an unknown key and more than 32 entries; a well-formed list loads.
+#[test]
+fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
+    let f = Fixture::new();
+    let entry = "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n";
+    for extra in [
+        "scope = \"platform\"\n",
+        "tenant = \"default\"\n",
+        "tenant = \"other\"\n",
+    ] {
+        f.write("acme", &format!("{entry}{extra}"));
+        let e = f.refused("acme");
+        assert!(
+            e.contains("[[console_roles]]") && e.contains("in that tenant only"),
+            "{extra}: {e}"
+        );
+    }
+    for (toml, needle) in [
+        (
+            "[[console_roles]]\nclaim = \"\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"\"\nrole = \"admin\"\n",
+            "claim and value must not be empty",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"root\"\n",
+            "expected one of",
+        ),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\nwho = 1\n",
+            "who",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(needle), "{toml}: {e}");
+    }
+    // A claim name with a control character, or longer than 128 bytes.
+    for claim in ["gro\\nups".to_owned(), "g".repeat(129)] {
+        f.write(
+            "acme",
+            &format!("[[console_roles]]\nclaim = \"{claim}\"\nvalue = \"ops\"\nrole = \"admin\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(
+            e.contains("a name of 1 to 128 bytes with no control character"),
+            "{e}"
+        );
+    }
+    f.write(
+        "acme",
+        &format!(
+            "[[console_roles]]\nclaim = \"{}\"\nvalue = \"ops\"\nrole = \"admin\"\n",
+            "g".repeat(128)
+        ),
+    );
+    f.load("acme").unwrap();
+    f.write("acme", &entry.repeat(33));
+    assert!(f.refused("acme").contains("at most 32"));
+    f.write("acme", &entry.repeat(32));
+    let mut f = f;
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 32);
+    assert_eq!(spec.console_roles_refused, None);
+    assert_eq!(
+        spec.file.console_roles[0].role,
+        crate::operators::AdminRole::Admin
+    );
+}
+
+/// The platform's `[admin_ui.oidc] tenant_claims` names the claims a tenant may map: a tenant
+/// whose `[[console_roles]]` read another claim (or any, when the platform lists none) is
+/// still served, with no console role and the reason on its spec; listing the claim gives the
+/// roles back.
+#[test]
+fn a_tenant_mapping_a_claim_the_platform_does_not_list_has_no_console_role() {
+    let mut f = Fixture::new();
+    f.write(
+        "acme",
+        "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n\
+         [[console_roles]]\nclaim = \"email\"\nvalue = \"a@example.com\"\nrole = \"viewer\"\n",
+    );
+    // No sign-in section at all, so no claim is listed.
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 0") && why.contains("\"groups\"") && why.contains("which lists none"),
+        "{why}"
+    );
+    // One of the two claims listed: the first unlisted one is named, and nothing is kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let spec = f.load("acme").unwrap();
+    assert!(spec.file.console_roles.is_empty());
+    let why = spec.console_roles_refused.expect("the reason");
+    assert!(
+        why.contains("entry 1") && why.contains("\"email\"") && why.contains("([\"groups\"])"),
+        "{why}"
+    );
+    // Both listed: both kept.
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups", "email"]));
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.file.console_roles.len(), 2);
+    assert_eq!(spec.console_roles_refused, None);
+}
+
+/// A sign-in section that lists `claims` in `tenant_claims`.
+fn oidc_listing(claims: &[&str]) -> crate::config::ConsoleOidcSection {
+    serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example.com",
+        "client_id": "attenuo",
+        "client_secret_file": "/nonexistent",
+        "redirect_uri": "https://attenuo.example/console/callback",
+        "tenant_claims": claims,
+    }))
+    .unwrap()
 }
 
 /// `[issuer]` holds lifetimes only: no issuer, audience or key location.
@@ -402,6 +545,9 @@ fn a_key_naming_an_environment_variable_is_refused() {
 
 /// Every entry of the directory is a tenant directory with a valid name, or starts with `.`:
 /// reserved and malformed names, files and links are refused by name; the others load.
+/// `Beta` is an upper-case name; `Acme` is also the upper-case twin of a tenant, which a
+/// case-insensitive file system (macOS by default) keeps as the one directory `acme`, so
+/// it is refused as an entry of its own only where the file system lists it apart.
 #[test]
 fn reserved_and_malformed_names_are_refused() {
     let f = Fixture::new();
@@ -411,6 +557,7 @@ fn reserved_and_malformed_names_are_refused() {
         "platform",
         "attenuo-x",
         "Acme",
+        "Beta",
         "1abc",
         "a_b",
         "-a",
@@ -419,27 +566,34 @@ fn reserved_and_malformed_names_are_refused() {
     }
     std::fs::write(f.dir.join("README"), "notes").unwrap();
     std::fs::create_dir(f.dir.join(".git")).unwrap();
+    let case_twin_apart = std::fs::read_dir(&f.dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "Acme");
     let scan = f.scan();
     assert_eq!(scan.tenants.keys().collect::<Vec<_>>(), ["acme"]);
     assert!(scan.tenants["acme"].is_ok());
     let refused: Vec<&str> = scan.refused.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-        refused,
-        [
-            "-a",
-            "1abc",
-            "Acme",
-            "README",
-            "a_b",
-            "attenuo-x",
-            "default",
-            "platform"
-        ]
-    );
+    let mut want = vec![
+        "-a",
+        "1abc",
+        "Beta",
+        "README",
+        "a_b",
+        "attenuo-x",
+        "default",
+        "platform",
+    ];
+    if case_twin_apart {
+        want.insert(2, "Acme");
+    }
+    assert_eq!(refused, want);
     let why = |n: &str| scan.refused.iter().find(|(x, _)| x == n).unwrap().1.clone();
     assert!(why("default").contains("reserved"), "{}", why("default"));
     assert!(why("attenuo-x").contains("reserved"));
-    assert!(why("Acme").contains("not a tenant name"));
+    assert!(why("Beta").contains("not a tenant name"), "{}", why("Beta"));
+    if case_twin_apart {
+        assert!(why("Acme").contains("not a tenant name"), "{}", why("Acme"));
+    }
     // A file with a valid name is read as a tenant, and refused there.
     std::fs::write(f.dir.join("notes"), "x").unwrap();
     assert!(f.refused("notes").contains("not a directory"));
@@ -594,6 +748,81 @@ fn a_tenant_may_only_lower_its_caps() {
     let spec = f.load("acme").unwrap();
     assert_eq!(spec.caps.max_pending_approvals, Some(5));
     assert_eq!(spec.caps.max_live_leases, Some(3));
+}
+
+/// The platform's per-tenant overrides and the session share are the platform's: a tenant's
+/// own file cannot set `[tenancy]` (its overrides included) or `[proxy]`, and its `[limits]`
+/// may only lower the caps the platform gave it, its override included. A tenant with no
+/// override gets `[tenancy]`'s caps.
+#[test]
+fn a_tenant_cannot_raise_its_own_limits_or_set_its_override() {
+    let mut f = Fixture::new();
+    for (toml, want) in [
+        (
+            "[tenancy.overrides.acme]\nmax_sessions = 99999\nmax_in_flight = 99999\n",
+            "[tenancy] is platform-only",
+        ),
+        (
+            "[tenancy]\nmax_sessions = 99999\n",
+            "[tenancy] is platform-only",
+        ),
+        (
+            "[proxy]\nmax_sessions = 99999\n",
+            "[proxy] is platform-only",
+        ),
+        (
+            "[limits]\nmax_sessions = 99999999\n",
+            "[limits] max_sessions = 99999999 is above the platform's cap",
+        ),
+        (
+            "[limits]\nmax_sessions = 0\n",
+            "[limits] max_sessions must be at least 1",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{toml}: {e}");
+    }
+    f.write("acme", "[limits]\nmax_sessions = 5\n");
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.caps.max_sessions, 5);
+    // A tenant's own value bounds its share and nothing else: it is not set by hand, so it
+    // takes no part of the tenants' total from the others.
+    let own = spec.caps.explicit;
+    assert!(
+        !own.max_sessions && !own.max_in_flight && !own.replay_capacity && !own.audit_queue_max,
+        "a tenant's own [limits] value is not a share set by hand"
+    );
+    // The platform's override for acme: in_flight raised above `[tenancy]`'s, sessions set to
+    // 3. Acme's own file may lower them, never raise them, also back to `[tenancy]`'s.
+    f.write("other", "");
+    f.config.tenancy.as_mut().unwrap().max_in_flight = Some(2);
+    f.config.tenancy.as_mut().unwrap().overrides.insert(
+        "acme".into(),
+        crate::config::TenantOverride {
+            max_in_flight: Some(10),
+            max_sessions: Some(3),
+            ..Default::default()
+        },
+    );
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[limits] max_sessions = 5 is above the platform's cap (3)"),
+        "{e}"
+    );
+    f.write("acme", "[limits]\nmax_in_flight = 11\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("max_in_flight = 11 is above the platform's cap (10)"),
+        "{e}"
+    );
+    f.write("acme", "[limits]\nmax_sessions = 2\n");
+    let spec = f.load("acme").unwrap();
+    assert_eq!((spec.caps.max_in_flight, spec.caps.max_sessions), (10, 2));
+    let other = f.load("other").unwrap();
+    let platform = f.config.tenancy.as_ref().unwrap().caps(&f.config).unwrap();
+    assert_eq!(other.caps, platform);
+    assert_eq!(other.caps.max_in_flight, 2);
 }
 
 /// The sections are checked by the platform's own code: a policy that does not parse, an
@@ -863,6 +1092,14 @@ async fn without_tenancy_the_routes_are_absent() {
     plain.tenancy = None;
     let (app, state) = crate::build(&plain).unwrap();
     assert!(state.tenancy().is_none());
+    // No store rules run, and the platform chain has no key.
+    assert!(state.store_rules().is_none());
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&attenuo_core::TenantId::platform()),
+        None
+    );
     let token = admin_token();
     for (method, path) in [
         ("GET", "/admin/tenants"),
@@ -1089,10 +1326,7 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
     ] {
         f.write("acme", &with_url(url));
         let e = f.refused("acme");
-        assert!(
-            e.contains("one of this server's own listeners"),
-            "{url}: {e}"
-        );
+        assert!(e.contains("this server's own listeners"), "{url}: {e}");
     }
     for url in [
         "http://127.0.0.1:18081/mcp",
@@ -1103,4 +1337,49 @@ fn a_tenant_url_at_one_of_the_servers_own_listeners_is_refused_at_load() {
         f.load("acme")
             .unwrap_or_else(|e| panic!("{url} refused: {e}"));
     }
+}
+
+/// A load for a tenant's own route reads `tenant.toml` once and uses it only when it has the
+/// digest the route checked, and answers a URL the egress rule refuses without the reason;
+/// a tenants reload's load still gives the reason to the platform.
+#[test]
+fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() {
+    use sha2::Digest as _;
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let t = f.tenancy();
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let path = f.root("acme").join(spec::TENANT_FILE);
+    let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+    t.load_for_tenant_route(&id, now, None, &sha(&path))
+        .unwrap();
+    // Another `tenant.toml` than the one checked: only that, whatever it holds.
+    assert_eq!(
+        t.load_for_tenant_route(&id, now, None, &"0".repeat(64))
+            .unwrap_err(),
+        spec::RouteLoadError::FilesChanged
+    );
+    // A URL the rule refuses: a literal address outside the list.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "https://mcp.example.com/mcp",
+            "https://192.168.9.9:8443/mcp",
+        ),
+    )
+    .unwrap();
+    let platform = f.refused("acme");
+    assert!(platform.contains("the URL is refused"), "{platform}");
+    let spec::RouteLoadError::Refused(why) = t
+        .load_for_tenant_route(&id, now, None, &sha(&path))
+        .unwrap_err()
+    else {
+        panic!("refused for its files");
+    };
+    assert!(why.contains(crate::tenancy::egress::REFUSED), "{why}");
+    assert!(!why.contains("the URL is refused"), "{why}");
+    let reason = platform.split("the URL is refused: ").nth(1).unwrap();
+    assert!(!why.contains(reason), "{why}");
 }

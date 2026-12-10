@@ -864,8 +864,15 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
     use super::super::{is_step_up_route, STEP_UP_EXEMPT, STEP_UP_ROUTES};
     use crate::operators::{mounted_routes, AdminRole, ROUTE_ROLES};
     use axum::http::Method;
+    // With tenancy on the console also mounts the tenants' admin routes
+    // (`tenancy/admin_routes.rs`, with the console's own handlers in `admin_ui.rs`); a write
+    // there is checked below by its unprefixed template, as the gate matches it.
     let console = mounted_routes(
-        &[include_str!("../../admin_ui.rs"), include_str!("../mod.rs")],
+        &[
+            include_str!("../../admin_ui.rs"),
+            include_str!("../mod.rs"),
+            include_str!("../../tenancy/admin_routes.rs"),
+        ],
         true,
     );
     // The tenants' admin routes (plan PR 10): every write mounted under `/t/{tenant}/admin/`
@@ -887,6 +894,7 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
     // A floor, so a scan that finds nothing cannot pass.
     assert!(writes.len() >= 12, "{writes:?}");
     for (m, p) in &writes {
+        let p = p.strip_prefix("/t/{tenant}").unwrap_or(p);
         assert!(
             listed(m, p) || exempt(m, p),
             "{m} {p} is mounted on the console but neither in STEP_UP_ROUTES nor in STEP_UP_EXEMPT"

@@ -17,10 +17,15 @@
 //!   the signature verifies under a key its own keys file lists. Whoever holds the runtime
 //!   credential can insert a row that does not verify, which stops takeovers (fail closed),
 //!   but cannot make one that verifies.
-//! - A key ceiling ([`KeyCeiling`]) is inserted once per key and signer, never changed, and
-//!   capped at the audit head by a trigger. It counts only when it is signed under
-//!   [`KEY_CEILING_CONTEXT`] by another key the reader's keys file lists, and names a key the
-//!   file does not list whose `kid` is the digest of the public key in the row.
+//! - A key ceiling ([`KeyCeiling`]) is inserted once per chain, key and signer, never changed,
+//!   and capped at the head of its chain by a trigger. It counts only when it is signed by
+//!   another key the reader's keys file lists, and names a key the file does not list whose
+//!   `kid` is the digest of the public key in the row. A row of the default chain (`chain`
+//!   NULL) is signed under [`KEY_CEILING_CONTEXT`] over its version 1 bytes; a row of a
+//!   tenant's chain or of the platform chain (schema 20) under [`KEY_CEILING_V2_CONTEXT`] over
+//!   bytes that name the chain ([`KeyCeiling::signing_payload_in`]), and counts only for the
+//!   chain it names, read with the keys of that chain. So a row cannot be moved from one chain
+//!   to another, or between the default chain and another, and still verify.
 
 use std::collections::BTreeMap;
 
@@ -35,10 +40,21 @@ use crate::error::AuditError;
 /// Domain separation of the signature of a record of the digests in force.
 pub const IN_FORCE_CONTEXT: &str = "attenuo-cluster-in-force-v1";
 
-/// Domain separation of the signature of a stored key ceiling.
+/// Domain separation of the signature of a stored key ceiling of the default chain.
 pub const KEY_CEILING_CONTEXT: &str = "attenuo-audit-key-ceiling-v1";
 
-/// Key ceiling rows a reader looks at, at most (a runtime login could insert many).
+/// Domain separation of the signature of a stored key ceiling of a chain other than the
+/// default (a tenant's chain or the platform chain, schema 20).
+pub const KEY_CEILING_V2_CONTEXT: &str = "attenuo-audit-key-ceiling-v2";
+
+/// The first member of the bytes a key ceiling of a chain other than the default signs.
+const KEY_CEILING_V2_TAG: &str = "attenuo-key-ceiling-v2";
+
+/// Key ceiling rows one read of one chain looks at, at most, in `kid` order (a runtime login
+/// could insert many). Each read takes the rows of its own chain only, so another chain's rows
+/// never take this room. Past it, the rows of a chain that sort later are not read: the keys
+/// they would cap are not trusted for that chain (fail closed), and the read logs it. A runtime
+/// login can so make a chain's retired keys count for nothing, never for more.
 const CEILING_ROWS_MAX: i64 = 4096;
 
 /// Node rows a listing returns, newest report first.
@@ -134,6 +150,9 @@ impl InForceRecord {
 /// A stored ceiling of a dropped checkpoint key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCeiling {
+    /// The chain whose seq the ceiling is: `None` for the default chain, else the name of a
+    /// tenant's chain or `platform` (schema 20).
+    pub chain: Option<String>,
     /// The dropped key.
     pub kid: String,
     /// The key that signed the row (the leader's signing key when it was written).
@@ -149,7 +168,7 @@ pub struct KeyCeiling {
 }
 
 impl KeyCeiling {
-    /// The bytes the signature of a ceiling covers.
+    /// The bytes the signature of a ceiling of the default chain covers (version 1).
     pub fn signing_payload(kid: &str, public_key: &[u8], ceiling: u64) -> Vec<u8> {
         format!(
             "attenuo audit key ceiling\nkid {kid}\nkey {}\nceiling {ceiling}",
@@ -158,19 +177,73 @@ impl KeyCeiling {
         .into_bytes()
     }
 
-    /// `Ok` when the row counts for a reader whose keys file lists `keys`: it names a key
-    /// `keys` does not list, its public key is the one its `kid` is the digest of (and not a
-    /// weak one), it is signed by another key, one `keys` lists, and the signature verifies.
+    /// The bytes the signature of a ceiling of the chain `chain` (a tenant's chain or the
+    /// platform chain) covers: the JSON array `["attenuo-key-ceiling-v2", chain, kid,
+    /// public_key, ceiling]`, the public key in lowercase hex and the ceiling a number, in
+    /// compact form. Writing a JSON value of strings and a number cannot fail, so there is no
+    /// error to pass on and no empty payload is ever signed or checked.
+    pub fn signing_payload_in(chain: &str, kid: &str, public_key: &[u8], ceiling: u64) -> Vec<u8> {
+        serde_json::Value::Array(vec![
+            KEY_CEILING_V2_TAG.into(),
+            chain.into(),
+            kid.into(),
+            hex::encode(public_key).into(),
+            ceiling.into(),
+        ])
+        .to_string()
+        .into_bytes()
+    }
+
+    /// The context and the bytes the signature of this row covers: version 1 for the default
+    /// chain, version 2, naming the chain, for any other.
+    fn signed_bytes(&self) -> (&'static str, Vec<u8>) {
+        match &self.chain {
+            None => (
+                KEY_CEILING_CONTEXT,
+                Self::signing_payload(&self.kid, &self.public_key, self.ceiling),
+            ),
+            Some(chain) => (
+                KEY_CEILING_V2_CONTEXT,
+                Self::signing_payload_in(chain, &self.kid, &self.public_key, self.ceiling),
+            ),
+        }
+    }
+
+    /// `Ok` when the row counts for a reader of the default chain whose keys file lists `keys`
+    /// ([`verify_in`](Self::verify_in) with no chain).
     ///
     /// # Errors
     ///
     /// Why not, as text.
     pub fn verify(&self, keys: &CheckpointKeys) -> Result<(), String> {
+        self.verify_in(None, keys)
+    }
+
+    /// `Ok` when the row counts for a reader of the chain `chain` (`None`: the default chain)
+    /// whose keys of that chain are `keys`: it is a row of that chain, it names a key `keys`
+    /// does not list, its public key is the one its `kid` is the digest of (and not a weak
+    /// one), it is signed by another key, one `keys` lists and not as a source store's key,
+    /// and the signature verifies over the bytes of that chain's form (version 1 for the
+    /// default chain, version 2 naming the chain for any other).
+    ///
+    /// # Errors
+    ///
+    /// Why not, as text.
+    pub fn verify_in(&self, chain: Option<&str>, keys: &CheckpointKeys) -> Result<(), String> {
+        if self.chain.as_deref() != chain {
+            return Err("a ceiling of another chain".into());
+        }
+        if matches!(chain, Some("" | "default")) {
+            return Err("a ceiling names the default chain by name".into());
+        }
         if keys.contains(&self.kid) {
             return Err("the keys file lists the key: it is trusted for every seq".into());
         }
         if self.signer_kid == self.kid {
             return Err("signed by the key it bounds".into());
+        }
+        if keys.is_source(&self.signer_kid) {
+            return Err("signed by a source store's key".into());
         }
         let Ok(raw) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
             return Err("the public key is not 32 bytes".into());
@@ -181,12 +254,8 @@ impl KeyCeiling {
         if attenuo_token::Issuer::public_key_id(raw) != self.kid {
             return Err("the kid is not the digest of the public key".into());
         }
-        keys.verify_by(
-            &self.signer_kid,
-            KEY_CEILING_CONTEXT,
-            &Self::signing_payload(&self.kid, &self.public_key, self.ceiling),
-            &self.signature,
-        )
+        let (context, payload) = self.signed_bytes();
+        keys.verify_by(&self.signer_kid, context, &payload, &self.signature)
     }
 }
 
@@ -228,13 +297,15 @@ macro_rules! ceiling_columns {
     () => {
         concat!(
             "kid, signer_kid, public_key, ceiling, signature, ",
-            utc!("recorded_at")
+            utc!("recorded_at"),
+            ", chain"
         )
     };
 }
 
 fn ceiling_of(row: &tokio_postgres::Row) -> Result<KeyCeiling, AuditError> {
     Ok(KeyCeiling {
+        chain: get(row, 6)?,
         kid: get(row, 0)?,
         signer_kid: get(row, 1)?,
         public_key: get(row, 2)?,
@@ -244,10 +315,10 @@ fn ceiling_of(row: &tokio_postgres::Row) -> Result<KeyCeiling, AuditError> {
     })
 }
 
-/// Every stored key ceiling that counts for a reader whose keys file lists `keys`
-/// ([`KeyCeiling::verify`]), as `kid` to (public key, ceiling): the lowest ceiling of the rows
-/// of one key that verify. Rows that do not verify are passed over (a key with none is not
-/// trusted at all).
+/// Every stored key ceiling of the default chain that counts for a reader whose keys file
+/// lists `keys` ([`KeyCeiling::verify`]), as `kid` to (public key, ceiling): the lowest ceiling
+/// of the rows of one key that verify. Rows that do not verify are passed over (a key with
+/// none is not trusted at all); rows of other chains are not read.
 ///
 /// # Errors
 ///
@@ -260,14 +331,66 @@ pub(super) fn verified_ceilings(
         concat!(
             "SELECT ",
             ceiling_columns!(),
-            " FROM audit_key_ceilings ORDER BY kid, signer_kid LIMIT $1"
+            " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid LIMIT $1"
         ),
         &[&CEILING_ROWS_MAX],
     )?;
+    full_read(&rows, None);
+    lowest_verified(&rows, None, keys)
+}
+
+/// [`verified_ceilings`] for the chain of `chain` (a tenant's chain or the platform chain):
+/// its own rows only, each verified as a row of that chain under `keys`, the keys that chain
+/// trusts for every row ([`KeyCeiling::verify_in`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn verified_chain_ceilings(
+    tx: &mut Tx<'_>,
+    chain: &attenuo_core::TenantId,
+    keys: &CheckpointKeys,
+) -> Result<BTreeMap<String, (Vec<u8>, u64)>, AuditError> {
+    if chain.is_default() {
+        return verified_ceilings(tx, keys);
+    }
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            " FROM audit_key_ceilings WHERE chain = $1 ORDER BY kid, signer_kid LIMIT $2"
+        ),
+        &[&chain.as_str(), &CEILING_ROWS_MAX],
+    )?;
+    full_read(&rows, Some(chain.as_str()));
+    lowest_verified(&rows, Some(chain.as_str()), keys)
+}
+
+/// Log a read of the key ceilings of `chain` (`None`: the default chain) that reached
+/// [`CEILING_ROWS_MAX`]: rows past it were not read.
+fn full_read(rows: &[tokio_postgres::Row], chain: Option<&str>) {
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
+        tracing::warn!(
+            chain = chain.unwrap_or("default"),
+            rows = CEILING_ROWS_MAX,
+            "the key ceilings of the chain fill a read: rows past it are not read, and the keys \
+             they would cap are not trusted (rows that do not verify were inserted outside \
+             attenuo)"
+        );
+    }
+}
+
+/// The rows of `rows` that verify as rows of `chain` under `keys`, as `kid` to (public key,
+/// lowest ceiling).
+fn lowest_verified(
+    rows: &[tokio_postgres::Row],
+    chain: Option<&str>,
+    keys: &CheckpointKeys,
+) -> Result<BTreeMap<String, (Vec<u8>, u64)>, AuditError> {
     let mut out: BTreeMap<String, (Vec<u8>, u64)> = BTreeMap::new();
-    for row in &rows {
+    for row in rows {
         let c = ceiling_of(row)?;
-        if c.verify(keys).is_err() {
+        if c.verify_in(chain, keys).is_err() {
             continue;
         }
         match out.get_mut(&c.kid) {
@@ -286,6 +409,7 @@ pub(super) fn verified_ceilings(
 fn versions_verdict(
     version: Option<(u32, u32)>,
     meta: &BTreeMap<String, String>,
+    reader: u32,
 ) -> Result<(), AuditError> {
     use super::migrations::{runs_on, POSTGRES_SCHEMA_VERSION};
     let Some((found, compatible_from)) = version else {
@@ -305,7 +429,7 @@ fn versions_verdict(
              {POSTGRES_SCHEMA_VERSION}: this node does not lead on it"
         )));
     }
-    super::log::format_verdict(meta)
+    super::log::format_verdict(meta, reader)
 }
 
 impl ClusterStore {
@@ -409,7 +533,7 @@ impl ClusterStore {
             let version = super::migrations::current(tx)?;
             Ok((version, super::log::format_meta(tx)?))
         })?;
-        versions_verdict(version, &meta)?;
+        versions_verdict(version, &meta, crate::log::reader_for(&self.store.schema))?;
         // The budget keys this node's stores read at open: an import may have replaced them
         // while the node waited as a standby.
         self.store.check_budget_keys(&self.budget_keys)
@@ -572,7 +696,8 @@ impl ClusterStore {
         ))
     }
 
-    /// Every stored key ceiling, whether or not it verifies, at most 4096. A plain read.
+    /// Every stored key ceiling of the default chain, whether or not it verifies, at most
+    /// 4096. A plain read.
     ///
     /// # Errors
     ///
@@ -583,9 +708,40 @@ impl ClusterStore {
                 concat!(
                     "SELECT ",
                     ceiling_columns!(),
-                    " FROM audit_key_ceilings ORDER BY kid, signer_kid LIMIT $1"
+                    " FROM audit_key_ceilings WHERE chain IS NULL ORDER BY kid, signer_kid \
+                     LIMIT $1"
                 ),
                 &[&CEILING_ROWS_MAX],
+            )?
+            .iter()
+            .map(ceiling_of)
+            .collect()
+        })
+    }
+
+    /// Every stored key ceiling of the chain of `tenant` (a tenant's chain or the platform
+    /// chain; the default tenant's are [`key_ceilings`](Self::key_ceilings)), whether or not
+    /// it verifies, at most 4096. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn chain_key_ceilings(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<Vec<KeyCeiling>, AuditError> {
+        if tenant.is_default() {
+            return self.key_ceilings();
+        }
+        self.store.snapshot(|tx| {
+            tx.query(
+                concat!(
+                    "SELECT ",
+                    ceiling_columns!(),
+                    " FROM audit_key_ceilings WHERE chain = $1 ORDER BY kid, signer_kid \
+                     LIMIT $2"
+                ),
+                &[&tenant.as_str(), &CEILING_ROWS_MAX],
             )?
             .iter()
             .map(ceiling_of)
@@ -609,9 +765,39 @@ impl ClusterStore {
         ceiling: u64,
         signer: &DetachedSigner,
     ) -> Result<CeilingWrite, AuditError> {
-        let row = signed_ceiling(kid, public_key, ceiling, signer)?;
+        let row = signed_ceiling(None, kid, public_key, ceiling, signer)?;
         let signer_key = signer.public_key();
         self.store.write(|tx| insert_ceiling(tx, &row, &signer_key))
+    }
+
+    /// Store `ceiling`, a seq of the chain of `tenant` (a tenant's chain or the platform
+    /// chain), for the key `kid` that chain's keys dropped (raw public key `public_key`), signed
+    /// by `signer`, a key of that chain, over bytes that name the chain, unless a row of that
+    /// chain, key and signer is there already. A fenced write in a transaction of that tenant,
+    /// which sees the chain's head: the guard caps the ceiling at it. The default tenant's
+    /// ceilings are [`record_key_ceiling`](Self::record_key_ceiling)'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`record_key_ceiling`](Self::record_key_ceiling); [`AuditError::ChainNotServed`] for
+    /// the default tenant; the guard's refusal of a chain with no head.
+    pub fn record_chain_key_ceiling(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        kid: &str,
+        public_key: &[u8],
+        ceiling: u64,
+        signer: &DetachedSigner,
+    ) -> Result<CeilingWrite, AuditError> {
+        if tenant.is_default() {
+            return Err(AuditError::ChainNotServed(
+                "the default chain's key ceilings are stored with record_key_ceiling".into(),
+            ));
+        }
+        let row = signed_ceiling(Some(tenant), kid, public_key, ceiling, signer)?;
+        let signer_key = signer.public_key();
+        self.store
+            .tenant_write(tenant, |tx| insert_ceiling(tx, &row, &signer_key))
     }
 }
 
@@ -684,33 +870,38 @@ pub(super) fn insert_in_force(
     .transpose()
 }
 
-/// A key ceiling row of `kid`, signed by `signer`, before it is stored.
+/// A key ceiling row of `kid` in the chain of `chain` (`None`: the default chain), signed by
+/// `signer`, before it is stored.
 pub(super) fn signed_ceiling(
+    chain: Option<&attenuo_core::TenantId>,
     kid: &str,
     public_key: &[u8],
     ceiling: u64,
     signer: &DetachedSigner,
 ) -> Result<KeyCeiling, AuditError> {
-    let signature = signer
-        .sign(
-            KEY_CEILING_CONTEXT,
-            &KeyCeiling::signing_payload(kid, public_key, ceiling),
-        )
-        .map_err(|e| AuditError::Storage(format!("signing a key ceiling: {e}")))?;
-    Ok(KeyCeiling {
+    let mut row = KeyCeiling {
+        chain: chain
+            .filter(|t| !t.is_default())
+            .map(|t| t.as_str().to_owned()),
         kid: kid.to_owned(),
         signer_kid: signer.kid(),
         public_key: public_key.to_vec(),
         ceiling,
-        signature,
+        signature: String::new(),
         recorded_at: None,
-    })
+    };
+    let (context, payload) = row.signed_bytes();
+    row.signature = signer
+        .sign(context, &payload)
+        .map_err(|e| AuditError::Storage(format!("signing a key ceiling: {e}")))?;
+    Ok(row)
 }
 
-/// Insert `row` on `tx` unless a row of that key and signer is there already. A row there
-/// already must be one that signer made (`signer_public_key`): one whose signature does not
-/// verify under it, or that names another public key, was put there by someone else (a
-/// database credential), and is an error naming the key and the signer (finding B4).
+/// Insert `row` on `tx` unless a row of that chain, key and signer is there already. A row
+/// there already must be one that signer made (`signer_public_key`): one whose signature does
+/// not verify under it as a row of that chain, or that names another public key, was put there
+/// by someone else (a database credential), and is an error naming the key and the signer
+/// (finding B4).
 pub(super) fn insert_ceiling(
     tx: &mut Tx<'_>,
     row: &KeyCeiling,
@@ -719,15 +910,16 @@ pub(super) fn insert_ceiling(
     let c = big(row.ceiling, "ceiling")?;
     let inserted = tx.query_opt(
         "INSERT INTO audit_key_ceilings \
-         (kid, signer_kid, public_key, ceiling, signature, recorded_at) \
-         VALUES ($1, $2, $3, $4, $5, now()) \
-         ON CONFLICT (kid, signer_kid) DO NOTHING RETURNING ceiling",
+         (kid, signer_kid, public_key, ceiling, signature, recorded_at, chain) \
+         VALUES ($1, $2, $3, $4, $5, now(), $6) \
+         ON CONFLICT ((COALESCE(chain, '')), kid, signer_kid) DO NOTHING RETURNING ceiling",
         &[
             &row.kid,
             &row.signer_kid,
             &row.public_key,
             &c,
             &row.signature,
+            &row.chain,
         ],
     )?;
     if let Some(r) = inserted {
@@ -739,18 +931,16 @@ pub(super) fn insert_ceiling(
         concat!(
             "SELECT ",
             ceiling_columns!(),
-            " FROM audit_key_ceilings WHERE kid = $1 AND signer_kid = $2"
+            " FROM audit_key_ceilings WHERE COALESCE(chain, '') = COALESCE($3, '') \
+             AND kid = $1 AND signer_kid = $2"
         ),
-        &[&row.kid, &row.signer_kid],
+        &[&row.kid, &row.signer_kid, &row.chain],
     )?;
     let found = ceiling_of(&found)?;
-    let signed = found.public_key == row.public_key
-        && attenuo_token::verify_detached(
-            signer_public_key,
-            KEY_CEILING_CONTEXT,
-            &KeyCeiling::signing_payload(&found.kid, &found.public_key, found.ceiling),
-            &found.signature,
-        );
+    let (context, payload) = found.signed_bytes();
+    let signed = found.chain == row.chain
+        && found.public_key == row.public_key
+        && attenuo_token::verify_detached(signer_public_key, context, &payload, &found.signature);
     if !signed {
         return Err(AuditError::Storage(format!(
             "audit_key_ceilings holds a row for key {} signed by {} that does not verify \
@@ -778,22 +968,26 @@ mod tests {
     #[test]
     fn a_takeover_leads_only_on_a_schema_and_format_this_build_runs_on() {
         use super::super::migrations::POSTGRES_SCHEMA_VERSION as V;
+        const R: u32 = super::super::READER_VERSION;
         let ok = meta(crate::log::ENTRY_HASH_VERSION, "1");
-        assert!(versions_verdict(Some((V, V)), &ok).is_ok());
+        assert!(versions_verdict(Some((V, V)), &ok, R).is_ok());
         // A newer schema that still runs this build, and one that does not.
-        assert!(versions_verdict(Some((V + 1, V)), &ok).is_ok());
+        assert!(versions_verdict(Some((V + 1, V)), &ok, R).is_ok());
         assert!(matches!(
-            versions_verdict(Some((V + 1, V + 1)), &ok),
+            versions_verdict(Some((V + 1, V + 1)), &ok, R),
             Err(AuditError::SchemaTooNew { .. })
         ));
-        assert!(versions_verdict(Some((V - 1, V - 1)), &ok).is_err());
-        assert!(versions_verdict(None, &ok).is_err());
+        assert!(versions_verdict(Some((V - 1, V - 1)), &ok, R).is_err());
+        assert!(versions_verdict(None, &ok, R).is_err());
         // Another entry hash construction, a newer reader version, none at all.
-        assert!(versions_verdict(Some((V, V)), &meta("attenuo-audit-entry-v9", "1")).is_err());
+        assert!(versions_verdict(Some((V, V)), &meta("attenuo-audit-entry-v9", "1"), R).is_err());
         let newer = (super::super::READER_VERSION + 1).to_string();
-        assert!(
-            versions_verdict(Some((V, V)), &meta(crate::log::ENTRY_HASH_VERSION, &newer)).is_err()
-        );
-        assert!(versions_verdict(Some((V, V)), &BTreeMap::new()).is_err());
+        assert!(versions_verdict(
+            Some((V, V)),
+            &meta(crate::log::ENTRY_HASH_VERSION, &newer),
+            R
+        )
+        .is_err());
+        assert!(versions_verdict(Some((V, V)), &BTreeMap::new(), R).is_err());
     }
 }

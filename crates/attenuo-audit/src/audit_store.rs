@@ -733,13 +733,16 @@ pub trait AuditExportCursors: Send + Sync {
 }
 
 /// The whole audit store: [`AuditLog`], [`AuditRetention`] and [`AuditExportCursors`] on the
-/// default chain, and [`AuditChainsIn`] for every other tenant's chain. Implemented for every
-/// type that implements all four, so there is nothing to implement here.
+/// default chain, [`AuditChainsIn`] for every other tenant's chain, and
+/// [`AuditTenancy`](crate::AuditTenancy) for the store's tenancy state. Implemented for every
+/// type that implements all five, so there is nothing to implement here.
 ///
 /// # Errors
 ///
 /// Store faults are listed on [`AuditSink`].
-pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn {
+pub trait AuditStore:
+    AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn + crate::AuditTenancy
+{
     /// Tests: the store as [`Any`](std::any::Any), so that the test hooks below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
     /// tests cannot get the concrete store back from the trait object.
@@ -750,7 +753,12 @@ pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors + AuditChai
 
 impl<T> AuditStore for T
 where
-    T: AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn + 'static,
+    T: AuditLog
+        + AuditRetention
+        + AuditExportCursors
+        + AuditChainsIn
+        + crate::AuditTenancy
+        + 'static,
 {
     #[cfg(any(test, feature = "testing"))]
     fn as_any(&self) -> &dyn std::any::Any {
