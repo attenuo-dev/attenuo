@@ -211,15 +211,19 @@ pub(crate) fn default_kids(audit: &dyn AuditStore, keys: &BTreeSet<String>) -> B
 }
 
 /// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone. When
-/// the trust cannot be set, the signer is taken off again, so the chain never has a signer
-/// without the trust that goes with it: the loader of the rollback check
-/// ([`load_missing_key`]) and the check itself then agree that the chain has no key.
+/// the trust cannot be set, the signer just set is taken off again and the trust put back as it
+/// was, so the chain never has a signer without the trust that goes with it: the loader of the
+/// rollback check ([`load_missing_key`]) and the check itself then agree on what the chain
+/// holds. When the keys replace others (a takeover), the signer in force before is not put
+/// back (the store hands no signer out): the chain is left with no signer and the trust it had,
+/// which fails closed, and the takeover that called this is refused.
 ///
 /// # Errors
 ///
 /// `platform_key_shared` when the store holds the key for another chain; a store fault.
 pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
     let platform = TenantId::platform();
+    let trust_before = audit.chain_trust(&platform);
     let set = audit
         .chain_set_signer(&platform, Some(keys.issuer.detached_signer()))
         .map(drop)
@@ -230,11 +234,14 @@ pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Resu
                     attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
                 )
                 .inspect_err(|_| {
-                    if let Err(e) = audit.chain_set_signer(&platform, None) {
+                    let undone = audit
+                        .chain_set_signer(&platform, None)
+                        .and_then(|_| audit.chain_apply_trust(&platform, trust_before.clone()));
+                    if let Err(e) = undone {
                         tracing::warn!(
                             error = %e,
-                            "the platform chain's signer could not be taken off after its \
-                             trust was refused"
+                            "the platform chain's signer and trust could not be put back after \
+                             its trust was refused"
                         );
                     }
                 })

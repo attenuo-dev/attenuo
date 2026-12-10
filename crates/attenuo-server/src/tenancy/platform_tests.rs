@@ -772,6 +772,7 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     let platform = TenantId::platform();
     let before = audit.chain_signer_kid(&platform);
     assert!(before.is_some());
+    let trust_before = audit.chain_trust(&platform);
     // A new signing key, with acme's key among its retired ones.
     let other = f.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
@@ -806,4 +807,11 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
         .collect();
     assert!(trusted.contains(before.as_ref().unwrap()), "{trusted:?}");
     assert!(!trusted.contains(&acme_kid), "{trusted:?}");
+    // The trust is the one in force before, exactly: not the new signing key either.
+    assert_eq!(
+        trusted,
+        trust_before.kids().map(str::to_owned).collect::<Vec<_>>(),
+        "the trust is put back as it was"
+    );
+    assert!(!trusted.contains(&keys.issuer.key_id()), "{trusted:?}");
 }
