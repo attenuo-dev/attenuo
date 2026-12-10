@@ -1163,19 +1163,24 @@ fn a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone() {
     let ((), text) = crate::logs::logged(|| give(&log, &acme, &keys(&a_new)));
     assert!(!holds(&log, &acme));
     assert!(text.contains("is listed by another chain"), "{text}");
-    // A start in name order: A first takes the key under its ceiling, then Z takes it.
+    // A start in name order: A first takes the key under its ceiling, then Z takes it, here
+    // as a key its keys file lists (its signer another).
+    let z_own = issuer();
+    let a_first = |handle: &PostgresAudit| {
+        handle.chains_require_own_keys();
+        handle
+            .chain_set_signer(&acme, Some(a_new.detached_signer()))
+            .unwrap();
+        give(handle, &acme, &keys(&a_new));
+        assert_eq!(handle.chain_trust(&acme).ceiling(&k.key_id()), Some(6));
+    };
     let first = signed(&schema, &store_key, 3);
-    first.chains_require_own_keys();
-    first
-        .chain_set_signer(&acme, Some(a_new.detached_signer()))
-        .unwrap();
-    give(&first, &acme, &keys(&a_new));
-    assert_eq!(first.chain_trust(&acme).ceiling(&k.key_id()), Some(6));
+    a_first(&first);
     let ((), text) = crate::logs::logged(|| {
         first
-            .chain_set_signer(&zeta, Some(k.detached_signer()))
+            .chain_set_signer(&zeta, Some(z_own.detached_signer()))
             .unwrap();
-        give(&first, &zeta, &keys(&k));
+        give(&first, &zeta, &keys_of(&[&z_own, &k]));
     });
     assert!(holds(&first, &zeta));
     assert!(!holds(&first, &acme));
@@ -1183,13 +1188,20 @@ fn a_key_that_moved_to_another_chain_is_trusted_by_that_chain_alone() {
         .iter()
         .all(|(_, kid)| *kid != k.key_id()));
     assert!(text.contains("now listed by another chain"), "{text}");
+    // The same with the key as Z's signer: A stops trusting it as soon as Z signs with it.
+    let signer_first = signed(&schema, &store_key, 3);
+    a_first(&signer_first);
+    signer_first
+        .chain_set_signer(&zeta, Some(k.detached_signer()))
+        .unwrap();
+    assert!(!holds(&signer_first, &acme));
     // The other order: Z first, then A, which leaves the key out.
     let second = signed(&schema, &store_key, 3);
     second.chains_require_own_keys();
     second
-        .chain_set_signer(&zeta, Some(k.detached_signer()))
+        .chain_set_signer(&zeta, Some(z_own.detached_signer()))
         .unwrap();
-    give(&second, &zeta, &keys(&k));
+    give(&second, &zeta, &keys_of(&[&z_own, &k]));
     second
         .chain_set_signer(&acme, Some(a_new.detached_signer()))
         .unwrap();
