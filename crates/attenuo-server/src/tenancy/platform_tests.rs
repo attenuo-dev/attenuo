@@ -430,3 +430,71 @@ fn a_vault_platform_key_is_pinned_and_never_made() {
     let e = make_key(&source(None), &f.config, &metrics).unwrap_err();
     assert!(format!("{e:#}").contains(PLATFORM_KEY_UNAVAILABLE), "{e:#}");
 }
+
+/// Rules 5 and 7 on their own, below the start: each refuses by itself what the start's
+/// later steps would refuse too, so a start alone does not show it.
+#[test]
+fn each_rule_refuses_on_its_own() {
+    let f = Fixture::new();
+    f.plain_store();
+    let on = StoreRules {
+        tenancy_on: true,
+        place: String::new(),
+    };
+    let e = check_store(&f.store(), &on).unwrap_err();
+    assert!(
+        format!("{e:#}").contains(TENANCY_STORE_NOT_ENABLED),
+        "{e:#}"
+    );
+
+    let (f, _) = Fixture::new().pending();
+    let state = f.start().unwrap();
+    let tenancy = state.tenancy().unwrap();
+    let read = || read_key(tenancy.key_source(), tenancy.platform(), &state.metrics);
+    let enabled = state.unscoped_audit().tenancy_state().unwrap();
+    let kid = f.kid_on_disk();
+    assert!(check_key(&enabled, read(), &BTreeSet::new()).is_ok());
+    let Err(e) = check_key(&enabled, read(), &[kid].into()) else {
+        panic!("a key the other chains hold was taken");
+    };
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
+}
+
+/// A tenant whose signing key is the platform chain's key gets no keys at a start, and the
+/// platform chain keeps its signer.
+#[test]
+fn a_tenant_cannot_sign_with_the_platform_key_at_a_start() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let dir = f.root.join("tenants/acme");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"acme\"\n",
+    )
+    .unwrap();
+    // A tenant with keys of its own starts with them: the files are right.
+    let beta = f.root.join("tenants/beta");
+    std::fs::create_dir_all(&beta).unwrap();
+    std::fs::write(
+        beta.join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"beta\"\n",
+    )
+    .unwrap();
+    let keys = f.root.join("keys/acme");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::copy(f.key_file(), keys.join("signing.pem")).unwrap();
+    let state = f.start().unwrap();
+    let keyring = state.tenants().keyring();
+    assert!(keyring["beta"].keys().is_ok(), "beta has its keys");
+    let Err(e) = keyring["acme"].keys() else {
+        panic!("a tenant took the platform key");
+    };
+    assert_eq!(e.code(), "tenant_key_shared");
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&TenantId::platform()),
+        Some(f.kid_on_disk())
+    );
+}

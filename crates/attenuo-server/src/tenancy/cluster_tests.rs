@@ -2201,10 +2201,28 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     drop(c);
     std::fs::write(db.platform_key(), &pem).unwrap();
 
-    // The sink holds a checkpoint of the platform chain past its head: a rollback.
-    reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
+    // The sink comes to hold a checkpoint of the platform chain past its head while a
+    // standby waits: its takeover judges the platform chain and finds a rollback.
+    let d = db.start("d", &url).await.expect("d starts");
+    let e = db.start("e", &url).await.expect("e starts");
     db.run_out();
-    let err = format!("{:#}", db.start("d", &url).await.err().expect("refused"));
+    assert_eq!(d.tick().await, Role::Leader { epoch: 4 });
+    assert!(d.eventually_serving().await.is_some());
+    assert_eq!(e.tick().await, Role::Standby);
+    reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
+    drop(d);
+    db.run_out();
+    assert_eq!(e.tick().await, Role::Leader { epoch: 5 });
+    assert_eq!(
+        e.ready().await,
+        None,
+        "a node took over a rolled back chain"
+    );
+    drop(e);
+
+    // And a start refuses it.
+    db.run_out();
+    let err = format!("{:#}", db.start("f", &url).await.err().expect("refused"));
     assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
 }
 
