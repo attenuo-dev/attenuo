@@ -2334,17 +2334,14 @@ mod tests {
             "postgres/signer.rs",
             "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
         ),
-        // The store's tenancy state: whether a chain was pruned past a seq, by the newest
-        // anchor's `through_seq`, so that a prune past the enable records keeps the store
-        // enabled. No checkpoint or signature is read; the anchors themselves are judged by
-        // the rollback check of the start and the takeover.
+        // The store's tenancy state: whether the platform chain was pruned past a seq, by its
+        // newest anchor's `through_seq`, so that a prune past the enable records keeps the
+        // store enabled. No checkpoint or signature is read; the anchors themselves are judged
+        // by the rollback check of the start and the takeover. The default chain's anchor is
+        // taken through `trusted_anchor` here, not read raw.
         (
             "postgres/enable.rs",
             "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
-        ),
-        (
-            "postgres/enable.rs",
-            "SELECT max(through_seq) FROM audit_anchors",
         ),
         // The enable command's hash walk of the default chain starts at the newest anchor's
         // seq and hash, as `attenuo audit verify` does without keys; the signed verify is the
