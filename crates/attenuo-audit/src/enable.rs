@@ -18,11 +18,14 @@
 //!   refused (see the checks below).
 //! - `E` is done when the default chain holds the record the marker names, or when it was
 //!   pruned: the default chain's newest anchor is past the head `P1` names and the rows after
-//!   that head are gone. An anchor row alone does not count: the runtime role may insert one,
-//!   and only the prune role deletes rows. `P1` names no head older than the one the store
-//!   held when it was marked (the marker's `default_head`), so a prune made before the mark
-//!   never passes for one that took `E`. The platform chain is never pruned, so its anchor
-//!   says nothing of `E`.
+//!   that head are gone. Neither alone proves a prune on Postgres: the runtime role may insert
+//!   an anchor row, and may move the head past a seq no row holds, which leaves a gap with no
+//!   prune. So the anchor counts only when a prune left it: one the prune role marked done, or
+//!   one whose signature the store's trust verifies (a prune still deleting). A SQLite file
+//!   has no roles: whoever can write it can write anything. `P1` names no head older than the
+//!   one the store held when it was marked (the marker's `default_head`), so a prune made
+//!   before the mark never passes for one that took `E`. The platform chain is never pruned,
+//!   so its anchor says nothing of `E`.
 //!
 //! **Checks.** Every read of the state also checks the marker against the chains, and refuses
 //! with [`AuditError::Tenancy`]: a tenant chain without a marker
@@ -218,7 +221,9 @@ pub struct TenancyFacts {
     pub platform_record: Option<AuditEntry>,
     /// The default chain's record with the marker's `default_record_id`.
     pub default_record: Option<AuditEntry>,
-    /// The `through_seq` of the default chain's newest anchor.
+    /// The `through_seq` of the default chain's newest anchor that a prune left (on Postgres,
+    /// marked done by the prune role or signed under the store's trust; a planted row is
+    /// passed over).
     pub default_anchor: Option<u64>,
     /// The `entry_hash` of the default chain's row at the head seq the platform record names,
     /// while that row is kept. `None` without a platform record, for a head seq of 0, or when
@@ -419,9 +424,9 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
             }
         }
     }
-    // `E` pruned: an anchor past the head `P1` names, and rows after that head really gone.
-    // An anchor row alone proves nothing (the runtime role may insert one); only the prune
-    // role deletes rows, under an anchor that verifies.
+    // `E` pruned: an anchor past the head `P1` names, and rows after that head gone. The
+    // store gives only an anchor a prune left (on Postgres: marked done, or signed), since the
+    // runtime role may insert an anchor row and may leave a gap with no prune.
     let past_head = p1
         .and_then(|p| p.record.tenancy.as_ref())
         .and_then(|t| t.default_head_seq)

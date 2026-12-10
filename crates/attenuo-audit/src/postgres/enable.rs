@@ -46,8 +46,16 @@ macro_rules! columns {
     };
 }
 
-/// The facts of [`crate::enable`], read in `tx` (begun in the platform scope).
-pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
+/// The facts of [`crate::enable`], read in `tx` (begun in the platform scope). The default
+/// chain's anchor is the newest one `trust` lets a read start after
+/// ([`super::trust::trusted_anchor`]): one the prune role marked done, or one still deleting
+/// whose signature verifies. The runtime role may insert an anchor row, and may move the head
+/// past a seq no row holds, which leaves a gap in `audit` with no prune; neither is taken for
+/// a prune of the default chain's record.
+pub(super) fn facts_in(
+    tx: &mut Tx<'_>,
+    trust: &super::trust::Trust,
+) -> Result<TenancyFacts, AuditError> {
     let marker: Option<String> = tx
         .query_opt("SELECT value FROM audit_meta WHERE key = 'tenancy'", &[])?
         .map(|r| get(&r, 0))
@@ -70,10 +78,7 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
         )?,
         0,
     )?);
-    let default_anchor = seq_of(get(
-        &tx.query_one("SELECT max(through_seq) FROM audit_anchors", &[])?,
-        0,
-    )?);
+    let default_anchor = super::trust::trusted_anchor(tx, trust)?.map(|a| a.anchor.through_seq);
     let platform_first = tx
         .query_opt(
             concat!(
@@ -242,7 +247,10 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
 
 impl AuditTenancy for PostgresAudit {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
-        self.inner.store.platform_snapshot(facts_in)
+        let trust = std::sync::Arc::clone(&self.inner.trust);
+        self.inner
+            .store
+            .platform_snapshot(|tx| facts_in(tx, &trust))
     }
 
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {
@@ -466,7 +474,8 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
 /// The marker and the chains: `Some` for a store already pending or enabled; refused for a
 /// tenant chain without a marker and for a default chain that does not verify.
 fn checks_report(tx: &mut Tx<'_>) -> Result<Option<EnableReport>, EnableCommandError> {
-    let facts = facts_in(tx)?;
+    // The command holds no key: only an anchor the prune role marked done counts.
+    let facts = facts_in(tx, &super::trust::Trust::default())?;
     if let Some(report) = already(&facts)? {
         return Ok(Some(report));
     }

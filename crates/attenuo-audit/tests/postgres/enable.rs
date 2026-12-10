@@ -336,7 +336,26 @@ fn a_first_record_the_runtime_role_plants_is_checked() {
 /// chain's record, which the server then writes.
 #[test]
 fn an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record() {
-    let test = "an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record";
+    planted_anchor_leaves_pending(
+        "an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record",
+        false,
+    );
+}
+
+/// As above, with a gap after the head the first record names: the runtime role moves the
+/// head past a seq no row holds and writes the next row on it, which the guards let through
+/// (the head is checked against the top row only). The rows after that head are then "gone"
+/// with no prune, so the anchor must be one a prune left (marked done, or signed) to stand
+/// for the default chain's record; a planted one is passed over and the store stays pending.
+#[test]
+fn a_gap_and_an_anchor_the_runtime_role_plants_do_not_stand_for_the_default_record() {
+    planted_anchor_leaves_pending(
+        "a_gap_and_an_anchor_the_runtime_role_plants_do_not_stand_for_the_default_record",
+        true,
+    );
+}
+
+fn planted_anchor_leaves_pending(test: &str, gap: bool) {
     let Some(base) = base(test) else {
         return;
     };
@@ -383,40 +402,62 @@ fn an_anchor_the_runtime_role_plants_does_not_stand_for_the_default_record() {
         other => panic!("not pending with the first record done: {other:?}"),
     };
     pending(&log);
-    // Rows 4 and 5, a checkpoint row at 4 and an anchor through 4 whose prune record is 5,
-    // all in one transaction as the runtime role: what the anchor guard asks for.
-    let row = |seq: u64, id: &str| {
+    // Rows 4, 5 and 6 (with `gap`, the head moved to 4 with no row there, and rows 5 and 6 on
+    // it), a checkpoint row at 5 and an anchor through 5 whose prune record is 6, all in one
+    // transaction as the runtime role: what the guards ask for. A checkpoint names a row that
+    // is there, so the gap is below the anchor.
+    let row = |seq: u64, prev: &str| {
+        let id = format!("planted-{seq}");
         crate::audit::forged_row(
             seq,
-            &format!("(SELECT entry_hash FROM audit WHERE seq = {})", seq - 1),
-            id,
+            prev,
+            &id,
             &format!(r#"{{"id":"{id}"}}"#),
             "cluster_epoch_locked()",
         )
     };
+    let hash_of = |seq: u64| format!("(SELECT entry_hash FROM audit WHERE seq = {seq})");
+    let (first, at_4) = if gap {
+        // A hash no row holds, made here so that no hash-shaped text is written down.
+        let at_4 = "repeat('ab', 32)".to_string();
+        (
+            format!(
+                "UPDATE audit_head SET seq = 4, entry_hash = {at_4}, \
+                 epoch = cluster_epoch_locked() WHERE id = 1"
+            ),
+            at_4,
+        )
+    } else {
+        (row(4, &hash_of(3)), hash_of(4))
+    };
     let plant = format!(
-        "SET LOCAL ROLE attenuo_runtime; {}; {}; {}; \
-         INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT 4, entry_hash, \
-         '2026-01-01T00:00:00Z', 'planted-kid', 'planted' FROM audit WHERE seq = 4; \
+        "SET LOCAL ROLE attenuo_runtime; {first}; {}; {}; \
+         UPDATE audit_head SET seq = 6, entry_hash = {}, epoch = cluster_epoch_locked() \
+         WHERE id = 1; \
+         INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT 5, {}, \
+         '2026-01-01T00:00:00Z', 'planted-kid', 'planted'; \
          INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
          previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) \
-         SELECT 4, (SELECT entry_hash FROM audit WHERE seq = 4), 5, (SELECT entry_hash FROM \
-         audit WHERE seq = 5), NULL, NULL, '2026-01-01T00:00:00Z', 'planted-kid', 'planted', \
+         SELECT 5, {}, 6, {}, NULL, NULL, '2026-01-01T00:00:00Z', 'planted-kid', 'planted', \
          'deleting', NULL",
-        row(4, "planted-4"),
-        row(5, "planted-5"),
-        "UPDATE audit_head SET seq = 5, entry_hash = (SELECT entry_hash FROM audit WHERE \
-         seq = 5), epoch = cluster_epoch_locked() WHERE id = 1",
+        row(5, &at_4),
+        row(6, &hash_of(5)),
+        hash_of(6),
+        hash_of(5),
+        hash_of(5),
+        hash_of(6),
     );
     let admin = PostgresLeaseStore::open(&db.config, &fence).unwrap();
     admin.with_write_tx(|_, tx| tx.batch(&plant)).unwrap();
-    // The anchor is taken by the guard, and is past the head the first record names.
-    let facts_anchor = admin.with_write_tx(|_, tx| {
-        tx.batch(
-            "DO $c$ BEGIN IF NOT EXISTS (SELECT 1 FROM audit_anchors WHERE \
-                      through_seq = 4) THEN RAISE EXCEPTION 'no anchor'; END IF; END $c$",
-        )
-    });
-    facts_anchor.unwrap();
+    // The anchor is taken by the guards, and is past the head the first record names; with
+    // `gap`, row 4 is not there and rows 5 and 6 are.
+    let check = format!(
+        "DO $c$ BEGIN IF NOT EXISTS (SELECT 1 FROM audit_anchors WHERE through_seq = 5) \
+         THEN RAISE EXCEPTION 'no anchor'; END IF; \
+         IF {gap} = EXISTS (SELECT 1 FROM audit WHERE seq = 4) \
+         OR (SELECT count(*) FROM audit WHERE seq IN (5, 6)) <> 2 \
+         THEN RAISE EXCEPTION 'not the rows planted'; END IF; END $c$"
+    );
+    admin.with_write_tx(|_, tx| tx.batch(&check)).unwrap();
     pending(&log);
 }
