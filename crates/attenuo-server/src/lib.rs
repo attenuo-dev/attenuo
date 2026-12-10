@@ -134,6 +134,8 @@ pub(crate) mod resources;
 pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
+// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
+pub(crate) mod session_shares;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
@@ -646,11 +648,18 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .with_clients(tenant.clone())
         .with_leadership(state.leadership.clone()),
     );
+    // Validated in `AppState::from_config`.
+    let mut proxy_config = config
+        .proxy
+        .apply(ProxyConfig::new(config.server.listen, upstreams));
+    // With tenancy on, the default tenant's sessions count in the whole of `[proxy]
+    // max_sessions` that the tenants' shares are part of ([`session_shares`]). Off, nothing
+    // changes: `max_sessions` alone bounds them.
+    if state.tenancy().is_some() {
+        proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
+    }
     let proxy = attenuo_proxy::router_with_clock(
-        // Validated in `AppState::from_config`.
-        config
-            .proxy
-            .apply(ProxyConfig::new(config.server.listen, upstreams))
+        proxy_config
             .with_ext_authz(config.ext_authz.clone())
             // RFC 9728 §5.1 `resource_metadata`, and RFC 9449 §7.2 `DPoP` beside `Bearer`
             // on a request with no token whenever new tokens can be bound to a DPoP key.
@@ -978,6 +987,16 @@ where
     total
 }
 
+/// With tenancy on, drop the expired MCP sessions of every proxy counted in the shares of
+/// `[proxy] max_sessions` (the default tenant's and each tenant's), so each gives its places
+/// back within one run of the lease maintenance timer, however quiet its proxy is. In memory
+/// only; nothing with tenancy off.
+pub(crate) fn sweep_session_shares(state: &AppState) {
+    if state.tenancy().is_some() {
+        state.session_shares.sweep(state.clock.now());
+    }
+}
+
 /// One run of session retention (`[leases] session_retention_seconds`): pruning passes of
 /// `[leases] maintenance_batch_rows` bindings, each its own write transaction on the blocking
 /// pool, until a pass reaches the end of the table or `maintenance_max_passes` have run. The
@@ -1172,7 +1191,8 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
 }
 
 /// Whether [`run`] starts the lease maintenance timer: a retention or a prune is set, a
-/// prune is deleting, console sign-in is on, or the node has a lease.
+/// prune is deleting, console sign-in is on, tenancy is on (its runs sweep the proxies'
+/// expired sessions out of the shares of `[proxy] max_sessions`), or the node has a lease.
 ///
 /// A prune's deletes resume after a restart even if `prune` was turned off since. A node with
 /// a lease cannot read that on a standby (its stores are fenced), and may take over a prune
@@ -1196,16 +1216,18 @@ pub fn maintenance_timer_wanted(state: &AppState) -> bool {
         || state.retention.prune != config::PruneMode::Off
         || state.leadership.has_lease()
         || state.console_oidc().is_some()
+        || state.tenancy().is_some()
         || prune_deleting()
 }
 
-/// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
-/// [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
-/// [`prune_user_windows`], then [`prune_console_sessions`], then [`prune_audit_log`] (each
-/// does nothing when its retention is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose chain is about
-/// to be pruned is counted as a session; run state goes last, since it is only pruned once
-/// its leases are gone. Dropping the handle does not stop it; abort it to stop. [`run`] stops
-/// its own ticker between runs instead.
+/// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`, the
+/// sweep of the proxies' expired sessions (tenancy on), then [`prune_session_bindings`], then
+/// [`prune_lease_registry`], then [`prune_run_state`], then [`prune_user_windows`], then
+/// [`prune_console_sessions`], then [`prune_audit_log`] (each does nothing when its retention
+/// is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose
+/// chain is about to be pruned is counted as a session; run state goes last, since it is only
+/// pruned once its leases are gone. Dropping the handle does not stop it; abort it to stop.
+/// [`run`] stops its own ticker between runs instead.
 pub fn spawn_lease_maintenance(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(maintenance_ticks(state, std::future::pending()))
 }
@@ -1227,6 +1249,7 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
             .counters()
             .job_ran(cluster::Job::LeaseMaintenance);
         cluster::scoped(scope, async {
+            sweep_session_shares(&state);
             prune_session_bindings(&state).await;
             prune_lease_registry(&state).await;
             prune_run_state(&state).await;

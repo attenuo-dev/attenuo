@@ -61,6 +61,10 @@ pub struct Tenancy {
     egress: egress::Egress,
     keys: keys::KeySource,
     caps: TenantCaps,
+    /// The caps of each tenant `[tenancy.overrides]` names, in place of `caps`.
+    overrides: BTreeMap<String, TenantCaps>,
+    /// What all tenants may hold together of each shared pool.
+    totals: crate::config::TenantTotals,
     platform: Arc<Config>,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
@@ -137,6 +141,8 @@ impl Tenancy {
             egress: egress::Egress::new(allow),
             keys: keys::KeySource::from_config(config)?,
             caps: section.caps(config)?,
+            overrides: section.override_caps(config)?,
+            totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -191,6 +197,13 @@ impl Tenancy {
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
     pub fn caps(&self) -> &TenantCaps {
         &self.caps
+    }
+
+    /// Tests: what all tenants other than the default may hold together of each shared pool,
+    /// as the fit check counts it.
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> &crate::config::TenantTotals {
+        &self.totals
     }
 
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
@@ -285,6 +298,7 @@ impl Tenancy {
             platform: &self.platform,
             egress: self.egress.allow(),
             caps: self.caps,
+            overrides: &self.overrides,
             now,
             guard,
         }
@@ -630,6 +644,81 @@ pub(crate) fn tenant_operators_in(
     }
     taken.sort();
     taken
+}
+
+/// Part of the reason a tenants reload gives a directory it refuses because it does not fit
+/// ([`refuse_unfit_dirs`]): such a directory is checked again at each reload.
+pub(crate) const DOES_NOT_FIT: &str = "the tenant directory does not fit in the tenants' shares";
+
+/// Whether `e` is a directory a tenants reload refused because it did not fit: never loaded,
+/// and refused for that.
+fn refused_for_fit(e: &TenantEntry) -> bool {
+    e.spec.is_none()
+        && e.last_error
+            .as_deref()
+            .is_some_and(|r| r.contains(DOES_NOT_FIT))
+}
+
+impl Tenancy {
+    /// The caps the platform gives the tenant `name`, whatever its own files say: its
+    /// `[tenancy.overrides.<name>]` when it has one, else `[tenancy]`'s.
+    pub(crate) fn platform_caps_of(&self, name: &str) -> &TenantCaps {
+        self.overrides.get(name).unwrap_or(&self.caps)
+    }
+
+    /// Whether the default shares fit for the tenant directories `names`
+    /// ([`crate::config::default_shares_fit`]), each counted at the platform's value: its
+    /// override, or one place for a default share. Every directory counts, enabled or not,
+    /// loaded or refused, so nothing in a tenant's own files (`enabled`, `[limits]`) changes
+    /// the answer: only the platform's directories, overrides and totals do.
+    ///
+    /// # Errors
+    ///
+    /// The first pool that does not fit.
+    pub(crate) fn dirs_fit<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), crate::config::Unfit> {
+        let caps: Vec<TenantCaps> = names
+            .into_iter()
+            .map(|n| *self.platform_caps_of(n))
+            .collect();
+        crate::config::default_shares_fit(&self.totals, &caps)
+    }
+}
+
+/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, or
+/// refused by an earlier reload because it did not fit) and does not fit
+/// ([`Tenancy::dirs_fit`]), before [`merge`]. The directories counted before stay counted,
+/// whatever their tenants' files now say; the new ones are taken in name order, each refused
+/// (and so not served) if it does not fit beside those counted. A directory gone from the
+/// disk is no longer counted. Nothing else changes: no tenant served is refused here.
+pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenancy) {
+    let counted_before = |name: &str| old.entries.get(name).is_some_and(|e| !refused_for_fit(e));
+    let mut counted: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| counted_before(n))
+        .cloned()
+        .collect();
+    let new: Vec<String> = scan
+        .tenants
+        .keys()
+        .filter(|n| !counted_before(n))
+        .cloned()
+        .collect();
+    for name in new {
+        counted.push(name.clone());
+        if let Err(why) = tenancy.dirs_fit(counted.iter().map(String::as_str)) {
+            counted.pop();
+            if let Some(slot) = scan.tenants.get_mut(&name) {
+                *slot = Err(format!(
+                    "tenant `{name}`: {DOES_NOT_FIT}: {why}; give a tenant a smaller \
+                     override, or remove a tenant directory"
+                ));
+            }
+        }
+    }
 }
 
 /// The lock that keeps an operators reload and a tenants reload apart, so that each checks

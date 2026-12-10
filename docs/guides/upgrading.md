@@ -168,6 +168,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `attenuo_server::tenancy::key_reload::TenantKeysReloadBody::allow_hold_unjudged` (`bool`, set it to `false`, or keep `..Default::default()`).
 - `DecisionRecord::tenancy` and `DecisionRecord::access` (set them to `None`, or build the record with `DecisionRecord::new`).
 - `AuditError::FormatGate` (add the arm to a `match` without a wildcard).
+- `attenuo_proxy::ProxyConfig::session_pool` (set it to `None`, or build the config with `ProxyConfig::new`).
 - `AuditChainsIn::chain_meta` and `AuditChainsIn::chain_import` (required): a store that keeps no imported chain answers `ChainMeta::NATIVE` for a chain it holds and refuses the import with `AuditError::ChainNotServed`. `version_problem` takes the seq of the checkpoint or anchor as its second argument.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 

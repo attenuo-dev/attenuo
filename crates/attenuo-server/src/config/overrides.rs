@@ -850,6 +850,17 @@ mod tests {
             (TENANCY, "ATTENUO__TENANCY__KEYS_DIRECTORY", "/tmp/keys"),
             (TENANCY, "ATTENUO__TENANCY__VAULT__KEY_PREFIX", "other-"),
             (TENANCY, "ATTENUO__TENANCY__MAX_POLICY_BYTES", "9"),
+            (TENANCY, "ATTENUO__TENANCY__MAX_SESSIONS", "77777"),
+            (
+                TENANCY,
+                "ATTENUO__TENANCY__OVERRIDES__ACME__MAX_SESSIONS",
+                "77777",
+            ),
+            (
+                "",
+                "ATTENUO__TENANCY__OVERRIDES__ACME__MAX_IN_FLIGHT",
+                "77777",
+            ),
             (TENANCY, "ATTENUO__TENANCY__NO_SUCH_KEY", "x"),
             ("", "ATTENUO__TENANCY__ENABLED", "true"),
             ("", "ATTENUO__TENANCY__GUARD_POLICIES", "/tmp/guard.cedar"),
