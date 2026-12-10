@@ -329,15 +329,20 @@ pub(super) fn format_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, A
 /// Refuse a record format this build cannot write or read: an entry hash construction other
 /// than [`ENTRY_HASH_VERSION`], or a `min_reader_version` above [`READER_VERSION`] (or none);
 /// and a schema an `attenuo store import` began to fill and did not finish
-/// ([`import_verdict`]).
-pub(super) fn format_verdict(meta: &BTreeMap<String, String>) -> Result<(), AuditError> {
-    format_verdict_ignoring_import(meta)?;
+/// ([`import_verdict`]). `reader` is the record format this build reads for the schema
+/// ([`crate::log::reader_for`]).
+pub(super) fn format_verdict(
+    meta: &BTreeMap<String, String>,
+    reader: u32,
+) -> Result<(), AuditError> {
+    format_verdict_ignoring_import(meta, reader)?;
     import_verdict(meta.get(super::IMPORT_MARKER_KEY).map(String::as_str))
 }
 
 /// [`format_verdict`] without the import's marker, for the import itself.
 pub(super) fn format_verdict_ignoring_import(
     meta: &BTreeMap<String, String>,
+    reader: u32,
 ) -> Result<(), AuditError> {
     match meta.get("entry_hash").map(String::as_str) {
         Some(ENTRY_HASH_VERSION) => {}
@@ -348,10 +353,7 @@ pub(super) fn format_verdict_ignoring_import(
             )))
         }
     }
-    crate::log::check_reader_version(
-        meta.get("min_reader_version").map(String::as_str),
-        READER_VERSION,
-    )
+    crate::log::check_reader_version(meta.get("min_reader_version").map(String::as_str), reader)
 }
 
 /// Refuse a schema whose import marker (`import_from_sqlite`) is there and not `done`: an
@@ -389,7 +391,7 @@ impl PostgresAudit {
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
         let mut store = PostgresLeaseStore::open(config, fence)?;
         let meta = store.read(format_meta)?;
-        format_verdict(&meta)?;
+        format_verdict(&meta, crate::log::reader_for(&config.schema))?;
         let shares = crate::chain_share::ChainShares::default();
         store.share_job_connections(shares.job_connections_shared());
         Ok(Self {

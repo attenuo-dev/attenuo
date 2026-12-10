@@ -1518,7 +1518,7 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
     }
     super::migrations::audit_ready(tx, super::migrations::POSTGRES_SCHEMA_VERSION)?;
     let meta = super::log::format_meta(tx)?;
-    super::log::format_verdict_ignoring_import(&meta)?;
+    super::log::format_verdict_ignoring_import(&meta, crate::READER_VERSION)?;
     let owner = tx.query_one(OWNER_CHECK, &[])?;
     let (is_owner, user): (bool, String) = (get(&owner, 0)?, get(&owner, 1)?);
     if !is_owner {

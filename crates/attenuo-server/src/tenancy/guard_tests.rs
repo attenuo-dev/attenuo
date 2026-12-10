@@ -1630,7 +1630,7 @@ async fn a_real_start_with_a_guard_file_has_the_guard_in_force() {
         format!("{refused:#}").contains("[tenancy] enabled = true is not accepted yet"),
         "{refused:#}"
     );
-    let state = Arc::new(AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap());
+    let state = Arc::new(seam_start(&f.root, &f.config).unwrap());
     let guard = state.tenants().guard().expect("the guard is in force");
     assert!(!guard.is_empty());
     let mut plain = f.config.clone();
@@ -1656,6 +1656,20 @@ async fn a_real_start_with_a_guard_file_has_the_guard_in_force() {
     }
     // Without the guard file the same start has no guard.
     let f = Fixture::new(None);
-    let state = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+    let state = seam_start(&f.root, &f.config).unwrap();
     assert!(state.tenants().guard().is_none());
+}
+
+/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// by the command before the first start (a start with tenancy on refuses a store that is not).
+fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<crate::state::AppState> {
+    let mut config = config.clone();
+    let dir = root.join("store");
+    if dir.exists() {
+        config.audit.sqlite_path = dir.join("audit.db").to_string_lossy().into_owned();
+    } else {
+        std::fs::create_dir(&dir).unwrap();
+        crate::tenancy::platform::pending_sqlite_for_tests(&mut config, &dir);
+    }
+    crate::state::AppState::from_config_accepting_tenancy_for_tests(&config)
 }

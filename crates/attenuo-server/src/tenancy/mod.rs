@@ -37,6 +37,7 @@ pub(crate) mod guard;
 pub mod key_reload;
 pub mod keys;
 pub mod paths;
+pub(crate) mod platform;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod routes;

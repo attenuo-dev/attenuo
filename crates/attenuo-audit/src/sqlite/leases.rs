@@ -216,7 +216,7 @@ impl SqliteLeaseStore {
         let schema = migrate(&mut conn)?;
         // A file that may hold records of a format this build does not read is not opened,
         // by the lease store either.
-        super::migrations::check_reader_version(&conn, crate::READER_VERSION)?;
+        super::migrations::check_reader_version(&conn, super::reader_of(&conn))?;
         let key: String = conn.query_row(
             "SELECT value FROM budget_meta WHERE key = 'value_key'",
             [],

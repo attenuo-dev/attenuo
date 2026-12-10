@@ -312,6 +312,18 @@ pub enum AuditError {
         /// The store's `min_reader_version`.
         min_reader_version: u32,
     },
+    /// The store's tenancy state refuses what was asked ([`crate::enable`]): the marker does
+    /// not agree with the chains, a step of turning tenancy on cannot be taken, or the
+    /// marker cannot be written. `code` is a short stable name for the refusal (for example
+    /// `tenancy_marker_mismatch`); the message starts with it. Nothing was written by the
+    /// call that failed.
+    #[error("{code}: {detail}")]
+    Tenancy {
+        /// The refusal's name.
+        code: &'static str,
+        /// What was found, for people. It never holds key material.
+        detail: String,
+    },
 }
 
 impl AuditError {

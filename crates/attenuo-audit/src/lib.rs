@@ -36,6 +36,7 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod enable;
 pub mod error;
 pub mod export;
 pub mod fsutil;
@@ -82,6 +83,10 @@ pub use console::{
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
+pub use enable::{
+    complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
+    EnableReport, TenancyFacts, TenancyMarker, TenancyProgress, TenancyState,
+};
 pub use error::{AuditError, DatabaseError};
 pub use export::{
     checkpoint_line, entry_line, header_line, link_exports, parse_export, to_json_form,
@@ -97,14 +102,14 @@ pub use lease::{
     IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
     RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub use log::TENANCY_READER_VERSION;
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,
     verify_entries, verify_entries_in, AuditEntry, AuditSink, VerifyReport, ENTRY_HASH_VERSION,
     GENESIS_HASH, READER_VERSION,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use log::{read_as_tenancy_build_for_tests, TENANCY_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,

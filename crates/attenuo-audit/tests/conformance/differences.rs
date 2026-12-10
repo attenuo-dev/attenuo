@@ -489,3 +489,18 @@ fn a_back_dated_boundary_sqlite_plans_through_it_postgres_does_not() {
     };
     assert_eq!(run(&*f), (None, Some(PruneGuard::TooRecent.code())));
 }
+
+/// The memory store keeps no tenancy marker: it is never enabled, and the marker's write is
+/// refused as a chain the store does not serve. SQLite and Postgres keep it
+/// (`cases/tenancy.rs`).
+#[test]
+fn the_memory_store_keeps_no_tenancy_marker() {
+    use attenuo_audit::{AuditTenancy as _, MemoryAudit, TenancyMarker, TenancyState};
+    let log = MemoryAudit::new();
+    let marker = TenancyMarker::new("conformance", crate::common::t0()).unwrap();
+    assert!(matches!(
+        log.enable_mark(&marker),
+        Err(AuditError::ChainNotServed(_))
+    ));
+    assert_eq!(log.tenancy_state().unwrap(), TenancyState::NotEnabled);
+}

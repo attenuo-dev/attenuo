@@ -787,6 +787,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         prefix: "tenant-".into(),
         pins: [("alpha".to_string(), pin)].into(),
         connection: Some(Box::new(connection.clone())),
+        platform: None,
     };
     let alpha = TenantId::parse("alpha").unwrap();
     let s = source.vault_section(&alpha).unwrap();
@@ -806,6 +807,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         prefix: "tenant-".into(),
         pins: Default::default(),
         connection: None,
+        platform: None,
     };
     assert!(none.vault_section(&alpha).is_err());
     // A tenant whose key name would be the platform's own is refused.
@@ -822,6 +824,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         )]
         .into(),
         connection: Some(Box::new(platform_named)),
+        platform: None,
     };
     assert_eq!(
         clash.vault_section(&alpha).unwrap_err().code(),
@@ -1720,7 +1723,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
         "{refused:#}"
     );
     for _ in 0..2 {
-        let state = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_of(&state, "zeta").issuer.key_id(), kz.key_id());
         let entry = state.tenants().tenant_keys("acme").unwrap();
         let err = entry.keys().unwrap_err();
@@ -1750,7 +1753,7 @@ fn a_real_start_gives_a_contested_key_to_the_tenant_that_signs_with_it() {
     let kx = Issuer::generate(platform);
     plant(&f, "acme", "x.pem", &kx);
     plant(&f, "zeta", "x.pem", &kx);
-    let state = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+    let state = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
     for t in ["acme", "zeta"] {
         let entry = state.tenants().tenant_keys(t).unwrap();
         let err = entry.keys().unwrap_err();
@@ -1879,7 +1882,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
 
         // A restart, through the real start: acme's files still hold the refused rotation.
         drop(state);
-        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         let both = keys_state(&restarted, &names);
         assert_eq!(both[0].1, Err("tenant_key_shared".into()), "{both:?}");
         assert_eq!(both[1].1, Err("tenant_key_shared".into()), "{both:?}");
@@ -1887,7 +1890,7 @@ async fn a_keys_reload_contests_over_the_keyless_tenants_as_every_other_path_doe
         // acme's files as in force again: the state before the rotation.
         std::fs::remove_dir_all(f.key_dir("acme").join(PREVIOUS_DIR)).unwrap();
         std::fs::write(f.key_dir("acme").join(SIGNING_FILE), ka.private_key_pem()).unwrap();
-        let restarted = AppState::from_config_accepting_tenancy_for_tests(&f.config).unwrap();
+        let restarted = seam_start(f.keys.parent().unwrap(), &f.config).unwrap();
         assert_eq!(keys_state(&restarted, &names), before);
     }
 }
@@ -2114,4 +2117,18 @@ fn the_registered_tenants_include_the_disabled_ones() {
     let names: Vec<String> = now().iter().map(|t| t.as_str().to_owned()).collect();
     assert_eq!(names, ["alpha", "beta"]);
     assert!(state.tenants().tenant_keys("beta").is_none());
+}
+
+/// A start through the tests' seam on a SQLite store of the fixture's own, enabled for tenancy
+/// by the command before the first start (a start with tenancy on refuses a store that is not).
+fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<AppState> {
+    let mut config = config.clone();
+    let dir = root.join("store");
+    if dir.exists() {
+        config.audit.sqlite_path = dir.join("audit.db").to_string_lossy().into_owned();
+    } else {
+        std::fs::create_dir(&dir).unwrap();
+        crate::tenancy::platform::pending_sqlite_for_tests(&mut config, &dir);
+    }
+    AppState::from_config_accepting_tenancy_for_tests(&config)
 }

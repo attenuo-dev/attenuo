@@ -27,6 +27,7 @@ mod budgets;
 mod compact;
 mod connection;
 mod console;
+mod enable;
 #[cfg(test)]
 mod engine_tests;
 mod export_cursor;
@@ -78,7 +79,9 @@ pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
     TableDigest, TenantChainWalk, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
+use connection::reader_of;
 pub use connection::Durability;
+pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};

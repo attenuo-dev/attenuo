@@ -822,6 +822,25 @@ Exit status:
 
 Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
 
+### `store enable-tenancy`
+
+Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`.
+
+```sh
+attenuo store enable-tenancy --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
+attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo --operator ops
+```
+
+| Flag | Meaning |
+|---|---|
+| `--db <PATH>` | The stopped server's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
+| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. |
+| `--schema <NAME>` | The Postgres schema that holds the store. Default `attenuo`; only with `--url`. |
+| `--operator <NAME>` | Required. Who turns tenancy on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. |
+| `--dry-run` | Make every check and write nothing. |
+
+When it is available, it will run with every server stopped. It will check that no server runs on the store, that the store's schema is this build's, that the store holds no tenant chain and no unacknowledged single-writer marker, and that its audit log verifies by hash. Then it will write the tenancy marker and raise the store's `min_reader_version` to 2, in one transaction. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) then makes the platform chain's key and writes the two records that finish turning tenancy on. An older build refuses the store from then on. Exit codes will be 0 when done (or when the store was already enabled), 2 when a check refused and nothing was written, 4 when a Postgres commit was not confirmed (run it again: it reads the marker), and 1 on any other error.
+
 ### `policy reload`
 
 Ask the server to re-read its policy file. Needs the admin token.

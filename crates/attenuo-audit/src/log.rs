@@ -29,6 +29,52 @@ pub const READER_VERSION: u32 = 1;
 #[doc(hidden)]
 pub const TENANCY_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_TENANCY;
 
+/// The record format this build reads for the store at `place` (a SQLite file's path, or a
+/// Postgres schema's name): [`READER_VERSION`]. In a build with the `testing` feature, a
+/// place a test named with [`read_as_tenancy_build_for_tests`] is read as a build that reads
+/// format 2 would, so that a test can run a store tenancy was turned on for. A shipped build
+/// has no such list: this is the constant.
+pub(crate) fn reader_for(place: &str) -> u32 {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let key = reader_place(place);
+        let list = TENANCY_READERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if list.contains(&key) {
+            return TENANCY_READER_VERSION;
+        }
+    }
+    let _ = place;
+    READER_VERSION
+}
+
+/// Tests only: the places read as a build that reads format 2.
+#[cfg(any(test, feature = "testing"))]
+static TENANCY_READERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `place` as the list keeps it: a path that exists, made canonical.
+#[cfg(any(test, feature = "testing"))]
+fn reader_place(place: &str) -> String {
+    std::fs::canonicalize(place)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| place.to_owned())
+}
+
+/// Tests only (`testing` feature): from now on, every open of the store at `place` (a SQLite
+/// file's path, or a Postgres schema's name) in this process reads it as a build that reads
+/// record format 2 would ([`TENANCY_READER_VERSION`]): what a test does to run a store that
+/// tenancy was turned on for. Each test names a place of its own.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn read_as_tenancy_build_for_tests(place: &str) {
+    TENANCY_READERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(reader_place(place));
+}
+
 /// The record format gate of an append: refuse `record` when it needs readers of a format
 /// above the store's `min_reader_version` (`store_min`). A store calls this for every record
 /// before it is chained, so no store holds a record that a build it lets open cannot read.

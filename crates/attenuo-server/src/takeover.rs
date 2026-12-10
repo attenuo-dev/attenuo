@@ -90,10 +90,12 @@ pub(crate) fn install(state: &Arc<AppState>) {
             state.admin_access.clear();
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
-            // nothing may be chained onto a database that lost commits), then the DPoP fence
-            // (section 2, step 5).
+            // nothing may be chained onto a database that lost commits), then the store's
+            // tenancy rules again, with the end of turning tenancy on (ADR-0039 section 6),
+            // then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
+            crate::tenancy::platform::at_takeover(&state).await?;
             take_dpop_fence(&state).await?;
             *kept
                 .lock()

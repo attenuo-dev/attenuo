@@ -106,6 +106,14 @@ pub(super) fn file_of(conn: &Connection) -> Option<PathBuf> {
         .and_then(|p| std::fs::canonicalize(p).ok())
 }
 
+/// The record format this build reads for the file of `conn` ([`crate::READER_VERSION`];
+/// see [`crate::log::reader_for`]).
+pub(super) fn reader_of(conn: &Connection) -> u32 {
+    file_of(conn).map_or(crate::READER_VERSION, |f| {
+        crate::log::reader_for(&f.to_string_lossy())
+    })
+}
+
 /// In-process lock on one database file's writes, shared by every store of this process
 /// opened on that file (keyed by canonical path).
 ///

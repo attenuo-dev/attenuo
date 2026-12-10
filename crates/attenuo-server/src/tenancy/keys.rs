@@ -117,6 +117,8 @@ pub enum KeySource {
         prefix: String,
         /// `[tenancy.vault.tenants]`.
         pins: BTreeMap<String, TenantVaultKey>,
+        /// `[tenancy.vault.platform]`: the pin of the platform chain's key.
+        platform: Option<TenantVaultKey>,
         /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
         /// `None` when the platform has none, and then no tenant has a key.
         connection: Option<Box<VaultSignerSection>>,
@@ -200,6 +202,7 @@ impl KeySource {
             (None, Some(v)) => Ok(Self::Vault {
                 prefix: v.key_prefix.clone(),
                 pins: v.tenants.clone(),
+                platform: v.platform.clone(),
                 connection: config.issuer.vault.clone().map(Box::new),
             }),
             _ => anyhow::bail!(
@@ -243,6 +246,7 @@ impl KeySource {
         let Self::Vault {
             prefix,
             pins,
+            platform,
             connection,
         } = self
         else {
@@ -255,12 +259,22 @@ impl KeySource {
                     .into(),
             )
         })?;
-        let pin = pins.get(tenant.as_str()).ok_or_else(|| {
-            KeyLoadError::Signer(format!(
-                "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of each \
-                 tenant's Vault key, and a tenant with no pin has no key"
-            ))
-        })?;
+        let pin = if tenant.is_platform() {
+            platform.as_ref().ok_or_else(|| {
+                KeyLoadError::Signer(
+                    "[tenancy.vault.platform] is not set: the operator makes the platform \
+                     chain's Vault key and pins its kids there"
+                        .into(),
+                )
+            })?
+        } else {
+            pins.get(tenant.as_str()).ok_or_else(|| {
+                KeyLoadError::Signer(format!(
+                    "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of \
+                     each tenant's Vault key, and a tenant with no pin has no key"
+                ))
+            })?
+        };
         let mut section = (**connection).clone();
         let key = format!("{prefix}{tenant}");
         if key == section.key {
@@ -359,6 +373,118 @@ impl KeySource {
         let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
         crate::issuer_keys::read_key_files_blocking(config, &signing, &previous).map_err(file_error)
     }
+}
+
+impl KeySource {
+    /// Read the platform chain's key (its own key, never the `[issuer]` key): the signing key
+    /// `<keys_directory>/platform/signing.pem` and the retired keys in `previous/`, or the
+    /// Vault Transit key `<key_prefix>platform` pinned in `[tenancy.vault.platform]`. `Ok(None)`
+    /// when a key file source has no signing key file: only the step that finishes turning
+    /// tenancy on makes it ([`KeySource::make_platform`]), never a read. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`] for a key that cannot be read or used, with every path shown under
+    /// `<keys>`.
+    pub(crate) fn read_platform(
+        &self,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<Option<IssuerKeys>, KeyLoadError> {
+        let platform = TenantId::platform();
+        if let Some(dir) = self.dir_of(&platform) {
+            if !dir.join(SIGNING_FILE).exists() {
+                return Ok(None);
+            }
+        }
+        let issuer = self.load(&platform, config, metrics, false)?;
+        IssuerKeys::new(issuer)
+            .map(Some)
+            .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+    }
+
+    /// Make the platform chain's signing key and read it back: a new Ed25519 key written to
+    /// `<keys_directory>/platform/signing.pem` with mode 0600, through a temporary file in the
+    /// same directory (mode 0700) that is linked into place, so the file is never seen half
+    /// written and a key already there is never replaced (it is read instead). A Vault source
+    /// is refused: the operator makes a Vault key and pins it. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError`]: a Vault source, a file that cannot be written or read back.
+    pub(crate) fn make_platform(
+        &self,
+        config: IssuerConfig,
+        metrics: &Arc<Metrics>,
+    ) -> Result<IssuerKeys, KeyLoadError> {
+        let platform = TenantId::platform();
+        let Some(dir) = self.dir_of(&platform) else {
+            return Err(KeyLoadError::Signer(
+                "the platform chain's Vault key is made by the operator and pinned in \
+                 [tenancy.vault.platform]; the server makes no Vault key"
+                    .into(),
+            ));
+        };
+        let file_error = |path: &Path, e: std::io::Error| {
+            let e = KeyFileError::Unreadable {
+                path: path.to_path_buf(),
+                why: e.kind().to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        make_private_dir(&dir).map_err(|e| file_error(&dir, e))?;
+        let signing = dir.join(SIGNING_FILE);
+        if !signing.exists() {
+            let issuer = Issuer::generate(config.clone());
+            let pem = zeroize::Zeroizing::new(issuer.private_key_pem());
+            match write_key_file(&signing, &pem) {
+                Ok(()) => tracing::info!(
+                    key = %self.scrub(&signing.display().to_string()),
+                    kid = %issuer.key_id(),
+                    "made the platform chain's signing key"
+                ),
+                // Made meanwhile: the key there is the one read below.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(file_error(&signing, e)),
+            }
+        }
+        self.read_platform(config, metrics)?.ok_or_else(|| {
+            KeyLoadError::Signer("the platform chain's key could not be read back".into())
+        })
+    }
+}
+
+/// Write `pem` to `path` (which must not exist), mode 0600: into a new temporary file in the
+/// same directory, synced, then linked to `path` (which fails when `path` exists, so a key is
+/// never replaced) and the temporary name removed; the directory is synced last.
+fn write_key_file(path: &Path, pem: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let tmp = dir.join(format!(
+        ".{SIGNING_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let out = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)
+    });
+    let _ = std::fs::remove_file(&tmp);
+    out?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// `dir` and its missing parents, the last with mode 0700.

@@ -1,0 +1,731 @@
+//! Turning tenancy on for a store (ADR-0039 section 7): the marker the offline command writes,
+//! the store's state read back from the marker and the chains, and the two records the first
+//! leader appends to finish the step.
+//!
+//! **States.** A store is *not enabled* (no marker, no tenant chain), *pending* (the marker is
+//! there and one of the two records is not done) or *enabled* (the marker and both records).
+//! The command writes the marker and raises `min_reader_version` to 2 in one transaction
+//! ([`AuditTenancy::enable_mark`]); it never writes a record. The server writes the records
+//! ([`complete_enable`]): `P1`, the platform chain's first record, which names the default
+//! chain's head, then `E`, a record of the default chain that names `P1`'s entry hash.
+//!
+//! **Done is read from the chains**, never from a flag the server sets, so a crash between any
+//! two steps is read back the same way ([`judge`]):
+//!
+//! - `P1` is done when the platform chain holds a row or an anchor. Nothing but `P1` is ever
+//!   the platform chain's first record.
+//! - `E` is done when the default chain holds the record the marker names, or the default
+//!   chain's newest anchor is past the head `P1` names (a prune past that head passed `E`), or
+//!   the platform chain has an anchor (a prune runs only on a server that finished the step).
+//!
+//! **Checks.** Every read of the state also checks the marker against the chains, and refuses
+//! with [`AuditError::Tenancy`]: a tenant chain without a marker
+//! ([`TENANT_ROWS_WITHOUT_TENANCY`]), a marker that does not parse or whose digest is not the
+//! one the records carry ([`TENANCY_MARKER_MISMATCH`]), and records that are not where the
+//! marker says or do not name each other ([`TENANCY_RECORDS_MISMATCH`]).
+
+use attenuo_core::{
+    Decision, DecisionRecord, RecordKind, TenancyInfo, TenancyStep, TenantId, ToolCall,
+};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::audit_store::AuditStore;
+use crate::error::AuditError;
+use crate::log::AuditEntry;
+use crate::pending::ChainOptions;
+
+/// The `audit_meta` key of the marker.
+pub const TENANCY_MARKER_KEY: &str = "tenancy";
+
+/// The version of the marker this build writes and reads.
+pub const TENANCY_MARKER_VERSION: u32 = 1;
+
+/// The tool both records name.
+pub const ENABLE_TOOL: &str = "tenancy.enable";
+
+/// The server both records name.
+pub const ENABLE_SERVER: &str = "attenuo";
+
+/// The reason both records carry.
+pub const ENABLE_REASON: &str = "admin_action";
+
+/// The subject of both records is this prefix and the operator the command was given.
+pub const ENABLE_SUBJECT_PREFIX: &str = "urn:attenuo:cli:";
+
+/// Refusal: a tenant chain (a `chain_meta` row, or a row or an anchor of the platform chain)
+/// on a store without a marker. Deleting the marker never reads as "not enabled".
+pub const TENANT_ROWS_WITHOUT_TENANCY: &str = "tenant_rows_without_tenancy";
+
+/// Refusal: the marker does not parse, or its digest is not the one its records carry.
+pub const TENANCY_MARKER_MISMATCH: &str = "tenancy_marker_mismatch";
+
+/// Refusal: the records are not where the marker says, or do not name each other.
+pub const TENANCY_RECORDS_MISMATCH: &str = "tenancy_records_mismatch";
+
+/// Refusal: an append of [`complete_enable`] whose outcome is not known. The next run looks
+/// the records up by their ids again.
+pub const TENANCY_ENABLE_UNKNOWN: &str = "tenancy_enable_unknown";
+
+/// Refusal: the key that signs the platform chain is not the one the platform chain's first
+/// record names, or is not the platform chain's signer.
+pub const PLATFORM_KEY_MISMATCH: &str = "platform_key_mismatch";
+
+/// The marker `attenuo store enable-tenancy` writes into `audit_meta` ([`TENANCY_MARKER_KEY`]).
+/// The two record ids are minted with it, so the server's step can find its own records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenancyMarker {
+    /// [`TENANCY_MARKER_VERSION`].
+    pub version: u32,
+    /// The id of the platform chain's first record.
+    pub platform_record_id: Uuid,
+    /// The id of the default chain's record.
+    pub default_record_id: Uuid,
+    /// Who ran the command ([`check_operator`]).
+    pub operator: String,
+    /// When the command ran.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// The store's `min_reader_version` before the command raised it.
+    pub reader_before: u32,
+}
+
+impl TenancyMarker {
+    /// A new marker for `operator` at `at`, with two new record ids.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Tenancy`] (`operator_invalid`) for an operator name [`check_operator`]
+    /// refuses.
+    pub fn new(operator: &str, at: OffsetDateTime) -> Result<Self, AuditError> {
+        check_operator(operator)?;
+        Ok(Self {
+            version: TENANCY_MARKER_VERSION,
+            platform_record_id: Uuid::new_v4(),
+            default_record_id: Uuid::new_v4(),
+            operator: operator.to_owned(),
+            at,
+            reader_before: crate::log::READER_VERSION,
+        })
+    }
+
+    /// The marker as stored: its canonical JSON (RFC 8785).
+    pub fn to_text(&self) -> String {
+        attenuo_core::jcs::to_string(self).expect("a marker has a canonical JSON form")
+    }
+
+    /// `text` read back as a marker: canonical JSON of this version, with an operator
+    /// [`check_operator`] accepts. Anything else is refused, so a marker someone wrote by hand
+    /// never reads as one the command wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Tenancy`] ([`TENANCY_MARKER_MISMATCH`]).
+    pub fn parse(text: &str) -> Result<Self, AuditError> {
+        let bad = |why: &str| tenancy(TENANCY_MARKER_MISMATCH, format!("the marker {why}"));
+        let marker: Self = serde_json::from_str(text).map_err(|_| bad("is not readable"))?;
+        if marker.version != TENANCY_MARKER_VERSION {
+            return Err(bad("is of another version"));
+        }
+        if check_operator(&marker.operator).is_err() {
+            return Err(bad("names an operator that is not allowed"));
+        }
+        if marker.to_text() != text {
+            return Err(bad("is not in the form the command writes"));
+        }
+        Ok(marker)
+    }
+
+    /// The subject both records name.
+    pub fn subject(&self) -> String {
+        format!("{ENABLE_SUBJECT_PREFIX}{}", self.operator)
+    }
+}
+
+/// SHA-256 (hex) of a marker's stored text: the `marker` member of both records.
+pub fn marker_digest(text: &str) -> String {
+    attenuo_core::digest::sha256_bytes(text.as_bytes())
+}
+
+/// Refuse an operator name that is not 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`] (`operator_invalid`).
+pub fn check_operator(operator: &str) -> Result<(), AuditError> {
+    let ok = (1..=64).contains(&operator.len())
+        && operator
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(tenancy(
+            "operator_invalid",
+            "an operator name is 1 to 64 characters of a-z, 0-9, '.', '_' and '-'".into(),
+        ))
+    }
+}
+
+/// What a store holds of tenancy, read in one snapshot ([`AuditTenancy::tenancy_facts`]).
+/// [`judge`] turns it into a [`TenancyState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenancyFacts {
+    /// The marker's stored text, `None` without one.
+    pub marker: Option<String>,
+    /// `chain_meta` holds a row: some tenant chain, the platform chain included, was written.
+    pub tenant_chains: bool,
+    /// The platform chain holds a row.
+    pub platform_rows: bool,
+    /// The `through_seq` of the platform chain's newest anchor.
+    pub platform_anchor: Option<u64>,
+    /// The platform chain's row at seq 1, while it is kept.
+    pub platform_first: Option<AuditEntry>,
+    /// The platform chain's record with the marker's `platform_record_id`.
+    pub platform_record: Option<AuditEntry>,
+    /// The default chain's record with the marker's `default_record_id`.
+    pub default_record: Option<AuditEntry>,
+    /// The `through_seq` of the default chain's newest anchor.
+    pub default_anchor: Option<u64>,
+}
+
+/// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenancyState {
+    /// No marker and no tenant chain.
+    NotEnabled,
+    /// The marker, and one of the two records is not done.
+    Pending(TenancyProgress),
+    /// The marker and both records.
+    Enabled(TenancyProgress),
+}
+
+impl TenancyState {
+    /// `0` not enabled, `1` pending, `2` enabled.
+    pub fn as_number(&self) -> u8 {
+        match self {
+            Self::NotEnabled => 0,
+            Self::Pending(_) => 1,
+            Self::Enabled(_) => 2,
+        }
+    }
+
+    /// `not_enabled`, `pending` or `enabled`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotEnabled => "not_enabled",
+            Self::Pending(_) => "pending",
+            Self::Enabled(_) => "enabled",
+        }
+    }
+
+    /// The progress of a pending or enabled store.
+    pub fn progress(&self) -> Option<&TenancyProgress> {
+        match self {
+            Self::NotEnabled => None,
+            Self::Pending(p) | Self::Enabled(p) => Some(p),
+        }
+    }
+}
+
+/// What a pending or enabled store holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenancyProgress {
+    /// The marker.
+    pub marker: TenancyMarker,
+    /// [`marker_digest`] of its stored text.
+    pub marker_digest: String,
+    /// The platform chain's first record, while it is kept.
+    pub platform_record: Option<AuditEntry>,
+    /// The platform chain's first record is done.
+    pub platform_done: bool,
+    /// The default chain's record is done.
+    pub default_done: bool,
+}
+
+impl TenancyProgress {
+    /// The key id the platform chain's first record names, while that record is kept.
+    pub fn platform_kid(&self) -> Option<&str> {
+        self.platform_record
+            .as_ref()
+            .and_then(|e| e.record.tenancy.as_ref())
+            .map(|t| t.platform_kid.as_str())
+    }
+}
+
+/// The refusal `code` with `detail`.
+fn tenancy(code: &'static str, detail: String) -> AuditError {
+    AuditError::Tenancy { code, detail }
+}
+
+fn mismatch(detail: &str) -> AuditError {
+    tenancy(TENANCY_RECORDS_MISMATCH, detail.to_owned())
+}
+
+/// The state `facts` describe, after the checks of the marker against the chains.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`] with [`TENANT_ROWS_WITHOUT_TENANCY`], [`TENANCY_MARKER_MISMATCH`]
+/// or [`TENANCY_RECORDS_MISMATCH`].
+pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
+    let platform_done = facts.platform_rows || facts.platform_anchor.is_some();
+    let Some(text) = facts.marker.as_deref() else {
+        if facts.tenant_chains || platform_done {
+            return Err(tenancy(
+                TENANT_ROWS_WITHOUT_TENANCY,
+                "the store holds tenant chains but no tenancy marker".into(),
+            ));
+        }
+        return Ok(TenancyState::NotEnabled);
+    };
+    let marker = TenancyMarker::parse(text)?;
+    let digest = marker_digest(text);
+    let genesis = crate::chain::genesis_v2(attenuo_core::tenant::PLATFORM);
+    // The platform chain's first record: at seq 1, nothing else there.
+    if let Some(first) = &facts.platform_first {
+        if first.record.id != marker.platform_record_id {
+            return Err(mismatch(
+                "the platform chain's first record is not the one the marker names",
+            ));
+        }
+    }
+    let p1 = facts.platform_record.as_ref();
+    if let Some(p1) = p1 {
+        if p1.seq != 1 {
+            return Err(mismatch(
+                "the platform record the marker names is not the platform chain's first",
+            ));
+        }
+        let info = enable_info(&p1.record, TenancyStep::PlatformStart)?;
+        check_digest(info, &digest)?;
+        if info.platform_genesis != genesis
+            || info.default_head_seq.is_none()
+            || info.default_head_hash.is_none()
+            || info.platform_first_hash.is_some()
+        {
+            return Err(mismatch("the platform chain's first record is malformed"));
+        }
+    } else if facts.platform_rows && facts.platform_anchor.is_none() {
+        // Rows from seq 1, none pruned, and the first is not the marker's record.
+        return Err(mismatch(
+            "the platform chain holds rows but not the record the marker names",
+        ));
+    }
+    // The default chain's record.
+    if let Some(e) = &facts.default_record {
+        let info = enable_info(&e.record, TenancyStep::DefaultMark)?;
+        check_digest(info, &digest)?;
+        if info.platform_genesis != genesis
+            || info.platform_first_hash.is_none()
+            || info.default_head_seq.is_some()
+            || info.default_head_hash.is_some()
+        {
+            return Err(mismatch("the default chain's tenancy record is malformed"));
+        }
+        if !platform_done {
+            return Err(mismatch(
+                "the default chain's tenancy record is there without the platform chain's",
+            ));
+        }
+        if let Some(p1) = p1 {
+            let p1_info = enable_info(&p1.record, TenancyStep::PlatformStart)?;
+            let names_it = info.platform_first_hash.as_deref() == Some(p1.entry_hash.as_str());
+            let after = p1_info.default_head_seq.is_some_and(|s| s < e.seq);
+            if !names_it || !after || info.platform_kid != p1_info.platform_kid {
+                return Err(mismatch("the two tenancy records do not name each other"));
+            }
+        }
+    }
+    let past_head = p1
+        .and_then(|p| p.record.tenancy.as_ref())
+        .and_then(|t| t.default_head_seq)
+        .zip(facts.default_anchor)
+        .is_some_and(|(head, anchor)| anchor > head);
+    let default_done =
+        facts.default_record.is_some() || facts.platform_anchor.is_some() || past_head;
+    let progress = TenancyProgress {
+        marker,
+        marker_digest: digest,
+        platform_record: p1.cloned(),
+        platform_done,
+        default_done,
+    };
+    Ok(if platform_done && default_done {
+        TenancyState::Enabled(progress)
+    } else {
+        TenancyState::Pending(progress)
+    })
+}
+
+/// The `tenancy` member of an enable record of `step`.
+fn enable_info(record: &DecisionRecord, step: TenancyStep) -> Result<&TenancyInfo, AuditError> {
+    match &record.tenancy {
+        Some(info)
+            if info.step == step
+                && record.tool == ENABLE_TOOL
+                && record.server == ENABLE_SERVER
+                && record.kind == RecordKind::Admin =>
+        {
+            Ok(info)
+        }
+        _ => Err(mismatch(
+            "a record the marker names is not the tenancy record it should be",
+        )),
+    }
+}
+
+fn check_digest(info: &TenancyInfo, digest: &str) -> Result<(), AuditError> {
+    if info.marker == digest {
+        Ok(())
+    } else {
+        Err(tenancy(
+            TENANCY_MARKER_MISMATCH,
+            "the marker is not the one its records name".into(),
+        ))
+    }
+}
+
+/// What every store answers about tenancy: its state, read from the marker and the chains,
+/// and the command's write of the marker.
+///
+/// # Errors
+///
+/// Store faults are listed on [`AuditSink`](crate::AuditSink).
+pub trait AuditTenancy: Send + Sync {
+    /// What the store holds of tenancy, read in one snapshot. The memory store holds no
+    /// marker and no tenant chain table: what its chains hold.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError>;
+
+    /// The store's state ([`judge`] of [`tenancy_facts`](Self::tenancy_facts)).
+    ///
+    /// # Errors
+    ///
+    /// A store fault, and the refusals of [`judge`].
+    fn tenancy_state(&self) -> Result<TenancyState, AuditError> {
+        judge(&self.tenancy_facts()?)
+    }
+
+    /// Write `marker` and raise `min_reader_version` to 2, in one transaction: what
+    /// `attenuo store enable-tenancy` does. Refused on a store that holds a marker or a
+    /// tenant chain. A server never calls this.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Tenancy`] (`tenancy_marked`, `tenant_rows`) with nothing written;
+    /// [`AuditError::ChainNotServed`] on the memory store, which keeps no marker; on
+    /// Postgres the database's refusal for a role that is not the schema's owner; a store
+    /// fault.
+    fn enable_mark(&self, marker: &TenancyMarker) -> Result<(), AuditError>;
+}
+
+/// The point [`complete_enable`] reached, for a test hook between its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnablePoint {
+    /// Before the platform chain's first record is appended.
+    BeforePlatform,
+    /// The platform chain's first record is committed; the default chain's is not.
+    AfterPlatform,
+    /// Both records are committed; no checkpoint was asked for yet.
+    AfterDefault,
+}
+
+/// What [`complete_enable`] wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnableOutcome {
+    /// The platform chain's first record was appended by this call.
+    pub wrote_platform: bool,
+    /// The default chain's record was appended by this call.
+    pub wrote_default: bool,
+}
+
+/// Finish turning tenancy on for a pending store: append the platform chain's first record
+/// if it is not done, then the default chain's if it is not done, then, with `checkpoints`,
+/// ask for a checkpoint of both heads (a failure there is left to the checkpoint timer). A
+/// takeover passes `false`: the signer does not sign at the new term before the takeover's
+/// keys are in force. On an enabled store it writes nothing. `platform_kid` is the key id of the platform chain's signer, which the
+/// store must have ([`AuditChainsIn::chain_signer_kid`](crate::AuditChainsIn::chain_signer_kid)).
+/// `hook` is called at each [`EnablePoint`]; an error it returns stops the step there, as a
+/// crash would.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`]: `tenancy_store_not_enabled` for a store that is not enabled,
+/// [`PLATFORM_KEY_MISMATCH`], [`TENANCY_ENABLE_UNKNOWN`] for an append whose outcome is not
+/// known, and the refusals of [`judge`]; the append's own errors.
+pub fn complete_enable(
+    store: &dyn AuditStore,
+    platform_kid: &str,
+    now: OffsetDateTime,
+    checkpoints: bool,
+    hook: &mut dyn FnMut(EnablePoint) -> Result<(), AuditError>,
+) -> Result<EnableOutcome, AuditError> {
+    let platform = TenantId::platform();
+    let mut out = EnableOutcome::default();
+    let progress = match store.tenancy_state()? {
+        TenancyState::NotEnabled => {
+            return Err(tenancy(
+                "tenancy_store_not_enabled",
+                "the store is not enabled for tenancy: run `attenuo store enable-tenancy` \
+                 with every server stopped"
+                    .into(),
+            ))
+        }
+        TenancyState::Enabled(_) => return Ok(out),
+        TenancyState::Pending(p) => p,
+    };
+    if store.chain_signer_kid(&platform).as_deref() != Some(platform_kid) {
+        return Err(tenancy(
+            PLATFORM_KEY_MISMATCH,
+            "the platform chain's signer is not the platform key".into(),
+        ));
+    }
+    if let Some(kid) = progress.platform_kid() {
+        if kid != platform_kid {
+            return Err(tenancy(
+                PLATFORM_KEY_MISMATCH,
+                "the platform key is not the one the platform chain's first record names".into(),
+            ));
+        }
+    }
+    let genesis = crate::chain::genesis_v2(attenuo_core::tenant::PLATFORM);
+    if !progress.platform_done {
+        hook(EnablePoint::BeforePlatform)?;
+        let (head_seq, head_hash) = store.checkpoint()?;
+        let info = TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: genesis.clone(),
+            platform_kid: platform_kid.to_owned(),
+            default_head_seq: Some(head_seq),
+            default_head_hash: Some(head_hash),
+            platform_first_hash: None,
+            marker: progress.marker_digest.clone(),
+        };
+        let record = enable_record(
+            &progress.marker,
+            progress.marker.platform_record_id,
+            info,
+            now,
+        );
+        let opts = ChainOptions {
+            slack: false,
+            synced: true,
+        };
+        store
+            .chain_append(&platform, record, opts)
+            .map_err(unknown)?;
+        out.wrote_platform = true;
+        hook(EnablePoint::AfterPlatform)?;
+    }
+    let progress = match store.tenancy_state()? {
+        TenancyState::Pending(p) | TenancyState::Enabled(p) => p,
+        TenancyState::NotEnabled => return Err(mismatch("the marker went away")),
+    };
+    if !progress.default_done {
+        let Some(p1) = progress.platform_record.as_ref() else {
+            return Err(mismatch(
+                "the platform chain's first record cannot be read back",
+            ));
+        };
+        let info = TenancyInfo {
+            step: TenancyStep::DefaultMark,
+            platform_genesis: genesis,
+            platform_kid: platform_kid.to_owned(),
+            default_head_seq: None,
+            default_head_hash: None,
+            platform_first_hash: Some(p1.entry_hash.clone()),
+            marker: progress.marker_digest.clone(),
+        };
+        let record = enable_record(
+            &progress.marker,
+            progress.marker.default_record_id,
+            info,
+            now,
+        );
+        store.append_synced(record).map_err(unknown)?;
+        out.wrote_default = true;
+    }
+    match store.tenancy_state()? {
+        TenancyState::Enabled(_) => {}
+        _ => return Err(mismatch("the store is not enabled after both records")),
+    }
+    hook(EnablePoint::AfterDefault)?;
+    if checkpoints {
+        // A reference of each head for the sink, soon. The checkpoint timer asks again.
+        let _ = store.chain_checkpoint_if_new(&platform, now);
+        let _ = store.checkpoint_if_new(now);
+    }
+    Ok(out)
+}
+
+/// An append whose outcome is not known refuses the step with its own code; the next run
+/// looks the record up by its id.
+fn unknown(e: AuditError) -> AuditError {
+    if e.may_be_in_log() {
+        tenancy(
+            TENANCY_ENABLE_UNKNOWN,
+            "a tenancy record's commit has an unknown outcome; the next start looks it up".into(),
+        )
+    } else {
+        e
+    }
+}
+
+/// One of the two records, with the id the marker minted for it.
+pub fn enable_record(
+    marker: &TenancyMarker,
+    id: Uuid,
+    info: TenancyInfo,
+    now: OffsetDateTime,
+) -> DecisionRecord {
+    let arguments = serde_json::json!({ "step": info.step.as_str() });
+    let call = ToolCall::new(ENABLE_SERVER, ENABLE_TOOL, arguments);
+    DecisionRecord {
+        id,
+        at: now,
+        kind: RecordKind::Admin,
+        chain_id: None,
+        decision: Decision::Allow,
+        reason: ENABLE_REASON.to_owned(),
+        originating_subject: marker.subject(),
+        agents: Vec::new(),
+        chain_depth: 0,
+        chain_digest: attenuo_core::digest::sha256_json(&serde_json::Value::Null),
+        leases: Vec::new(),
+        server: call.server.clone(),
+        tool: call.tool.clone(),
+        arguments_digest: call.arguments_digest(),
+        session_id: None,
+        policy_ids: Vec::new(),
+        policy_source: None,
+        dpop_bound: false,
+        cert_bound: false,
+        decision_id: None,
+        result: None,
+        labels: None,
+        approval: None,
+        budget: None,
+        usage: None,
+        search: None,
+        id_jag_ceiling: None,
+        upstream_credential: None,
+        single_writer: None,
+        tenant: None,
+        tenancy: Some(info),
+        access: None,
+    }
+}
+
+/// What `attenuo store enable-tenancy` is asked to do.
+#[derive(Debug, Clone)]
+pub struct EnableCommand {
+    /// Who runs it ([`check_operator`]).
+    pub operator: String,
+    /// Make every check and write nothing.
+    pub dry_run: bool,
+    /// The time the marker records.
+    pub at: OffsetDateTime,
+}
+
+/// What `attenuo store enable-tenancy` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnableReport {
+    /// The marker was written and `min_reader_version` raised to 2.
+    Marked(TenancyMarker),
+    /// A dry run whose checks all passed: nothing was written.
+    DryRun,
+    /// The store was already pending or enabled ([`TenancyState::as_str`]): nothing was
+    /// written.
+    Already(&'static str),
+}
+
+/// The command's refusal: another server holds the store.
+pub const REFUSED_IN_USE: &str = "in_use";
+/// The command's refusal: the schema is not this build's.
+pub const REFUSED_SCHEMA_NOT_CURRENT: &str = "schema_not_current";
+/// The command's refusal: a `store import` into the Postgres schema did not finish.
+pub const REFUSED_IMPORT_PENDING: &str = "import_pending";
+/// The command's refusal: a single-writer marker is not acknowledged and recorded.
+pub const REFUSED_LATCHED: &str = "latched";
+/// The command's refusal: the store holds a tenant chain.
+pub const REFUSED_TENANT_ROWS: &str = "tenant_rows";
+/// The command's refusal: the default chain does not verify by hash.
+pub const REFUSED_CHAIN_BROKEN: &str = "chain_broken";
+
+/// Why `attenuo store enable-tenancy` did not finish.
+#[derive(Debug)]
+pub enum EnableCommandError {
+    /// A check refused the store; nothing was written. Exit code 2.
+    Refused {
+        /// The check's code (`in_use`, `schema_not_current`, `import_pending`, `latched`,
+        /// `tenant_rows`, `chain_broken`, or a code of [`judge`]).
+        code: &'static str,
+        /// What was found, for people.
+        detail: String,
+    },
+    /// Postgres: the commit's outcome is not known. Run the command again: it reads the
+    /// marker. Exit code 4.
+    NotConfirmed(String),
+    /// Any other error. Exit code 1.
+    Failed(AuditError),
+}
+
+impl EnableCommandError {
+    /// The command's exit code: 2 refused, 4 commit not confirmed, 1 any other error.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Refused { .. } => 2,
+            Self::NotConfirmed(_) => 4,
+            Self::Failed(_) => 1,
+        }
+    }
+
+    /// A refusal with `code`.
+    pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::Refused {
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for EnableCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            Self::NotConfirmed(detail) => write!(f, "commit not confirmed: {detail}"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for EnableCommandError {}
+
+impl From<AuditError> for EnableCommandError {
+    /// A refusal of [`judge`] or of the marker's write keeps its code; anything else fails.
+    fn from(e: AuditError) -> Self {
+        match e {
+            AuditError::Tenancy { code, detail } => Self::Refused { code, detail },
+            other => Self::Failed(other),
+        }
+    }
+}
+
+/// The state a store with `facts` reports to the command: `Some` for a store already pending
+/// or enabled, `None` for one that is not enabled (the checks go on).
+pub(crate) fn already(facts: &TenancyFacts) -> Result<Option<EnableReport>, EnableCommandError> {
+    if facts.marker.is_none() {
+        return Ok(None);
+    }
+    let state = judge(facts)?;
+    Ok(Some(EnableReport::Already(state.as_str())))
+}
+
+#[cfg(test)]
+mod tests;

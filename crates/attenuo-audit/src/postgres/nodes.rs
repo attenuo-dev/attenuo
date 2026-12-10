@@ -286,6 +286,7 @@ pub(super) fn verified_ceilings(
 fn versions_verdict(
     version: Option<(u32, u32)>,
     meta: &BTreeMap<String, String>,
+    reader: u32,
 ) -> Result<(), AuditError> {
     use super::migrations::{runs_on, POSTGRES_SCHEMA_VERSION};
     let Some((found, compatible_from)) = version else {
@@ -305,7 +306,7 @@ fn versions_verdict(
              {POSTGRES_SCHEMA_VERSION}: this node does not lead on it"
         )));
     }
-    super::log::format_verdict(meta)
+    super::log::format_verdict(meta, reader)
 }
 
 impl ClusterStore {
@@ -409,7 +410,7 @@ impl ClusterStore {
             let version = super::migrations::current(tx)?;
             Ok((version, super::log::format_meta(tx)?))
         })?;
-        versions_verdict(version, &meta)?;
+        versions_verdict(version, &meta, crate::log::reader_for(&self.store.schema))?;
         // The budget keys this node's stores read at open: an import may have replaced them
         // while the node waited as a standby.
         self.store.check_budget_keys(&self.budget_keys)
@@ -778,22 +779,26 @@ mod tests {
     #[test]
     fn a_takeover_leads_only_on_a_schema_and_format_this_build_runs_on() {
         use super::super::migrations::POSTGRES_SCHEMA_VERSION as V;
+        const R: u32 = super::super::READER_VERSION;
         let ok = meta(crate::log::ENTRY_HASH_VERSION, "1");
-        assert!(versions_verdict(Some((V, V)), &ok).is_ok());
+        assert!(versions_verdict(Some((V, V)), &ok, R).is_ok());
         // A newer schema that still runs this build, and one that does not.
-        assert!(versions_verdict(Some((V + 1, V)), &ok).is_ok());
+        assert!(versions_verdict(Some((V + 1, V)), &ok, R).is_ok());
         assert!(matches!(
-            versions_verdict(Some((V + 1, V + 1)), &ok),
+            versions_verdict(Some((V + 1, V + 1)), &ok, R),
             Err(AuditError::SchemaTooNew { .. })
         ));
-        assert!(versions_verdict(Some((V - 1, V - 1)), &ok).is_err());
-        assert!(versions_verdict(None, &ok).is_err());
+        assert!(versions_verdict(Some((V - 1, V - 1)), &ok, R).is_err());
+        assert!(versions_verdict(None, &ok, R).is_err());
         // Another entry hash construction, a newer reader version, none at all.
-        assert!(versions_verdict(Some((V, V)), &meta("attenuo-audit-entry-v9", "1")).is_err());
+        assert!(versions_verdict(Some((V, V)), &meta("attenuo-audit-entry-v9", "1"), R).is_err());
         let newer = (super::super::READER_VERSION + 1).to_string();
-        assert!(
-            versions_verdict(Some((V, V)), &meta(crate::log::ENTRY_HASH_VERSION, &newer)).is_err()
-        );
-        assert!(versions_verdict(Some((V, V)), &BTreeMap::new()).is_err());
+        assert!(versions_verdict(
+            Some((V, V)),
+            &meta(crate::log::ENTRY_HASH_VERSION, &newer),
+            R
+        )
+        .is_err());
+        assert!(versions_verdict(Some((V, V)), &BTreeMap::new(), R).is_err());
     }
 }

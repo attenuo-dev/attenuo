@@ -114,6 +114,20 @@ impl MemoryAudit {
     }
 }
 
+/// The memory store keeps no marker and no tenant chain table: it is never enabled for
+/// tenancy, and the marker cannot be written.
+impl crate::AuditTenancy for MemoryAudit {
+    fn tenancy_facts(&self) -> Result<crate::TenancyFacts, AuditError> {
+        Ok(crate::TenancyFacts::default())
+    }
+
+    fn enable_mark(&self, _marker: &crate::TenancyMarker) -> Result<(), AuditError> {
+        Err(AuditError::ChainNotServed(
+            "the memory store keeps no tenancy marker".into(),
+        ))
+    }
+}
+
 impl AuditChainsIn for MemoryAudit {
     fn chain_append(
         &self,

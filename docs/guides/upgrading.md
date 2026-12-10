@@ -167,6 +167,9 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `attenuo_server::tenancy::key_reload::TenantKeysReloadBody::allow_hold_unjudged` (`bool`, set it to `false`, or keep `..Default::default()`).
 - `DecisionRecord::tenancy` and `DecisionRecord::access` (set them to `None`, or build the record with `DecisionRecord::new`).
 - `AuditError::FormatGate` (add the arm to a `match` without a wildcard).
+- `AuditError::Tenancy` (add the arm to a `match` without a wildcard).
+- `AuditStore` requires `AuditTenancy` (`tenancy_state` and `enable_mark`; implement it for a store of your own).
+- `TenancyVaultSection::platform` and the `platform` field of `KeySource::Vault` (`Option<TenantVaultKey>`, set it to `None`).
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

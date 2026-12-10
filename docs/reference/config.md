@@ -1148,6 +1148,15 @@ Each tenant's signing key is the Vault Transit key named `<key_prefix><tenant>`,
 
 `<tenant>` must be a valid tenant name.
 
+#### `[tenancy.vault.platform]`
+
+The platform chain's own key: the Vault Transit key `<key_prefix>platform`. The platform chain is the audit chain that records the platform's own steps, such as turning tenancy on; it never signs with the `[issuer]` key or with a tenant's key. You make this key in Vault and pin it here, with the same keys as a tenant's pin; the server never makes a Vault key. A store enabled for tenancy with no pin here does not start. With `keys_directory`, the key is `<keys_directory>/platform/signing.pem` (retired keys in `previous/`), and the first start after `attenuo store enable-tenancy` makes it (mode 0600, in a directory of mode 0700); a later start never makes it again, and refuses when it is missing or is not the key the platform chain was started with. The platform chain's `kid`s are held from every tenant, as the platform's own keys are.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `key_version` | required | The version that signs: a number from 1, or `"latest"`. |
+| `expected_kids` | required | The `kid` of every version of the platform chain's key that may be trusted, not empty. |
+
 No key of `[tenancy]` or `[tenancy.vault]` can be set from an environment override, also when the file has the section ([Environment overrides](#environment-overrides)).
 
 ### The tenant file: `tenant.toml`

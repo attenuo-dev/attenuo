@@ -302,6 +302,13 @@ macro_rules! with_cases {
             console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
             console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
+            // The store's tenancy state and the marker of `attenuo store enable-tenancy`
+            // (ADR-0039 section 7).
+            tenancy_a_new_store_is_not_enabled => cases::tenancy::a_new_store_is_not_enabled, [];
+            tenancy_the_marker_is_written_once => cases::tenancy::the_marker_is_written_once, [SignedLog];
+            tenancy_a_tenant_chain_without_a_marker_is_refused => cases::tenancy::a_tenant_chain_without_a_marker_is_refused, [SignedLog];
+            tenancy_the_step_writes_both_records_once => cases::tenancy::the_step_writes_both_records_once, [SignedLog];
+            tenancy_a_prune_past_the_records_keeps_the_store_enabled => cases::tenancy::a_prune_past_the_records_keeps_the_store_enabled, [SignedLog];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

@@ -1029,6 +1029,8 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The store's tenancy rules at a start and at a takeover, and the platform key.
+        "tenancy/platform.rs",
         // The platform guard's reload (plan PR 9), a platform route (`POST /admin/guard/reload`),
         // and a tenant's policy reload, which names the tenant it changes in the registry: the
         // tenant's own route (`POST /t/{tenant}/admin/policies/reload`, plan PR 10) gives it the
@@ -1125,6 +1127,9 @@ mod tests {
         // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to
         // its own handles (`stores_of`), for a tenant that has no `TenantState` yet.
         "tenancy/key_reload.rs",
+        // The store's tenancy rules at a start and at a takeover: platform code that reads the
+        // store's tenancy state and writes the platform chain, never for a request.
+        "tenancy/platform.rs",
     ];
 
     fn src() -> PathBuf {

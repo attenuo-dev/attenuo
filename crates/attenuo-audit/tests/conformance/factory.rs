@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune,
-    LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
-    NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore,
-    RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
-    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
+    LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker,
+    NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
+    ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore,
+    StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -181,11 +181,12 @@ impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
     }
 }
 
-/// The unscoped audit log a backend implements: the default tenant's chain, and every other
-/// tenant's chain by name ([`AuditChainsIn`]).
-pub trait RawLog: AuditSink + AuditChainsIn {}
+/// The unscoped audit log a backend implements: the default tenant's chain, every other
+/// tenant's chain by name ([`AuditChainsIn`]), and the store's tenancy state
+/// ([`AuditTenancy`]).
+pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy {}
 
-impl<T: AuditSink + AuditChainsIn + ?Sized> RawLog for T {}
+impl<T: AuditSink + AuditChainsIn + AuditTenancy + ?Sized> RawLog for T {}
 
 /// The lease store as the cases use it: one tenant's handle on the store, with the retention
 /// passes for that tenant and the replay markers.

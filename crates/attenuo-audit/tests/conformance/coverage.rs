@@ -42,6 +42,7 @@ const TRAITS: &[(&str, &[&str])] = &[
         &["AuditLog", "AuditRetention", "AuditExportCursors"],
     ),
     ("chains.rs", &["AuditChainsIn"]),
+    ("enable.rs", &["AuditTenancy"]),
 ];
 
 /// Methods no case calls yet, with the reason. Each one is owed to the conformance suite

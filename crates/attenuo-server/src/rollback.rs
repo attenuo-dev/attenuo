@@ -212,6 +212,9 @@ pub struct FullCheck {
     /// Whether a tenant this check cannot judge under its keys is held rather than failing
     /// the run ([`FullCheck::holding`]): only where the caller takes its keys away.
     holds: bool,
+    /// Whether the platform chain is judged at every run, listed or not
+    /// ([`FullCheck::judging_platform`]).
+    platform: bool,
 }
 
 /// What holds the tenants a reconnect's run of the check held: it starts taking their keys and
@@ -263,7 +266,19 @@ impl FullCheck {
             reconnect_hold: std::sync::OnceLock::new(),
             held: Mutex::new(std::collections::BTreeMap::new()),
             holds: false,
+            platform: false,
         }
+    }
+
+    /// The same check, judging the platform chain at every run when `on`, whether the
+    /// database lists it or not, with the default chain's rules: it is never held and never
+    /// passed unjudged. A chain with no key, or whose newest checkpoint in the sink does not
+    /// verify under its key, fails the run; a database that holds no platform chain while the
+    /// sink holds a checkpoint of it fails the run too. Set by a start with tenancy on.
+    #[must_use]
+    pub fn judging_platform(mut self, on: bool) -> Self {
+        self.platform = on;
+        self
     }
 
     /// The same check, holding a tenant whose chain it cannot judge under its keys when `on`,
@@ -370,6 +385,9 @@ impl FullCheck {
         })?;
         let mut all: std::collections::BTreeMap<TenantId, bool> =
             self.registered().into_iter().map(|t| (t, false)).collect();
+        if self.platform {
+            all.insert(TenantId::platform(), false);
+        }
         all.extend(listed.into_iter().map(|t| (t, true)));
         for (t, in_database) in all {
             if t.is_default() {
@@ -377,6 +395,11 @@ impl FullCheck {
             }
             let chain = ChainRef::of(&t);
             let keys = self.keys_for(&chain);
+            if t.is_platform() {
+                self.judge_platform(&chain, &keys, in_database)
+                    .map_err(|v| named(&t, v))?;
+                continue;
+            }
             if keys.is_empty() {
                 self.pass_unjudged(&chain, in_database)
                     .map_err(|v| named(&t, v))?;
@@ -626,6 +649,50 @@ impl FullCheck {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// The platform chain's check: the default chain's rules, never a tenant's. With a key, as
+    /// any chain: its newest checkpoint in the sink must verify under the key, and the chain
+    /// is judged against it (or, when the database holds no platform chain, a checkpoint of
+    /// it in the sink is a rollback). With no key (a store whose platform key is made at the
+    /// end of turning tenancy on), the database must hold no platform chain and the sink no
+    /// checkpoint of it, or the run fails: such a chain cannot be judged.
+    fn judge_platform(
+        &self,
+        chain: &ChainRef,
+        keys: &CheckpointKeys,
+        in_database: bool,
+    ) -> Result<(), RollbackVerdict> {
+        if keys.is_empty() {
+            if in_database {
+                return Err(RollbackVerdict::Unavailable(
+                    "the platform chain has no key to judge it by; it is never served unjudged"
+                        .into(),
+                ));
+            }
+            let tenant = chain.tenant().map(TenantId::as_str);
+            return match self.reference.as_ref().map(|r| r.newest_in(tenant, 0)) {
+                None | Some(Ok(None)) => Ok(()),
+                Some(Ok(Some(s))) => Err(RollbackVerdict::Unavailable(format!(
+                    "the sink holds a checkpoint of the platform chain (seq {}), but the \
+                     database holds no platform chain and this node no platform key",
+                    s.checkpoint.seq
+                ))),
+                Some(Err(_)) if !self.required => Ok(()),
+                Some(Err(why)) => Err(RollbackVerdict::Unavailable(format!(
+                    "the sink's newest checkpoint of the platform chain could not be read \
+                     ({why}), and a rollback reference is required"
+                ))),
+            };
+        }
+        if let Some(why) = self.unverified(chain, keys) {
+            return Err(RollbackVerdict::Unavailable(why));
+        }
+        if in_database {
+            self.judge_chain(chain, keys).map(|_| ())
+        } else {
+            self.judge_unborn(chain, keys)
+        }
     }
 
     /// The part of the check that needs no reference: what the database holds of `chain` (its
