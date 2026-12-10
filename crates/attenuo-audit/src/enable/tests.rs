@@ -279,6 +279,27 @@ fn a_marker_that_differs_from_its_records_is_refused() {
     assert_eq!(code(judge(&facts).unwrap_err()), TENANCY_MARKER_MISMATCH);
 }
 
+/// The record of the digests in force a marker names (the last made before the enable) is
+/// bound to the enable records by the marker's digest: a marker that names another record
+/// differs from its records. A marker with one reads back as written; one without reads as
+/// before.
+#[test]
+fn the_record_before_the_enable_is_bound_to_the_records() {
+    let w = World::new();
+    let named = |epoch, seq| TenancyMarker {
+        pre_enable_in_force: Some(crate::enable::InForceMark { epoch, seq }),
+        ..w.marker.clone()
+    };
+    let text = named(3, 2).to_text();
+    assert_eq!(TenancyMarker::parse(&text).unwrap(), named(3, 2));
+    assert!(!w.text.contains("pre_enable_in_force"), "{}", w.text);
+    let facts = TenancyFacts {
+        marker: Some(named(3, 1).to_text()),
+        ..w.enabled()
+    };
+    assert_eq!(code(judge(&facts).unwrap_err()), TENANCY_MARKER_MISMATCH);
+}
+
 #[test]
 fn records_not_where_the_marker_says_are_refused() {
     let w = World::new();

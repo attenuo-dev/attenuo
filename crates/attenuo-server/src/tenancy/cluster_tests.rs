@@ -2986,11 +2986,6 @@ async fn a_takeover_that_changes_the_default_agents_says_so_in_the_default_chain
             attenuo_audit::PROMOTE_TOOL
         ),
     );
-    assert_eq!(
-        b.ready().await,
-        None,
-        "a node served on a promotion not written"
-    );
     let of = |decision: &str| {
         format!(
             "SELECT count(*) FROM audit WHERE tool = '{tool}' AND decision = '{decision}' \
@@ -3002,8 +2997,26 @@ async fn a_takeover_that_changes_the_default_agents_says_so_in_the_default_chain
             }
         )
     };
+    // The node tries again after its wait: until one attempt got as far as the promotion.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while db.count(&of("deny")) == 0 && Instant::now() < deadline {
+        assert_eq!(
+            b.ready().await,
+            None,
+            "a node served on a promotion not written"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let denied = db.count(&of("deny"));
-    assert!(denied >= 1, "no follow-up deny");
+    assert!(
+        denied >= 1,
+        "no follow-up deny: {} allowed, {} promotions",
+        db.count(&of("allow")),
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE tool = '{}'",
+            attenuo_audit::PROMOTE_TOOL
+        ))
+    );
     assert_eq!(db.count(&of("allow")), denied, "each allow has its deny");
     assert_eq!(
         db.count(&format!(

@@ -85,6 +85,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.3.0
 
+- `attenuo_audit::TenancyMarker` has a new public field, `pre_enable_in_force` (an `Option<InForceMark>`): a struct literal must set it (`None`) or end with `..`.
 - `attenuo_server::operators::ScopeKind::PlatformUnprefixed` is gone: `POST /admin/keys/reload` and `POST /admin/audit/prune` are `ScopeKind::Tenant` (remove the arm from a `match`).
 
 ## Upgrading from 0.2.1 to 0.3.0

@@ -281,13 +281,16 @@ enum Granted {
 /// here or `default`.
 ///
 /// Answers `{tenant, expires_at, audit_id, platform_audit_id}`: when the access ends, and the
-/// ids of the two records (`platform_audit_id` equals `audit_id` for the default tenant).
+/// ids of the two records. Once the store is enabled for tenancy the two are always in two
+/// chains, the tenant's and the platform's, with two ids, for the default tenant too; with
+/// tenancy off (or on a store not enabled) the default tenant's access is one record in the
+/// default chain and `platform_audit_id` equals `audit_id`.
 ///
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
 /// tenants reload changed, disabled or removed before the grant (its records are followed by a
-/// `deny` in both chains); when an operators reload removed or changed the credential, or it
+/// `deny` in each chain that holds one); when an operators reload removed or changed the credential, or it
 /// expired, before the grant, the answer a request with it would get now (the same
 /// follow-ups); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503

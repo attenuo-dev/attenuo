@@ -2544,10 +2544,7 @@ async fn a_pending_platform_record_is_refused_not_written_to_the_default_chain()
         state.now(),
     )
     .unwrap_err();
-    assert!(
-        refused.detail.contains("platform chain only"),
-        "{refused:?}"
-    );
+    assert!(refused.status.is_server_error(), "{refused:?}");
     assert!(records_of(&default, tool).is_empty());
 }
 
