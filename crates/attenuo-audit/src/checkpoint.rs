@@ -477,8 +477,9 @@ pub struct CheckpointTrust {
     /// vouches for version 1 rows only even when `keys` holds it too. The store's own chain
     /// keeps none of them.
     pub(crate) source: BTreeMap<String, Vec<u8>>,
-    /// The chain whose seqs `ceilings` are: `None` for the default chain (the store's own),
-    /// else a tenant's chain or the platform chain (Postgres, schema 20). A ceiling counts
+    /// The chain whose seqs `ceilings` are: `None` for the default chain (the store's own) or
+    /// when no key is under a ceiling, else a tenant's chain or the platform chain (Postgres,
+    /// schema 20). A ceiling counts
     /// only for rows of this chain: a key under a ceiling of another chain vouches for none
     /// of a chain's rows.
     pub(crate) ceilings_of: Option<attenuo_core::TenantId>,
@@ -587,7 +588,8 @@ impl CheckpointTrust {
         }
     }
 
-    /// The chain whose seqs the ceilings are: `None` for the default chain.
+    /// The chain whose seqs the ceilings are: `None` for the default chain, or when no key is
+    /// under a ceiling.
     pub fn ceilings_of(&self) -> Option<&attenuo_core::TenantId> {
         self.ceilings_of.as_ref()
     }
