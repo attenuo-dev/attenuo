@@ -1178,7 +1178,7 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 /// version 21 has it. Nothing writes the new forms yet: with `[encryption]` absent (the only
 /// setting a server starts with) every row is written as before.
 ///
-/// - **Record ids unique per chain.** `audit_record_id_idx` on `audit (record_id)` and
+/// - **Record ids unique among a chain's rows.**`audit_record_id_idx` on `audit (record_id)` and
 ///   `tenant_audit_record_id_idx` on `tenant_audit (tenant, record_id)` are made again as
 ///   unique indexes, so a copy of a retained row's record (clear or sealed) cannot be
 ///   appended under another seq. The rows a prune deleted are no longer in the index: a copy
@@ -1196,7 +1196,9 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   read it as they read a record. A sealed row is taken only when its envelope's `dek`
 ///   names a `dek` key row of its tenant (`default` for the default chain), read when the row
 ///   is inserted: a sealed row cannot be written before the tenant has a key, and a row
-///   written before a shred stays as it is. `audit_pending_check` refuses a pending envelope
+///   written before a shred stays as it is. The lookup reads under the writer's row-level
+///   security: the store appends to the default chain in the default tenant's scope, and a
+///   writer in another scope sees no key row of `default`, so its sealed row is refused. `audit_pending_check` refuses a pending envelope
 ///   of another form, or under a key the store does not hold, the same way; the delete guard
 ///   of the pending records is unchanged (the same text moves into the chain). Nothing in
 ///   attenuo computes v3 yet: the verify of a chain that holds a sealed row comes with the
@@ -1857,7 +1859,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
                       `encryption_state` and `encryption_forget` with row-level security, key \
                       rows deleted only through `encryption_shred` (`SECURITY DEFINER`); record \
-                      ids unique per chain; the v3 entry hash of a sealed record, under a key \
+                      ids unique among a chain's rows; the v3 entry hash of a sealed record, under a key \
                       row of its tenant, in both chain checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
                       a migration only; `blind_key_wrapped` beside a nullable `blind_key` on \
                       both export cursor tables, kept as written; no row is rewritten",

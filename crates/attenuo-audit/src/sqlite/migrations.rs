@@ -243,7 +243,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 21,
         description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
                       `encryption_state` and `encryption_forget`, empty, a sealing time and a \
-                      forget marker kept by triggers; record ids unique per chain (the \
+                      forget marker kept by triggers; record ids unique among a chain's rows (the \
                       expression indexes of `audit` and `tenant_audit` made again unique, a \
                       file that holds a record id twice in a chain refused); `audit_meta` \
                       gets `entry_hash_sealed`; `audit_export_cursors` and \
@@ -952,7 +952,7 @@ CREATE TABLE encryption_keys (
     commitment    TEXT    NOT NULL CHECK (length(commitment) = 64
                                           AND commitment NOT GLOB '*[^0-9a-f]*'),
     state         TEXT    NOT NULL CHECK (state IN ('spare', 'active', 'retired')),
-    claimed_by    TEXT    NULL CHECK (typeof(claimed_by) = 'text'
+    claimed_by    TEXT    NULL CHECK (claimed_by IS NULL OR typeof(claimed_by) = 'text'
                                           AND length(claimed_by) BETWEEN 34 AND 97
                                           AND substr(claimed_by, -33, 1) = '/'
                                           AND substr(claimed_by, -32) NOT GLOB '*[^0-9a-f]*'
@@ -969,7 +969,7 @@ CREATE TABLE encryption_keys (
                              AND substr(created_at, 21, length(created_at) - 21) NOT GLOB '*[^0-9]*')
                          OR (substr(created_at, 20) GLOB '.[0-9]*[+-][0-9][0-9]:[0-9][0-9]'
                              AND substr(created_at, 21, length(created_at) - 26) NOT GLOB '*[^0-9]*'))),
-    retired_at    TEXT    NULL CHECK (typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
+    retired_at    TEXT    NULL CHECK (retired_at IS NULL OR typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
                     AND substr(retired_at, 1, 19) GLOB
                         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
                     AND substr(retired_at, 12, 2) <= '23'
@@ -987,7 +987,7 @@ CREATE TABLE encryption_state (
     tenant           TEXT NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
                                                      AND tenant GLOB '[a-z]*'
                                                      AND tenant NOT GLOB '*[^a-z0-9-]*'),
-    values_sealed_at TEXT NULL CHECK (typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
+    values_sealed_at TEXT NULL CHECK (values_sealed_at IS NULL OR typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
         AND substr(values_sealed_at, 1, 19) GLOB
             '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
         AND substr(values_sealed_at, 12, 2) <= '23'
@@ -1126,10 +1126,12 @@ ALTER TABLE tenant_export_cursors_v21 RENAME TO tenant_export_cursors;
 /// Migration 21: customer-held encryption keys (ADR-0040 section 8), as Postgres's version 21.
 /// Nothing writes the new forms yet.
 ///
-/// - Record ids unique per chain: `audit_record_id_idx` and `tenant_audit_record_id_idx`
-///   (expression indexes on the record's `id`) are made again unique. A chain that holds a
-///   record id twice is refused first, naming it, and the file stays at version 20. Each index
-///   reads its table once; no row is written.
+/// - Record ids unique among a chain's rows: `audit_record_id_idx` and
+///   `tenant_audit_record_id_idx` (expression indexes on the record's `id`) are made again
+///   unique. A chain that holds a record id twice is refused first, naming it, and the file
+///   stays at version 20. Each index reads its table once; no row is written. The rows a
+///   prune deleted are not in the index: a copy of an archived record can be appended after
+///   the prune, and only a verify of the archive with the live rows finds it.
 /// - `audit_meta` gets `entry_hash_sealed`, the construction of a sealed entry
 ///   ([`ENTRY_HASH_SEALED_VERSION`](crate::seal::ENTRY_HASH_SEALED_VERSION)). As `entry_hash`,
 ///   it has no trigger on SQLite.

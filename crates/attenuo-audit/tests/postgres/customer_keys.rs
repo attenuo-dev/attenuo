@@ -121,16 +121,17 @@ fn head_at(chain: Option<&str>, seq: u64, hash: &str) -> String {
     )
 }
 
-/// Run `stmts` as the runtime role with the tenant of `chain` set (none for the default
-/// chain), in one transaction.
+/// Run `stmts` as the runtime role with the tenant of `chain` set (`default` for the default
+/// chain, as the store appends to it in the default tenant's scope), in one transaction.
 fn runtime(
     schema: &Schema,
     chain: Option<&str>,
     stmts: &str,
 ) -> Result<(), attenuo_audit::AuditError> {
-    let tenant = chain.map_or(String::new(), |t| {
-        format!("SET LOCAL attenuo.tenant = {};", lit(t))
-    });
+    let tenant = format!(
+        "SET LOCAL attenuo.tenant = {};",
+        lit(chain.unwrap_or("default"))
+    );
     sql(
         schema,
         &format!("SET LOCAL ROLE attenuo_runtime; {tenant} {stmts}"),
@@ -241,6 +242,22 @@ fn both_chain_checks_hash_a_sealed_record_as_the_vectors() {
             ),
         )
         .unwrap();
+        if chain.is_none() {
+            // Outside the default tenant's scope the runtime role sees no key row of it, so
+            // the default chain's sealed row is refused (it fails closed).
+            refused_with(
+                sql(
+                    &schema,
+                    &format!(
+                        "SET LOCAL ROLE attenuo_runtime; {}; {}",
+                        row(chain, &seq, &prev, &lit(&v.entry_hash), &v.id, &v.envelope),
+                        head_to(chain, v.seq)
+                    ),
+                ),
+                "P0001",
+                unheld,
+            );
+        }
         append(&v.envelope, &lit(&v.entry_hash)).unwrap_or_else(|e| panic!("{what}: {e}"));
         let stored = schema
             .admin
