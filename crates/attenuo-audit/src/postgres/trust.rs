@@ -139,6 +139,34 @@ impl Trust {
         true
     }
 
+    /// Stop trusting `kid` in any way the trust holds it: for every row, under a ceiling, or
+    /// as a source store's key; `true` when it held it. Every signature remembered as checked
+    /// is forgotten, as by [`Trust::drop_capped`].
+    pub(super) fn drop_key(&self, kid: &str) -> bool {
+        {
+            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = t.keys.remove(kid).is_some() | t.source.remove(kid).is_some();
+            t.ceilings.remove(kid);
+            t.stored.remove(kid);
+            if t.ceilings.is_empty() {
+                t.ceilings_of = None;
+            }
+            if !held {
+                return false;
+            }
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        true
+    }
+
     /// What is trusted now.
     pub(super) fn state(&self) -> CheckpointTrust {
         let mut t = self
