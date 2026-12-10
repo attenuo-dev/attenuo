@@ -1224,7 +1224,12 @@ fn a_key_a_chain_used_goes_to_another_only_as_its_signer() {
         .chain_set_signer(&zeta, Some(k.detached_signer()))
         .unwrap();
     assert_eq!(capped(&signer_first), Some(6));
-    let ((), text) = crate::logs::logged(|| give(&signer_first, &zeta, &keys(&k)));
+    // A plan that does not list the signer's key: the signer takes it all the same.
+    let ((), text) = crate::logs::logged(|| {
+        signer_first
+            .chain_apply_trust(&zeta, CheckpointTrust::default())
+            .unwrap();
+    });
     assert!(!holds(&signer_first, &acme));
     assert!(
         text.contains("another chain took a key") && text.contains("signs with it"),
