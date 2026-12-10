@@ -1719,6 +1719,9 @@ async fn a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node() {
         let head = chain_head_on(&a, "acme").await;
         reference.plant_at("acme", &k2, head.seq, &head.entry_hash);
 
+        // b's own lease thread ticks on its timer too: paused, so that the tick after the
+        // reconnect is this test's, not one that ran first (under load it may).
+        b.state().leadership.pause_ticks(true);
         let state = Arc::clone(b.state());
         tokio::task::spawn_blocking(move || {
             state
@@ -1729,6 +1732,7 @@ async fn a_reconnect_holds_a_tenant_it_cannot_judge_not_the_node() {
         .unwrap()
         .expect("b's lease runs");
         let out = b.try_tick().await;
+        b.state().leadership.pause_ticks(false);
         let Err(why) = &out else {
             panic!("required {required}: {out:?}");
         };
