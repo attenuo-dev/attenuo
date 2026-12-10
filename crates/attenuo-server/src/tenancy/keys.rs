@@ -177,6 +177,7 @@ impl Unjudged {
     }
 
     /// The same keys held, with why as `shown`.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn with_shown(&self, shown: String) -> Self {
         Self {
             shown,
@@ -187,6 +188,7 @@ impl Unjudged {
     /// A tenant held now, with why as `shown`, whose entry had the keys `before`: the keys it
     /// had are the ones held, and a tenant already held keeps the keys it holds. Any other
     /// error holds none.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn holding(before: Result<Arc<IssuerKeys>, &KeyLoadError>, shown: String) -> Self {
         match before {
             Ok(keys) => Self::of(shown, Some(&keys)),
