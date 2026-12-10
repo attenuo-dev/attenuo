@@ -67,8 +67,8 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
 mod imp {
     use anyhow::{Context, Result};
     use attenuo_audit::postgres::{
-        import_sqlite, ImportError, ImportOptions, ImportReport, POSTGRES_SCHEMA_VERSION,
-        READER_VERSION,
+        import_sqlite, ChainKeys, ImportError, ImportOptions, ImportReport,
+        POSTGRES_SCHEMA_VERSION, READER_VERSION,
     };
     use attenuo_audit::{
         CheckpointKeys, PasswordSource, PostgresConfig, PostgresLeaseStore, TlsSetting,
@@ -93,13 +93,22 @@ mod imp {
                 pg,
                 from,
                 jwks,
+                jwks_dir,
                 dry_run,
                 batch_rows,
             } => {
                 let keys = keys(&jwks)?;
+                let chain_keys = match &jwks_dir {
+                    Some(dir) => match ChainKeys::from_dir(dir) {
+                        Ok(k) => k,
+                        Err(e) => return refused(&e, &pg.schema, json),
+                    },
+                    None => ChainKeys::new(),
+                };
                 let options = ImportOptions::default()
                     .dry_run(dry_run)
-                    .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX));
+                    .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX))
+                    .chain_keys(chain_keys);
                 import(&from, &config(&pg), &keys, options, json)
             }
             StoreCmd::ActivateFormat { pg, reader_version } => {
@@ -207,17 +216,7 @@ mod imp {
                 }
                 Ok(Outcome::Ok)
             }
-            Err(e @ ImportError::Refused { .. }) => {
-                let code = e.code().unwrap_or_default();
-                let text = render::escape_controls(&e.to_string());
-                if json {
-                    print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
-                } else {
-                    errln!("import refused: {text}");
-                    errln!("nothing was written to the Postgres schema {}", c.schema);
-                }
-                Ok(Outcome::No)
-            }
+            Err(e @ ImportError::Refused { .. }) => refused(&e, &c.schema, json),
             Err(e @ ImportError::Unfinished(_)) => {
                 let (v, lines) = unfinished(&e, &c.schema);
                 if json {
@@ -245,6 +244,19 @@ mod imp {
                 c.schema
             ))),
         }
+    }
+
+    /// A refusal before anything was written: exit 1.
+    fn refused(e: &ImportError, schema: &str, json: bool) -> Result<Outcome> {
+        let code = e.code().unwrap_or_default();
+        let text = render::escape_controls(&e.to_string());
+        if json {
+            print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
+        } else {
+            errln!("import refused: {text}");
+            errln!("nothing was written to the Postgres schema {schema}");
+        }
+        Ok(Outcome::No)
     }
 
     fn report_lines(r: &ImportReport) -> Vec<String> {
@@ -306,6 +318,36 @@ mod imp {
             out.push(format!(
                 "  {:<22} {:>9} rows  sha256 {}",
                 t.table, t.rows, t.sha256
+            ));
+        }
+        if let Some(state) = &r.tenancy {
+            out.push(format!(
+                "tenancy:       {state}, the same on both sides; markers copied: {}",
+                r.markers.join(", ")
+            ));
+        }
+        for c in &r.chains {
+            let v = &c.verify;
+            out.push(format!(
+                "chain {}:{}{} entries, {} checkpoints, {} anchors, newest signed seq {}, head \
+                 {}; verified under its own keys, the same on both sides",
+                render::escape_controls(&c.tenant),
+                if c.genesis_version == 1 {
+                    format!(
+                        " imported (base seq {}, its own from seq {}); ",
+                        c.base_seq, c.v2_from_seq
+                    )
+                } else {
+                    " ".to_string()
+                },
+                v.entries,
+                v.checkpoints,
+                v.anchors,
+                v.last_signed_seq
+                    .map_or_else(|| "none".to_string(), |s| s.to_string()),
+                c.head
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |(s, _)| format!("seq {s}"))
             ));
         }
         let l = &r.leases;
@@ -409,6 +451,9 @@ mod imp {
                 copy_millis: 0,
                 leases: Default::default(),
                 not_copied: Vec::new(),
+                chains: Vec::new(),
+                tenancy: None,
+                markers: Vec::new(),
             };
             let warned = |tail| {
                 report_lines(&report(tail))
