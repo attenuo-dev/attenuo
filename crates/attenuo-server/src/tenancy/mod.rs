@@ -311,19 +311,26 @@ impl Tenancy {
         Ok(out)
     }
 
-    /// Load the tenant `id` from its directory, as a tenants reload loads it, its policies
-    /// checked with `guard`. Blocking.
+    /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
+    /// the `tenant.toml` whose SHA-256 is `tenant_file_sha256`, with no egress reason in the
+    /// answer. Blocking.
     ///
     /// # Errors
     ///
-    /// Why the tenant is refused ([`spec::load`]).
-    pub(crate) fn load_one(
+    /// As [`spec::load_for_tenant_route`].
+    pub(crate) fn load_for_tenant_route(
         &self,
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
-    ) -> Result<TenantSpec, String> {
-        spec::load(&self.directory, id, &self.load_context(now, guard))
+        tenant_file_sha256: &str,
+    ) -> Result<TenantSpec, spec::RouteLoadError> {
+        spec::load_for_tenant_route(
+            &self.directory,
+            id,
+            &self.load_context(now, guard),
+            tenant_file_sha256,
+        )
     }
 
     /// What a tenant is loaded with: the platform's config, egress rule and caps, `now`, and

@@ -17,7 +17,9 @@ A second round of review on the same branch found thirteen more (SR-213 to SR-22
 
 A third round (SR-226 to SR-233) reviewed the second round's fixes: the NAT64 reading of SR-218 had leaked into `egress_allow`, the single read per tenant of SR-216 answered a healthy tenant's second probe with a false `503`, and the snapshot of SR-213 could still fail open at start or after its thread stopped. It also reworded SR-213 and SR-215 (fixed in part) and added what stays open to SR-210, SR-212 and SR-221.
 
-Twenty-seven findings. They are SR-207 to SR-233. Nineteen are fixed on this branch, one of them (SR-215) in part; eight are accepted.
+A fourth round (SR-234 to SR-241) reviewed the third: a tenant's policy reload still answered with the egress rule's reason, and a `tenant.toml` swapped in during that reload let a tenant ask for one; on Postgres the list read every head with no term, so the fence refused each read; a read of a head was started while the lock on the reads in flight was held; and a tenant the list did not reach in time looked the same as one whose read failed. It documents three limits (SR-239 to SR-241) and corrects SR-210, SR-215 and SR-231.
+
+Thirty-five findings. They are SR-207 to SR-241. Twenty-four are fixed on this branch, one of them (SR-215) in part; eleven are accepted.
 
 ## Summary
 
@@ -26,9 +28,9 @@ Twenty-seven findings. They are SR-207 to SR-233. Nineteen are fixed on this bra
 | Critical | 0 | 0 | 0 | 0 |
 | High | 1 | 1 (SR-226) | 0 | 0 |
 | Medium | 0 | 0 | 0 | 0 |
-| Low | 9 | 9 (SR-207, SR-213 to SR-218, SR-227, SR-228) | 0 | 0 |
-| Info | 17 | 9 (SR-208, SR-219 to SR-223, SR-230, SR-231, SR-233) | 0 | 8 (SR-209 to SR-212, SR-224, SR-225, SR-229, SR-232) |
-| **Total** | **27** | **19** | **0** | **8** |
+| Low | 12 | 12 (SR-207, SR-213 to SR-218, SR-227, SR-228, SR-234 to SR-236) | 0 | 0 |
+| Info | 22 | 11 (SR-208, SR-219 to SR-223, SR-230, SR-231, SR-233, SR-237, SR-238) | 0 | 11 (SR-209 to SR-212, SR-224, SR-225, SR-229, SR-232, SR-239 to SR-241) |
+| **Total** | **35** | **24** | **0** | **11** |
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -59,6 +61,14 @@ Twenty-seven findings. They are SR-207 to SR-233. Nineteen are fixed on this bra
 | SR-231 | Info | `GET /admin/tenants` | With every chain stalled the list took one bound per 4 tenants | Fixed: 5 seconds for the whole list |
 | SR-232 | Info | `OwnListeners` | 6to4, ISATAP and operator-chosen NAT64 forms of an own address are not matched | Accepted: documented; list them in `own_addresses` |
 | SR-233 | Info | tenant state | No test showed that a build with an unbound key source is refused; the load-time test saw IdP and actor sources only | Fixed: a build test, and agent sources in the load-time test |
+| SR-234 | Low | tenant policy reload | `policy_invalid` gave a tenant the egress rule's reason for a refused URL | Fixed: the fixed text, the reason in the platform's log |
+| SR-235 | Low | tenant policy reload | A `tenant.toml` swapped in between the digest check and the load was loaded, and its refusal answered | Fixed: one read, from the bytes compared; the other files read again before any reason |
+| SR-236 | Low | `GET /admin/tenants` | On Postgres the list read every head with no term, and the fence refused each read | Fixed: each read runs under the request's term |
+| SR-237 | Info | readiness | A head read was started while the lock on the reads in flight was held | Fixed: started after the lock is released |
+| SR-238 | Info | `GET /admin/tenants` | A tenant the list did not reach in time showed `degraded`, as a failed read does | Fixed: `chain` `not_read` |
+| SR-239 | Info | `own_addresses` | `own_addresses = ["64:ff9b::/96"]` makes every IPv4 address own | Accepted: documented |
+| SR-240 | Info | readiness | A store call that never returns keeps that tenant's chain `degraded` until it ends | Accepted: bounded on Postgres, documented for SQLite |
+| SR-241 | Info | `OwnListeners` | When the very first interface read fails, a tenant with a literal URL at a wildcard listener's port is refused at load until a tenants reload | Accepted: documented |
 
 ## Findings
 
@@ -87,7 +97,7 @@ A discovery document can name a key URL on another origin, and the tenant writes
 
 ### SR-210: literal addresses skip the resolver (Info, accepted)
 
-The HTTP client connects to a literal IP address without asking the resolver. So for a URL such as `https://10.0.0.5:8443/` the resolver cannot help. A notifier, an export sink and a key fetch call `ClientEgress::check_target` before each request, which checks a literal address against the list and the own addresses. The proxy does not: it checks each upstream URL once, when it is mounted, and then only the connect layer checks the peer. So an upstream whose literal address becomes an own address after the mount (an interface added, or `own_addresses` changed without a new state) is refused at connect, after the TCP connection, and over `https://` after the handshake. And at every stage an address that comes onto this host is refused only from the next read of the interfaces, up to 5 seconds later; a connection opened to it in that window may be reused from the client's pool for later requests while it stays open (SR-229). A redirect is never followed, so no literal address reaches a client unchecked. Test `internal_addresses_are_refused_before_any_connection` covers loopback, link-local, private ranges and IPv4-mapped IPv6, written as literals and as names.
+The HTTP client connects to a literal IP address without asking the resolver. So for a URL such as `https://10.0.0.5:8443/` the resolver cannot help. A notifier, an export sink and a key fetch call `ClientEgress::check_target` before each request, which checks a literal address against the list and the own addresses. The proxy does not: it checks each upstream URL once, when it is mounted, and then only the connect layer checks the peer. So when an upstream's literal address becomes an own address after the mount (an interface added, or `own_addresses` changed without a new state), only the connect layer checks it, and only for new connections: a new connection is refused after the TCP connection is made, and over `https://` after the handshake, but a connection the proxy's client opened before the change stays in its pool and may be reused while it stays open (SR-229). And at every stage an address that comes onto this host is seen only from the next read of the interfaces, up to 5 seconds later; a connection opened to it in that window passes the connect layer, and may be reused the same way. A redirect is never followed, so no literal address reaches a client unchecked. Test `internal_addresses_are_refused_before_any_connection` covers loopback, link-local, private ranges and IPv4-mapped IPv6, written as literals and as names.
 
 ### SR-211: listeners on port 0 (Info, accepted)
 
@@ -118,7 +128,7 @@ To fill `ready`, each call reads the audit head of every served tenant, on the b
 - **Fix.** Every refusal shows as "refused by the egress rule", at every stage (`target`, `resolve`, `connect`); the reason goes to the platform's log with the tenant. Checked, tenant-visible: the export sinks route (`last_error`, fixed text now); the notifiers (no tenant route shows their errors; readiness shows only `ok`, `degraded`, `held` or `off`; their error is the fixed text too); the key fetch errors of IdPs, actor trust, `jwks_url` agents and SPIFFE bundles (a tenant's caller gets a fixed code such as `jwks_unavailable`, the detail only in the log, SR-17); the proxy's upstream error (a fixed `upstream_unreachable`, the error only in the log); readiness (enum values only); audit records (no error text).
 - **Tests.** `a_refused_send_reads_the_same_whatever_the_reason` (an own listener, an internal address, a name outside the list, and a listed name that resolves to an own listener read the same, and no listener is connected to); the notifier and sink tests assert the fixed text.
 - **What the fixed text does not hide.** A tenant that controls DNS for a listed name can make it resolve to an address that is public or inside a listed range; then the only reason left for a refusal is that the address is one of the server's own, so it learns that one address is the server's, one address at a time. And the stage shows in how a refusal behaves, not in its text: a refusal before the request (`target`) or at lookup (`resolve`) fails the send at once, while one at `connect` comes after a TCP connection; the tenant sees the same text and the same retry, but a tenant that times its sink's `last_error` can tell them apart. It learns neither the listener nor the port mapping.
-- **Build-time errors.** The reasons a client's build carries (`detail()`) were traced to where they end: the proxy's `[[upstreams]]` errors (`tenancy/proxy.rs:111`, `:117`) go up through `runtime::build` to the warning at `tenancy/routes.rs:376`, and the tenant gets `404 tenant_unknown`; a sink's build error (`audit_export/http.rs:170`) goes to `failed` at `tenancy/workers.rs:758` (logged at `:608`), so no sink is started and none is listed; a notifier's (`notify.rs:1341`) goes to `held` at `tenancy/workers.rs:665` and `:715` (logged at `:617`), and the tenant sees only `held` in its readiness. No tenant route returns them. One tenant route does return a load-time refusal: `POST /t/{tenant}/admin/policies/reload` answers `policy_invalid` with the reason of `load_one` (`tenancy/policy_reload.rs:274`, `:303`), which may hold `the URL is refused: ...` from the load-time check (`tenancy/spec.rs:408`). It can carry an egress reason only when the tenant's other files are the ones loaded last (`tenancy/policy_reload.rs:243-250` refuses a reload otherwise, before any load), so only for a URL that passed at the last load and is refused now because the platform's own addresses or list changed. Accepted: the tenant learns that a URL it already set is now refused, and why.
+- **Build-time errors.** The reasons a client's build carries (`detail()`) were traced to where they end: the proxy's `[[upstreams]]` errors (`tenancy/proxy.rs:111`, `:117`) go up through `runtime::build` to the warning at `tenancy/routes.rs:376`, and the tenant gets `404 tenant_unknown`; a sink's build error (`audit_export/http.rs:170`) goes to `failed` at `tenancy/workers.rs:758` (logged at `:608`), so no sink is started and none is listed; a notifier's (`notify.rs:1341`) goes to `held` at `tenancy/workers.rs:665` and `:715` (logged at `:617`), and the tenant sees only `held` in its readiness. No tenant route returns them. One tenant route did return a load-time refusal: `POST /t/{tenant}/admin/policies/reload` answered `policy_invalid` with the egress rule's reason. This round accepted that, but it was wrong on two counts; see SR-234 and SR-235, which fix it.
 
 ### SR-216: an unbounded readiness read (Low, fixed)
 
@@ -193,7 +203,7 @@ The refusal log of SR-221 kept one window per tenant and stage, so a tenant coul
 
 ### SR-231: the list with every chain stalled (Info, fixed)
 
-With every chain stalled, `GET /admin/tenants` took one 2-second bound per 4 tenants. It now answers within 5 seconds; a tenant whose head was not read by then is shown with `chain` `degraded`, and the reads already started go on alone. Test `the_list_answers_within_its_deadline_with_every_chain_stalled`. The blocking thread and connection a stalled read holds are in SR-212.
+With every chain stalled, `GET /admin/tenants` took one 2-second bound per 4 tenants. It now answers within 5 seconds; a tenant whose head was not read by then is shown `not_ready` (with `chain` `not_read` since SR-238; `degraded` before), and the reads already started go on alone. Test `the_list_answers_within_its_deadline_with_every_chain_stalled`. The blocking thread and connection a stalled read holds are in SR-212.
 
 ### SR-232: other IPv6 forms of an own address (Info, accepted)
 
@@ -202,6 +212,51 @@ Only the IPv4-mapped form and the well-known NAT64 prefix are read as the IPv4 a
 ### SR-233: the unbound-source guard untested (Info, fixed)
 
 `all_bound_to` refused a state with a key source not bound to its tenant, but no test made a build with such a source, and the load-time test saw only IdP and actor sources. The guard already covers agents' and PEPs' `jwks_url` caches and SPIFFE bundle sources (`ClientSets::bound_to`, `clientauth.rs`), and the load-time capture now records them too. Tests `a_build_with_a_key_source_not_bound_to_the_tenant_is_refused` (the sources of one build made as if outside `with_egress`) and `the_load_checks_build_key_sources_under_the_tenants_rule` (an IdP and a `jwks_url` agent). What is checked is the handle each source holds; the reqwest client inside cannot be inspected for its resolver, so that it uses it is shown by behaviour: `no_tenant_client_takes_a_proxy_from_the_environment` and the own-listener connection tests of each client kind.
+### SR-234: a tenant's policy reload named the egress rule's reason (Low, fixed)
+
+- **What it was.** `POST /t/{tenant}/admin/policies/reload` loads the tenant again, and a refused load answered `422 policy_invalid` with the load's reason, which for a URL held the egress rule's text: an own listener, a range not listed, a name not listed. SR-215 accepted it, reasoning that the tenant's other files must be the ones loaded last, so a refusal only follows a change by the platform. SR-235 shows the tenant could load a file of its choosing, so it was a probe.
+- **Effect.** Low: the same as SR-215 before its fix, one URL at a time, through a route the tenant's admin calls.
+- **Fix.** A load for a tenant's own route (`spec::load_for_tenant_route`, `tenancy/spec.rs:339`) answers a refused URL with the field and the fixed text "refused by the egress rule" (`tenancy/spec.rs:521`); the reason goes to the platform's log with the tenant and the field, at most one line per tenant a minute.
+- **Sweep.** Every route a tenant reaches, for a load of the tenant's files or a reason from one:
+  - `POST /t/{tenant}/admin/policies/reload` (`tenancy/policy_reload.rs:287`): the only tenant route that loads `tenant.toml`. Fixed here; it shows the fixed text, and only for the files it compared (SR-235).
+  - `POST /t/{tenant}/admin/keys/reload` (`tenancy/key_reload.rs:94`, `:308`): reads no tenant file. Its `iss`, `aud` and lifetimes come from the spec in force (`:353-362`), its key from the platform's key source (files under `[tenancy] keys_directory` or Vault, which no tenant writes); a refusal names the key source's error (`:423-433`), never an egress reason.
+  - `GET /t/{tenant}/admin/readyz`: reads no file; enum values only.
+  - The tenant's other routes (`/t/{tenant}/...`): built from the spec in force; a build error goes to the log (`tenancy/routes.rs:371-379`) and the tenant gets `404 tenant_unknown`. The proxy, notifiers and sinks as SR-215 traced.
+  - `POST /admin/tenants/reload` and `GET /admin/tenants`, whose `refused_entries` and `last_error` carry the full reason (`tenancy/admin.rs:70`, `:97`, with the directory scrubbed): platform scope only (`operators.rs:1249-1260`); no tenant operator reaches them, and a platform operator's access grant to a tenant does not open them to the tenant.
+  - The start and a takeover (`state.rs:1644`): the reason goes to the log.
+- **Tests.** `a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason` (a literal address outside the list: the platform's load names the reason, the route's load only the fixed text), `a_policy_reload_answers_an_egress_refusal_with_the_fixed_text` (through the route, with a refusal injected at the load's URL check).
+
+### SR-235: a `tenant.toml` swapped in during a policy reload (Low, fixed)
+
+- **What it was.** The reload compared the digests of the tenant's files with those of its last tenants reload, then loaded the tenant, which read `tenant.toml` again. A tenant that writes its own directory could swap in a probe `tenant.toml` between the two, and the load's refusal answered for the probe.
+- **Fix.** Three parts. The load reads `tenant.toml` once and goes on only when those bytes have the digest the reload compared (`tenancy/spec.rs:464`), else `409 tenant_files_changed`; the policy file was already read once from the bytes digested. Before a `policy_invalid` gives any reason, the reload reads the digests of the other files again (`tenancy/policy_reload.rs:317-332`) and answers `409 tenant_files_changed` when any changed, so a reason is only about the files compared.
+- **Tests.** `a_tenant_file_swapped_in_during_a_policy_reload_gets_no_reason` (a hook swaps in a `tenant.toml` with a URL outside the list after the check: `tenant_files_changed`, and the answer names no address and no part of the rule), `another_file_swapped_in_during_a_policy_reload_gets_no_reason` (a secret file emptied after the check, so the load fails on it: `tenant_files_changed`).
+
+### SR-236: the list's head reads with no term on Postgres (Low, fixed)
+
+- **What it was.** `GET /admin/tenants` read each tenant's head in a task of its own (`tokio::spawn` in a `JoinSet`), which does not carry the request's `cluster::Scope`, and the read it started took its scope from that task, so it had none. On Postgres the server requires a term on every fenced read (`require_admission`, `crates/attenuo-server/src/cluster.rs:2171`); `Fence::acting_here` refuses a read with none (`crates/attenuo-audit/src/postgres/cluster.rs:358-412`), and `head()` is such a read (`query_entries` through `fenced_snapshot`, `crates/attenuo-audit/src/postgres/log.rs:1645`, `:820`). So the list showed every tenant's chain `degraded` and `not_ready` on Postgres. A tenant's own route was right: its read ran in the request's task.
+- **Fix.** Each of the list's tasks runs under the request's scope (`cluster::scoped`), and so does the read each one starts.
+- **Tests.** `a_head_read_runs_under_the_scope_of_the_request_that_started_it` (a hook records the scope each read runs under, for a tenant's probe and for the list), and on a real Postgres `a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres` (through the node's own HTTP server: `GET /t/{tenant}/admin/readyz` and the list show `chain` `ok` for two tenants, and a read with no term fails).
+
+### SR-237: a head read started under the lock (Info, fixed)
+
+`read_head` started the read while it held the lock on the reads in flight. The read's guard takes that lock when it is dropped, and a runtime that shuts down drops a task it is given at once, unrun, so the thread would wait on a lock it held itself. The read now starts once the lock is released. Test `a_head_read_dropped_unrun_by_a_runtime_that_shuts_down_answers` (a read started from a runtime that shuts down answers, and leaves no read in flight).
+
+### SR-238: a tenant not read by the list looked like a failed read (Info, fixed)
+
+A tenant whose head the list had not read within its 5 seconds was shown with `chain` `degraded`, as for a read that failed or timed out, so an operator could not tell a slow list from a broken chain. It is now `not_read`, still `not_ready`, and documented in the HTTP reference. Test `the_list_answers_within_its_deadline_with_every_chain_stalled`.
+
+### SR-239: `64:ff9b::/96` in `own_addresses` (Info, accepted)
+
+An `own_addresses` range in NAT64 form counts for the IPv4 range it carries (SR-218), so `own_addresses = ["64:ff9b::/96"]` makes every IPv4 address own: every tenant URL and name that reaches IPv4 is refused. That refuses more, never less, and is what the entry says when read that way. The config reference now says so.
+
+### SR-240: a store call that never returns (Info, accepted)
+
+A head read past its 2 seconds keeps its place until the store call ends, and the tenant's `chain` is `degraded` meanwhile. On Postgres the call is bounded: each store call has a client-side deadline (`io_timeout`, `crates/attenuo-audit/src/postgres/mod.rs:11-13`, `:342`, 10 seconds by default at `:398`, `[store] io_timeout_ms`), after a wait of at most `checkout_timeout` (5 seconds) for a connection, and `statement_timeout` (`:346-348`) bounds the statement on the server too. On SQLite it is not: `head()` waits for the store's read connection with no bound (`crates/attenuo-audit/src/sqlite/log.rs:2113-2118`, a `Mutex`), and SQLite's `busy_timeout` (5 seconds, `crates/attenuo-audit/src/sqlite/connection.rs:16`) bounds only its file locks, not a stalled disk. Documented in the HTTP reference.
+
+### SR-241: the very first interface read fails (Info, accepted)
+
+When the first read of this host's interfaces fails, there is no good read to keep, so every address counts as this host's at the port of a listener on the unspecified address. A tenant whose URL is a literal address at such a port is then refused when it loads, and stays unloaded until a tenants reload after a read has worked; a name is checked at each request and recovers on its own. This refuses more, never less. Documented in the config reference.
 
 ## Tried and held
 
@@ -272,6 +327,18 @@ The third round:
 | The log key without own or not | `refusals_are_logged_once_a_window_and_an_own_one_is_never_hidden` |
 | `build_checked` without `all_bound_to` | `a_build_with_a_key_source_not_bound_to_the_tenant_is_refused` |
 | Agents' key sources left out of `ClientSets::bound_to` | `the_load_checks_build_key_sources_under_the_tenants_rule` |
+
+The fourth round:
+
+| Guard removed | Test that failed |
+|---|---|
+| A tenant route's load names the egress reason | `a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason`, `a_policy_reload_answers_an_egress_refusal_with_the_fixed_text` |
+| The load does not compare `tenant.toml` with the digest checked | `a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason` (the route test still passes: the second read of the files answers `tenant_files_changed` too) |
+| No second read of the other files before a reason | `another_file_swapped_in_during_a_policy_reload_gets_no_reason` |
+| The list's tasks without the request's scope | `a_head_read_runs_under_the_scope_of_the_request_that_started_it`, `a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres` |
+| The head read's task without the request's scope | `a_head_read_runs_under_the_scope_of_the_request_that_started_it`, `a_tenants_readiness_reads_its_chain_under_the_requests_term_on_postgres` |
+| The head read started under the lock | `a_head_read_dropped_unrun_by_a_runtime_that_shuts_down_answers` (it hangs, and the test fails at its 20-second bound) |
+| A tenant not read shown `degraded` | `the_list_answers_within_its_deadline_with_every_chain_stalled` |
 
 Not a separate row: dropping the check that answers `degraded` at once for a read past its bound changes nothing, since a request then waits until a deadline that has already passed and times out at once, with the same answer.
 

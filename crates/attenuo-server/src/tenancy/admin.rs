@@ -133,17 +133,20 @@ pub(crate) async fn list_tenants(
     let cap = crate::tenancy::readiness::HEAD_READS_AT_ONCE;
     let at_once = Arc::new(tokio::sync::Semaphore::new(cap));
     let mut reads = tokio::task::JoinSet::new();
+    // Each read in a task of its own, under this request's scope (crate::cluster::Scope): a
+    // task starts with none, and on Postgres a fenced read with none is refused.
+    let scope = crate::cluster::Scope::current();
     for name in served.clone() {
         let Ok(id) = attenuo_core::TenantId::parse(&name) else {
             continue;
         };
         let (state, at_once) = (Arc::clone(&state), Arc::clone(&at_once));
-        reads.spawn(async move {
+        reads.spawn(crate::cluster::scoped(scope, async move {
             let _place = at_once.acquire_owned().await;
             let audit = state.stores_of(id).audit;
             let head = crate::tenancy::readiness::read_head(&state, &name, audit).await;
             (name, head)
-        });
+        }));
     }
     // The whole list within one deadline: with every chain stalled, the reads not done by
     // then are given up (each read already started goes on, alone, until it ends), and those

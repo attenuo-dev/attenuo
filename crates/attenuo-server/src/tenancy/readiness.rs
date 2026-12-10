@@ -8,15 +8,20 @@
 //! tenant. One tenant that is not ready never makes the node unready: `/readyz` does not read
 //! any of this.
 //!
-//! **The checks.** Each is `ok`, `degraded`, `held`, `nokey` or `off`:
+//! **The checks.** Each is `ok`, `degraded`, `held`, `nokey` or `off` (and `chain` may be
+//! `not_read`):
 //!
 //! - `keys`: the tenant's keys are in force (`ok`); its chain could not be judged under its
 //!   keys against the rollback reference, so they were taken (`held`); or it has none: its key
 //!   could not be read, or was refused (`nokey`).
 //! - `chain`: its audit chain, with keys, answers a read of its head within
-//!   [`HEAD_READ_TIMEOUT`] (`ok`) or not (`degraded`: the read failed, did not answer in
-//!   time, or an earlier read has not ended); without keys, as `keys` says. Both routes are
-//!   served on the leader only, so the head is always read.
+//!   [`HEAD_READ_TIMEOUT`] of the read's start (`ok`) or not (`degraded`: the read failed,
+//!   or did not answer in time; a request during a read shares it); `not_read` in
+//!   `GET /admin/tenants` when the list reached [`LIST_READS_DEADLINE`] before the head was
+//!   read; without keys, as `keys` says. Both routes are served on the leader only, so the
+//!   head is always read. A read past its bound keeps its place until the store call ends:
+//!   on Postgres every call has a deadline (`io_timeout`), so it ends; on SQLite a call that
+//!   never returns keeps the tenant `degraded` until it does.
 //! - `approval_notifier`, `lease_notifier`: `off` when its file names none; `held` when it
 //!   could not start (its notices are stored and sent once it starts); `degraded` on the rule
 //!   `/readyz` applies to the platform's notifiers; else `ok`.
@@ -57,6 +62,8 @@ pub(crate) enum Check {
     Held,
     NoKey,
     Off,
+    /// The chain's head was not read: `GET /admin/tenants` reached its deadline first.
+    NotRead,
 }
 
 impl Check {
@@ -67,6 +74,7 @@ impl Check {
             Self::Held => "held",
             Self::NoKey => "nokey",
             Self::Off => "off",
+            Self::NotRead => "not_read",
         }
     }
 
@@ -217,14 +225,14 @@ pub(crate) async fn read_head(
     #[cfg(not(test))]
     let timeout = HEAD_READ_TIMEOUT;
     let now = std::time::Instant::now();
-    let read = {
+    let (read, start) = {
         let mut reads = tenancy
             .head_reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reads.get(name) {
             Some(r) if now.duration_since(r.started) >= timeout => return HeadRead::Busy,
-            Some(r) => r.clone(),
+            Some(r) => (r.clone(), None),
             None => {
                 let (tx, rx) = tokio::sync::watch::channel(None);
                 let read = InFlightRead {
@@ -232,11 +240,15 @@ pub(crate) async fn read_head(
                     done: rx,
                 };
                 reads.insert(name.to_owned(), read.clone());
-                start_read(state, name, audit, tx);
-                read
+                (read, Some(tx))
             }
         }
     };
+    // Started once the lock is released: the read's guard takes the lock again when it is
+    // dropped, which may happen at once (a runtime that shuts down drops the task unrun).
+    if let Some(tx) = start {
+        start_read(state, name, audit, tx);
+    }
     let deadline =
         tokio::time::Instant::from_std(crate::sink::instant_after(read.started, timeout));
     let mut done = read.done;
@@ -324,6 +336,7 @@ pub(crate) fn of(state: &AppState, name: &str, head: HeadRead) -> Readiness {
     };
     let chain = match (keys, head) {
         (Check::Ok, HeadRead::Answered) => Check::Ok,
+        (Check::Ok, HeadRead::NotRead) => Check::NotRead,
         (Check::Ok, _) => Check::Degraded,
         (other, _) => other,
     };

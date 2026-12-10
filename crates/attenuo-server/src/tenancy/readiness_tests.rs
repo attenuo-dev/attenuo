@@ -358,6 +358,9 @@ async fn the_list_reads_at_most_its_cap_of_heads_at_once() {
     let tenancy = state.tenancy().unwrap();
     *tenancy.head_reads_at_once.lock().unwrap() = Some(1);
     *tenancy.head_read_timeout.lock().unwrap() = Some(Duration::from_secs(60));
+    // Each read here waits up to 2 seconds for another, one after another: the list's own
+    // deadline is not what this test is about, so it is put out of the way.
+    *tenancy.list_reads_deadline.lock().unwrap() = Some(Duration::from_secs(60));
     let inside = Arc::new(std::sync::Mutex::new((0usize, 0usize)));
     let started = Arc::new(std::sync::Condvar::new());
     let (seen, wake) = (Arc::clone(&inside), Arc::clone(&started));
@@ -438,7 +441,7 @@ async fn overlapping_probes_of_a_healthy_chain_share_one_read() {
 }
 
 /// With every chain stalled, `GET /admin/tenants` still answers within its deadline, each
-/// tenant whose head was not read shown `not_ready` with `chain` `degraded`.
+/// tenant whose head was not read shown `not_ready` with `chain` `not_read`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_list_answers_within_its_deadline_with_every_chain_stalled() {
     let (_f, app, state, _hook) = setup().await;
@@ -477,7 +480,7 @@ async fn the_list_answers_within_its_deadline_with_every_chain_stalled() {
             .unwrap()["ready"]
             .clone();
         assert_eq!(ready["status"], "not_ready", "{name}: {ready}");
-        assert_eq!(ready["checks"]["chain"], "degraded", "{name}: {ready}");
+        assert_eq!(ready["checks"]["chain"], "not_read", "{name}: {ready}");
     }
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     until("the stalled reads to end", || {
@@ -485,4 +488,108 @@ async fn the_list_answers_within_its_deadline_with_every_chain_stalled() {
     })
     .await;
     *tenancy.before_head_read.lock().unwrap() = None;
+}
+
+/// The read of a chain head runs under the scope of the request that started it, both for a
+/// tenant's own probe and for each tenant `GET /admin/tenants` reads: on Postgres a fenced
+/// read with no scope is refused, so a read that lost it would show every tenant degraded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_read_runs_under_the_scope_of_the_request_that_started_it() {
+    let (_f, _app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = Arc::clone(&seen);
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |t: &str| {
+        saw.lock()
+            .unwrap()
+            .push((t.to_owned(), crate::cluster::Scope::current()));
+        Ok(())
+    }));
+    let scope = crate::cluster::Scope::Term { term: 7, epoch: 3 };
+    // A tenant's probe.
+    let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let audit = state.stores_of(id).audit;
+    let head = crate::cluster::scoped(
+        Some(scope),
+        crate::tenancy::readiness::read_head(&state, "alpha", audit),
+    )
+    .await;
+    assert_eq!(head, crate::tenancy::readiness::HeadRead::Answered);
+    assert_eq!(*seen.lock().unwrap(), [("alpha".to_owned(), Some(scope))]);
+    seen.lock().unwrap().clear();
+    // The platform's list: every tenant's read.
+    let listed = crate::cluster::scoped(
+        Some(scope),
+        crate::tenancy::admin::list_tenants(axum::extract::State(Arc::clone(&state))),
+    )
+    .await
+    .unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "{seen:?} {:?}", listed.0);
+    assert!(seen.iter().all(|(_, s)| *s == Some(scope)), "{seen:?}");
+    *tenancy.before_head_read.lock().unwrap() = None;
+}
+
+/// A head read whose task is dropped unrun (a runtime that shuts down drops at once what is
+/// spawned then) answers its caller and leaves the reads in flight: the read is started once
+/// the lock on them is released, so the guard that takes the lock again when dropped does not
+/// wait on its own caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_read_dropped_unrun_by_a_runtime_that_shuts_down_answers() {
+    type Audit = Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>;
+    /// Reads alpha's head when dropped, polled once, and sends what it found.
+    struct ReadOnDrop(
+        Option<(
+            Arc<AppState>,
+            Audit,
+            std::sync::mpsc::Sender<Option<HeadRead>>,
+        )>,
+    );
+    impl Drop for ReadOnDrop {
+        fn drop(&mut self) {
+            let Some((state, audit, tx)) = self.0.take() else {
+                return;
+            };
+            let mut read =
+                std::pin::pin!(crate::tenancy::readiness::read_head(&state, "alpha", audit));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let found = match read.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => Some(r),
+                std::task::Poll::Pending => None,
+            };
+            let _ = tx.send(found);
+        }
+    }
+    use crate::tenancy::readiness::HeadRead;
+    use std::future::Future as _;
+    let (_f, _app, state, _hook) = setup().await;
+    let audit = state
+        .stores_of(attenuo_core::TenantId::parse("alpha").unwrap())
+        .audit;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let on_drop = ReadOnDrop(Some((Arc::clone(&state), audit, tx)));
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Dropped with the runtime, which by then spawns nothing.
+        rt.spawn(async move {
+            let _held = on_drop;
+            std::future::pending::<()>().await;
+        });
+        drop(rt);
+    });
+    let found = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(20)))
+        .await
+        .unwrap()
+        .expect("the read answered, not stuck on the lock it holds");
+    assert_eq!(found, Some(HeadRead::Failed));
+    assert!(state
+        .tenancy()
+        .unwrap()
+        .head_reads
+        .lock()
+        .unwrap()
+        .is_empty());
 }
