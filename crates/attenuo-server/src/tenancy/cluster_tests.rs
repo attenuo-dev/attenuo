@@ -813,11 +813,9 @@ async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing()
         )
     };
     let before = head(&a).await;
-    std::fs::write(
-        db.keys().join("acme").join(super::keys::SIGNING_FILE),
-        new_key().private_key_pem(),
-    )
-    .unwrap();
+    let signing = db.keys().join("acme").join(super::keys::SIGNING_FILE);
+    let old_pem = std::fs::read(&signing).unwrap();
+    std::fs::write(&signing, new_key().private_key_pem()).unwrap();
     // Hold the reload after its first checks, inside its blocking task.
     let (reached_tx, reached) = tokio::sync::oneshot::channel::<()>();
     let (go, go_rx) = std::sync::mpsc::channel::<()>();
@@ -875,6 +873,9 @@ async fn a_tenant_keys_reload_whose_term_ends_before_its_record_writes_nothing()
         text.contains("admin_actions_unaudited_total{tool=\"admin.keys.reload\"} 0"),
         "the record was tried as unaudited: {text}"
     );
+    // The key files the last leader enforced, back on disk: a takeover refuses keys the
+    // cluster's digests in force do not name.
+    std::fs::write(&signing, &old_pem).unwrap();
     assert!(b.eventually_serving().await.is_some());
     assert_eq!(head(&b).await, before, "a record was written");
 }
