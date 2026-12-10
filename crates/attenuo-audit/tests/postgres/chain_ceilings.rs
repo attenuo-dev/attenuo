@@ -1799,6 +1799,36 @@ fn a_store_fault_for_a_chain_never_given_keys_leaves_it_trusting_nothing() {
     .unwrap();
 }
 
+/// Until own keys are required a key is not one chain's alone: a chain's stored ceiling takes
+/// nothing from another chain that lists the key.
+#[test]
+fn before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain() {
+    let Some(schema) =
+        ready("before_own_keys_are_required_a_ceiling_takes_no_key_from_another_chain")
+    else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let (k, a_new, b_own) = (issuer(), issuer(), issuer());
+    chain_moved_on(&log, &a, &k, &a_new);
+    cluster(&schema)
+        .record_chain_key_ceiling(
+            &a,
+            &k.key_id(),
+            &k.detached_signer().public_key(),
+            6,
+            &a_new.detached_signer(),
+        )
+        .unwrap();
+    log.chain_set_signer(&b, Some(b_own.detached_signer()))
+        .unwrap();
+    give(&log, &b, &keys_of(&[&b_own, &k]));
+    give(&log, &a, &keys(&a_new));
+    assert_eq!(log.chain_trust(&a).ceiling(&k.key_id()), Some(6));
+    assert!(log.chain_trust(&b).kids().any(|kid| kid == k.key_id()));
+}
+
 /// The log capture of these tests sees an event whose site another thread, with no subscriber
 /// of its own, reached first while the capture ran (see `logs::logged`). Needs no database.
 #[test]
