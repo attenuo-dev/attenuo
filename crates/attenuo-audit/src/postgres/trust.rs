@@ -177,11 +177,15 @@ impl Trust {
                 // A source store's key stays one (it vouches for an imported section only),
                 // kept apart from the keys above, whatever they hold.
                 next.source = plan.source;
-                // The ceilings above are of the plan's chain.
-                next.ceilings_of = plan.ceilings_of;
                 if let Some((kid, key)) = own {
                     next.ceilings.remove(&kid);
                     next.keys.insert(kid, key);
+                }
+                // The ceilings above are of the plan's chain. With none, the trust names no
+                // chain, as a trust with no ceiling does wherever it was made, so a trust read
+                // and put back is the same.
+                if !next.ceilings.is_empty() {
+                    next.ceilings_of = plan.ceilings_of;
                 }
                 next
             };
