@@ -477,6 +477,11 @@ pub struct CheckpointTrust {
     /// vouches for version 1 rows only even when `keys` holds it too. The store's own chain
     /// keeps none of them.
     pub(crate) source: BTreeMap<String, Vec<u8>>,
+    /// The chain whose seqs `ceilings` are: `None` for the default chain (the store's own),
+    /// else a tenant's chain or the platform chain (Postgres, schema 20). A ceiling counts
+    /// only for rows of this chain: a key under a ceiling of another chain vouches for none
+    /// of a chain's rows.
+    pub(crate) ceilings_of: Option<attenuo_core::TenantId>,
 }
 
 impl CheckpointTrust {
@@ -495,6 +500,7 @@ impl CheckpointTrust {
             exact: false,
             stored: BTreeSet::new(),
             source,
+            ceilings_of: None,
         }
     }
 
@@ -548,21 +554,48 @@ impl CheckpointTrust {
             .map(Vec::as_slice)
     }
 
-    /// Whether `kid` may vouch for a row of a tenant's chain whose payload names `tenant`
-    /// (`None`: version 1, the imported section): a source's key for version 1 rows only; any
-    /// other trusted key only with no ceiling (a ceiling is a seq of the default chain).
+    /// Whether `kid` may vouch for a row at `seq` of a tenant's chain whose payload names
+    /// `tenant` (`None`: version 1, the imported section): a source's key for version 1 rows
+    /// only; any other trusted key with no ceiling; a key under a ceiling only for a version 2
+    /// row of the chain its ceilings are of ([`ceilings_of`](Self::ceilings_of)) at or below
+    /// that ceiling. A ceiling of the default chain, or of another tenant's, so counts for no
+    /// row of the chain, and a ceiling never makes a key vouch for the imported section.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>) -> bool {
+    pub(crate) fn vouches_in_tenant_chain(
+        &self,
+        kid: &str,
+        tenant: Option<&str>,
+        seq: u64,
+    ) -> bool {
         if self.source.contains_key(kid) {
             return tenant.is_none();
         }
-        self.keys.contains_key(kid) && !self.ceilings.contains_key(kid)
+        if !self.keys.contains_key(kid) {
+            return false;
+        }
+        match self.ceilings.get(kid) {
+            None => true,
+            Some(&ceiling) => {
+                tenant.is_some()
+                    && self
+                        .ceilings_of
+                        .as_ref()
+                        .map(attenuo_core::TenantId::as_str)
+                        == tenant
+                    && seq <= ceiling
+            }
+        }
+    }
+
+    /// The chain whose seqs the ceilings are: `None` for the default chain.
+    pub fn ceilings_of(&self) -> Option<&attenuo_core::TenantId> {
+        self.ceilings_of.as_ref()
     }
 
     /// The trust of a tenant's chain made from `self`: the keys with no ceiling, for every seq.
-    /// A key under a ceiling is left out: a ceiling is a seq of the default chain, so it says
-    /// nothing of a tenant's seqs (fail closed, plan PR 7). The source's keys, which have no
-    /// ceiling, are kept as they are.
+    /// A key under a ceiling is left out (fail closed): the store keeps no ceiling of a
+    /// tenant's chain (SQLite and memory). The source's keys, which have no ceiling, are kept
+    /// as they are.
     pub(crate) fn without_ceilings(self) -> Self {
         let ceilings = self.ceilings;
         Self {
@@ -575,6 +608,42 @@ impl CheckpointTrust {
             exact: false,
             stored: BTreeSet::new(),
             source: self.source,
+            ceilings_of: None,
+        }
+    }
+
+    /// The trust of the chain of `tenant` made from `self` (Postgres, schema 20): the
+    /// ceilings are kept only when they are that chain's own ([`ceilings_of`](Self::ceilings_of));
+    /// otherwise every key under a ceiling is left out, as by
+    /// [`without_ceilings`](Self::without_ceilings), since a ceiling of another chain says
+    /// nothing of this one's seqs. Never put in force as it is: merged with what the chain
+    /// trusts, so a ceiling never rises.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn for_chain(self, tenant: &attenuo_core::TenantId) -> Self {
+        let mut out = if self.ceilings_of.as_ref() == Some(tenant) {
+            self
+        } else {
+            self.without_ceilings()
+        };
+        out.exact = false;
+        out.ceilings_of = Some(tenant.clone());
+        out
+    }
+
+    /// The keys trusted for every row and not as a source's: the keys a stored ceiling of the
+    /// chain must be signed by (Postgres, schema 20).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn own_uncapped_keys(&self) -> CheckpointKeys {
+        CheckpointKeys {
+            keys: self
+                .keys
+                .iter()
+                .filter(|(kid, _)| {
+                    !self.ceilings.contains_key(*kid) && !self.source.contains_key(*kid)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            source: BTreeSet::new(),
         }
     }
 
@@ -725,6 +794,11 @@ impl CheckpointKeys {
     /// Whether the set holds the key `kid`.
     pub fn contains(&self, kid: &str) -> bool {
         self.keys.contains_key(kid)
+    }
+
+    /// Whether the set holds `kid` as a source store's key only ([`as_source`](Self::as_source)).
+    pub fn is_source(&self, kid: &str) -> bool {
+        self.source.contains(kid)
     }
 
     /// `Ok` when `signature` is a valid detached signature of `payload` under `context` by
@@ -1166,9 +1240,9 @@ mod tests {
             );
             assert!(t.uncapped_keys().verify(&v2).is_err());
             assert_eq!(t.uncapped_keys().verify(&v1), Ok(()));
-            assert!(t.vouches_in_tenant_chain(&source.key_id(), None));
-            assert!(!t.vouches_in_tenant_chain(&source.key_id(), Some("acme")));
-            assert!(t.vouches_in_tenant_chain(&own.key_id(), Some("acme")));
+            assert!(t.vouches_in_tenant_chain(&source.key_id(), None, 1));
+            assert!(!t.vouches_in_tenant_chain(&source.key_id(), Some("acme"), 1));
+            assert!(t.vouches_in_tenant_chain(&own.key_id(), Some("acme"), 1));
         }
         assert_eq!(first.kids().count(), 2);
         // A key the store keeps under a ceiling stays so for the store's own chain: the mark
@@ -1192,6 +1266,63 @@ mod tests {
             vec![own.key_id().as_str()]
         );
         assert_eq!(store.source_kids().count(), 0);
+    }
+
+    /// A key under a ceiling vouches for a version 2 row of the chain its ceilings are of, at
+    /// or below the ceiling, and for nothing else: not past it, not for another chain, not
+    /// for the imported section, and not when the ceilings are the default chain's. Made for
+    /// a chain, a trust keeps its ceilings only when they are that chain's; a source's key is
+    /// never under a ceiling and keeps its rule.
+    #[test]
+    fn a_capped_key_vouches_for_its_own_chain_up_to_its_ceiling_only() {
+        let (own, old, source) = (issuer(), issuer(), issuer());
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        let other = attenuo_core::TenantId::parse("other").unwrap();
+        let mut trust = CheckpointTrust::of_keys(&keys_of(&own));
+        trust
+            .keys
+            .insert(old.key_id(), keys_of(&old).keys[&old.key_id()].clone());
+        trust.ceilings.insert(old.key_id(), 5);
+        trust.stored.insert(old.key_id());
+        let trust = trust.with_source_keys(&keys_of(&source));
+        let (o, s) = (old.key_id(), source.key_id());
+
+        // Ceilings of the default chain (the store's trust): none of a chain's rows.
+        assert_eq!(trust.ceilings_of(), None);
+        for seq in [1, 5] {
+            assert!(!trust.vouches_in_tenant_chain(&o, Some("acme"), seq));
+            assert!(!trust.vouches_in_tenant_chain(&o, None, seq));
+        }
+        // Ceilings of acme's chain.
+        let mut mine = trust.clone();
+        mine.ceilings_of = Some(acme.clone());
+        assert!(mine.vouches_in_tenant_chain(&o, Some("acme"), 1));
+        assert!(mine.vouches_in_tenant_chain(&o, Some("acme"), 5));
+        assert!(!mine.vouches_in_tenant_chain(&o, Some("acme"), 6));
+        assert!(!mine.vouches_in_tenant_chain(&o, Some("other"), 1));
+        assert!(!mine.vouches_in_tenant_chain(&o, None, 1));
+        // The source's key keeps its rule whatever the ceilings.
+        assert!(mine.vouches_in_tenant_chain(&s, None, 100));
+        assert!(!mine.vouches_in_tenant_chain(&s, Some("acme"), 1));
+        assert!(mine.vouches_in_tenant_chain(&own.key_id(), Some("acme"), u64::MAX));
+
+        // Made for acme: its own ceilings are kept; made for another chain, or from the
+        // default chain's, the capped key is left out.
+        let kept = mine.clone().for_chain(&acme);
+        assert_eq!(kept.ceiling(&o), Some(5));
+        assert_eq!(kept.ceilings_of(), Some(&acme));
+        assert!(kept.vouches_in_tenant_chain(&o, Some("acme"), 5));
+        // SQLite and memory, which store no ceilings, drop the key whatever chain its
+        // ceilings are of.
+        for dropped in [
+            mine.clone().without_ceilings(),
+            mine.for_chain(&other),
+            trust.for_chain(&acme),
+        ] {
+            assert!(!dropped.kids().any(|k| k == o), "{dropped:?}");
+            assert_eq!(dropped.ceilings().count(), 0);
+            assert!(dropped.is_source_only(&s));
+        }
     }
 
     /// Plan test 4: a version 1 checkpoint for a tenant's chain, and a version 2 one for the

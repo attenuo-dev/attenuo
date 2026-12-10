@@ -1,0 +1,760 @@
+//! Key ceilings per chain (schema 20; the tenancy design, section 4.8): a key a chain's keys
+//! dropped is trusted for that chain's rows at or below a ceiling stored for that chain, signed
+//! by a key of that chain over bytes that name it. Each test makes its attack as the role that
+//! could make it: the runtime role where it has the grant, the superuser (the tests' login,
+//! past any row-level security) where only the schema's owner could.
+
+use attenuo_audit::{
+    AuditChainsIn, AuditError, AuditLog, CeilingWrite, CheckpointTrust, ClusterStore, PostgresAudit,
+};
+use attenuo_core::TenantId;
+
+use crate::audit::{issuer, keys, keys_of, refused_with, signed, sql};
+use crate::common::record;
+use crate::tenant_chain::{ready, sqlite_source, t, PLAIN};
+use crate::{base, Schema};
+
+/// The checkpoints of the chain of `tenant` that count for `log`, as `(seq, kid)`.
+fn counted(log: &PostgresAudit, tenant: &TenantId) -> Vec<(u64, String)> {
+    log.chain_checkpoints_between(tenant, 0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.seq, c.kid))
+        .collect()
+}
+
+/// The chain of `tenant` given the keys of `file` (its keys file), as a start or a reload
+/// gives them.
+fn give(log: &PostgresAudit, tenant: &TenantId, file: &attenuo_audit::CheckpointKeys) {
+    log.chain_apply_trust(tenant, CheckpointTrust::of_keys(file))
+        .unwrap();
+}
+
+/// The cluster store of the test's node.
+fn cluster(schema: &Schema) -> ClusterStore {
+    ClusterStore::open(&schema.config, &schema.fence, "node-a").unwrap()
+}
+
+/// A tenant's chain signed by `old` up to seq 6 (checkpoints at 3 and 6), then by `new`, whose
+/// keys file lists `new` alone: `old` counts for nothing until a ceiling of that chain is
+/// stored. With the ceiling at 4, the checkpoint at 3 counts and the one at 6 does not; the
+/// chain's own reads and its trust say so, and the ceiling is the chain's
+/// (`ceilings_of`). The guard caps a ceiling at the chain's head; a second signer's row can
+/// only lower it; a row is never stored for the default tenant through this call.
+#[test]
+fn a_dropped_key_vouches_for_its_own_chain_up_to_its_stored_ceiling_only() {
+    let Some(schema) =
+        ready("a_dropped_key_vouches_for_its_own_chain_up_to_its_stored_ceiling_only")
+    else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    log.chains_require_own_keys();
+    let a = t("chain-a");
+    let (old, new, second) = (issuer(), issuer(), issuer());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&old));
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    assert_eq!(counted(&log, &a), [(3, old.key_id()), (6, old.key_id())]);
+
+    // The keys file drops `old`: nothing it signed counts.
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    assert_eq!(counted(&log, &a), []);
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), None);
+
+    // A ceiling of the chain, signed by its key: `old` counts up to it.
+    let store = cluster(&schema);
+    let old_key = old.detached_signer().public_key();
+    assert_eq!(
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &old_key, 4, &new.detached_signer())
+            .unwrap(),
+        CeilingWrite::Inserted(4)
+    );
+    give(&log, &a, &keys(&new));
+    let trust = log.chain_trust(&a);
+    assert_eq!(trust.ceiling(&old.key_id()), Some(4));
+    assert_eq!(trust.ceilings_of(), Some(&a));
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+    // The chain goes on under its new key.
+    for i in 6..9 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    let under_new = |c: &[(u64, String)]| {
+        c.iter()
+            .filter(|(s, _)| *s > 6)
+            .all(|(_, k)| *k == new.key_id())
+    };
+    let now = counted(&log, &a);
+    assert_eq!(now[0], (3, old.key_id()));
+    assert!(
+        now.len() > 1 && now[1..].iter().all(|(s, _)| *s > 6),
+        "{now:?}"
+    );
+    assert!(under_new(&now), "{now:?}");
+    // The same signer again: the row there is given back, not raised.
+    match store
+        .record_chain_key_ceiling(&a, &old.key_id(), &old_key, 8, &new.detached_signer())
+        .unwrap()
+    {
+        CeilingWrite::Present(row) => {
+            assert_eq!((row.ceiling, row.chain.as_deref()), (4, Some("chain-a")));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Another key of the chain stores a higher one: the lowest that verifies counts.
+    assert_eq!(
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &old_key, 7, &second.detached_signer())
+            .unwrap(),
+        CeilingWrite::Inserted(7)
+    );
+    give(&log, &a, &keys_of(&[&new, &second]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(4));
+    // Past the chain's head, the guard caps a row at the head (and its signature, over the
+    // higher ceiling, then does not verify).
+    let third = issuer();
+    let head = log.chain_head(&a).unwrap().unwrap().seq;
+    assert_eq!(
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &old_key, 1000, &third.detached_signer())
+            .unwrap(),
+        CeilingWrite::Inserted(head)
+    );
+    give(&log, &a, &keys_of(&[&new, &second, &third]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(4));
+    // Listed again, for every row.
+    give(&log, &a, &keys_of(&[&new, &old]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), None);
+    let all = counted(&log, &a);
+    assert_eq!(all[..2], [(3, old.key_id()), (6, old.key_id())]);
+    assert!(under_new(&all), "{all:?}");
+    // Dropped again: back under its stored ceiling.
+    give(&log, &a, &keys(&new));
+    assert_eq!(counted(&log, &a), now);
+    // A ceiling of this chain naming another chain's key, signed by this chain's key: the key
+    // stays the other chain's alone.
+    let o = t("chain-o");
+    let theirs = issuer();
+    log.chain_set_signer(&o, Some(theirs.detached_signer()))
+        .unwrap();
+    give(&log, &o, &keys(&theirs));
+    store
+        .record_chain_key_ceiling(
+            &a,
+            &theirs.key_id(),
+            &theirs.detached_signer().public_key(),
+            1,
+            &new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    assert!(!log.chain_trust(&a).kids().any(|k| k == theirs.key_id()));
+    assert_eq!(counted(&log, &a), now);
+
+    // The platform chain keeps ceilings of its own the same way.
+    let platform = TenantId::platform();
+    let platform_key = issuer();
+    log.chain_set_signer(&platform, Some(platform_key.detached_signer()))
+        .unwrap();
+    log.chain_append(&platform, record(20), PLAIN).unwrap();
+    assert_eq!(
+        store
+            .record_chain_key_ceiling(
+                &platform,
+                &old.key_id(),
+                &old_key,
+                50,
+                &platform_key.detached_signer()
+            )
+            .unwrap(),
+        CeilingWrite::Inserted(1)
+    );
+    // Not for the default tenant, whose ceilings are `record_key_ceiling`'s.
+    let r = store.record_chain_key_ceiling(
+        &TenantId::default_tenant(),
+        &old.key_id(),
+        &old_key,
+        1,
+        &new.detached_signer(),
+    );
+    assert!(matches!(r, Err(AuditError::ChainNotServed(_))), "{r:?}");
+}
+
+/// A ceiling counts only for the chain it names, read with that chain's keys: two chains that
+/// share a signing key (own keys not required) and a dropped key. A's ceiling gives B nothing,
+/// copied as it is to B or to the default chain (its bytes name A); the default chain's
+/// ceiling, version 1 bytes, copied to B counts for nothing there; and the default chain's own
+/// row still counts for the default chain. The reads run as the superuser, past any
+/// row-level security: only the chain filter and the signed bytes keep the rows apart.
+#[test]
+fn a_chain_ceiling_counts_for_its_own_chain_only() {
+    let Some(schema) = ready("a_chain_ceiling_counts_for_its_own_chain_only") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let (old, shared, default_key) = (issuer(), issuer(), issuer());
+    for c in [&a, &b] {
+        log.chain_set_signer(c, Some(old.detached_signer()))
+            .unwrap();
+        give(&log, c, &keys(&old));
+        for i in 0..3 {
+            log.chain_append(c, record(i), PLAIN).unwrap();
+        }
+        log.chain_settle_checkpoints(c).unwrap();
+        log.chain_set_signer(c, Some(shared.detached_signer()))
+            .unwrap();
+        give(&log, c, &keys(&shared));
+        assert_eq!(counted(&log, c), []);
+    }
+    let store = cluster(&schema);
+    let old_key = old.detached_signer().public_key();
+    store
+        .record_chain_key_ceiling(&a, &old.key_id(), &old_key, 3, &shared.detached_signer())
+        .unwrap();
+    for c in [&a, &b] {
+        give(&log, c, &keys(&shared));
+    }
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+    assert_eq!(counted(&log, &b), []);
+    assert!(!log.chain_trust(&b).kids().any(|k| k == old.key_id()));
+
+    // A's row copied to B, by the runtime role of B (which sees B's head), and to the default
+    // chain: neither verifies where it now stands.
+    let copy = |to: &str| {
+        format!(
+            "INSERT INTO audit_key_ceilings (chain, kid, signer_kid, public_key, ceiling, \
+             signature, recorded_at) SELECT {to}, kid, signer_kid, public_key, ceiling, \
+             signature, now() FROM pg_temp.src"
+        )
+    };
+    let src = "CREATE TEMP TABLE src ON COMMIT DROP AS SELECT * FROM audit_key_ceilings \
+               WHERE chain = 'chain-a'; GRANT SELECT ON src TO attenuo_runtime;";
+    sql(
+        &schema,
+        &format!(
+            "{src} SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = 'chain-b'; {}",
+            copy("'chain-b'")
+        ),
+    )
+    .unwrap();
+    sql(
+        &schema,
+        &format!("{src} SET LOCAL ROLE attenuo_runtime; {}", copy("NULL")),
+    )
+    .unwrap();
+    give(&log, &b, &keys(&shared));
+    assert_eq!(counted(&log, &b), []);
+    assert!(!log.chain_trust(&b).kids().any(|k| k == old.key_id()));
+    let listed = log.listed_checkpoint_trust(&keys(&shared)).unwrap();
+    assert!(
+        !listed.kids().any(|k| k == old.key_id()),
+        "a chain's ceiling counted for the default chain: {listed:?}"
+    );
+
+    // The default chain's own row (version 1 bytes) counts there, and copied to B it counts
+    // for nothing, even with its signer listed for B.
+    store
+        .record_key_ceiling(&old.key_id(), &old_key, 0, &default_key.detached_signer())
+        .unwrap();
+    assert_eq!(
+        log.listed_checkpoint_trust(&keys(&default_key))
+            .unwrap()
+            .ceiling(&old.key_id()),
+        Some(0)
+    );
+    sql(
+        &schema,
+        &format!(
+            "CREATE TEMP TABLE src ON COMMIT DROP AS SELECT * FROM audit_key_ceilings \
+             WHERE chain IS NULL AND signer_kid = '{}'; GRANT SELECT ON src TO attenuo_runtime; \
+             SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = 'chain-b'; {}",
+            default_key.key_id(),
+            copy("'chain-b'")
+        ),
+    )
+    .unwrap();
+    give(&log, &b, &keys_of(&[&shared, &default_key]));
+    assert!(!log.chain_trust(&b).kids().any(|k| k == old.key_id()));
+    assert_eq!(counted(&log, &b), []);
+    // A still has its own.
+    give(&log, &a, &keys(&shared));
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+}
+
+/// What the runtime credential can do to a stored ceiling of a chain, with the tenant set so
+/// that its row-level security lets it see the chain's head: it cannot change, move or delete
+/// a row, or empty the table; a row it inserts with a higher ceiling does not verify and the
+/// lowest that verifies still counts; it cannot store a row for the default chain under a
+/// name, nor for a chain whose head it cannot see, nor two rows of one chain, key and signer.
+#[test]
+fn the_runtime_role_cannot_raise_remove_or_move_a_chain_ceiling() {
+    let Some(schema) = ready("the_runtime_role_cannot_raise_remove_or_move_a_chain_ceiling") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let (old, new) = (issuer(), issuer());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&old));
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_append(&b, record(9), PLAIN).unwrap();
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    let store = cluster(&schema);
+    store
+        .record_chain_key_ceiling(
+            &a,
+            &old.key_id(),
+            &old.detached_signer().public_key(),
+            3,
+            &new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+
+    let runtime = |tenant: &str, stmt: &str| {
+        sql(
+            &schema,
+            &format!(
+                "SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = '{tenant}'; {stmt}"
+            ),
+        )
+    };
+    for stmt in [
+        "UPDATE audit_key_ceilings SET ceiling = 6",
+        "UPDATE audit_key_ceilings SET chain = 'chain-b'",
+        "UPDATE audit_key_ceilings SET chain = NULL",
+        "DELETE FROM audit_key_ceilings",
+        "TRUNCATE audit_key_ceilings",
+    ] {
+        let r = runtime("chain-a", stmt);
+        assert!(r.is_err(), "{stmt}: {r:?}");
+    }
+    let row = |chain: &str, signer: &str, ceiling: u64| {
+        format!(
+            "INSERT INTO audit_key_ceilings (chain, kid, signer_kid, public_key, ceiling, \
+             signature, recorded_at) SELECT {chain}, kid, '{signer}', public_key, {ceiling}, \
+             signature, now() FROM pg_temp.src"
+        )
+    };
+    let with_src = |tenant: &str, stmt: &str| {
+        sql(
+            &schema,
+            &format!(
+                "CREATE TEMP TABLE src ON COMMIT DROP AS SELECT * FROM audit_key_ceilings \
+                 WHERE chain = 'chain-a' AND signer_kid <> 'other-signer'; \
+                 GRANT SELECT ON src TO attenuo_runtime; \
+                 SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = '{tenant}'; {stmt}"
+            ),
+        )
+    };
+    // A higher ceiling under another signer's name, with the first row's signature: stored,
+    // and counts for nothing.
+    with_src("chain-a", &row("'chain-a'", "other-signer", 6)).unwrap();
+    // Under the same signer: the key of the table refuses a second row.
+    refused_with(
+        with_src("chain-a", &row("'chain-a'", &new.key_id(), 6)),
+        "23505",
+        "audit_key_ceilings_key",
+    );
+    give(&log, &a, &keys(&new));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(3));
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+    // The default chain under a name.
+    for name in ["''", "'default'"] {
+        refused_with(
+            with_src("chain-a", &row(name, &new.key_id(), 1)),
+            "P0001",
+            "has no chain name",
+        );
+    }
+    // A chain whose head the transaction cannot see: another tenant's, or none.
+    refused_with(
+        with_src("chain-b", &row("'chain-a'", "other", 1)),
+        "P0001",
+        "needs the head of that chain",
+    );
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "CREATE TEMP TABLE src ON COMMIT DROP AS SELECT * FROM audit_key_ceilings \
+                 WHERE chain = 'chain-a' AND signer_kid <> 'other-signer'; {}",
+                row("'chain-z'", "other", 1)
+            ),
+        ),
+        "P0001",
+        "needs the head of that chain",
+    );
+    // B's own head is seen with B set: a row for B is stored, capped at B's head (1).
+    with_src("chain-b", &row("'chain-b'", "other", 5)).unwrap();
+    assert_eq!(
+        schema
+            .admin
+            .with_raw_tx(
+                |tx| tx.value_i64("SELECT ceiling FROM audit_key_ceilings WHERE chain = 'chain-b'")
+            )
+            .unwrap(),
+        1
+    );
+}
+
+/// A source store's key keeps its own rule (version 1 rows of the imported section only)
+/// whatever ceiling is stored for it: a ceiling of the chain that names it, signed by the
+/// chain's key, neither lets it vouch for the tenant's own section nor marks it for every row
+/// below the ceiling; given as the source's key it stays one, and given only through the
+/// ceiling it is not trusted at all (it signed the imported section, so the chain's trust
+/// would be refused if it held it otherwise).
+#[test]
+fn a_chain_ceiling_never_widens_a_source_key() {
+    let Some(schema) = ready("a_chain_ceiling_never_widens_a_source_key") else {
+        return;
+    };
+    let (source, target) = (issuer(), issuer());
+    let log = signed(&schema, &target, 100);
+    let a = t("chain-s");
+    let source_keys = keys(&source);
+    log.chain_import(&a, &sqlite_source(&source), &source_keys)
+        .unwrap();
+    log.chain_apply_trust(
+        &a,
+        CheckpointTrust::of_keys(&keys(&target)).with_source_keys(&source_keys),
+    )
+    .unwrap();
+    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 5);
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let six = log.chain_append(&a, record(10), PLAIN).unwrap();
+    let chain =
+        attenuo_audit::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    // A version 2 checkpoint of the tenant's own section signed with the source's key.
+    let forged = attenuo_audit::Checkpoint::sign_in(
+        &source.detached_signer(),
+        &chain,
+        6,
+        &six.entry_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('chain-s', 6, '{}', '{}', '{}', '{}')",
+            forged.head_hash, forged.at, forged.kid, forged.signature
+        ),
+    )
+    .unwrap();
+    let seqs = || {
+        counted(&log, &a)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seqs(), [2, 4, 5]);
+    // A ceiling of the chain at seq 6, signed by the chain's key, naming the source's key, and
+    // one naming a second key given as a source's that signed nothing of the import.
+    let extra = issuer();
+    let store = cluster(&schema);
+    for k in [&source, &extra] {
+        assert_eq!(
+            store
+                .record_chain_key_ceiling(
+                    &a,
+                    &k.key_id(),
+                    &k.detached_signer().public_key(),
+                    6,
+                    &target.detached_signer(),
+                )
+                .unwrap(),
+            CeilingWrite::Inserted(6)
+        );
+    }
+    // Given as the source's keys: they stay so, with no ceiling.
+    log.chain_apply_trust(
+        &a,
+        CheckpointTrust::of_keys(&keys(&target)).with_source_keys(&keys_of(&[&source, &extra])),
+    )
+    .unwrap();
+    let trust = log.chain_trust(&a);
+    for k in [&source, &extra] {
+        assert_eq!(trust.ceiling(&k.key_id()), None, "{trust:?}");
+        assert!(trust.source_kids().any(|s| s == k.key_id()));
+    }
+    assert_eq!(seqs(), [2, 4, 5]);
+    // Not given: the ceiling does not bring it back, and the trust is not refused.
+    log.chain_apply_trust(&a, CheckpointTrust::of_keys(&keys(&target)))
+        .unwrap();
+    let trust = log.chain_trust(&a);
+    assert!(!trust.kids().any(|k| k == source.key_id()), "{trust:?}");
+    assert_eq!(seqs(), [5]);
+}
+
+/// A trust whose ceilings are of another chain (here the default chain's, as the store's own
+/// trust holds them) gives a chain no key under a ceiling: put in force for a tenant's chain,
+/// the key it caps is left out, and a stored ceiling of the chain itself is what counts.
+#[test]
+fn a_ceiling_of_another_chain_is_left_out_with_its_key() {
+    let Some(schema) = ready("a_ceiling_of_another_chain_is_left_out_with_its_key") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (old, new) = (issuer(), issuer());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&old));
+    for i in 0..3 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    // A default chain's ceiling of `old` (the store's trust, put in force for the default).
+    let store = cluster(&schema);
+    store
+        .record_key_ceiling(
+            &old.key_id(),
+            &old.detached_signer().public_key(),
+            0,
+            &new.detached_signer(),
+        )
+        .unwrap();
+    let default_plan = log.listed_checkpoint_trust(&keys(&new)).unwrap();
+    assert!(default_plan.ceiling(&old.key_id()).is_some());
+    assert_eq!(default_plan.ceilings_of(), None);
+    // Put in force for A, it gives A nothing of `old`.
+    log.chain_apply_trust(&a, default_plan).unwrap();
+    assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
+    assert_eq!(counted(&log, &a), []);
+}
+
+/// The catalogue of the schema of `config`, with its name taken out: every column, constraint,
+/// index, trigger (in the order they fire: by table, then by name) and function, one line each.
+fn catalogue(admin: &attenuo_audit::PostgresLeaseStore, schema: &str) -> String {
+    let q = format!(
+        "SELECT COALESCE(string_agg(line, E'\\n' ORDER BY line), '') FROM ( \
+         SELECT 'column ' || c.relname || '.' || a.attname || ' ' || \
+             format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull || ' ' || \
+             COALESCE(pg_get_expr(d.adbin, d.adrelid), '') AS line \
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+           LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+           WHERE c.relnamespace = '{schema}'::regnamespace AND a.attnum > 0 \
+             AND NOT a.attisdropped AND c.relkind IN ('r', 'p') \
+         UNION ALL SELECT 'constraint ' || conrelid::regclass::text || ' ' || conname || ' ' || \
+             pg_get_constraintdef(oid) FROM pg_constraint \
+           WHERE connamespace = '{schema}'::regnamespace \
+         UNION ALL SELECT 'index ' || indexname || ' ' || indexdef FROM pg_indexes \
+           WHERE schemaname = '{schema}' \
+         UNION ALL SELECT 'trigger ' || c.relname || ' ' || t.tgname || ' ' || t.tgtype || ' ' || \
+             t.tgenabled::text || ' ' || p.proname FROM pg_trigger t \
+           JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid \
+           WHERE c.relnamespace = '{schema}'::regnamespace AND NOT t.tgisinternal \
+         UNION ALL SELECT 'function ' || p.proname || ' ' || p.prosecdef || ' ' || \
+             COALESCE(array_to_string(p.proconfig, ','), '') || ' ' || md5(p.prosrc) \
+           FROM pg_proc p WHERE p.pronamespace = '{schema}'::regnamespace \
+         UNION ALL SELECT 'version ' || version || ' ' || compatible_from \
+           FROM {schema}.schema_migrations) x"
+    );
+    // A function body names its schema: the two schemas differ by name only.
+    let text = admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&q.replace(
+                "md5(p.prosrc)",
+                &format!("md5(replace(p.prosrc, '{schema}', 'SCHEMA'))"),
+            ))
+        })
+        .unwrap();
+    text.replace(schema, "SCHEMA")
+}
+
+/// A schema at version 19, or at 18, with a ceiling of the default chain stored: migration 20
+/// gives `audit_key_ceilings` its `chain` (NULL in the row there) and its new key, makes the
+/// guard again, and rewrites no table; the store opens (its guards are the migration's), the
+/// row still counts for the default chain, and a second row of that key and signer is still
+/// found as the one there.
+#[test]
+fn migration_20_gives_key_ceilings_a_chain_and_rewrites_no_table() {
+    let Some(base) = base("migration_20_gives_key_ceilings_a_chain_and_rewrites_no_table") else {
+        return;
+    };
+    for from in [19, 18] {
+        migration_20_from(&base, from);
+    }
+}
+
+/// [`migration_20_gives_key_ceilings_a_chain_and_rewrites_no_table`] from version `from`.
+fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
+    let schema = Schema::new(base.clone());
+    let mut config = base.clone();
+    config.schema = crate::fresh("pgceilings");
+    let at = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, from).unwrap();
+    assert_eq!(at.version, from);
+    let s = config.schema.clone();
+    let admin = &schema.admin;
+    let (dropped, leader) = (issuer(), issuer());
+    let pk = dropped.detached_signer().public_key();
+    let row = {
+        let sig = leader
+            .detached_signer()
+            .sign(
+                attenuo_audit::KEY_CEILING_CONTEXT,
+                &attenuo_audit::KeyCeiling::signing_payload(&dropped.key_id(), &pk, 0),
+            )
+            .unwrap();
+        format!(
+            "INSERT INTO {s}.audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
+             recorded_at) VALUES ('{}', '{}', '\\x{}', 0, '{sig}', now())",
+            dropped.key_id(),
+            leader.key_id(),
+            hex::encode(&pk)
+        )
+    };
+    admin.execute_batch(&row).unwrap();
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    let tables = [
+        "audit_key_ceilings",
+        "audit",
+        "tenant_audit_heads",
+        "cluster_in_force",
+    ];
+    let filenodes = || -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!((done.version, done.migrated_from), (20, Some(from)));
+    assert_eq!(filenodes(), before, "a migration rewrote a table");
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM {s}.audit_key_ceilings WHERE chain IS NULL AND ceiling = 0"
+        )),
+        1
+    );
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = '{s}.audit_key_ceilings'::regclass \
+             AND contype = 'p'"
+        )),
+        0
+    );
+    // The definition of this one index only: a filter on `pg_indexes.indexdef` would read
+    // the definition of every index of the cluster, some of them dropped meanwhile by other
+    // tests ("could not open relation with OID").
+    let index = admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT pg_get_indexdef('{s}.audit_key_ceilings_key'::regclass)"
+            ))
+        })
+        .unwrap();
+    assert!(
+        index.contains("UNIQUE") && index.contains("COALESCE(chain"),
+        "{index}"
+    );
+    // The store opens at version 20 with the migration's guards; the row counts for the
+    // default chain, and is the one found for its key and signer.
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let log = PostgresAudit::open(&config, &fence).unwrap();
+    assert_eq!(
+        log.listed_checkpoint_trust(&keys(&leader))
+            .unwrap()
+            .ceiling(&dropped.key_id()),
+        Some(0)
+    );
+    let store = ClusterStore::open(&config, &fence, "node-a").unwrap();
+    match store
+        .record_key_ceiling(&dropped.key_id(), &pk, 0, &leader.detached_signer())
+        .unwrap()
+    {
+        CeilingWrite::Present(r) => assert_eq!((r.ceiling, r.chain), (0, None)),
+        other => panic!("{other:?}"),
+    }
+    drop((log, store));
+    crate::drop_schema(admin, &config);
+}
+
+/// The undo of migration 20 that tests use gives a schema at version 20 the catalogue of one
+/// migrated to 19 and no further, the triggers in the order they fire included, and a schema
+/// it undid migrates to 20 again; it refuses, changing nothing, while a ceiling of a chain
+/// other than the default is stored.
+#[test]
+fn the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows() {
+    let Some(base) = base("the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows") else {
+        return;
+    };
+    if !crate::audit::roles_ready(
+        "the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows",
+        &base,
+    ) {
+        return;
+    }
+    let schema = Schema::new(base.clone());
+    let admin = &schema.admin;
+    let made = |version: u32| {
+        let mut config = base.clone();
+        config.schema = crate::fresh("pgundo");
+        attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, version).unwrap();
+        config
+    };
+    let nineteen = made(19);
+    let undone = made(20);
+    let undo = |config: &attenuo_audit::PostgresConfig| {
+        admin.execute_batch(&format!(
+            "SET search_path TO {s}; {}; RESET search_path;",
+            attenuo_audit::postgres::undo_key_ceilings_per_chain_sql(&config.schema),
+            s = config.schema
+        ))
+    };
+    assert_ne!(
+        catalogue(admin, &nineteen.schema),
+        catalogue(admin, &undone.schema)
+    );
+    undo(&undone).unwrap();
+    assert_eq!(
+        catalogue(admin, &nineteen.schema),
+        catalogue(admin, &undone.schema)
+    );
+    let again = attenuo_audit::PostgresLeaseStore::migrate(&undone).unwrap();
+    assert_eq!((again.version, again.migrated_from), (20, Some(19)));
+
+    // A schema with a ceiling of a tenant's chain: the undo refuses and changes nothing.
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    let (dropped, signer) = (issuer(), issuer());
+    cluster(&schema)
+        .record_chain_key_ceiling(
+            &a,
+            &dropped.key_id(),
+            &dropped.detached_signer().public_key(),
+            1,
+            &signer.detached_signer(),
+        )
+        .unwrap();
+    let before = catalogue(admin, &schema.config.schema);
+    let err = undo(&schema.config).unwrap_err().to_string();
+    assert!(err.contains("schema 20 is not undone"), "{err}");
+    assert_eq!(catalogue(admin, &schema.config.schema), before);
+    drop(log);
+    for config in [&nineteen, &undone] {
+        crate::drop_schema(admin, config);
+    }
+}

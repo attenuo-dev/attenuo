@@ -2077,7 +2077,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 20);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2221,7 +2221,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 20);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -3159,4 +3159,36 @@ fn migration_11_rewrites_no_big_table() {
         big <= small + 4,
         "the frames written stay flat as rows grow: {small} for 500 rows, {big} for 10000"
     );
+}
+
+/// Migration 20 (key ceilings per chain, a Postgres table) moves `user_version` only on
+/// SQLite: a current file taken back to 19 opens at 20 with the same objects and rows, the
+/// same audit head, and a log that still verifies.
+#[test]
+fn migration_20_moves_only_the_version_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v19.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        tenant_answers(&store)
+    };
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 19)
+        .unwrap();
+    let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(
+        (store.schema().version, store.schema().migrated_from),
+        (20, Some(19))
+    );
+    assert_eq!(objects(&path), objects_before);
+    assert_eq!(dump(&path), rows);
+    assert_eq!(head(&path), head_before);
+    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(user_version(&path), 20);
+    assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
 }

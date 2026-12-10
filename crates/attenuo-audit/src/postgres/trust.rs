@@ -177,6 +177,8 @@ impl Trust {
                 // A source store's key stays one (it vouches for an imported section only),
                 // kept apart from the keys above, whatever they hold.
                 next.source = plan.source;
+                // The ceilings above are of the plan's chain.
+                next.ceilings_of = plan.ceilings_of;
                 if let Some((kid, key)) = own {
                     next.ceilings.remove(&kid);
                     next.keys.insert(kid, key);
@@ -210,14 +212,15 @@ impl Trust {
                 .is_source_only(kid)
     }
 
-    /// Whether `kid` may vouch for a row of a tenant's chain whose payload names `tenant`
-    /// ([`CheckpointTrust::vouches_in_tenant_chain`]): a source store's key for the imported
-    /// section only, any other key only with no ceiling.
-    fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>) -> bool {
+    /// Whether `kid` may vouch for a row at `seq` of a tenant's chain whose payload names
+    /// `tenant` ([`CheckpointTrust::vouches_in_tenant_chain`]): a source store's key for the
+    /// imported section only, any other key with no ceiling, or under a ceiling of that very
+    /// chain at or below it.
+    fn vouches_in_tenant_chain(&self, kid: &str, tenant: Option<&str>, seq: u64) -> bool {
         self.keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .vouches_in_tenant_chain(kid, tenant)
+            .vouches_in_tenant_chain(kid, tenant, seq)
     }
 
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
@@ -243,14 +246,14 @@ impl Trust {
     }
 
     /// Whether `cp` is a checkpoint of the tenant chain `chain` (a version 2 checkpoint naming
-    /// its tenant) with a valid signature by a trusted key that has no ceiling. A key's ceiling
-    /// is a seq of the default chain and says nothing of a tenant's seqs, so a key the keys
-    /// file dropped counts for no tenant checkpoint at all (fail closed until ceilings are kept
-    /// per chain).
+    /// its tenant, or a version 1 one of its imported section) with a valid signature by a key
+    /// that may vouch for it ([`CheckpointTrust::vouches_in_tenant_chain`]): a key the chain's
+    /// keys dropped counts only under a stored ceiling of that chain (schema 20), and only for
+    /// a checkpoint at or below it; a ceiling of the default chain counts for none.
     pub(super) fn tenant_checkpoint(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
-            && self.vouches_in_tenant_chain(&cp.kid, cp.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&cp.kid, cp.tenant.as_deref(), cp.seq)
             && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
@@ -276,13 +279,13 @@ impl Trust {
 
     /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
     /// a trusted key over the payload of that chain (plan PR 8; schema 15). For the default
-    /// chain its seq is at or below the key's ceiling; for a tenant's chain a key with any
-    /// ceiling counts for nothing, as for that chain's checkpoints and anchors (a ceiling is a
-    /// seq of the default chain).
+    /// chain its seq is at or below the key's ceiling; for a tenant's chain the key vouches for
+    /// it as for that chain's checkpoints and anchors: with no ceiling, or under a ceiling of
+    /// that chain at or below it.
     pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
         let ceiling_ok = match chain.tenant() {
             None => !self.above_ceiling(&d.kid, d.seq),
-            Some(t) => self.vouches_in_tenant_chain(&d.kid, Some(t.as_str())),
+            Some(t) => self.vouches_in_tenant_chain(&d.kid, Some(t.as_str()), d.seq),
         };
         ceiling_ok
             && self.verifies(
@@ -1412,13 +1415,14 @@ fn tenant_anchor_of(chain: &ChainRef, row: &Row) -> Result<StoredAnchor, AuditEr
 
 impl Trust {
     /// Whether `a` is an anchor of the tenant chain `chain` (a version 2 anchor naming its
-    /// tenant, signed over that payload) with a valid signature by a trusted key that has no
-    /// ceiling: as [`Trust::tenant_checkpoint`], a key's ceiling is a seq of the default chain.
+    /// tenant, signed over that payload) with a valid signature by a key that may vouch for it,
+    /// as [`Trust::tenant_checkpoint`]: under a ceiling of that chain, its prune record at or
+    /// below the ceiling, as for the default chain's anchors.
     pub(super) fn tenant_anchor(&self, chain: &ChainRef, a: &Anchor) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, a.through_seq, a.tenant.as_deref())
                 .is_none()
-            && self.vouches_in_tenant_chain(&a.kid, a.tenant.as_deref())
+            && self.vouches_in_tenant_chain(&a.kid, a.tenant.as_deref(), a.prune_seq)
             && self.verifies(&a.kid, a.context(), &a.signing_payload(), &a.signature)
     }
 

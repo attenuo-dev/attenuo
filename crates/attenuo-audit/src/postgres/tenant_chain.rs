@@ -1225,13 +1225,17 @@ impl AuditChainsIn for PostgresAudit {
             return Ok(());
         }
         let _changing = self.inner.chain_keys.changing();
+        // Only the chain's own ceilings count for it: one of another chain's is left out with
+        // its key.
+        let plan = plan.for_chain(tenant);
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
         let imported = self.imported_kids(tenant)?;
+        let plan = self.with_stored_ceilings(tenant, plan, &imported)?;
         crate::chains::refuse_source_key_promoted(
             tenant,
             &imported,
-            &plan.clone().without_ceilings(),
+            &plan,
             self.chain_signer_kid(tenant).as_deref(),
         )?;
         self.inner.chain_keys.put_trust_pg(tenant, plan);
@@ -1925,6 +1929,55 @@ impl PostgresAudit {
     }
 }
 
+impl PostgresAudit {
+    /// `plan` (the trust of the chain of `tenant`, its ceilings that chain's) with the key
+    /// ceilings stored for that chain (schema 20, `nodes::verified_chain_ceilings`): a key the
+    /// chain's keys no longer list is trusted up to the lowest ceiling of the rows of that
+    /// chain signed by a key `plan` trusts for every row (not a source store's key), over bytes
+    /// that name the chain. So a ceiling counts only for the chain it was stored for, and only
+    /// when a key of that chain signed it. A ceiling is never given to a key `plan` holds as a
+    /// source store's key, to a key that signed a row of the chain's imported section
+    /// (`imported`: such a key vouches for that section only), or to a key of another chain or
+    /// of the store's own: each is left out, and logged.
+    fn with_stored_ceilings(
+        &self,
+        tenant: &TenantId,
+        mut plan: crate::CheckpointTrust,
+        imported: &std::collections::BTreeSet<String>,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let signers = plan.own_uncapped_keys();
+        if signers.is_empty() {
+            return Ok(plan);
+        }
+        let stored = self
+            .inner
+            .store
+            .snapshot(|tx| super::nodes::verified_chain_ceilings(tx, tenant, &signers))?;
+        for (kid, (key, ceiling)) in stored {
+            let foreign = plan.source.contains_key(&kid)
+                || imported.contains(&kid)
+                || self
+                    .chain_check_kids(tenant, std::slice::from_ref(&kid))
+                    .is_err();
+            if foreign {
+                tracing::warn!(
+                    tenant = %tenant,
+                    kid = %kid,
+                    "a stored key ceiling of the chain names a key that is a source store's, \
+                     signed a row of the chain's imported section, or is another chain's: it is \
+                     not trusted under that ceiling"
+                );
+                continue;
+            }
+            let ceiling = plan.ceilings.get(&kid).map_or(ceiling, |&c| c.min(ceiling));
+            plan.ceilings.insert(kid.clone(), ceiling);
+            plan.stored.insert(kid.clone());
+            plan.keys.insert(kid, key);
+        }
+        Ok(plan)
+    }
+}
+
 impl crate::chain_keys::ChainKeys<super::trust::Trust> {
     /// [`ChainKeys::set_signer`] for the Postgres store: the chain's trust gains the new
     /// signer's key, as the store's trust gains its signer's.
@@ -1947,11 +2000,12 @@ impl crate::chain_keys::ChainKeys<super::trust::Trust> {
         })
     }
 
-    /// Put `plan` in force for the chain of `tenant` (its keys with no ceiling), its own
-    /// signer's key added.
+    /// Put `plan` in force for the chain of `tenant`, its own signer's key added: its keys
+    /// with no ceiling, and those under a ceiling of that chain (schema 20), each no higher
+    /// than the chain had it; a key under a ceiling of another chain is left out.
     pub(crate) fn put_trust_pg(&self, tenant: &TenantId, plan: crate::CheckpointTrust) {
         let own = self.own_signer_key(tenant);
-        self.trust_entry(tenant).apply(plan.without_ceilings(), own);
+        self.trust_entry(tenant).apply(plan.for_chain(tenant), own);
     }
 }
 
