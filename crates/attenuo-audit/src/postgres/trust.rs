@@ -112,6 +112,33 @@ impl Trust {
             .clear();
     }
 
+    /// Stop trusting `kid` when it is trusted under a ceiling; `true` when it was. A key
+    /// trusted for every row, or not at all, is left as it is. Every signature remembered as
+    /// checked is forgotten, so a row `kid` signed is checked again, and no longer verifies.
+    pub(super) fn drop_capped(&self, kid: &str) -> bool {
+        {
+            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            if t.ceilings.remove(kid).is_none() {
+                return false;
+            }
+            t.keys.remove(kid);
+            t.stored.remove(kid);
+            if t.ceilings.is_empty() {
+                t.ceilings_of = None;
+            }
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        true
+    }
+
     /// What is trusted now.
     pub(super) fn state(&self) -> CheckpointTrust {
         let mut t = self
@@ -1358,14 +1385,24 @@ pub(super) fn tenant_named_kids(
     Ok(out)
 }
 
+/// Rows naming one key that do not verify, of each table, a retained-row search passes over
+/// before it gives up ([`tenant_signed_at_or_below`]): the runtime role can insert a
+/// checkpoint at any retained seq that has none, naming any key with any signature, so a
+/// search that stopped at its first page could be filled. 16 pages of [`SCAN_MAX`].
+pub(super) const RETAINED_SCAN_MAX: i64 = 16 * SCAN_MAX;
+
 /// Whether `kid`, with the public key `key`, signed a retained version 2 checkpoint of the
 /// tenant chain `chain` at or below `ceiling`, or a version 2 anchor of it whose prune record
 /// is at or below `ceiling`, that verifies under that key alone. A stored ceiling of the chain
-/// is admitted only for such a key (schema 20): a ceiling names a key the chain itself used,
-/// never a key of another chain or of the store, which never signed a row naming this chain.
+/// is admitted only for such a key (schema 20): a ceiling names a key the chain itself used.
 /// A chain pruned past every row the key signed leaves the ceiling nothing to vouch for, so
-/// the key is not admitted. At most [`SCAN_MAX`] rows of each table are read, newest first;
-/// past them the answer is `false` (fail closed: the key is not trusted).
+/// the key is not admitted.
+///
+/// The rows naming `kid` are read newest first, a page of [`SCAN_MAX`] at a time, passing
+/// over those that do not verify, up to [`RETAINED_SCAN_MAX`] rows of each table; past that
+/// the answer is `false` (fail closed: the key is not trusted), and it is logged. Each page is
+/// a read of the table's rows of the chain at or below the ceiling filtered by `kid`, which no
+/// index covers.
 ///
 /// # Errors
 ///
@@ -1382,37 +1419,76 @@ pub(super) fn tenant_signed_at_or_below(
         .with_key(kid.to_owned(), key.to_vec())
         .uncapped_keys();
     let top = i64::try_from(ceiling).unwrap_or(i64::MAX);
-    let rows = tx.query(
-        concat!(
-            "SELECT ",
-            checkpoint_columns!(),
-            " FROM tenant_checkpoints WHERE tenant = $1 AND kid = $2 AND seq <= $3 \
-             ORDER BY seq DESC LIMIT $4"
-        ),
-        &[&t, &kid, &top, &SCAN_MAX],
-    )?;
-    for row in &rows {
-        let cp = tenant_checkpoint_of(chain, row)?;
-        if cp.tenant.is_some() && keys.verify_in(chain, &cp).is_ok() {
-            return Ok(true);
+    // Checkpoints, by seq, below `below` on each page after the first.
+    let (mut below, mut read) = (i64::MAX, 0_i64);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 AND kid = $2 AND seq <= $3 \
+                 AND seq < $4 ORDER BY seq DESC LIMIT $5"
+            ),
+            &[&t, &kid, &top, &below, &SCAN_MAX],
+        )?;
+        for row in &rows {
+            let cp = tenant_checkpoint_of(chain, row)?;
+            if cp.tenant.is_some() && keys.verify_in(chain, &cp).is_ok() {
+                return Ok(true);
+            }
+            below = i64::try_from(cp.seq).unwrap_or(i64::MAX);
+        }
+        read += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < SCAN_MAX {
+            break;
+        }
+        if read >= RETAINED_SCAN_MAX {
+            retained_scan_full(t, kid, "checkpoints");
+            break;
         }
     }
-    let rows = tx.query(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM tenant_audit_anchors WHERE tenant = $1 AND kid = $2 AND prune_seq <= $3 \
-             ORDER BY through_seq DESC LIMIT $4"
-        ),
-        &[&t, &kid, &top, &SCAN_MAX],
-    )?;
-    for row in &rows {
-        let a = tenant_anchor_of(chain, row)?;
-        if a.anchor.tenant.is_some() && keys.verify_anchor_in(chain, &a.anchor).is_ok() {
-            return Ok(true);
+    // Anchors, by the seq they prune through, below `below` on each page after the first.
+    let (mut below, mut read) = (i64::MAX, 0_i64);
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $1 AND kid = $2 AND prune_seq <= $3 \
+                 AND through_seq < $4 ORDER BY through_seq DESC LIMIT $5"
+            ),
+            &[&t, &kid, &top, &below, &SCAN_MAX],
+        )?;
+        for row in &rows {
+            let a = tenant_anchor_of(chain, row)?;
+            if a.anchor.tenant.is_some() && keys.verify_anchor_in(chain, &a.anchor).is_ok() {
+                return Ok(true);
+            }
+            below = i64::try_from(a.anchor.through_seq).unwrap_or(i64::MAX);
+        }
+        read += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < SCAN_MAX {
+            break;
+        }
+        if read >= RETAINED_SCAN_MAX {
+            retained_scan_full(t, kid, "anchors");
+            break;
         }
     }
     Ok(false)
+}
+
+/// Log a retained-row search of [`tenant_signed_at_or_below`] that read its most rows of one
+/// table without finding one that verifies.
+fn retained_scan_full(tenant: &str, kid: &str, table: &str) {
+    tracing::warn!(
+        tenant = %tenant,
+        kid = %kid,
+        rows = RETAINED_SCAN_MAX,
+        "the search for a retained row a key signed read its most {table} that name the key \
+         and none verifies: the key is not trusted under its stored ceiling (rows that name \
+         it with a signature it did not make may fill the search)"
+    );
 }
 
 /// The checkpoint and anchor rows of a chain, as stored, for its verify.

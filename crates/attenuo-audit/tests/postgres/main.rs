@@ -23,6 +23,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../logs/mod.rs"]
+mod logs;
 
 mod audit;
 mod audit_age;
