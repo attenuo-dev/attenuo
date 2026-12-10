@@ -1033,6 +1033,25 @@ async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_re
     // Rows left open by the leader (stored, never queued), `acme`'s first.
     let state = Arc::clone(a.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
+    // The leader's notifiers begin its term on their own threads, after it is ready. Rows
+    // stored before their first read is through could be delivered by them, and the mark of
+    // such a delivery is then refused once the node steps down, so the new leader delivers
+    // the notice again. Store the rows only after that read, so that they are left open.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for name in ["acme", "beta"] {
+        while !state
+            .tenants()
+            .workers_of(name)
+            .and_then(|w| w.approval_notifier())
+            .is_some_and(|n| n.drained_in_term((term, epoch)))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: `{name}`'s notifier did not begin the term"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     crate::cluster::scoped(
         Some(crate::cluster::Scope::Term { term, epoch }),
         async move {
