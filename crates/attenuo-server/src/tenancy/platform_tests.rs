@@ -752,8 +752,9 @@ fn a_tenants_key_is_not_the_platform_key_at_a_start() {
 }
 
 /// The platform chain never keeps a signer without the trust that goes with it: when the
-/// trust is refused (it holds a key of a tenant's chain), the signer just set is taken off
-/// again, and the trust refused is not in force.
+/// trust is refused (it holds a key of a tenant's chain, taken by the tenant after the check
+/// of `install`, which the test skips by calling `set_keys`), the signer just set is taken
+/// off again, and the trust refused is not in force.
 #[test]
 fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     let (f, _) = Fixture::new().pending();
@@ -784,7 +785,16 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
     )
     .unwrap();
     let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
+    // `install` refuses the keys at its check, before anything is set.
     let e = install(&**audit, &keys).unwrap_err();
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
+    assert_eq!(audit.chain_signer_kid(&platform), before);
+    assert_eq!(
+        audit.chain_trust(&platform).kids().collect::<Vec<_>>(),
+        trust_before.kids().collect::<Vec<_>>()
+    );
+    // Past the check, the trust step refuses them, and the signer step is undone.
+    let e = set_keys(&**audit, &keys).unwrap_err();
     assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
     assert_eq!(
         audit.chain_signer_kid(&platform),

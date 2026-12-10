@@ -2657,8 +2657,9 @@ fn check_postgres_seam(config: &Config, pg: &attenuo_audit::PostgresConfig) -> a
 
 /// The store's tenancy rules before its signer starts (`crate::tenancy::platform`), when
 /// `rules` says to run them: the state and what is left to do with the platform key. The
-/// platform key read at start is taken from `at_start`, and the kids of a key put on the
-/// platform chain are kept there, so no tenant may claim them.
+/// platform key read at start is taken from `at_start`, and the kids of the key to put on
+/// the platform chain are kept there, so no tenant may claim them. The key is installed once
+/// each tenant's chain has its keys ([`install_platform_at_start`]).
 fn rules_before_signer(
     audit: &dyn AuditStore,
     rules: Option<&crate::tenancy::platform::StoreRules>,
@@ -2690,6 +2691,19 @@ fn rules_before_signer(
             .extend(kids);
     }
     Ok(Some(out))
+}
+
+/// Install the platform key that [`rules_before_signer`] answered to use, once each tenant's
+/// chain has its keys: the store then refuses a key a tenant's chain holds, under a ceiling
+/// too ([`crate::tenancy::platform::install`]).
+fn install_platform_at_start(
+    audit: &dyn AuditStore,
+    enable: Option<&(
+        attenuo_audit::TenancyState,
+        Option<crate::tenancy::platform::PlatformKey>,
+    )>,
+) -> anyhow::Result<()> {
+    crate::tenancy::platform::install_at_start(audit, enable.and_then(|(_, key)| key.as_ref()))
 }
 
 /// A SQLite start's end of turning tenancy on, once the signer runs
@@ -2799,6 +2813,7 @@ fn open_storage(
         if let Some(t) = at_start {
             t.install_on(&*audit);
         }
+        install_platform_at_start(&*audit, enable.as_ref())?;
         audit.start_checkpoint_signer();
         let as_store: Arc<dyn AuditStore> = audit.clone();
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
@@ -2856,6 +2871,7 @@ fn open_storage(
     if let Some(t) = at_start {
         t.install_on(&*audit);
     }
+    install_platform_at_start(&*audit, enable.as_ref())?;
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
     audit.start_checkpoint_signer();
@@ -2972,12 +2988,13 @@ fn open_postgres(
     }
     // The store's tenancy rules, and the platform chain's key when it has one: the platform
     // chain is judged under it below. A pending store is finished by the first takeover.
-    rules_before_signer(&audit, rules, at_start)?;
+    let enable = rules_before_signer(&audit, rules, at_start)?;
     // With tenancy on, each registered tenant's chain gets its keys before the full rollback
     // check, so each tenant's chain is judged under its own keys (plan PR 13).
     if let Some(t) = at_start {
         t.install_on(&audit);
     }
+    install_platform_at_start(&audit, enable.as_ref())?;
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     audit.start();
     let audit = Arc::new(audit);

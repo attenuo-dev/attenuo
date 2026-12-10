@@ -210,18 +210,36 @@ pub(crate) fn default_kids(audit: &dyn AuditStore, keys: &BTreeSet<String>) -> B
     out
 }
 
-/// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone. When
-/// the trust cannot be set, the signer just set is taken off again and the trust put back as it
-/// was, so the chain never has a signer without the trust that goes with it: the loader of the
-/// rollback check ([`load_missing_key`]) and the check itself then agree on what the chain
-/// holds. When the keys replace others (a takeover), the signer in force before is not put
-/// back (the store hands no signer out): the chain is left with no signer and the trust it had,
-/// which fails closed, and the takeover that called this is refused.
+/// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone. First
+/// every kid of `keys` is held to the store's strict check
+/// ([`attenuo_audit::AuditChainsIn::chain_check_kids`]): a key another chain signs with or
+/// trusts, one it keeps under a ceiling after dropping it included, refuses the keys and
+/// nothing is set (the signer and the trust in force before stay). Setting the signer alone
+/// would let such a key through, and putting the trust in force would take it from that
+/// chain, whose rows it signed would then read as unsigned. Then [`set_keys`].
 ///
 /// # Errors
 ///
 /// `platform_key_shared` when the store holds the key for another chain; a store fault.
 pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
+    let kids: Vec<String> = kids_of(keys).into_iter().collect();
+    let checked = audit.chain_check_kids(&TenantId::platform(), &kids);
+    shared_or(checked).and_then(|()| set_keys(audit, keys))
+}
+
+/// The signer, then the trust, of [`install`]. When the trust cannot be set (another chain
+/// took one of the keys since the check, or a store fault), the signer just set is taken off
+/// again and the trust put back as it was, so the chain never has a signer without the trust
+/// that goes with it: the loader of the rollback check ([`load_missing_key`]) and the check
+/// itself then agree on what the chain holds. When the keys replace others (a takeover), the
+/// signer in force before is not put back (the store hands no signer out): the chain is left
+/// with no signer and the trust it had, which fails closed, and the takeover that called this
+/// is refused.
+///
+/// # Errors
+///
+/// As [`install`].
+pub(crate) fn set_keys(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
     let platform = TenantId::platform();
     let trust_before = audit.chain_trust(&platform);
     let set = audit
@@ -246,7 +264,12 @@ pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Resu
                     }
                 })
         });
-    match set {
+    shared_or(set)
+}
+
+/// `platform_key_shared` for a key another chain holds; any other error as a store fault.
+fn shared_or(r: Result<(), AuditError>) -> anyhow::Result<()> {
+    match r {
         Ok(()) => Ok(()),
         Err(AuditError::KeyOfAnotherChain(why)) => Err(refused(PLATFORM_KEY_SHARED, why)),
         Err(e) => Err(anyhow::Error::new(e).context("the platform chain's key was not set")),
@@ -346,10 +369,11 @@ pub(crate) fn complete(
 /// What a start with the rules (`rules`) does before the store's signer starts: rules 5, 6
 /// and 6a, then, with tenancy on, rule 7 on the key `read` before the stores opened (against
 /// the default tenant's kids, `default_keys`, and, until the platform chain's first record is
-/// written, those of each tenant's key read for the start, `tenant_keys`), and the key
-/// installed on the platform chain. Answers the state and what is left to do with the
-/// key; the kids of an installed key are added to `platform_kids`, so no tenant may claim
-/// them.
+/// written, those of each tenant's key read for the start, `tenant_keys`). Answers the state
+/// and what is left to do with the key; the kids of a key to use are added to
+/// `platform_kids`, so no tenant may claim them. The key is not installed here: the start
+/// gives each tenant's chain its keys first, then installs it ([`install_at_start`]), so the
+/// store's check sees every key a tenant's chain holds, under a ceiling too.
 ///
 /// # Errors
 ///
@@ -376,10 +400,24 @@ pub(crate) fn before_signer(
     }
     let key = check_key(&state, read, &others)?;
     if let PlatformKey::Use(keys) = &key {
-        install(audit, keys)?;
         platform_kids.extend(kids_of(keys));
     }
     Ok((state, Some(key)))
+}
+
+/// Install the key [`before_signer`] answered to use, once each tenant's chain has its keys.
+///
+/// # Errors
+///
+/// As [`install`]: `platform_key_shared` for a key a tenant's chain holds.
+pub(crate) fn install_at_start(
+    audit: &dyn AuditStore,
+    key: Option<&PlatformKey>,
+) -> anyhow::Result<()> {
+    match key {
+        Some(PlatformKey::Use(keys)) => install(audit, keys),
+        _ => Ok(()),
+    }
 }
 
 /// What a SQLite start does once the signer runs: on a pending store, make the platform key
