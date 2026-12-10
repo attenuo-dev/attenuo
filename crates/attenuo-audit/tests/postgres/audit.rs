@@ -1154,6 +1154,11 @@ pub(crate) fn keys(issuer: &Issuer) -> attenuo_audit::CheckpointKeys {
 
 /// The keys of every issuer in `issuers`, as one keys file lists a current and older keys.
 pub(crate) fn keys_of(issuers: &[&Issuer]) -> attenuo_audit::CheckpointKeys {
+    attenuo_audit::CheckpointKeys::from_jwks(&jwks_of(issuers)).unwrap()
+}
+
+/// The JWK Set of the public keys of every issuer in `issuers`.
+pub(crate) fn jwks_of(issuers: &[&Issuer]) -> Value {
     use base64::Engine as _;
     let keys: Vec<Value> = issuers
         .iter()
@@ -1168,7 +1173,7 @@ pub(crate) fn keys_of(issuers: &[&Issuer]) -> attenuo_audit::CheckpointKeys {
                 "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
         })
         .collect();
-    attenuo_audit::CheckpointKeys::from_jwks(&serde_json::json!({ "keys": keys })).unwrap()
+    serde_json::json!({ "keys": keys })
 }
 
 /// A record the server writes for an admin action of `tool`.

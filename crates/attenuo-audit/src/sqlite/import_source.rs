@@ -22,6 +22,16 @@
 //! 5. The `tenant` column of each lease-store table (schema 11, ADR-0039) is copied as any
 //!    other column: the Postgres tables have it too (its schema 11), with the same keys, so
 //!    every tenant's rows land as they were.
+//! 6. The chains other than the default (the tenancy design, section 4.3) are read as hostile
+//!    input: each `chain_meta` row is a form this build reads, of a name a chain may have,
+//!    with the genesis its form names; every row, checkpoint and anchor of the tenant tables
+//!    belongs to a chain `chain_meta` lists; an imported chain (version 1) has its imported
+//!    anchors where the tables put them and the import marker of its tenant
+//!    (`tenant_import:<tenant>`), and every import marker names such a chain; and the
+//!    `tenancy` marker is judged against the chains as a start judges it
+//!    ([`crate::enable::judge`]), with `min_reader_version` at least the format of the
+//!    tenancy records. Each chain is verified under its own keys by the caller
+//!    ([`Source::verify_chain`]).
 //!
 //! No size or count is taken from the file: rows are streamed and counted as they are read,
 //! and one value larger than [`MAX_VALUE_BYTES`] is refused.
@@ -29,17 +39,29 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::filesystem::{self, Filesystem};
 use super::migrations::SCHEMA_VERSION;
 use super::WriterFence;
+use attenuo_core::TenantId;
+
+use crate::chain::{genesis_v2, ChainMeta, ChainRef};
 use crate::checkpoint::Anchor;
-use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
+use crate::checkpoint::{
+    verify_with_checkpoints, verify_with_checkpoints_in, Checkpoint, CheckpointKeys,
+    SignedVerifyReport, Start,
+};
+use crate::enable::{
+    TenancyState, TENANCY_MARKER_KEY, TENANCY_MARKER_MISMATCH, TENANT_ROWS_WITHOUT_TENANCY,
+};
 use crate::error::AuditError;
-use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION};
+use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION, GENESIS_HASH};
 use crate::postgres::digest::Value;
-use crate::postgres::import::{ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHECKPOINTS, TABLES};
+use crate::postgres::import::{
+    ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHAIN_META, CHECKPOINTS, TABLES, TENANT_ANCHORS,
+    TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS, TENANT_NAMES, TENANT_SPECS,
+};
 use crate::prune::{AnchorState, StoredAnchor};
 
 /// The largest single value the import reads: a value past it is refused, so a file cannot
@@ -47,9 +69,88 @@ use crate::prune::{AnchorState, StoredAnchor};
 pub(crate) const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The `audit_meta` keys the import understands; any other is refused. The tenancy markers
-/// (`tenancy`, `tenant_import:<tenant>`) are known and refused: this version does not import a
-/// store tenancy was turned on for, or a tenant's import.
-const META_KEYS: &[&str] = &["entry_hash", "dpop_max_iat", "min_reader_version"];
+/// are copied once checked: `tenancy` ([`TENANCY_MARKER_KEY`]) and `tenant_import:<tenant>`
+/// ([`IMPORT_MARKER_PREFIX`]).
+const META_KEYS: &[&str] = &[
+    "entry_hash",
+    "dpop_max_iat",
+    "min_reader_version",
+    "tenancy",
+    "tenant_import:<tenant>",
+];
+
+/// The prefix of the key of a tenant's import marker.
+pub(crate) const IMPORT_MARKER_PREFIX: &str = "tenant_import:";
+
+/// The largest import marker the import copies: a marker is a few hundred bytes and a JWK Set.
+const IMPORT_MARKER_MAX: usize = 64 * 1024;
+
+/// Refusal: a chain imported into a tenant (version 1) whose tenant has no import marker.
+pub(crate) const TENANT_IMPORT_UNRECORDED: &str = "tenant_import_unrecorded";
+
+/// Refusal: an import marker that names no imported chain, or is not a JSON object.
+pub(crate) const TENANT_IMPORT_MISMATCH: &str = "tenant_import_mismatch";
+
+/// One chain other than the default that the source holds (a tenant's, or the platform's),
+/// checked when the source was opened ([`Source::open`]).
+#[derive(Debug, Clone)]
+pub(crate) struct SourceChain {
+    /// The chain in its stored form.
+    pub(crate) chain: ChainRef,
+    /// Its tenant (`platform` for the platform chain).
+    pub(crate) tenant: TenantId,
+    /// The `through_seq` of its newest anchor, imported or its own; else where its rows start
+    /// (0, or `base_seq` of an imported chain never pruned here, which has an imported anchor
+    /// there): the rows and checkpoints below it are not retained, and are not copied.
+    pub(crate) floor: u64,
+    /// The hash at `floor`: the newest anchor's `through_hash`, or the chain's genesis.
+    pub(crate) floor_hash: String,
+    /// Every anchor, oldest first, as stored, each with the tenant its version names.
+    pub(crate) anchors: Vec<StoredAnchor>,
+    /// Every retained checkpoint (`seq >= floor`), oldest first, as stored, each with the
+    /// tenant its version names.
+    pub(crate) checkpoints: Vec<Checkpoint>,
+}
+
+impl SourceChain {
+    /// Where the chain's head starts on Postgres before any row: `(0, its genesis)` for a
+    /// chain started here, `(base_seq, the global genesis or the hash of the imported anchor
+    /// at base_seq)` for an imported chain, as `tenant_audit_head_start` takes it.
+    pub(crate) fn start(&self) -> (u64, String) {
+        let meta = self.chain.meta();
+        if !meta.is_imported() {
+            return (0, self.chain.genesis_hash());
+        }
+        if meta.base_seq() == 0 {
+            return (0, GENESIS_HASH.to_owned());
+        }
+        let hash = self
+            .anchors
+            .iter()
+            .find(|a| a.anchor.through_seq == meta.base_seq())
+            .map(|a| a.anchor.through_hash.clone())
+            .unwrap_or_default();
+        (meta.base_seq(), hash)
+    }
+
+    /// The anchors of the imported section (below `v2_from_seq`), and those of the chain's
+    /// own (at or past it).
+    pub(crate) fn split_anchors(&self) -> (Vec<&StoredAnchor>, Vec<&StoredAnchor>) {
+        let v2_from = self.chain.meta().v2_from_seq();
+        self.anchors
+            .iter()
+            .partition(|a| a.anchor.through_seq < v2_from)
+    }
+}
+
+/// The tenant a chain other than the default is kept under: `platform`, or a name
+/// [`TenantId::parse`] takes (never `default`, never another reserved name).
+pub(crate) fn chain_tenant(name: &str) -> Result<TenantId, String> {
+    if name == attenuo_core::tenant::PLATFORM {
+        return Ok(TenantId::platform());
+    }
+    TenantId::parse(name).map_err(|e| e.to_string())
+}
 
 /// The rows of the audit log read per page by the verify.
 const VERIFY_PAGE: i64 = 1000;
@@ -89,6 +190,15 @@ pub(crate) struct Source {
     pub(crate) approvals_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
     pub(crate) file_bytes: u64,
+    /// The `tenancy` marker as stored, when the file has one.
+    pub(crate) tenancy_marker: Option<String>,
+    /// The import markers (`tenant_import:<tenant>`), key and value as stored, by key.
+    pub(crate) import_markers: Vec<(String, String)>,
+    /// The chains other than the default, by tenant name.
+    pub(crate) chains: Vec<SourceChain>,
+    /// Where the file is on the way to tenancy, judged against its chains; `None` for a file
+    /// with no marker and no chain other than the default.
+    pub(crate) tenancy: Option<TenancyState>,
 }
 
 impl std::fmt::Debug for Source {
@@ -292,6 +402,10 @@ impl Source {
             reader,
             approvals_sequence: None,
             file_bytes,
+            tenancy_marker: None,
+            import_markers: Vec::new(),
+            chains: Vec::new(),
+            tenancy: None,
         };
         source.check()?;
         Ok(source)
@@ -378,7 +492,11 @@ impl Source {
                 ),
             ));
         }
-        for spec in TABLES.iter().chain([&AUDIT, &CHECKPOINTS, &ANCHORS]) {
+        for spec in TABLES
+            .iter()
+            .chain([&AUDIT, &CHECKPOINTS, &ANCHORS])
+            .chain(TENANT_SPECS.iter().copied())
+        {
             let mut have: Vec<String> = conn
                 .prepare("SELECT name FROM pragma_table_info(?1)")
                 .and_then(|mut s| s.query_map([spec.name], |r| r.get(0))?.collect())
@@ -397,7 +515,9 @@ impl Source {
                     ),
                 ));
             }
-            if spec.columns.iter().any(|(c, _)| *c == "tenant") {
+            if TABLES.iter().any(|t| t.name == spec.name)
+                && spec.columns.iter().any(|(c, _)| *c == "tenant")
+            {
                 // Every tenant named is a name a server could have written: the default tenant
                 // (a reserved name) or a name `TenantId::parse` takes.
                 let tenants: Vec<String> = conn
@@ -421,42 +541,6 @@ impl Source {
                         ),
                     ));
                 }
-            }
-        }
-        // A store tenancy was turned on for (the tenancy marker, schema 18) is not imported
-        // by this version, whatever else it holds: said first, as the reason.
-        let enabled: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE key = 'tenancy')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
-        if enabled {
-            return Err(refuse(
-                "tenancy_enabled",
-                "the file is a store tenancy was turned on for (audit_meta holds the tenancy \
-                 marker): this version does not import one",
-            ));
-        }
-        // The tenants' chains (schema 14) are not imported by this version: a file that holds
-        // a row of one is refused, never imported without it.
-        for table in super::tenant_chain::TENANT_CHAIN_TABLES {
-            let rows: i64 = conn
-                .query_row(
-                    &format!("SELECT EXISTS (SELECT 1 FROM {})", quoted(table)),
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(sql)?;
-            if rows != 0 {
-                return Err(refuse(
-                    "tenant_chains",
-                    format!(
-                        "table {table} holds rows: the file has the audit chain of a tenant \
-                         other than the default, which this version does not import"
-                    ),
-                ));
             }
         }
         // `audit_meta`: only keys this build knows; a latch marker or an acknowledgement that
@@ -494,20 +578,9 @@ impl Source {
                     }
                     reader = Some(v);
                 }
-                "tenancy" => {
-                    return Err(refuse(
-                        "tenancy_enabled",
-                        "the file is a store tenancy was turned on for (audit_meta holds the \
-                         tenancy marker): this version does not import one",
-                    ))
-                }
-                k if k.starts_with("tenant_import:") => {
-                    return Err(refuse(
-                        "tenant_chains",
-                        "the file holds the marker of a tenant's import: it has the audit \
-                         chain of a tenant other than the default, which this version does not \
-                         import",
-                    ))
+                TENANCY_MARKER_KEY => self.tenancy_marker = Some(value),
+                k if k.starts_with(IMPORT_MARKER_PREFIX) => {
+                    self.import_markers.push((key.clone(), value));
                 }
                 "dpop_max_iat" => {
                     let ok = !value.is_empty()
@@ -560,6 +633,20 @@ impl Source {
             ));
         };
         self.min_reader_version = reader;
+        // The command that writes the marker raises the record format gate in the same
+        // transaction: a marker below it is a file changed outside attenuo, which a build that
+        // reads only the first format would serve as a store tenancy is not on for.
+        if self.tenancy_marker.is_some() && reader < attenuo_core::RECORD_FORMAT_TENANCY {
+            return Err(refuse(
+                TENANCY_MARKER_MISMATCH,
+                format!(
+                    "audit_meta holds the tenancy marker, but min_reader_version is {reader}, \
+                     below {}, which the command that writes the marker sets with it: the file \
+                     was changed outside attenuo",
+                    attenuo_core::RECORD_FORMAT_TENANCY
+                ),
+            ));
+        }
         if entry_hash.as_deref() != Some(ENTRY_HASH_VERSION) {
             return Err(refuse(
                 "unknown_schema",
@@ -675,7 +762,324 @@ impl Source {
                 e => Err(e),
             })
             .map_err(sql)?;
+        self.check_chains()?;
         Ok(())
+    }
+
+    /// The checks of step 6 (module docs): the chains other than the default, their markers
+    /// and the `tenancy` marker against them, and each chain's anchors and checkpoints read.
+    fn check_chains(&mut self) -> Result<(), ImportError> {
+        // `chain_meta`: each row a form this build reads, of a name a chain may have, with the
+        // genesis its form names (SQLite stores the hash the store computed).
+        let mut metas: Vec<(TenantId, ChainMeta)> = Vec::new();
+        self.rows(&CHAIN_META, |r| {
+            let name = text(&r[0]);
+            let tenant = chain_tenant(&name).map_err(|e| {
+                refuse(
+                    "bad_value",
+                    format!(
+                        "chain_meta names {:?}, which is not the name of a chain: {e}",
+                        name.chars().take(64).collect::<String>()
+                    ),
+                )
+            })?;
+            let form = u64::try_from(int(&r[2]))
+                .ok()
+                .zip(u64::try_from(int(&r[4])).ok())
+                .ok_or_else(|| format!("negative seq in chain_meta of {tenant}"))
+                .and_then(|(v2_from, base)| ChainMeta::from_row(int(&r[1]), base, v2_from));
+            let meta = form
+                .and_then(|m| ChainRef::with_meta(&tenant, m).map(|_| m))
+                .map_err(|e| refuse("bad_value", format!("chain_meta of {tenant}: {e}")))?;
+            let genesis = if meta.is_imported() {
+                GENESIS_HASH.to_owned()
+            } else {
+                genesis_v2(tenant.as_str())
+            };
+            if text(&r[3]) != genesis {
+                return Err(refuse(
+                    "bad_value",
+                    format!(
+                        "chain_meta of {tenant}: its genesis_hash is not the genesis of its form"
+                    ),
+                ));
+            }
+            metas.push((tenant, meta));
+            Ok(())
+        })?;
+        // Every row, checkpoint and anchor of the tenant tables is of a chain listed there.
+        for table in [
+            TENANT_AUDIT.name,
+            TENANT_CHECKPOINTS.name,
+            TENANT_ANCHORS.name,
+        ] {
+            let orphan: Option<String> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT CAST(t.tenant AS TEXT) FROM {} t WHERE typeof(t.tenant) <> 'text' \
+                         OR NOT EXISTS (SELECT 1 FROM chain_meta m WHERE m.tenant = t.tenant) \
+                         LIMIT 1",
+                        quoted(table)
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            if let Some(t) = orphan {
+                return Err(refuse(
+                    "bad_value",
+                    format!(
+                        "table {table} holds rows of {:?}, a chain chain_meta does not list",
+                        t.chars().take(64).collect::<String>()
+                    ),
+                ));
+            }
+        }
+        // The export cursors are of a chain's name (its chain may not have a row yet), never
+        // the default chain's, which `audit_export_cursors` holds; a tenant name is never a
+        // reserved one.
+        let names = |spec: &TableSpec, platform: bool| -> Result<(), ImportError> {
+            let tenants: Vec<Option<String>> = self
+                .conn
+                .prepare(&format!(
+                    "SELECT DISTINCT CASE WHEN typeof(tenant) = 'text' THEN tenant END FROM {}",
+                    quoted(spec.name)
+                ))
+                .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+                .map_err(sql)?;
+            for t in tenants {
+                let ok = t.as_deref().is_some_and(|t| {
+                    if platform {
+                        chain_tenant(t).is_ok()
+                    } else {
+                        TenantId::parse(t).is_ok()
+                    }
+                });
+                if !ok {
+                    return Err(refuse(
+                        "bad_value",
+                        format!(
+                            "table {} holds {:?}, which is not a tenant name it may hold",
+                            spec.name,
+                            t.map(|t| t.chars().take(64).collect::<String>())
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        names(&TENANT_EXPORT_CURSORS, true)?;
+        names(&TENANT_NAMES, false)?;
+        // Without the tenancy marker, no tenant table holds a row: a tenant's export cursor or
+        // name in such a file was not written by a store that served tenants. (The chain
+        // tables are judged below, as a start judges them.)
+        if self.tenancy_marker.is_none() {
+            for spec in [&TENANT_EXPORT_CURSORS, &TENANT_NAMES] {
+                let any: bool = self
+                    .conn
+                    .query_row(
+                        &format!("SELECT EXISTS (SELECT 1 FROM {})", quoted(spec.name)),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if any {
+                    return Err(refuse(
+                        TENANT_ROWS_WITHOUT_TENANCY,
+                        format!(
+                            "table {} holds rows, but audit_meta holds no tenancy marker: only \
+                             a store with tenancy on writes them",
+                            spec.name
+                        ),
+                    ));
+                }
+            }
+        }
+        // The import markers: one per imported chain, each naming its chain.
+        for (key, value) in &self.import_markers {
+            let name = &key[IMPORT_MARKER_PREFIX.len()..];
+            let imported = TenantId::parse(name).ok().and_then(|t| {
+                metas
+                    .iter()
+                    .find(|(m, meta)| *m == t && meta.is_imported())
+                    .map(|_| t)
+            });
+            let Some(tenant) = imported else {
+                return Err(refuse(
+                    TENANT_IMPORT_MISMATCH,
+                    format!(
+                        "audit_meta holds the import marker {:?}, which names no imported chain \
+                         of the file",
+                        key.chars().take(80).collect::<String>()
+                    ),
+                ));
+            };
+            let object = value.len() <= IMPORT_MARKER_MAX
+                && serde_json::from_str::<serde_json::Value>(value).is_ok_and(|v| v.is_object());
+            if !object {
+                return Err(refuse(
+                    TENANT_IMPORT_MISMATCH,
+                    format!(
+                        "the import marker of {tenant} is not a JSON object of at most \
+                         {IMPORT_MARKER_MAX} bytes"
+                    ),
+                ));
+            }
+        }
+        if let Some((tenant, _)) = metas.iter().find(|(t, meta)| {
+            meta.is_imported()
+                && !self
+                    .import_markers
+                    .iter()
+                    .any(|(k, _)| k[IMPORT_MARKER_PREFIX.len()..] == *t.as_str())
+        }) {
+            return Err(refuse(
+                TENANT_IMPORT_UNRECORDED,
+                format!(
+                    "the chain of {tenant} is an imported one (version 1), but audit_meta holds \
+                     no import marker of it: no import of attenuo wrote it, and a start refuses \
+                     it"
+                ),
+            ));
+        }
+        // The `tenancy` marker against the chains, as a start judges it.
+        if self.tenancy_marker.is_some() || !metas.is_empty() {
+            let facts = super::enable::facts_of(&self.conn).map_err(|e| match e {
+                AuditError::Tenancy { code, detail } => refuse(code, detail),
+                other => refuse(
+                    "bad_value",
+                    format!("the tenancy facts of the file do not read: {other}"),
+                ),
+            })?;
+            let state = crate::enable::judge(&facts).map_err(|e| match e {
+                AuditError::Tenancy { code, detail } => refuse(code, detail),
+                other => ImportError::from(other),
+            })?;
+            self.tenancy = Some(state);
+        }
+        // Each chain's anchors and retained checkpoints.
+        let mut chains = Vec::with_capacity(metas.len());
+        for (tenant, meta) in metas {
+            chains.push(self.read_chain(tenant, meta)?);
+        }
+        self.chains = chains;
+        Ok(())
+    }
+
+    /// The anchors and retained checkpoints of the chain of `tenant`, checked: an anchor of the
+    /// imported section is `done`, at or below `base_seq`, and the newest of them is at
+    /// `base_seq` when it is above 0 (where the tables start the chain's rows); an anchor's
+    /// state is `deleting` or `done`.
+    fn read_chain(&self, tenant: TenantId, meta: ChainMeta) -> Result<SourceChain, ImportError> {
+        let chain = ChainRef::with_meta(&tenant, meta)
+            .map_err(|e| refuse("bad_value", format!("chain_meta of {tenant}: {e}")))?;
+        let t = "tenant_audit_anchors";
+        let mut anchors: Vec<StoredAnchor> = Vec::new();
+        self.rows_where(
+            &TENANT_ANCHORS,
+            "WHERE tenant = ?1",
+            &[&tenant.as_str()],
+            |r| {
+                let state = match text(&r[10]).as_str() {
+                    "deleting" => AnchorState::Deleting,
+                    "done" => AnchorState::Done,
+                    other => {
+                        return Err(refuse(
+                            "bad_value",
+                            format!(
+                                "{t} of {tenant} through {}: state {:?} is not deleting or done",
+                                int(&r[1]),
+                                other.chars().take(16).collect::<String>()
+                            ),
+                        ))
+                    }
+                };
+                let through_seq = u64_of(&r[1], t, "through_seq")?;
+                anchors.push(StoredAnchor {
+                    anchor: Anchor {
+                        through_seq,
+                        through_hash: text(&r[2]),
+                        prune_seq: u64_of(&r[3], t, "prune_seq")?,
+                        prune_entry_hash: text(&r[4]),
+                        previous_through_seq: match &r[5] {
+                            Value::Null => None,
+                            v => Some(u64_of(v, t, "previous_through_seq")?),
+                        },
+                        archive_sha256: match &r[6] {
+                            Value::Null => None,
+                            v => Some(text(v)),
+                        },
+                        at: text(&r[7]),
+                        kid: text(&r[8]),
+                        signature: text(&r[9]),
+                        tenant: chain.tenant_at(through_seq).map(|t| t.as_str().to_owned()),
+                    },
+                    state,
+                    shipped_at: match &r[11] {
+                        Value::Null => None,
+                        v => Some(text(v)),
+                    },
+                });
+                Ok(())
+            },
+        )?;
+        let v2_from = meta.v2_from_seq();
+        let imported: Vec<&StoredAnchor> = anchors
+            .iter()
+            .filter(|a| a.anchor.through_seq < v2_from)
+            .collect();
+        let misplaced = imported.iter().any(|a| {
+            !meta.is_imported()
+                || a.anchor.through_seq > meta.base_seq()
+                || a.state != AnchorState::Done
+        });
+        let base_held = meta.base_seq() == 0
+            || imported
+                .last()
+                .is_some_and(|a| a.anchor.through_seq == meta.base_seq());
+        if misplaced || !base_held {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "the anchors of the imported section of {tenant} are not where an import \
+                     puts them: done, at or below base_seq {}, the newest at it",
+                    meta.base_seq()
+                ),
+            ));
+        }
+        let (floor, floor_hash) = match anchors.last() {
+            Some(a) => (a.anchor.through_seq, a.anchor.through_hash.clone()),
+            None => (0, chain.genesis_hash()),
+        };
+        let floor_i = i64::try_from(floor).unwrap_or(i64::MAX);
+        let mut checkpoints = Vec::new();
+        self.rows_where(
+            &TENANT_CHECKPOINTS,
+            "WHERE tenant = ?1 AND seq >= ?2",
+            &[&tenant.as_str(), &floor_i],
+            |r| {
+                let seq = u64_of(&r[1], "tenant_checkpoints", "seq")?;
+                checkpoints.push(Checkpoint {
+                    seq,
+                    head_hash: text(&r[2]),
+                    at: text(&r[3]),
+                    kid: text(&r[4]),
+                    signature: text(&r[5]),
+                    tenant: chain.tenant_at(seq).map(|t| t.as_str().to_owned()),
+                });
+                Ok(())
+            },
+        )?;
+        Ok(SourceChain {
+            chain,
+            tenant,
+            floor,
+            floor_hash,
+            anchors,
+            checkpoints,
+        })
     }
 
     /// Every row of `spec` this import copies, in the spec's order, each as its values in the
@@ -686,14 +1090,26 @@ impl Source {
     pub(crate) fn rows(
         &self,
         spec: &TableSpec,
-        mut f: impl FnMut(Vec<Value>) -> Result<(), ImportError>,
+        f: impl FnMut(Vec<Value>) -> Result<(), ImportError>,
     ) -> Result<(), ImportError> {
-        let columns: Vec<String> = spec.columns.iter().map(|(c, _)| quoted(c)).collect();
         let filter = match spec.name {
             "audit" => format!("WHERE seq > {}", self.floor),
             "checkpoints" => format!("WHERE seq >= {}", self.floor),
             _ => String::new(),
         };
+        self.rows_where(spec, &filter, &[], f)
+    }
+
+    /// The rows of `spec` that `filter` (a `WHERE` clause over `params`, or nothing) keeps,
+    /// read and typed as [`Source::rows`] reads them.
+    pub(crate) fn rows_where(
+        &self,
+        spec: &TableSpec,
+        filter: &str,
+        params: &[&dyn rusqlite::ToSql],
+        mut f: impl FnMut(Vec<Value>) -> Result<(), ImportError>,
+    ) -> Result<(), ImportError> {
+        let columns: Vec<String> = spec.columns.iter().map(|(c, _)| quoted(c)).collect();
         let select = format!(
             "SELECT {} FROM {} {filter} ORDER BY {}",
             columns.join(", "),
@@ -701,7 +1117,7 @@ impl Source {
             spec.sqlite_order
         );
         let mut stmt = self.conn.prepare(&select).map_err(sql)?;
-        let mut rows = stmt.query([]).map_err(sql)?;
+        let mut rows = stmt.query(params).map_err(sql)?;
         while let Some(row) = rows.next().map_err(sql)? {
             let mut values = Vec::with_capacity(spec.columns.len());
             for (i, (column, ty)) in spec.columns.iter().enumerate() {
@@ -717,6 +1133,22 @@ impl Source {
         Ok(())
     }
 
+    /// The rows of the chain `c` this import copies (`seq > floor`), as [`Source::rows`] reads
+    /// them.
+    pub(crate) fn chain_rows(
+        &self,
+        c: &SourceChain,
+        f: impl FnMut(Vec<Value>) -> Result<(), ImportError>,
+    ) -> Result<(), ImportError> {
+        let floor = i64::try_from(c.floor).unwrap_or(i64::MAX);
+        self.rows_where(
+            &TENANT_AUDIT,
+            "WHERE tenant = ?1 AND seq > ?2",
+            &[&c.tenant.as_str(), &floor],
+            f,
+        )
+    }
+
     /// The audit entries with `seq > after`, in order, a page at a time, each row decoded and
     /// cross-checked against its `record_json` (a row that does not decode is its error in its
     /// place, which the verify reports as the break).
@@ -724,6 +1156,16 @@ impl Source {
         &self,
         after: u64,
     ) -> impl Iterator<Item = Result<AuditEntry, AuditError>> + '_ {
+        self.entries_in(None, after)
+    }
+
+    /// The entries of the default chain (`tenant` `None`) or of the chain of `tenant`, with
+    /// `seq > after`, as [`Source::entries_after`] reads them.
+    fn entries_in<'s>(
+        &'s self,
+        tenant: Option<&'s str>,
+        after: u64,
+    ) -> impl Iterator<Item = Result<AuditEntry, AuditError>> + 's {
         let mut next = i64::try_from(after).unwrap_or(i64::MAX).saturating_add(1);
         let mut page: std::collections::VecDeque<Result<AuditEntry, AuditError>> =
             std::collections::VecDeque::new();
@@ -736,13 +1178,26 @@ impl Source {
                 return None;
             }
             let read = (|| -> Result<Vec<Result<AuditEntry, AuditError>>, AuditError> {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT seq, prev_hash, entry_hash, decision, reason, originating_subject, \
-                     agents, chain_depth, chain_digest, leases, server, tool, arguments_digest, \
-                     session_id, policy_ids, record_json, kind, chain_id FROM audit \
-                     WHERE seq >= ?1 ORDER BY seq LIMIT ?2",
-                )?;
-                let rows = stmt.query_map([next, VERIFY_PAGE], |r| {
+                const COLUMNS: &str = "seq, prev_hash, entry_hash, decision, reason, \
+                     originating_subject, agents, chain_depth, chain_digest, leases, server, \
+                     tool, arguments_digest, session_id, policy_ids, record_json, kind, chain_id";
+                let (mut stmt, tenant) = match tenant {
+                    None => (
+                        self.conn.prepare_cached(&format!(
+                            "SELECT {COLUMNS} FROM audit WHERE seq >= ?1 AND ?3 = '' \
+                             ORDER BY seq LIMIT ?2"
+                        ))?,
+                        "",
+                    ),
+                    Some(t) => (
+                        self.conn.prepare_cached(&format!(
+                            "SELECT {COLUMNS} FROM tenant_audit WHERE seq >= ?1 \
+                             AND tenant = ?3 ORDER BY seq LIMIT ?2"
+                        ))?,
+                        t,
+                    ),
+                };
+                let rows = stmt.query_map(rusqlite::params![next, VERIFY_PAGE, tenant], |r| {
                     Ok(EntryColumns {
                         seq: r.get(0)?,
                         prev_hash: r.get(1)?,
@@ -820,6 +1275,53 @@ impl Source {
                 keys,
             )
         }
+    }
+
+    /// The signed verify of the retained part of the chain `c` under `keys` (that chain's
+    /// own, with a source store's keys marked as such for an imported section): the hash
+    /// chain from its genesis or from its newest anchor, every retained checkpoint and every
+    /// anchor, each of the version and tenant the chain's form names at its seq.
+    pub(crate) fn verify_chain(
+        &self,
+        c: &SourceChain,
+        keys: &CheckpointKeys,
+    ) -> Result<SignedVerifyReport, AuditError> {
+        let tenant = c.tenant.as_str();
+        if c.anchors.is_empty() {
+            verify_with_checkpoints_in(
+                &c.chain,
+                self.entries_in(Some(tenant), 0),
+                &c.checkpoints,
+                keys,
+                Start::Genesis,
+            )
+        } else {
+            crate::chain_engine::verify_pruned_in(
+                &c.chain,
+                |after| self.entries_in(Some(tenant), after.unwrap_or(0)),
+                &c.checkpoints,
+                &c.anchors,
+                keys,
+            )
+        }
+    }
+
+    /// The newest retained entry of the chain `c`, `(seq, entry_hash)`, or `None` when it has
+    /// none past its floor.
+    pub(crate) fn chain_head(&self, c: &SourceChain) -> Result<Option<(u64, String)>, AuditError> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT seq, entry_hash FROM tenant_audit WHERE tenant = ?1 AND seq > ?2 \
+                 ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![
+                    c.tenant.as_str(),
+                    i64::try_from(c.floor).unwrap_or(i64::MAX)
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(s, h)| (u64::try_from(s).unwrap_or(0), h)))
     }
 
     /// The newest retained entry's `(seq, entry_hash)`, or `None` for a log with no retained

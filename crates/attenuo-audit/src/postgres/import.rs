@@ -28,27 +28,34 @@
 //!    the retained audit rows in seq order, a batch at a time, the head moved after each batch
 //!    and the deferred head checks run at once, so their queue stays small; the other
 //!    checkpoints; the anchors; the lease-store tables; the DPoP liveness marker; the export
-//!    cursors. Rows are copied as stored: nothing is hashed or signed again, times and JSON
-//!    stay text, BLOBs become `bytea`. The audit rows go through the chain trigger, which
-//!    checks each link and hash again; the rows' epoch is 0 (no leader yet).
+//!    cursors. Then, for a store tenancy was turned on for, each chain other than the default
+//!    with its export cursors and names, and the tenancy markers (`import/chains.rs`, which
+//!    also verifies each chain under its own keys before anything is written). Rows are
+//!    copied as stored: nothing is hashed or signed again, times and JSON stay text, BLOBs
+//!    become `bytea`. The audit rows go through the chain trigger, which checks each link and
+//!    hash again; the rows' epoch is 0 (no leader yet).
 //! 5. The check, in the same transaction: a digest of every copied table read back from
 //!    Postgres equals the source's; the signed verify of the Postgres copy (read back) with
-//!    the same keys gives the same head, entries, checkpoints, anchors and newest signed seq;
+//!    the same keys gives the same head, entries, checkpoints, anchors and newest signed seq,
+//!    and so does each other chain's under its own keys, and the tenancy state judged from
+//!    the copy is the source's;
 //!    every trigger is enabled; the source was not written to meanwhile. Only then the marker
 //!    becomes `done` (with who, when, the source's head and a digest of the table digests)
 //!    and the transaction commits. A dry run rolls back here.
 //!
-//! **The one trigger turned off.** An anchor names a boundary whose rows a prune deleted, and
+//! **The triggers turned off.** An anchor names a boundary whose rows a prune deleted, and
 //! its prune record, which a later prune may have deleted too; the insert trigger of
 //! `audit_anchors` accepts only the anchor a prune writes in its own transaction over rows
 //! that are there. So the copy turns that trigger off (`ALTER TABLE ... DISABLE TRIGGER`)
-//! for the anchors' insert only, and on again right after, in [`with_anchor_trigger_off`],
-//! the one place that does it. `ALTER TABLE` is transactional in Postgres: if anything fails
+//! for the anchors' insert only, and on again right after, in [`with_trigger_off`], the one
+//! place that does it; the same for the anchors of each tenant's own chain
+//! (`tenant_audit_anchors_insert`, one chain's insert at a time). `ALTER TABLE` is transactional in Postgres: if anything fails
 //! before the commit, the rollback undoes the `DISABLE` too, and the commit is reached only
 //! after every trigger was checked enabled again. The anchors were verified on the source
 //! (signatures, the chain of `previous_through_seq`, the newest one's checkpoint and prune
-//! record) and are verified again on the copy before the commit. No other trigger is touched,
-//! and `session_replication_role` is never set.
+//! record) and are verified again on the copy before the commit. No other trigger is touched
+//! (the anchors of a tenant's imported section go through their guard), and
+//! `session_replication_role` is never set.
 //!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
 //! operators sign in again. `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
@@ -72,6 +79,10 @@ use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, GENESIS_HASH};
 use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::Source;
+
+mod chains;
+
+pub use chains::{ChainKeys, ChainReport};
 
 /// The `audit_meta` key of the import's marker.
 pub const IMPORT_MARKER_KEY: &str = "import_from_sqlite";
@@ -487,10 +498,149 @@ const POSTGRES_ONLY: &[&str] = &[
     "tenant_audit_heads",
 ];
 
+/// `chain_meta` as SQLite holds it: the form of each chain other than the default. Postgres
+/// has no `genesis_hash` column (its `tenant_genesis` computes it); the source's is checked
+/// against the form and not copied.
+pub(crate) const CHAIN_META: TableSpec = TableSpec {
+    name: "chain_meta",
+    columns: &[
+        ("tenant", Text),
+        ("genesis_version", Int),
+        ("v2_from_seq", Int),
+        ("genesis_hash", Text),
+        ("base_seq", Int),
+    ],
+    sqlite_order: "tenant",
+    pg_order: "tenant COLLATE \"C\"",
+    overriding: false,
+};
+
+/// The rows of the chains other than the default: the tenant, then the columns of [`AUDIT`].
+pub(crate) const TENANT_AUDIT: TableSpec = TableSpec {
+    name: "tenant_audit",
+    columns: &[
+        ("tenant", Text),
+        ("seq", Int),
+        ("prev_hash", Text),
+        ("entry_hash", Text),
+        ("at", Text),
+        ("decision", Text),
+        ("reason", Text),
+        ("originating_subject", Text),
+        ("agents", Text),
+        ("chain_depth", Int),
+        ("chain_digest", Text),
+        ("leases", Text),
+        ("server", Text),
+        ("tool", Text),
+        ("arguments_digest", Text),
+        ("session_id", OptText),
+        ("policy_ids", Text),
+        ("record_json", Text),
+        ("kind", Text),
+        ("chain_id", OptText),
+    ],
+    sqlite_order: "tenant, seq",
+    pg_order: "tenant COLLATE \"C\", seq",
+    overriding: false,
+};
+
+/// The checkpoints of the chains other than the default.
+pub(crate) const TENANT_CHECKPOINTS: TableSpec = TableSpec {
+    name: "tenant_checkpoints",
+    columns: &[
+        ("tenant", Text),
+        ("seq", Int),
+        ("head_hash", Text),
+        ("at", Text),
+        ("kid", Text),
+        ("signature", Text),
+    ],
+    sqlite_order: "tenant, seq",
+    pg_order: "tenant COLLATE \"C\", seq",
+    overriding: false,
+};
+
+/// The prune anchors of the chains other than the default.
+pub(crate) const TENANT_ANCHORS: TableSpec = TableSpec {
+    name: "tenant_audit_anchors",
+    columns: &[
+        ("tenant", Text),
+        ("through_seq", Int),
+        ("through_hash", Text),
+        ("prune_seq", Int),
+        ("prune_entry_hash", Text),
+        ("previous_through_seq", OptInt),
+        ("archive_sha256", OptText),
+        ("at", Text),
+        ("kid", Text),
+        ("signature", Text),
+        ("state", Text),
+        ("shipped_at", OptText),
+    ],
+    sqlite_order: "tenant, through_seq",
+    pg_order: "tenant COLLATE \"C\", through_seq",
+    overriding: false,
+};
+
+/// The export cursors of the chains other than the default: the tenant, then the columns of
+/// `audit_export_cursors`.
+pub(crate) const TENANT_EXPORT_CURSORS: TableSpec = TableSpec {
+    name: "tenant_export_cursors",
+    columns: &[
+        ("tenant", Text),
+        ("name", Text),
+        ("delivered_seq", Int),
+        ("delivered_hash", OptText),
+        ("last_sent_seq", Int),
+        ("inflight_through", OptInt),
+        ("pending_dropped", Int),
+        ("dropped_total", Int),
+        ("last_drop_from", OptInt),
+        ("last_drop_through", OptInt),
+        ("last_drop_at", OptText),
+        ("max_lag_records", OptInt),
+        ("active", Bool),
+        ("delivered_at", OptText),
+        ("created_at", Text),
+        ("blind_key", Blob),
+    ],
+    sqlite_order: "tenant, name",
+    pg_order: "tenant COLLATE \"C\", name COLLATE \"C\"",
+    overriding: false,
+};
+
+/// The names tenants were served under. `changed_at` is text on SQLite and `timestamptz` on
+/// Postgres: it is copied as the instant it names, and digested in one form on both sides
+/// (`changed_at_form`).
+pub(crate) const TENANT_NAMES: TableSpec = TableSpec {
+    name: "tenant_names",
+    columns: &[
+        ("tenant", Text),
+        ("state", Text),
+        ("changed_at", Text),
+        ("record_id", OptText),
+    ],
+    sqlite_order: "tenant",
+    pg_order: "tenant COLLATE \"C\"",
+    overriding: false,
+};
+
+/// The tables of the chains other than the default, in the order the source checks their
+/// columns.
+pub(crate) const TENANT_SPECS: &[&TableSpec] = &[
+    &CHAIN_META,
+    &TENANT_AUDIT,
+    &TENANT_CHECKPOINTS,
+    &TENANT_ANCHORS,
+    &TENANT_EXPORT_CURSORS,
+    &TENANT_NAMES,
+];
+
 /// The tables of the tenants' audit chains that both stores have (schema 14), the cursors of
-/// their export sinks (schema 17) and the names of tenants (schema 18). The import copies none
-/// of them: a source file that holds a row of one is refused (`tenant_chains`), and the
-/// target must hold none, as every other table.
+/// their export sinks (schema 17) and the names of tenants (schema 18). The target must hold
+/// none of their rows, as of every other table; the import copies what the source holds of
+/// them chain by chain (`import/chains.rs`).
 pub(crate) const CHAIN_TABLES: &[&str] = &[
     "chain_meta",
     "tenant_audit",
@@ -599,6 +749,11 @@ pub enum ImportStep {
     AnchorTriggerOff,
     /// Every lease-store table is in.
     LeaseTables,
+    /// A chain other than the default has its anchors in, with its anchor insert trigger
+    /// still off.
+    TenantAnchorTriggerOff,
+    /// Every chain other than the default is in, with the tenants' export cursors and names.
+    TenantChains,
     /// The check passed; the transaction commits next (or rolls back, in a dry run).
     Verified,
 }
@@ -611,6 +766,7 @@ type StepHook = Box<dyn FnMut(ImportStep, i32) -> Result<(), String> + Send>;
 pub struct ImportOptions {
     dry_run: bool,
     batch_rows: usize,
+    chain_keys: ChainKeys,
     #[cfg(any(test, feature = "testing"))]
     hook: Option<StepHook>,
     /// Tests: the fault the copy's `COMMIT` meets.
@@ -633,6 +789,7 @@ impl Default for ImportOptions {
         Self {
             dry_run: false,
             batch_rows: DEFAULT_BATCH_ROWS,
+            chain_keys: ChainKeys::new(),
             #[cfg(any(test, feature = "testing"))]
             hook: None,
             #[cfg(any(test, feature = "testing"))]
@@ -686,6 +843,13 @@ impl ImportOptions {
     /// Rows per insert statement (at least 1).
     pub fn batch_rows(mut self, rows: usize) -> Self {
         self.batch_rows = rows.max(1);
+        self
+    }
+
+    /// The keys each chain other than the default is verified under ([`ChainKeys`]). A
+    /// source with such a chain and no keys for it is refused (`keys_missing`).
+    pub fn chain_keys(mut self, keys: ChainKeys) -> Self {
+        self.chain_keys = keys;
         self
     }
 
@@ -783,6 +947,14 @@ pub struct ImportReport {
     pub leases: LeaseLapse,
     /// What the target holds that the source did not give.
     pub not_copied: Vec<&'static str>,
+    /// Each chain other than the default (the tenants' and the platform's), in the order of
+    /// their names, as copied and verified under its own keys.
+    pub chains: Vec<ChainReport>,
+    /// The tenancy state the store had and the copy has (`pending` or `enabled`), when it
+    /// has the tenancy marker.
+    pub tenancy: Option<String>,
+    /// The tenancy markers copied (`tenancy`, `tenant_import:<tenant>`).
+    pub markers: Vec<String>,
 }
 
 /// What [`import_sqlite`] leaves out, for the report.
@@ -804,7 +976,13 @@ fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str, &'static 
     let all = SQL.get_or_init(|| {
         TABLES
             .iter()
-            .chain([&AUDIT])
+            .chain([
+                &AUDIT,
+                &TENANT_AUDIT,
+                &TENANT_CHECKPOINTS,
+                &TENANT_ANCHORS,
+                &TENANT_EXPORT_CURSORS,
+            ])
             .map(|t| {
                 let cols: Vec<String> = t.columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
                 let arrays: Vec<String> = t
@@ -843,7 +1021,7 @@ fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str, &'static 
     let (_, insert, declare, fetch) = all
         .iter()
         .find(|(n, _, _, _)| *n == spec.name)
-        .expect("every table of TABLES and AUDIT has its SQL");
+        .expect("every table copied by its spec has its SQL");
     (insert.as_str(), declare.as_str(), fetch.as_str())
 }
 
@@ -1281,13 +1459,17 @@ pub fn import_sqlite(
             ),
         ));
     }
+    // Each chain other than the default, under its own keys, before anything is written.
+    let plans = chains::verify(&source, keys, &options.chain_keys)?;
     let head = source.head()?;
+    let now = OffsetDateTime::now_utc();
     prescan(
         &source,
         head.as_ref().map_or(source.floor, |h| h.0),
         report.last_signed_seq,
-        OffsetDateTime::now_utc(),
+        now,
     )?;
+    chains::prescan(&source, &plans, now)?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));
@@ -1302,7 +1484,7 @@ pub fn import_sqlite(
     if !options.dry_run {
         let mut tx = begin(&mut conn, &target.schema, budget)?;
         let marked = (|| -> Result<(), ImportError> {
-            check_target(&mut tx)?;
+            check_target(&mut tx, options.reader())?;
             let marker = serde_json::json!({
                 "state": "pending",
                 "source_head_seq": head.as_ref().map(|h| h.0),
@@ -1335,6 +1517,7 @@ pub fn import_sqlite(
         &head,
         &report,
         keys,
+        &plans,
         &mut conn,
         target,
         budget,
@@ -1495,7 +1678,7 @@ fn end_with(tx: &mut Tx<'_>, commit: bool, before: u64) -> Result<(), AuditError
 /// Step 2: refuse a target that is not current, not protected, not empty, or one this login
 /// cannot import into. A marker `pending` of an earlier import that did not finish is let
 /// through: the copy starts over.
-fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
+fn check_target(tx: &mut Tx<'_>, reader: u32) -> Result<(), ImportError> {
     tx.lock_keys([("migrate", Vec::new())])?;
     match super::migrations::current(tx)? {
         Some((v, _)) if v == super::POSTGRES_SCHEMA_VERSION => {}
@@ -1518,7 +1701,7 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
     }
     super::migrations::audit_ready(tx, super::migrations::POSTGRES_SCHEMA_VERSION)?;
     let meta = super::log::format_meta(tx)?;
-    super::log::format_verdict_ignoring_import(&meta, crate::READER_VERSION)?;
+    super::log::format_verdict_ignoring_import(&meta, reader)?;
     let owner = tx.query_one(OWNER_CHECK, &[])?;
     let (is_owner, user): (bool, String) = (get(&owner, 0)?, get(&owner, 1)?);
     if !is_owner {
@@ -1621,6 +1804,7 @@ fn copy(
     head: &Option<(u64, String)>,
     source_report: &SignedVerifyReport,
     keys: &CheckpointKeys,
+    plans: &[chains::Plan],
     conn: &mut PgConn,
     target: &PostgresConfig,
     budget: Duration,
@@ -1630,7 +1814,7 @@ fn copy(
     let started = Instant::now();
     let mut tx = begin(conn, &target.schema, budget)?;
     let out = (|| -> Result<ImportReport, ImportError> {
-        check_target(&mut tx)?;
+        check_target(&mut tx, options.reader())?;
         // A takeover waits for the copy: it updates these rows, locked here to the copy's end.
         // (It then refuses the `pending` or imported schema: the marker, the budget keys.)
         tx.execute("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE", &[])?;
@@ -1831,6 +2015,20 @@ fn copy(
         }
         options.step(ImportStep::LeaseTables, pid)?;
 
+        // The chains other than the default, their cursors and names, then the markers.
+        chains::copy(
+            source,
+            plans,
+            &mut tx,
+            rows,
+            &mut bytes,
+            budget,
+            pid,
+            options,
+            &mut digests,
+        )?;
+        let markers = chains::copy_markers(source, &mut tx)?;
+
         // Step 5: the check, read back from Postgres in the same transaction.
         let copy_report = check_copy(
             &mut tx,
@@ -1842,6 +2040,8 @@ fn copy(
             budget,
             reader,
         )?;
+        let chain_reports =
+            chains::check(&mut tx, source, plans, &digests, &markers, keys, budget)?;
         source.finish()?;
         let marker = serde_json::json!({
             "state": "done",
@@ -1878,6 +2078,9 @@ fn copy(
             copy_millis: 0,
             leases,
             not_copied: NOT_COPIED.to_vec(),
+            chains: chain_reports,
+            tenancy: source.tenancy.as_ref().map(|t| t.as_str().to_owned()),
+            markers,
         })
     })();
     let commit = out.is_ok() && !options.dry_run;
@@ -1973,32 +2176,50 @@ fn server_rolled_back(e: &AuditError) -> bool {
 }
 
 /// The one place that turns a trigger off (module docs): `audit_anchors_insert`, for `f`
-/// only, inside the copy's transaction. The trigger is turned on again right after `f`, and
-/// checked on; when `f` or that fails, the error ends the copy and its rollback undoes the
-/// `DISABLE` with everything else.
+/// only, inside the copy's transaction.
 fn with_anchor_trigger_off(
     tx: &mut Tx<'_>,
     budget: Duration,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
+    with_trigger_off(tx, budget, "audit_anchors", "audit_anchors_insert", f)
+}
+
+/// Turn the anchor insert trigger `trigger` of `table` off for `f` only, inside the copy's
+/// transaction: `audit_anchors_insert` ([`with_anchor_trigger_off`]) and, for the anchors of
+/// the chains other than the default, `tenant_audit_anchors_insert`. The trigger is turned on
+/// again right after `f`, and checked on; when `f` or that fails, the error ends the copy and
+/// its rollback undoes the `DISABLE` with everything else.
+fn with_trigger_off(
+    tx: &mut Tx<'_>,
+    budget: Duration,
+    table: &'static str,
+    trigger: &'static str,
+    f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
+) -> Result<(), ImportError> {
+    debug_assert!(matches!(
+        (table, trigger),
+        ("audit_anchors", "audit_anchors_insert")
+            | ("tenant_audit_anchors", "tenant_audit_anchors_insert")
+    ));
     tx.deadline = Deadline::after(budget);
-    tx.batch("ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_insert")?;
+    tx.batch(&format!("ALTER TABLE {table} DISABLE TRIGGER {trigger}"))?;
     f(tx)?;
     tx.deadline = Deadline::after(budget);
-    tx.batch("ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_insert")?;
+    tx.batch(&format!("ALTER TABLE {table} ENABLE TRIGGER {trigger}"))?;
     let on: bool = get(
         &tx.query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
-             WHERE t.tgrelid = to_regclass('audit_anchors') \
-             AND t.tgname = 'audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
-            &[],
+             WHERE t.tgrelid = to_regclass($1) \
+             AND t.tgname = $2 AND t.tgenabled IN ('O', 'A'))",
+            &[&table, &trigger],
         )?,
         0,
     )?;
     if !on {
-        return Err(AuditError::Storage(
-            "the anchor insert trigger is not on again after the anchors' insert".into(),
-        )
+        return Err(AuditError::Storage(format!(
+            "the anchor insert trigger {trigger} is not on again after the anchors' insert"
+        ))
         .into());
     }
     Ok(())
@@ -2182,6 +2403,17 @@ fn pg_entries<'a, 'c>(
     after: u64,
     budget: Duration,
 ) -> impl Iterator<Item = Result<AuditEntry, AuditError>> + use<'a, 'c> {
+    pg_entries_in(tx, None, after, budget)
+}
+
+/// The entries of a chain of the copy with `seq > after`: the default chain's (`tenant`
+/// `None`), or the chain of `tenant`.
+fn pg_entries_in<'a, 'c>(
+    tx: &'a std::cell::RefCell<&'a mut Tx<'c>>,
+    tenant: Option<&'a str>,
+    after: u64,
+    budget: Duration,
+) -> impl Iterator<Item = Result<AuditEntry, AuditError>> + use<'a, 'c> {
     let mut next = i64::try_from(after).unwrap_or(i64::MAX).saturating_add(1);
     let mut page: std::collections::VecDeque<Result<AuditEntry, AuditError>> =
         std::collections::VecDeque::new();
@@ -2196,13 +2428,22 @@ fn pg_entries<'a, 'c>(
         let read = (|| -> Result<Vec<Result<AuditEntry, AuditError>>, AuditError> {
             let mut tx = tx.borrow_mut();
             tx.deadline = Deadline::after(budget);
-            let rows = tx.query(
-                "SELECT seq, prev_hash, entry_hash, decision, reason, originating_subject, \
-                 agents, chain_depth, chain_digest, leases, server, tool, arguments_digest, \
-                 session_id, policy_ids, record_json, kind, chain_id FROM audit \
-                 WHERE seq >= $1 ORDER BY seq LIMIT $2",
-                &[&next, &FETCH_ROWS],
-            )?;
+            let rows = match tenant {
+                None => tx.query(
+                    "SELECT seq, prev_hash, entry_hash, decision, reason, originating_subject, \
+                     agents, chain_depth, chain_digest, leases, server, tool, arguments_digest, \
+                     session_id, policy_ids, record_json, kind, chain_id FROM audit \
+                     WHERE seq >= $1 ORDER BY seq LIMIT $2",
+                    &[&next, &FETCH_ROWS],
+                )?,
+                Some(t) => tx.query(
+                    "SELECT seq, prev_hash, entry_hash, decision, reason, originating_subject, \
+                     agents, chain_depth, chain_digest, leases, server, tool, arguments_digest, \
+                     session_id, policy_ids, record_json, kind, chain_id FROM tenant_audit \
+                     WHERE tenant = $3 AND seq >= $1 ORDER BY seq LIMIT $2",
+                    &[&next, &FETCH_ROWS, &t],
+                )?,
+            };
             if rows.len() < usize::try_from(FETCH_ROWS).unwrap_or(usize::MAX) {
                 done = true;
             }

@@ -446,7 +446,7 @@ fn checkpoint_of(row: &Row) -> Result<Checkpoint, AuditError> {
     })
 }
 
-fn anchor_of(row: &Row) -> Result<StoredAnchor, AuditError> {
+pub(super) fn anchor_of(row: &Row) -> Result<StoredAnchor, AuditError> {
     let state: String = get(row, 9)?;
     Ok(StoredAnchor {
         anchor: Anchor {

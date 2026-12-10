@@ -119,8 +119,8 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT EXISTS (SELECT 1 FROM {})",
-        "`attenuo store import`: the check that the file holds no row of any tenant's audit \
-         chain (schema 14), which this version does not import; it reads no row's data",
+        "`attenuo store import`: the check that a file with no tenancy marker holds no row \
+         of the tenants' export cursors or names, of any tenant; it reads no row's data",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",
@@ -190,6 +190,12 @@ const PG_NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT max(position) FROM approvals",
         "`attenuo store import`: the identity of `approvals.position` set past the largest \
          position copied; positions are numbered across every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/import/chains.rs",
+        "SELECT count(*) FROM tenant_audit_heads",
+        "`attenuo store import`: the check after the copy that the target holds one head per \
+         chain copied, every tenant's and the platform's, and no other; it reads no row's data",
     ),
     (
         "attenuo-audit/src/postgres/tls.rs",
