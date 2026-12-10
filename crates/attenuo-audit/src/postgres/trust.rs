@@ -112,36 +112,9 @@ impl Trust {
             .clear();
     }
 
-    /// Stop trusting `kid` when it is trusted under a ceiling; `true` when it was. A key
-    /// trusted for every row, or not at all, is left as it is. Every signature remembered as
-    /// checked is forgotten, so a row `kid` signed is checked again, and no longer verifies.
-    pub(super) fn drop_capped(&self, kid: &str) -> bool {
-        {
-            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-            if t.ceilings.remove(kid).is_none() {
-                return false;
-            }
-            t.keys.remove(kid);
-            t.stored.remove(kid);
-            if t.ceilings.is_empty() {
-                t.ceilings_of = None;
-            }
-            self.generation.fetch_add(1, Ordering::SeqCst);
-        }
-        self.seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        true
-    }
-
     /// Stop trusting `kid` in any way the trust holds it: for every row, under a ceiling, or
     /// as a source store's key; `true` when it held it. Every signature remembered as checked
-    /// is forgotten, as by [`Trust::drop_capped`].
+    /// is forgotten, so a row `kid` signed is checked again, and no longer verifies.
     pub(super) fn drop_key(&self, kid: &str) -> bool {
         {
             let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);

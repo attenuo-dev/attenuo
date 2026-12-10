@@ -1126,13 +1126,14 @@ fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for
     assert_eq!(signed_anchor(), None);
 }
 
-/// A key chain A used, dropped and still holds under its stored ceiling goes to chain Z only
-/// as Z's signer, which proves Z holds its private key: a public key merely listed by Z (in
-/// its trust, or as a source store's key) refuses Z, and A keeps the key. In both orders:
-/// with A first, as a start gives them in name order, Z listing the key is refused and Z
-/// signing with it takes it from A at once; with Z first, A takes the key from Z's list and
-/// leaves it to Z's signer. Once Z drops the key, A trusts it again at its next put-in-force,
-/// and a node that starts agrees.
+/// A key chain A used, dropped and still holds under its stored ceiling goes to chain Z as
+/// Z's signer, which proves Z holds its private key: a public key merely listed by Z (in its
+/// trust, or as a source store's key, with no row of Z signed by it) refuses Z, and A keeps
+/// the key. In both orders: with A first, as a start gives them in name order, Z listing the
+/// key is refused, and Z signing with it takes it from A once Z's trust is put in force (not
+/// when the signer is set); with Z first, A takes the key from Z's list (its trust, or its
+/// source store's keys) and leaves it to Z's signer. Once Z drops the key, A trusts it again
+/// at its next put-in-force, and a node that starts agrees.
 #[test]
 fn a_key_a_chain_used_goes_to_another_only_as_its_signer() {
     let Some(schema) = ready("a_key_a_chain_used_goes_to_another_only_as_its_signer") else {
@@ -1195,20 +1196,40 @@ fn a_key_a_chain_used_goes_to_another_only_as_its_signer() {
     let ((), text) = crate::logs::logged(|| a_given(&z_listed));
     assert_eq!(capped(&z_listed), Some(6));
     assert!(!holds(&z_listed, &zeta));
-    assert!(text.contains("listed a key another chain used"), "{text}");
+    assert!(text.contains("another chain took a key"), "{text}");
     assert_eq!(first.chain_trust(&acme), z_listed.chain_trust(&acme));
 
-    // As Z's signer, A first: A stops trusting the key as soon as Z signs with it.
+    // The same with the key listed as Z's source store's key: A takes it from that list too.
+    let z_source = handle();
+    z_source
+        .chain_set_signer(&zeta, Some(z_own.detached_signer()))
+        .unwrap();
+    give(&z_source, &zeta, &keys(&z_own));
+    z_source
+        .chain_apply_trust(
+            &zeta,
+            CheckpointTrust::of_keys(&keys(&z_own)).with_source_keys(&keys(&k)),
+        )
+        .unwrap();
+    assert!(holds(&z_source, &zeta));
+    a_given(&z_source);
+    assert_eq!(capped(&z_source), Some(6));
+    assert!(!holds(&z_source, &zeta));
+
+    // As Z's signer, A first: A keeps the key while only Z's signer is set, and stops
+    // trusting it once Z's trust is put in force.
     let signer_first = handle();
     a_given(&signer_first);
-    let ((), text) = crate::logs::logged(|| {
-        signer_first
-            .chain_set_signer(&zeta, Some(k.detached_signer()))
-            .unwrap();
-    });
+    signer_first
+        .chain_set_signer(&zeta, Some(k.detached_signer()))
+        .unwrap();
+    assert_eq!(capped(&signer_first), Some(6));
+    let ((), text) = crate::logs::logged(|| give(&signer_first, &zeta, &keys(&k)));
     assert!(!holds(&signer_first, &acme));
-    assert!(text.contains("now another chain's signer"), "{text}");
-    give(&signer_first, &zeta, &keys(&k));
+    assert!(
+        text.contains("another chain took a key") && text.contains("signs with it"),
+        "{text}"
+    );
     assert!(holds(&signer_first, &zeta));
     assert!(counted(&signer_first, &acme)
         .iter()
@@ -1303,17 +1324,39 @@ fn a_key_another_chain_holds_capped_or_the_stores_is_left_out() {
         log.chain_apply_trust(tenant, log.chain_trust(tenant))
             .unwrap();
     }
+    // B given its keys first: A, whose name sorts first, takes the key from B, logged, and the
+    // end state is the one above.
+    let other = signed(&schema, &store_key, 3);
+    other.chains_require_own_keys();
+    for (tenant, own) in [(&b, &b_new), (&a, &a_new)] {
+        other
+            .chain_set_signer(tenant, Some(own.detached_signer()))
+            .unwrap();
+    }
+    give(&other, &b, &keys(&b_new));
+    assert_eq!(other.chain_trust(&b).ceiling(&k.key_id()), Some(6));
+    let b_rows = counted(&other, &b);
+    assert!(b_rows.contains(&(6, k.key_id())), "{b_rows:?}");
+    let ((), text) = crate::logs::logged(|| give(&other, &a, &keys(&a_new)));
+    assert!(text.contains("another chain took a key"), "{text}");
+    for tenant in [&a, &b] {
+        assert_eq!(other.chain_trust(tenant), log.chain_trust(tenant));
+    }
+    // The rows of B the key signed, read (and their signatures remembered) before, no longer
+    // count.
+    assert!(!counted(&other, &b)
+        .iter()
+        .any(|(_, kid)| *kid == k.key_id()));
 }
 
-/// A store fault while a chain's signer is set fails as one while its trust is given: the
-/// chain is left trusting its signer's key alone (here the signer it had, since the new one is
-/// not taken), not the trust it had. The runtime role cannot cause such a fault by locking the
-/// tables the read takes: it holds no grant that takes a lock that stops a read.
+/// A store fault while a chain's signer is set leaves the chain with no signer and no key
+/// (fail closed): not the new signer, which was not checked, and not the old one, which the
+/// new keys may have dropped. The runtime role cannot cause such a fault by locking the tables
+/// the read takes: it holds no grant that takes a lock that stops a read. Once the store
+/// answers, the keys given again are in force.
 #[test]
-fn a_store_fault_while_a_chains_signer_is_set_leaves_it_its_signer_alone() {
-    let Some(schema) =
-        ready("a_store_fault_while_a_chains_signer_is_set_leaves_it_its_signer_alone")
-    else {
+fn a_store_fault_while_a_chains_signer_is_set_leaves_it_no_key() {
+    let Some(schema) = ready("a_store_fault_while_a_chains_signer_is_set_leaves_it_no_key") else {
         return;
     };
     let log = signed(&schema, &issuer(), 3);
@@ -1347,10 +1390,10 @@ fn a_store_fault_while_a_chains_signer_is_set_leaves_it_its_signer_alone() {
     sql(&schema, "ALTER TABLE chain_meta RENAME TO chain_meta_away").unwrap();
     log.chain_set_signer(&a, Some(k3.detached_signer()))
         .expect_err("the imported section cannot be read");
-    let kids: Vec<String> = log.chain_trust(&a).kids().map(str::to_owned).collect();
-    assert_eq!(kids, [k2.key_id()]);
-    assert_eq!(log.chain_signer_kid(&a), Some(k2.key_id()));
+    assert_eq!(log.chain_trust(&a).kids().count(), 0);
+    assert_eq!(log.chain_signer_kid(&a), None);
     sql(&schema, "ALTER TABLE chain_meta_away RENAME TO chain_meta").unwrap();
+    assert_eq!(counted(&log, &a), []);
     log.chain_set_signer(&a, Some(k3.detached_signer()))
         .unwrap();
     give(&log, &a, &keys_of(&[&k2, &k3]));
@@ -1567,6 +1610,179 @@ fn a_chain_pruned_past_a_retired_keys_rows_no_longer_trusts_it() {
     assert!(text.contains("signed no retained row"), "{text}");
     log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
     assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
+}
+
+/// Key `k`, which chain C used and holds under its stored ceiling, is given to chain L as its
+/// signer; L signs its rows with it, then moves on to its own key and keeps `k` listed as a
+/// retired key. L used the key (it signed a retained row of L), so L keeps it whichever chain is
+/// given its keys first, and C leaves it out, logged: on the running node, on a node given C
+/// first and on one given L first, the trusts and the rows that count are the same. Run with
+/// C's name sorting first, then with L's, so a start in name order gives each order.
+#[test]
+fn a_key_a_chain_lists_and_used_stays_with_it_in_either_order() {
+    let Some(schema) = ready("a_key_a_chain_lists_and_used_stays_with_it_in_either_order") else {
+        return;
+    };
+    let store_key = issuer();
+    for (capper, lister) in [(t("acme"), t("zeta")), (t("yarrow"), t("beta"))] {
+        a_used_lister_keeps_the_key(&schema, &store_key, &capper, &lister);
+    }
+}
+
+/// The run of [`a_key_a_chain_lists_and_used_stays_with_it_in_either_order`] for one pair.
+fn a_used_lister_keeps_the_key(
+    schema: &Schema,
+    store_key: &attenuo_token::Issuer,
+    capper: &TenantId,
+    lister: &TenantId,
+) {
+    let (k, c_new, l_new) = (issuer(), issuer(), issuer());
+    let handle = || {
+        let h = signed(schema, store_key, 3);
+        h.chains_require_own_keys();
+        h
+    };
+    let holds = |h: &PostgresAudit, tenant: &TenantId| {
+        h.chain_trust(tenant).kids().any(|kid| kid == k.key_id())
+    };
+    let log = handle();
+    chain_moved_on(&log, capper, &k, &c_new);
+    cluster(schema)
+        .record_chain_key_ceiling(
+            capper,
+            &k.key_id(),
+            &k.detached_signer().public_key(),
+            6,
+            &c_new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, capper, &keys(&c_new));
+    assert_eq!(log.chain_trust(capper).ceiling(&k.key_id()), Some(6));
+    // L signs with the key: once L's trust is in force, C no longer trusts it.
+    log.chain_set_signer(lister, Some(k.detached_signer()))
+        .unwrap();
+    give(&log, lister, &keys(&k));
+    assert!(!holds(&log, capper));
+    for i in 0..3 {
+        log.chain_append(lister, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(lister).unwrap();
+    // L moves on to its own key and keeps `k` listed.
+    log.chain_set_signer(lister, Some(l_new.detached_signer()))
+        .unwrap();
+    give(&log, lister, &keys_of(&[&l_new, &k]));
+    // C's next put-in-force leaves the key to L, logged; the row of L it signed still counts.
+    let ((), text) = crate::logs::logged(|| give(&log, capper, &keys(&c_new)));
+    assert!(!holds(&log, capper));
+    assert!(
+        text.contains("is listed by another chain that signed a retained row"),
+        "{text}"
+    );
+    assert!(holds(&log, lister));
+    assert_eq!(counted(&log, lister), [(3, k.key_id())]);
+    // Two nodes that start, one given C then L, the other L then C.
+    let given = |order: [&TenantId; 2]| {
+        let h = handle();
+        for tenant in order {
+            let (own, file) = if tenant == capper {
+                (&c_new, keys(&c_new))
+            } else {
+                (&l_new, keys_of(&[&l_new, &k]))
+            };
+            h.chain_set_signer(tenant, Some(own.detached_signer()))
+                .unwrap();
+            give(&h, tenant, &file);
+        }
+        h
+    };
+    for h in [given([capper, lister]), given([lister, capper])] {
+        for tenant in [capper, lister] {
+            assert_eq!(h.chain_trust(tenant), log.chain_trust(tenant), "{tenant}");
+            assert_eq!(counted(&h, tenant), counted(&log, tenant), "{tenant}");
+        }
+    }
+}
+
+/// A chain given as its signer a key another chain holds under a ceiling takes it only once its
+/// trust is put in force: while only its signer is set, and when its trust is then refused
+/// (here for the store's key), the other chain keeps the key and its rows still count. The
+/// server then leaves the refused chain with no key, and the other chain keeps the key at its
+/// next put-in-force.
+#[test]
+fn a_chain_whose_trust_is_refused_takes_no_key_as_its_signer() {
+    let Some(schema) = ready("a_chain_whose_trust_is_refused_takes_no_key_as_its_signer") else {
+        return;
+    };
+    let store_key = issuer();
+    let log = signed(&schema, &store_key, 3);
+    log.chains_require_own_keys();
+    let (acme, zeta) = (t("acme"), t("zeta"));
+    let (k, a_new) = (issuer(), issuer());
+    chain_moved_on(&log, &acme, &k, &a_new);
+    cluster(&schema)
+        .record_chain_key_ceiling(
+            &acme,
+            &k.key_id(),
+            &k.detached_signer().public_key(),
+            6,
+            &a_new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &acme, &keys(&a_new));
+    let rows = [(3, k.key_id()), (6, k.key_id())];
+    assert_eq!(counted(&log, &acme), rows);
+    log.chain_set_signer(&zeta, Some(k.detached_signer()))
+        .unwrap();
+    assert_eq!(log.chain_trust(&acme).ceiling(&k.key_id()), Some(6));
+    let refused =
+        log.chain_apply_trust(&zeta, CheckpointTrust::of_keys(&keys_of(&[&k, &store_key])));
+    assert!(
+        matches!(refused, Err(AuditError::KeyOfAnotherChain(_))),
+        "{refused:?}"
+    );
+    assert_eq!(log.chain_trust(&acme).ceiling(&k.key_id()), Some(6));
+    assert_eq!(counted(&log, &acme), rows);
+    // As the server leaves a tenant still refused: no key.
+    log.chain_set_signer(&zeta, None).unwrap();
+    log.chain_apply_trust(&zeta, CheckpointTrust::default())
+        .unwrap();
+    give(&log, &acme, &keys(&a_new));
+    assert_eq!(log.chain_trust(&acme).ceiling(&k.key_id()), Some(6));
+    assert_eq!(counted(&log, &acme), rows);
+}
+
+/// A store fault while the trust of a chain never given keys is put in force leaves it a trust
+/// of its own, empty (fail closed): the store's key, which signed its rows while it had no key
+/// of its own, no longer counts for them.
+#[test]
+fn a_store_fault_for_a_chain_never_given_keys_leaves_it_trusting_nothing() {
+    let Some(schema) =
+        ready("a_store_fault_for_a_chain_never_given_keys_leaves_it_trusting_nothing")
+    else {
+        return;
+    };
+    let store_key = issuer();
+    let log = signed(&schema, &store_key, 3);
+    let n = t("chain-n");
+    for i in 0..3 {
+        log.chain_append(&n, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&n).unwrap();
+    assert_eq!(counted(&log, &n), [(3, store_key.key_id())]);
+    sql(
+        &schema,
+        "ALTER TABLE audit_key_ceilings RENAME TO audit_key_ceilings_away",
+    )
+    .unwrap();
+    log.chain_apply_trust(&n, CheckpointTrust::of_keys(&keys(&issuer())))
+        .expect_err("the ceilings cannot be read");
+    assert_eq!(log.chain_trust(&n).kids().count(), 0);
+    assert_eq!(counted(&log, &n), []);
+    sql(
+        &schema,
+        "ALTER TABLE audit_key_ceilings_away RENAME TO audit_key_ceilings",
+    )
+    .unwrap();
 }
 
 /// The log capture of these tests sees an event whose site another thread, with no subscriber
