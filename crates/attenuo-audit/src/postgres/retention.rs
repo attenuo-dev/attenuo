@@ -158,6 +158,11 @@ fn live_run_seq(tx: &mut Tx<'_>) -> Result<Option<u64>, AuditError> {
 
 /// The chain engine's view of a prune's transaction on Postgres.
 impl PruneTx for PgChainTx<'_, '_> {
+    /// The default chain has no imported section.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        Ok(())
+    }
+
     /// Only an anchor whose signature verifies: a row there that does not is an error.
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;

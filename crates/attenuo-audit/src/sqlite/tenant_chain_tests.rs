@@ -146,7 +146,7 @@ fn a_chain_relabelled_to_another_tenant_fails_at_seq_1() {
         &log,
         &format!(
             "DROP TRIGGER tenant_audit_no_update; \
-             INSERT INTO chain_meta VALUES ('chain-b', 2, 1, '{}'); \
+             INSERT INTO chain_meta VALUES ('chain-b', 2, 1, '{}', 0); \
              UPDATE tenant_audit SET tenant = 'chain-b' WHERE tenant = 'chain-a';",
             genesis_v2("chain-b")
         ),
@@ -261,19 +261,33 @@ fn the_guards_refuse_each_change_they_are_for() {
     refused(
         &log,
         &format!(
-            "INSERT INTO chain_meta VALUES ('default', 2, 1, '{}')",
+            "INSERT INTO chain_meta VALUES ('default', 2, 1, '{}', 0)",
             "0".repeat(64)
         ),
         "CHECK",
     );
-    refused(
-        &log,
-        &format!(
-            "INSERT INTO chain_meta VALUES ('chain-x', 1, 1, '{}')",
-            "0".repeat(64)
-        ),
-        "CHECK",
-    );
+    // A version 1 chain whose imported section ends at or past its first version 2 seq,
+    // a version 2 chain with an imported section, a version 1 chain whose genesis is not the
+    // default chain's, a base below 0, a version not 1 or 2.
+    for (version, v2_from, base, genesis) in [
+        (1, 1, 1, "0".repeat(64)),
+        (1, 3, 5, "0".repeat(64)),
+        (2, 4, 3, "0".repeat(64)),
+        (2, 1, 1, "0".repeat(64)),
+        (1, 4, 3, "1".repeat(64)),
+        (1, 4, -1, "0".repeat(64)),
+        (3, 1, 0, "0".repeat(64)),
+        (1, 0, 0, "0".repeat(64)),
+    ] {
+        refused(
+            &log,
+            &format!(
+                "INSERT INTO chain_meta VALUES ('chain-x', {version}, {v2_from}, '{genesis}', \
+                 {base})"
+            ),
+            "CHECK",
+        );
+    }
     // tenant_audit: a chain with no chain_meta row, a seq that is not next, a row past the
     // head that links to the head (seq 4), no update, no delete.
     refused(
@@ -281,13 +295,20 @@ fn the_guards_refuse_each_change_they_are_for() {
         &copy_row("chain-a", 1, "chain-z", 1, "prev_hash"),
         "needs its chain_meta row",
     );
-    // These copies repeat an entry hash of the chain, which migration 18's guard refuses
-    // first; with it dropped for the check, the guards of migration 14 refuse them too.
-    for (seq, prev) in [(4, &a2), (3, &a1)] {
+    // A copy at the next seq that links to the head repeats an entry hash of the chain,
+    // which migration 18's guard refuses. The copies below, at a seq that is not next or
+    // linking to another row, are refused by the chain guard of migration 19 before it; with
+    // migration 18's guards dropped for the check, they are refused all the same.
+    refused(
+        &log,
+        &copy_row("chain-a", 2, "chain-a", 3, &format!("'{a2}'")),
+        "repeats an entry hash",
+    );
+    for (seq, prev, text) in [(4, &a2, "not the next seq"), (3, &a1, "does not link")] {
         refused(
             &log,
             &copy_row("chain-a", 2, "chain-a", seq, &format!("'{prev}'")),
-            "repeats an entry hash",
+            text,
         );
     }
     // Migration 18's guards of the chain tables are dropped for the check and made again

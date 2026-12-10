@@ -109,6 +109,11 @@ impl CheckpointTx for MemoryChain {
 }
 
 impl PruneTx for MemoryChain {
+    /// The memory store keeps no imported chain.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        Ok(())
+    }
+
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         Ok(self.anchors.get(&through).cloned())
     }

@@ -85,17 +85,26 @@ fn live_run_seq(tx: &mut Tx<'_>, tenant: &str) -> Result<Option<u64>, AuditError
 
 /// The chain engine's view of a prune's transaction on one tenant's chain.
 impl PruneTx for PgTenantTx<'_, '_> {
+    /// Under the chain's own trust, the one this transaction was made with.
+    fn refuse_imported_unverified(&mut self) -> Result<(), AuditError> {
+        self.flush()?;
+        let stored = self.stored()?;
+        trust::refuse_imported_unverified(self.tx, self.trust, &stored, "a prune")
+    }
+
     /// Only an anchor that verifies as one of this chain: a row there that does not is an
     /// error.
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        trust::tenant_anchor_at(self.tx, self.trust, self.chain, through)
+        let stored = self.stored()?;
+        trust::tenant_anchor_at(self.tx, self.trust, &stored, through)
     }
 
     /// The prune in progress, verified (`trust::tenant_prune_blocker`).
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        trust::tenant_prune_blocker(self.tx, self.trust, self.chain)
+        let stored = self.stored()?;
+        trust::tenant_prune_blocker(self.tx, self.trust, &stored)
     }
 
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
@@ -156,13 +165,24 @@ impl PruneTx for PgTenantTx<'_, '_> {
     }
 
     /// An anchor that is not a version 2 anchor of this chain's tenant is refused before
-    /// anything is written.
+    /// anything is written, and so is one whose boundary is below `v2_from_seq` of an
+    /// imported chain: the store prunes from the tenant's first record of its own on.
     fn insert_anchor(&mut self, a: &Anchor, state: AnchorState) -> Result<(), AuditError> {
-        if let Some(problem) = crate::checkpoint::version_problem(self.chain, a.tenant.as_deref()) {
+        let stored = self.stored()?;
+        let problem =
+            crate::checkpoint::version_problem(&stored, a.through_seq, a.tenant.as_deref())
+                .or_else(|| {
+                    crate::checkpoint::version_problem(
+                        self.chain,
+                        a.through_seq,
+                        a.tenant.as_deref(),
+                    )
+                });
+        if let Some(problem) = problem {
             return Err(AuditError::ChainNotServed(problem));
         }
         self.flush()?;
-        trust::tenant_insert_anchor(self.tx, self.chain, a, state)
+        trust::tenant_insert_anchor(self.tx, &stored, a, state)
     }
 }
 
@@ -181,9 +201,12 @@ impl PgTenantRetention<'_> {
         // The chain's own trust (plan PR 7).
         let keys = &*inner.trust_of(&self.tenant);
         let walk = inner.walk;
-        let chain = &self.chain;
         let t = self.tenant.as_str();
         inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
+            // In its stored form: an imported section is no boundary.
+            let stored = super::tenant_chain::stored_in(tx, &self.tenant)?;
+            let chain = &stored;
+            let signed_from = crate::chains::signed_floor(stored.meta()).saturating_add(1);
             let in_progress = trust::tenant_prune_blocker(tx, keys, chain)?.is_some();
             let anchor = trust::tenant_signed_anchor(tx, keys, chain)?;
             let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
@@ -270,7 +293,8 @@ impl PgTenantRetention<'_> {
             let mut found: Option<(Checkpoint, String)> = None;
             let mut passed_over: Option<&'static str> = None;
             if upper > floor {
-                for cp in trust::tenant_signed_down(tx, keys, chain, floor + 1, upper, PLAN_SCAN)? {
+                let lowest = (floor + 1).max(signed_from);
+                for cp in trust::tenant_signed_down(tx, keys, chain, lowest, upper, PLAN_SCAN)? {
                     let Some((hash, at)) = entry_link(tx, t, cp.seq)? else {
                         passed_over.get_or_insert(PruneGuard::NotAtCheckpoint.code());
                         continue;
@@ -371,6 +395,8 @@ impl PgTenantRetention<'_> {
             let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, false)
                 .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
             ctx.walk = inner.walk;
+            let stored = ctx.stored()?;
+            crate::chains::refuse_imported_boundary(&stored, through)?;
             inner.check_handed_off_chain(&mut ctx)?;
             chain_engine::prune_prepare(
                 &mut ctx,
@@ -571,13 +597,14 @@ impl AuditRetention for PgTenantRetention<'_> {
         through: u64,
         keys: &CheckpointKeys,
     ) -> Result<SignedVerifyReport, AuditError> {
-        let (head, top, checkpoints, anchors) = self.audit.tenant_verify_snapshot(&self.tenant)?;
+        let (head, top, checkpoints, anchors, chain) =
+            self.audit.tenant_verify_snapshot(&self.tenant)?;
         let newest_prune = anchors.last().map_or(0, |a| a.anchor.prune_seq);
         let upper = through.max(newest_prune).min(head);
         let checkpoints: Vec<Checkpoint> =
             checkpoints.into_iter().filter(|c| c.seq <= upper).collect();
         self.audit.tenant_verify_from(
-            &self.chain,
+            &chain,
             &self.tenant,
             (upper, top.min(upper)),
             &checkpoints,
@@ -605,6 +632,18 @@ impl AuditRetention for PgTenantRetention<'_> {
                 "cannot export seq {from}..={through} of a chain whose head is {head}"
             )));
         }
+        // An imported section whose signatures this handle cannot check fails an export that
+        // reaches into it: the checkpoint read below keeps to the keys it trusts, and would
+        // leave them out. A range wholly in the tenant's own section holds nothing of it.
+        let inner = &self.audit.inner;
+        let chain_trust = inner.trust_of(&self.tenant);
+        inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
+            let stored = super::tenant_chain::stored_in(tx, &self.tenant)?;
+            if from >= stored.meta().v2_from_seq() {
+                return Ok(());
+            }
+            trust::refuse_imported_unverified(tx, &chain_trust, &stored, "an export")
+        })?;
         let anchor = self.newest_anchor()?.map(|a| a.anchor);
         let floor = anchor.as_ref().map(|a| a.through_seq);
         if floor.is_some_and(|f| from <= f) {

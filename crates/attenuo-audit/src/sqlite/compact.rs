@@ -846,7 +846,8 @@ fn walk_tenant_chain(
     conn: &Connection,
     tenant: &attenuo_core::TenantId,
 ) -> Result<VerifyReport, CompactError> {
-    let chain = crate::chain::ChainRef::of(tenant);
+    // In its stored form: an imported chain's imported section names no tenant.
+    let chain = super::tenant_chain::stored_chain(conn, tenant)?;
     let newest = super::tenant_retention::tenant_newest_anchor(conn, tenant)?;
     let from = newest.as_ref().map_or(i64::MIN, |a| {
         i64::try_from(a.anchor.through_seq)

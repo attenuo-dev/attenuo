@@ -53,6 +53,7 @@ pub(crate) fn sql(schema: &Schema, sql: &str) -> Result<(), AuditError> {
     schema.admin.with_write_tx(|_, tx| tx.batch(sql))
 }
 
+#[track_caller]
 pub(crate) fn refused_with(r: Result<(), AuditError>, code: &str, text: &str) {
     let err = r.expect_err("refused");
     assert_eq!(sqlstate(&err).as_deref(), Some(code), "{err}");

@@ -351,8 +351,8 @@ where
 }
 
 /// [`verify_entries`] for the entries of `chain`: the first must link to the chain's genesis
-/// hash, and every record must name the chain's tenant ([`ChainRef::check_record`]); a record
-/// that does not is a break at its seq.
+/// hash, and every record must name the tenant the chain has at its seq
+/// ([`ChainRef::check_record_at`]); a record that does not is a break at its seq.
 ///
 /// # Errors
 ///
@@ -368,7 +368,8 @@ where
 /// that `prev_hash` (seq 1 and the genesis hash for a whole log, `B + 1` and the hash at `B`
 /// for a log pruned through `B`); without it (an export of a window of the log) the first
 /// entry sets the expected seq and `prev_hash`, and only its own hash and everything after it
-/// is checked. Every record must name `chain`'s tenant ([`ChainRef::check_record`]). `on_ok`
+/// is checked. Every record must name the tenant `chain` has at its seq
+/// ([`ChainRef::check_record_at`]). `on_ok`
 /// sees each entry that passes, in order.
 pub(crate) fn walk_entries<I>(
     chain: &ChainRef,
@@ -408,7 +409,7 @@ where
         let good = next_seq.is_some()
             && entry.seq == expected_seq
             && entry.prev_hash == expected_prev
-            && chain.check_record(&entry.record).is_ok()
+            && chain.check_record_at(entry.seq, &entry.record).is_ok()
             && entry.hash_matches();
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {

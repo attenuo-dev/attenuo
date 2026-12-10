@@ -366,7 +366,7 @@ fn migration_18_adds_the_tenant_names_and_rewrites_no_table() {
         )),
         0
     );
-    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    let done = PostgresLeaseStore::migrate_to_for_tests(&config, 18).unwrap();
     assert_eq!((done.version, done.migrated_from), (18, Some(17)));
     assert_eq!(filenodes(), before, "migration 18 rewrote a table");
     assert_eq!(meta(), meta_before);
@@ -416,7 +416,8 @@ fn migration_18_adds_the_tenant_names_and_rewrites_no_table() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("never changed"), "{err}");
-    // The store opens at version 18 with its expected triggers.
+    // Migrated on to the build's version, the store opens with its expected triggers.
+    PostgresLeaseStore::migrate(&config).unwrap();
     let store = PostgresLeaseStore::open(
         &config,
         &attenuo_audit::postgres::lead_for_tests(&config).unwrap(),
