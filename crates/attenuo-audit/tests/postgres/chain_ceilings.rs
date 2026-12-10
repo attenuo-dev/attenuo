@@ -9,7 +9,7 @@ use attenuo_audit::{
 };
 use attenuo_core::TenantId;
 
-use crate::audit::{issuer, keys, keys_of, refused_with, signed, sql};
+use crate::audit::{issuer, keys, keys_of, limits, prune_record, refused_with, signed, sql};
 use crate::common::record;
 use crate::tenant_chain::{ready, sqlite_source, t, PLAIN};
 use crate::{base, Schema};
@@ -1029,4 +1029,69 @@ fn another_chains_rows_never_fill_a_chains_read_of_its_ceilings() {
             .ceiling(&default_old.key_id()),
         Some(0)
     );
+}
+
+/// A ceiling below every row a key signed gives it nothing to vouch for: the key is left out.
+/// A key under a ceiling vouches for the chain's anchor by its prune record: `old` signed the
+/// checkpoints at 3, 6 and 7 and the anchor of a prune through 3, whose prune record is at 7. With
+/// its ceiling at 7 the anchor counts; at 6 it does not, though its boundary is below 6.
+#[test]
+fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing() {
+    let Some(schema) = ready(
+        "a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_below_its_rows_for_nothing",
+    ) else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (old, new, second) = (issuer(), issuer(), issuer());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&old));
+    for i in 0..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    let ra = log.chain_retention(&a).unwrap();
+    ra.prune_through_expecting(3, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !ra.prune_step(100).unwrap().done {}
+    let anchor = ra.newest_anchor().unwrap().expect("the anchor");
+    assert_eq!((anchor.anchor.through_seq, anchor.anchor.prune_seq), (3, 7));
+    assert_eq!(anchor.anchor.kid, old.key_id());
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    let store = cluster(&schema);
+    let pk = old.detached_signer().public_key();
+    // Below every row `old` signed (checkpoints at 3, 6 and 7 are kept, with the anchor).
+    store
+        .record_chain_key_ceiling(&a, &old.key_id(), &pk, 2, &second.detached_signer())
+        .unwrap();
+    give(&log, &a, &keys(&second));
+    assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
+    // At 7: the checkpoint at 6 and the anchor count.
+    store
+        .record_chain_key_ceiling(&a, &old.key_id(), &pk, 7, &new.detached_signer())
+        .unwrap();
+    give(&log, &a, &keys(&new));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(7));
+    let chain =
+        attenuo_audit::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let signed_anchor = || {
+        log.rollback_view_in(&chain, None)
+            .unwrap()
+            .anchor
+            .map(|(s, _)| s)
+    };
+    assert_eq!(signed_anchor(), Some(3));
+    // At 6 (a third key's row, the lowest): the checkpoint at 6 counts, the anchor does not.
+    let third = issuer();
+    store
+        .record_chain_key_ceiling(&a, &old.key_id(), &pk, 6, &third.detached_signer())
+        .unwrap();
+    give(&log, &a, &keys_of(&[&new, &third]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(6));
+    assert!(counted(&log, &a).contains(&(6, old.key_id())));
+    assert_eq!(signed_anchor(), None);
 }
