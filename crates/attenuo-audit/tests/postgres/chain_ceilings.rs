@@ -832,6 +832,22 @@ fn a_ceiling_naming_another_chains_key_never_takes_that_key() {
         ),
     )
     .unwrap();
+    // The same for an anchor row of A in Z's name, added past the table's guard.
+    sql(
+        &schema,
+        &format!(
+            "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER USER; \
+             INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) SELECT 'acme', 1, entry_hash, 2, entry_hash, NULL, NULL, \
+             (SELECT at FROM tenant_checkpoints WHERE tenant = 'acme' AND seq = 3), '{}', \
+             'not-a-signature', 'deleting', NULL FROM tenant_audit \
+             WHERE tenant = 'acme' AND seq = 1; \
+             ALTER TABLE tenant_audit_anchors ENABLE TRIGGER USER;",
+            z_key.key_id()
+        ),
+    )
+    .unwrap();
     // B already holds its key when A is given its keys: A leaves it out.
     log.chain_set_signer(&early, Some(e_key.detached_signer()))
         .unwrap();
