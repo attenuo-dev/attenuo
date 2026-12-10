@@ -128,8 +128,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
 /// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
 /// (`tenancy/workers.rs`), its rollback check (`rollback.rs`) and the store's refusal to prune
-/// it (`chains.rs`). `platform` is also an ordinary word in code (a field, a variable, a
-/// module), so what counts is the constructor named as a path segment
+/// it (`chains.rs`), and the store import that moves the platform chain to Postgres
+/// (`sqlite/import_source.rs`). `platform` is also an ordinary word in code (a field, a
+/// variable, a module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
 #[test]
@@ -138,6 +139,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-core/src/tenant.rs",
         "attenuo-audit/src/chains.rs",
         "attenuo-audit/src/enable.rs",
+        "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
