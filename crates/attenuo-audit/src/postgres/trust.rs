@@ -153,8 +153,13 @@ impl Trust {
                         }
                         // A ceiling stored in the database, signed by a key the file lists:
                         // trusted up to it, and never higher than this handle had it.
+                        // A tenant's or the platform's chain (`ceilings_of` set) takes the
+                        // ceiling the stored rows give now, as a node that starts reads it:
+                        // the rows only ever add a lower one, and a row whose signer the keys
+                        // dropped no longer counts, on a running node as after a restart.
                         Some(&ceiling) if plan.stored.contains(&kid) => {
                             let ceiling = match (t.keys.get(&kid), t.ceilings.get(&kid)) {
+                                _ if plan.ceilings_of.is_some() => ceiling,
                                 (Some(k), Some(&c)) if *k == key => c.min(ceiling),
                                 _ => ceiling,
                             };
@@ -227,6 +232,15 @@ impl Trust {
             .vouches_in_tenant_chain(kid, tenant, seq)
     }
 
+    /// Whether `kid` is trusted under a ceiling.
+    fn capped(&self, kid: &str) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ceilings
+            .contains_key(kid)
+    }
+
     /// Whether a row `kid` signed at `seq` is above that key's ceiling.
     fn above_ceiling(&self, kid: &str, seq: u64) -> bool {
         self.keys
@@ -264,9 +278,10 @@ impl Trust {
     /// Whether `cp`, the checkpoint row of the tenant chain `chain` at the seq of the rollback
     /// check's reference, verifies under the rule the check applies to the reference itself
     /// ([`crate::CheckpointKeys::verify_in`]): a version 2 checkpoint of that chain signed by a
-    /// key this handle trusts, whatever its ceiling. A ceiling is a seq of the default chain,
-    /// so [`Trust::tenant_checkpoint`] refuses such a key outright; judging the row so while
-    /// the reference signed by the same key passes would call a healthy chain rolled back.
+    /// key this handle trusts, whatever its ceiling. [`Trust::tenant_checkpoint`] refuses a key
+    /// under a ceiling of another chain, and one above a ceiling of this chain; judging the row
+    /// so while the reference signed by the same key passes would call a healthy chain rolled
+    /// back.
     fn tenant_checkpoint_as_reference(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
         chain.tenant().is_some()
             && crate::checkpoint::version_problem(chain, cp.seq, cp.tenant.as_deref()).is_none()
@@ -282,14 +297,16 @@ impl Trust {
     }
 
     /// Whether the delivery row `d`, read for the chain `chain`, carries a valid signature by
-    /// a trusted key over the payload of that chain (plan PR 8; schema 15). For the default
-    /// chain its seq is at or below the key's ceiling; for a tenant's chain the key vouches for
-    /// it as for that chain's checkpoints and anchors: with no ceiling, or under a ceiling of
-    /// that chain at or below it.
+    /// a trusted key over the payload of that chain (schema 15). A delivery row is signed by
+    /// the node that recorded it, with the store's key, and every read judges it under the
+    /// store's trust, whose ceilings are of the default chain. So for the default chain its
+    /// seq is at or below the key's ceiling; for a tenant's chain a key under a ceiling counts
+    /// for nothing (a ceiling of the default chain says nothing of a tenant's seqs), nor does
+    /// a source store's key.
     pub(super) fn delivery(&self, chain: &ChainRef, d: &super::deliveries::Delivery) -> bool {
         let ceiling_ok = match chain.tenant() {
             None => !self.above_ceiling(&d.kid, d.seq),
-            Some(t) => self.vouches_in_tenant_chain(&d.kid, Some(t.as_str()), d.seq),
+            Some(t) => !self.capped(&d.kid) && !self.source_only_for(&d.kid, Some(t.as_str())),
         };
         ceiling_ok
             && self.verifies(
@@ -1339,6 +1356,63 @@ pub(super) fn tenant_named_kids(
         }
     }
     Ok(out)
+}
+
+/// Whether `kid`, with the public key `key`, signed a retained version 2 checkpoint of the
+/// tenant chain `chain` at or below `ceiling`, or a version 2 anchor of it whose prune record
+/// is at or below `ceiling`, that verifies under that key alone. A stored ceiling of the chain
+/// is admitted only for such a key (schema 20): a ceiling names a key the chain itself used,
+/// never a key of another chain or of the store, which never signed a row naming this chain.
+/// A chain pruned past every row the key signed leaves the ceiling nothing to vouch for, so
+/// the key is not admitted. At most [`SCAN_MAX`] rows of each table are read, newest first;
+/// past them the answer is `false` (fail closed: the key is not trusted).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_at_or_below(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    kid: &str,
+    key: &[u8],
+    ceiling: u64,
+) -> Result<bool, AuditError> {
+    let t = tenant_of(chain)?;
+    let keys = CheckpointTrust::default()
+        .with_key(kid.to_owned(), key.to_vec())
+        .uncapped_keys();
+    let top = i64::try_from(ceiling).unwrap_or(i64::MAX);
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND kid = $2 AND seq <= $3 \
+             ORDER BY seq DESC LIMIT $4"
+        ),
+        &[&t, &kid, &top, &SCAN_MAX],
+    )?;
+    for row in &rows {
+        let cp = tenant_checkpoint_of(chain, row)?;
+        if cp.tenant.is_some() && keys.verify_in(chain, &cp).is_ok() {
+            return Ok(true);
+        }
+    }
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            anchor_columns!(),
+            " FROM tenant_audit_anchors WHERE tenant = $1 AND kid = $2 AND prune_seq <= $3 \
+             ORDER BY through_seq DESC LIMIT $4"
+        ),
+        &[&t, &kid, &top, &SCAN_MAX],
+    )?;
+    for row in &rows {
+        let a = tenant_anchor_of(chain, row)?;
+        if a.anchor.tenant.is_some() && keys.verify_anchor_in(chain, &a.anchor).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The checkpoint and anchor rows of a chain, as stored, for its verify.

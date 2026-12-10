@@ -50,7 +50,11 @@ pub const KEY_CEILING_V2_CONTEXT: &str = "attenuo-audit-key-ceiling-v2";
 /// The first member of the bytes a key ceiling of a chain other than the default signs.
 const KEY_CEILING_V2_TAG: &str = "attenuo-key-ceiling-v2";
 
-/// Key ceiling rows a reader looks at, at most (a runtime login could insert many).
+/// Key ceiling rows one read of one chain looks at, at most, in `kid` order (a runtime login
+/// could insert many). Each read takes the rows of its own chain only, so another chain's rows
+/// never take this room. Past it, the rows of a chain that sort later are not read: the keys
+/// they would cap are not trusted for that chain (fail closed), and the read logs it. A runtime
+/// login can so make a chain's retired keys count for nothing, never for more.
 const CEILING_ROWS_MAX: i64 = 4096;
 
 /// Node rows a listing returns, newest report first.
@@ -175,16 +179,19 @@ impl KeyCeiling {
 
     /// The bytes the signature of a ceiling of the chain `chain` (a tenant's chain or the
     /// platform chain) covers: the JSON array `["attenuo-key-ceiling-v2", chain, kid,
-    /// public_key, ceiling]`, the public key in lowercase hex and the ceiling a number.
+    /// public_key, ceiling]`, the public key in lowercase hex and the ceiling a number, in
+    /// compact form. Writing a JSON value of strings and a number cannot fail, so there is no
+    /// error to pass on and no empty payload is ever signed or checked.
     pub fn signing_payload_in(chain: &str, kid: &str, public_key: &[u8], ceiling: u64) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!([
-            KEY_CEILING_V2_TAG,
-            chain,
-            kid,
-            hex::encode(public_key),
-            ceiling
-        ]))
-        .unwrap_or_default()
+        serde_json::Value::Array(vec![
+            KEY_CEILING_V2_TAG.into(),
+            chain.into(),
+            kid.into(),
+            hex::encode(public_key).into(),
+            ceiling.into(),
+        ])
+        .to_string()
+        .into_bytes()
     }
 
     /// The context and the bytes the signature of this row covers: version 1 for the default
@@ -328,6 +335,7 @@ pub(super) fn verified_ceilings(
         ),
         &[&CEILING_ROWS_MAX],
     )?;
+    full_read(&rows, None);
     lowest_verified(&rows, None, keys)
 }
 
@@ -354,7 +362,22 @@ pub(super) fn verified_chain_ceilings(
         ),
         &[&chain.as_str(), &CEILING_ROWS_MAX],
     )?;
+    full_read(&rows, Some(chain.as_str()));
     lowest_verified(&rows, Some(chain.as_str()), keys)
+}
+
+/// Log a read of the key ceilings of `chain` (`None`: the default chain) that reached
+/// [`CEILING_ROWS_MAX`]: rows past it were not read.
+fn full_read(rows: &[tokio_postgres::Row], chain: Option<&str>) {
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= CEILING_ROWS_MAX) {
+        tracing::warn!(
+            chain = chain.unwrap_or("default"),
+            rows = CEILING_ROWS_MAX,
+            "the key ceilings of the chain fill a read: rows past it are not read, and the keys \
+             they would cap are not trusted (rows that do not verify were inserted outside \
+             attenuo)"
+        );
+    }
 }
 
 /// The rows of `rows` that verify as rows of `chain` under `keys`, as `kid` to (public key,

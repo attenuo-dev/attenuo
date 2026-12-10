@@ -1930,49 +1930,83 @@ impl PostgresAudit {
 }
 
 impl PostgresAudit {
-    /// `plan` (the trust of the chain of `tenant`, its ceilings that chain's) with the key
-    /// ceilings stored for that chain (schema 20, `nodes::verified_chain_ceilings`): a key the
-    /// chain's keys no longer list is trusted up to the lowest ceiling of the rows of that
-    /// chain signed by a key `plan` trusts for every row (not a source store's key), over bytes
-    /// that name the chain. So a ceiling counts only for the chain it was stored for, and only
-    /// when a key of that chain signed it. A ceiling is never given to a key `plan` holds as a
-    /// source store's key, to a key that signed a row of the chain's imported section
-    /// (`imported`: such a key vouches for that section only), or to a key of another chain or
-    /// of the store's own: each is left out, and logged.
+    /// `plan` (the trust of the chain of `tenant`) with its keys under a ceiling read again
+    /// from the key ceilings stored for that chain (schema 20, `nodes::verified_chain_ceilings`),
+    /// so a node that puts a trust in force and a node that starts agree, whatever `plan` held.
+    ///
+    /// A key the chain's keys no longer list is trusted up to the lowest ceiling of the rows of
+    /// that chain signed by a key `plan` trusts for every row (not a source store's key, not a
+    /// key under a ceiling), over bytes that name the chain, and only when that key itself
+    /// signed a retained version 2 checkpoint or anchor of the chain at or below the ceiling
+    /// (`trust::tenant_signed_at_or_below`). So a ceiling counts only for the chain it was
+    /// stored for, only when a key of that chain signed it, and only for a key the chain used:
+    /// never for another chain's key or the store's, whatever order the chains are given their
+    /// keys in, so a row cannot make a key another chain needs look taken. A ceiling is never
+    /// given to a key `plan` holds as a source store's key, or to a key that signed a row of
+    /// the imported section (`imported`: such a key vouches for that section only). Each row
+    /// left out is logged, and so is a key under a ceiling in `plan` that no stored row keeps.
     fn with_stored_ceilings(
         &self,
         tenant: &TenantId,
         mut plan: crate::CheckpointTrust,
         imported: &std::collections::BTreeSet<String>,
     ) -> Result<crate::CheckpointTrust, AuditError> {
-        let signers = plan.own_uncapped_keys();
-        if signers.is_empty() {
-            return Ok(plan);
+        // Every key under a ceiling comes from the stored rows, read below.
+        let before: std::collections::BTreeMap<String, u64> = std::mem::take(&mut plan.ceilings);
+        for kid in before.keys() {
+            plan.stored.remove(kid);
+            plan.keys.remove(kid);
         }
-        let stored = self
-            .inner
-            .store
-            .snapshot(|tx| super::nodes::verified_chain_ceilings(tx, tenant, &signers))?;
-        for (kid, (key, ceiling)) in stored {
-            let foreign = plan.source.contains_key(&kid)
-                || imported.contains(&kid)
-                || self
-                    .chain_check_kids(tenant, std::slice::from_ref(&kid))
-                    .is_err();
-            if foreign {
+        let signers = plan.own_uncapped_keys();
+        let found = if signers.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = stored_in(tx, tenant)?;
+                let stored = super::nodes::verified_chain_ceilings(tx, tenant, &signers)?;
+                let mut found = Vec::with_capacity(stored.len());
+                for (kid, (key, ceiling)) in stored {
+                    let why = if plan.source.contains_key(&kid) {
+                        Some("is a source store's key")
+                    } else if imported.contains(&kid) {
+                        Some("signed a row of the chain's imported section")
+                    } else if !trust::tenant_signed_at_or_below(tx, &chain, &kid, &key, ceiling)? {
+                        Some("signed no retained row of the chain at or below the ceiling")
+                    } else {
+                        None
+                    };
+                    found.push((kid, key, ceiling, why));
+                }
+                Ok(found)
+            })?
+        };
+        for (kid, key, ceiling, why) in found {
+            let why = why.or_else(|| {
+                self.chain_check_kids(tenant, std::slice::from_ref(&kid))
+                    .is_err()
+                    .then_some("is another chain's or the store's")
+            });
+            if let Some(why) = why {
                 tracing::warn!(
                     tenant = %tenant,
                     kid = %kid,
-                    "a stored key ceiling of the chain names a key that is a source store's, \
-                     signed a row of the chain's imported section, or is another chain's: it is \
-                     not trusted under that ceiling"
+                    "a stored key ceiling of the chain names a key that {why}: the key is not \
+                     trusted under that ceiling"
                 );
                 continue;
             }
-            let ceiling = plan.ceilings.get(&kid).map_or(ceiling, |&c| c.min(ceiling));
             plan.ceilings.insert(kid.clone(), ceiling);
             plan.stored.insert(kid.clone());
             plan.keys.insert(kid, key);
+        }
+        for kid in before.keys().filter(|k| !plan.ceilings.contains_key(*k)) {
+            tracing::warn!(
+                tenant = %tenant,
+                kid = %kid,
+                "a key the chain trusted under a ceiling is no longer trusted: no stored ceiling \
+                 of the chain names it that verifies under the chain's keys now (its signer was \
+                 dropped?); the rows it signed read as unsigned"
+            );
         }
         Ok(plan)
     }

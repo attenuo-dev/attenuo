@@ -1077,7 +1077,7 @@ BEGIN
 END $$;
 "#;
 
-/// Version 20: key ceilings per chain (ADR-0039 section 6; the tenancy design, section 4.8).
+/// Version 20: key ceilings per chain (the tenancy design, section 4.8).
 ///
 /// `audit_key_ceilings` gets `chain` (text, null: NULL is the default chain, every row there),
 /// and its key becomes the unique index `audit_key_ceilings_key` on
@@ -1091,6 +1091,12 @@ END $$;
 /// that chain is, or the platform scope), or the row is refused. The runtime role keeps its
 /// grant to insert; no role may change or delete a row (`audit_refuse`, as before). The
 /// signature, which names the chain for a row of another chain, is checked by every reader.
+///
+/// The guard and the `chain` column catch mistakes only; they are not where the security
+/// lies. `audit_key_ceilings` has no row-level security, and the runtime role sets its own
+/// scope, so a holder of the runtime credential can store a row for any chain whose head it
+/// can make itself see. What keeps a ceiling from counting where it should not is its
+/// signature (a key of that chain, over bytes that name the chain) and the readers' rules.
 ///
 /// The platform scope is set first (the rule of version 13); no tenant row is read or
 /// written.
@@ -1381,7 +1387,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 20,
-        description: "key ceilings per chain (ADR-0039 section 6): `audit_key_ceilings` gets \
+        description:
+            "key ceilings per chain (tenancy design section 4.8): `audit_key_ceilings` gets \
                       `chain` (text, null: the default chain, every existing row), keyed by \
                       the unique index `audit_key_ceilings_key` on `(COALESCE(chain, ''), kid, \
                       signer_kid)` in place of its primary key; `audit_key_ceiling_guard` made \
