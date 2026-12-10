@@ -224,6 +224,11 @@ pub struct ActorTrustRegistry {
 }
 
 impl ActorTrustRegistry {
+    /// The tenant each entry's key cache fetches under (`None`: the platform's), in order.
+    pub(crate) fn bound_to(&self) -> Vec<Option<&str>> {
+        self.entries.iter().map(|e| e.jwks.bound_to()).collect()
+    }
+
     /// Validate the entries and build their key caches.
     pub fn from_config(entries: &[ActorTrustConfig]) -> anyhow::Result<Self> {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own

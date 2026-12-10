@@ -298,8 +298,68 @@ pub struct LoadContext<'a> {
 /// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
 /// section and the rule; never a file's contents.
 pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    load_inner(parent, id, cx).map_err(|e| format!("tenant `{id}`: {e}"))
+    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
 }
+
+/// Why a load for a tenant's own route ([`load_for_tenant_route`]) refused the tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteLoadError {
+    /// `tenant.toml` is not the one whose digest the route checked: the files changed while
+    /// it ran. Nothing else is said.
+    FilesChanged,
+    /// The tenant does not load. The text names no reason of the egress rule: a URL the rule
+    /// refuses reads as [`crate::tenancy::egress::REFUSED`], and the reason is in the
+    /// platform's log.
+    Refused(String),
+}
+
+/// How [`load_inner`] loads: the defaults are a tenants reload's.
+#[derive(Debug, Default)]
+struct LoadMode {
+    /// The SHA-256 (hex) `tenant.toml` must have: the bytes read are checked against it
+    /// before anything in them is used, so the load works from the one read the caller
+    /// checked.
+    tenant_file_sha256: Option<String>,
+    /// Set when `tenant.toml` did not have [`tenant_file_sha256`](Self::tenant_file_sha256).
+    files_changed: std::cell::Cell<bool>,
+    /// A URL the egress rule refuses reads as the fixed text, its reason logged.
+    redact_egress: bool,
+}
+
+/// Load the tenant `id` for one of its own routes (a policy reload): as [`load`], from the
+/// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
+/// files in force), and with no reason of the egress rule in the answer. The tenant writes
+/// its files and may change them at any time; this way what it reads back cannot tell it
+/// which of its URLs reach the server's own addresses or the list's ranges.
+///
+/// # Errors
+///
+/// [`RouteLoadError::FilesChanged`] when `tenant.toml` is not that one, else
+/// [`RouteLoadError::Refused`] with why it does not load.
+pub(crate) fn load_for_tenant_route(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    tenant_file_sha256: &str,
+) -> Result<TenantSpec, RouteLoadError> {
+    let mode = LoadMode {
+        tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
+        redact_egress: true,
+        ..LoadMode::default()
+    };
+    load_inner(parent, id, cx, &mode).map_err(|e| {
+        if mode.files_changed.get() {
+            RouteLoadError::FilesChanged
+        } else {
+            RouteLoadError::Refused(format!("tenant `{id}`: {e}"))
+        }
+    })
+}
+
+/// The platform's log of the reasons a tenant's own route was not told (an egress refusal):
+/// one line per tenant a minute.
+static ROUTE_REFUSAL_LOG: crate::tenancy::log_limit::LogLimit =
+    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// The digest of the tenant `id`'s files as they are on disk now, for the periodic cluster
 /// report: `tenant.toml` and every file it names, read through the path rule, as [`load`]
@@ -362,15 +422,59 @@ fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), Strin
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: the next load on this thread finds every URL of the tenant refused by the
+    /// egress rule, as when the platform's rule changed since the tenant was loaded. Taken by
+    /// that load.
+    pub(crate) static REFUSE_URLS_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the loading thread once `tenant.toml` is read (and, for a tenant's
+    /// route, checked against its digest), before anything in it is used.
+    pub(crate) static AFTER_TENANT_FILE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests: called on the loading thread once a tenant's files are read and digested, before
     /// its sections are checked.
     pub(crate) static AFTER_DIGEST: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
+#[cfg(test)]
+thread_local! {
+    /// Tests: the tenant each key source the last check of a tenant's sections made on this
+    /// thread was bound to (`None`: the platform's rule): its IdPs' and actor issuers' key
+    /// caches, its agents' and PEPs' `jwks_url` caches and SPIFFE bundle sources.
+    pub(crate) static CHECKED_SOURCES: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn load_inner(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    mode: &LoadMode,
+) -> Result<TenantSpec, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    if let Some(want) = &mode.tenant_file_sha256 {
+        if hex::encode(sha2::Sha256::digest(&bytes)) != *want {
+            mode.files_changed.set(true);
+            return Err(format!(
+                "{TENANT_FILE} changed since its digest was checked"
+            ));
+        }
+    }
+    #[cfg(test)]
+    AFTER_TENANT_FILE.with(|h| {
+        if let Some(h) = h.borrow().as_ref() {
+            h();
+        }
+    });
     let table: toml::Table = text.parse().map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -402,10 +506,33 @@ fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<Tena
     let platform_caps = cx.overrides.get(id.as_str()).unwrap_or(&cx.caps);
     let caps = tenant_caps(platform_caps, &file.limits)?;
     let written = check_paths(&mut dir, &mut file)?;
+    #[cfg(test)]
+    let refuse_all = REFUSE_URLS_ONCE.with(|r| r.replace(false));
     for (field, url) in urls(&file) {
-        cx.egress
-            .check_url(&url)
-            .map_err(|e| format!("{field}: the URL is refused: {e}"))?;
+        let checked = cx.egress.check_url(&url);
+        // Tests: the rule refuses every URL now, as one changed since the last load would.
+        #[cfg(test)]
+        let checked = if refuse_all {
+            Err("the address reaches this server's own listeners (a test's rule)".to_owned())
+        } else {
+            checked
+        };
+        checked.map_err(|e| {
+            if mode.redact_egress {
+                if let Some(left_out) = ROUTE_REFUSAL_LOG.allow(id.as_str()) {
+                    tracing::warn!(
+                        tenant = %id,
+                        field = %field,
+                        reason = %e,
+                        left_out,
+                        "a tenant's URL is refused by the egress rule; its route is told only that"
+                    );
+                }
+                format!("{field}: {}", crate::tenancy::egress::REFUSED)
+            } else {
+                format!("{field}: the URL is refused: {e}")
+            }
+        })?;
     }
     // Every file read once, and its bytes digested; the sections are checked from those very
     // bytes, so the digest covers exactly what was validated (`crate::tenancy::files`).
@@ -950,6 +1077,9 @@ fn check_sections(
     file: &TenantFile,
 ) -> Result<(), String> {
     let c = as_config(cx.platform, file);
+    // What the checks build is built as the tenant's state builds it: every key source under
+    // the egress rule, though nothing is fetched and all of it is dropped.
+    let egress = crate::tenancy::egress::Egress::new(cx.egress.clone());
     let run = || -> anyhow::Result<()> {
         crate::state::issuer_config(&c)?;
         crate::state::lease_interval(&c)?;
@@ -980,18 +1110,38 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
-        crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+        let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            *s.borrow_mut() = idps
+                .bound_to()
+                .into_iter()
+                .chain(actor_trust.bound_to())
+                .map(|b| b.map(str::to_owned))
+                .collect();
+        });
+        drop(idps);
         if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {
             anyhow::bail!(
                 "[token] actor_auth = \"actor_token\" (the platform's) needs at least one \
                  [[actor_trust]] entry"
             );
         }
-        crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        let (_clients, _) =
+            crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        #[cfg(test)]
+        CHECKED_SOURCES.with(|s| {
+            s.borrow_mut().extend(
+                _clients
+                    .bound_to()
+                    .into_iter()
+                    .map(|b| b.map(str::to_owned)),
+            );
+        });
         Ok(())
     };
-    run().map_err(|e| format!("{e:#}"))
+    crate::idp::jwks::with_egress(&egress, id.as_str(), run).map_err(|e| format!("{e:#}"))
 }
 
 /// Header names a tenant's upstream credential may not use, beyond those no credential may use

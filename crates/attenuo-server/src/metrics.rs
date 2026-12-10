@@ -376,6 +376,8 @@ pub struct Metrics {
     tls_reloads: [AtomicU64; 2],
     /// The node's leadership counters (Postgres), once [`Metrics::watch_cluster`] set them.
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
+    /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
+    egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
     /// Client certificates accepted through an intermediate CA the client sent that has no
     /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
     client_certificate_crl_unchecked: [AtomicU64; 2],
@@ -510,6 +512,7 @@ impl Default for Metrics {
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
             cluster: std::sync::OnceLock::new(),
+            egress: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
@@ -1057,6 +1060,12 @@ impl Metrics {
     /// Read the leadership counters of this node at every render.
     pub fn watch_cluster(&self, counters: Arc<crate::cluster::ClusterCounters>) {
         let _ = self.cluster.set(counters);
+    }
+
+    /// Show the tenants' egress counters (`egress_own_listener_refused_total`): set once,
+    /// when tenancy is on; without it the series is not written.
+    pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
+        let _ = self.egress.set(counters);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -2448,6 +2457,23 @@ impl Metrics {
              tenant_unknown until a retry after a short backoff, or a reload, builds it.",
             &self.tenant_builds_failed,
         );
+        if let Some(egress) = self.egress.get() {
+            header_lines(
+                out,
+                "egress_own_listener_refused_total",
+                "Connections of a tenant's client to one of this server's own listeners that \
+                 were refused, by stage: resolve (an address a name resolved to, dropped before \
+                 any connection), target (a URL's literal address or loopback name, before the \
+                 request) or connect (a connection made, dropped before a request was written).",
+                "counter",
+            );
+            for (stage, n) in egress.by_stage() {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
+                );
+            }
+        }
         simple_counter(
             out,
             "approvals_decline_lookup_errors_total",

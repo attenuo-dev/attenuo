@@ -171,6 +171,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditStore` requires `AuditTenancy` (`tenancy_state` and `enable_mark`; implement it for a store of your own).
 - `TenancyVaultSection::platform` and the `platform` field of `KeySource::Vault` (`Option<TenantVaultKey>`, set it to `None`).
 - `attenuo_proxy::ProxyConfig::session_pool` (set it to `None`, or build the config with `ProxyConfig::new`).
+- `attenuo_server::tenancy::egress`: `Egress::apply` and `EgressResolver::new` are gone; make a tenant client from `Egress::for_urls(urls)` (or `Egress::for_fetches()`) and its `ClientEgress::apply`, and check each request's URL with `ClientEgress::check_target`.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

@@ -1050,6 +1050,10 @@ mod tests {
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
         "tenancy/routes.rs",
         "tenancy/runtime.rs",
+        // A tenant's readiness: `GET /admin/tenants` (a platform route) reads it for each
+        // served tenant from the registry, and the tenant's own route
+        // (`GET /t/{tenant}/admin/readyz`) reads it for the name of its `TenantCtx` only.
+        "tenancy/readiness.rs",
         // Tests only: its one handler probes the `TenantCtx` extractor off the dispatch.
         "tenancy/routes_tests.rs",
     ];

@@ -1673,3 +1673,110 @@ fn seam_start(root: &std::path::Path, config: &Config) -> anyhow::Result<crate::
     }
     crate::state::AppState::from_config_accepting_tenancy_for_tests(&config)
 }
+
+/// A tenant's policy reload whose `tenant.toml` is swapped between the reload's digest check
+/// and its load (here by a hook, at that very point) gets `tenant_files_changed` and no
+/// reason: the probe file, a URL at a literal address outside the list, is never judged
+/// before the tenant.
+#[tokio::test]
+async fn a_tenant_file_swapped_in_during_a_policy_reload_gets_no_reason() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let probe = std::fs::read_to_string(f.tenant_file("alpha"))
+        .unwrap()
+        .replace("https://mcp.example.com/github", "https://10.9.9.9:8443/x");
+    let path = f.tenant_file("alpha");
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() =
+        Some(Arc::new(move |tenant: &str| {
+            if tenant == "alpha" {
+                std::fs::write(&path, &probe).unwrap();
+            }
+        }));
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_changed", "{}", err.detail);
+    for said in ["10.9.9.9", "range", "listed", "own", "egress"] {
+        assert!(!err.detail.contains(said), "{said}: {}", err.detail);
+    }
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+}
+
+/// A file other than `tenant.toml` swapped during a policy reload so that the load fails: the
+/// reload checks the files again before it gives any reason, and answers
+/// `tenant_files_changed`.
+#[tokio::test]
+async fn another_file_swapped_in_during_a_policy_reload_gets_no_reason() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    // alpha's upstream takes a credential from a file of its own.
+    let dir = f.tenant_file("alpha").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(dir.join("secrets")).unwrap();
+    let secret = dir.join("secrets/up.secret");
+    std::fs::write(&secret, format!("cred-{}\n", "a".repeat(32))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let text = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+    std::fs::write(
+        f.tenant_file("alpha"),
+        format!(
+            "{text}[upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"secrets/up.secret\"\n"
+        ),
+    )
+    .unwrap();
+    let reloaded = reload_tenants(&state).await;
+    assert!(refused(&reloaded).is_empty(), "{reloaded}");
+    let alpha = tenant(&state, "alpha").await;
+    let path = secret.clone();
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() =
+        Some(Arc::new(move |tenant: &str| {
+            if tenant == "alpha" {
+                std::fs::write(&path, "").unwrap();
+            }
+        }));
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_changed", "{}", err.detail);
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+}
+
+/// A URL the egress rule refuses now (as when the platform's rule changed since the tenant
+/// loaded) is answered on the tenant's policy reload as the one fixed text; the reason is in
+/// the platform's log only.
+#[tokio::test]
+async fn a_policy_reload_answers_an_egress_refusal_with_the_fixed_text() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() =
+        Some(Arc::new(move |tenant: &str| {
+            if tenant == "alpha" {
+                crate::tenancy::spec::REFUSE_URLS_ONCE.with(|r| r.set(true));
+            }
+        }));
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(err.stable_code(), "policy_invalid", "{}", err.detail);
+    assert!(
+        err.detail.contains(crate::tenancy::egress::REFUSED),
+        "{}",
+        err.detail
+    );
+    assert!(!err.detail.contains("own listeners"), "{}", err.detail);
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+}
