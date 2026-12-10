@@ -219,7 +219,7 @@ pub trait AuditChainsIn: Send + Sync {
     ///
     /// [`AuditError::ChainNotServed`] for the default tenant, and on a store that keeps no
     /// signed log (the memory store). The view of the platform chain refuses every prune
-    /// with it ([`refuse_platform_prune`]).
+    /// with it: nothing may take its first record, which binds the platform key.
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
