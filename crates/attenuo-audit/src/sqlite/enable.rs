@@ -118,12 +118,11 @@ fn by_id(conn: &Connection, sql: &str, id: &str) -> Result<Option<AuditEntry>, A
     Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
 }
 
-/// The default head seq `record` names, when it is past 0 and fits a row's seq.
+/// The default head seq `record` names, when it fits a row's seq (no row has seq 0).
 fn head_seq_of(record: Option<&AuditEntry>) -> Option<i64> {
     record
         .and_then(|e| e.record.tenancy.as_ref())
         .and_then(|t| t.default_head_seq)
-        .filter(|s| *s > 0)
         .and_then(|s| i64::try_from(s).ok())
 }
 
@@ -192,13 +191,14 @@ impl AuditTenancy for SqliteAudit {
         facts_in(&mut conn)
     }
 
-    fn enable_mark(&self, marker: &TenancyMarker) -> Result<(), AuditError> {
+    fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        mark_in(&tx, &mut marker.clone())?;
+        let mut stored = marker.clone();
+        mark_in(&tx, &mut stored)?;
         tx.commit()?;
-        Ok(())
+        Ok(stored)
     }
 }
 

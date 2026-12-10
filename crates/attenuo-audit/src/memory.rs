@@ -121,7 +121,10 @@ impl crate::AuditTenancy for MemoryAudit {
         Ok(crate::TenancyFacts::default())
     }
 
-    fn enable_mark(&self, _marker: &crate::TenancyMarker) -> Result<(), AuditError> {
+    fn enable_mark(
+        &self,
+        _marker: &crate::TenancyMarker,
+    ) -> Result<crate::TenancyMarker, AuditError> {
         Err(AuditError::ChainNotServed(
             "the memory store keeps no tenancy marker".into(),
         ))

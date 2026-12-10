@@ -40,7 +40,9 @@ impl World {
         let p1 = AuditEntry::next_in(
             &platform,
             None,
-            enable_record(&marker, marker.platform_record_id, p1_info, at()),
+            platform
+                .stamp(enable_record(&marker, marker.platform_record_id, p1_info, at()))
+                .unwrap(),
         );
         let e_info = TenancyInfo {
             step: TenancyStep::DefaultMark,

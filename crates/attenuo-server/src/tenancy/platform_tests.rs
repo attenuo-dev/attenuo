@@ -662,40 +662,144 @@ fn a_key_taken_up_is_logged_with_its_kid() {
     assert!(!text.contains("PRIVATE"), "{text}");
 }
 
-/// A platform key directory that is a symbolic link, or open to its group or others, refuses
-/// the start; no key is made through it and the path is not shown.
+/// A platform key directory that its group or others may write, or that is owned by another
+/// account, refuses the start; no key is made through it and the path is not shown. A
+/// directory others may read (a secret mounted by the system, mode 0755) is taken.
 #[cfg(unix)]
 #[test]
-fn a_platform_key_directory_not_private_refuses_the_start() {
+fn a_platform_key_directory_others_may_change_refuses_the_start() {
     use std::os::unix::fs::PermissionsExt;
-    let (f, _) = Fixture::new().pending();
-    let elsewhere = f.root.join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, f.key_file().parent().unwrap()).unwrap();
-    let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
-    assert!(e.contains("symbolic link"), "{e}");
-    assert!(!e.contains(&f.root.display().to_string()), "{e}");
-    assert_eq!(
-        std::fs::read_dir(&elsewhere).unwrap().count(),
-        0,
-        "nothing made there"
-    );
-    assert_eq!(f.written(), ("pending", None, 0, 0));
-
     let (f, _) = Fixture::new().pending();
     f.private_key_dir();
     let dir = f.key_file().parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
     let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
-    assert!(e.contains("mode 0700"), "{e}");
+    assert!(e.contains("group or others"), "{e}");
+    assert!(!e.contains(&f.root.display().to_string()), "{e}");
     assert!(!f.key_file().exists());
-    // Made private again, the start goes on.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(f.written(), ("pending", None, 0, 0));
+    // Readable by others, written by the owner only: the start goes on.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     drop(f.start().unwrap());
     assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
-    // A key read, not made, from a directory opened later: refused too.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    // A key read, not made, from a directory others may write later: refused too.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o757)).unwrap();
     let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
-    assert!(e.contains("mode 0700"), "{e}");
+    assert!(e.contains("group or others"), "{e}");
+    // Owned by another account, where this process may give it away.
+    if rustix::process::geteuid().is_root() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&dir, Some(4242), None).unwrap();
+        let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
+        assert!(e.contains("neither the server's user nor root"), "{e}");
+    }
+}
+
+/// The platform key mounted as a system secret is: `platform` a symbolic link into a
+/// directory the system made (`..data/platform`, mode 0755), in a directory with the sticky
+/// bit. The link is followed and the key taken; a link in a directory others may change
+/// without the sticky bit is refused.
+#[cfg(unix)]
+#[test]
+fn a_platform_key_mounted_as_a_secret_is_taken() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, _) = Fixture::new().pending();
+    let keys = f.root.join("keys");
+    let data = keys.join("..2026_12_10_00_00_00.000000001/platform");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(data.join("signing.pem"), f.new_key_pem().as_bytes()).unwrap();
+    std::os::unix::fs::symlink("..2026_12_10_00_00_00.000000001", keys.join("..data")).unwrap();
+    std::os::unix::fs::symlink("..data/platform", keys.join("platform")).unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let kid = f.kid_on_disk();
+    let state = f.start().unwrap();
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_signer_kid(&TenantId::platform()),
+        Some(kid)
+    );
+    drop(state);
+    assert_eq!(f.written(), ("enabled", Some(1), 1, 1));
+    // Without the sticky bit, anyone could put another link there.
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let e = refused_with(f.start(), PLATFORM_KEY_UNAVAILABLE);
+    assert!(e.contains("symbolic link in a directory"), "{e}");
+}
+
+/// A tenant's key put in the platform key's place before the first start is refused at that
+/// start, before anything is written: the start holds the platform key against the kids of
+/// every tenant's key it read, not only the default tenant's.
+#[test]
+fn a_tenants_key_is_not_the_platform_key_at_a_start() {
+    let (f, _) = Fixture::new().pending();
+    let dir = f.root.join("tenants/acme");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"acme\"\n",
+    )
+    .unwrap();
+    let acme = f.root.join("keys/acme");
+    std::fs::create_dir_all(&acme).unwrap();
+    std::fs::write(acme.join("signing.pem"), f.new_key_pem().as_bytes()).unwrap();
+    f.private_key_dir();
+    std::fs::copy(acme.join("signing.pem"), f.key_file()).unwrap();
+    let e = refused_with(f.start(), PLATFORM_KEY_SHARED);
+    assert!(e.contains("of a tenant"), "{e}");
+    assert_eq!(f.written(), ("pending", None, 0, 0));
+}
+
+/// The platform chain never keeps a signer without the trust that goes with it: when the
+/// trust is refused (it holds a key of a tenant's chain), the signer just set is taken off
+/// again, and the trust refused is not in force.
+#[test]
+fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
+    let (f, _) = Fixture::new().pending();
+    let dir = f.root.join("tenants/acme");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"acme\"\n",
+    )
+    .unwrap();
+    let acme = f.root.join("keys/acme");
+    std::fs::create_dir_all(&acme).unwrap();
+    std::fs::write(acme.join("signing.pem"), f.new_key_pem().as_bytes()).unwrap();
+    let state = f.start().unwrap();
+    let audit = state.unscoped_audit();
+    let platform = TenantId::platform();
+    let before = audit.chain_signer_kid(&platform);
+    assert!(before.is_some());
+    // A new signing key, with acme's key among its retired ones.
+    let other = f.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("signing.pem"), f.new_key_pem().as_bytes()).unwrap();
+    let issuer = crate::issuer_keys::read_key_files_blocking(
+        crate::state::issuer_config(&f.config).unwrap(),
+        &other.join("signing.pem"),
+        &[acme.join("signing.pem")],
+    )
+    .unwrap();
+    let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
+    let e = install(&**audit, &keys).unwrap_err();
+    assert!(format!("{e:#}").contains(PLATFORM_KEY_SHARED), "{e:#}");
+    assert_eq!(audit.chain_signer_kid(&platform), None, "no signer is left alone");
+    // The trust refused is not in force: it still holds the key in force before, and never
+    // acme's key (on SQLite, setting the signer also adds its own key to the trust).
+    let acme_kid = crate::issuer_keys::read_key_files_blocking(
+        crate::state::issuer_config(&f.config).unwrap(),
+        &acme.join("signing.pem"),
+        &[],
+    )
+    .unwrap()
+    .key_id();
+    let trusted: Vec<String> = audit
+        .chain_trust(&platform)
+        .kids()
+        .map(str::to_owned)
+        .collect();
+    assert!(trusted.contains(before.as_ref().unwrap()), "{trusted:?}");
+    assert!(!trusted.contains(&acme_kid), "{trusted:?}");
 }

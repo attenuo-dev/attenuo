@@ -281,10 +281,11 @@ pub fn a_first_record_naming_another_head_is_refused(f: &dyn Factory) {
     assert_eq!(raw.head().unwrap().map(|h| h.seq), Some(3), "{name}");
 }
 
-/// A first record the step did not write must name the default chain's head as it is: one
-/// that names an older head is read as pending, and the step refuses to write the default
-/// chain's record after it.
-pub fn a_first_record_found_names_the_head_as_it_is(f: &dyn Factory) {
+/// A first record the step did not write may name a head older than the default chain's head
+/// now, since rows can land between the two records: the step takes it, and writes the default
+/// chain's record after it. A first record in the server's form, with a key the server holds,
+/// is all the store can tell.
+pub fn a_first_record_found_may_name_an_older_head(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 2);
     let raw = db.raw_audit();
@@ -304,24 +305,204 @@ pub fn a_first_record_found_names_the_head_as_it_is(f: &dyn Factory) {
     };
     assert!(p.platform_done && !p.default_done, "{name}");
     let mut none = |_: EnablePoint| -> Result<(), AuditError> { Ok(()) };
-    assert_eq!(
-        code(complete_enable(
-            raw,
-            &platform_key.key_id(),
-            t0(),
-            false,
-            &mut none
-        )),
-        attenuo_audit::enable::TENANCY_RECORDS_MISMATCH,
+    let out = complete_enable(raw, &platform_key.key_id(), t0(), false, &mut none).unwrap();
+    assert!(!out.wrote_platform && out.wrote_default, "{name}");
+    assert!(
+        matches!(raw.tenancy_state().unwrap(), TenancyState::Enabled(_)),
         "{name}"
     );
-    assert_eq!(raw.head().unwrap().map(|h| h.seq), Some(3), "{name}");
+    assert_eq!(raw.head().unwrap().map(|h| h.seq), Some(4), "{name}");
 }
 
-/// A prune of the platform chain past its first record keeps the store enabled: the platform
-/// chain's anchor says both records were written. The first record is no longer read back, so
-/// the state names no platform key.
-pub fn a_prune_of_the_platform_chain_keeps_the_store_enabled(f: &dyn Factory) {
+/// A run stopped after the platform chain's first record, then a row of the default chain
+/// (a pending record drained, say), then the next run: the step finishes, and the default
+/// chain's record comes after that row. The store is never left pending for good.
+pub fn a_default_row_between_the_records_is_kept(f: &dyn Factory) {
+    let name = f.name();
+    let (_, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    for i in 0..3 {
+        raw.append(record(i)).unwrap();
+        raw.settle_checkpoints().unwrap();
+    }
+    let m = marker();
+    raw.enable_mark(&m).unwrap();
+    let platform_key = crate::support::switched_issuer().1;
+    let kid = platform_key.key_id();
+    raw.chain_set_signer(&TenantId::platform(), Some(platform_key.detached_signer()))
+        .unwrap();
+    let mut stop = |p: EnablePoint| -> Result<(), AuditError> {
+        if p == EnablePoint::AfterPlatform {
+            Err(AuditError::Storage("stopped".into()))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(complete_enable(raw, &kid, t0(), false, &mut stop).is_err());
+    raw.append(record(3)).unwrap();
+    let TenancyState::Pending(p) = raw.tenancy_state().unwrap() else {
+        panic!("{name}: not pending");
+    };
+    assert!(p.platform_done && !p.default_done, "{name}");
+    let mut none = |_: EnablePoint| -> Result<(), AuditError> { Ok(()) };
+    let out = complete_enable(raw, &kid, t0(), false, &mut none).unwrap();
+    assert!(!out.wrote_platform && out.wrote_default, "{name}");
+    let TenancyState::Enabled(p) = raw.tenancy_state().unwrap() else {
+        panic!("{name}: not enabled");
+    };
+    let head = p.platform_record.as_ref().unwrap().record.tenancy.as_ref().unwrap();
+    assert_eq!(head.default_head_seq, Some(3), "{name}");
+    let e = raw
+        .entry_by_record_id(&m.default_record_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.seq, 5, "{name}");
+    assert!(raw.verify_chain().unwrap().ok, "{name}");
+}
+
+/// Records the marker names that differ from the server's own in any member but their time
+/// are refused: a first record bound to a proof key or to a session, a default chain's record
+/// with a delegation depth, or bound to a proof key. A pair in the server's form is taken, whatever head
+/// of the default chain it names, as long as the default chain holds it.
+pub fn records_not_in_the_servers_form_are_refused(f: &dyn Factory) {
+    use attenuo_core::{TenancyInfo, TenancyStep};
+    let name = f.name();
+    let mismatch = attenuo_audit::enable::TENANCY_RECORDS_MISMATCH;
+    let platform_key = crate::support::switched_issuer().1;
+    let kid = platform_key.key_id();
+    let genesis = attenuo_audit::chain::genesis_v2(attenuo_core::tenant::PLATFORM);
+    // `change` alters the first record (`true`) or the default chain's (`false`).
+    let run = |first: bool, change: &dyn Fn(&mut attenuo_core::DecisionRecord)| {
+        let (_, _, db) = signed(f, 2);
+        let raw = db.raw_audit();
+        for i in 0..3 {
+            raw.append(record(i)).unwrap();
+        }
+        let m = marker();
+        raw.enable_mark(&m).unwrap();
+        let digest = attenuo_audit::enable::marker_digest(&m.to_text());
+        let older = raw.entry_at(1).unwrap().unwrap().entry_hash;
+        let p1_info = TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: genesis.clone(),
+            platform_kid: kid.clone(),
+            default_head_seq: Some(1),
+            default_head_hash: Some(older),
+            platform_first_hash: None,
+            marker: digest.clone(),
+        };
+        let mut p1 = attenuo_audit::enable::enable_record(&m, m.platform_record_id, p1_info, t0());
+        if first {
+            change(&mut p1);
+        }
+        raw.chain_append(&TenantId::platform(), p1, ChainOptions::default())
+            .unwrap();
+        let p1_hash = raw.chain_head(&TenantId::platform()).unwrap().unwrap().entry_hash;
+        let e_info = TenancyInfo {
+            step: TenancyStep::DefaultMark,
+            platform_genesis: genesis.clone(),
+            platform_kid: kid.clone(),
+            default_head_seq: None,
+            default_head_hash: None,
+            platform_first_hash: Some(p1_hash),
+            marker: digest,
+        };
+        let mut e = attenuo_audit::enable::enable_record(&m, m.default_record_id, e_info, now());
+        if !first {
+            change(&mut e);
+        }
+        raw.append(e).unwrap();
+        raw.tenancy_state()
+    };
+    let bound = |r: &mut attenuo_core::DecisionRecord| {
+        r.dpop_bound = true;
+    };
+    let deeper = |r: &mut attenuo_core::DecisionRecord| {
+        r.chain_depth = 2;
+    };
+    let with_session = |r: &mut attenuo_core::DecisionRecord| {
+        r.session_id = Some("session-1".into());
+    };
+    for (first, change) in [
+        (true, &bound as &dyn Fn(&mut attenuo_core::DecisionRecord)),
+        (true, &with_session),
+        (false, &deeper),
+        (false, &bound),
+    ] {
+        assert_eq!(code(run(first, change)), mismatch, "{name}: first {first}");
+    }
+    // The same pair, unchanged, is taken: it is in the server's form and names a head the
+    // default chain holds.
+    let state = run(true, &|_| {}).unwrap();
+    assert!(matches!(state, TenancyState::Enabled(_)), "{name}");
+}
+
+/// The head the first record names is judged as the store finds it: a seq past any row is
+/// refused, and a seq at or below the default chain's newest anchor is past checking (a
+/// checkpoint covered that row before the prune), whatever hash it names.
+pub fn a_head_past_the_chain_or_pruned_is_judged_as_found(f: &dyn Factory) {
+    let name = f.name();
+    let mismatch = attenuo_audit::enable::TENANCY_RECORDS_MISMATCH;
+    let platform_key = crate::support::switched_issuer().1;
+    let kid = platform_key.key_id();
+    // A seq too large for a row's.
+    let (_, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    for i in 0..3 {
+        raw.append(record(i)).unwrap();
+    }
+    let m = marker();
+    raw.enable_mark(&m).unwrap();
+    let hash = raw.entry_at(3).unwrap().unwrap().entry_hash;
+    planted(raw, &m, &kid, (u64::MAX, hash));
+    assert_eq!(code(raw.tenancy_state()), mismatch, "{name}");
+    // A pruned seq, with a hash that was never the row's.
+    let (_, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    for i in 0..4 {
+        raw.append(record(i)).unwrap();
+        raw.settle_checkpoints().unwrap();
+    }
+    let expect = PruneExpect {
+        from: Some(1),
+        through_hash: Some(raw.entry_at(2).unwrap().unwrap().entry_hash),
+    };
+    raw.prune_through_expecting(2, Some(DIGEST.into()), &expect, &limits(), &prune_record)
+        .unwrap();
+    while !raw.prune_step(100).unwrap().done {}
+    let m = marker();
+    raw.enable_mark(&m).unwrap();
+    let mut other = raw.entry_at(4).unwrap().unwrap().entry_hash;
+    other.replace_range(0..2, if other.starts_with("00") { "11" } else { "00" });
+    planted(raw, &m, &kid, (2, other.clone()));
+    let TenancyState::Pending(p) = raw.tenancy_state().unwrap() else {
+        panic!("{name}: not pending");
+    };
+    assert!(p.platform_done, "{name}");
+    // One past the anchor is checked: there the row is kept.
+    let (_, _, db) = signed(f, 2);
+    let raw = db.raw_audit();
+    for i in 0..4 {
+        raw.append(record(i)).unwrap();
+        raw.settle_checkpoints().unwrap();
+    }
+    let expect = PruneExpect {
+        from: Some(1),
+        through_hash: Some(raw.entry_at(2).unwrap().unwrap().entry_hash),
+    };
+    raw.prune_through_expecting(2, Some(DIGEST.into()), &expect, &limits(), &prune_record)
+        .unwrap();
+    while !raw.prune_step(100).unwrap().done {}
+    let m = marker();
+    raw.enable_mark(&m).unwrap();
+    planted(raw, &m, &kid, (3, other));
+    assert_eq!(code(raw.tenancy_state()), mismatch, "{name}");
+}
+
+/// The platform chain is never pruned: its first record binds the platform key, and a start
+/// refuses every platform key once that record is gone. The prune is refused with nothing
+/// changed, and the store stays enabled under the key the first record names.
+pub fn the_platform_chain_is_not_pruned(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 2);
     let raw = db.raw_audit();
@@ -343,18 +524,18 @@ pub fn a_prune_of_the_platform_chain_keeps_the_store_enabled(f: &dyn Factory) {
         raw.chain_settle_checkpoints(&platform).unwrap();
     }
     let retention = raw.chain_retention(&platform).unwrap();
-    retention
+    let refused = retention
         .prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
-        .unwrap();
-    while !retention.prune_step(100).unwrap().done {}
+        .unwrap_err();
+    assert!(
+        matches!(&refused, AuditError::ChainNotServed(why) if why.contains("platform chain is not pruned")),
+        "{name}: {refused:?}"
+    );
     let facts = raw.tenancy_facts().unwrap();
-    assert_eq!(facts.platform_first, None, "{name}");
-    assert_eq!(facts.platform_record, None, "{name}");
-    assert_eq!(facts.platform_anchor, Some(2), "{name}");
+    assert_eq!(facts.platform_anchor, None, "{name}");
+    assert!(facts.platform_first.is_some(), "{name}");
     let TenancyState::Enabled(p) = raw.tenancy_state().unwrap() else {
-        panic!("{name}: not enabled after the prune");
+        panic!("{name}: not enabled");
     };
-    assert_eq!(p.platform_kid(), None, "{name}");
-    let out = complete_enable(raw, &platform_key.key_id(), now(), false, &mut none).unwrap();
-    assert!(!out.wrote_platform && !out.wrote_default, "{name}");
+    assert_eq!(p.platform_kid(), Some(platform_key.key_id().as_str()), "{name}");
 }

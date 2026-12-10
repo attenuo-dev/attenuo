@@ -27,12 +27,20 @@
 //! do not name each other, or, for `P1`, name a default head the default chain does not hold
 //! ([`TENANCY_RECORDS_MISMATCH`]).
 //!
+//! Each record must be, member for member, the one the server writes for the marker
+//! ([`enable_record`]) with its own `tenancy` member; only its time is free.
+//!
+//! **Rows between the two records.** The default chain may gain rows after `P1` and before
+//! `E`: a pending record drained by the drain timer or by `E`'s own append, or rows of a run
+//! stopped between the two. So `E` comes after the head `P1` names, not right after it, and a
+//! `P1` found with `E` not written may name a head older than the head now.
+//!
 //! **What the checks cannot tell.** Records are not signed one by one; a checkpoint signs a
-//! chain's head. Before a checkpoint covers `P1`, a `P1` that someone who may append to the
-//! platform chain wrote first (on Postgres, the runtime role) is taken if it passes every
-//! check above, if its key id is one the server holds for the platform chain, and, when the
-//! server finds it with `E` not written, if it names the default chain's head as it is then.
-//! Such a record says what the server's own would say, but for its time.
+//! chain's head. Before a checkpoint covers them, a `P1`, or a `P1` and an `E`, that someone
+//! who may append to both chains wrote first (on Postgres, the runtime role) is taken if they
+//! pass every check above and `P1`'s key id is one the server holds for the platform chain.
+//! Such records are in the server's own form, but may name an earlier head of the default
+//! chain than the server would have, and carry any time.
 
 use attenuo_core::{
     Decision, DecisionRecord, RecordKind, TenancyInfo, TenancyStep, TenantId, ToolCall,
@@ -315,7 +323,13 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
                 "the platform record the marker names is not the platform chain's first",
             ));
         }
-        let info = enable_info(&p1.record, &marker, TenancyStep::PlatformStart)?;
+        let info = enable_info(
+            &p1.record,
+            &marker,
+            TenancyStep::PlatformStart,
+            marker.platform_record_id,
+            Some(attenuo_core::tenant::PLATFORM),
+        )?;
         check_digest(info, &digest)?;
         let (Some(head_seq), Some(head_hash)) = (info.default_head_seq, &info.default_head_hash)
         else {
@@ -348,7 +362,13 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
     }
     // The default chain's record.
     if let Some(e) = &facts.default_record {
-        let info = enable_info(&e.record, &marker, TenancyStep::DefaultMark)?;
+        let info = enable_info(
+            &e.record,
+            &marker,
+            TenancyStep::DefaultMark,
+            marker.default_record_id,
+            None,
+        )?;
         check_digest(info, &digest)?;
         if info.platform_genesis != genesis
             || info.platform_first_hash.is_none()
@@ -363,7 +383,13 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
             ));
         }
         if let Some(p1) = p1 {
-            let p1_info = enable_info(&p1.record, &marker, TenancyStep::PlatformStart)?;
+            let p1_info = enable_info(
+            &p1.record,
+            &marker,
+            TenancyStep::PlatformStart,
+            marker.platform_record_id,
+            Some(attenuo_core::tenant::PLATFORM),
+        )?;
             let names_it = info.platform_first_hash.as_deref() == Some(p1.entry_hash.as_str());
             let after = p1_info.default_head_seq.is_some_and(|s| s < e.seq);
             if !names_it || !after || info.platform_kid != p1_info.platform_kid {
@@ -392,35 +418,31 @@ pub fn judge(facts: &TenancyFacts) -> Result<TenancyState, AuditError> {
     })
 }
 
-/// The `tenancy` member of an enable record of `step`: a record in the form
-/// [`enable_record`] gives, with the subject of `marker`.
+/// The `tenancy` member of an enable record of `step`: the record must be the one
+/// [`enable_record`] gives for `marker`, the id `id` and its own `tenancy` member, stamped for
+/// `tenant`'s chain (`None` for the default chain), member for member. Only its time is not
+/// checked: nothing the store holds bounds it.
 fn enable_info<'r>(
     record: &'r DecisionRecord,
     marker: &TenancyMarker,
     step: TenancyStep,
+    id: Uuid,
+    tenant: Option<&str>,
 ) -> Result<&'r TenancyInfo, AuditError> {
-    let call = ToolCall::new(
-        ENABLE_SERVER,
-        ENABLE_TOOL,
-        serde_json::json!({ "step": step.as_str() }),
-    );
-    match &record.tenancy {
-        Some(info)
-            if info.step == step
-                && record.tool == ENABLE_TOOL
-                && record.server == ENABLE_SERVER
-                && record.kind == RecordKind::Admin
-                && record.decision == Decision::Allow
-                && record.reason == ENABLE_REASON
-                && record.originating_subject == marker.subject()
-                && record.arguments_digest == call.arguments_digest() =>
-        {
-            Ok(info)
-        }
-        _ => Err(mismatch(
-            "a record the marker names is not the tenancy record it should be",
-        )),
+    let refused = || {
+        mismatch("a record the marker names is not the tenancy record it should be")
+    };
+    let info = record
+        .tenancy
+        .as_ref()
+        .filter(|i| i.step == step)
+        .ok_or_else(refused)?;
+    let mut rebuilt = enable_record(marker, id, info.clone(), record.at);
+    rebuilt.tenant = tenant.map(str::to_owned);
+    if rebuilt != *record {
+        return Err(refused());
     }
+    Ok(info)
 }
 
 fn check_digest(info: &TenancyInfo, digest: &str) -> Result<(), AuditError> {
@@ -460,7 +482,8 @@ pub trait AuditTenancy: Send + Sync {
 
     /// Write `marker` and raise `min_reader_version` to 2, in one transaction: what
     /// `attenuo store enable-tenancy` does. Refused on a store that holds a marker or a
-    /// tenant chain. A server never calls this.
+    /// tenant chain. A server never calls this. Answers the marker as stored: `marker` with
+    /// its `reader_before` set from the store's `min_reader_version`.
     ///
     /// # Errors
     ///
@@ -468,7 +491,7 @@ pub trait AuditTenancy: Send + Sync {
     /// [`AuditError::ChainNotServed`] on the memory store, which keeps no marker; on
     /// Postgres the database's refusal for a role that is not the schema's owner; a store
     /// fault.
-    fn enable_mark(&self, marker: &TenancyMarker) -> Result<(), AuditError>;
+    fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError>;
 }
 
 /// The point [`complete_enable`] reached, for a test hook between its steps.
@@ -582,21 +605,11 @@ pub fn complete_enable(
                 "the platform chain's first record cannot be read back",
             ));
         };
-        // Nothing writes the default chain between the two records, so a first record this
-        // call did not write names the default chain's head as it is now.
-        if !out.wrote_platform {
-            let names = p1
-                .record
-                .tenancy
-                .as_ref()
-                .map(|t| (t.default_head_seq, t.default_head_hash.clone()));
-            let (seq, hash) = store.checkpoint()?;
-            if names != Some((Some(seq), Some(hash))) {
-                return Err(mismatch(
-                    "the platform chain's first record does not name the default chain's head",
-                ));
-            }
-        }
+        // A first record this call did not write may name a head older than the default
+        // chain's head now: rows can land on the default chain between the two records (a
+        // pending row drained by the drain timer, or by this record's own append). `judge`
+        // has checked that the head it names is a row the default chain holds, with that
+        // hash, which also puts it at or below the head now.
         // E names the key P1 names, whatever signs the platform chain now.
         let p1_kid = progress.platform_kid().unwrap_or(platform_kid).to_owned();
         let info = TenancyInfo {

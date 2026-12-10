@@ -2527,6 +2527,92 @@ async fn a_standby_with_the_old_platform_key_does_not_take_over_unjudged() {
     );
 }
 
+/// The full check judges the platform chain under the keys the node installed at its start;
+/// the takeover then judges it again under the key it reads now, before it puts that key in
+/// force. A standby that started with the platform key `K2` (and `K1`, which the first record
+/// names, retired) passes the full check against a newest checkpoint `K2` signed over the
+/// platform chain's head, which the database holds: no rollback. With the key files as they
+/// were, it takes over and serves. When the key files now hold `K3`, with `K1` retired and
+/// `K2` gone, the takeover's own judgement refuses: a checkpoint no key read could verify is
+/// never put behind keys that cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_judges_the_platform_chain_under_the_key_it_reads() {
+    for rotated_again in [false, true] {
+        let Some(db) = Db::new("a_takeover_judges_the_platform_chain_under_the_key_it_reads").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let platform = attenuo_core::TenantId::platform();
+        let first = std::fs::read_to_string(db.platform_key()).unwrap();
+        let previous = db
+            .platform_key()
+            .parent()
+            .unwrap()
+            .join(super::keys::PREVIOUS_DIR);
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("1.pem"), &first).unwrap();
+        let second = new_key();
+        std::fs::write(db.platform_key(), second.private_key_pem()).unwrap();
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+        assert_eq!(
+            b.state().unscoped_audit().chain_signer_kid(&platform),
+            Some(second.key_id()),
+            "b installed the key it read at its start"
+        );
+        // The newest checkpoint of the platform chain, over its real head, signed with `K2`.
+        let head = {
+            let state = Arc::clone(a.state());
+            let (term, epoch) = state.leadership.serving().expect("a serves");
+            let platform = platform.clone();
+            crate::cluster::scoped(
+                Some(crate::cluster::Scope::Term { term, epoch }),
+                async move { state.unscoped_audit().chain_head(&platform) },
+            )
+            .await
+            .unwrap()
+            .expect("the platform chain has its first record")
+        };
+        reference.plant_at(attenuo_core::tenant::PLATFORM, &second, head.seq, &head.entry_hash);
+        let third = new_key();
+        if rotated_again {
+            std::fs::write(db.platform_key(), third.private_key_pem()).unwrap();
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        let found = b.state().leadership.rollback_detected();
+        assert!(found.is_none(), "rotated again {rotated_again}: {found:?}");
+        if rotated_again {
+            assert_eq!(
+                b.ready().await,
+                None,
+                "a node put a key in force that cannot verify the platform chain's newest \
+                 checkpoint"
+            );
+            assert_ne!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(third.key_id()),
+                "the key read is not put in force by a refused takeover"
+            );
+        } else {
+            assert!(
+                b.eventually_serving().await.is_some(),
+                "a takeover whose platform chain the sink attests did not serve"
+            );
+            assert_eq!(
+                b.state().unscoped_audit().chain_signer_kid(&platform),
+                Some(second.key_id())
+            );
+        }
+    }
+}
+
 /// What a node that started while the store was pending does when the full check finds no
 /// platform key: it reads the key and holds it to the rules of a start before it installs it.
 /// A key that is not the one the platform chain's first record names is refused and not

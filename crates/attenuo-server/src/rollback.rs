@@ -406,7 +406,12 @@ impl FullCheck {
         let mut all: std::collections::BTreeMap<TenantId, bool> =
             self.registered().into_iter().map(|t| (t, false)).collect();
         if self.platform {
-            all.insert(TenantId::platform(), false);
+            let held = self.platform_in_database().map_err(|e| {
+                RollbackVerdict::Unavailable(format!(
+                    "whether the database holds the platform chain could not be read: {e}"
+                ))
+            })?;
+            all.insert(TenantId::platform(), held);
         }
         all.extend(listed.into_iter().map(|t| (t, true)));
         for (t, in_database) in all {
@@ -603,6 +608,12 @@ impl FullCheck {
         let out = self
             .audit
             .tenant_chains()
+            .and_then(|mut listed| {
+                if tenant.is_platform() && self.platform_in_database()? {
+                    listed.push(TenantId::platform());
+                }
+                Ok(listed)
+            })
             .map_err(|e| {
                 RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
             })
@@ -675,6 +686,14 @@ impl FullCheck {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Whether the database holds the platform chain: a row or an anchor of it. The listing of
+    /// the tenant chains names no platform chain (`platform` is not a tenant name), so it is
+    /// read from the store's tenancy facts.
+    fn platform_in_database(&self) -> Result<bool, attenuo_audit::AuditError> {
+        let facts = attenuo_audit::AuditTenancy::tenancy_facts(&*self.audit)?;
+        Ok(facts.platform_rows || facts.platform_anchor.is_some())
     }
 
     /// The platform chain's check: the default chain's rules, never a tenant's. With a key, as

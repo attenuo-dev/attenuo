@@ -121,7 +121,6 @@ pub(super) fn facts_in(tx: &mut Tx<'_>) -> Result<TenancyFacts, AuditError> {
         .as_ref()
         .and_then(|e| e.record.tenancy.as_ref())
         .and_then(|t| t.default_head_seq)
-        .filter(|s| *s > 0)
         .and_then(|s| i64::try_from(s).ok());
     let default_at_head = match head_seq {
         Some(seq) => tx
@@ -228,10 +227,11 @@ impl AuditTenancy for PostgresAudit {
         self.inner.store.platform_snapshot(facts_in)
     }
 
-    fn enable_mark(&self, marker: &TenancyMarker) -> Result<(), AuditError> {
+    fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {
         self.inner.store.platform_write_with(|tx| {
-            mark_in(tx, &mut marker.clone())?;
-            Ok(super::End::Commit(()))
+            let mut stored = marker.clone();
+            mark_in(tx, &mut stored)?;
+            Ok(super::End::Commit(stored))
         })
     }
 }
@@ -296,12 +296,14 @@ pub fn enable_tenancy(
         })();
         finish(&mut tx, out, &marker)
     })();
-    // The session's lock; a connection that cannot answer is closed, which frees it.
-    if tx.open
-        || tx
+    // The session's lock; a connection that cannot answer, or answers that it did not hold
+    // the lock (a pooler that moved the session), is closed, which frees it.
+    let unlocked = !tx.open
+        && tx
             .query_one("SELECT pg_advisory_unlock($1)", &[&migrate])
-            .is_err()
-    {
+            .and_then(|r| get::<bool>(&r, 0))
+            .unwrap_or(false);
+    if !unlocked {
         tx.conn.poison();
     }
     result

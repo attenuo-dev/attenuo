@@ -392,23 +392,32 @@ impl KeySource {
         metrics: &Arc<Metrics>,
     ) -> Result<Option<IssuerKeys>, KeyLoadError> {
         let platform = TenantId::platform();
+        let dir_error = |dir: &Path, e: std::io::Error| {
+            let e = KeyFileError::Unreadable {
+                path: dir.to_path_buf(),
+                why: e.to_string(),
+            };
+            let shown = self.scrub(&e.to_string());
+            KeyLoadError::File(e, shown)
+        };
+        let mut checked = None;
         if let Some(dir) = self.dir_of(&platform) {
             match std::fs::symlink_metadata(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                _ => check_platform_dir(&dir).map_err(|e| {
-                    let e = KeyFileError::Unreadable {
-                        path: dir.clone(),
-                        why: e.to_string(),
-                    };
-                    let shown = self.scrub(&e.to_string());
-                    KeyLoadError::File(e, shown)
-                })?,
+                _ => {
+                    let found = check_platform_dir(&dir).map_err(|e| dir_error(&dir, e))?;
+                    checked = Some((dir.clone(), found));
+                }
             }
             if !dir.join(SIGNING_FILE).exists() {
                 return Ok(None);
             }
         }
         let issuer = self.load(&platform, config, metrics, false)?;
+        // The files were read from the directory checked, not one put in its place meanwhile.
+        if let Some((dir, found)) = checked {
+            same_platform_dir(&dir, found).map_err(|e| dir_error(&dir, e))?;
+        }
         IssuerKeys::new(issuer)
             .map(Some)
             .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
@@ -538,7 +547,7 @@ fn make_platform_dir(dir: &Path) -> std::io::Result<()> {
             }
         }
     }
-    check_platform_dir(dir)
+    check_platform_dir(dir).map(drop)
 }
 
 /// Sync the directory `dir`, so the entries made in it are durable.
@@ -570,51 +579,126 @@ pub(crate) mod synced {
     }
 }
 
-/// Refuse a platform key directory that is a symbolic link or not a directory, that this
-/// process's user does not own, or that its group or others may use in any way: the key in it
-/// signs the platform chain.
-fn check_platform_dir(dir: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(dir)?;
-    #[cfg(unix)]
-    let refusal = {
-        use std::os::unix::fs::MetadataExt as _;
-        private_dir_refusal(
-            meta.file_type().is_symlink(),
-            meta.is_dir(),
-            meta.uid(),
-            meta.mode(),
-            rustix::process::geteuid().as_raw(),
-        )
+/// The directory a platform key directory check found: its device and inode, read from the
+/// directory as it was opened. Compared again after the key files are read
+/// ([`same_platform_dir`]), so files read through a path that came to name another directory
+/// meanwhile are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlatformDir {
+    dev: u64,
+    ino: u64,
+}
+
+fn dir_refused(why: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
+}
+
+/// Check the platform key directory `dir`: the key in it signs the platform chain, so no
+/// account but the server's and root may change what it holds. A symbolic link (a mounted
+/// secret's layout) is resolved, and the directory that holds the link must be one no other
+/// account may change ([`link_dir_refusal`]). The directory it names is opened once, with
+/// `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the open directory's owner and
+/// mode are checked ([`dir_refusal`]); the path must still name that directory afterwards.
+/// Reading by its group or others is not checked, as for the issuer key files: the rule is
+/// about who may change the key, not who may read it.
+#[cfg(unix)]
+fn check_platform_dir(dir: &Path) -> std::io::Result<PlatformDir> {
+    use std::os::unix::fs::MetadataExt as _;
+    let euid = rustix::process::geteuid().as_raw();
+    let link = std::fs::symlink_metadata(dir)?;
+    if link.file_type().is_symlink() {
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let holder = std::fs::metadata(parent)?;
+        if let Some(why) = link_dir_refusal(holder.uid(), holder.mode(), link.uid(), euid) {
+            return Err(dir_refused(why));
+        }
+    }
+    let resolved = std::fs::canonicalize(dir)?;
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let opened = match rustix::fs::open(&resolved, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOTDIR) => return Err(dir_refused("is not a directory")),
+        Err(e) => return Err(e.into()),
     };
-    #[cfg(not(unix))]
-    let refusal = (!meta.is_dir() || meta.file_type().is_symlink())
-        .then_some("is not a directory of its own");
-    match refusal {
-        None => Ok(()),
-        Some(why) => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            why,
-        )),
+    let meta = opened.metadata()?;
+    if let Some(why) = dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid) {
+        return Err(dir_refused(why));
+    }
+    let found = PlatformDir {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    same_platform_dir(dir, found)?;
+    Ok(found)
+}
+
+/// Off Unix: a directory of its own, not a symbolic link.
+#[cfg(not(unix))]
+fn check_platform_dir(dir: &Path) -> std::io::Result<PlatformDir> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(dir_refused("is not a directory of its own"));
+    }
+    Ok(PlatformDir { dev: 0, ino: 0 })
+}
+
+/// Refuse `dir` when it no longer names the directory `found` checked.
+#[cfg(unix)]
+fn same_platform_dir(dir: &Path, found: PlatformDir) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(dir)?;
+    if (meta.dev(), meta.ino()) == (found.dev, found.ino) {
+        Ok(())
+    } else {
+        Err(dir_refused("changed while it was checked or read"))
     }
 }
 
-/// Why a platform key directory with these properties is refused, if it is.
+#[cfg(not(unix))]
+fn same_platform_dir(_dir: &Path, _found: PlatformDir) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Why a platform key directory with these properties (of the directory itself, as opened)
+/// is refused, if it is: not a directory, owned by an account that is neither the server's
+/// (`euid`) nor root, or writable by its group or others. Root owns a secret mounted by the
+/// system; the server's account owns one it made. `mode` may carry the file type bits.
 #[cfg(unix)]
-pub(crate) fn private_dir_refusal(
-    symlink: bool,
-    is_dir: bool,
-    uid: u32,
+pub(crate) fn dir_refusal(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if !is_dir {
+        Some("is not a directory")
+    } else if uid != euid && uid != 0 {
+        Some("is owned by neither the server's user nor root")
+    } else if mode & 0o022 != 0 {
+        Some("may be written by its group or others (no group or other write bit is allowed)")
+    } else {
+        None
+    }
+}
+
+/// Why a symbolic link owned by `link_uid`, in a directory owned by `dir_uid` with `mode`, may
+/// not name the platform key directory, if it may not: the directory that holds the link must
+/// be owned by the server's account or root, and not writable by its group or others, unless
+/// it has the sticky bit and the link is the server's account's or root's (only they may then
+/// replace it, as in a mounted secret's directory).
+#[cfg(unix)]
+pub(crate) fn link_dir_refusal(
+    dir_uid: u32,
     mode: u32,
+    link_uid: u32,
     euid: u32,
 ) -> Option<&'static str> {
-    if symlink {
-        Some("is a symbolic link")
-    } else if !is_dir {
-        Some("is not a directory")
-    } else if uid != euid {
-        Some("is not owned by the server's user")
-    } else if mode & 0o077 != 0 {
-        Some("is open to its group or others (it must be mode 0700)")
+    let trusted = |uid: u32| uid == euid || uid == 0;
+    if !trusted(dir_uid) {
+        Some("is a symbolic link in a directory owned by neither the server's user nor root")
+    } else if mode & 0o022 != 0 && !(mode & 0o1000 != 0 && trusted(link_uid)) {
+        Some("is a symbolic link in a directory its group or others may change")
     } else {
         None
     }

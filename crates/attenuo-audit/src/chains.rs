@@ -218,7 +218,8 @@ pub trait AuditChainsIn: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::ChainNotServed`] for the default tenant, and on a store that keeps no
-    /// signed log (the memory store).
+    /// signed log (the memory store). The view of the platform chain refuses every prune
+    /// with it ([`refuse_platform_prune`]).
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
@@ -880,6 +881,25 @@ pub fn tenant_chain(tenant: &TenantId) -> Result<ChainRef, AuditError> {
         ));
     }
     Ok(ChainRef::of(tenant))
+}
+
+/// Refuse a prune of the platform chain. Its first record binds the platform key: a start
+/// and a takeover refuse every platform key once that record is gone, so a prune would leave
+/// the store unable to start. The platform chain is kept whole until that binding survives a
+/// prune.
+///
+/// # Errors
+///
+/// [`AuditError::ChainNotServed`] for the platform chain.
+pub(crate) fn refuse_platform_prune(tenant: &TenantId) -> Result<(), AuditError> {
+    if tenant.is_platform() {
+        return Err(AuditError::ChainNotServed(
+            "the platform chain is not pruned: its first record binds the platform key, and a \
+             start refuses every platform key once that record is gone"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `record` for the chain of `tenant` ([`ChainRef::stamp`]).

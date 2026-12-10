@@ -11,7 +11,7 @@
 //!   `tenancy_marker_mismatch`, `tenancy_records_mismatch`);
 //! - with tenancy on, a platform key that cannot be read (`platform_key_unavailable`), that
 //!   lacks the `kid` the platform chain's first record names (`platform_key_mismatch`), or
-//!   that is a key of the default tenant or of the store's own chain
+//!   that is a key of the default tenant, of a tenant, or of the store's own chain
 //!   (`platform_key_shared`). A missing key is no refusal only on a pending store whose
 //!   platform chain is empty: the step that finishes turning tenancy on makes it.
 //!
@@ -150,10 +150,18 @@ fn judge_key(
     match read {
         Err(e) => Err(refused(PLATFORM_KEY_UNAVAILABLE, e)),
         Ok(None) if !progress.platform_done => Ok(PlatformKey::Make),
+        // The server keeps no list of the keys it made, so it cannot tell a key lost from one
+        // it never made (a first record someone else wrote): the text names both.
         Ok(None) => Err(refused(
             PLATFORM_KEY_UNAVAILABLE,
-            "the platform chain's signing key is missing; it is made only once, when tenancy is \
-             turned on: put the key back",
+            format!(
+                "the platform chain's signing key is missing; its first record names the key \
+                 `{}`. The key is made only once, when tenancy is turned on: put that key back \
+                 from a copy. If no copy of it exists (it was lost, or this store's servers \
+                 never made it), the store cannot start: restore it from a backup made before \
+                 tenancy was turned on and turn tenancy on again",
+                progress.platform_kid().unwrap_or("(not kept)")
+            ),
         )),
         Ok(Some(_)) if progress.platform_done && progress.platform_kid().is_none() => {
             // The first record is gone (a prune past it): nothing names the key the chain was
@@ -182,9 +190,9 @@ fn judge_key(
                 return Err(refused(
                     PLATFORM_KEY_SHARED,
                     format!(
-                        "the key `{k}` of the platform chain is a key of the default tenant or \
-                         of the store's own chain; the platform chain signs with a key of its \
-                         own only"
+                        "the key `{k}` of the platform chain is a key of the default tenant, \
+                         of a tenant, or of the store's own chain; the platform chain signs \
+                         with a key of its own only"
                     ),
                 ));
             }
@@ -202,7 +210,10 @@ pub(crate) fn default_kids(audit: &dyn AuditStore, keys: &BTreeSet<String>) -> B
     out
 }
 
-/// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone.
+/// Put `keys` on the platform chain of `audit`: its signer, and trust in its keys alone. When
+/// the trust cannot be set, the signer is taken off again, so the chain never has a signer
+/// without the trust that goes with it: the loader of the rollback check
+/// ([`load_missing_key`]) and the check itself then agree that the chain has no key.
 ///
 /// # Errors
 ///
@@ -213,10 +224,20 @@ pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Resu
         .chain_set_signer(&platform, Some(keys.issuer.detached_signer()))
         .map(drop)
         .and_then(|()| {
-            audit.chain_apply_trust(
-                &platform,
-                attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
-            )
+            audit
+                .chain_apply_trust(
+                    &platform,
+                    attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
+                )
+                .inspect_err(|_| {
+                    if let Err(e) = audit.chain_set_signer(&platform, None) {
+                        tracing::warn!(
+                            error = %e,
+                            "the platform chain's signer could not be taken off after its \
+                             trust was refused"
+                        );
+                    }
+                })
         });
     match set {
         Ok(()) => Ok(()),
@@ -317,8 +338,9 @@ pub(crate) fn complete(
 
 /// What a start with the rules (`rules`) does before the store's signer starts: rules 5, 6
 /// and 6a, then, with tenancy on, rule 7 on the key `read` before the stores opened (against
-/// the default tenant's kids, `default_keys`), and the
-/// key installed on the platform chain. Answers the state and what is left to do with the
+/// the default tenant's kids, `default_keys`, and, until the platform chain's first record is
+/// written, those of each tenant's key read for the start, `tenant_keys`), and the key
+/// installed on the platform chain. Answers the state and what is left to do with the
 /// key; the kids of an installed key are added to `platform_kids`, so no tenant may claim
 /// them.
 ///
@@ -330,6 +352,7 @@ pub(crate) fn before_signer(
     rules: &StoreRules,
     read: Option<PlatformRead>,
     default_keys: &BTreeSet<String>,
+    tenant_keys: &BTreeSet<String>,
     platform_kids: &mut BTreeSet<String>,
 ) -> anyhow::Result<(TenancyState, Option<PlatformKey>)> {
     let state = check_store(audit, rules)?;
@@ -337,7 +360,13 @@ pub(crate) fn before_signer(
         return Ok((state, None));
     }
     let read = read.unwrap_or(Ok(None));
-    let others = default_kids(audit, default_keys);
+    let mut others = default_kids(audit, default_keys);
+    // Until the platform chain's first record names the platform key, a tenant's key there is
+    // refused. Once it does, the key is the platform's, and a tenant that claims it is refused
+    // instead (`tenant_key_shared`).
+    if !state.progress().is_some_and(|p| p.platform_done) {
+        others.extend(tenant_keys.iter().cloned());
+    }
     let key = check_key(&state, read, &others)?;
     if let PlatformKey::Use(keys) = &key {
         install(audit, keys)?;
@@ -444,7 +473,8 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
         return Ok(());
     }
     let audit = Arc::clone(s.unscoped_audit());
-    if audit.chain_signer_kid(&TenantId::platform()).is_some() {
+    // Keyed on the trust, as the check that calls it is: a chain that trusts a key has one.
+    if audit.chain_trust(&TenantId::platform()).kids().next().is_some() {
         return Ok(());
     }
     let load = || -> anyhow::Result<()> {

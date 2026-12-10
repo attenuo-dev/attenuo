@@ -2158,58 +2158,91 @@ fn the_platform_key_directory_is_made_private_and_synced() {
     assert!(synced::take().is_empty(), "nothing made, nothing synced");
 }
 
-/// A platform key directory is refused when it is a symbolic link, not a directory, owned by
-/// another user, or open to its group or others in any way.
+/// A platform key directory is refused when it is not a directory, owned by an account that
+/// is neither the server's nor root, or writable by its group or others; reading by them is
+/// allowed. A symbolic link is followed when the directory that holds it is one no other
+/// account may change.
 #[cfg(unix)]
 #[test]
-fn a_platform_key_directory_that_is_not_private_is_refused() {
+fn a_platform_key_directory_others_may_change_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     let me = rustix::process::geteuid().as_raw();
-    assert_eq!(private_dir_refusal(false, true, me, 0o40700, me), None);
-    assert_eq!(
-        private_dir_refusal(true, false, me, 0o120777, me),
-        Some("is a symbolic link")
-    );
-    assert_eq!(
-        private_dir_refusal(false, false, me, 0o100600, me),
-        Some("is not a directory")
-    );
-    assert_eq!(
-        private_dir_refusal(false, true, me.wrapping_add(1), 0o40700, me),
-        Some("is not owned by the server's user")
-    );
-    for open in [
-        0o40710, 0o40701, 0o40740, 0o40704, 0o40720, 0o40702, 0o40755,
-    ] {
-        assert!(
-            private_dir_refusal(false, true, me, open, me).is_some(),
-            "{open:o}"
-        );
+    let other = me.wrapping_add(1).max(1);
+    for ok in [0o40700, 0o40750, 0o40755, 0o40500, 0o42755] {
+        assert_eq!(dir_refusal(true, me, ok, me), None, "{ok:o}");
+        assert_eq!(dir_refusal(true, 0, ok, me), None, "root owns it: {ok:o}");
     }
+    assert_eq!(dir_refusal(false, me, 0o100600, me), Some("is not a directory"));
+    assert_eq!(
+        dir_refusal(true, other, 0o40700, me),
+        if other == 0 {
+            None
+        } else {
+            Some("is owned by neither the server's user nor root")
+        }
+    );
+    for open in [0o40720, 0o40702, 0o40775, 0o40757, 0o41777] {
+        assert!(dir_refusal(true, me, open, me).is_some(), "{open:o}");
+    }
+    // The directory that holds a link.
+    assert_eq!(link_dir_refusal(me, 0o40755, me, me), None);
+    assert_eq!(link_dir_refusal(0, 0o41777, 0, me), None, "sticky, link root's");
+    assert_eq!(link_dir_refusal(me, 0o41777, me, me), None, "sticky, link the server's");
+    if other != 0 && me != other {
+        assert!(link_dir_refusal(0, 0o41777, other, me).is_some(), "sticky, link another's");
+        assert!(link_dir_refusal(other, 0o40755, me, me).is_some(), "another's directory");
+    }
+    assert!(link_dir_refusal(me, 0o40777, me, me).is_some(), "writable, no sticky bit");
+    assert!(link_dir_refusal(me, 0o40775, me, me).is_some(), "group writable");
     // The same on the file system.
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let private = root.join("private");
     make_platform_dir(&private).unwrap();
     check_platform_dir(&private).unwrap();
     let link = root.join("link");
     std::os::unix::fs::symlink(&private, &link).unwrap();
+    let found = check_platform_dir(&link).unwrap();
+    assert_eq!(found, check_platform_dir(&private).unwrap(), "the link names the same");
+    make_platform_dir(&link).unwrap();
     let refused = |d: &std::path::Path| check_platform_dir(d).unwrap_err().to_string();
-    assert_eq!(refused(&link), "is a symbolic link");
-    assert!(make_platform_dir(&link).is_err(), "a link is not followed");
     let file = root.join("file");
     std::fs::write(&file, "").unwrap();
     assert_eq!(refused(&file), "is not a directory");
     let open = root.join("open");
     std::fs::create_dir(&open).unwrap();
-    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
-    assert!(refused(&open).contains("mode 0700"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(refused(&open).contains("group or others"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    check_platform_dir(&open).unwrap();
+    // A link in a directory anyone may change, without the sticky bit.
+    let shared = root.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(&private, shared.join("platform")).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(refused(&shared.join("platform")).contains("symbolic link in a directory"));
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    check_platform_dir(&shared.join("platform")).unwrap();
+    // The path that came to name another directory after the check.
+    let moved = root.join("moved");
+    make_platform_dir(&moved).unwrap();
+    let before = check_platform_dir(&link).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&moved, &link).unwrap();
+    assert!(same_platform_dir(&link, before)
+        .unwrap_err()
+        .to_string()
+        .contains("changed while"));
     // Another owner, where this process may give a directory away.
     if me == 0 {
         let theirs = root.join("theirs");
         make_platform_dir(&theirs).unwrap();
         std::os::unix::fs::chown(&theirs, Some(1), None).unwrap();
-        assert_eq!(refused(&theirs), "is not owned by the server's user");
+        assert_eq!(
+            refused(&theirs),
+            "is owned by neither the server's user nor root"
+        );
     }
 }
 

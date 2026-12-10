@@ -127,7 +127,8 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// code that turns tenancy on and keeps the platform chain: the step that finishes it
 /// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
 /// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
-/// (`tenancy/workers.rs`) and its rollback check (`rollback.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`tenancy/workers.rs`), its rollback check (`rollback.rs`) and the store's refusal to prune
+/// it (`chains.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -135,6 +136,7 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 fn the_platform_tenant_is_named_only_where_it_is_defined() {
     const ALLOWED: &[&str] = &[
         "attenuo-core/src/tenant.rs",
+        "attenuo-audit/src/chains.rs",
         "attenuo-audit/src/enable.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/tenancy/key_reload.rs",

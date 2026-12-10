@@ -1705,6 +1705,34 @@ impl TenancyAtStart {
     }
 
     /// The platform key read before the stores opened, taken once.
+    /// The `kid`s of every tenant's key read for this start: no platform key the step makes or
+    /// finds in place may be one of them.
+    fn tenant_kids(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for (_, read) in self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            if let Ok(keys) = read {
+                out.extend(crate::tenancy::keys::kids_of(keys));
+            }
+        }
+        // Once the keys read are on the store, they are the keyring's.
+        let keyring = self
+            .keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for entry in keyring.iter().flat_map(|k| k.values()) {
+            if let Ok(keys) = entry.keys() {
+                out.extend(crate::tenancy::keys::kids_of(&keys));
+            }
+        }
+        out
+    }
+
     fn take_platform_read(&self) -> Option<crate::tenancy::platform::PlatformRead> {
         self.platform_read
             .lock()
@@ -2617,12 +2645,14 @@ fn rules_before_signer(
     let Some(rules) = rules else {
         return Ok(None);
     };
-    let (read, default) = match at_start {
-        Some(t) => (t.take_platform_read(), t.default_kids.clone()),
-        None => (None, std::collections::BTreeSet::new()),
+    let (read, default, tenants) = match at_start {
+        Some(t) => (t.take_platform_read(), t.default_kids.clone(), t.tenant_kids()),
+        None => Default::default(),
     };
     let mut kids = std::collections::BTreeSet::new();
-    let out = crate::tenancy::platform::before_signer(audit, rules, read, &default, &mut kids)?;
+    let out = crate::tenancy::platform::before_signer(
+        audit, rules, read, &default, &tenants, &mut kids,
+    )?;
     if let Some(t) = at_start {
         t.platform_kids
             .lock()
@@ -2653,7 +2683,7 @@ fn finish_enable_at_start(
         key,
         &t.tenancy,
         &t.metrics,
-        &t.default_kids,
+        &t.default_kids.iter().chain(&t.tenant_kids()).cloned().collect(),
         OffsetDateTime::now_utc(),
     )
 }
