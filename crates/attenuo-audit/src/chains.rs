@@ -255,6 +255,9 @@ pub trait AuditChainsIn: Send + Sync {
     /// [`AuditError::ChainNotServed`] for the default tenant: its key is the store's signer.
     /// [`AuditError::KeyOfAnotherChain`] once own keys are required, for a key another chain
     /// signs with or trusts ([`chain_check_kids`](Self::chain_check_kids)): nothing changes.
+    /// [`AuditError::ChainNotServed`] for a key the chain trusts as a source store's key, or
+    /// one that signed a row of its imported section, read from the store: it vouches for that
+    /// section only, never for the tenant's own rows. A store fault reading those keys.
     fn chain_set_signer(
         &self,
         tenant: &TenantId,
@@ -268,8 +271,9 @@ pub trait AuditChainsIn: Send + Sync {
 
     /// Put `plan` in force for the chain of `tenant` alone: from now on a checkpoint or anchor
     /// of that chain counts only when it verifies under a key of `plan` or the chain's own
-    /// signer, with no ceiling ([`crate::chain_keys`]). Reads nothing. Nothing for the default
-    /// tenant, whose trust is the store's ([`AuditLog::apply_checkpoint_trust`](crate::AuditLog)).
+    /// signer, with no ceiling ([`crate::chain_keys`]). Reads only the keys that signed the
+    /// chain's imported section. Nothing for the default tenant, whose trust is the store's
+    /// ([`AuditLog::apply_checkpoint_trust`](crate::AuditLog)).
     /// On SQLite and in memory, where every stored checkpoint counts for the bound and only a
     /// verify checks signatures, the trust is kept and answered by
     /// [`chain_trust`](Self::chain_trust).
@@ -278,7 +282,10 @@ pub trait AuditChainsIn: Send + Sync {
     ///
     /// [`AuditError::KeyOfAnotherChain`] once own keys are required, for a key of `plan` that
     /// another chain signs with or trusts ([`chain_check_kids`](Self::chain_check_kids)):
-    /// nothing changes.
+    /// nothing changes. [`AuditError::ChainNotServed`] for a `plan` that holds for every row,
+    /// and not as a source store's key, a key that signed a row of the chain's imported
+    /// section, or that marks the chain's signer as a source's key: nothing changes. A store
+    /// fault reading those keys.
     fn chain_apply_trust(
         &self,
         tenant: &TenantId,

@@ -579,6 +579,14 @@ pub fn an_import_signed_by_a_key_of_the_chain_is_refused(f: &dyn Factory) {
     let g = tenant("chain-g");
     let own = "one the chain trusts for its own rows";
     refused(log, &g, &import, &keys(&source), own);
+    // The same, with the chain given a trust of its own that leaves the store's signer out:
+    // the store's signer still signs the chain, so its key is refused as the signer's.
+    let (_o, other) = switched_issuer();
+    let g2 = tenant("chain-g2");
+    log.chain_apply_trust(&g2, CheckpointTrust::of_keys(&keys(&other)))
+        .unwrap();
+    assert_eq!(log.chain_signer_kid(&g2), Some(source.key_id()), "{name}");
+    refused(log, &g2, &import, &keys(&source), own);
 
     // Another store: the key trusted for every row of the chain, then as a source's key.
     let (_t, issuer, db) = signed(f, 2);
