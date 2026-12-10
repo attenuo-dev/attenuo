@@ -26,6 +26,8 @@ A fourth reading read the fixes of the third and found seven more (SR-284 to SR-
 
 A fifth reading read the fixes of the fourth and found six more (SR-291 to SR-296), one of them a blocker: a chain that merely listed a key another chain held under a ceiling, for instance one pruned past its own rows by that key, was refused whole, so a start in one name order left the tenant with no key (SR-291, Medium). The others: the search behind "used" can be filled, two chains could trust a signer's key at once after a store fault, a refused trust left its signer in force during the server's pass, the store's reliance on the keyring was not stated, and four guards were unpinned. It too ran nothing; its findings were checked here the same way.
 
+A sixth reading read the fixes of the fifth, ran nothing, and found nothing that blocks. Two remarks, not numbered as findings. First, a trust step refused because the plan promotes a key of the imported section (`ChainNotServed`) left the chain signing with a key its own trust lacked while the holder still kept it under its ceiling; the server now sets the signer to none on that refusal too, as it does for a key of another chain. No test pins this case. Second, a row the new signer signs between its signer step and a trust step that is then refused stays in the chain and later counts as the chain having used the key; this needs the operator to have given that chain the private key, so it gives the chain nothing it could not take as a signer, and it is accepted.
+
 ## Summary
 
 | Severity | Found | Fixed (here) | Fixed in part (the rest stated) | Proposed (maintainer decides) | Accepted |

@@ -2326,7 +2326,9 @@ impl crate::chain_keys::ChainKeys<super::trust::Trust> {
             .as_ref()
             .map(|s| (s.kid(), s.public_key()))
             .filter(|(kid, _)| !self.capped_by_another(tenant, kid));
-        // The key is trusted before it signs: a checkpoint it signs never reads as unsigned.
+        // The key is trusted before it signs, so a checkpoint it signs never reads as unsigned,
+        // except a key another chain holds under a ceiling (`own` is then none): that one is
+        // trusted only once the trust step has taken it.
         if let (Some((kid, key)), Some(trust)) = (&own, self.given_trust(tenant)) {
             trust.add(kid.clone(), key.clone());
         }

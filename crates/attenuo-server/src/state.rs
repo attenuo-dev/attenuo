@@ -1844,10 +1844,15 @@ pub(crate) fn install_chain_key_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
         .chain_set_signer(&tenant, signer)
         .map(drop)
         .and_then(|()| match audit.chain_apply_trust(&tenant, trust) {
-            // The trust refused: the chain signs with nothing until it is given its keys again
-            // (the loop retries it), so its new signer's key, which another chain may hold
-            // under a ceiling, counts as no chain's signer meanwhile.
-            Err(e @ attenuo_audit::AuditError::KeyOfAnotherChain(_)) => {
+            // The trust refused, for a key of another chain or for a source's key promoted
+            // (`ChainNotServed`): the chain signs with nothing until it is given its keys again
+            // (the loop retries the first), so its new signer's key, which another chain may
+            // hold under a ceiling, counts as no chain's signer meanwhile. A store fault is not
+            // one of these: the store has then left the chain its signer's key alone.
+            Err(
+                e @ (attenuo_audit::AuditError::KeyOfAnotherChain(_)
+                | attenuo_audit::AuditError::ChainNotServed(_)),
+            ) => {
                 if let Err(unset) = audit.chain_set_signer(&tenant, None) {
                     tracing::error!(
                         tenant = %name,
