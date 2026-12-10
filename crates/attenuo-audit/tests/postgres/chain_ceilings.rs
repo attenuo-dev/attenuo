@@ -1701,6 +1701,20 @@ fn a_used_lister_keeps_the_key(
             assert_eq!(counted(&h, tenant), counted(&log, tenant), "{tenant}");
         }
     }
+    // Listed as a source store's key too, the key vouches for no row of L's own section: L does
+    // not list it for every row, so it is refused, and C keeps the key.
+    let h = given([capper, capper]);
+    h.chain_set_signer(lister, Some(l_new.detached_signer()))
+        .unwrap();
+    let refused = h.chain_apply_trust(
+        lister,
+        CheckpointTrust::of_keys(&keys_of(&[&l_new, &k])).with_source_keys(&keys(&k)),
+    );
+    assert!(
+        matches!(refused, Err(AuditError::KeyOfAnotherChain(_))),
+        "{refused:?}"
+    );
+    assert_eq!(h.chain_trust(capper).ceiling(&k.key_id()), Some(6));
 }
 
 /// A chain given as its signer a key another chain holds under a ceiling takes it only once its
