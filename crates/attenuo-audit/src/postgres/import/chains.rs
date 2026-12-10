@@ -36,7 +36,7 @@ use time::OffsetDateTime;
 
 use super::{
     format_check, get, pg_digest, refuse, row_check, table_sql, tail_check, with_trigger_off,
-    Batch, ImportError, ImportOptions, ImportStep, TableSpec, AUDIT, TABLES,
+    AnchorTrigger, Batch, ImportError, ImportOptions, ImportStep, TableSpec, AUDIT, TABLES,
 };
 use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -583,7 +583,7 @@ impl ChainWriter<'_> {
             tx.deadline = Deadline::after(self.budget);
             tx.execute(insert, &batch.params()).map_err(|e| {
                 ImportError::from(AuditError::Storage(format!(
-                    "the checkpoints of {}: {e}",
+                    "a checkpoint of {}: {e}",
                     self.tenant
                 )))
             })?;
@@ -768,16 +768,10 @@ pub(super) fn copy(
             checkpoints_digest.row(&checkpoint_values(tenant, cp));
         }
         // The chain's own anchors, with the anchor insert trigger off for that insert only.
-        with_trigger_off(
-            tx,
-            budget,
-            "tenant_audit_anchors",
-            "tenant_audit_anchors_insert",
-            |tx| {
-                insert_anchors(tx, tenant, &own, budget, bytes)?;
-                options.step(ImportStep::TenantAnchorTriggerOff, pid)
-            },
-        )?;
+        with_trigger_off(tx, budget, AnchorTrigger::Tenant, |tx| {
+            insert_anchors(tx, tenant, &own, budget, bytes)?;
+            options.step(ImportStep::TenantAnchorTriggerOff, pid)
+        })?;
         for a in &c.anchors {
             anchors_digest.row(&anchor_values(tenant, a));
         }
@@ -857,15 +851,6 @@ const HEAD_READ: &str = "SELECT seq, entry_hash FROM tenant_audit_heads WHERE te
 /// The heads there are.
 const HEADS_COUNT: &str = "SELECT count(*) FROM tenant_audit_heads";
 
-/// A chain's checkpoints.
-const CHECKPOINTS_READ: &str = "SELECT seq, head_hash, at, kid, signature FROM \
-     tenant_checkpoints WHERE tenant = $1 ORDER BY seq";
-
-/// A chain's anchors.
-const ANCHORS_READ: &str = "SELECT through_seq, through_hash, prune_seq, prune_entry_hash, \
-     previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at \
-     FROM tenant_audit_anchors WHERE tenant = $1 ORDER BY through_seq";
-
 /// The check after the copy (module docs), in the copy's transaction. The reports of the
 /// chains, read back.
 pub(super) fn check(
@@ -910,14 +895,31 @@ pub(super) fn check(
         ]);
     }
     compare(d.finish())?;
-    for spec in [
-        &super::TENANT_AUDIT,
-        &super::TENANT_CHECKPOINTS,
-        &super::TENANT_ANCHORS,
-        &super::TENANT_EXPORT_CURSORS,
-    ] {
+    for spec in [&super::TENANT_AUDIT, &super::TENANT_EXPORT_CURSORS] {
         compare(pg_digest(tx, spec, budget)?)?;
     }
+    // The checkpoints and anchors of each chain, read through the one reader of those tables
+    // (`trust.rs`), unverified, in the order the copy digested them.
+    let mut checkpoints_digest = Digester::new(super::TENANT_CHECKPOINTS.name);
+    let mut anchors_digest = Digester::new(super::TENANT_ANCHORS.name);
+    let mut read_back = Vec::with_capacity(plans.len());
+    for p in plans {
+        let c = &source.chains[p.index];
+        tx.deadline = Deadline::after(budget);
+        let (checkpoints, anchors) = crate::postgres::trust::tenant_rows_for_verify(tx, &c.chain)?;
+        let checkpoints: Vec<Checkpoint> =
+            checkpoints.into_iter().map(|c| c.for_verify()).collect();
+        let anchors: Vec<StoredAnchor> = anchors.into_iter().map(|a| a.for_verify()).collect();
+        for cp in &checkpoints {
+            checkpoints_digest.row(&checkpoint_values(c.tenant.as_str(), cp));
+        }
+        for a in &anchors {
+            anchors_digest.row(&anchor_values(c.tenant.as_str(), a));
+        }
+        read_back.push((checkpoints, anchors));
+    }
+    compare(checkpoints_digest.finish())?;
+    compare(anchors_digest.finish())?;
     let mut d = Digester::new(super::TENANT_NAMES.name);
     for r in tx.query(NAMES_READ, &[])? {
         d.row(&[
@@ -937,7 +939,7 @@ pub(super) fn check(
     }
     // Each chain: its head, and its signed verify read back under the same keys.
     let mut reports = Vec::with_capacity(plans.len());
-    for p in plans {
+    for (p, (checkpoints, anchors)) in plans.iter().zip(read_back) {
         let c = &source.chains[p.index];
         let tenant = c.tenant.as_str().to_owned();
         let row = tx.query_one(HEAD_READ, &[&tenant])?;
@@ -949,7 +951,7 @@ pub(super) fn check(
                 want.0, want.1
             )));
         }
-        let report = verify_read_back(tx, c, &p.keys, budget)?;
+        let report = verify_read_back(tx, c, &checkpoints, &anchors, &p.keys, budget)?;
         let same = report.ok
             && report.entries == p.report.entries
             && report.last_signed_seq == p.report.last_signed_seq
@@ -959,9 +961,9 @@ pub(super) fn check(
             && report.anchors == p.report.anchors;
         if !same {
             return Err(differ(format!(
-                "the signed verify of {tenant}: ok {}, {} entries, {} checkpoints, {} anchors, \
-                 newest signed seq {:?} (the source: {} entries, {} checkpoints, {} anchors, \
-                 newest signed seq {:?})",
+                "the signed verify of {tenant}: ok {}, {} entries, {} checkpoint rows, {} anchors, \
+                 newest signed seq {:?} (the source: {} entries, {} checkpoint rows, {} \
+                 anchors, newest signed seq {:?})",
                 report.ok,
                 report.entries,
                 report.checkpoints,
@@ -1037,42 +1039,22 @@ fn same_state(a: &crate::enable::TenancyState, b: &crate::enable::TenancyState) 
 fn verify_read_back(
     tx: &mut Tx<'_>,
     c: &SourceChain,
+    checkpoints: &[Checkpoint],
+    anchors: &[StoredAnchor],
     keys: &CheckpointKeys,
     budget: Duration,
 ) -> Result<SignedVerifyReport, ImportError> {
     let tenant = c.tenant.as_str().to_owned();
-    tx.deadline = Deadline::after(budget);
-    let mut checkpoints = Vec::new();
-    for r in tx.query(CHECKPOINTS_READ, &[&tenant])? {
-        let seq = u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0);
-        checkpoints.push(Checkpoint {
-            seq,
-            head_hash: get(&r, 1)?,
-            at: get(&r, 2)?,
-            kid: get(&r, 3)?,
-            signature: get(&r, 4)?,
-            tenant: c.chain.tenant_at(seq).map(|t| t.as_str().to_owned()),
-        });
-    }
-    let mut anchors = Vec::new();
-    for r in tx.query(ANCHORS_READ, &[&tenant])? {
-        let mut a = crate::postgres::trust::anchor_of(&r)?;
-        a.anchor.tenant = c
-            .chain
-            .tenant_at(a.anchor.through_seq)
-            .map(|t| t.as_str().to_owned());
-        anchors.push(a);
-    }
     let cell = std::cell::RefCell::new(tx);
     let entries = |after: u64| super::pg_entries_in(&cell, Some(tenant.as_str()), after, budget);
     Ok(if anchors.is_empty() {
-        verify_with_checkpoints_in(&c.chain, entries(0), &checkpoints, keys, Start::Genesis)?
+        verify_with_checkpoints_in(&c.chain, entries(0), checkpoints, keys, Start::Genesis)?
     } else {
         crate::chain_engine::verify_pruned_in(
             &c.chain,
             |after| entries(after.unwrap_or(0)),
-            &checkpoints,
-            &anchors,
+            checkpoints,
+            anchors,
             keys,
         )?
     })

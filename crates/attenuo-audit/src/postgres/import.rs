@@ -2182,44 +2182,61 @@ fn with_anchor_trigger_off(
     budget: Duration,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
-    with_trigger_off(tx, budget, "audit_anchors", "audit_anchors_insert", f)
+    with_trigger_off(tx, budget, AnchorTrigger::Default, f)
 }
 
-/// Turn the anchor insert trigger `trigger` of `table` off for `f` only, inside the copy's
-/// transaction: `audit_anchors_insert` ([`with_anchor_trigger_off`]) and, for the anchors of
-/// the chains other than the default, `tenant_audit_anchors_insert`. The trigger is turned on
-/// again right after `f`, and checked on; when `f` or that fails, the error ends the copy and
-/// its rollback undoes the `DISABLE` with everything else.
+/// The anchor insert triggers the copy turns off, each only around the insert of its anchors.
+#[derive(Clone, Copy)]
+enum AnchorTrigger {
+    /// `audit_anchors_insert`, for the anchors of the default chain.
+    Default,
+    /// `tenant_audit_anchors_insert`, for the anchors of the chains of the tenants.
+    Tenant,
+}
+
+impl AnchorTrigger {
+    /// The statements that turn it off and on, and the query that says it is on: each
+    /// written out whole, so no table or trigger name is built at run time.
+    fn statements(self) -> [&'static str; 3] {
+        match self {
+            Self::Default => [
+                "ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_insert",
+                "ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_insert",
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+                 WHERE t.tgrelid = to_regclass('audit_anchors') \
+                 AND t.tgname = 'audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
+            ],
+            Self::Tenant => [
+                "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER tenant_audit_anchors_insert",
+                "ALTER TABLE tenant_audit_anchors ENABLE TRIGGER tenant_audit_anchors_insert",
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+                 WHERE t.tgrelid = to_regclass('tenant_audit_anchors') \
+                 AND t.tgname = 'tenant_audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
+            ],
+        }
+    }
+}
+
+/// Turn the anchor insert trigger `trigger` off for `f` only, inside the copy's transaction.
+/// The trigger is turned on again right after `f`, and checked on; when `f` or that fails, the
+/// error ends the copy and its rollback undoes the `DISABLE` with everything else.
 fn with_trigger_off(
     tx: &mut Tx<'_>,
     budget: Duration,
-    table: &'static str,
-    trigger: &'static str,
+    trigger: AnchorTrigger,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
-    debug_assert!(matches!(
-        (table, trigger),
-        ("audit_anchors", "audit_anchors_insert")
-            | ("tenant_audit_anchors", "tenant_audit_anchors_insert")
-    ));
+    let [off, on_again, is_on] = trigger.statements();
     tx.deadline = Deadline::after(budget);
-    tx.batch(&format!("ALTER TABLE {table} DISABLE TRIGGER {trigger}"))?;
+    tx.batch(off)?;
     f(tx)?;
     tx.deadline = Deadline::after(budget);
-    tx.batch(&format!("ALTER TABLE {table} ENABLE TRIGGER {trigger}"))?;
-    let on: bool = get(
-        &tx.query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
-             WHERE t.tgrelid = to_regclass($1) \
-             AND t.tgname = $2 AND t.tgenabled IN ('O', 'A'))",
-            &[&table, &trigger],
-        )?,
-        0,
-    )?;
+    tx.batch(on_again)?;
+    let on: bool = get(&tx.query_one(is_on, &[])?, 0)?;
     if !on {
-        return Err(AuditError::Storage(format!(
-            "the anchor insert trigger {trigger} is not on again after the anchors' insert"
-        ))
+        return Err(AuditError::Storage(
+            "the anchor insert trigger is not on again after the anchors' insert".into(),
+        )
         .into());
     }
     Ok(())
