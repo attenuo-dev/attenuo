@@ -2534,6 +2534,43 @@ mod source_key_tests {
         .unwrap()
     }
 
+    /// A key under a ceiling of a tenant's chain vouches for that chain's anchor by its prune
+    /// record: at or below the ceiling it counts, above it not, whatever its boundary. For a
+    /// delivery row, which the store's trust judges, a key under a ceiling counts for nothing
+    /// on a tenant's chain and up to its ceiling on the default chain.
+    #[test]
+    fn a_capped_key_vouches_for_an_anchor_by_its_prune_record_and_for_no_tenant_delivery() {
+        let (own, old) = (signer(), signer());
+        let acme = TenantId::parse("acme").unwrap();
+        let chain = ChainRef::of(&acme);
+        let now = time::OffsetDateTime::now_utc();
+        let mut plan =
+            CheckpointTrust::of_keys(&keys_of(&own)).with_key(old.kid(), old.public_key());
+        plan.ceilings.insert(old.kid(), 5);
+        plan.stored.insert(old.kid());
+        plan.ceilings_of = Some(acme.clone());
+        let trust = Trust::default();
+        trust.apply(plan, None);
+        let anchor = |through: u64, prune: u64| {
+            Anchor::sign_in(&old, &chain, through, HASH, prune, HASH, None, None, now).unwrap()
+        };
+        assert!(trust.tenant_anchor(&chain, &anchor(3, 4)));
+        assert!(trust.tenant_anchor(&chain, &anchor(3, 5)));
+        assert!(!trust.tenant_anchor(&chain, &anchor(3, 6)));
+        assert!(!trust.tenant_anchor(&chain, &anchor(5, 9)));
+        // Deliveries: none on a tenant's chain, even below the ceiling.
+        let d = |c: &ChainRef, seq: u64| {
+            Delivery::signed_in(c, DeliveryKind::Checkpoint, seq, HASH, "sink-a", &old).unwrap()
+        };
+        assert!(!trust.delivery(&chain, &d(&chain, 2)));
+        let default = ChainRef::default_chain();
+        assert!(trust.delivery(&default, &d(&default, 5)));
+        assert!(!trust.delivery(&default, &d(&default, 6)));
+        let own_d =
+            Delivery::signed_in(&chain, DeliveryKind::Checkpoint, 9, HASH, "sink-a", &own).unwrap();
+        assert!(trust.delivery(&chain, &own_d));
+    }
+
     /// A source store's key vouches for a tenant's imported section only, in every read of a
     /// trust: a version 2 checkpoint, anchor or delivery row it signed counts for nothing on a
     /// tenant's chain, though its signature is good, and trusting the key again (`add`, or a

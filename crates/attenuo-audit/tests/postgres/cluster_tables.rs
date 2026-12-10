@@ -589,9 +589,17 @@ fn a_chain_ceiling_row_verifies_for_its_own_chain_only() {
     let mut raised = v2("chain-a", 3);
     raised.ceiling = 4;
     assert!(raised.verify_in(Some("chain-a"), &listed).is_err());
-    assert!(v2("default", 3)
-        .verify_in(Some("default"), &listed)
-        .is_err());
+    for name in ["default", ""] {
+        assert!(
+            v2(name, 3).verify_in(Some(name), &listed).is_err(),
+            "{name}"
+        );
+    }
+    // The bytes signed, exactly: compact JSON, the key in lowercase hex.
+    assert_eq!(
+        KeyCeiling::signing_payload_in("chain-a", "k", &[1, 0xab], 7),
+        br#"["attenuo-key-ceiling-v2","chain-a","k","01ab",7]"#.to_vec()
+    );
     // The same row under keys that hold its signer as a source store's key only.
     assert!(a
         .verify_in(Some("chain-a"), &listed.clone().as_source())

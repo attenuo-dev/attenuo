@@ -1951,13 +1951,15 @@ impl PostgresAudit {
         mut plan: crate::CheckpointTrust,
         imported: &std::collections::BTreeSet<String>,
     ) -> Result<crate::CheckpointTrust, AuditError> {
+        // The keys a stored row must be signed by: neither a source store's key nor a key
+        // under a ceiling (a retired key, which signs no ceiling of another).
+        let signers = plan.own_uncapped_keys();
         // Every key under a ceiling comes from the stored rows, read below.
         let before: std::collections::BTreeMap<String, u64> = std::mem::take(&mut plan.ceilings);
         for kid in before.keys() {
             plan.stored.remove(kid);
             plan.keys.remove(kid);
         }
-        let signers = plan.own_uncapped_keys();
         let found = if signers.is_empty() {
             Vec::new()
         } else {

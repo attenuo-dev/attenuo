@@ -382,6 +382,15 @@ fn the_runtime_role_cannot_raise_remove_or_move_a_chain_ceiling() {
             "has no chain name",
         );
     }
+    // A chain name longer than any tenant's.
+    refused_with(
+        with_src(
+            "chain-a",
+            &row(&format!("'{}'", "c".repeat(65)), "other", 1),
+        ),
+        "P0001",
+        "too long",
+    );
     // A chain whose head the transaction cannot see: another tenant's, or none.
     refused_with(
         with_src("chain-b", &row("'chain-a'", "other", 1)),
@@ -757,4 +766,267 @@ fn the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows() {
     for config in [&nineteen, &undone] {
         crate::drop_schema(admin, config);
     }
+}
+
+/// A chain signed by `first` up to seq 6 (checkpoints at 3 and 6), then by `then`, whose keys
+/// file lists `then`; returns the handle's view of nothing else.
+fn chain_moved_on(
+    log: &PostgresAudit,
+    tenant: &TenantId,
+    first: &attenuo_token::Issuer,
+    then: &attenuo_token::Issuer,
+) {
+    log.chain_set_signer(tenant, Some(first.detached_signer()))
+        .unwrap();
+    give(log, tenant, &keys(first));
+    for i in 0..6 {
+        log.chain_append(tenant, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(tenant).unwrap();
+    log.chain_set_signer(tenant, Some(then.detached_signer()))
+        .unwrap();
+    give(log, tenant, &keys(then));
+}
+
+/// A ceiling of chain A, signed by A's own key, that names a key of another chain (here B's,
+/// the platform chain's and the store's, whose public keys are public), counts for nothing:
+/// that key never signed a row of A. So it cannot make the key look taken: with A given its
+/// keys first, as a start gives them in name order, B and the platform chain then take their
+/// own keys, and with B first, A's trust still leaves the key out. A row cannot take a chain
+/// down at a start or a takeover.
+#[test]
+fn a_ceiling_naming_another_chains_key_never_takes_that_key() {
+    let Some(schema) = ready("a_ceiling_naming_another_chains_key_never_takes_that_key") else {
+        return;
+    };
+    let store_key = issuer();
+    let log = signed(&schema, &store_key, 3);
+    log.chains_require_own_keys();
+    let (acme, zeta, early) = (t("acme"), t("zeta"), t("early"));
+    let platform = TenantId::platform();
+    let (a_old, a_new, z_key, p_key, e_key) = (issuer(), issuer(), issuer(), issuer(), issuer());
+    chain_moved_on(&log, &acme, &a_old, &a_new);
+    let store = cluster(&schema);
+    // The claims, each signed by A's current key at a seq A holds.
+    for k in [&z_key, &p_key, &store_key, &e_key] {
+        store
+            .record_chain_key_ceiling(
+                &acme,
+                &k.key_id(),
+                &k.detached_signer().public_key(),
+                6,
+                &a_new.detached_signer(),
+            )
+            .unwrap();
+    }
+    // B already holds its key when A is given its keys: A leaves it out.
+    log.chain_set_signer(&early, Some(e_key.detached_signer()))
+        .unwrap();
+    give(&log, &early, &keys(&e_key));
+    give(&log, &acme, &keys(&a_new));
+    let a = log.chain_trust(&acme);
+    for k in [&z_key, &p_key, &store_key, &e_key] {
+        assert!(!a.kids().any(|kid| kid == k.key_id()), "{a:?}");
+    }
+    // The others are given their keys after A, as at a start in name order: each takes its own.
+    log.chain_set_signer(&zeta, Some(z_key.detached_signer()))
+        .unwrap();
+    give(&log, &zeta, &keys(&z_key));
+    log.chain_set_signer(&platform, Some(p_key.detached_signer()))
+        .unwrap();
+    give(&log, &platform, &keys(&p_key));
+    give(&log, &early, &keys(&e_key));
+    assert!(log.chain_trust(&zeta).kids().any(|k| k == z_key.key_id()));
+    assert!(log
+        .chain_trust(&platform)
+        .kids()
+        .any(|k| k == p_key.key_id()));
+    // A's own retired key, which signed A's rows, is still trusted under such a row.
+    store
+        .record_chain_key_ceiling(
+            &acme,
+            &a_old.key_id(),
+            &a_old.detached_signer().public_key(),
+            3,
+            &a_new.detached_signer(),
+        )
+        .unwrap();
+    give(&log, &acme, &keys(&a_new));
+    assert_eq!(log.chain_trust(&acme).ceiling(&a_old.key_id()), Some(3));
+    assert_eq!(counted(&log, &acme), [(3, a_old.key_id())]);
+}
+
+/// The chain's keys under a ceiling come from the stored rows each time its trust is put in
+/// force, so a running node and one that starts agree. Rows cap `old` at 3 (signed by `k2`)
+/// and at 6 (signed by `k3`): with both listed the lower counts. Once `k2` is dropped its row
+/// no longer counts, and `old` is trusted up to 6 on the running node, on a trust put back as
+/// it was read, and on a node that starts. A put-back trust keeps no key under a ceiling that
+/// no stored row gives any more.
+#[test]
+fn a_running_node_and_a_started_one_agree_on_a_chains_ceilings() {
+    let Some(schema) = ready("a_running_node_and_a_started_one_agree_on_a_chains_ceilings") else {
+        return;
+    };
+    let store_key = issuer();
+    let log = signed(&schema, &store_key, 3);
+    let a = t("chain-a");
+    let (old, k2, k3) = (issuer(), issuer(), issuer());
+    chain_moved_on(&log, &a, &old, &k3);
+    let store = cluster(&schema);
+    let pk = old.detached_signer().public_key();
+    for (signer, ceiling) in [(&k2, 3), (&k3, 6)] {
+        store
+            .record_chain_key_ceiling(&a, &old.key_id(), &pk, ceiling, &signer.detached_signer())
+            .unwrap();
+    }
+    give(&log, &a, &keys_of(&[&k2, &k3]));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(3));
+    assert_eq!(counted(&log, &a), [(3, old.key_id())]);
+    give(&log, &a, &keys(&k3));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(6));
+    let both = [(3, old.key_id()), (6, old.key_id())];
+    assert_eq!(counted(&log, &a), both);
+    log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(6));
+    let started = signed(&schema, &store_key, 3);
+    started
+        .chain_set_signer(&a, Some(k3.detached_signer()))
+        .unwrap();
+    give(&started, &a, &keys(&k3));
+    assert_eq!(started.chain_trust(&a).ceiling(&old.key_id()), Some(6));
+    assert_eq!(counted(&started, &a), both);
+    // The rows gone (by the schema's owner, past the table's triggers): a trust put back as it
+    // was read keeps no key under a ceiling.
+    sql(
+        &schema,
+        "ALTER TABLE audit_key_ceilings DISABLE TRIGGER USER; \
+         DELETE FROM audit_key_ceilings; \
+         ALTER TABLE audit_key_ceilings ENABLE TRIGGER USER;",
+    )
+    .unwrap();
+    log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
+    assert!(!log.chain_trust(&a).kids().any(|k| k == old.key_id()));
+    assert_eq!(counted(&log, &a), []);
+}
+
+/// Only the chain's own keys for every row sign a ceiling that counts: not a key under a
+/// ceiling (a retired key, here `k1`, given back in a trust put back as it was read), and not a
+/// source store's key given for the imported section. A row either signed for `k0`, which
+/// signed the chain's checkpoint at 3, counts for nothing.
+#[test]
+fn a_retired_or_source_key_signs_no_ceiling_that_counts() {
+    let Some(schema) = ready("a_retired_or_source_key_signs_no_ceiling_that_counts") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (k0, k1, k2, rogue) = (issuer(), issuer(), issuer(), issuer());
+    log.chain_set_signer(&a, Some(k0.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&k0));
+    for i in 0..3 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_set_signer(&a, Some(k1.detached_signer()))
+        .unwrap();
+    give(&log, &a, &keys(&k1));
+    for i in 3..6 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_settle_checkpoints(&a).unwrap();
+    log.chain_set_signer(&a, Some(k2.detached_signer()))
+        .unwrap();
+    let store = cluster(&schema);
+    // `k1` retired under a ceiling signed by `k2`; `k0` claimed by `k1` and by `rogue`.
+    store
+        .record_chain_key_ceiling(
+            &a,
+            &k1.key_id(),
+            &k1.detached_signer().public_key(),
+            6,
+            &k2.detached_signer(),
+        )
+        .unwrap();
+    for signer in [&k1, &rogue] {
+        store
+            .record_chain_key_ceiling(
+                &a,
+                &k0.key_id(),
+                &k0.detached_signer().public_key(),
+                6,
+                &signer.detached_signer(),
+            )
+            .unwrap();
+    }
+    give(&log, &a, &keys(&k2));
+    assert_eq!(log.chain_trust(&a).ceiling(&k1.key_id()), Some(6));
+    let base = counted(&log, &a);
+    assert!(
+        !base.is_empty() && base.iter().all(|(_, k)| *k == k1.key_id()),
+        "{base:?}"
+    );
+    // Put back as it was read: `k1` is under a ceiling, so it signs nothing that counts.
+    log.chain_apply_trust(&a, log.chain_trust(&a)).unwrap();
+    assert!(!log.chain_trust(&a).kids().any(|k| k == k0.key_id()));
+    assert_eq!(counted(&log, &a), base);
+    // `rogue` given as a source store's key: it signs nothing that counts either.
+    log.chain_apply_trust(
+        &a,
+        CheckpointTrust::of_keys(&keys(&k2)).with_source_keys(&keys(&rogue)),
+    )
+    .unwrap();
+    assert!(!log.chain_trust(&a).kids().any(|k| k == k0.key_id()));
+    assert_eq!(counted(&log, &a), base);
+}
+
+/// Each read of the key ceilings takes the rows of its own chain only, so more rows of other
+/// chains than one read takes never hide a chain's row: with 4,100 rows of chain B, all
+/// sorting first, both the default chain's row and chain A's still count. (Rows of a chain's
+/// own beyond the read's room do hide its later rows; that only makes keys count for less.)
+#[test]
+fn another_chains_rows_never_fill_a_chains_read_of_its_ceilings() {
+    let Some(schema) = ready("another_chains_rows_never_fill_a_chains_read_of_its_ceilings") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let (old, new, default_old, default_key) = (issuer(), issuer(), issuer(), issuer());
+    chain_moved_on(&log, &a, &old, &new);
+    log.chain_append(&b, record(0), PLAIN).unwrap();
+    let store = cluster(&schema);
+    store
+        .record_chain_key_ceiling(
+            &a,
+            &old.key_id(),
+            &old.detached_signer().public_key(),
+            3,
+            &new.detached_signer(),
+        )
+        .unwrap();
+    store
+        .record_key_ceiling(
+            &default_old.key_id(),
+            &default_old.detached_signer().public_key(),
+            0,
+            &default_key.detached_signer(),
+        )
+        .unwrap();
+    // Rows of chain B with an empty `kid`, which sorts before any other.
+    sql(
+        &schema,
+        "INSERT INTO audit_key_ceilings (chain, kid, signer_kid, public_key, ceiling, \
+         signature, recorded_at) SELECT 'chain-b', '', 'filler-' || i, \
+         decode(repeat('00', 32), 'hex'), 0, 'x', \
+         now() FROM generate_series(1, 4100) AS i",
+    )
+    .unwrap();
+    give(&log, &a, &keys(&new));
+    assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(3));
+    assert_eq!(
+        log.listed_checkpoint_trust(&keys(&default_key))
+            .unwrap()
+            .ceiling(&default_old.key_id()),
+        Some(0)
+    );
 }
