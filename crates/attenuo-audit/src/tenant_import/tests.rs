@@ -290,6 +290,7 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
 /// A refusal's detail carries the source's text escaped and cut: no control character (a
 /// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
 /// its bound, whatever the source holds.
+#[cfg(feature = "postgres")]
 #[test]
 fn a_refusal_detail_is_escaped_and_bounded() {
     let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
