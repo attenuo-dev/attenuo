@@ -41,6 +41,22 @@ fn enable_tenancy(json: bool) -> anyhow::Result<Outcome> {
     Ok(Outcome::No)
 }
 
+/// `tenant import`: not available in this release, in every build. It reads nothing (not the
+/// source, not the target) and writes nothing.
+pub(crate) fn tenant_import(json: bool) -> anyhow::Result<Outcome> {
+    let detail = "importing a tenant is not available in this release: nothing was read or \
+                  written";
+    if json {
+        crate::print_json(&serde_json::json!({
+            "ok": false,
+            "refused": {"code": NOT_AVAILABLE, "detail": detail},
+        }))?;
+    } else {
+        errln!("tenant import refused ({NOT_AVAILABLE}): {detail}");
+    }
+    Ok(Outcome::No)
+}
+
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
 pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
     if let StoreCmd::EnableTenancy { .. } = cmd {

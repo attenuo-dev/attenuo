@@ -57,7 +57,7 @@ use time::OffsetDateTime;
 use cli::{
     AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
     Cli, Command, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd,
-    TokenCmd,
+    TenantCmd, TokenCmd,
 };
 use client::{query_escape, Client};
 use prune_cmd::{audit_prune, PruneArgs};
@@ -708,6 +708,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
         // Offline: talks to Postgres, never to an attenuo server.
         Command::Store(cmd) => store_cmd::run(cmd, json).await,
+        // Not available yet: reads and writes nothing.
+        Command::Tenant(TenantCmd::Import { .. }) => store_cmd::tenant_import(json),
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)
