@@ -46,6 +46,7 @@ mod import_chains;
 mod lock_facts;
 mod locks;
 mod migrate_tenant;
+mod names;
 mod notify_tenant;
 mod privileges;
 mod proxy_faults;
