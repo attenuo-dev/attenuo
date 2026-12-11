@@ -149,7 +149,15 @@ With blinded lines the receiver can still:
 
 It cannot recompute a record's hash, so it cannot check the lines against the signed checkpoints or with `attenuo audit verify`. Someone with the database file can, because the key is in it.
 
-`omit_arguments` does not touch `result.digest` and `result.size` of `tool_result` records. They come from the tool's answer, and a tool that echoes its input makes them depend on the arguments. If that matters, leave `tool_result` out with `kinds`.
+Some records carry hashes of the chain, or digests, in their own members. With `omit_arguments` each of them is blinded the same way, HMAC-SHA256 of its hex text under the sink's key, and `stream.blinded` lists the paths that line blinded:
+
+- `single_writer.expected_hash`, `single_writer.found_hash`, `single_writer.head_hash` and `single_writer.unreadable_marker_sha256` (the record of an acknowledged single-writer latch);
+- `tenancy.platform_genesis`, `tenancy.default_head_hash`, `tenancy.platform_first_hash` and `tenancy.marker` (the records that turn tenancy on);
+- `result.digest` of `tool_result` records (a tool that echoes its input makes it depend on the arguments);
+- `id_jag_ceiling.claims_digest` of root token records;
+- `chain_digest` of every record. An admin record has no token chain and carries the digest of `null`, so its blinded value says nothing. For the others it is a SHA-256 of the chain as JSON, is not signed, and covers each token's capabilities and constraints, so a guess at a chain (a limit in a constraint, say) could be checked against it.
+
+The blind key belongs to one sink of one chain (the default chain, a tenant's chain, or the platform chain each have their own), so a blinded hash matches only lines of the same chain. Within one chain a blinded entry hash equals the `blinded_entry_hash` of that record's own line, so you can still find the record a single-writer acknowledgement names (its hashes are of heads of its own chain). The tenancy members that name another chain do not match that chain's lines: `tenancy.default_head_hash` (on the platform chain's first record, it names the default chain's head) and, on the default chain's record, `tenancy.platform_first_hash` and `tenancy.platform_genesis` (both of the platform chain). `result.size` stays as it is. It can still tell something about an answer that echoes its input: if that matters, leave `tool_result` out with `kinds`.
 
 ## Limits
 

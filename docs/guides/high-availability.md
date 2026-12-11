@@ -11,7 +11,7 @@ It gives:
 - **attenuo keeps serving when one server stops.** A planned stop (`SIGTERM`, a rolling update, a drained node) hands over in about a second: the new leader serves from then on. But while `[token] dpop` is on (`"optional"` by default), `GET /leaderz` and the Kubernetes leader label follow only after the new leader's DPoP fence, about 20 seconds later, so a load balancer that routes on them sends it no traffic until then. A crash hands over once the lease runs out (`[store] leader_ttl_seconds`, 5 seconds by default), and `/leaderz` follows after the same fence. See [Failover times](#failover-times).
 - **One leader at a time.** Every write checks the leader's epoch in the database, so a server that lost the lead (a pause, a network cut) cannot write after another took over. It stops serving on its own before its lease runs out (the self-fence), and answers `503 not_leader` ([leader fencing](../reference/http-api.md#leader-fencing)).
 - **Nothing is lost between nodes.** Leases, revocations, approvals, run limits, single-use markers and the audit log are in the database. A token issued by one node is renewed or revoked on the next.
-- **The new leader enforces its own files.** At each takeover it reads its keys, policies, operators and agents again, and refuses to lead if they differ from what the last leader enforced, unless you accept the change ([digest check](../reference/http-api.md#leader-fencing)).
+- **The new leader enforces its own files.** At each takeover it reads its keys, policies, operators and agents again (with console sign-in on, the operators reload reads the console's role mappings too, which count as their own set, `console_roles`, with the sign-in settings the node started with), and refuses to lead if they differ from what the last leader enforced, unless you accept the change ([digest check](../reference/http-api.md#leader-fencing)).
 
 It does not give:
 
@@ -27,7 +27,7 @@ It does not give:
 - **Three logins, made by `roles.sql`** (below): `attenuo_migrate` owns the schema and is used only by `attenuo store migrate`; `attenuo_runtime_a` and `attenuo_runtime_b` are the servers' logins (two, so a password can be rotated without a stop); a prune login, a member of `attenuo_prune` only, if you prune the log or ship checkpoints.
 - **TLS to the database** with `tls = "verify-full"` and the CA, unless the database is on a Unix socket or on the same host.
 - **Direct connections, or a pooler in session mode.** A pooler in transaction mode (PgBouncer's default) is refused at start.
-- **The same files on every node:** the issuer key, the policies, the operators and the agents. Different files stop a standby from taking over.
+- **The same files on every node:** the issuer key, the policies, the operators and the agents, and with console sign-in the same `[admin_ui.oidc]` (its role mappings and the keys listed under [changing console sign-in](#changing-console-sign-in)). Different files stop a standby from taking over.
 - **Clocks in step** with the database's, within `[store] max_clock_skew_ms` (2 seconds by default).
 - **A replication mode you can stand behind** (`synchronous`, `storage` or `async_accepted`) and, unless you attest you run without one, an `[audit.sink]` that can be read back, so a database that lost commits is found ([Postgres durability](postgres-durability.md)).
 
@@ -193,6 +193,13 @@ To upgrade:
 6. Only when every node runs the new version, and only if the release notes say so, run `attenuo store activate-format`. It is a one-way door: older versions refuse to lead after it.
 
 To roll back before step 6: stop the new nodes and start the old version, if the schema is still compatible with it; otherwise restore the backup of step 1. After step 6 there is no rollback but a restore, and a restore rolls back leases, revocations and the audit log to the backup.
+
+## Changing console sign-in
+
+With `[admin_ui.oidc]` on, the cluster's digest set `console_roles` holds the role mappings and these keys: `issuer`, `client_id`, `scopes`, `tenant_claims`, `step_up_acr`, `step_up_max_age_seconds`, `allow_token_login`, `session_idle_minutes`, `session_max_hours`, and `[admin_ui] allow_write`. Not `redirect_uri` or the client secret, which each node may have its own of.
+
+- **Role mappings.** Edit `[[admin_ui.oidc.roles]]` on every node, then run the operators reload on the leader. It records the new mappings in force. A standby whose file still has the old ones does not take over.
+- **The other keys, and turning the section on or off.** These are read only at start, and a reload does not change them. A rolling restart does not work on its own: the first restarted standby has values the leader did not enforce, so its takeover is refused (`cluster_digest_mismatch`, `differing` names `console_roles`). Turning sign-in on adds the set and turning it off removes it, and either one counts as a difference. Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, the value being `in_force.accept_value` from its `GET /admin/cluster`, or `accept_value` from the refusal's log line. Until then no node serves. A node keeps the values it started with: `GET /admin/cluster` shows no drift for a file changed after the start, until that node restarts.
 
 ## Rotating the database password
 

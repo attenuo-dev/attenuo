@@ -403,8 +403,9 @@ pub struct Metrics {
     /// Operator actions that took effect without their audit record, by tool
     /// ([`attenuo_audit::SLACK_TOOLS`]).
     admin_actions_unaudited: [AtomicU64; UNAUDITED_TOOLS.len()],
-    /// Console sign-in (`[admin_ui.oidc]`) is on: `console_token_logins_total` is written
-    /// only then, so a server without it writes the series it always wrote.
+    /// Console sign-in (`[admin_ui.oidc]`) is on: `console_token_logins_total`, and the
+    /// `console_roles` set of the cluster's drift and mismatch series, are written only then,
+    /// so a server without it writes the series it always wrote.
     console_sso: std::sync::atomic::AtomicBool,
     /// Logins to the console with an admin token while sign-in is on (break-glass).
     console_token_logins: AtomicU64,
@@ -1039,7 +1040,8 @@ impl Metrics {
         }
     }
 
-    /// Console sign-in is on: write `console_token_logins_total` from now on.
+    /// Console sign-in is on: write `console_token_logins_total`, and the `console_roles` set
+    /// of `cluster_digest_drift` and `cluster_takeover_digest_mismatches_total`, from now on.
     pub fn console_sso_on(&self) {
         self.console_sso.store(true, Ordering::Relaxed);
     }
@@ -2146,12 +2148,24 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.takeover_backoffs.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_takeover_backoffs_total {n}");
-        // The sets of `[tenancy]` only with tenancy on: without it the series are as before.
-        let sets = if self.tenancy_digest_sets.load(Ordering::Relaxed) {
-            &crate::cluster_status::DRIFT_SETS[..]
-        } else {
-            &crate::cluster_status::DRIFT_SETS[..crate::cluster_status::SETS.len()]
-        };
+        // The sets of `[tenancy]` only with tenancy on, and the console's role mappings only
+        // with console sign-in on: without them the series are as before.
+        let tenancy = self.tenancy_digest_sets.load(Ordering::Relaxed);
+        let console = self.console_sso.load(Ordering::Relaxed);
+        let sets: Vec<(usize, &str)> = crate::cluster_status::DRIFT_SETS
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, set)| {
+                if *i < crate::cluster_status::SETS.len() {
+                    true
+                } else if *set == crate::cluster_status::CONSOLE_ROLES {
+                    console
+                } else {
+                    tenancy
+                }
+            })
+            .collect();
         header_lines(
             out,
             "cluster_takeover_digest_mismatches_total",
@@ -2159,7 +2173,7 @@ impl Metrics {
              the last leader recorded (Postgres), by set. Always 0 on SQLite.",
             "counter",
         );
-        for (i, set) in sets.iter().enumerate() {
+        for &(i, set) in &sets {
             let n = counters.map_or(0, |c| {
                 c.takeover_digest_mismatches[i].load(Ordering::Relaxed)
             });
@@ -2176,7 +2190,7 @@ impl Metrics {
              set. Always 0 on SQLite.",
             "gauge",
         );
-        for (i, set) in sets.iter().enumerate() {
+        for &(i, set) in &sets {
             let n = counters.map_or(0, |c| c.digest_drift[i].load(Ordering::Relaxed));
             let _ = writeln!(out, "{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} {n}");
         }
@@ -3337,6 +3351,38 @@ mod tests {
         for set in ["tenants", "platform_keys"] {
             assert!(drift.contains(&format!("{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} 0")));
         }
+    }
+
+    /// The `console_roles` set of the drift and mismatch series is written only with console
+    /// sign-in on (finding C of the outside audit): one sample each, after the tenancy sets,
+    /// with the count the node keeps.
+    #[test]
+    fn the_console_roles_digest_set_is_written_only_with_sign_in() {
+        let m = Metrics::new();
+        let counters = Arc::new(crate::cluster::ClusterCounters::default());
+        m.watch_cluster(Arc::clone(&counters));
+        let set = crate::cluster_status::drift_set("console_roles").unwrap();
+        counters.digest_drift[set].store(1, Ordering::SeqCst);
+        counters.takeover_digest_mismatches[set].store(3, Ordering::SeqCst);
+        let drift = format!("{PREFIX}_cluster_digest_drift{{set=\"console_roles\"}} 1\n");
+        let refused = format!(
+            "{PREFIX}_cluster_takeover_digest_mismatches_total{{set=\"console_roles\"}} 3\n"
+        );
+        let out = m.render();
+        assert!(!out.contains("set=\"console_roles\""), "{out}");
+        m.console_sso_on();
+        let out = m.render();
+        assert!(out.contains(&drift), "{out}");
+        assert!(out.contains(&refused), "{out}");
+        assert!(!out.contains("set=\"guard\""), "tenancy is off: {out}");
+        m.show_tenancy_digest_sets();
+        let out = m.render();
+        let sets: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with(&format!("{PREFIX}_cluster_digest_drift{{")))
+            .map(|l| l.split('"').nth(1).unwrap())
+            .collect();
+        assert_eq!(sets, crate::cluster_status::DRIFT_SETS);
     }
 
     /// The TLS series are written at zero from the start, with a fixed label set.

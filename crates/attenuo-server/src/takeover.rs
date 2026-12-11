@@ -295,6 +295,9 @@ struct InForce {
     keyring: Arc<crate::tenancy::keys::Keyring>,
     /// The platform guard (the guard reload, with `[tenancy]` on).
     guard: Arc<crate::tenant::GuardInForce>,
+    /// The console's role mappings (`[[admin_ui.oidc.roles]]`, which the operators reload
+    /// swaps), with console sign-in on.
+    console_roles: Option<Arc<Vec<crate::config::ConsoleRoleMapping>>>,
 }
 
 impl InForce {
@@ -314,6 +317,7 @@ impl InForce {
             tenants: state.tenants().others(),
             keyring: state.tenants().keyring(),
             guard: state.tenants().guard_in_force(),
+            console_roles: state.console_oidc().map(|o| o.roles()),
         }
     }
 
@@ -371,6 +375,9 @@ impl InForce {
             }
             state.tenants().put_back_others(c, self.tenants);
             state.tenants().replace_guard(c, self.guard);
+            if let (Some(oidc), Some(roles)) = (state.console_oidc(), self.console_roles) {
+                oidc.set_roles(roles.as_ref().clone());
+            }
             replaced = Some(
                 state
                     .tenants()
