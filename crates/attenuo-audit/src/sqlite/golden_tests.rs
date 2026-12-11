@@ -153,6 +153,13 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
     r
 }
 
+/// The prune record of the second prune: [`prune_record`] with another record id.
+fn second_prune_record(arguments: &Value) -> DecisionRecord {
+    let mut r = prune_record(arguments);
+    r.id = uuid::Uuid::from_u128(9_001);
+    r
+}
+
 fn limits() -> PruneLimits {
     PruneLimits {
         min_age: time::Duration::ZERO,
@@ -316,8 +323,12 @@ fn golden_run() -> (String, String) {
     );
 
     // Prunes: refusals first, then one that commits.
-    let prune = |what: &str, through: u64, digest: Option<&str>, limits: &PruneLimits| {
-        let out = log.prune_through(through, digest.map(str::to_string), limits, prune_record);
+    let prune_with = |what: &str,
+                      through: u64,
+                      digest: Option<&str>,
+                      limits: &PruneLimits,
+                      make: fn(&Value) -> DecisionRecord| {
+        let out = log.prune_through(through, digest.map(str::to_string), limits, make);
         note(
             what,
             match out {
@@ -332,6 +343,9 @@ fn golden_run() -> (String, String) {
                 Err(e) => format!("err {e}"),
             },
         );
+    };
+    let prune = |what: &str, through: u64, digest: Option<&str>, limits: &PruneLimits| {
+        prune_with(what, through, digest, limits, prune_record);
     };
     prune("not at a checkpoint", 5, Some("aa"), &limits());
     prune(
@@ -395,7 +409,8 @@ fn golden_run() -> (String, String) {
     );
     // A prune whose head has no checkpoint signs twice before its transaction, each within
     // its own budget; the signer signs the "after" checkpoint after the commit.
-    prune("second prune", 16, None, &limits());
+    // Its record has an id of its own: a record id is in a chain once (schema 21).
+    prune_with("second prune", 16, None, &limits(), second_prune_record);
     batch("last", vec![record(29)], false, &[false]);
 
     let events = events.lock().unwrap().join("\n");
@@ -419,6 +434,10 @@ fn golden_run() -> (String, String) {
 /// The bytes of a checkpoint signed at a boundary did not change: `sign cdddb507ff967f97`
 /// (the boundary 4) and `sign 82d16b627180fe7d` (the boundary 8, signer down) sign the same
 /// messages as before, and the anchor and the checkpoints of a prune sign the prune's time.
+///
+/// Recorded again for schema 21, where a record id is in a chain once: the second prune's
+/// record has an id of its own, so the two signatures over the chain past it
+/// (`budget 19` and `budget 20`) and the rows' digest changed; nothing else did.
 const GOLDEN_EVENTS: &[&str] = &[
     "commit 3 synchronous=1",
     "three: ok 1, ok 2, ok 3",
@@ -494,11 +513,11 @@ const GOLDEN_EVENTS: &[&str] = &[
     "hook checkpoint 24 at 2026-10-23T12:00:27Z",
     "after the prune: ok 24, ok 25",
     "sign 0ba1246236e24092 budget 18 good",
-    "sign 71b0a244ea408f71 budget 19 good",
+    "sign 44efd8f3158aa069 budget 19 good",
     "prune 16 synchronous=2",
     "hook checkpoint 25 at 2026-10-24T00:00:00Z",
     "hook anchor 16 prune 26",
-    "sign 9a53d7b1c7959ff2 budget 20 good",
+    "sign 578d1b17d9d69ed0 budget 20 good",
     "checkpoint 26 synchronous=2",
     "hook checkpoint 26 at 2026-10-24T00:00:00Z",
     "second prune: anchor 16 prune 26 before Some(25) after Some(26) already false",
@@ -507,7 +526,7 @@ const GOLDEN_EVENTS: &[&str] = &[
 ];
 
 /// SHA-256 of [`rows`] at the end of the run, recorded on the same code.
-const GOLDEN_ROWS_SHA256: &str = "69c9b0861b5cb7e5b48968a1c23771737123cf8795ea37f55143f04d559cdf38";
+const GOLDEN_ROWS_SHA256: &str = "4c12a696c1deb0252477a8a9b95c68ea4e50011d85461357099f0d4eb69e3078";
 
 #[test]
 fn the_append_and_prune_paths_write_the_golden_bytes() {

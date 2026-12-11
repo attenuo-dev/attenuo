@@ -26,7 +26,8 @@ use source_scan::{ident_byte, lex, literals, workspace_sources};
 /// The lease-store tables that hold a `tenant` column (`lease_prune_state` and
 /// `lease_prune_runs` on Postgres only, where the lease-prune sweep state is kept in the
 /// database), the tables of the tenants' audit chains (schema 14; `tenant_audit_heads` on
-/// Postgres only), and the pending records (schema 15, Postgres only).
+/// Postgres only), the pending records (schema 15, Postgres only), and the tables of the
+/// customer-held keys (schema 21).
 const TABLES: &[&str] = &[
     "leases",
     "lease_bindings",
@@ -51,6 +52,9 @@ const TABLES: &[&str] = &[
     "tenant_checkpoints",
     "tenant_audit_anchors",
     "audit_pending",
+    "encryption_keys",
+    "encryption_state",
+    "encryption_forget",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
@@ -127,6 +131,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT {} FROM {} {filter} ORDER BY {}",
         "`attenuo store import`: reads every row of the file for the copy to Postgres, every \
          tenant's rows with their `tenant` (a column of the copy like any other)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT EXISTS (SELECT 1 FROM {}{filter})",
+        "`attenuo store import`: the check that the file holds no key row, sealing time or \
+         forget marker of any tenant, and no wrapped blind key (schema 21), which this version \
+         does not import; it reads no row's data",
     ),
     (
         "attenuo-audit/src/sqlite/span_counts.rs",

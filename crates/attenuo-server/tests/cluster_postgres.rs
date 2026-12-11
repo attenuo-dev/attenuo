@@ -2417,7 +2417,8 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
              a.record_id, a.at, a.decision, a.reason, a.originating_subject, a.agents, \
              a.chain_depth, a.chain_digest, a.leases, a.server, a.tool, a.arguments_digest, \
              a.session_id, a.policy_ids, a.record_json, a.kind, a.chain_id, a.epoch \
-             FROM audit a, audit p WHERE a.seq = {h} AND p.seq = {}",
+             FROM ({}) a, audit p WHERE a.seq = {h} AND p.seq = {}",
+            rows_with_record_id_of(to),
             to - 1
         )
     };
@@ -2427,7 +2428,8 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
             let hash = |tx: &mut attenuo_audit::postgres::TestTx<'_, '_>, seq: u64, prev: &str| {
                 tx.value_text(&format!(
                     "SELECT audit_entry_hash({seq}, '{prev}', \
-                     (SELECT record_json FROM audit WHERE seq = {h}))"
+                     (SELECT record_json FROM ({}) a WHERE seq = {h}))",
+                    rows_with_record_id_of(seq)
                 ))
             };
             let head = tx.value_text(&format!("SELECT entry_hash FROM audit WHERE seq = {h}"))?;
@@ -3552,6 +3554,20 @@ async fn signed_by(node: &Node, kid: &str) -> Vec<u64> {
         .collect()
 }
 
+/// The rows of `audit`, each with a record id (in `record_id` and in its record) that ends in
+/// `n` in place of its last twelve digits: a copy of a row the store wrote must not keep its
+/// record id, which is in the chain once (schema 21).
+fn rows_with_record_id_of(n: u64) -> String {
+    format!(
+        "SELECT c.seq, i.id AS record_id, c.at, c.decision, c.reason, c.originating_subject, \
+         c.agents, c.chain_depth, c.chain_digest, c.leases, c.server, c.tool, \
+         c.arguments_digest, c.session_id, c.policy_ids, \
+         pg_catalog.replace(c.record_json, c.record_id, i.id) AS record_json, c.kind, \
+         c.chain_id, c.epoch FROM audit c, LATERAL (SELECT pg_catalog.left(c.record_id, 24) \
+         || pg_catalog.lpad(pg_catalog.to_hex({n}::bigint), 12, '0') AS id) i"
+    )
+}
+
 /// Plant, with `key`, a copy of the head row at h + 1 and a checkpoint of it: what the holder
 /// of a dropped key and a database credential can add after the drop.
 fn plant_checkpoint_above_head(db: &Db, key: &attenuo_token::DetachedSigner) -> u64 {
@@ -3562,9 +3578,10 @@ fn plant_checkpoint_above_head(db: &Db, key: &attenuo_token::DetachedSigner) -> 
                 u64::try_from(tx.value_i64("SELECT seq FROM audit_head WHERE id = 1")?).unwrap();
             let head = tx.value_text(&format!("SELECT entry_hash FROM audit WHERE seq = {h}"))?;
             let h1 = tx.value_text(&format!(
-                "SELECT audit_entry_hash({}, '{head}', (SELECT record_json FROM audit WHERE \
+                "SELECT audit_entry_hash({}, '{head}', (SELECT record_json FROM ({}) a WHERE \
                  seq = {h}))",
-                h + 1
+                h + 1,
+                rows_with_record_id_of(h + 1)
             ))?;
             let cp =
                 attenuo_audit::Checkpoint::sign(key, h + 1, &h1, time::OffsetDateTime::now_utc())
@@ -3577,11 +3594,15 @@ fn plant_checkpoint_above_head(db: &Db, key: &attenuo_token::DetachedSigner) -> 
                  SELECT {seq}, '{head}', '{h1}', a.record_id, a.at, a.decision, a.reason, \
                  a.originating_subject, a.agents, a.chain_depth, a.chain_digest, a.leases, \
                  a.server, a.tool, a.arguments_digest, a.session_id, a.policy_ids, \
-                 a.record_json, a.kind, a.chain_id, a.epoch FROM audit a WHERE a.seq = {h}; \
+                 a.record_json, a.kind, a.chain_id, a.epoch FROM ({}) a WHERE a.seq = {h}; \
                  UPDATE audit_head SET seq = {seq}, entry_hash = '{h1}' WHERE id = 1; \
                  INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES \
                  ({seq}, '{}', '{}', '{}', '{}')",
-                cp.head_hash, cp.at, cp.kid, cp.signature
+                rows_with_record_id_of(seq),
+                cp.head_hash,
+                cp.at,
+                cp.kid,
+                cp.signature
             ))
         })
         .unwrap();

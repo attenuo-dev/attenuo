@@ -707,7 +707,8 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
             .collect()
     };
     let before = filenodes();
-    let done = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
+    // Up to version 20 and no further, so that the check is migration 20's alone.
+    let done = attenuo_audit::PostgresLeaseStore::migrate_to_for_tests(&config, 20).unwrap();
     assert_eq!((done.version, done.migrated_from), (20, Some(from)));
     assert_eq!(filenodes(), before, "a migration rewrote a table");
     assert_eq!(
@@ -737,8 +738,13 @@ fn migration_20_from(base: &attenuo_audit::PostgresConfig, from: u32) {
         index.contains("UNIQUE") && index.contains("COALESCE(chain"),
         "{index}"
     );
-    // The store opens at version 20 with the migration's guards; the row counts for the
-    // default chain, and is the one found for its key and signer.
+    // Migrated on to this build's version, the store opens with the migrations' guards; the
+    // row counts for the default chain, and is the one found for its key and signer.
+    let on = attenuo_audit::PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(
+        (on.version, on.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(20))
+    );
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
     let log = PostgresAudit::open(&config, &fence).unwrap();
     assert_eq!(
@@ -801,7 +807,10 @@ fn the_undo_of_migration_20_gives_schema_19_and_refuses_chain_rows() {
         catalogue(admin, &undone.schema)
     );
     let again = attenuo_audit::PostgresLeaseStore::migrate(&undone).unwrap();
-    assert_eq!((again.version, again.migrated_from), (20, Some(19)));
+    assert_eq!(
+        (again.version, again.migrated_from),
+        (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(19))
+    );
 
     // A schema with a ceiling of a tenant's chain: the undo refuses and changes nothing.
     let log = signed(&schema, &issuer(), 3);

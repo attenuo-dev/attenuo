@@ -49,7 +49,12 @@ pub(crate) const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 /// The `audit_meta` keys the import understands; any other is refused. The tenancy markers
 /// (`tenancy`, `tenant_import:<tenant>`) are known and refused: this version does not import a
 /// store tenancy was turned on for, or a tenant's import.
-const META_KEYS: &[&str] = &["entry_hash", "dpop_max_iat", "min_reader_version"];
+const META_KEYS: &[&str] = &[
+    "entry_hash",
+    "entry_hash_sealed",
+    "dpop_max_iat",
+    "min_reader_version",
+];
 
 /// The rows of the audit log read per page by the verify.
 const VERIFY_PAGE: i64 = 1000;
@@ -139,7 +144,7 @@ fn value_of(
         )
     };
     let v = row.get_ref(i).map_err(sql)?;
-    let nullable = matches!(ty, Ty::OptText | Ty::OptInt);
+    let nullable = matches!(ty, Ty::OptText | Ty::OptInt | Ty::OptBlob);
     match (v, ty) {
         (ValueRef::Null, _) if nullable => Ok(Value::Null),
         (ValueRef::Null, _) => Err(bad("is NULL")),
@@ -158,7 +163,7 @@ fn value_of(
             }
             Ok(Value::Text(s.to_owned()))
         }
-        (ValueRef::Blob(b), Ty::Blob) => {
+        (ValueRef::Blob(b), Ty::Blob | Ty::OptBlob) => {
             if b.len() > MAX_VALUE_BYTES {
                 return Err(bad(&format!("is larger than {MAX_VALUE_BYTES} bytes")));
             }
@@ -354,6 +359,7 @@ impl Source {
             .chain(["audit_meta"])
             .chain(crate::postgres::import::NOT_COPIED_TABLES.iter().copied())
             .chain(super::tenant_chain::TENANT_CHAIN_TABLES.iter().copied())
+            .chain(crate::postgres::import::ENCRYPTION_TABLES.iter().copied())
             .collect();
         expected.sort_unstable();
         let found: Vec<&str> = tables.iter().map(String::as_str).collect();
@@ -459,6 +465,41 @@ impl Source {
                 ));
             }
         }
+        // Customer-held encryption keys (schema 21) are not imported by this version: a file
+        // that holds a key row, a sealing time or a forget marker, or an export cursor whose
+        // blind key is wrapped, is refused, never imported without them.
+        for table in crate::postgres::import::ENCRYPTION_TABLES
+            .iter()
+            .copied()
+            .chain(["audit_export_cursors"])
+        {
+            let filter = if table == "audit_export_cursors" {
+                " WHERE blind_key_wrapped IS NOT NULL"
+            } else {
+                ""
+            };
+            let rows: i64 = conn
+                .query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM {}{filter})", quoted(table)),
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if rows != 0 {
+                return Err(refuse(
+                    "encryption",
+                    format!(
+                        "table {table} holds {}: the file was written with customer-held \
+                         encryption keys, which this version does not import",
+                        if filter.is_empty() {
+                            "rows"
+                        } else {
+                            "a cursor whose blind key is wrapped"
+                        }
+                    ),
+                ));
+            }
+        }
         // `audit_meta`: only keys this build knows; a latch marker or an acknowledgement that
         // is not in the log yet is refused (ADR-0038).
         let meta: Vec<(String, String)> = conn
@@ -471,10 +512,12 @@ impl Source {
                 )
             })?;
         let mut entry_hash = None;
+        let mut entry_hash_sealed = None;
         let mut reader = None;
         for (key, value) in meta {
             match key.as_str() {
                 "entry_hash" => entry_hash = Some(value),
+                "entry_hash_sealed" => entry_hash_sealed = Some(value),
                 "min_reader_version" => {
                     let Some(v) = crate::log::parse_reader_version(&value) else {
                         return Err(refuse(
@@ -567,6 +610,17 @@ impl Source {
                     "audit_meta entry_hash is {:?}; this build imports logs hashed with \
                      {ENTRY_HASH_VERSION:?} only",
                     entry_hash.map(|v| v.chars().take(64).collect::<String>())
+                ),
+            ));
+        }
+        if entry_hash_sealed.as_deref() != Some(crate::seal::ENTRY_HASH_SEALED_VERSION) {
+            return Err(refuse(
+                "unknown_schema",
+                format!(
+                    "audit_meta entry_hash_sealed is {:?}, which schema 21 writes as {:?}: \
+                     the file was changed outside attenuo",
+                    entry_hash_sealed.map(|v| v.chars().take(64).collect::<String>()),
+                    crate::seal::ENTRY_HASH_SEALED_VERSION
                 ),
             ));
         }

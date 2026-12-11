@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 20;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 21;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1174,6 +1174,511 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
     )
 }
 
+/// Version 21: the schema of customer-held encryption keys (ADR-0040 section 8), as SQLite's
+/// version 21 has it. Nothing writes the new forms yet: with `[encryption]` absent (the only
+/// setting a server starts with) every row is written as before.
+///
+/// - **Record ids unique among a chain's rows.**`audit_record_id_idx` on `audit (record_id)` and
+///   `tenant_audit_record_id_idx` on `tenant_audit (tenant, record_id)` are made again as
+///   unique indexes, so a copy of a retained row's record (clear or sealed) cannot be
+///   appended under another seq. The rows a prune deleted are no longer in the index: a copy
+///   of an archived record can be appended after the prune, and only a verify of the archive
+///   with the live rows finds it. Each index reads its table once, under a lock that holds
+///   off writes to the table while it is built, and writes no row; a chain that holds a record
+///   id twice stops the step, naming the index.
+/// - **Entry hash v3.** `audit_entry_hash_sealed` is the hash of a sealed entry: SHA-256, hex,
+///   of the canonical JSON `["attenuo-audit-entry-v3", seq, prev_hash, envelope]`
+///   (`seal::entry_hash_sealed`).
+///   `audit_chain_check` and `tenant_audit_chain_check` are made again with one change each: a
+///   row whose record has a `sealed` member is an envelope, hashed with v3, and only
+///   `attenuo-sealed-record-v1` is one; every other row is hashed with v2, as before. The
+///   envelope carries `id`, `at` and `tenant` under the record's names, so the other checks
+///   read it as they read a record. Its `dek` must be a JSON string. A sealed row is taken
+///   only once `audit_meta.min_reader_version` is at least 3, the record format of sealed
+///   records, which only the schema's owner raises (`attenuo store enable-encryption`, as
+///   ADR-0040 section 8 says): before that the runtime role cannot write one, whatever key
+///   rows it writes. It is taken only when its envelope's `dek` also names a `dek` key row of
+///   its tenant (`default` for the default chain), read when the row is inserted and locked
+///   `FOR KEY SHARE` until the row commits, so a shred of that key waits for the insert, and
+///   an insert waits for a shred of its key and is then refused. A row written before a shred
+///   stays as it is. A key row the runtime role writes itself passes this second check: it
+///   says only that the store holds a key of that id, and the signer checks that the key
+///   opens the row. The lookup reads under the writer's row-level security: the store appends
+///   to the default chain in the default tenant's scope, and a writer in another scope sees
+///   (or locks) no key row of `default`, so its sealed row is refused. `audit_pending_check`
+///   refuses a pending envelope of another form, before the format is raised, or under a key
+///   the store does not hold, the same way; the delete guard
+///   of the pending records is unchanged (the same text moves into the chain). Nothing in
+///   attenuo computes v3 yet: the verify of a chain that holds a sealed row comes with the
+///   code that writes them.
+/// - **`entry_hash_sealed`.** `audit_meta` gets `entry_hash_sealed` =
+///   `attenuo-audit-entry-v3`, the construction of sealed entries the schema accepts.
+///   `audit_meta_guard` is made again so that it is inserted only by the schema's owner and,
+///   as `entry_hash`, never changed or deleted by anyone.
+/// - **Key rows.** `encryption_keys` holds the wrapped DEKs and index keys of each tenant
+///   (`default` and `platform` included), one per `(tenant, dek_id)`, with their commitment,
+///   state and claim; `encryption_state` the time each tenant's lease-store values were all
+///   sealed; `encryption_forget` the generation of each tenant's forget marker. All three
+///   have row-level security as the other tenant tables. The runtime role inserts key rows
+///   and changes only their `state`, `claimed_by`, `claimed_epoch` and `retired_at`; it
+///   deletes none. `encryption_shred(tenant)`, `SECURITY DEFINER`, not executable by
+///   `PUBLIC`, is the one way a key row is deleted: it deletes every key row of one tenant
+///   (never `default` or `platform`), in a transaction scoped to that tenant, and advances the
+///   tenant's forget marker in the same call. `values_sealed_at`, once set, never
+///   changes, and no `encryption_state` row is deleted (`encryption_state_guard`); a forget
+///   marker starts at 1, moves up by exactly one, and is never deleted
+///   (`encryption_forget_guard`). The times are RFC 3339 as `audit.at` is: a check of their
+///   form, and a cast to `timestamptz` in `encryption_keys_guard` and
+///   `encryption_state_guard` that refuses a time of that form that is no time (a month 99,
+///   an offset past 15:59). `claimed_by`
+///   is a node id (`<name>/<32 hex digits>`). The key rows of `default` and `platform` are
+///   never shredded, so a key row the runtime role writes for them stays: a wrong one fails
+///   its unwrap or its commitment check when read, which refuses the tenant's use of it (it
+///   fails closed), and only the schema's owner removes it.
+/// - **Wrapped blind keys.** `audit_export_cursors` and `tenant_export_cursors` get
+///   `blind_key_wrapped` (bytea, null); `blind_key` may be null, and a check holds each row to
+///   exactly one of the two. Their guards are made again to keep both columns as they were
+///   written.
+///
+/// The platform scope is set first (the rule of version 13); no row is rewritten: every
+/// change to a table is to the catalogue, a new index or a check that reads the rows once.
+const V21: &str = concat!(
+    r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+DROP INDEX audit_record_id_idx;
+CREATE UNIQUE INDEX audit_record_id_idx ON audit (record_id);
+DROP INDEX tenant_audit_record_id_idx;
+CREATE UNIQUE INDEX tenant_audit_record_id_idx ON tenant_audit (tenant, record_id);
+CREATE FUNCTION audit_entry_hash_sealed(seq BIGINT, prev_hash TEXT, envelope TEXT) RETURNS TEXT
+    LANGUAGE sql IMMUTABLE STRICT
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+    SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+        '["attenuo-audit-entry-v3",' || seq::text || ',"' || prev_hash || '",'
+        || envelope || ']', 'UTF8')), 'hex')
+$$;
+CREATE OR REPLACE FUNCTION audit_chain_check() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    before TEXT;
+    leader BIGINT;
+BEGIN
+    IF NEW.prev_hash !~ '^[0-9a-f]{64}$' OR NEW.entry_hash !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % has a malformed hash', NEW.seq;
+    END IF;
+    leader := {schema}.cluster_epoch_locked();
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the leader epoch is %',
+            NEW.seq, NEW.epoch, leader;
+    END IF;
+    SELECT * INTO h FROM {schema}.audit_head_row();
+    IF NEW.seq <= h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is not past the head at seq %',
+            NEW.seq, h.head_seq;
+    END IF;
+    IF NEW.seq - 1 = h.head_seq THEN
+        before := h.head_hash;
+    ELSE
+        SELECT a.entry_hash INTO before FROM {schema}.audit a WHERE a.seq = NEW.seq - 1;
+    END IF;
+    IF before IS NULL OR before <> NEW.prev_hash THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % does not link to the row before it',
+            NEW.seq;
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NULL THEN
+        IF NEW.entry_hash IS DISTINCT FROM
+           {schema}.audit_entry_hash(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
+            RAISE EXCEPTION 'attenuo: the audit row at seq % does not hash to its entry_hash',
+                NEW.seq;
+        END IF;
+    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+          OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed in a form this schema does not know',
+            NEW.seq;
+    ELSIF NEW.entry_hash IS DISTINCT FROM
+          {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % does not hash to its entry_hash',
+            NEW.seq;
+    ELSIF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed, and a sealed record needs '
+            'min_reader_version 3', NEW.seq;
+    ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = 'default'
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                      FOR KEY SHARE) THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is sealed under a key the store does not hold',
+            NEW.seq;
+    END IF;
+    IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % names another record id', NEW.seq;
+    END IF;
+    IF NEW.at IS NULL OR NEW.at IS DISTINCT FROM (NEW.record_json::json ->> 'at')
+       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+                     '([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % names another time than its record',
+            NEW.seq;
+    END IF;
+    -- A date that does not exist (February 30) fails in the cast. A time more than a day
+    -- ahead of the clock is refused: every row a prune deletes must be old enough, so a row
+    -- dated far ahead would stop the prunes for good. The schema's owner (an import) is not
+    -- held to it.
+    IF NEW.at::timestamptz > pg_catalog.clock_timestamp() + interval '1 day'
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is dated more than a day ahead of the '
+            'clock', NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_audit_chain_check() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+    before TEXT;
+    leader BIGINT;
+    v2_from BIGINT;
+    form_version INTEGER;
+BEGIN
+    IF NEW.prev_hash !~ '^[0-9a-f]{64}$' OR NEW.entry_hash !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % has a malformed hash',
+            NEW.tenant, NEW.seq;
+    END IF;
+    leader := {schema}.cluster_epoch_locked();
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is of epoch %, the leader '
+            'epoch is %', NEW.tenant, NEW.seq, NEW.epoch, leader;
+    END IF;
+    SELECT * INTO h FROM {schema}.tenant_audit_head_row(NEW.tenant);
+    IF NEW.seq <= h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is not past the head at '
+            'seq %', NEW.tenant, NEW.seq, h.head_seq;
+    END IF;
+    IF NEW.seq - 1 = h.head_seq THEN
+        before := h.head_hash;
+    ELSE
+        SELECT a.entry_hash INTO before FROM {schema}.tenant_audit a
+            WHERE a.tenant = NEW.tenant AND a.seq = NEW.seq - 1;
+    END IF;
+    IF before IS NULL OR before <> NEW.prev_hash THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not link to the row '
+            'before it', NEW.tenant, NEW.seq;
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NULL THEN
+        IF NEW.entry_hash IS DISTINCT FROM
+           {schema}.audit_entry_hash(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
+                'entry_hash', NEW.tenant, NEW.seq;
+        END IF;
+    ELSIF (NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+          OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed in a form this '
+            'schema does not know', NEW.tenant, NEW.seq;
+    ELSIF NEW.entry_hash IS DISTINCT FROM
+          {schema}.audit_entry_hash_sealed(NEW.seq, NEW.prev_hash, NEW.record_json) THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % does not hash to its '
+            'entry_hash', NEW.tenant, NEW.seq;
+    ELSIF COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed, and a sealed '
+            'record needs min_reader_version 3', NEW.tenant, NEW.seq;
+    ELSIF NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
+                      AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                      FOR KEY SHARE) THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is sealed under a key the '
+            'store does not hold', NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another record id',
+            NEW.tenant, NEW.seq;
+    END IF;
+    SELECT c.v2_from_seq, c.genesis_version INTO v2_from, form_version FROM {schema}.chain_meta c
+        WHERE c.tenant = NEW.tenant;
+    IF v2_from IS NULL THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % needs its chain_meta row',
+            NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.seq >= v2_from THEN
+        IF NEW.tenant IS DISTINCT FROM (NEW.record_json::json ->> 'tenant') THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another tenant in '
+                'its record', NEW.tenant, NEW.seq;
+        END IF;
+        IF form_version = 1 AND NEW.seq = v2_from
+           AND NOT EXISTS (SELECT 1 FROM {schema}.tenant_checkpoints k
+                           WHERE k.tenant = NEW.tenant AND k.seq = v2_from - 1) THEN
+            RAISE EXCEPTION 'attenuo: the first row of tenant % after its imported section needs the checkpoint of its head',
+                NEW.tenant;
+        END IF;
+    ELSE
+        IF (NEW.record_json::json -> 'tenant') IS NOT NULL THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is in the imported '
+                'section and names a tenant in its record', NEW.tenant, NEW.seq;
+        END IF;
+        IF NOT pg_catalog.pg_has_role(current_user,
+               (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID),
+               'MEMBER') THEN
+            RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is in the imported '
+                'section, written only by the schema''s owner', NEW.tenant, NEW.seq;
+        END IF;
+    END IF;
+    IF NEW.at IS NULL OR NEW.at IS DISTINCT FROM (NEW.record_json::json ->> 'at')
+       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+                     '([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % names another time than '
+            'its record', NEW.tenant, NEW.seq;
+    END IF;
+    IF NEW.at::timestamptz > pg_catalog.clock_timestamp() + interval '1 day'
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the audit row of tenant % at seq % is dated more than a day '
+            'ahead of the clock', NEW.tenant, NEW.seq;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION audit_pending_check() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
+        RAISE EXCEPTION 'attenuo: a pending record names another record id';
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NOT NULL
+       AND ((NEW.record_json::json ->> 'sealed') IS DISTINCT FROM 'attenuo-sealed-record-v1'
+            OR pg_catalog.json_typeof(NEW.record_json::json -> 'dek') IS DISTINCT FROM 'string') THEN
+        RAISE EXCEPTION 'attenuo: a pending record is sealed in a form this schema does not know';
+    END IF;
+    IF (NEW.tenant = 'default' AND (NEW.record_json::json ->> 'tenant') IS NOT NULL)
+       OR (NEW.tenant <> 'default'
+           AND NEW.tenant IS DISTINCT FROM (NEW.record_json::json ->> 'tenant')) THEN
+        RAISE EXCEPTION 'attenuo: a pending record of tenant % names another tenant',
+            NEW.tenant;
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NOT NULL
+       AND COALESCE((SELECT m.value::bigint FROM {schema}.audit_meta m
+                    WHERE m.key = 'min_reader_version'), 1) < 3 THEN
+        RAISE EXCEPTION 'attenuo: a pending record is sealed, and a sealed record needs '
+            'min_reader_version 3';
+    END IF;
+    IF (NEW.record_json::json -> 'sealed') IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM {schema}.encryption_keys k WHERE k.tenant = NEW.tenant
+                       AND k.purpose = 'dek' AND k.dek_id = (NEW.record_json::json ->> 'dek')
+                       FOR KEY SHARE) THEN
+        RAISE EXCEPTION 'attenuo: a pending record is sealed under a key the store does not hold';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    owner BOOLEAN := pg_catalog.pg_has_role(current_user,
+        (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER');
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF NEW.key = 'min_reader_version' AND NEW.value !~ '^[1-9][0-9]{0,8}$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is a decimal integer from 1, of at most 9 digits';
+    END IF;
+    IF NEW.key = 'dpop_max_iat' AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.key IN ('entry_hash', 'entry_hash_sealed', 'min_reader_version',
+                       'import_from_sqlite')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written by a migration', NEW.key;
+        END IF;
+        IF (NEW.key = 'tenancy' OR pg_catalog.left(NEW.key, 14) = 'tenant_import:')
+           AND NOT owner THEN
+            RAISE EXCEPTION 'attenuo: audit_meta % is written only by the schema''s owner',
+                NEW.key;
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.key IS DISTINCT FROM OLD.key THEN
+        RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
+    END IF;
+    IF OLD.key = 'tenancy' OR pg_catalog.left(OLD.key, 14) = 'tenant_import:' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is written once and never changed', OLD.key;
+    END IF;
+    IF OLD.key IN ('entry_hash', 'entry_hash_sealed') AND NEW.value IS DISTINCT FROM OLD.value THEN
+        RAISE EXCEPTION 'attenuo: the entry hash construction never changes';
+    END IF;
+    IF OLD.key = 'min_reader_version' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is changed by a migration';
+    END IF;
+    IF OLD.key = 'import_from_sqlite' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT owner THEN
+        RAISE EXCEPTION 'attenuo: audit_meta import_from_sqlite is written by an import';
+    END IF;
+    IF OLD.key IN ('min_reader_version', 'dpop_max_iat')
+       AND NEW.value::bigint < OLD.value::bigint THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % only grows', OLD.key;
+    END IF;
+    RETURN NEW;
+END $$;
+INSERT INTO audit_meta (key, value) VALUES ('entry_hash_sealed', 'attenuo-audit-entry-v3');
+ALTER TABLE audit_export_cursors ALTER COLUMN blind_key DROP NOT NULL;
+ALTER TABLE audit_export_cursors ADD COLUMN blind_key_wrapped BYTEA NULL
+    CHECK (length(blind_key_wrapped) BETWEEN 1 AND 1024);
+ALTER TABLE audit_export_cursors ADD CONSTRAINT audit_export_cursors_one_blind_key
+    CHECK ((blind_key IS NULL) <> (blind_key_wrapped IS NULL));
+ALTER TABLE tenant_export_cursors ALTER COLUMN blind_key DROP NOT NULL;
+ALTER TABLE tenant_export_cursors ADD COLUMN blind_key_wrapped BYTEA NULL
+    CHECK (length(blind_key_wrapped) BETWEEN 1 AND 1024);
+ALTER TABLE tenant_export_cursors ADD CONSTRAINT tenant_export_cursors_one_blind_key
+    CHECK ((blind_key IS NULL) <> (blind_key_wrapped IS NULL));
+CREATE OR REPLACE FUNCTION audit_export_cursor_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+BEGIN
+    SELECT * INTO h FROM {schema}.audit_head_row();
+    IF NEW.delivered_seq > h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: an export cursor is not moved past the head';
+    END IF;
+    IF TG_OP = 'UPDATE' AND (NEW.delivered_seq < OLD.delivered_seq
+        OR NEW.name IS DISTINCT FROM OLD.name OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.blind_key IS DISTINCT FROM OLD.blind_key
+        OR NEW.blind_key_wrapped IS DISTINCT FROM OLD.blind_key_wrapped) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor only moves forward';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_export_cursor_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h BIGINT;
+BEGIN
+    SELECT seq INTO h FROM {schema}.tenant_audit_heads WHERE tenant = NEW.tenant;
+    IF NEW.delivered_seq > coalesce(h, 0) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor is not moved past the head';
+    END IF;
+    IF TG_OP = 'UPDATE' AND (NEW.delivered_seq < OLD.delivered_seq
+        OR NEW.tenant IS DISTINCT FROM OLD.tenant
+        OR NEW.name IS DISTINCT FROM OLD.name OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.blind_key IS DISTINCT FROM OLD.blind_key
+        OR NEW.blind_key_wrapped IS DISTINCT FROM OLD.blind_key_wrapped) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor only moves forward';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TABLE encryption_keys (
+    tenant        TEXT   NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    dek_id        TEXT   NOT NULL CHECK (dek_id ~ '^[A-Za-z0-9_-]{1,64}$'),
+    purpose       TEXT   NOT NULL CHECK (purpose IN ('dek', 'index')),
+    kek_backend   TEXT   NOT NULL CHECK (kek_backend ~ '^[a-z0-9-]{1,32}$'),
+    kek_ref       TEXT   NOT NULL CHECK (length(kek_ref) BETWEEN 1 AND 512),
+    kek_version   BIGINT NOT NULL CHECK (kek_version >= 1),
+    wrapped       BYTEA  NOT NULL CHECK (length(wrapped) BETWEEN 1 AND 8192),
+    commitment    TEXT   NOT NULL CHECK (commitment ~ '^[0-9a-f]{64}$'),
+    state         TEXT   NOT NULL CHECK (state IN ('spare', 'active', 'retired')),
+    claimed_by    TEXT   NULL CHECK (claimed_by ~ '^[!-~]{1,64}/[0-9a-f]{32}$'),
+    claimed_epoch BIGINT NULL CHECK (claimed_epoch >= 0),
+    created_at    TEXT   NOT NULL CHECK (created_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    retired_at    TEXT   NULL CHECK (retired_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    PRIMARY KEY (tenant, dek_id),
+    CONSTRAINT encryption_keys_spare_claimed
+        CHECK (state <> 'spare' OR (claimed_by IS NOT NULL AND claimed_epoch IS NOT NULL)),
+    CONSTRAINT encryption_keys_retired_at CHECK ((state = 'retired') = (retired_at IS NOT NULL))
+);
+CREATE TABLE encryption_state (
+    tenant           TEXT PRIMARY KEY CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    values_sealed_at TEXT NULL CHECK (values_sealed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$')
+);
+CREATE TABLE encryption_forget (
+    tenant     TEXT   PRIMARY KEY CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    generation BIGINT NOT NULL CHECK (generation >= 1)
+);
+CREATE FUNCTION encryption_state_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: encryption_state rows are never deleted';
+    END IF;
+    BEGIN
+        PERFORM NEW.values_sealed_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: values_sealed_at of tenant % is not a time', NEW.tenant;
+    END;
+    IF TG_OP = 'INSERT' THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.tenant IS DISTINCT FROM OLD.tenant THEN
+        RAISE EXCEPTION 'attenuo: encryption_state rows are never renamed';
+    END IF;
+    IF OLD.values_sealed_at IS NOT NULL
+       AND NEW.values_sealed_at IS DISTINCT FROM OLD.values_sealed_at THEN
+        RAISE EXCEPTION 'attenuo: the values of tenant % are sealed; values_sealed_at never changes',
+            OLD.tenant;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION encryption_forget_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: encryption_forget rows are never deleted';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.generation IS DISTINCT FROM 1 THEN
+            RAISE EXCEPTION 'attenuo: the forget marker of tenant % starts at 1', NEW.tenant;
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.tenant IS DISTINCT FROM OLD.tenant THEN
+        RAISE EXCEPTION 'attenuo: encryption_forget rows are never renamed';
+    END IF;
+    IF NEW.generation IS DISTINCT FROM OLD.generation + 1 THEN
+        RAISE EXCEPTION 'attenuo: the forget marker of tenant % moves up by one', OLD.tenant;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER encryption_state_changes BEFORE INSERT OR UPDATE OR DELETE ON encryption_state
+    FOR EACH ROW EXECUTE FUNCTION encryption_state_guard();
+CREATE FUNCTION encryption_keys_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    BEGIN
+        PERFORM NEW.created_at::timestamptz, NEW.retired_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: a key row of tenant % holds a time that is not a time',
+            NEW.tenant;
+    END;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER encryption_keys_times BEFORE INSERT OR UPDATE ON encryption_keys
+    FOR EACH ROW EXECUTE FUNCTION encryption_keys_guard();
+CREATE TRIGGER encryption_state_no_truncate BEFORE TRUNCATE ON encryption_state
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER encryption_forget_changes BEFORE INSERT OR UPDATE OR DELETE ON encryption_forget
+    FOR EACH ROW EXECUTE FUNCTION encryption_forget_guard();
+CREATE TRIGGER encryption_forget_no_truncate BEFORE TRUNCATE ON encryption_forget
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+CREATE FUNCTION encryption_shred(p_tenant TEXT) RETURNS BIGINT LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    deleted BIGINT;
+BEGIN
+    IF p_tenant IS NULL OR p_tenant !~ '^[a-z][a-z0-9-]{0,39}$'
+       OR p_tenant IN ('default', 'platform') THEN
+        RAISE EXCEPTION 'attenuo: only the keys of a tenant other than the default and the platform are shredded';
+    END IF;
+    IF NULLIF(pg_catalog.current_setting('attenuo.tenant', true), '') IS DISTINCT FROM p_tenant
+    THEN
+        RAISE EXCEPTION 'attenuo: the keys of tenant % are shredded in a transaction of that tenant',
+            p_tenant;
+    END IF;
+    DELETE FROM {schema}.encryption_keys k WHERE k.tenant = p_tenant;
+    GET DIAGNOSTICS deleted = ROW_COUNT;
+    INSERT INTO {schema}.encryption_forget AS f (tenant, generation) VALUES (p_tenant, 1)
+        ON CONFLICT (tenant) DO UPDATE SET generation = f.generation + 1;
+    RETURN deleted;
+END $$;
+REVOKE ALL ON FUNCTION encryption_shred(TEXT) FROM PUBLIC;
+"#,
+    encryption_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1400,6 +1905,22 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // step incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: 20,
         sql: V20,
+    },
+    Migration {
+        version: 21,
+        description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
+                      `encryption_state` and `encryption_forget` with row-level security, key \
+                      rows deleted only through `encryption_shred` (`SECURITY DEFINER`); record \
+                      ids unique among a chain's rows; the v3 entry hash of a sealed record, taken \
+                      once min_reader_version is 3 and under a key row of its tenant, in both \
+                      chain checks and the pending check; `audit_meta.entry_hash_sealed`, written by \
+                      a migration only; `blind_key_wrapped` beside a nullable `blind_key` on \
+                      both export cursor tables, kept as written; no row is rewritten",
+        // A build of version 20 compares `audit_meta_guard` with the body version 18 wrote
+        // and would refuse the one this step makes again, and it does not know the new
+        // tables; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 21,
+        sql: V21,
     },
 ];
 
@@ -1849,10 +2370,21 @@ const IMPORTED_CHAIN_TRIGGERS: &[(&str, &str, &str)] = &[
     ("chain_meta_insert", "chain_meta", "chain_meta_insert_guard"),
 ];
 
+/// The triggers of version 21: the guards of the encryption state and of the forget markers.
+#[rustfmt::skip]
+const ENCRYPTION_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("encryption_keys_times", "encryption_keys", "encryption_keys_guard"),
+    ("encryption_state_changes", "encryption_state", "encryption_state_guard"),
+    ("encryption_state_no_truncate", "encryption_state", "audit_refuse"),
+    ("encryption_forget_changes", "encryption_forget", "encryption_forget_guard"),
+    ("encryption_forget_no_truncate", "encryption_forget", "audit_refuse"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
 /// with their prune guards from version 15 on, the guard of the tenants' export cursors from
-/// version 17 on, the guards of `tenant_names` from version 18 on, and the guard of an
-/// imported chain's `chain_meta` row from version 19 on.
+/// version 17 on, the guards of `tenant_names` from version 18 on, the guard of an imported
+/// chain's `chain_meta` row from version 19 on, and the guards of the encryption tables from
+/// version 21 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -1869,18 +2401,23 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     if version >= 19 {
         all.extend_from_slice(IMPORTED_CHAIN_TRIGGERS);
     }
+    if version >= 21 {
+        all.extend_from_slice(ENCRYPTION_TRIGGERS);
+    }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
-/// version 15, the notices and the tenants' export cursors from version 17.
+/// version 15, the notices and the tenants' export cursors from version 17, the tables of
+/// encryption keys from version 21.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
         13 => super::LEASE_TENANT_TABLES.to_vec(),
         14 => super::TENANT_TABLES_14.to_vec(),
         15 | 16 => super::TENANT_TABLES_15.to_vec(),
+        17..=20 => super::TENANT_TABLES_17.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -1918,13 +2455,18 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditErro
     // The functions that run as the schema's owner: there, `SECURITY DEFINER` with their
     // `search_path` fixed, and not callable by every role (a write's share lock goes through
     // the fence's; a node's row is written only through the report's).
-    for (name, signature) in [
+    let mut definers = vec![
         ("cluster_fence", "cluster_fence(bigint)"),
         (
             "cluster_node_report",
             "cluster_node_report(text, bytea, text, bigint, text)",
         ),
-    ] {
+    ];
+    // The one way a key row is deleted (version 21).
+    if version >= 21 {
+        definers.push(("encryption_shred", "encryption_shred(text)"));
+    }
+    for (name, signature) in definers {
         let definer: Option<bool> = tx
             .query_opt(
                 "SELECT p.prosecdef \
@@ -1997,15 +2539,43 @@ const V19_GUARDS: &[(&str, &str)] = &[
 /// so it must be the one the migration made.
 const V20_GUARDS: &[(&str, &str)] = &[("audit_key_ceiling_guard", "audit_key_ceilings")];
 
+/// The trigger functions of version 21 the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: the chain checks hash a sealed record with v3 and refuse a record id twice
+/// in a chain; the pending check refuses an unknown sealed form; `audit_meta_guard` keeps
+/// `entry_hash_sealed` to a migration; the cursor guards keep a blind key, clear or wrapped,
+/// as written; the guards of the encryption tables keep a sealing time and a forget marker.
+/// `audit_meta_guard` and `tenant_audit_chain_check` take the place of their earlier entries.
+const V21_GUARDS: &[(&str, &str)] = &[
+    ("audit_chain_check", "audit"),
+    ("tenant_audit_chain_check", "tenant_audit"),
+    ("audit_pending_check", "audit_pending"),
+    ("audit_meta_guard", "audit_meta"),
+    ("audit_export_cursor_guard", "audit_export_cursors"),
+    ("tenant_export_cursor_guard", "tenant_export_cursors"),
+    ("encryption_keys_guard", "encryption_keys"),
+    ("encryption_state_guard", "encryption_state"),
+    ("encryption_forget_guard", "encryption_forget"),
+];
+
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
-/// the migration that made it last.
+/// the migration that made it last (a later entry of a name takes the place of an earlier).
 fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut all: Vec<_> = V18_GUARDS.iter().map(|(n, t)| (*n, *t, V18)).collect();
+    let mut all: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
+    let mut add = |guards: &[(&'static str, &'static str)], sql: &'static str| {
+        for (n, t) in guards {
+            all.retain(|(name, _, _)| name != n);
+            all.push((*n, *t, sql));
+        }
+    };
+    add(V18_GUARDS, V18);
     if version >= 19 {
-        all.extend(V19_GUARDS.iter().map(|(n, t)| (*n, *t, V19)));
+        add(V19_GUARDS, V19);
     }
     if version >= 20 {
-        all.extend(V20_GUARDS.iter().map(|(n, t)| (*n, *t, V20)));
+        add(V20_GUARDS, V20);
+    }
+    if version >= 21 {
+        add(V21_GUARDS, V21);
     }
     all
 }
@@ -2060,8 +2630,8 @@ fn guard_verdict(rows: &[GuardRow], body: Option<&str>, search_path: Option<&str
 }
 
 /// Refuse a schema whose guards of version 18 ([`V18_GUARDS`]), from version 19 those of
-/// version 19 ([`V19_GUARDS`]), and from version 20 those of version 20 ([`V20_GUARDS`]), are
-/// not the migration's.
+/// version 19 ([`V19_GUARDS`]), from version 20 those of version 20 ([`V20_GUARDS`]), and
+/// from version 21 those of version 21 ([`V21_GUARDS`]), are not the migration's.
 fn guard_bodies_ready(tx: &mut Tx<'_>, version: u32) -> Result<(), AuditError> {
     let schema: String = get(
         &tx.query_one("SELECT pg_catalog.current_schema()::text", &[])?,
@@ -2472,6 +3042,29 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  GRANT UPDATE (state, changed_at, record_id) ON tenant_names TO attenuo_runtime;",
             )?;
         }
+        // The encryption tables (version 21): a key row is inserted, then only its state, its
+        // claim and its retirement change; it is deleted only through `encryption_shred`. A
+        // tenant's sealing time and forget marker are inserted and changed, never deleted.
+        let keys: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.encryption_keys') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if keys {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON encryption_keys, encryption_state, \
+                     encryption_forget FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON encryption_keys, encryption_state, encryption_forget \
+                     TO attenuo_runtime;
+                 GRANT UPDATE (state, claimed_by, claimed_epoch, retired_at) ON encryption_keys \
+                     TO attenuo_runtime;
+                 GRANT UPDATE (values_sealed_at) ON encryption_state TO attenuo_runtime;
+                 GRANT UPDATE (generation) ON encryption_forget TO attenuo_runtime;
+                 GRANT EXECUTE ON FUNCTION encryption_shred(TEXT) TO attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -2746,10 +3339,66 @@ mod tests {
         all.extend(super::super::CHAIN_TENANT_TABLES);
         all.extend(super::super::PENDING_TENANT_TABLES);
         all.extend(super::super::NOTIFY_TENANT_TABLES);
+        all.extend(super::super::ENCRYPTION_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
         assert_eq!(all, tenant_tables);
+    }
+
+    /// Version 21 gives row-level security to the three encryption tables and to nothing else,
+    /// sets the platform scope before any statement, and its guards take the place of the
+    /// earlier ones of the same name in the start-up check.
+    #[test]
+    fn version_21_covers_the_encryption_tables_and_nothing_more() {
+        assert_eq!(
+            super::super::ENCRYPTION_TENANT_TABLES,
+            ["encryption_keys", "encryption_state", "encryption_forget"]
+        );
+        for t in super::super::ENCRYPTION_TENANT_TABLES {
+            assert_eq!(
+                V21.matches(&format!("CREATE TABLE {t} (")).count(),
+                1,
+                "{t}"
+            );
+            for line in [
+                format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"),
+                format!("ALTER TABLE {t} FORCE ROW LEVEL SECURITY;"),
+                format!("CREATE POLICY tenant_rows ON {t} AS PERMISSIVE FOR ALL TO PUBLIC "),
+                format!("CREATE POLICY platform_read ON {t} AS PERMISSIVE FOR SELECT TO PUBLIC "),
+            ] {
+                assert_eq!(V21.matches(&line).count(), 1, "{line}");
+            }
+        }
+        assert_eq!(V21.matches("ENABLE ROW LEVEL SECURITY").count(), 3);
+        assert_eq!(V21.matches("CREATE POLICY").count(), 6);
+        let first = V21
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with("--"))
+            .unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+        assert_eq!(tenant_tables_at(20), super::super::TENANT_TABLES_17);
+        assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES);
+        let guards = guards_at(21);
+        for (name, _) in V21_GUARDS {
+            let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(found[0].2, V21, "{name}");
+            assert!(function_body(V21, name, "s").is_some(), "{name}");
+            assert!(function_search_path(V21, name, "s").is_some(), "{name}");
+        }
+        assert_eq!(
+            guards.len(),
+            V18_GUARDS.len() + V19_GUARDS.len() + V20_GUARDS.len() + V21_GUARDS.len() - 2
+        );
+        let at_20 = guards_at(20);
+        assert!(at_20
+            .iter()
+            .any(|(n, _, sql)| *n == "audit_meta_guard" && *sql == V18));
+        assert!(!at_20.iter().any(|(n, _, _)| *n == "encryption_state_guard"));
     }
 
     /// Version 15 gives `audit_pending` its tenant and row-level security, and nothing else
