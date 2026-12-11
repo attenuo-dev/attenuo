@@ -1221,9 +1221,11 @@ async fn the_digests_name_each_loaded_tenant() {
         "[policy]\npolicies_path = \"../acme/policy.cedar\"\n",
     );
     let disk = crate::cluster_status::on_disk(&state).await.unwrap();
+    // beta's keys digest is `unreadable` on disk too: its `tenant.toml` cannot be read, so
+    // whether it enables beta cannot be told.
     assert_eq!(
         memory.differing(&disk.digests),
-        ["tenant:beta", "tenant:gamma"]
+        ["tenant:beta", "tenant:gamma", "tenant-keys:beta"]
     );
     assert_eq!(
         disk.digests.0["tenant:beta"],
@@ -1240,12 +1242,16 @@ async fn the_digests_name_each_loaded_tenant() {
     );
 
     // The report's digest of unchanged files is the load's: after the takeover's reload
-    // (which keeps beta's and gamma's old versions, refused) only those two differ.
+    // (which keeps beta's and gamma's old versions, refused) only beta differs, its files
+    // and, with them unreadable, its keys.
     f.file("gamma", "policy.cedar", POLICY);
     crate::takeover::reload_files(&state).await.unwrap();
     let after = crate::cluster_status::in_memory(&state);
     let disk = crate::cluster_status::on_disk(&state).await.unwrap();
-    assert_eq!(after.differing(&disk.digests), ["tenant:beta"]);
+    assert_eq!(
+        after.differing(&disk.digests),
+        ["tenant:beta", "tenant-keys:beta"]
+    );
     assert!(state.tenants().others().entries["beta"]
         .last_error
         .is_some());

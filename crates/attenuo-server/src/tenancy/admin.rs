@@ -200,6 +200,26 @@ fn changes_json(tenancy: &Tenancy, c: &Changes) -> Value {
     })
 }
 
+/// Each read of `read` that holds keys refused by `crate::cluster_status::kept_refusal`,
+/// replaced by that refusal: the tenant gets no keys.
+fn not_in_force(
+    state: &AppState,
+    read: std::collections::BTreeMap<String, crate::tenancy::keys::KeyRead>,
+) -> std::collections::BTreeMap<String, crate::tenancy::keys::KeyRead> {
+    read.into_iter()
+        .map(|(name, (url, keys))| {
+            let keys =
+                keys.and_then(
+                    |k| match crate::cluster_status::kept_refusal(state, &name, &k) {
+                        Some(e) => Err(e),
+                        None => Ok(k),
+                    },
+                );
+            (name, (url, keys))
+        })
+        .collect()
+}
+
 /// `POST /admin/tenants/reload` (role `admin`): read `[tenancy] directory` again and put in
 /// force every tenant that loaded: tenants added, changed, disabled (`enabled = false`) and
 /// removed (their directory is gone). A tenant whose files are refused keeps what it had and
@@ -282,14 +302,14 @@ pub(crate) async fn reload_tenants(
     // The first keys of the tenants added or enabled again (plan PR 7), read now with no lock
     // held, each within its deadline (`key_reload::read_keys`): a slow Vault holds no other
     // change of keys off, and a tenant whose key is late fails closed.
+    // A tenant whose keys this node could not read at its takeover, while the digests in force
+    // still name the keys the last leader enforced for it, is never given a key made here, nor
+    // keys of another digest (`tenant_keys_not_in_force`): it keeps no keys, and its chain is
+    // not judged under them.
     let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
-    let read = crate::tenancy::key_reload::read_keys(
-        &state,
-        &tenancy,
-        first,
-        crate::tenancy::keys::Missing::Make,
-    )
-    .await;
+    let kept = crate::cluster_status::kept_tenants(&state);
+    let read = crate::tenancy::key_reload::read_first_keys(&state, &tenancy, first, &kept).await;
+    let read = not_in_force(&state, read);
     // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
     // judged against the rollback reference under the keys read before they go in force.
     let read = crate::tenancy::key_reload::judge_before_keys(
@@ -339,7 +359,12 @@ pub(crate) async fn reload_tenants(
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
-                |d| d.set_tenants(&next),
+                |d| {
+                    d.set_tenants(&next);
+                    d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
+                    // A tenant's keys reload recorded ahead of its swap stays named.
+                    crate::cluster_status::settle_keys(s, d);
+                },
                 None,
                 None,
                 crate::cluster_status::ReloadRecord {
@@ -359,6 +384,8 @@ pub(crate) async fn reload_tenants(
                 }
             })?;
             crate::state::install_chain_keys(s, &keyring, &before);
+            // A tenant given keys, disabled or removed keeps no digest of the last leader's.
+            crate::cluster_status::prune_kept(s);
             crate::tenancy::forget_unserved(s);
             if let Some(w) = in_force {
                 w.done();
