@@ -1080,7 +1080,12 @@ pub(crate) fn hold(
 }
 
 /// Whether a record made now is held back for a takeover's promotion record ([`hold`]): a
-/// step of the takeover attempt whose records are held now.
+/// step of the takeover attempt whose records are held now. It compares the attempt of the
+/// held records, not whether that attempt still runs ([`crate::cluster::Leadership::runs_takeover`]):
+/// a step of an attempt cut off at its time limit, still on the blocking pool, keeps the
+/// answer `true` (and the platform chain's handle on a pending store) until the next attempt
+/// begins holding, and [`hold`] then puts its record in that attempt's dead list, which the
+/// next [`begin_holding`] discards. Nothing of it is appended either way.
 pub(crate) fn holding(state: &AppState) -> bool {
     let Some(crate::cluster::Scope::Takeover { attempt, .. }) = crate::cluster::Scope::current()
     else {
