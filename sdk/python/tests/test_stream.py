@@ -28,7 +28,7 @@ from attenuo import (
 from attenuo._sse import SseParser
 
 from .helpers import Signer
-from .test_client import Recorder, make  # noqa: F401  (pytest fixture)
+from .test_client import Recorder, call, make  # noqa: F401  (pytest fixture)
 from .test_dpop import NonceServer, bound, verify
 
 BASE = "http://ob.test"
@@ -306,6 +306,51 @@ async def test_stream_upstream_lookalike_rewritten_by_the_proxy_is_not_a_cut(
     _, err = await collect_until_error(client.call_tool_stream("TOK", "github", "read_file"))
     assert isinstance(err, RpcError) and not isinstance(err, Denied)
     assert err.code == -32005 and err.data["upstream_error"] == CUT_ERROR
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/x; a=text/event-stream", "text/event-streams", "application/octet-stream"],
+)
+async def test_a_body_not_sse_by_its_media_type_is_not_read_as_sse(
+    make: Any,  # noqa: F811
+    content_type: str,
+) -> None:
+    # The proxy screens a body as SSE only when its media type is exactly
+    # `text/event-stream`; a body under any other type, however it names SSE, is not read as
+    # SSE here either, so a stream-end event in it is no cut.
+    def odd(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=event(CUT),
+            headers={"content-type": content_type, "X-Attenuo-Decision-Id": CUT_ID},
+        )
+
+    client, _ = make(odd)
+    _, err = await collect_until_error(client.call_tool_stream("TOK", "github", "read_file"))
+    assert isinstance(err, AttenuoError)
+    assert not isinstance(err, (Denied, Unauthorized))
+    client, _ = make(odd)
+    with pytest.raises(AttenuoError) as e:
+        await call(client, "call_tool", "TOK", "github", "read_file")
+    assert not isinstance(e.value, (Denied, Unauthorized))
+    assert "no JSON-RPC response" in str(e.value)
+
+
+def test_sse_is_read_by_its_exact_media_type() -> None:
+    from attenuo._wire import is_event_stream
+
+    for t in ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]:
+        assert is_event_stream(t), t
+    for t in [
+        "application/x; a=text/event-stream",
+        "text/event-streams",
+        "application/json",
+        "",
+        None,
+        "text/event-\u017ftream",
+    ]:
+        assert not is_event_stream(t), t
 
 
 async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> None:  # noqa: F811

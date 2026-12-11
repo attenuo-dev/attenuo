@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use attenuo_core::media::{media_of, Media};
 use attenuo_core::{chain_id_of, CapabilitySet, Clock, DelegationChain, ToolCall};
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, OriginalUri, Path, State};
@@ -1245,6 +1246,7 @@ async fn adopt_session(
     owner: Option<&SessionOwner>,
     requested: Option<&str>,
     opens_session: bool,
+    deadline: Option<tokio::time::Instant>,
     protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
@@ -1262,7 +1264,8 @@ async fn adopt_session(
         response.headers_mut().remove(HEADER_MCP_SESSION_ID);
         return;
     }
-    if initialize_failed(state, response).await {
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + state.response_timeout);
+    if initialize_failed(state, deadline, response).await {
         tracing::warn!(
             session = %session_tag(&sid),
             "upstream named a session id on a failed answer to initialize; header removed"
@@ -1326,58 +1329,74 @@ async fn adopt_session(
     }
 }
 
-/// Does the successful answer to `initialize` in `response` hold no usable session? Only a
-/// JSON body is looked at: it is read whole (bounded by `max_upstream_body_bytes` and the
-/// response timeout) and put back, and it failed when it is not one JSON-RPC response with a
-/// `result` and no `error`. A body that cannot be read replaces the response with `502`
-/// (`upstream_body_too_large`, or `upstream_invalid_response`), and counts as failed. An SSE
-/// answer is relayed as it streams and not looked at here.
-async fn initialize_failed(state: &AppState, response: &mut Response) -> bool {
-    let is_json = header_str(response.headers(), header::CONTENT_TYPE.as_str()).is_some_and(|ct| {
-        ct.trim_start()
-            .to_ascii_lowercase()
-            .starts_with("application/json")
-    });
-    if !is_json {
+/// Does the successful answer to `initialize` in `response` hold no usable session? Only an
+/// `application/json` body is looked at: it is read whole (bounded by
+/// `max_upstream_body_bytes`, and by the request's response `deadline`, shared with the wait
+/// for the headers) and put back, and it failed when it is not one JSON-RPC response with a
+/// `result` and no `error`. A body that cannot be read replaces the response, as a buffered
+/// body that cannot be read does elsewhere: `502` `upstream_body_too_large` over the bound,
+/// `504` `upstream_timeout` past the deadline, `502` `upstream_unreachable` when the
+/// connection fails; it counts as failed. An SSE answer is relayed as it streams and not looked
+/// at here.
+async fn initialize_failed(
+    state: &AppState,
+    deadline: tokio::time::Instant,
+    response: &mut Response,
+) -> bool {
+    if media_of_headers(response.headers()) != Media::Json {
         return false;
     }
     let limit = state.max_upstream_body;
-    let deadline = tokio::time::Instant::now() + state.response_timeout;
     let mut stream = std::mem::take(response.body_mut()).into_data_stream();
     let mut out = Vec::new();
+    /// Why the body could not be read.
+    enum Unread {
+        TooLarge,
+        Timeout,
+        Failed,
+    }
     let read = loop {
         match tokio::time::timeout_at(deadline, stream.next()).await {
-            Err(_) => break Err(None),
+            Err(_) => break Err(Unread::Timeout),
             Ok(None) => break Ok(()),
-            Ok(Some(Err(_))) => break Err(None),
-            Ok(Some(Ok(chunk))) if out.len() + chunk.len() > limit => break Err(Some(limit)),
+            Ok(Some(Err(_))) => break Err(Unread::Failed),
+            Ok(Some(Ok(chunk))) if out.len() + chunk.len() > limit => break Err(Unread::TooLarge),
             Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
         }
     };
-    match read {
-        Ok(()) => {}
-        Err(Some(limit)) => {
+    let (status, reason, message) = match read {
+        Ok(()) => {
+            let ok = serde_json::from_slice::<Value>(&out)
+                .ok()
+                .is_some_and(|v| v.get("result").is_some() && v.get("error").is_none());
+            *response.body_mut() = Body::from(out);
+            return !ok;
+        }
+        Err(Unread::TooLarge) => {
             *response = upstream_body_too_large(limit);
             return true;
         }
-        Err(None) => {
-            tracing::error!("upstream answer to initialize could not be read");
-            let body = attenuo_error(
-                Value::Null,
-                CODE_UPSTREAM,
-                REASON_UPSTREAM_INVALID_RESPONSE,
-                "attenuo: upstream answer to initialize could not be read",
-                None,
-            );
-            *response = json_response(StatusCode::BAD_GATEWAY, &body);
-            return true;
-        }
-    }
-    let ok = serde_json::from_slice::<Value>(&out)
-        .ok()
-        .is_some_and(|v| v.get("result").is_some() && v.get("error").is_none());
-    *response.body_mut() = Body::from(out);
-    !ok
+        Err(Unread::Timeout) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            REASON_UPSTREAM_TIMEOUT,
+            "attenuo: upstream timed out",
+        ),
+        Err(Unread::Failed) => (
+            StatusCode::BAD_GATEWAY,
+            REASON_UPSTREAM_UNREACHABLE,
+            "attenuo: upstream unreachable",
+        ),
+    };
+    tracing::error!(reason, "upstream answer to initialize could not be read");
+    let body = attenuo_error(
+        Value::Null,
+        CODE_UPSTREAM,
+        reason,
+        message,
+        Some(serde_json::json!({ "reason": reason })),
+    );
+    *response = json_response(status, &body);
+    true
 }
 
 /// The upstream answered `404` to a `POST` or `DELETE` that carried session id `sid` (which
@@ -1930,6 +1949,7 @@ async fn passthrough_request(
             owner.as_ref(),
             session_id.as_deref(),
             false,
+            None,
             version.as_ref(),
             &mut response,
         )
@@ -2161,6 +2181,9 @@ struct PostTiming {
     upstream: Option<Duration>,
     /// When the upstream's response headers arrived.
     upstream_done: Option<Instant>,
+    /// The request's response deadline: its headers, and a body the proxy buffers, must be in
+    /// by then (`upstream_response_timeout_seconds`, counted from the send).
+    deadline: Option<tokio::time::Instant>,
 }
 
 async fn handle_post(
@@ -2294,6 +2317,7 @@ async fn post_request(
             owner.as_ref(),
             session_id.as_deref(),
             timing.initialize,
+            timing.deadline,
             version.as_ref(),
             &mut response,
         )
@@ -2467,6 +2491,7 @@ async fn handle_post_inner(
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
     // cut by it.
     let deadline = tokio::time::Instant::now() + state.response_timeout;
+    timing.deadline = Some(deadline);
     let req = upstream
         .request(Method::POST, req_headers)
         .body(upstream_body);
@@ -2555,8 +2580,9 @@ async fn handle_post_inner(
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.trim_start().to_ascii_lowercase())
             .unwrap_or_default();
-        let is_json = content_type.starts_with("application/json");
-        let is_sse = content_type.starts_with("text/event-stream");
+        let media = media_of_headers(resp.headers());
+        let is_json = media == Media::Json;
+        let is_sse = media == Media::EventStream;
 
         let mut response = if needs_buffer && is_json {
             buffer_and_rewrite(
@@ -3370,14 +3396,15 @@ fn sse_prelude(replies: &[Value]) -> Option<Bytes> {
 
 /// Is this an SSE body?
 fn is_event_stream(headers: &HeaderMap) -> bool {
+    media_of_headers(headers) == Media::EventStream
+}
+
+/// The [`Media`] of an answer's `Content-Type` ([`attenuo_core::media::media_of`]); none is
+/// [`Media::Other`].
+fn media_of_headers(headers: &HeaderMap) -> Media {
     headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("text/event-stream")
-        })
+        .map_or(Media::Other, |v| media_of(v.as_bytes()))
 }
 
 /// Stream an upstream response back without buffering (SSE passthrough). With a `guard`, the
@@ -3578,22 +3605,22 @@ fn two_content_types_response(server: &str) -> Response {
     json_response(StatusCode::BAD_GATEWAY, &body)
 }
 
-/// Replace a JSON or SSE `Content-Type` with the bare media type. The proxy reads both as
-/// UTF-8, so an upstream's `charset` (or any other parameter) must not reach a client that
-/// would decode the body by it and read an answer the proxy never read.
+/// Replace the upstream's `Content-Type` with one the proxy chose: the bare media type of a
+/// JSON or SSE answer ([`attenuo_core::media::media_of`]), and `application/octet-stream` for
+/// any other. The proxy reads JSON and SSE as UTF-8, so an upstream's `charset` (or any other
+/// parameter) must not reach a client that would decode the body by it and read an answer the
+/// proxy never read. And a body the proxy did not screen as SSE must not reach a client under
+/// a type that client could read as SSE (`application/x; a=text/event-stream`, say), where an
+/// upstream's look-alike of the proxy's stream-end event would pass unchanged. An answer with
+/// no `Content-Type` (a `202`) keeps none.
 fn plain_content_type(headers: &mut HeaderMap) {
     let Some(value) = headers.get(header::CONTENT_TYPE) else {
         return;
     };
-    let media_type = String::from_utf8_lossy(value.as_bytes())
-        .trim_start()
-        .to_ascii_lowercase();
-    let plain = if media_type.starts_with("application/json") {
-        "application/json"
-    } else if media_type.starts_with("text/event-stream") {
-        "text/event-stream"
-    } else {
-        return;
+    let plain = match media_of(value.as_bytes()) {
+        Media::Json => "application/json",
+        Media::EventStream => "text/event-stream",
+        Media::Other => "application/octet-stream",
     };
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(plain));
 }

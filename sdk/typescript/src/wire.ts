@@ -40,6 +40,18 @@ export const DECISION_ID_HEADER = "x-attenuo-decision-id";
 export const SESSION_HEADER = "mcp-session-id";
 export const MCP_ACCEPT = "application/json, text/event-stream";
 
+/**
+ * Is a `Content-Type` that of an SSE body? Only when its media type (before any `;`, trimmed,
+ * in any case) is exactly `text/event-stream`, as the proxy reads it: the proxy screens a body
+ * as SSE only then, so a body under any other type (`application/x; a=text/event-stream`, say)
+ * was not screened as SSE, and a message in the shape of the proxy's stream-end event in it
+ * may be an upstream's.
+ */
+export function isEventStream(contentType: string | null | undefined): boolean {
+  const mediaType = (contentType ?? "").split(";")[0] ?? "";
+  return mediaType.trim().toLowerCase() === "text/event-stream";
+}
+
 type Json = Record<string, unknown>;
 
 export function normalizeBase(url: string): string {
@@ -837,7 +849,7 @@ export async function sessionClosed(res: Response): Promise<boolean> {
     await res.body?.cancel();
     return false;
   }
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
+  const sse = isEventStream(res.headers.get("content-type"));
   const text = await res.text();
   rpcMessageResult(res, parseRpcBody(text, sse), text);
   throw errorFromResponse(res.status, text, res.headers);
@@ -924,7 +936,7 @@ export async function rpcResult(
   res: Response,
   requestId?: number,
 ): Promise<{ result: Json; decisionId?: string }> {
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
+  const sse = isEventStream(res.headers.get("content-type"));
   const text = await res.text();
   return rpcMessageResult(res, parseRpcBody(text, sse, requestId), text);
 }

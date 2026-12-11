@@ -65,6 +65,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
 use attenuo_core::jsonrpc::{CODE_DENIED, CODE_UNAUTHORIZED};
+use attenuo_core::media::{media_of, Media};
 
 use crate::cli::ConnectArgs;
 use crate::client::stable_code;
@@ -489,6 +490,14 @@ fn ms(d: Duration) -> i64 {
 // ---------------------------------------------------------------------------------------------
 // When to do what (pure, so it can be tested without waiting)
 // ---------------------------------------------------------------------------------------------
+
+/// Does an answer show that the session it was sent on works, so that the pause before the
+/// next new session ([`Conn::resume`]) ends? Only a `2xx` to a request (a message with an id)
+/// sent on a session: an upstream that accepts notifications (`202`) and loses every request
+/// would otherwise end the pause at each notification.
+pub(crate) fn session_works(sent_session: bool, request: bool, status: StatusCode) -> bool {
+    sent_session && request && status.is_success()
+}
 
 /// The pause after `failures` failures in a row: 1 s, 2 s, 4 s, ... up to [`MAX_BACKOFF`].
 pub(crate) fn backoff(failures: u32) -> Duration {
@@ -1343,11 +1352,14 @@ impl Conn {
             .map(str::to_owned)
     }
 
+    /// Is the answer SSE? By the proxy's own test ([`attenuo_core::media::media_of`]): its
+    /// media type is exactly `text/event-stream`. A body the proxy did not screen as SSE is
+    /// never read as SSE here, so an upstream's look-alike of the proxy's stream-end event
+    /// inside it cannot end the connector.
     fn is_sse(resp: &reqwest::Response) -> bool {
         resp.headers()
             .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+            .is_some_and(|v| media_of(v.as_bytes()) == Media::EventStream)
     }
 
     /// Send one message from the client and write what comes back. For a request (`id`),
@@ -1440,7 +1452,7 @@ impl Conn {
                 }
                 continue;
             }
-            if sent_session.is_some() && status.is_success() {
+            if session_works(sent_session.is_some(), id.is_some(), status) {
                 // The session works: a later loss may open a new one at once.
                 self.lost_in_a_row.store(0, Ordering::SeqCst);
             }
@@ -1889,6 +1901,16 @@ async fn listen(conn: Arc<Conn>) {
                         }
                         if conn.tokens.can_refresh() {
                             let _ = conn.tokens.refresh(generation).await;
+                        }
+                        failures += 1;
+                    }
+                    // Read as SSE only when it says so, by the proxy's own test.
+                    Ok(Ok(resp)) if resp.status().is_success() && !Conn::is_sse(&resp) => {
+                        if failures == 0 {
+                            errln!(
+                                "attenuo connect: the listen stream is not an event stream; \
+                                 trying again"
+                            );
                         }
                         failures += 1;
                     }
@@ -2683,6 +2705,20 @@ mod tests {
     /// says it: in a `401`, as the proxy's stream-end event in an SSE body, or in a `-32003`
     /// whose decision id the `X-Attenuo-Decision-Id` header names (SR-32). The same words in
     /// an upstream's own error, relayed in a `200`, do not.
+    #[test]
+    fn only_a_request_answered_on_a_session_ends_the_pause() {
+        assert!(session_works(true, true, StatusCode::OK));
+        assert!(
+            !session_works(true, false, StatusCode::ACCEPTED),
+            "a notification"
+        );
+        assert!(!session_works(true, true, StatusCode::NOT_FOUND));
+        assert!(
+            !session_works(false, true, StatusCode::OK),
+            "no session sent"
+        );
+    }
+
     #[test]
     fn only_attenuos_own_answers_say_the_lease_was_revoked() {
         let id = "0b7c1d1e-0000-4000-8000-000000000001";

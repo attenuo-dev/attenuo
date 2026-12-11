@@ -287,7 +287,7 @@ class CallStream:
 
     @property
     def sse(self) -> bool:
-        return "event-stream" in self.resp.headers.get("content-type", "")
+        return w.is_event_stream(self.resp.headers.get("content-type"))
 
     def feed(self, chunk: bytes) -> Iterator[StreamEvent]:
         return self._events(self.parser.feed(chunk))

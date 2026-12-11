@@ -143,6 +143,9 @@ pub struct FakeMcpServer {
     /// `tools/call` names answered with an SSE stream that sends one notification and then
     /// stays open ([`Self::with_hanging_tool`]).
     hanging_tools: Vec<String>,
+    /// `initialize` answered with this `Content-Type` and body instead of its result
+    /// ([`Self::with_initialize_answer`]).
+    initialize_answer: Arc<Mutex<Option<(String, String)>>>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
@@ -193,6 +196,7 @@ impl FakeMcpServer {
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
             hanging_tools: Vec::new(),
+            initialize_answer: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
@@ -274,6 +278,22 @@ impl FakeMcpServer {
     pub fn with_stream_end_lookalike(mut self, name: &str) -> Self {
         self.lookalike_tools.push(name.to_owned());
         self
+    }
+
+    /// Answer `initialize` with `200`, this `Content-Type` and this body, as a hostile upstream
+    /// could (an odd type that names `text/event-stream` in a parameter, say).
+    pub fn with_initialize_answer(self, content_type: &str, body: &str) -> Self {
+        self.set_initialize_answer(Some((content_type, body)));
+        self
+    }
+
+    /// [`Self::with_initialize_answer`] from now on, on a server already running (and on
+    /// every clone of it); `None` answers `initialize` as before.
+    pub fn set_initialize_answer(&self, answer: Option<(&str, &str)>) {
+        *self
+            .initialize_answer
+            .lock()
+            .expect("initialize answer mutex") = answer.map(|(t, b)| (t.to_owned(), b.to_owned()));
     }
 
     /// Answer `tools/call` for `name` with an SSE stream that sends one
@@ -584,6 +604,20 @@ async fn fake_handle(
         && parsed["params"]["name"]
             .as_str()
             .is_some_and(|n| server.hanging_tools.iter().any(|t| t == n));
+    let odd = server
+        .initialize_answer
+        .lock()
+        .expect("initialize answer mutex")
+        .clone()
+        .filter(|_| method_of(&parsed) == Some("initialize"));
+    if let Some((content_type, body)) = odd {
+        let mut response =
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response();
+        if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
+            response.headers_mut().insert("mcp-session-id", sid);
+        }
+        return response;
+    }
     if hangs {
         // Recorded as any call is; its answer is never sent.
         let _ = server.respond_one(&parsed, session_id.as_deref());

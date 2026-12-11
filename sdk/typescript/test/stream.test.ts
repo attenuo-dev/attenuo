@@ -13,6 +13,7 @@ import {
   TransportTimeoutError,
   UnauthorizedError,
 } from "../src/index.js";
+import { isEventStream } from "../src/wire.js";
 import { jsonResponse, mockFetch } from "./helpers.js";
 
 const URL_ = "http://ob.test";
@@ -278,6 +279,50 @@ describe("callToolStream", () => {
     expect(r.err).not.toBeInstanceOf(DeniedError);
     expect((r.err as RpcError).code).toBe(-32005);
     expect(((r.err as RpcError).data as Json).upstream_error).toEqual(CUT.error);
+  });
+
+  // The proxy screens a body as SSE only when its media type is exactly `text/event-stream`;
+  // a body under any other type, however it names SSE, is not read as SSE here either, so a
+  // stream-end event in it is no cut.
+  it.each(["application/x; a=text/event-stream", "text/event-streams", "application/octet-stream"])(
+    "a body of type %s is not read as SSE",
+    async (type) => {
+      const odd = () =>
+        new Response(event(CUT), {
+          status: 200,
+          headers: { "content-type": type, "x-attenuo-decision-id": CUT_ID },
+        });
+      let { fetch } = mockFetch(odd);
+      const r = await collectUntilError(
+        new AttenuoClient(URL_, { fetch }).callToolStream("TOK", "github", "read_file"),
+      );
+      expect(r.err).toBeInstanceOf(AttenuoError);
+      expect(r.err).not.toBeInstanceOf(DeniedError);
+      expect(r.err).not.toBeInstanceOf(UnauthorizedError);
+      ({ fetch } = mockFetch(odd));
+      const err = await new AttenuoClient(URL_, { fetch })
+        .callTool("TOK", "github", "read_file")
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AttenuoError);
+      expect(err).not.toBeInstanceOf(UnauthorizedError);
+      expect(String(err)).toMatch(/no JSON-RPC response/);
+    },
+  );
+
+  it("reads SSE by its exact media type, in any case and with parameters", () => {
+    for (const t of ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]) {
+      expect(isEventStream(t)).toBe(true);
+    }
+    for (const t of [
+      "application/x; a=text/event-stream",
+      "text/event-streams",
+      "application/json",
+      "",
+      null,
+      undefined,
+    ]) {
+      expect(isEventStream(t)).toBe(false);
+    }
   });
 
   it("yields a plain JSON answer as the one final event", async () => {

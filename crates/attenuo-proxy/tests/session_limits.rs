@@ -1019,3 +1019,168 @@ async fn a_batched_or_notified_initialize_binds_nothing() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+/// A raw HTTP upstream that answers every request with `head` (status line and headers, up to
+/// and with the blank line) and `body`, then, with `hold`, keeps the connection open without
+/// sending more, or else closes it. A body shorter than its `Content-Length` makes the
+/// connection fail mid-body.
+async fn raw_upstream(head: String, body: Vec<u8>, hold: bool) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (head, body) = (head.clone(), body.clone());
+            tokio::spawn(async move {
+                // Read the request: its headers, then as many body bytes as they announce.
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+                if hold {
+                    // Keep the connection open until the proxy gives up on it.
+                    let _ = sock.read(&mut buf).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A proxy for `alice` in front of `addr`, changed by `config`.
+async fn proxy_before(
+    addr: std::net::SocketAddr,
+    config: impl FnOnce(ProxyConfig) -> ProxyConfig,
+) -> anyhow::Result<Spawned> {
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "alice",
+        test_chain("user:alice", "agent:a", [Capability::new(SERVER, "*")]),
+    ));
+    let cfg = config(ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![UpstreamConfig::new(SERVER, format!("http://{addr}/mcp"))],
+    ));
+    spawn_router(router_with_clock(cfg, authorizer, ManualClock::new())).await
+}
+
+fn json_head(len: usize) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\
+         mcp-session-id: odd\r\nconnection: close\r\n\r\n"
+    )
+}
+
+/// The answer to `initialize` that the proxy reads whole and cannot: over
+/// `max_upstream_body_bytes` (`502` `upstream_body_too_large`), not in by the response
+/// deadline (`504` `upstream_timeout`), or cut off mid-body (`502` `upstream_unreachable`).
+/// Each binds nothing and hands out no session id.
+#[tokio::test]
+async fn an_initialize_answer_that_cannot_be_read_binds_nothing() -> anyhow::Result<()> {
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string();
+    let big = format!("{result}{}", " ".repeat(200));
+    // (what, head, body, hold the socket open, status, reason)
+    let cases = [
+        (
+            "too large",
+            json_head(big.len()),
+            big.clone().into_bytes(),
+            false,
+            502,
+            "upstream_body_too_large",
+        ),
+        (
+            "timeout",
+            json_head(result.len() + 10),
+            result.clone().into_bytes(),
+            true,
+            504,
+            "upstream_timeout",
+        ),
+        (
+            "cut off",
+            json_head(result.len() + 10),
+            result.clone().into_bytes(),
+            false,
+            502,
+            "upstream_unreachable",
+        ),
+    ];
+    for (what, head, body, hold, status, reason) in cases {
+        let addr = raw_upstream(head, body, hold).await;
+        let proxy = proxy_before(addr, |c| {
+            c.with_max_upstream_body_bytes(100)
+                .with_upstream_timeouts(Duration::from_secs(5), Duration::from_millis(300))
+        })
+        .await?;
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            None,
+            &initialize_msg(),
+        )
+        .await?;
+        assert_eq!(resp.status(), status, "{what}");
+        assert_eq!(sid_of(&resp), None, "{what}");
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"]["data"]["reason"], reason, "{what}: {body}");
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            Some("odd"),
+            &ping,
+        )
+        .await?;
+        assert_eq!(resp.status(), 404, "{what}: bound");
+    }
+    Ok(())
+}
+
+/// A JSON answer to `initialize` that holds both `result` and `error` is not a usable
+/// answer: it binds nothing.
+#[tokio::test]
+async fn an_initialize_answer_with_result_and_error_binds_nothing() -> anyhow::Result<()> {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "result": {},
+                      "error": {"code": -32603, "message": "no"}})
+    .to_string();
+    let addr = raw_upstream(json_head(body.len()), body.into_bytes(), false).await;
+    let proxy = proxy_before(addr, |c| c).await?;
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp), None);
+    Ok(())
+}

@@ -45,6 +45,17 @@ SESSION_HEADER = "mcp-session-id"
 MCP_ACCEPT = "application/json, text/event-stream"
 
 
+def is_event_stream(content_type: str | None) -> bool:
+    """Is a ``Content-Type`` that of an SSE body? Only when its media type (before any ``;``,
+    stripped, in any case) is exactly ``text/event-stream``, as the proxy reads it: the proxy
+    screens a body as SSE only then, so a body under any other type
+    (``application/x; a=text/event-stream``, say) was not screened as SSE, and a message in
+    the shape of the proxy's stream-end event in it may be an upstream's.
+    """
+    media_type = (content_type or "").split(";", 1)[0].strip()
+    return media_type.isascii() and media_type.lower() == "text/event-stream"
+
+
 def normalize_base(url: str) -> str:
     base = url.rstrip("/")
     if not base.startswith(("http://", "https://")):
@@ -879,7 +890,7 @@ def rpc_result(
     """
     decision_id = resp.headers.get(DECISION_ID_HEADER)
     if msg is _UNPARSED:
-        sse = "event-stream" in resp.headers.get("content-type", "")
+        sse = is_event_stream(resp.headers.get("content-type"))
         msg = parse_rpc_body(resp.text, sse, request_id)
     if msg is None:
         if resp.is_success:

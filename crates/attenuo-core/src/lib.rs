@@ -47,6 +47,7 @@ pub mod fingerprint;
 pub mod jcs;
 pub mod jsonrpc;
 pub mod limits;
+pub mod media;
 pub mod names;
 pub mod tenant;
 pub mod windows;

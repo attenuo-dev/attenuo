@@ -248,7 +248,7 @@ export async function* callStream(
   onChunk: () => void = () => {},
 ): AsyncGenerator<StreamEvent> {
   const headerId = res.headers.get(w.DECISION_ID_HEADER) ?? undefined;
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
+  const sse = w.isEventStream(res.headers.get("content-type"));
   const reader = res.body?.getReader();
   let finished = false;
   try {
