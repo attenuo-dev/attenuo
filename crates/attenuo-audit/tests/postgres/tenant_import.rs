@@ -311,7 +311,7 @@ fn ask(name: &str, source: &Path, signers: &[&Issuer]) -> TenantImport {
 enum Side {
     Sqlite(PathBuf),
     /// The schema, and the fence of the test's node once it leads it.
-    Postgres(Target, std::cell::OnceCell<Fence>),
+    Postgres(Box<Target>, std::cell::OnceCell<Fence>),
 }
 
 impl Side {
@@ -458,7 +458,7 @@ impl Side {
                 attenuo_audit::read_as_tenancy_build_for_tests(&t.config.schema);
                 let fence = fence.get_or_init(|| lead_for_tests(&t.config).unwrap());
                 Box::new(
-                    PostgresAudit::open(&t.config, &fence)
+                    PostgresAudit::open(&t.config, fence)
                         .unwrap()
                         .with_checkpointing(k.default.detached_signer(), 1000),
                 )
@@ -476,7 +476,7 @@ fn sides(test: &str, dir: &Path, k: &Keys) -> Vec<Side> {
     let mut out = vec![Side::Sqlite(enabled_store(&sq, k))];
     if let Some(config) = crate::base(test) {
         out.push(Side::Postgres(
-            postgres_target(&config, dir, k),
+            Box::new(postgres_target(&config, dir, k)),
             std::cell::OnceCell::new(),
         ));
     }

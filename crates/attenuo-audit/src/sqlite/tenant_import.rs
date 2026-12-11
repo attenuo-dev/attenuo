@@ -395,13 +395,7 @@ fn verify_back(tx: &Connection, p: &Prepared) -> Result<SignedVerifyReport, Audi
         .query_map([t], super::retention::anchor_from_row)?
         .collect::<Result<_, _>>()?;
     if anchors.is_empty() {
-        verify_with_checkpoints_in(
-            &p.chain,
-            entries.into_iter(),
-            &checkpoints,
-            &p.keys,
-            Start::Genesis,
-        )
+        verify_with_checkpoints_in(&p.chain, entries, &checkpoints, &p.keys, Start::Genesis)
     } else {
         crate::chain_engine::verify_pruned_in(
             &p.chain,
