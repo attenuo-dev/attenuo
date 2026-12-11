@@ -275,6 +275,9 @@ pub struct ConsoleOidc {
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
     /// [`REVOCATIONS_PER_MINUTE`] per caller.
     revocations: crate::limits::RateLimiter,
+    /// `[admin_ui] allow_write`, as read at start: part of the cluster's `console_roles`
+    /// digest ([`Self::digest_settings`]).
+    allow_write: bool,
 }
 
 impl ConsoleOidc {
@@ -336,6 +339,7 @@ impl ConsoleOidc {
                 Duration::from_secs(60),
                 REVOCATION_CALLERS,
             ),
+            allow_write: config.admin_ui.allow_write,
         }))
     }
 
@@ -368,6 +372,12 @@ impl ConsoleOidc {
     /// `tenant_claims`, as read at start (a reload does not change it).
     pub fn tenant_claims(&self) -> &[String] {
         &self.section.tenant_claims
+    }
+
+    /// The settings read at start that the cluster's `console_roles` digest covers besides the
+    /// mappings (`cluster_status::console_settings`).
+    pub fn digest_settings(&self) -> serde_json::Value {
+        crate::cluster_status::console_settings(&self.section, self.allow_write)
     }
 
     /// `allow_token_login`.

@@ -14,12 +14,12 @@
 //! ([`Blind`]), and `stream.hashes` is [`BLINDED_HASHES`]. They still link line to line, and a
 //! seq sent again with other contents still shows as a different value. The hashes a record
 //! carries in its own members (a single-writer acknowledgement's head hashes, the hashes of
-//! the records that turn tenancy on, a result's digest) are blinded the same way and listed in
-//! `stream.blinded` ([`omit_arguments`]).
+//! the records that turn tenancy on, a result's digest, the digest of the token chain) are
+//! blinded the same way and listed in `stream.blinded` ([`omit_arguments`]).
 
 use attenuo_audit::AuditEntry;
 use attenuo_core::{
-    AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, RecordLabels, ResultInfo,
+    AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, RecordLabels, ResultInfo, SearchInfo,
     SingleWriterInfo, TenancyInfo,
 };
 use serde_json::{json, Map, Value};
@@ -144,13 +144,21 @@ fn remove_path(v: &mut Value, path: &str) {
 /// - `tenancy.platform_genesis`, `default_head_hash`, `platform_first_hash` (chain hashes) and
 ///   `marker`;
 /// - `result.digest`: the digest of a tool's answer, which echoes its arguments for some tools;
-/// - `id_jag_ceiling.claims_digest`: the digest of ID-JAG claim values.
+/// - `id_jag_ceiling.claims_digest`: the digest of ID-JAG claim values;
+/// - `chain_digest`: SHA-256 of the token chain as JSON. It is not signed and covers each
+///   token's capabilities and constraints, so a reader who guesses a chain (an argument limit
+///   in a constraint, say) can check the guess against a plain digest.
 ///
-/// A blinded entry hash equals the `blinded_entry_hash` of that entry's own line, so a
-/// receiver still links the records. What stays tells what happened without the values: the
-/// decision and its `reason` (a `budget_exhausted` deny still says a limit refused the call),
-/// the tool, the chain (`chain_digest`, of signed tokens, which no guess reaches) and the
-/// other labels.
+/// The blind key is per tenant and sink, so a blinded hash matches only within one chain. A
+/// blinded entry hash of the record's own chain (the single-writer hashes, which name heads of
+/// the chain the record is in) equals the `blinded_entry_hash` of that entry's line, so a
+/// receiver still links those records. The tenancy members that name another chain do not
+/// match that chain's lines: `tenancy.default_head_hash` (on the platform chain's first
+/// record, the head of the default chain), and `tenancy.platform_first_hash` and
+/// `tenancy.platform_genesis` on the default chain's record (both of the platform chain).
+/// What stays tells what happened without the values: the decision and its `reason` (a
+/// `budget_exhausted` deny still says a limit refused the call), the tool, the chain's
+/// subjects and depth, and the other labels.
 ///
 /// Every member of the record, and of each part with a member under these rules, is named
 /// below with no `..`: a member added later does not compile until it is placed under one of
@@ -168,7 +176,7 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         originating_subject: _,
         agents: _,
         chain_depth: _,
-        chain_digest: _,
+        chain_digest,
         leases: _,
         server: _,
         tool: _,
@@ -184,7 +192,7 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         approval,
         budget,
         usage,
-        search: _,
+        search,
         id_jag_ceiling,
         upstream_credential: _,
         single_writer,
@@ -193,6 +201,7 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         access,
     } = &mut r;
     o.removed.push("arguments_digest");
+    o.seal("chain_digest", chain_digest, blind);
     if budget.take().is_some() {
         o.removed.push("budget");
     }
@@ -279,6 +288,11 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         o.seal_some("tenancy.platform_first_hash", platform_first_hash, blind);
         o.seal("tenancy.marker", marker, blind);
     }
+    if let Some(SearchInfo {
+        evaluated: _,
+        permitted: _,
+    }) = search
+    {}
     if let Some(AccessInfo {
         tenant: _,
         reason: _,
@@ -517,6 +531,9 @@ mod tests {
         // Nor the plain hashes: the blinded ones, under their own names, and the marker.
         // (The first entry's `prev_hash` is all zeros, as is this record's `chain_digest`.)
         assert!(!line.contains(&e.entry_hash), "{line}");
+        assert!(!line.contains(&e.record.chain_digest), "{line}");
+        assert_eq!(rec["chain_digest"], blind.hash(&e.record.chain_digest));
+        assert_eq!(v["stream"]["blinded"], json!(["chain_digest"]), "{line}");
         assert!(v.get("entry_hash").is_none() && v.get("prev_hash").is_none());
         assert_eq!(v["blinded_entry_hash"], blind.hash(&e.entry_hash));
         assert_eq!(v["blinded_prev_hash"], blind.hash(&e.prev_hash));
@@ -537,7 +554,8 @@ mod tests {
         assert!(w["stream"].get("hashes").is_none());
         assert_eq!(w["entry_hash"], e.entry_hash);
         assert_eq!(w["record"]["budget"]["refused"]["requested"], 4321);
-        assert!(v["stream"].get("blinded").is_none(), "{line}");
+        assert!(w["stream"].get("blinded").is_none(), "{whole}");
+        assert_eq!(w["record"]["chain_digest"], json!(e.record.chain_digest));
         // A record with none of those members lists only what it had.
         let mut bare = entry().record;
         bare.approval = None;
@@ -546,14 +564,54 @@ mod tests {
             o,
             Omitted {
                 removed: vec!["arguments_digest"],
-                blinded: Vec::new()
+                blinded: vec!["chain_digest"]
             }
         );
     }
 
+    /// A member that may be absent and is absent is neither blinded nor removed, so
+    /// `stream.blinded` and `stream.omitted` name only what the record had: a single-writer
+    /// acknowledgement of an unreadable marker has no expected or found head, and each tenancy
+    /// record has only one of the two cross-chain hashes.
+    #[test]
+    fn an_absent_hash_member_is_not_listed() {
+        let mut r = full_record(attenuo_core::RecordKind::Decision, &six_hashes());
+        let sw = r.single_writer.as_mut().unwrap();
+        sw.expected_hash = None;
+        sw.found_hash = None;
+        sw.unreadable_marker_sha256 = None;
+        let t = r.tenancy.as_mut().unwrap();
+        t.default_head_hash = None;
+        t.platform_first_hash = None;
+        let blind = Blind::new([5; 32]);
+        let (_, o) = omit_arguments(&r, Some(&blind));
+        assert_eq!(
+            o.blinded,
+            vec![
+                "chain_digest",
+                "id_jag_ceiling.claims_digest",
+                "result.digest",
+                "single_writer.head_hash",
+                "tenancy.marker",
+                "tenancy.platform_genesis",
+            ]
+        );
+        let (_, keyless) = omit_arguments(&r, None);
+        for absent in [
+            "single_writer.expected_hash",
+            "single_writer.found_hash",
+            "single_writer.unreadable_marker_sha256",
+            "tenancy.default_head_hash",
+            "tenancy.platform_first_hash",
+        ] {
+            assert!(!keyless.removed.contains(&absent), "{absent}");
+        }
+        assert!(keyless.blinded.is_empty());
+    }
+
     /// The attack on an unsalted hash: a reader of an `omit_arguments` line guesses the
     /// arguments, puts back the members they make, hashes the rebuilt record and compares.
-    /// Even given the true `prev_hash` (which the line does not carry), no guess can be
+    /// Even given the true `prev_hash` and `chain_digest` (which the line does not carry), no guess can be
     /// checked against the line without the blind key: the line has no value any guess hashes
     /// to. With the key (which a receiver does not have) the right guess does match, so the
     /// check is not vacuous.
@@ -582,6 +640,8 @@ mod tests {
             let mut rebuilt = line["record"].clone();
             rebuilt["arguments_digest"] = json!(call.arguments_digest());
             rebuilt["approval"]["call_hash"] = json!(call.call_hash());
+            // The attacker's best case: the real chain digest, which the line blinds too.
+            rebuilt["chain_digest"] = json!(e.record.chain_digest);
             let r: DecisionRecord = serde_json::from_value(rebuilt).unwrap();
             // The attacker's best case: the real predecessor hash.
             let candidate = AuditEntry::next(None, r);
@@ -619,6 +679,20 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// Two entry hashes (of [`entry`] and the one after it), and digests of guessable values.
+    fn six_hashes() -> Vec<String> {
+        let first = entry();
+        let second = AuditEntry::next(Some(&first), entry().record);
+        vec![
+            first.entry_hash,
+            second.entry_hash,
+            attenuo_core::digest::sha256_json(&json!({"echo": 5})),
+            attenuo_core::digest::sha256_json(&json!({"scope": "read"})),
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"marker")),
+            "cd".repeat(32),
+        ]
     }
 
     /// A record of `kind` with every optional member set, each digest member holding a hash of
@@ -681,23 +755,16 @@ mod tests {
     /// checked against, leaves in any record kind: not the line's own hashes, and not the ones
     /// a record carries in its members (a single-writer acknowledgement's expected, found and
     /// head hashes, the hashes of the records that turn tenancy on, a result's digest, an
-    /// ID-JAG ceiling's digest). Every 64-hex value left in the line is the HMAC of a hash
-    /// under the sink's blind key, or the delegation chain's digest (of signed tokens, which no
-    /// guess reaches). A blinded head hash is the blinded entry hash of the head's own line,
-    /// so a receiver still links an acknowledgement to the records it names.
+    /// ID-JAG ceiling's digest, the token chain's digest). Every 64-hex value left in the
+    /// line is the HMAC of a hash under the sink's blind key. A blinded head hash of the same
+    /// chain is the blinded entry hash of the head's own line, so a receiver still links an
+    /// acknowledgement to the records it names.
     #[test]
     fn an_omitted_line_carries_no_plain_chain_hash_in_any_record_kind() {
         let blind = Blind::new([9; 32]);
         let first = entry();
         let second = AuditEntry::next(Some(&first), entry().record);
-        let hashes = vec![
-            first.entry_hash.clone(),
-            second.entry_hash.clone(),
-            attenuo_core::digest::sha256_json(&json!({"echo": 5})),
-            attenuo_core::digest::sha256_json(&json!({"scope": "read"})),
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"marker")),
-            "cd".repeat(32),
-        ];
+        let hashes = six_hashes();
         let info = StreamInfo {
             sink: "siem",
             prev_seq: 2,
@@ -712,14 +779,15 @@ mod tests {
             let mut plain = hashes.clone();
             plain.extend([e.entry_hash.clone(), e.prev_hash.clone()]);
             plain.push(e.record.arguments_digest.clone());
+            plain.push(e.record.chain_digest.clone());
             for h in &plain {
                 assert!(!line.contains(h.as_str()), "{kind}: plain {h} in {line}");
             }
             let blinded: Vec<String> = plain.iter().map(|h| blind.hash(h)).collect();
             for found in hex64(&line) {
                 assert!(
-                    blinded.contains(&found) || found == e.record.chain_digest,
-                    "{kind}: {found} is neither blinded nor allowed in {line}"
+                    blinded.contains(&found),
+                    "{kind}: {found} is not blinded in {line}"
                 );
             }
             let v: Value = serde_json::from_str(&line).unwrap();
@@ -730,6 +798,7 @@ mod tests {
             assert_eq!(v["record"]["single_writer"]["head_seq"], 2);
             assert_eq!(v["record"]["tenancy"]["platform_kid"], "kid-1");
             let blinded = [
+                "chain_digest",
                 "id_jag_ceiling.claims_digest",
                 "result.digest",
                 "single_writer.expected_hash",

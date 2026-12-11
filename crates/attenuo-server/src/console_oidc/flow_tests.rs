@@ -1760,7 +1760,7 @@ async fn the_console_roles_are_a_digest_set_that_a_reload_updates() {
     let narrowed = roles_file(&h, &[(VIEWERS, "viewer"), (ADMINS, "viewer")]);
     let want = crate::cluster_status::console_roles_digest(
         &crate::config::roles_from_toml(&narrowed).unwrap().unwrap(),
-        h.oidc.tenant_claims(),
+        &h.oidc.digest_settings(),
     );
     assert_ne!(want, start);
     let (st, v) = h.reload(&narrowed).await;

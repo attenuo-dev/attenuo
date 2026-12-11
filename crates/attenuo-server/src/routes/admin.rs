@@ -2560,7 +2560,7 @@ pub(crate) async fn reload_operators_with(
     let roles_digest = console_roles.as_ref().and_then(|(oidc, roles, _)| {
         roles
             .as_ref()
-            .map(|r| crate::cluster_status::console_roles_digest(r, oidc.tenant_claims()))
+            .map(|r| crate::cluster_status::console_roles_digest(r, &oidc.digest_settings()))
     });
     // The record and the swap are one task on the blocking pool that owns the reload lock:
     // once started it runs to its end even when this handler is dropped (the client went

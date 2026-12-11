@@ -427,15 +427,53 @@ pub(crate) fn platform_keys_in_memory(audit: &dyn attenuo_audit::AuditStore) -> 
     kids_digest(&signing, kids)
 }
 
-/// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the claims `tenant_claims`
-/// lets tenants map. A console role is the highest one any matching mapping gives, so neither
-/// the order of the mappings nor a mapping given twice decides anything: the digest is of the
-/// set of mappings (each its claim, value, scope, tenant and role), and of the set of claims
-/// (which a tenant's mapping is checked against for membership only). A SHA-256, so it holds
-/// no claim value in clear.
+/// The settings of console sign-in, other than the role mappings, that decide who gets a
+/// console role and what a session may do with it, as the [`CONSOLE_ROLES`] digest takes
+/// them: which provider and client a sign-in is accepted from (`issuer`, `client_id`), which
+/// claims it asks for (`scopes`), which claims a tenant may map (`tenant_claims`), the
+/// step-up rule (`step_up_acr`, `step_up_max_age_seconds`), whether an admin token still
+/// opens the console (`allow_token_login`), whether the console may change state (`[admin_ui]
+/// allow_write`), and how long a session lives (`session_idle_minutes`,
+/// `session_max_hours`: sessions are kept in the shared store, so a node with longer ones
+/// would keep a session alive that another ended). Not `redirect_uri` (each node may be
+/// reached under its own name) nor the client secret. Every one of them is read at start and
+/// no reload changes it, so the value is the one in memory, on both sides of the comparison:
+/// a standby started from a file with other values differs in memory, and a file changed after
+/// the start is in force only after a restart. Lists that are sets (`scopes`,
+/// `tenant_claims`) are sorted. A JSON object with fixed names: no two settings give one
+/// text.
+pub(crate) fn console_settings(
+    section: &crate::config::ConsoleOidcSection,
+    allow_write: bool,
+) -> Value {
+    let set = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    json!({
+        "allow_token_login": section.allow_token_login,
+        "allow_write": allow_write,
+        "client_id": section.client_id,
+        "issuer": section.issuer,
+        "scopes": set(&section.scopes),
+        "session_idle_minutes": section.session_idle_minutes,
+        "session_max_hours": section.session_max_hours,
+        "step_up_acr": section.step_up_acr,
+        "step_up_max_age_seconds": section.step_up_max_age_seconds,
+        "tenant_claims": set(&section.tenant_claims),
+    })
+}
+
+/// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the sign-in `settings`
+/// ([`console_settings`]). A console role is the highest one any matching mapping gives, so
+/// neither the order of the mappings nor a mapping given twice decides anything: the digest is
+/// of the set of mappings (each its claim, value, scope, tenant and role). A SHA-256, so it
+/// holds no claim value or setting in clear.
 pub(crate) fn console_roles_digest(
     roles: &[crate::config::ConsoleRoleMapping],
-    tenant_claims: &[String],
+    settings: &Value,
 ) -> String {
     let mut mappings: Vec<String> = roles
         .iter()
@@ -443,10 +481,7 @@ pub(crate) fn console_roles_digest(
         .collect();
     mappings.sort();
     mappings.dedup();
-    let mut claims = tenant_claims.to_vec();
-    claims.sort();
-    claims.dedup();
-    let text = json!({ "roles": mappings, "tenant_claims": claims }).to_string();
+    let text = json!({ "roles": mappings, "settings": settings }).to_string();
     sha_hex(format!("attenuo console roles\n{text}").as_bytes())
 }
 
@@ -480,7 +515,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     if let Some(oidc) = state.console_oidc() {
         d.set(
             CONSOLE_ROLES,
-            console_roles_digest(&oidc.roles(), oidc.tenant_claims()),
+            console_roles_digest(&oidc.roles(), &oidc.digest_settings()),
         );
     }
     if state.tenancy().is_some() {
@@ -768,7 +803,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             if let Some(roles) = roles {
                 d.set(
                     CONSOLE_ROLES,
-                    console_roles_digest(&roles, oidc.tenant_claims()),
+                    console_roles_digest(&roles, &oidc.digest_settings()),
                 );
             }
         }
@@ -3604,9 +3639,10 @@ mod tests {
 
     /// The `console_roles` digest is of the mappings as a set (finding C of the outside
     /// audit): the highest role any matching mapping gives wins (`console_oidc::roles`), so
-    /// another order or a repeated mapping gives the same digest, and any change of a claim,
-    /// value, scope, tenant or role, a mapping more or less, or another `tenant_claims` gives
-    /// another. It holds no claim value in clear.
+    /// another order or a repeated mapping gives the same digest, and so do `scopes` and
+    /// `tenant_claims` in another order; any change of a claim, value, scope, tenant or role, a
+    /// mapping more or less, or of any sign-in setting it covers gives another. It holds no
+    /// claim value or setting in clear.
     #[test]
     fn the_console_roles_digest_is_of_the_mappings_as_a_set() {
         let m =
@@ -3616,35 +3652,50 @@ mod tests {
                 }))
                 .unwrap()
             };
+        let section = || -> crate::config::ConsoleOidcSection {
+            serde_json::from_value(json!({
+                "issuer": "https://idp.example.com",
+                "client_id": "console",
+                "client_secret_file": "/run/secret",
+                "redirect_uri": "https://console.example.com/admin/ui/callback",
+                "scopes": ["openid", "groups"],
+                "tenant_claims": ["team", "groups"],
+            }))
+            .unwrap()
+        };
+        let settings = console_settings(&section(), true);
         let admins = m("groups", "admins", Some("platform"), None, "admin");
         let viewers = m("groups", "viewers", None, Some("default"), "viewer");
-        let claims = ["team".to_owned(), "groups".to_owned()];
-        let d = console_roles_digest(&[admins.clone(), viewers.clone()], &claims);
+        let d = console_roles_digest(&[admins.clone(), viewers.clone()], &settings);
         assert_eq!(d.len(), 64);
-        for value in ["admins", "viewers", "groups", "team"] {
+        for value in ["admins", "viewers", "groups", "team", "console", "idp"] {
             assert!(!d.contains(value));
         }
         let reordered = [viewers.clone(), admins.clone(), viewers.clone()];
-        let claims_reordered = ["groups".to_owned(), "team".to_owned()];
-        assert_eq!(console_roles_digest(&reordered, &claims_reordered), d);
-        let other = |roles: &[crate::config::ConsoleRoleMapping], claims: &[String]| {
+        let mut sets_reordered = section();
+        sets_reordered.scopes.reverse();
+        sets_reordered.tenant_claims.reverse();
+        assert_eq!(
+            console_roles_digest(&reordered, &console_settings(&sets_reordered, true)),
+            d
+        );
+        let other = |roles: &[crate::config::ConsoleRoleMapping], settings: &Value| {
             assert_ne!(
-                console_roles_digest(roles, claims),
+                console_roles_digest(roles, settings),
                 d,
-                "{roles:?} {claims:?}"
+                "{roles:?} {settings}"
             );
         };
-        other(std::slice::from_ref(&admins), &claims);
+        let both = [admins.clone(), viewers.clone()];
+        other(std::slice::from_ref(&admins), &settings);
         other(
             &[
                 admins.clone(),
                 viewers.clone(),
                 m("email", "a", None, None, "viewer"),
             ],
-            &claims,
+            &settings,
         );
-        other(&[admins.clone(), viewers.clone()], &claims[..1]);
-        other(&[admins.clone(), viewers.clone()], &[]);
         for changed in [
             m("roles", "viewers", None, Some("default"), "viewer"),
             m("groups", "viewer", None, Some("default"), "viewer"),
@@ -3652,8 +3703,32 @@ mod tests {
             m("groups", "viewers", None, None, "viewer"),
             m("groups", "viewers", None, Some("default"), "operator"),
         ] {
-            other(&[admins.clone(), changed], &claims);
+            other(&[admins.clone(), changed], &settings);
         }
+        // Each setting the digest covers, changed alone.
+        type Change = fn(&mut crate::config::ConsoleOidcSection);
+        let changes: [Change; 9] = [
+            |s| s.issuer = "https://other.example.com".into(),
+            |s| s.client_id = "another".into(),
+            |s| s.scopes.push("email".into()),
+            |s| s.tenant_claims.truncate(1),
+            |s| s.step_up_acr = Some("urn:mfa".into()),
+            |s| s.step_up_max_age_seconds += 1,
+            |s| s.allow_token_login = !s.allow_token_login,
+            |s| s.session_idle_minutes += 1,
+            |s| s.session_max_hours += 1,
+        ];
+        for change in changes {
+            let mut s = section();
+            change(&mut s);
+            other(&both, &console_settings(&s, true));
+        }
+        other(&both, &console_settings(&section(), false));
+        // Neither the redirect URI nor the secret file: each node may have its own.
+        let mut s = section();
+        s.redirect_uri = "https://node2.example.com/admin/ui/callback".into();
+        s.client_secret_file = Some("/elsewhere".into());
+        assert_eq!(console_roles_digest(&both, &console_settings(&s, true)), d);
     }
 
     #[test]
