@@ -99,6 +99,21 @@ What the review found unpinned, and what was done:
 
 Left unpinned, as defence in depth: the verify compare of the read back, the seq check of the `tenant.import` append (redundant with the final `import_progress` read back; to be replaced by a conditional append with SR-379), and the Postgres trigger check.
 
+## Mutations
+
+Each fix's rule was broken by hand and its test run on a SQLite target; each mutation was killed.
+
+| Mutation | Killed by |
+|---|---|
+| The cursor check of SR-378 dropped | `an_export_cursor_past_the_sources_head_is_refused` |
+| The live-lease cutoff set five minutes after now | `a_source_with_a_clock_set_back_still_shows_its_live_lease` |
+| Any `revoked_at` text read as a revocation | the same test |
+| A refusal's detail left as given | `a_refusal_detail_is_escaped_and_bounded` |
+| The lease-naming columns not checked | `a_uuid_collision_is_refused_and_nothing_is_written` |
+| A pruned `tenant.import` record read as not written | `an_import_record_pruned_with_later_rows_reads_as_written` |
+| The platform chain's head left out of `tenant_heads` | `the_heads_the_latch_remembers_hold_the_platform_chain` |
+| The digest compare of the read back off | `a_target_trigger_that_changes_a_copied_row_fails_the_read_back` |
+
 ## Not covered
 
 The review did not run Postgres, and did not verify that a keys reload lifts an `Import` hold (SR-379). It did not check that every table of `OTHER_TENANT_TABLES` has a test case, nor the marker's read back after its insert on either target, nor the keyring screen's `tenant_key_shared` branch for another tenant's import.
