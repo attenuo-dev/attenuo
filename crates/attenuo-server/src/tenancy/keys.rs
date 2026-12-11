@@ -153,6 +153,11 @@ pub enum KeyLoadError {
     /// The tenant's chain could not be judged against the rollback reference under the keys
     /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
     Unjudged(String),
+    /// The tenant was brought in by `attenuo tenant import`, and is held: its keys hold a key
+    /// of the store it was imported from (`tenant_key_imported`), or its import records are
+    /// not written or do not agree with its import marker (`tenant_import_pending`,
+    /// `tenant_import_mismatch`, `tenant_import_unrecorded`). The code, then the text.
+    Import(&'static str, String),
 }
 
 impl KeyLoadError {
@@ -165,6 +170,7 @@ impl KeyLoadError {
             Self::Signer(_) => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
+            Self::Import(code, _) => code,
         }
     }
 }
@@ -175,7 +181,8 @@ impl std::fmt::Display for KeyLoadError {
             Self::File(_, shown)
             | Self::Signer(shown)
             | Self::Shared(shown)
-            | Self::Unjudged(shown) => f.write_str(shown),
+            | Self::Unjudged(shown)
+            | Self::Import(_, shown) => f.write_str(shown),
         }
     }
 }
