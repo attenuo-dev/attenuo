@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use crate::cli::InitArgs;
 use crate::client::{http_client, parse_rpc_body};
 use crate::operator_cmd::{generate_token, token_sha256_hex};
-use crate::sse::{event_end, parse_event};
+use crate::sse::{event_end, parse_event, strip_leading_bom};
 
 /// Most tools read from one server, and most `tools/list` pages followed.
 const MAX_TOOLS: usize = 2000;
@@ -237,6 +237,7 @@ impl Mcp<'_> {
         // looked for: every byte is scanned once, however small the pieces it arrives in.
         let mut event_start = 0;
         let mut scan_from = 0;
+        let mut at_start = true;
         let mut reply = None;
         'read: while let Some(chunk) = resp
             .chunk()
@@ -248,7 +249,8 @@ impl Mcp<'_> {
             }
             self.budget -= chunk.len();
             bytes.extend_from_slice(&chunk);
-            if !sse {
+            // One byte order mark may open an SSE answer, and only one (as the proxy reads it).
+            if !sse || !strip_leading_bom(&mut bytes, &mut at_start) {
                 continue;
             }
             // An SSE answer may stay open after the response event: stop once it is there.

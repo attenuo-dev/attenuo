@@ -26,6 +26,7 @@ from attenuo import (
     Unauthorized,
 )
 from attenuo._sse import SseParser
+from attenuo._wire import parse_rpc_body
 
 from .helpers import Signer
 from .test_client import Recorder, call, make  # noqa: F401  (pytest fixture)
@@ -114,6 +115,31 @@ def test_parser_line_ends_comments_fields_and_split_reads(chunk: int | None) -> 
         ("two\nthree", "1"),  # the last event id carries over
         (" four\n", "7"),
     ]
+
+
+_BOM = b"\xef\xbb\xbf"
+_END = {
+    "jsonrpc": "2.0",
+    "id": None,
+    "error": {"code": -32001, "message": "m", "data": {"reason": "lease_revoked"}},
+}
+
+
+@pytest.mark.parametrize(("boms", "read"), [(0, True), (1, True), (2, False), (3, False)])
+def test_only_one_leading_byte_order_mark_is_dropped(boms: int, read: bool) -> None:
+    # As the proxy reads a stream: a second mark starts the first field's name, which is then
+    # no field, so the stream-end shape behind it is not read.
+    body = _BOM * boms + f"data: {json.dumps(_END)}\n\n".encode()
+    for chunk in (None, 1, 2, 4):
+        assert (parse_all(body, chunk) != []) == read, chunk
+    text = httpx.Response(200, headers=SSE, content=body).text
+    assert (parse_rpc_body(text, True) is not None) == read
+
+
+def test_a_byte_order_mark_that_opens_a_later_event_is_not_dropped() -> None:
+    body = _BOM + b"data: 1\n\n" + _BOM + f"data: {json.dumps(_END)}\n\n".encode()
+    assert parse_all(body) == [("1", None)]
+    assert parse_rpc_body(httpx.Response(200, headers=SSE, content=body).text, True) is None
 
 
 def test_parser_last_line_ended_by_a_lone_cr_counts() -> None:

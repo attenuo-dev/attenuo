@@ -752,7 +752,9 @@ def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[
         return v if isinstance(v, dict) and answers(v, request_id) else None
     # An SSE event's data may span several `data:` lines; events are separated by blank lines.
     # A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of
-    # the events it screened into one.
+    # the events it screened into one. One byte order mark may open the stream, and only one
+    # is dropped, as the proxy drops it (``httpx`` keeps it in ``.text``).
+    text = text.removeprefix("\ufeff")
     for block in _SSE_LINE_END.sub("\n", text).split("\n\n"):
         data = "\n".join(
             line[5:].removeprefix(" ") if line != "data" else ""

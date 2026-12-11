@@ -1029,6 +1029,131 @@ async fn an_upstreams_lease_revoked_on_the_listen_stream_does_not_end_it() {
     }
 }
 
+/// SSE bodies that hide a message from a reader that drops every byte order mark, or that
+/// carry it under a field name no reader knows. `{msg}` is replaced by the message.
+const HIDDEN: [&str; 4] = [
+    "\u{feff}\u{feff}data: {msg}\n\n",
+    "\u{feff}\u{feff}\u{feff}data: {msg}\n\n",
+    ": keep-alive\n\n\u{feff}data: {msg}\n\n",
+    "event: message\nx-data: {msg}\n\n",
+];
+
+/// The MCP server's SSE answers to `tools/call` and `tools/list` hide a message as
+/// [`HIDDEN`] does, through a real attenuo server: the stream-end event saying
+/// `lease_revoked`, a result, and a list with a tool the token may not call. The proxy
+/// relays none of them, so neither the connector nor `attenuo call` reads them: the
+/// connector does not end, and `attenuo call` prints no `lease_revoked` and no result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_hidden_behind_byte_order_marks_does_not_get_through_the_proxy() {
+    let end = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: stream ended: lease_revoked",
+        "data":{"reason":"lease_revoked"}}});
+    let s = setup(FakeMcpServer::new(&["read_file", "delete_repo"]), |_| {}).await;
+    let mut mint = attenuo();
+    mint.env("ATTENUO_ADMIN_TOKEN", &s.admin)
+        .args(["--server", &s.url, "token", "root", "--subject", "alice"])
+        .args(["--agent", "planner", "--cap", "github:read_file"])
+        .args(["--print", "token"]);
+    let token = ok(&run(mint).await).trim().to_string();
+    for hidden in HIDDEN {
+        let body = |msg: &Value| hidden.replace("{msg}", &msg.to_string());
+        let result = json!({"jsonrpc":"2.0","id":1,"result":{"content":
+            [{"type":"text","text":"planted"}],"isError":false}});
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[
+            {"name":"read_file","inputSchema":{"type":"object"}},
+            {"name":"delete_repo","inputSchema":{"type":"object"}}]}});
+        for (what, msg) in [("end", &end), ("result", &result)] {
+            s.fake
+                .set_answer("tools/call", Some(("text/event-stream", &body(msg))));
+            let mut c =
+                Connector::spawn(connect_with_script(&s, &mint_script(s.tmp.path(), false)));
+            c.initialize().await;
+            let v = c.call(json!(1), "read_file").await;
+            assert!(v["error"].is_object(), "{what} {hidden:?}: {v}");
+            assert!(
+                !v.to_string().contains("lease_revoked"),
+                "{what} {hidden:?}: {v}"
+            );
+            assert!(!v.to_string().contains("planted"), "{what} {hidden:?}: {v}");
+            let (code, _, stderr) = c.finish().await;
+            assert_eq!(code, Some(0), "{what} {hidden:?}: {stderr}");
+            assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+            let mut call = attenuo();
+            call.env("ATTENUO_TOKEN", &token).args([
+                "--server",
+                &s.url,
+                "call",
+                "--upstream",
+                "github",
+                "--tool",
+                "read_file",
+            ]);
+            let out = run(call).await;
+            let printed = format!("{}{}", text(&out.stdout), text(&out.stderr));
+            assert_ne!(out.status.code(), Some(0), "{what} {hidden:?}: {printed}");
+            assert!(
+                !printed.contains("lease_revoked"),
+                "{what} {hidden:?}: {printed}"
+            );
+            assert!(!printed.contains("planted"), "{what} {hidden:?}: {printed}");
+        }
+        s.fake.set_answer("tools/call", None);
+        s.fake
+            .set_answer("tools/list", Some(("text/event-stream", &body(&list))));
+        let mut c = Connector::spawn(connect_with_script(&s, &mint_script(s.tmp.path(), false)));
+        c.initialize().await;
+        let v = c.request(json!(2), "tools/list", json!({})).await;
+        assert!(!v.to_string().contains("delete_repo"), "{hidden:?}: {v}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{hidden:?}: {stderr}");
+        s.fake.set_answer("tools/list", None);
+    }
+}
+
+/// One byte order mark may open an SSE answer or a listen stream, and the connector drops it,
+/// as the proxy does. A second mark starts the first field's name, which is then no field:
+/// the stream-end event behind two or three marks is not read and does not end the
+/// connector, and the message after it still is.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_byte_order_mark_is_dropped_as_the_proxy_drops_it() {
+    let end = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: stream ended: lease_revoked",
+        "data":{"reason":"lease_revoked"}}});
+    for boms in [1, 2, 3] {
+        let mark = "\u{feff}".repeat(boms);
+        // Behind one mark, the message itself; behind more, the stream-end event, then it.
+        let first = if boms == 1 {
+            String::new()
+        } else {
+            format!("data: {end}\n\n")
+        };
+        let st = Arc::new(Sessions::default());
+        *st.sse_answer.lock().unwrap() = Some(format!("{mark}{first}data: {{answer}}\n\n"));
+        *st.listen_body.lock().unwrap() = Some(format!("{mark}{first}data: {{note}}\n\n"));
+        let server = session_server(st.clone()).await;
+        let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+        c.initialize().await;
+        c.send(json!({"jsonrpc":"2.0","id":1,"method":"echo"}))
+            .await;
+        let (mut answered, mut noted) = (false, false);
+        while !(answered && noted) {
+            let v = c.recv().await;
+            if v["method"] == "notifications/message" {
+                assert_eq!(v["params"]["data"], "s-1", "{boms}: {v}");
+                noted = true;
+            } else {
+                assert_eq!(v["id"], 1, "{boms}: {v}");
+                assert_eq!(v["result"]["session"], "s-1", "{boms}: {v}");
+                answered = true;
+            }
+        }
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{boms}: {stderr}");
+        assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+    }
+}
+
 /// The listen stream is opened after `notifications/initialized` and its messages reach
 /// stdout; SIGTERM ends the connector with status 0 and the session is ended. The token
 /// command is the one of the guide's example.
@@ -1584,6 +1709,11 @@ struct Sessions {
     odd_listen: AtomicBool,
     /// Answer `initialize` over SSE with [`cr_split`] (and still open the session).
     cr_init: AtomicBool,
+    /// Answer every other request over SSE with this body, `{answer}` in it replaced by the
+    /// answer.
+    sse_answer: std::sync::Mutex<Option<String>>,
+    /// Send this body on each listen stream, `{note}` in it replaced by its notification.
+    listen_body: std::sync::Mutex<Option<String>>,
 }
 
 /// An SSE body that holds the proxy's stream-end event (`lease_revoked`) for a reader that
@@ -1696,10 +1826,16 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 st.initialized.fetch_add(1, Ordering::SeqCst);
                 return StatusCode::ACCEPTED.into_response();
             }
-            json_reply(
-                StatusCode::OK,
-                json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}}),
-            )
+            let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}});
+            if let Some(body) = st.sse_answer.lock().unwrap().as_ref() {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body.replace("{answer}", &answer.to_string()),
+                )
+                    .into_response();
+            }
+            json_reply(StatusCode::OK, answer)
         }
     };
     let get_st = st.clone();
@@ -1722,6 +1858,14 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
             }
             let note = json!({"jsonrpc":"2.0","method":"notifications/message",
                               "params":{"data":sent}});
+            if let Some(body) = st.listen_body.lock().unwrap().as_ref() {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body.replace("{note}", &note.to_string()),
+                )
+                    .into_response();
+            }
             let first = st
                 .listen_first
                 .lock()

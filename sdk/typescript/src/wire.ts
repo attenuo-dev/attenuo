@@ -850,7 +850,7 @@ export async function sessionClosed(res: Response): Promise<boolean> {
     return false;
   }
   const sse = isEventStream(res.headers.get("content-type"));
-  const text = await res.text();
+  const text = await rpcBodyText(res);
   rpcMessageResult(res, parseRpcBody(text, sse), text);
   throw errorFromResponse(res.status, text, res.headers);
 }
@@ -874,12 +874,24 @@ export function answersRequest(msg: Json, requestId?: number, nullError = true):
 }
 
 /**
+ * The text of an MCP answer's body with every byte order mark kept: `parseRpcBody` drops the
+ * one that may open it. `Response.text()` is not used for this, as in Node it drops two, and a
+ * second mark is how an upstream would hide a field from the proxy.
+ */
+export async function rpcBodyText(res: Response): Promise<string> {
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(await res.arrayBuffer());
+}
+
+/**
  * The JSON-RPC response in a plain JSON or `text/event-stream` body: with `requestId`, only a
  * response to that request (an error may also carry a null id). An upstream can answer under
  * another id; the proxy records no tool result for such a message, so taking it as the call's
  * answer would hand over text that was never labelled.
  */
 export function parseRpcBody(text: string, sse: boolean, requestId?: number): Json | undefined {
+  // One byte order mark may open the body, and only one is dropped, as the proxy drops it.
+  // `text` must keep every mark (`rpcBodyText`): `Response.text()` in Node drops two.
+  if (text.startsWith("\ufeff")) text = text.slice(1);
   const answers = (v: Json): boolean => answersRequest(v, requestId);
   const asMessage = (s: string): Json | undefined => {
     try {
@@ -939,7 +951,7 @@ export async function rpcResult(
   requestId?: number,
 ): Promise<{ result: Json; decisionId?: string }> {
   const sse = isEventStream(res.headers.get("content-type"));
-  const text = await res.text();
+  const text = await rpcBodyText(res);
   return rpcMessageResult(res, parseRpcBody(text, sse, requestId), text);
 }
 

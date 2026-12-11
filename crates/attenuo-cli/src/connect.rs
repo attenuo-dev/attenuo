@@ -71,7 +71,7 @@ use crate::cli::ConnectArgs;
 use crate::client::stable_code;
 use crate::init_cmd::header_safe;
 use crate::render::{escape_controls, escape_quoted};
-use crate::sse::{event_end, parse_event};
+use crate::sse::{event_end, parse_event, strip_leading_bom};
 use crate::stdio_bridge::{
     classify_from_caller, encode_line, rpc_error, stop_signal, FromCaller, GroupGuard, Line,
 };
@@ -1725,6 +1725,7 @@ impl Conn {
         let mut buf: Vec<u8> = Vec::new();
         let mut scan_from = 0;
         let mut total = 0usize;
+        let mut at_start = true;
         loop {
             let chunk = match resp.chunk().await {
                 Ok(Some(c)) => c,
@@ -1743,6 +1744,10 @@ impl Conn {
                 ));
             }
             buf.extend_from_slice(&chunk);
+            // One byte order mark may open the stream, and only one (as the proxy reads it).
+            if !strip_leading_bom(&mut buf, &mut at_start) {
+                continue;
+            }
             let mut start = 0;
             loop {
                 let end = match event_end(&buf, scan_from) {
@@ -1972,8 +1977,13 @@ async fn relay_listen(
     let mut buf: Vec<u8> = Vec::new();
     let mut scan_from = 0;
     let mut any = false;
+    let mut at_start = true;
     while let Ok(Some(chunk)) = resp.chunk().await {
         buf.extend_from_slice(&chunk);
+        // One byte order mark may open the stream, and only one (as the proxy reads it).
+        if !strip_leading_bom(&mut buf, &mut at_start) {
+            continue;
+        }
         let mut start = 0;
         loop {
             let end = match event_end(&buf, scan_from) {

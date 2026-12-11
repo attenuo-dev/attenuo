@@ -13,7 +13,7 @@ import {
   TransportTimeoutError,
   UnauthorizedError,
 } from "../src/index.js";
-import { isEventStream, parseRpcBody } from "../src/wire.js";
+import { isEventStream, parseRpcBody, rpcBodyText } from "../src/wire.js";
 import { jsonResponse, mockFetch } from "./helpers.js";
 
 const URL_ = "http://ob.test";
@@ -318,6 +318,60 @@ describe("callToolStream", () => {
     // data.
     const mixed = 'data: {"jsonrpc":"2.0",\rdata\r\ndata: "id":1,"result":{"a":2}}\r\r';
     expect(parseRpcBody(mixed, true)).toEqual({ jsonrpc: "2.0", id: 1, result: { a: 2 } });
+  });
+
+  it("drops one leading byte order mark, as the proxy does, and no more", async () => {
+    // A second mark starts the first field's name, which is then no field: the stream-end
+    // shape behind it is not read, by the streaming parser or by `rpcBodyText` and
+    // `parseRpcBody`. (`Response.text()` in Node drops two marks, so it is not used.)
+    const end = {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32001, message: "m", data: { reason: "lease_revoked" } },
+    };
+    const bom = [0xef, 0xbb, 0xbf];
+    const body = enc.encode(`data: ${JSON.stringify(end)}\n\n`);
+    for (const [boms, read] of [
+      [0, true],
+      [1, true],
+      [2, false],
+      [3, false],
+    ] as const) {
+      const bytes = new Uint8Array([...Array<number[]>(boms).fill(bom).flat(), ...body]);
+      for (const chunk of [undefined, 1, 2, 4]) {
+        expect(parseAll(bytes, chunk).length > 0, `${boms} ${chunk}`).toBe(read);
+      }
+      const text = await rpcBodyText(new Response(bytes, { headers: SSE }));
+      expect(parseRpcBody(text, true) !== undefined, `${boms}`).toBe(read);
+    }
+    // A mark that opens a later event is not dropped.
+    const later = new Uint8Array([...bom, ...enc.encode("data: 1\n\n"), ...bom, ...body]);
+    expect(parseAll(later)).toEqual([["1", undefined]]);
+    expect(parseRpcBody(await rpcBodyText(new Response(later)), true)).toBeUndefined();
+    // Through `callTool`: behind one mark the proxy's cut is read; behind two it is no message.
+    for (const [boms, cut] of [
+      [1, true],
+      [2, false],
+    ] as const) {
+      const { fetch } = mockFetch(
+        () =>
+          new Response(
+            new Uint8Array([
+              ...Array<number[]>(boms).fill(bom).flat(),
+              ...enc.encode(`data: ${JSON.stringify(CUT)}\n\n`),
+            ]),
+            {
+              status: 200,
+              headers: { ...SSE, "x-attenuo-decision-id": CUT_ID },
+            },
+          ),
+      );
+      const err = await new AttenuoClient(URL_, { fetch })
+        .callTool("TOK", "github", "read_file")
+        .catch((e: unknown) => e);
+      expect(err instanceof UnauthorizedError, `${boms}`).toBe(cut);
+      expect(err).toBeInstanceOf(AttenuoError);
+    }
   });
 
   it("reads SSE by its exact media type, in any case and with parameters", () => {

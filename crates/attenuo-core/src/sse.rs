@@ -98,29 +98,61 @@ pub fn data_values<'a>(lines: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// `event` (whole lines, as [`event_end`] cuts them) with every line end written as `\n`.
-/// Borrowed when it holds no `\r`. A client that splits lines on `\n` only, and events on
-/// `\n\n` only, then reads the same lines and events as one that follows the specification.
-pub fn with_lf(event: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !event.contains(&b'\r') {
-        return std::borrow::Cow::Borrowed(event);
-    }
-    let mut out = Vec::with_capacity(event.len());
-    let mut i = 0;
-    while let Some(&b) = event.get(i) {
-        if b == b'\r' {
-            out.push(b'\n');
-            i += if event.get(i + 1) == Some(&b'\n') {
-                2
-            } else {
-                1
-            };
-        } else {
-            out.push(b);
-            i += 1;
+/// One whole event written again from the fields read in it, and from nothing else: `data`,
+/// `event`, `id` (not one that holds a NUL, which a reader ignores) and `retry` (digits only),
+/// each as `name: value`; a comment as a bare `:`, its text dropped; every other line
+/// (a field name no reader knows, one that a byte order mark or a NUL starts) dropped. Lines end
+/// in `\n`, and the event in an empty line. Empty when nothing is left. A reader that follows
+/// the specification, and one that knows only `\n` line ends, read from it exactly the fields
+/// read here.
+pub fn canonical(event: &str) -> String {
+    let mut out = String::new();
+    for line in lines(event) {
+        if line.starts_with(':') {
+            out.push_str(":\n");
+            continue;
+        }
+        let Some((name, value)) = field(line) else {
+            continue;
+        };
+        let keep = match name {
+            "data" | "event" => true,
+            "id" => !value.contains('\0'),
+            "retry" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+            _ => false,
+        };
+        if keep {
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push('\n');
         }
     }
-    std::borrow::Cow::Owned(out)
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// The UTF-8 byte order mark, which a client drops when it opens an event stream, once.
+pub const BOM: &[u8] = b"\xef\xbb\xbf";
+
+/// Drop the one byte order mark that may open the stream from `buf`, as a client does. Returns
+/// `false` while `buf` is still too short to tell (a strict prefix of the mark): wait for more
+/// bytes. `start` is cleared once decided. A second mark is not dropped: it is part of the
+/// first line, whose field name it then starts, and that name is no field a reader knows.
+pub fn strip_leading_bom(buf: &mut Vec<u8>, start: &mut bool) -> bool {
+    if !*start {
+        return true;
+    }
+    if buf.len() < BOM.len() && BOM.starts_with(buf) {
+        return false;
+    }
+    if buf.starts_with(BOM) {
+        buf.drain(..BOM.len());
+    }
+    *start = false;
+    true
 }
 
 #[cfg(test)]
@@ -222,22 +254,54 @@ mod tests {
     }
 
     #[test]
-    fn line_ends_become_lf() {
+    fn an_event_is_written_again_from_its_known_fields_only() {
         assert_eq!(
-            &*with_lf(b"data: a\r\rdata: b\r\n\r\n"),
-            b"data: a\n\ndata: b\n\n"
+            canonical("id: 7\r\nevent:message\rdata:{\"a\":\ndata\ndata:  1}\r\n\r\n"),
+            "id: 7\nevent: message\ndata: {\"a\":\ndata: \ndata:  1}\n\n"
         );
-        assert!(matches!(
-            with_lf(b"data: a\n\n"),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        // The events and lines read back are those of the original.
-        let raw = b"data: {\"a\":\r\rdata: 1}\r\n\r\n";
-        let lf = with_lf(raw);
-        let text = std::str::from_utf8(&lf).unwrap();
+        // A comment keeps its place, not its text.
+        assert_eq!(canonical(": keep-alive\n\n"), ":\n\n");
+        // Names no reader knows: dropped, with whatever they hold.
+        for odd in [
+            "\u{feff}data: {\"id\":null}",
+            "\u{feff}\u{feff}data: x",
+            "data\0: x",
+            "Data: x",
+            "x-data: y",
+            " data: x",
+        ] {
+            assert_eq!(canonical(&format!("{odd}\n\n")), "", "{odd:?}");
+        }
         assert_eq!(
-            text.split("\n\n").filter(|e| !e.is_empty()).count(),
-            events(raw).len()
+            canonical("id: a\0b\nretry: 1x\nretry: 30\n\n"),
+            "retry: 30\n\n"
         );
+        // What is written reads back the same, as it does for a reader that knows only `\n`.
+        let raw = "data: a\r\u{feff}data: b\rid: 1\r\rdata: c\n\n";
+        let mut start = 0;
+        let mut again = String::new();
+        while let Ok(end) = event_end(raw.as_bytes(), start) {
+            again.push_str(&canonical(&raw[start..end]));
+            start = end;
+        }
+        assert_eq!(again, "data: a\nid: 1\n\ndata: c\n\n");
+        for e in again.split_inclusive("\n\n") {
+            assert_eq!(canonical(e), e);
+        }
+    }
+
+    #[test]
+    fn one_leading_bom_is_dropped() {
+        let mut start = true;
+        let mut buf = b"\xef\xbb".to_vec();
+        assert!(!strip_leading_bom(&mut buf, &mut start));
+        buf.extend_from_slice(b"\xbf\xef\xbb\xbfdata: x\n\n");
+        assert!(strip_leading_bom(&mut buf, &mut start));
+        assert_eq!(buf, b"\xef\xbb\xbfdata: x\n\n");
+        // The second mark starts the field name: no `data` field.
+        let text = std::str::from_utf8(&buf).unwrap();
+        assert!(data_values(&lines(text)).is_empty());
+        assert!(strip_leading_bom(&mut buf, &mut start));
+        assert_eq!(buf.len(), 12, "decided: nothing more is dropped");
     }
 }

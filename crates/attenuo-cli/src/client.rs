@@ -707,7 +707,9 @@ pub(crate) fn parse_rpc_body(text: &str, sse: bool) -> Option<Value> {
         return serde_json::from_str(text).ok().filter(is_response);
     }
     // Events as the proxy frames them ([`attenuo_core::sse`]), each one's `data:` lines
-    // joined; a last event that no empty line ended is read too.
+    // joined; a last event that no empty line ended is read too. One byte order mark may open
+    // the stream, and only one is dropped, as the proxy drops it (`reqwest` keeps it).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut start = 0;
     let mut events = Vec::new();
     while let Ok(end) = crate::sse::event_end(text.as_bytes(), start) {
@@ -753,6 +755,19 @@ mod tests {
         assert!(parse_rpc_body(split, true).is_none());
         let cr = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\rdata: \"result\":{\"a\":2}}\r\r";
         assert_eq!(parse_rpc_body(cr, true).unwrap()["result"]["a"], 2);
+    }
+
+    /// One leading byte order mark is dropped from an SSE answer's text, as the proxy drops
+    /// it, and no more: the answer behind a second mark is not read.
+    #[tokio::test]
+    async fn only_one_byte_order_mark_is_dropped_as_the_proxy_drops_it() {
+        let answer = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}\n\n";
+        for (boms, read) in [(0, true), (1, true), (2, false), (3, false)] {
+            let body = format!("{}{answer}", "\u{feff}".repeat(boms));
+            let resp = reqwest::Response::from(axum::http::Response::new(body));
+            let text = resp.text().await.unwrap();
+            assert_eq!(parse_rpc_body(&text, true).is_some(), read, "{boms}");
+        }
     }
 
     /// Only the answer under the request's own id counts, as the proxy matches it: a response

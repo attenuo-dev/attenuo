@@ -2,7 +2,7 @@
 //! arrive. Used by `init` (the answer to one request) and `connect` (every message of a
 //! stream, in order).
 
-pub(crate) use attenuo_core::sse::event_end;
+pub(crate) use attenuo_core::sse::{event_end, strip_leading_bom};
 use attenuo_core::sse::{field, lines};
 
 /// The parts of one SSE event that matter here.

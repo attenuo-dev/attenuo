@@ -432,6 +432,37 @@ const INIT_OK: (&str, &str) = (
     r#"{"jsonrpc":"2.0","id":{id},"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}"#,
 );
 
+/// One byte order mark may open an SSE answer, and `init` drops it, as the proxy does. A
+/// second mark starts the first field's name, which is then no field: the answer behind two
+/// marks is not read, and the one after it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_byte_order_mark_is_dropped_as_the_proxy_drops_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = canned(
+        INIT_OK,
+        (
+            "text/event-stream",
+            "\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{\"tools\":[{\"name\":\"one\"},{\"name\":\"two\"}]}}\n\n",
+        ),
+    )
+    .await;
+    let dir = tmp.path().join("one");
+    let out = ok(&run(init(&format!("one={}", one.url("/mcp")), &dir, &[])).await);
+    assert!(out.contains("2 tools found on `one`."), "{out}");
+    let two = canned(
+        INIT_OK,
+        (
+            "text/event-stream",
+            "\u{feff}\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{\"tools\":[{\"name\":\"hidden\"}]}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{\"tools\":[{\"name\":\"one\"},{\"name\":\"two\"}]}}\n\n",
+        ),
+    )
+    .await;
+    let dir = tmp.path().join("two");
+    let out = ok(&run(init(&format!("two={}", two.url("/mcp")), &dir, &[])).await);
+    assert!(out.contains("2 tools found on `two`."), "{out}");
+    assert!(!load(&dir).policy.catalog["two"].contains_key("hidden"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn odd_answers_are_handled() {
     let tmp = tempfile::tempdir().unwrap();

@@ -143,9 +143,9 @@ pub struct FakeMcpServer {
     /// `tools/call` names answered with an SSE stream that sends one notification and then
     /// stays open ([`Self::with_hanging_tool`]).
     hanging_tools: Vec<String>,
-    /// `initialize` answered with this `Content-Type` and body instead of its result
-    /// ([`Self::with_initialize_answer`]).
-    initialize_answer: Arc<Mutex<Option<(String, String)>>>,
+    /// Methods answered with this `Content-Type` and body instead of their result
+    /// ([`Self::set_answer`], [`Self::with_initialize_answer`]).
+    raw_answers: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// The status of every answer to a `DELETE` (`0`: `200`), [`Self::set_delete_status`].
     delete_status: Arc<AtomicU16>,
     /// Answer `404` to every `POST` that carries a session id, as an upstream that lost every
@@ -201,7 +201,7 @@ impl FakeMcpServer {
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
             hanging_tools: Vec::new(),
-            initialize_answer: Arc::new(Mutex::new(None)),
+            raw_answers: Arc::new(Mutex::new(HashMap::new())),
             delete_status: Arc::new(AtomicU16::new(0)),
             lose_sessions: Arc::new(AtomicBool::new(false)),
             requests: Arc::new(Mutex::new(Vec::new())),
@@ -297,10 +297,18 @@ impl FakeMcpServer {
     /// [`Self::with_initialize_answer`] from now on, on a server already running (and on
     /// every clone of it); `None` answers `initialize` as before.
     pub fn set_initialize_answer(&self, answer: Option<(&str, &str)>) {
-        *self
-            .initialize_answer
-            .lock()
-            .expect("initialize answer mutex") = answer.map(|(t, b)| (t.to_owned(), b.to_owned()));
+        self.set_answer("initialize", answer);
+    }
+
+    /// From now on (on every clone too), answer every `POST` of `method` with `200`, this
+    /// `Content-Type` and this body, as a hostile upstream could; `None` answers it as before.
+    /// Only the answer to `initialize` carries the session id.
+    pub fn set_answer(&self, method: &str, answer: Option<(&str, &str)>) {
+        let mut answers = self.raw_answers.lock().expect("raw answers mutex");
+        match answer {
+            Some((t, b)) => answers.insert(method.to_owned(), (t.to_owned(), b.to_owned())),
+            None => answers.remove(method),
+        };
     }
 
     /// Answer every `DELETE` with this status from now on (on every clone too).
@@ -631,17 +639,22 @@ async fn fake_handle(
         && parsed["params"]["name"]
             .as_str()
             .is_some_and(|n| server.hanging_tools.iter().any(|t| t == n));
-    let odd = server
-        .initialize_answer
-        .lock()
-        .expect("initialize answer mutex")
-        .clone()
-        .filter(|_| method_of(&parsed) == Some("initialize"));
+    let method = method_of(&parsed);
+    let odd = method.and_then(|m| {
+        server
+            .raw_answers
+            .lock()
+            .expect("raw answers mutex")
+            .get(m)
+            .cloned()
+    });
     if let Some((content_type, body)) = odd {
         let mut response =
             (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response();
-        if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
-            response.headers_mut().insert("mcp-session-id", sid);
+        if method == Some("initialize") {
+            if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
+                response.headers_mut().insert("mcp-session-id", sid);
+            }
         }
         return response;
     }

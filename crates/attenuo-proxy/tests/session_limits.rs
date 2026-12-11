@@ -1207,6 +1207,83 @@ async fn a_delete_releases_the_binding_whatever_the_upstream_answers() -> anyhow
     Ok(())
 }
 
+/// The binding is released once the owner's `DELETE` went to the upstream and its answer
+/// came (or the send failed), not before: while the upstream holds the `DELETE`, the place is
+/// still taken.
+#[tokio::test]
+async fn a_delete_releases_the_binding_only_once_it_was_sent() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let got = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (g, n) = (got.clone(), go.clone());
+    // Holds the `DELETE` of session `held` until told; the proxy's own `DELETE` of a binding
+    // it refused is answered at once.
+    let delete = move |headers: axum::http::HeaderMap| {
+        let (g, n) = (g.clone(), n.clone());
+        async move {
+            if headers.get("mcp-session-id").is_some_and(|v| v == "held") {
+                let wait = n.notified();
+                g.fetch_add(1, SeqCst);
+                wait.await;
+            }
+            axum::http::StatusCode::OK
+        }
+    };
+    let opened = Arc::new(AtomicUsize::new(0));
+    let post = move |axum::Json(req): axum::Json<Value>| {
+        let n = opened.fetch_add(1, SeqCst);
+        async move {
+            let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}).to_string();
+            let sid = if n == 0 {
+                "held".to_owned()
+            } else {
+                format!("other-{n}")
+            };
+            (
+                [
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("mcp-session-id".to_owned(), sid),
+                ],
+                body,
+            )
+        }
+    };
+    let up =
+        spawn_router(axum::Router::new().route("/mcp", axum::routing::post(post).delete(delete)))
+            .await?;
+    let proxy = proxy_before(up.addr, |c| {
+        c.with_sessions(Duration::from_secs(3600), 100)
+            .with_max_sessions_per_principal(1)
+    })
+    .await?;
+    let msg = initialize_msg();
+    let init = || send_to(&proxy, reqwest::Method::POST, SERVER, "alice", None, &msg);
+    assert_eq!(init().await?.status(), 200);
+    assert_eq!(init().await?.status(), 429);
+    // A `DELETE` the upstream holds: the place stays taken while it waits.
+    let pending = tokio::spawn(
+        reqwest::Client::new()
+            .delete(proxy.url(&format!("/mcp/{SERVER}")))
+            .bearer_auth("alice")
+            .header("mcp-session-id", "held")
+            .send(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while got.load(SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the DELETE never came"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(init().await?.status(), 429);
+    // The upstream answers: the place is free again.
+    go.notify_one();
+    assert_eq!(pending.await??.status(), 200);
+    assert_eq!(init().await?.status(), 200);
+    Ok(())
+}
+
 /// An upstream head for a `200` with `content_type` (none when `None`), `len` bytes of body and
 /// the session id `sid`.
 fn head_with(content_type: Option<&str>, len: usize, sid: &str) -> String {
@@ -1308,13 +1385,14 @@ async fn a_session_id_over_256_bytes_is_not_bound() -> anyhow::Result<()> {
 }
 
 /// An SSE answer framed with bare `\r` line ends goes out with `\n` line ends only, on a
-/// `POST` and on a `DELETE`: a client that knows only `\n` reads the two events the proxy
-/// screened, not one event that holds the stream-end shape.
+/// `POST` and on a `DELETE`: a client that knows only `\n` reads what the proxy screened,
+/// not one event that holds the stream-end shape. The second event's only line has a field
+/// name the proxy does not know, so it is not relayed at all.
 #[tokio::test]
 async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<()> {
     let raw = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\
                \"message\":\"m\",\"data\":{\"reason\":\"lease_revoked\"}}}\n\n";
-    let lf = raw.replace('\r', "\n");
+    let lf = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\n\n";
     let addr = raw_upstream(
         head_with(Some("text/event-stream"), raw.len(), "odd"),
         raw.as_bytes().to_vec(),

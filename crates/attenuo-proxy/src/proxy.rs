@@ -261,6 +261,16 @@ async fn buffer_scanned(
         }
         return secret_echo_response(server, state.authorizer.as_ref());
     }
+    if is_event_stream(&headers) {
+        // Read whole, then relayed as every SSE body is ([`sse_events`]).
+        let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
+        let events = sse_events(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
+            state.max_upstream_body,
+            None::<fn(&mut Value)>,
+        );
+        return build_response(status, &headers, Body::from_stream(prelude.chain(events)));
+    }
     let body = match prelude {
         Some(p) => {
             let mut out = Vec::with_capacity(p.len() + bytes.len());
@@ -1855,13 +1865,6 @@ async fn passthrough_request(
         }
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
-        // The client is done with the session: its binding is released whatever the upstream
-        // answers (`405`, which MCP allows, a `5xx`, no answer), so a session the upstream
-        // will not end does not hold one of the principal's places until its TTL. Only the
-        // owner's `DELETE` releases it.
-        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
-            state.sessions.remove_if_owned(&server, sid, o);
-        }
         let limit = state.max_upstream_body;
         let version = protocol_version_of(&headers);
         let mut req_headers =
@@ -1870,7 +1873,17 @@ async fn passthrough_request(
         let req = upstream.request(method, req_headers);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
-        let mut response = match send_upstream(up, req, deadline).await {
+        let sent = send_upstream(up, req, deadline).await;
+        // The client is done with the session: once the `DELETE` went to the upstream and its
+        // answer came, or the send failed, the binding is released whatever the upstream
+        // answered (`405`, which MCP allows, a `5xx`, a refusal), so a session the upstream
+        // will not end does not hold one of the principal's places until its TTL. Only the
+        // owner's `DELETE` releases it. The binding is the proxy's own record: an upstream that
+        // keeps the session (a `405`, say) still has it open.
+        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
+            state.sessions.remove_if_owned(&server, sid, o);
+        }
+        let mut response = match sent {
             Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
             }
@@ -3435,10 +3448,12 @@ fn stream_response(
     let headers = resp.headers().clone();
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
     let body = match guard {
-        // Unguarded (the answer to a `DELETE`): an SSE body is still framed and screened as
-        // every other is, so no client reads an event the proxy did not.
-        None if is_event_stream(&headers) => Body::from_stream(prelude.chain(disown_stream(
-            crate::sse::frame_stream(resp.bytes_stream(), limit),
+        // Unguarded (the answer to a `DELETE`): an SSE body is still relayed as every other
+        // is ([`sse_events`]), so no client reads an event the proxy did not.
+        None if is_event_stream(&headers) => Body::from_stream(prelude.chain(sse_events(
+            resp.bytes_stream(),
+            limit,
+            None::<fn(&mut Value)>,
         ))),
         None => {
             let raw = resp
@@ -3447,10 +3462,7 @@ fn stream_response(
             Body::from_stream(prelude.chain(raw))
         }
         Some(guard) if is_event_stream(&headers) => {
-            let framed: Events = Box::pin(disown_stream(crate::sse::frame_stream(
-                resp.bytes_stream(),
-                limit,
-            )));
+            let framed = sse_events(resp.bytes_stream(), limit, None::<fn(&mut Value)>);
             let framed = scan_events(framed, echo);
             Body::from_stream(guard_stream(prelude.chain(framed), guard, true))
         }
@@ -3485,22 +3497,7 @@ where
 {
     let status = resp.status();
     let headers = resp.headers().clone();
-    // No upstream event may read as the proxy's own stream end (the guard appends that). With
-    // a filter, in the same pass that parses each event; without, on the framed events.
-    let events: Events = match filter {
-        Some(mut f) => Box::pin(crate::sse::rewrite_stream(
-            resp.bytes_stream(),
-            limit,
-            move |msg: &mut Value| {
-                f(msg);
-                disown_stream_end(msg);
-            },
-        )),
-        None => Box::pin(disown_stream(crate::sse::frame_stream(
-            resp.bytes_stream(),
-            limit,
-        ))),
-    };
+    let events = sse_events(resp.bytes_stream(), limit, filter);
     // Before the screen and the labeller: an event that holds the secret is never relayed.
     let echo = echo.map(|e| EchoCheck {
         strike: labeller.clone(),
@@ -3520,8 +3517,33 @@ where
     build_response(status, &headers, body)
 }
 
-/// Whole SSE events, as [`crate::sse::frame_stream`] and [`crate::sse::rewrite_stream`] yield
-/// them.
+/// Every SSE body the proxy relays, on every path (a `POST` answer with or without a filter or
+/// a labeller, the listen stream, an error answer to a `GET`, the answer to a `DELETE`, a body
+/// read whole from an upstream with a credential), goes through here first: cut into whole
+/// events, each written again from the fields the proxy read in it ([`crate::sse`]), and no
+/// upstream event left in the shape of the proxy's own stream-end event
+/// ([`crate::guard::disown_stream_end`]; the guard appends that one). With a `filter`, it runs
+/// over every JSON-RPC message, in the same pass that parses each event.
+fn sse_events<S, E, F>(upstream: S, limit: usize, filter: Option<F>) -> Events
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+    F: FnMut(&mut Value) + Send + 'static,
+{
+    match filter {
+        Some(mut f) => Box::pin(crate::sse::rewrite_stream(
+            upstream,
+            limit,
+            move |msg: &mut Value| {
+                f(msg);
+                disown_stream_end(msg);
+            },
+        )),
+        None => Box::pin(disown_stream(crate::sse::frame_stream(upstream, limit))),
+    }
+}
+
+/// Whole SSE events, as [`sse_events`] yields them.
 type Events =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 

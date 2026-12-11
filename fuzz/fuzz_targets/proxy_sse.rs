@@ -1,8 +1,8 @@
 //! The proxy's incremental SSE parsers (`SseRewriter`, `SseFramer`) and list filter
 //! (`ListFilter`) on arbitrary upstream bytes split into arbitrary chunks.
 //!
-//! Invariants: no panic; the framer emits the input unchanged, cut only at event boundaries,
-//! and never buffers past its limit; the rewriter's output does not depend on how the stream
+//! Invariants: no panic; the framer emits whole events written again from their known fields
+//! only, framing its output again changes nothing, and it never buffers past its limit; the rewriter's output does not depend on how the stream
 //! was chunked; and after filtering, no `tools/list` answer to a pending request carries a tool
 //! the capabilities could not permit.
 #![no_main]
@@ -95,7 +95,7 @@ fuzz_target!(|input: Input| {
         .collect();
     let filter = ListFilter::new(&pending, &caps, "fuzz");
 
-    // Framer: output is a prefix of the input, cut at event ends, the same for any chunking.
+    // Framer: known fields only, stable when framed again, the same for any chunking.
     let mut framer = SseFramer::with_limit(input.limit);
     let mut framed = Vec::new();
     let mut framer_failed = false;
@@ -108,10 +108,15 @@ fuzz_target!(|input: Input| {
             }
         }
     }
+    let text = std::str::from_utf8(&framed).expect("framer relayed non-UTF-8");
     assert!(
-        input.stream.starts_with(&framed),
-        "framer altered the stream"
+        text.split('\n').all(|l| l.is_empty()
+            || l == ":"
+            || ["data: ", "event: ", "id: ", "retry: "].iter().any(|p| l.starts_with(p))),
+        "framer relayed a line it did not read as a known field: {text:?}"
     );
+    let mut again = SseFramer::with_limit(usize::MAX);
+    assert_eq!(again.push(&framed).unwrap(), framed, "framing is not stable");
     if !framer_failed {
         let mut whole = SseFramer::with_limit(usize::MAX);
         assert_eq!(whole.push(&input.stream).unwrap(), framed);
