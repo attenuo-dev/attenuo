@@ -1843,7 +1843,12 @@ impl TenancyAtStart {
     /// tenant's keys on its chain in `audit` ([`install_chain_keys_on`]). Called once, by the
     /// store's open, after the store requires own keys and before its signer starts and the
     /// full rollback check runs.
-    fn install_on<A: attenuo_audit::AuditLog + attenuo_audit::AuditChainsIn + ?Sized>(
+    fn install_on<
+        A: attenuo_audit::AuditLog
+            + attenuo_audit::AuditChainsIn
+            + attenuo_audit::AuditTenancy
+            + ?Sized,
+    >(
         &self,
         audit: &A,
     ) {
@@ -1883,7 +1888,7 @@ impl TenancyAtStart {
     /// (`tenant_chain_unjudged`), so no routes and no workers, and its chain in `audit` is
     /// signed by nothing, until a reload judges it under the keys it reads.
     #[cfg(feature = "postgres")]
-    fn hold<A: attenuo_audit::AuditChainsIn + ?Sized>(
+    fn hold<A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized>(
         &self,
         audit: &A,
         held: std::collections::BTreeMap<TenantId, String>,
@@ -1916,6 +1921,56 @@ impl TenancyAtStart {
             install_chain_key_on(audit, name, None);
         }
         *slot = Some(Arc::new(next));
+    }
+
+    /// The tenants brought in by `attenuo tenant import` ([`crate::tenancy::imports`]), at a
+    /// SQLite start once the keys and the platform key are in force and before the state
+    /// serves: a tenant whose keys hold a key of an import is held, then the `tenant.import`
+    /// records of every other imported tenant are written; a tenant whose records cannot be
+    /// written, or do not agree with its marker, is held. A held tenant has no keys and its
+    /// chain none (fail closed). Nothing for a store with no imported tenant.
+    ///
+    /// # Errors
+    ///
+    /// A store fault reading the import markers: the start fails.
+    fn complete_imports(
+        &self,
+        audit: &dyn AuditStore,
+        now: OffsetDateTime,
+    ) -> Result<(), attenuo_audit::AuditError> {
+        let markers = audit.tenancy_facts()?.import_markers;
+        let mut slot = self
+            .keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(keyring) = slot.as_ref() else {
+            return Ok(());
+        };
+        let mut held = crate::tenancy::imports::screen(keyring, &markers);
+        let mut others = (**keyring).clone();
+        others.retain(|name, _| !held.contains_key(name));
+        held.extend(crate::tenancy::imports::complete_all(
+            audit, &others, &markers, now,
+        ));
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut next = (**keyring).clone();
+        for (name, why) in held {
+            tracing::error!(
+                tenant = %name,
+                code = why.code(),
+                reason = %why,
+                "an imported tenant is held with no keys"
+            );
+            if let Some(k) = next.get(&name) {
+                let refused = k.replaced(k.issuer_url().to_owned(), Err(why));
+                next.insert(name.clone(), Arc::new(refused));
+            }
+            install_chain_key_on(audit, &name, None);
+        }
+        *slot = Some(Arc::new(next));
+        Ok(())
     }
 }
 
@@ -1951,7 +2006,9 @@ pub(crate) fn install_chain_key(
 /// tenant refused because the key it gets is still another's (a key that moves between
 /// tenants in one change, after the checks of the keyring) goes again once the others are in.
 /// A tenant still refused then is left with no key, logged: it fails closed.
-pub(crate) fn install_chain_keys_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
+pub(crate) fn install_chain_keys_on<
+    A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
+>(
     audit: &A,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
@@ -1985,7 +2042,14 @@ pub(crate) fn install_chain_keys_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
 /// store leaves the chain failed closed (on Postgres, trusting its signer's key alone, or with
 /// no signer and no key when the fault came while the signer was set) until its keys are
 /// given again, by a keys reload, a takeover or a start.
-pub(crate) fn install_chain_key_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
+///
+/// A tenant brought in by `attenuo tenant import` gets the keys of its source again, from its
+/// import marker, marked as a source's: they vouch for its imported section only
+/// ([`crate::tenancy::imports`]). A marker that does not read, or keys of the tenant that hold
+/// one of its source's keys, leave its chain with no keys (fail closed).
+pub(crate) fn install_chain_key_on<
+    A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
+>(
     audit: &A,
     name: &str,
     keys: Option<&crate::tenancy::keys::TenantKeys>,
@@ -1996,11 +2060,42 @@ pub(crate) fn install_chain_key_on<A: attenuo_audit::AuditChainsIn + ?Sized>(
     if tenant.is_default() {
         return true;
     }
+    let source = match keys.map(|_| crate::tenancy::imports::source_keys(audit, &tenant)) {
+        Some(Err(e)) => {
+            tracing::error!(
+                tenant = %name,
+                error = %e,
+                "the tenant's import marker does not read: its chain has no key and fails closed"
+            );
+            return install_chain_key_on(audit, name, None);
+        }
+        Some(Ok(source)) => source,
+        None => None,
+    };
     let (signer, trust) = match keys.map(|k| k.keys()) {
-        Some(Ok(k)) => (
-            Some(k.issuer.detached_signer()),
-            attenuo_audit::CheckpointTrust::of_keys(&k.checkpoint_keys),
-        ),
+        Some(Ok(k)) => {
+            let own = crate::tenancy::keys::kids_of(&k);
+            match &source {
+                Some(s) if own.iter().any(|kid| s.kids.contains(kid)) => {
+                    tracing::error!(
+                        tenant = %name,
+                        code = attenuo_audit::tenant_import::TENANT_KEY_IMPORTED,
+                        "the tenant's keys hold a key of the store it was imported from: its \
+                         chain has no key and fails closed"
+                    );
+                    (None, attenuo_audit::CheckpointTrust::default())
+                }
+                Some(s) => (
+                    Some(k.issuer.detached_signer()),
+                    attenuo_audit::CheckpointTrust::of_keys(&k.checkpoint_keys)
+                        .with_source_keys(&s.keys),
+                ),
+                None => (
+                    Some(k.issuer.detached_signer()),
+                    attenuo_audit::CheckpointTrust::of_keys(&k.checkpoint_keys),
+                ),
+            }
+        }
         _ => (None, attenuo_audit::CheckpointTrust::default()),
     };
     // The signer first: a chain first given keys trusts its signer from the start, so it
@@ -2916,6 +3011,10 @@ fn open_storage(
         audit.start_checkpoint_signer();
         let as_store: Arc<dyn AuditStore> = audit.clone();
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
+        // The records of each imported tenant, before anything else of its chain.
+        if let Some(t) = at_start {
+            t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+        }
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
@@ -2977,6 +3076,10 @@ fn open_storage(
     // A pending store: the enable records, before anything else is appended.
     let as_store: Arc<dyn AuditStore> = audit.clone();
     finish_enable_at_start(&as_store, rules, enable, at_start)?;
+    // The records of each imported tenant, before anything else of its chain.
+    if let Some(t) = at_start {
+        t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+    }
     // Weak: the store's checkpoint hook holds the metrics, so a strong reference back would
     // keep the store (and its final WAL checkpoint on drop) alive forever.
     let weak = Arc::downgrade(&audit);

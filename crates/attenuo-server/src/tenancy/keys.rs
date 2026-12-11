@@ -158,6 +158,11 @@ pub enum KeyLoadError {
     /// digest are not put in force by a reload (`tenant_keys_not_in_force`). Only a takeover
     /// an operator accepts them at puts them in force.
     NotInForce(String),
+    /// The tenant was brought in by `attenuo tenant import`, and is held: its keys hold a key
+    /// of the store it was imported from (`tenant_key_imported`), or its import records are
+    /// not written or do not agree with its import marker (`tenant_import_pending`,
+    /// `tenant_import_mismatch`, `tenant_import_unrecorded`). The code, then the text.
+    Import(&'static str, String),
 }
 
 /// Why a tenant's keys are held ([`KeyLoadError::Unjudged`]): the text shown, and the
@@ -231,6 +236,7 @@ impl KeyLoadError {
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
             Self::NotInForce(_) => "tenant_keys_not_in_force",
+            Self::Import(code, _) => code,
         }
     }
 }
@@ -241,7 +247,8 @@ impl std::fmt::Display for KeyLoadError {
             Self::File(_, shown)
             | Self::Signer(shown)
             | Self::Shared(shown)
-            | Self::NotInForce(shown) => f.write_str(shown),
+            | Self::NotInForce(shown)
+            | Self::Import(_, shown) => f.write_str(shown),
             Self::Unjudged(held) => f.write_str(&held.shown),
         }
     }

@@ -1219,7 +1219,10 @@ impl Batch {
 }
 
 /// A row of Postgres decoded by the spec's types; a boolean as 0 or 1.
-fn values_of(row: &tokio_postgres::Row, spec: &TableSpec) -> Result<Vec<Value>, AuditError> {
+pub(crate) fn values_of(
+    row: &tokio_postgres::Row,
+    spec: &TableSpec,
+) -> Result<Vec<Value>, AuditError> {
     spec.columns
         .iter()
         .enumerate()
@@ -1281,7 +1284,11 @@ fn holds_nul_escape(record_json: &str) -> bool {
 /// The checks of a row beyond its types (which [`Source::rows`] checks), for what the Postgres
 /// store refuses and SQLite let through: a record holding U+0000, an export cursor past the
 /// head (`head_seq`, the newest retained entry, or the prune boundary).
-fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+pub(crate) fn row_check(
+    spec: &TableSpec,
+    values: &[Value],
+    head_seq: u64,
+) -> Result<(), ImportError> {
     // A value a `CHECK` of the Postgres table refuses (finding D6): refused here, with its
     // table, row and column, and not at its insert halfway through the copy.
     let bad = |row: String, column: &str, value: String, rule: &str| {
@@ -1400,7 +1407,7 @@ fn prescan(
 /// A record of a format above the source's `min_reader_version` (the record format gate,
 /// which every store applies at an append) is refused: no store of attenuo wrote it, and a
 /// build that the file lets open could not read it.
-fn format_check(values: &[Value], min_reader_version: u32) -> Result<(), ImportError> {
+pub(crate) fn format_check(values: &[Value], min_reader_version: u32) -> Result<(), ImportError> {
     let at = |name: &str| AUDIT.columns.iter().position(|(c, _)| *c == name);
     let (Some(Value::Int(seq)), Some(Value::Text(json))) = (
         at("seq").map(|i| &values[i]),
@@ -2468,7 +2475,7 @@ fn pg_entries<'a, 'c>(
 
 /// The entries of a chain of the copy with `seq > after`: the default chain's (`tenant`
 /// `None`), or the chain of `tenant`.
-fn pg_entries_in<'a, 'c>(
+pub(crate) fn pg_entries_in<'a, 'c>(
     tx: &'a std::cell::RefCell<&'a mut Tx<'c>>,
     tenant: Option<&'a str>,
     after: u64,

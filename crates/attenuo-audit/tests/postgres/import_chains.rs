@@ -39,16 +39,16 @@ fn tenant(name: &str) -> TenantId {
 
 /// The keys of an enabled store: the default chain's (the server's `[issuer]`), the platform
 /// chain's, `acme`'s, `beta`'s own and the key of the store `beta`'s chain was imported from.
-struct Keys {
-    default: Issuer,
-    platform: Issuer,
-    acme: Issuer,
-    beta: Issuer,
-    beta_source: Issuer,
+pub(crate) struct Keys {
+    pub(crate) default: Issuer,
+    pub(crate) platform: Issuer,
+    pub(crate) acme: Issuer,
+    pub(crate) beta: Issuer,
+    pub(crate) beta_source: Issuer,
 }
 
 impl Keys {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             default: issuer(),
             platform: issuer(),
@@ -60,7 +60,7 @@ impl Keys {
 
     /// The keys directory as an operator gives it: `<chain>.json` and
     /// `beta.source.json`, under `dir`.
-    fn dir(&self, dir: &Path) -> PathBuf {
+    pub(crate) fn dir(&self, dir: &Path) -> PathBuf {
         let keys = dir.join("chain-keys");
         std::fs::create_dir_all(&keys).unwrap();
         for (name, i) in [
@@ -80,7 +80,7 @@ fn write_jwks(path: &Path, jwks: &Value) {
 }
 
 /// The import options of a build that reads the tenancy records, with the keys of `dir`.
-fn options(dir: &Path) -> Result<ImportOptions, ImportError> {
+pub(crate) fn options(dir: &Path) -> Result<ImportOptions, ImportError> {
     Ok(ImportOptions::default()
         .reading_for_tests(TENANCY_READER_VERSION)
         .chain_keys(ChainKeys::from_dir(dir)?))
@@ -120,7 +120,7 @@ fn imported_section(dir: &Path, source: &Issuer) -> ChainImport {
 /// chain (its tenancy record E among its records), the platform chain (its first record and
 /// one more), `acme`'s chain of its own (pruned once, an export cursor, a name) and `beta`'s
 /// chain imported from a pruned single-tenant store and gone on with records of its own.
-fn enabled_store(dir: &Path, k: &Keys) -> PathBuf {
+pub(crate) fn enabled_store(dir: &Path, k: &Keys) -> PathBuf {
     enabled_store_marked(dir, k, None)
 }
 
@@ -211,7 +211,7 @@ fn enabled_store_marked(dir: &Path, k: &Keys, mark: Option<InForceMark>) -> Path
 }
 
 /// Change the SQLite file at `path` by hand, its triggers dropped first: a hostile file.
-fn hack(path: &Path, sql: &str) {
+pub(crate) fn hack(path: &Path, sql: &str) {
     let c = rusqlite::Connection::open(path).unwrap();
     let triggers: Vec<String> = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
@@ -227,7 +227,7 @@ fn hack(path: &Path, sql: &str) {
 }
 
 /// A copy of `path` named `name` beside it, changed by `sql` (nothing when empty).
-fn changed(path: &Path, name: &str, sql: &str) -> PathBuf {
+pub(crate) fn changed(path: &Path, name: &str, sql: &str) -> PathBuf {
     let copy = path.with_file_name(name);
     std::fs::copy(path, &copy).unwrap();
     if !sql.is_empty() {

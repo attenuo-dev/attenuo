@@ -1,0 +1,1102 @@
+//! `attenuo tenant import`: a stopped single-tenant server's SQLite file brought into a store
+//! enabled for tenancy as the tenant `TENANT` (the tenancy design, section 4.2). The target is
+//! a SQLite file ([`crate::sqlite`]) or a Postgres schema ([`crate::postgres`]); the reading
+//! and the checks of the source, and the plan of the copy, are here.
+//!
+//! **The source is hostile.** It comes from another party. It is opened as `attenuo store
+//! import` opens its source (`sqlite/import_source.rs`): read-only, `query_only`, under its
+//! writer fence, with `trusted_schema` off, in one read snapshot, its tables and columns
+//! exactly this build's, every value typed strictly and none over 16 MiB, every tenant
+//! compared byte for byte. On top of that, before anything is written to the target:
+//!
+//! - it serves no tenant: no tenancy marker, no chain other than the default, no import
+//!   marker, no row of another tenant than `default` (`source_has_tenants`);
+//! - no table it gives more than `max_rows` rows (`too_large`);
+//! - its records name no tenant, are of the first record format, decode to their bytes and
+//!   carry no two ids (`bad_record`); no record, checkpoint or anchor is timed more than five
+//!   minutes after now (`future_record`);
+//! - no lease is live at the later of its newest record's time and now (`live_leases`), and
+//!   no approval is pending (`pending_approvals`);
+//! - every key that signed a retained checkpoint or anchor is in `--jwks`, which holds public
+//!   keys only (`keys_missing`); the retained chain verifies under it, from its genesis or its
+//!   newest anchor, every checkpoint and anchor, with its head signed (`source_unverified`).
+//!
+//! The `--jwks` keys are the operator's statement of which keys signed the source; the source
+//! never names its own keys.
+//!
+//! **What is copied.** The retained chain, as stored, into the tenant's chain tables as an
+//! imported chain (`chain_meta` version 1, [`crate::AuditChainsIn::chain_import`]'s form);
+//! the leases with their bindings, subjects, resources, `cnf`, hop limits and run labels; the
+//! approvals; the budget counters and charges; the open notices; the export cursors, as the
+//! tenant's. Each row gets the tenant; approvals and notices get new positions and ids in the
+//! target, in the source's order. Not copied: per-user windows, span indexes, replay markers,
+//! MCP sessions (keyed to the source's store), console tables, budget keys, the DPoP marker.
+//!
+//! **One transaction** on the target: the checks of the target, the copy, then, read back in
+//! the same transaction, each copied table's digest, the tenant chain's signed verify, the
+//! triggers, and the source unchanged; then the marker, and the commit (a dry run rolls back).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use attenuo_core::TenantId;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{TenantImportMarker, IMPORT_MARKER_DONE, IMPORT_MARKER_MAX};
+use crate::chain::ChainRef;
+use crate::chains::ChainImport;
+use crate::checkpoint::{CheckpointKeys, SignedVerifyReport};
+use crate::error::AuditError;
+use crate::postgres::digest::{Digester, TableDigest, Value};
+use crate::postgres::import::{ImportError, TableSpec, AUDIT, TABLES};
+use crate::postgres::PostgresConfig;
+use crate::sqlite::import_source::Source;
+
+/// The rows a table of the source may give by default.
+pub const DEFAULT_MAX_ROWS: u64 = 50_000_000;
+
+/// How far ahead of now a record, checkpoint or anchor of the source may be timed.
+pub const FUTURE_SLACK: time::Duration = time::Duration::minutes(5);
+
+/// The line printed after a dry run and after an import (the tenancy design, section 8).
+pub const TOKENS_NOTE: &str =
+    "tokens of the source do not verify at the tenant: agents must get new tokens from \
+     /t/<TENANT>/token";
+
+/// The refusal codes, each with nothing written.
+pub mod codes {
+    /// `--as` is not a tenant name.
+    pub const BAD_NAME: &str = "bad_name";
+    /// A server holds the source or the target.
+    pub const IN_USE: &str = "in_use";
+    /// The source served tenants.
+    pub const SOURCE_HAS_TENANTS: &str = "source_has_tenants";
+    /// The source's single-writer latch closed.
+    pub const LATCHED: &str = "latched";
+    /// The source holds a live lease.
+    pub const LIVE_LEASES: &str = "live_leases";
+    /// The source holds more rows than allowed.
+    pub const TOO_LARGE: &str = "too_large";
+    /// A record of the source is not one a single-tenant store writes.
+    pub const BAD_RECORD: &str = "bad_record";
+    /// A record, checkpoint or anchor is timed in the future.
+    pub const FUTURE_RECORD: &str = "future_record";
+    /// The source holds a pending approval.
+    pub const PENDING_APPROVALS: &str = "pending_approvals";
+    /// The source's chain does not verify under the keys given.
+    pub const SOURCE_UNVERIFIED: &str = "source_unverified";
+    /// The target is not enabled for tenancy.
+    pub const TARGET_NOT_ENABLED: &str = "target_not_enabled";
+    /// The target holds something of the tenant.
+    pub const TENANT_EXISTS: &str = "tenant_exists";
+    /// The tenant's name is retired.
+    pub const TENANT_NAME_RETIRED: &str = "tenant_name_retired";
+    /// A key that signed the source is not given, or a private key is given.
+    pub const KEYS_MISSING: &str = "keys_missing";
+    /// A key of the source is a key of the target.
+    pub const KEY_SHARED: &str = "key_shared";
+    /// An id of a copied row exists in the target.
+    pub const UUID_COLLISION: &str = "uuid_collision";
+    /// An open notice's event id exists in the target.
+    pub const EVENT_ID_COLLISION: &str = "event_id_collision";
+    /// The target's schema is not this build's.
+    pub const SCHEMA_NOT_CURRENT: &str = "schema_not_current";
+    /// The keys given are not a JWK Set of Ed25519 public keys.
+    pub const JWKS_INVALID: &str = "jwks_invalid";
+    /// The operator name is not allowed.
+    pub const OPERATOR_INVALID: &str = "operator_invalid";
+}
+
+/// What `attenuo tenant import` is asked to do.
+#[derive(Debug, Clone)]
+pub struct TenantImport {
+    /// `--as`: the tenant the source becomes, as given.
+    pub tenant: String,
+    /// `--from`: the stopped single-tenant server's SQLite file.
+    pub source: PathBuf,
+    /// `--jwks`: the source's public keys, retired ones too.
+    pub jwks: serde_json::Value,
+    /// `--operator`.
+    pub operator: String,
+    /// Make every check and write nothing.
+    pub dry_run: bool,
+    /// The rows a table of the source may give.
+    pub max_rows: u64,
+    /// Now, as the marker records it and the time checks take it.
+    pub at: OffsetDateTime,
+    /// Key ids the target's configuration holds, each with what holds it (its `[issuer]`
+    /// key, the platform key, a tenant's keys): a key of the source among them is refused
+    /// (`key_shared`). The store's own rows are read for the keys that signed them too.
+    pub held_kids: BTreeMap<String, String>,
+    /// The record format this build reads ([`crate::READER_VERSION`] outside the tests).
+    pub reader: u32,
+}
+
+impl TenantImport {
+    /// An import of `source` as `tenant`, under `jwks`, by `operator`, now.
+    pub fn new(
+        tenant: impl Into<String>,
+        source: impl Into<PathBuf>,
+        jwks: serde_json::Value,
+        operator: impl Into<String>,
+        at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            source: source.into(),
+            jwks,
+            operator: operator.into(),
+            dry_run: false,
+            max_rows: DEFAULT_MAX_ROWS,
+            at,
+            held_kids: BTreeMap::new(),
+            reader: crate::log::READER_VERSION,
+        }
+    }
+}
+
+/// Where the source goes.
+#[derive(Debug, Clone, Copy)]
+pub enum TenantImportTarget<'a> {
+    /// A stopped server's SQLite file, enabled for tenancy.
+    Sqlite(&'a Path),
+    /// A Postgres schema enabled for tenancy, logged in as its owner, every node stopped.
+    Postgres(&'a PostgresConfig),
+}
+
+/// What the import did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantImportReport {
+    /// Copied and committed, with the marker as stored.
+    Imported(Box<TenantImportMarker>),
+    /// Every check and the copy passed, and were rolled back: nothing was written.
+    DryRun(Box<TenantImportMarker>),
+    /// The same source was imported as this tenant already (its marker and digest): nothing
+    /// was written.
+    Already(Box<TenantImportMarker>),
+}
+
+/// Why the import did not happen.
+#[derive(Debug)]
+pub enum TenantImportError {
+    /// A check refused; nothing was written. Exit code 2.
+    Refused {
+        /// The check's code ([`codes`], or a code of the source's reader).
+        code: &'static str,
+        /// What was found, and what to do.
+        detail: String,
+    },
+    /// It failed after it began writing; the transaction was rolled back and nothing is kept.
+    /// Exit code 3.
+    Failed(AuditError),
+    /// Postgres: the commit's outcome is not known. Run it again: the marker answers. Exit
+    /// code 4.
+    NotConfirmed(String),
+    /// Any other error, before anything was written. Exit code 1.
+    Error(AuditError),
+}
+
+impl TenantImportError {
+    /// The command's exit code: 2 refused, 3 failed after it began writing, 4 commit not
+    /// confirmed, 1 any other error.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Refused { .. } => 2,
+            Self::Failed(_) => 3,
+            Self::NotConfirmed(_) => 4,
+            Self::Error(_) => 1,
+        }
+    }
+
+    /// The code of a refusal.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Refused { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// A refusal. The source is hostile and its text reaches `detail` (a key id, an id, a
+    /// decode error): every control character is escaped and the text is cut at
+    /// [`DETAIL_MAX`] characters, so a detail is one line of bounded length wherever it is
+    /// shown.
+    pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::Refused {
+            code,
+            detail: bounded(&detail.into()),
+        }
+    }
+}
+
+/// The longest refusal detail, in characters.
+pub(crate) const DETAIL_MAX: usize = 2048;
+
+/// `text` with each control character escaped, cut at [`DETAIL_MAX`] characters.
+fn bounded(text: &str) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == DETAIL_MAX {
+            out.push_str(" [cut]");
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A value of the source as a detail shows it: quoted and escaped, at most 64 characters.
+fn shown(value: &str) -> String {
+    format!("{:?}", value.chars().take(64).collect::<String>())
+}
+
+impl std::fmt::Display for TenantImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            Self::Failed(e) => write!(f, "the import failed and nothing was kept: {e}"),
+            Self::NotConfirmed(d) => write!(f, "commit not confirmed: {d}"),
+            Self::Error(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for TenantImportError {}
+
+impl From<AuditError> for TenantImportError {
+    fn from(e: AuditError) -> Self {
+        Self::Error(e)
+    }
+}
+
+impl From<ImportError> for TenantImportError {
+    fn from(e: ImportError) -> Self {
+        match e {
+            // A file that served tenants is not a single-tenant store.
+            ImportError::Refused { code, detail }
+                if code == crate::enable::TENANT_ROWS_WITHOUT_TENANCY
+                    || code == crate::enable::TENANCY_MARKER_MISMATCH =>
+            {
+                Self::refused(codes::SOURCE_HAS_TENANTS, detail)
+            }
+            ImportError::Refused { code, detail } => Self::refused(code, detail),
+            ImportError::Failed(e) => Self::Error(e),
+            other => Self::Error(AuditError::Storage(other.to_string())),
+        }
+    }
+}
+
+/// One table copied from the source: the source's spec, the target table, the columns of the
+/// spec not copied (the tenant, which the copy sets, and an identity the target numbers), and
+/// the rows kept.
+pub(crate) struct Copied {
+    /// The source's table.
+    pub(crate) spec: &'static TableSpec,
+    /// The target's table: the same, but for the export cursors.
+    pub(crate) target: &'static str,
+    /// Columns of `spec` that are not copied.
+    pub(crate) skip: &'static [&'static str],
+    /// The `WHERE` clause of the source's rows kept, or nothing.
+    pub(crate) filter: &'static str,
+    /// The column whose values must be new to the target, under any tenant (`uuid_collision`
+    /// or, for the notices, `event_id_collision`).
+    pub(crate) unique: Option<&'static str>,
+}
+
+impl Copied {
+    /// The columns copied, in the spec's order.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.spec
+            .columns
+            .iter()
+            .map(|(c, _)| *c)
+            .filter(|c| *c != "tenant" && !self.skip.contains(c))
+    }
+
+    /// The values copied of a row of `spec`.
+    pub(crate) fn project(&self, values: Vec<Value>) -> Vec<Value> {
+        self.spec
+            .columns
+            .iter()
+            .zip(values)
+            .filter(|((c, _), _)| *c != "tenant" && !self.skip.contains(c))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// The order the target reads the copied rows back in, the same as the source's.
+    pub(crate) fn order(&self) -> &'static str {
+        match self.target {
+            "approvals" => "position",
+            "notice_outbox" => "id",
+            "tenant_export_cursors" => "name",
+            _ => self.spec.sqlite_order,
+        }
+    }
+}
+
+fn spec(name: &str) -> &'static TableSpec {
+    TABLES
+        .iter()
+        .find(|t| t.name == name)
+        .expect("a copied table has its spec")
+}
+
+/// The tables copied, in the order they are written.
+pub(crate) fn copied() -> &'static [Copied] {
+    static COPIED: std::sync::OnceLock<Vec<Copied>> = std::sync::OnceLock::new();
+    COPIED.get_or_init(|| {
+        let plain = |name: &'static str, unique: Option<&'static str>| Copied {
+            spec: spec(name),
+            target: spec(name).name,
+            skip: &[],
+            filter: "",
+            unique,
+        };
+        vec![
+            plain("leases", Some("id")),
+            plain("lease_bindings", Some("id")),
+            plain("lease_subjects", Some("id")),
+            plain("lease_resources", Some("id")),
+            plain("lease_cnf", Some("id")),
+            plain("hop_limits", Some("lease")),
+            plain("run_labels", Some("chain_id")),
+            Copied {
+                skip: &["position"],
+                ..plain("approvals", Some("id"))
+            },
+            plain("budget_counters", Some("lease")),
+            plain("budget_charges", Some("decision_id")),
+            Copied {
+                skip: &["id"],
+                filter: "WHERE delivered_at IS NULL AND given_up_at IS NULL",
+                ..plain("notice_outbox", Some("event_id"))
+            },
+            Copied {
+                target: "tenant_export_cursors",
+                ..plain("audit_export_cursors", None)
+            },
+        ]
+    })
+}
+
+/// The tables of the source a tenant's rows may be in, beyond those copied: every one must
+/// hold the default tenant's rows only.
+const OTHER_TENANT_TABLES: &[&str] = &[
+    "lease_sessions",
+    "run_spans",
+    "run_span_counts",
+    "user_windows",
+    "user_window_charges",
+    "used_credentials",
+];
+
+/// The source, read and checked, and what the copy writes.
+pub(crate) struct Prepared {
+    pub(crate) tenant: TenantId,
+    pub(crate) source: Source,
+    pub(crate) import: ChainImport,
+    pub(crate) chain: ChainRef,
+    /// The source's keys (those `--jwks` gives that signed a retained row), unmarked: the
+    /// verify of the copy is the source's.
+    pub(crate) keys: CheckpointKeys,
+    /// The source's verify report.
+    pub(crate) report: SignedVerifyReport,
+    /// The digest of each copied table of the source, in [`copied`]'s order.
+    pub(crate) digests: Vec<TableDigest>,
+    /// The values of each [`Copied::unique`] column, per table, in [`copied`]'s order.
+    pub(crate) unique: Vec<Vec<String>>,
+    /// The marker to write.
+    pub(crate) marker: TenantImportMarker,
+    pub(crate) dry_run: bool,
+    pub(crate) held_kids: BTreeMap<String, String>,
+    pub(crate) reader: u32,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Import as `ask` says into `target` (module docs).
+///
+/// # Errors
+///
+/// [`TenantImportError::Refused`] for each check, with nothing written;
+/// [`TenantImportError::Failed`] after the copy began (rolled back);
+/// [`TenantImportError::NotConfirmed`] for a Postgres commit whose outcome is not known;
+/// [`TenantImportError::Error`] otherwise.
+pub fn tenant_import(
+    target: TenantImportTarget<'_>,
+    ask: &TenantImport,
+) -> Result<TenantImportReport, TenantImportError> {
+    let prepared = prepare(ask)?;
+    match target {
+        TenantImportTarget::Sqlite(path) => crate::sqlite::tenant_import_into(path, prepared),
+        TenantImportTarget::Postgres(config) => {
+            crate::postgres::tenant_import_into(config, prepared)
+        }
+    }
+}
+
+/// The checks of the source, before the target is opened (module docs).
+pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError> {
+    let tenant = TenantId::parse(&ask.tenant).map_err(|e| {
+        TenantImportError::refused(
+            codes::BAD_NAME,
+            format!("the name given is not a tenant name: {e}"),
+        )
+    })?;
+    crate::enable::check_operator(&ask.operator).map_err(|_| {
+        TenantImportError::refused(
+            codes::OPERATOR_INVALID,
+            "an operator name is 1 to 64 characters of a-z, 0-9, '.', '_' and '-'",
+        )
+    })?;
+    let given = given_keys(&ask.jwks)?;
+    let source = Source::open(&ask.source, ask.reader)?;
+    refuse_tenants(&source)?;
+    refuse_too_large(&source, ask.max_rows)?;
+    let import = read_chain(&source, ask.at)?;
+    refuse_live(&source, ask.at)?;
+    // The keys that signed what is retained; each must be given.
+    let signed: BTreeSet<String> = source
+        .checkpoints
+        .iter()
+        .map(|c| c.kid.clone())
+        .chain(source.anchors.iter().map(|a| a.anchor.kid.clone()))
+        .collect();
+    let missing: Vec<String> = signed
+        .iter()
+        .filter(|k| !given.contains(k))
+        .take(10)
+        .map(|k| shown(k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(TenantImportError::refused(
+            codes::KEYS_MISSING,
+            format!(
+                "the keys given lack the key ids that signed a retained checkpoint or anchor of \
+                 the source: {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    let jwks = public_jwks(&ask.jwks, &signed);
+    let keys = CheckpointKeys::from_jwks(&jwks)
+        .map_err(|e| TenantImportError::refused(codes::JWKS_INVALID, e.to_string()))?;
+    let report = source.verify(&keys)?;
+    if !report.ok {
+        return Err(TenantImportError::refused(
+            codes::SOURCE_UNVERIFIED,
+            format!("the source's audit chain does not verify under the keys given: {report:?}"),
+        ));
+    }
+    let (_, chain) = crate::chains::check_import(&tenant, &import, &keys)
+        .map_err(|e| TenantImportError::refused(codes::SOURCE_UNVERIFIED, e.to_string()))?;
+    let head_seq = source.head()?.map_or(source.floor, |(s, _)| s);
+    let (digests, unique) = digest_copied(&source, head_seq)?;
+    let head = import
+        .entries
+        .last()
+        .map(|e| (e.seq, e.entry_hash.clone()))
+        .ok_or_else(|| {
+            TenantImportError::refused(codes::SOURCE_UNVERIFIED, "the source holds no record")
+        })?;
+    let marker = TenantImportMarker {
+        state: IMPORT_MARKER_DONE.to_owned(),
+        source_head_seq: head.0,
+        source_head_hash: head.1,
+        source_digest: source_digest(&import, &digests),
+        source_kids: signed.into_iter().collect(),
+        source_jwks: jwks,
+        operator: ask.operator.clone(),
+        at: ask.at,
+        tenant_record_id: Uuid::new_v4(),
+        platform_record_id: Uuid::new_v4(),
+    };
+    if marker.to_text().len() > IMPORT_MARKER_MAX {
+        return Err(TenantImportError::refused(
+            codes::TOO_LARGE,
+            format!(
+                "the source was signed by {} keys: its import marker would be larger than {} \
+                 bytes",
+                marker.source_kids.len(),
+                IMPORT_MARKER_MAX
+            ),
+        ));
+    }
+    Ok(Prepared {
+        tenant,
+        source,
+        import,
+        chain,
+        keys,
+        report,
+        digests,
+        unique,
+        marker,
+        dry_run: ask.dry_run,
+        held_kids: ask.held_kids.clone(),
+        reader: ask.reader,
+    })
+}
+
+/// The keys `jwks` holds: public Ed25519 keys only.
+fn given_keys(jwks: &serde_json::Value) -> Result<CheckpointKeys, TenantImportError> {
+    let private = jwks
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|l| l.iter().any(|k| k.get("d").is_some()));
+    if private {
+        return Err(TenantImportError::refused(
+            codes::KEYS_MISSING,
+            "the keys given hold a private key: give the public keys only (the JWK Set the \
+             source server published)",
+        ));
+    }
+    let keys = CheckpointKeys::from_jwks(jwks)
+        .map_err(|e| TenantImportError::refused(codes::JWKS_INVALID, e.to_string()))?;
+    if keys.is_empty() {
+        return Err(TenantImportError::refused(
+            codes::JWKS_INVALID,
+            "the keys given hold no Ed25519 key",
+        ));
+    }
+    Ok(keys)
+}
+
+/// The public JWK Set of the keys of `jwks` named in `kids`, each with its `kty`, `crv`,
+/// `kid` and `x` only, in `kid` order.
+fn public_jwks(jwks: &serde_json::Value, kids: &BTreeSet<String>) -> serde_json::Value {
+    let mut keys: Vec<serde_json::Value> = jwks
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|k| {
+            k.get("kty").and_then(serde_json::Value::as_str) == Some("OKP")
+                && k.get("crv").and_then(serde_json::Value::as_str) == Some("Ed25519")
+        })
+        .filter_map(|k| {
+            let kid = k.get("kid")?.as_str()?;
+            let x = k.get("x")?.as_str()?;
+            kids.contains(kid)
+                .then(|| serde_json::json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": x}))
+        })
+        .collect();
+    keys.sort_by(|a, b| a["kid"].as_str().cmp(&b["kid"].as_str()));
+    keys.dedup_by(|a, b| a["kid"] == b["kid"]);
+    serde_json::json!({ "keys": keys })
+}
+
+/// Refuse a source that served tenants (`source_has_tenants`).
+fn refuse_tenants(source: &Source) -> Result<(), TenantImportError> {
+    let tenants = |why: String| Err(TenantImportError::refused(codes::SOURCE_HAS_TENANTS, why));
+    if source.tenancy_marker.is_some() {
+        return tenants("the source holds a tenancy marker: it served tenants".into());
+    }
+    if !source.chains.is_empty() || !source.import_markers.is_empty() {
+        return tenants("the source holds a chain other than the default".into());
+    }
+    for name in copied()
+        .iter()
+        .map(|c| c.spec.name)
+        .chain(OTHER_TENANT_TABLES.iter().copied())
+    {
+        let spec = spec(name);
+        if !spec.columns.iter().any(|(c, _)| *c == "tenant") {
+            continue;
+        }
+        let mut other = false;
+        source.rows_where(
+            spec,
+            "WHERE tenant IS NOT 'default' COLLATE BINARY",
+            &[],
+            |_| {
+                other = true;
+                Ok(())
+            },
+        )?;
+        if other {
+            return tenants(format!(
+                "table {name} holds a row of a tenant other than the default"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a table of the source with more rows than `max` (`too_large`).
+fn refuse_too_large(source: &Source, max: u64) -> Result<(), TenantImportError> {
+    for spec in copied().iter().map(|c| c.spec).chain([&AUDIT]) {
+        let n = source.count(spec)?;
+        if n > max {
+            return Err(TenantImportError::refused(
+                codes::TOO_LARGE,
+                format!(
+                    "table {} of the source holds {n} rows, more than the {max} allowed",
+                    spec.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn rfc3339(at: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// The retained chain of the source, each record checked (`bad_record`, `future_record`).
+fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, TenantImportError> {
+    let late = now + FUTURE_SLACK;
+    let future = |what: String| {
+        Err(TenantImportError::refused(
+            codes::FUTURE_RECORD,
+            format!("{what} is timed more than five minutes after now: check the clocks"),
+        ))
+    };
+    let bad = |what: String| Err(TenantImportError::refused(codes::BAD_RECORD, what));
+    // What the Postgres store refuses of a row, and records of a later format.
+    let head_seq = source.head()?.map_or(source.floor, |(s, _)| s);
+    source.rows(&AUDIT, |values| {
+        crate::postgres::import::row_check(&AUDIT, &values, head_seq)?;
+        crate::postgres::import::format_check(&values, source.min_reader_version)
+    })?;
+    let mut entries = Vec::new();
+    let mut ids = BTreeSet::new();
+    for e in source.entries_in(None, source.floor) {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => return bad(format!("a record of the source does not decode: {err}")),
+        };
+        if e.record.tenant.is_some() {
+            return bad(format!(
+                "the record at seq {} names a tenant, which no record of a single-tenant store \
+                 does",
+                e.seq
+            ));
+        }
+        if e.record.format_version() != attenuo_core::RECORD_FORMAT_FIRST {
+            return bad(format!(
+                "the record at seq {} is of a record format past the first",
+                e.seq
+            ));
+        }
+        if !ids.insert(e.record.id) {
+            return bad(format!(
+                "the record at seq {} has the id of an earlier record",
+                e.seq
+            ));
+        }
+        if e.record.at > late {
+            return future(format!("the record at seq {}", e.seq));
+        }
+        entries.push(e);
+    }
+    for cp in &source.checkpoints {
+        match rfc3339(&cp.at) {
+            Some(t) if t > late => return future(format!("the checkpoint at seq {}", cp.seq)),
+            Some(_) => {}
+            None => return bad(format!("the checkpoint at seq {} has no time", cp.seq)),
+        }
+    }
+    for a in &source.anchors {
+        match rfc3339(&a.anchor.at) {
+            Some(t) if t > late => {
+                return future(format!("the anchor through seq {}", a.anchor.through_seq))
+            }
+            Some(_) => {}
+            None => {
+                return bad(format!(
+                    "the anchor through seq {} has no time",
+                    a.anchor.through_seq
+                ))
+            }
+        }
+    }
+    let import = ChainImport {
+        entries,
+        checkpoints: source.checkpoints.clone(),
+        anchors: source.anchors.clone(),
+    };
+    Ok(import)
+}
+
+/// Refuse a lease live at `now` (`live_leases`), and a pending approval
+/// (`pending_approvals`). The cutoff is the target's now, never a time the source gives: a
+/// source whose clock was set back cannot hide a live lease, and one whose records are timed
+/// ahead cannot make a live lease look ended. A lease's end and revocation must be RFC 3339
+/// times (`bad_record`).
+fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImportError> {
+    let leases = spec("leases");
+    let at = |name: &str| leases.columns.iter().position(|(c, _)| *c == name);
+    let (expires, revoked) = (at("expires_at"), at("revoked_at"));
+    let mut live = 0u64;
+    let mut unreadable = None;
+    source.rows(leases, |v| {
+        let revoked = match revoked.map(|i| &v[i]) {
+            None | Some(Value::Null) => false,
+            Some(Value::Text(t)) if rfc3339(t).is_some() => true,
+            Some(_) => {
+                unreadable = Some("a revocation");
+                return Ok(());
+            }
+        };
+        let expires = expires.and_then(|i| match &v[i] {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        });
+        match expires.as_deref().map(rfc3339) {
+            Some(Some(t)) => {
+                if !revoked && t > cutoff {
+                    live += 1;
+                }
+            }
+            _ => unreadable = Some("an end"),
+        }
+        Ok(())
+    })?;
+    if let Some(what) = unreadable {
+        return Err(TenantImportError::refused(
+            codes::BAD_RECORD,
+            format!("a lease of the source has {what} that is not an RFC 3339 time"),
+        ));
+    }
+    if live > 0 {
+        return Err(TenantImportError::refused(
+            codes::LIVE_LEASES,
+            format!(
+                "the source holds {live} live lease(s): revoke them, or let them end, with its \
+                 server running; then stop it and import"
+            ),
+        ));
+    }
+    let approvals = spec("approvals");
+    let col = |name: &str| approvals.columns.iter().position(|(c, _)| *c == name);
+    let (state, ends) = (col("state"), col("expires_at"));
+    let mut pending = 0u64;
+    let mut unknown = false;
+    source.rows(approvals, |v| {
+        let text = |i: Option<usize>| match i.map(|i| &v[i]) {
+            Some(Value::Text(t)) => Some(t.as_str()),
+            _ => None,
+        };
+        match text(state) {
+            Some("granted" | "declined" | "consumed") => {}
+            // A pending approval counts until it ends, by the same cutoff as a lease.
+            Some("pending") => {
+                if text(ends).and_then(rfc3339).is_none_or(|t| t > cutoff) {
+                    pending += 1;
+                }
+            }
+            _ => unknown = true,
+        }
+        Ok(())
+    })?;
+    if unknown {
+        return Err(TenantImportError::refused(
+            codes::BAD_RECORD,
+            "an approval of the source is in a state this build does not know",
+        ));
+    }
+    if pending > 0 {
+        return Err(TenantImportError::refused(
+            codes::PENDING_APPROVALS,
+            format!(
+                "the source holds {pending} pending approval(s): decide them, or let them \
+                 expire, with its server running; then stop it and import"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The columns of the copied tables that name a lease, by table. Each value is checked
+/// against every lease of the target (any tenant's): a row that names another tenant's lease
+/// would share that lease's counters, so it is refused as a collision (`uuid_collision`).
+const LEASE_REFS: &[(&str, &str)] = &[
+    ("leases", "parent"),
+    ("lease_bindings", "id"),
+    ("lease_subjects", "id"),
+    ("lease_resources", "id"),
+    ("lease_cnf", "id"),
+    ("hop_limits", "lease"),
+    ("approvals", "lease"),
+    ("budget_counters", "lease"),
+    ("budget_charges", "lease"),
+];
+
+/// Refuse an export cursor past the head of the source's chain, in any of its positions
+/// (`bad_value`): copied as the tenant's, it would skip the tenant's own records, and a prune
+/// would delete them unexported. The Postgres store refuses it only at the insert.
+fn cursor_check(values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+    let columns = spec("audit_export_cursors").columns;
+    let name = match values.first() {
+        Some(Value::Text(t)) => shown(t),
+        _ => String::new(),
+    };
+    for column in ["delivered_seq", "last_sent_seq", "inflight_through"] {
+        let Some(i) = columns.iter().position(|(c, _)| *c == column) else {
+            continue;
+        };
+        if let Value::Int(seq) = values[i] {
+            if u64::try_from(seq).map_or(true, |s| s > head_seq) {
+                return Err(ImportError::Refused {
+                    code: "bad_value",
+                    detail: format!(
+                        "audit_export_cursors {name}: {column} {seq} is past the head of the \
+                         source's chain (seq {head_seq}); this store cannot be imported as it is"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The digest of each copied table of the source, and the values of its unique column; the
+/// list of the leases table also holds every lease id another column names ([`LEASE_REFS`]).
+#[allow(clippy::type_complexity)]
+fn digest_copied(
+    source: &Source,
+    head_seq: u64,
+) -> Result<(Vec<TableDigest>, Vec<Vec<String>>), TenantImportError> {
+    let mut digests = Vec::new();
+    let mut unique = Vec::new();
+    let mut lease_refs = Vec::new();
+    for c in copied() {
+        let mut d = Digester::new(c.target);
+        let mut ids = Vec::new();
+        let position = |u: &str| c.spec.columns.iter().position(|(n, _)| *n == u);
+        let at = c.unique.and_then(position);
+        let refs: Vec<usize> = LEASE_REFS
+            .iter()
+            .filter(|(t, _)| *t == c.spec.name)
+            .filter_map(|(_, col)| position(col))
+            .collect();
+        let cursors = c.spec.name == "audit_export_cursors";
+        source.rows_where(c.spec, c.filter, &[], |values| {
+            crate::postgres::import::row_check(c.spec, &values, head_seq)?;
+            if cursors {
+                cursor_check(&values, head_seq)?;
+            }
+            if let Some(Value::Text(t)) = at.map(|i| &values[i]) {
+                ids.push(t.clone());
+            }
+            for i in &refs {
+                if let Value::Text(t) = &values[*i] {
+                    lease_refs.push(t.clone());
+                }
+            }
+            d.row(&c.project(values));
+            Ok(())
+        })?;
+        digests.push(d.finish());
+        unique.push(ids);
+    }
+    if let Some(i) = copied().iter().position(|c| c.target == "leases") {
+        unique[i].append(&mut lease_refs);
+    }
+    for ids in &mut unique {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    Ok((digests, unique))
+}
+
+/// The digest of what is copied: the chain's head, the number of its rows, checkpoints and
+/// anchors, and each copied table's digest.
+fn source_digest(import: &ChainImport, digests: &[TableDigest]) -> String {
+    let mut chain = Digester::new("tenant_import_chain");
+    for e in &import.entries {
+        chain.row(&[
+            Value::Int(i64::try_from(e.seq).unwrap_or(i64::MAX)),
+            Value::Text(e.entry_hash.clone()),
+        ]);
+    }
+    for c in &import.checkpoints {
+        chain.row(&[
+            Value::Int(i64::try_from(c.seq).unwrap_or(i64::MAX)),
+            Value::Text(c.head_hash.clone()),
+            Value::Text(c.kid.clone()),
+            Value::Text(c.signature.clone()),
+        ]);
+    }
+    for a in &import.anchors {
+        chain.row(&[
+            Value::Int(i64::try_from(a.anchor.through_seq).unwrap_or(i64::MAX)),
+            Value::Text(a.anchor.through_hash.clone()),
+            Value::Text(a.anchor.kid.clone()),
+            Value::Text(a.anchor.signature.clone()),
+        ]);
+    }
+    let chain = chain.finish();
+    let mut all = String::new();
+    for d in std::iter::once(&chain).chain(digests) {
+        all.push_str(&format!("{} {} {}\n", d.table, d.rows, d.sha256));
+    }
+    attenuo_core::digest::sha256_bytes(all.as_bytes())
+}
+
+/// The kids an import marker's text names, in `source_kids` or in `source_jwks`, read as
+/// loosely as JSON allows (nothing for text that is not JSON).
+fn marker_kids(text: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let listed = v
+        .get("source_kids")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str);
+    let in_jwks = v
+        .get("source_jwks")
+        .and_then(|j| j.get("keys"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.get("kid").and_then(serde_json::Value::as_str));
+    listed.chain(in_jwks).map(str::to_owned).collect()
+}
+
+impl Prepared {
+    /// Refuse a key of the source that the target holds: one `held_kids` names, one that
+    /// signed a row of any chain of the target (`signed`), or one of another import's marker
+    /// (`markers`, key and value).
+    pub(crate) fn refuse_shared(
+        &self,
+        signed: &BTreeSet<String>,
+        markers: &[(String, String)],
+    ) -> Result<(), TenantImportError> {
+        let mut holders: BTreeMap<&str, String> = BTreeMap::new();
+        for (kid, what) in &self.held_kids {
+            holders.insert(kid, what.clone());
+        }
+        for kid in signed {
+            holders
+                .entry(kid)
+                .or_insert_with(|| "a chain of the target store".into());
+        }
+        // Every kid another marker names, read loosely: a marker in another form (or one that
+        // does not parse) still names keys that are taken.
+        let others: Vec<(&String, String)> = markers
+            .iter()
+            .flat_map(|(key, text)| marker_kids(text).into_iter().map(move |kid| (key, kid)))
+            .collect();
+        for (key, kid) in &others {
+            holders
+                .entry(kid)
+                .or_insert_with(|| format!("the import {key}"));
+        }
+        if let Some((kid, what)) = self
+            .marker
+            .source_kids
+            .iter()
+            .find_map(|k| holders.get(k.as_str()).map(|w| (k, w)))
+        {
+            return Err(TenantImportError::refused(
+                codes::KEY_SHARED,
+                format!(
+                    "the source's key {} is held by {what}: a key never serves two chains",
+                    shown(kid)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The tables whose unique column holds a value the target holds too (`found`, per
+    /// [`copied`] table), as a refusal naming the table and its first ten values.
+    pub(crate) fn refuse_collisions(
+        found: &[(usize, Vec<String>)],
+    ) -> Result<(), TenantImportError> {
+        for (i, values) in found {
+            if values.is_empty() {
+                continue;
+            }
+            let c = &copied()[*i];
+            let values: Vec<String> = values.iter().take(10).map(|v| shown(v)).collect();
+            let code = if c.target == "notice_outbox" {
+                codes::EVENT_ID_COLLISION
+            } else {
+                codes::UUID_COLLISION
+            };
+            let what = if c.target == "leases" {
+                "lease ids the source names (as a lease, or in a row that names a lease)".to_owned()
+            } else {
+                format!("{} of table {}", c.unique.unwrap_or("ids"), c.target)
+            };
+            return Err(TenantImportError::refused(
+                code,
+                format!("{what} already exist in the target: {}", values.join(", ")),
+            ));
+        }
+        Ok(())
+    }
+
+    /// What to answer when the target holds the marker `text` for this tenant: the same
+    /// source imported already, or `tenant_exists`.
+    pub(crate) fn already(&self, text: &str) -> Result<TenantImportReport, TenantImportError> {
+        match TenantImportMarker::parse(text) {
+            Ok(m)
+                if m.source_digest == self.marker.source_digest
+                    && m.source_head_seq == self.marker.source_head_seq
+                    && m.source_head_hash == self.marker.source_head_hash =>
+            {
+                Ok(TenantImportReport::Already(Box::new(m)))
+            }
+            _ => Err(TenantImportError::refused(
+                codes::TENANT_EXISTS,
+                format!(
+                    "the target holds an import marker of another source for tenant {}",
+                    self.tenant
+                ),
+            )),
+        }
+    }
+
+    /// Compare the digests read back from the target with the source's.
+    pub(crate) fn check_digests(&self, found: &[TableDigest]) -> Result<(), AuditError> {
+        if found != self.digests.as_slice() {
+            let which: Vec<&str> = self
+                .digests
+                .iter()
+                .zip(found)
+                .filter(|(a, b)| a != b)
+                .map(|(a, _)| a.table.as_str())
+                .collect();
+            return Err(AuditError::Storage(format!(
+                "the copy read back differs from the source in: {}",
+                which.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compare the verify of the chain read back with the source's.
+    pub(crate) fn check_verify(&self, found: &SignedVerifyReport) -> Result<(), AuditError> {
+        let same = found.ok
+            && found.entries == self.report.entries
+            && found.checkpoints == self.report.checkpoints
+            && found.anchors == self.report.anchors
+            && found.pruned_through == self.report.pruned_through
+            && found.last_signed_seq == self.report.last_signed_seq
+            && found.unsigned_tail == 0;
+        if !same {
+            return Err(AuditError::Storage(format!(
+                "the tenant's chain read back does not verify as the source does: {found:?}"
+            )));
+        }
+        Ok(())
+    }
+}

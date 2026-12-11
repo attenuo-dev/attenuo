@@ -93,6 +93,8 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 - `attenuo_audit::TenancyMarker` has a new public field, `pre_enable_in_force` (an `Option<InForceMark>`): a struct literal must set it (`None`) or end with `..`.
 - `attenuo_server::operators::ScopeKind::PlatformUnprefixed` is gone: `POST /admin/keys/reload` and `POST /admin/audit/prune` are `ScopeKind::Tenant` (remove the arm from a `match`).
+- `attenuo_audit::TenancyFacts` has a new public field, `import_markers` (a `Vec<(String, String)>`): a struct literal must set it (`Vec::new()`) or end with `..`.
+- `attenuo_server::tenancy::keys::KeyLoadError::Import` is new (add the arm to a `match` without a wildcard; its code is the one it carries, such as `tenant_key_imported`).
 
 ### Other changes since 0.3.0
 
