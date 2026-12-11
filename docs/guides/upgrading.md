@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| 0.3.0 | prepared on `main`, not tagged yet | 20 |
+| 0.3.0 | 2026-12-11 | 20 |
 | Unreleased (`main` after 0.3.0) | not released | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.

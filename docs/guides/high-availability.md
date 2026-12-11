@@ -1,6 +1,6 @@
 # High availability on Postgres
 
-> **Experimental.** The Postgres store and running more than one server are new in the Unreleased version and are experimental for one release ([ADR-0037](../decisions/0037-postgres-and-high-availability.md)). SQLite with one server stays the default and does not change. Try this on a test system first, and read [Limits](#limits) before you rely on it.
+> **Experimental.** The Postgres store and running more than one server are new in 0.3.0 and are experimental for one release ([ADR-0037](../decisions/0037-postgres-and-high-availability.md)). SQLite with one server stays the default and does not change. Try this on a test system first, and read [Limits](#limits) before you rely on it.
 
 With `[store] backend = "postgres"`, two or more attenuo servers share one Postgres database. One of them leads: it holds a lease in the database and serves every request. The others are standbys: they answer `503 not_leader` and wait. When the leader stops, a standby takes the lease over and serves. This guide covers what that gives you, what it needs, how to set it up, how long a failover takes, and what to do when something goes wrong.
 

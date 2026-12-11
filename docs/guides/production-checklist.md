@@ -5,7 +5,7 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 ## Before the first start
 
 - [ ] One server, one database file, on a local disk or a `ReadWriteOnce` volume. No NFS. ([Deploying](deploying.md#sqlite-file-placement-and-backup))
-- [ ] The issuer key is held outside the host if you can: `[issuer.vault]` (Vault Transit, not in 0.2.1) is the recommended option, with `expected_kids` pinned from a session you trust and the token from a Vault Agent file of mode `0600`. Honest note: it has been tested only against a fake Vault in `cargo test`, not against a real Vault yet; run `scripts/live-vault-smoke.sh` against your Vault before you rely on it. ([Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host))
+- [ ] The issuer key is held outside the host if you can: `[issuer.vault]` (Vault Transit, since 0.3.0) is the recommended option, with `expected_kids` pinned from a session you trust and the token from a Vault Agent file of mode `0600`. Honest note: it has been tested only against a fake Vault in `cargo test`, not against a real Vault yet; run `scripts/live-vault-smoke.sh` against your Vault before you rely on it. ([Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host))
 - [ ] Otherwise, the issuer key file is managed by you, stored apart from the database, and backed up. With Vault, the Transit key and its versions are backed up by whoever runs Vault, and the public file of every retired version is kept. ([Deploying](deploying.md), [Backup and restore](backup-restore.md#what-to-back-up))
 - [ ] `[dev] allow_root_mint` is off. Root tokens come from a real login. ([Identity providers](identity-providers.md))
 - [ ] The admin API is not reachable by agents. Prefer named `[[admin.operators]]` to the static token. ([Deploying](deploying.md))
@@ -14,7 +14,7 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 
 ### On the experimental Postgres store
 
-Only if you chose `[store] backend = "postgres"` ([High availability](high-availability.md)); it is experimental and unreleased.
+Only if you chose `[store] backend = "postgres"` ([High availability](high-availability.md)); it is experimental.
 
 - [ ] The runtime logins come from `roles.sql`, with passwords in files or Secrets; the server starts without a privilege warning. ([Refusals at start](high-availability.md#refusals-at-start))
 - [ ] `[store] replication` says what your database really gives, and an `[audit.sink]` that can be read back is the rollback reference. ([Postgres durability](postgres-durability.md))

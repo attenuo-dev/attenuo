@@ -27,7 +27,7 @@ With Docker, one command runs it. Nothing is cloned, compiled or installed:
 curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/try.sh | sh
 ```
 
-It fetches five small demo files from a fixed commit into a temporary directory, pulls `ghcr.io/attenuo-dev/attenuo:0.2.1` and the stock Python image (which runs a small fake GitHub server), plays the scenario, and removes its containers and the directory again. [Read the script](scripts/try.sh) first if you prefer, or clone and run `examples/github-leak-demo/run-docker.sh`, which is the same demo ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
+It fetches five small demo files from a fixed commit into a temporary directory, pulls `ghcr.io/attenuo-dev/attenuo:0.3.0` and the stock Python image (which runs a small fake GitHub server), plays the scenario, and removes its containers and the directory again. [Read the script](scripts/try.sh) first if you prefer, or clone and run `examples/github-leak-demo/run-docker.sh`, which is the same demo ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
 
 To build it from source instead, you need a Rust toolchain, `curl` and `python3`:
 
@@ -58,7 +58,7 @@ Prebuilt binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple silicon):
 curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/install.sh | sh
 ```
 
-The script downloads the latest release's archive for your machine, checks its SHA-256 against the release's `SHA256SUMS`, and puts `attenuo` (the CLI) and `attenuo-server` in `~/.local/bin`. It does not use `sudo`. Set `ATTENUO_VERSION=v0.2.1` to pin a release and `ATTENUO_INSTALL_DIR` to choose the directory; [read the script](scripts/install.sh) first if you prefer. There is also a container image, `ghcr.io/attenuo-dev/attenuo`, and you can [build from source](CONTRIBUTING.md).
+The script downloads the latest release's archive for your machine, checks its SHA-256 against the release's `SHA256SUMS`, and puts `attenuo` (the CLI) and `attenuo-server` in `~/.local/bin`. It does not use `sudo`. Set `ATTENUO_VERSION=v0.3.0` to pin a release and `ATTENUO_INSTALL_DIR` to choose the directory; [read the script](scripts/install.sh) first if you prefer. There is also a container image, `ghcr.io/attenuo-dev/attenuo`, and you can [build from source](CONTRIBUTING.md).
 
 ## Try it
 
@@ -125,18 +125,18 @@ All measured on a shared 4-core development container, so read them as indicativ
 
 ## Status
 
-attenuo is pre-alpha and has not been used in production. Release 0.2.1 was tagged on 2026-11-24 and published on 2026-11-25 ([release notes](docs/release/0.2.1.md)). The full account is in [docs/status.md](docs/status.md).
+attenuo is pre-alpha and has not been used in production. Release 0.3.0 was tagged and published on 2026-12-11 ([release notes](docs/release/0.3.0.md)). The full account is in [docs/status.md](docs/status.md).
 
 - **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 28 fuzz targets with no open crash.
 - **Proof.** A Lean model of the covering rule proves that delegation never widens authority in the model. The Rust code is not verified against it; a differential test finds the two in agreement on 31,500 generated cases.
 - **Security review.** Thirty-four review passes recorded 403 findings. Each is fixed or accepted with reasons, except two Info items that state rules for later changes, six items (two Medium) open before the tenant import is turned on, and four (one Medium) open before tenancy is turned on; twenty of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
-- **Unreleased and experimental: Postgres and high availability.** After 0.2.1, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
-- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and a real Vault. The release workflow has finished one full run, for 0.2.1. No load test on reference hardware.
+- **Experimental: Postgres and high availability.** Since 0.3.0, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
+- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and a real Vault. The release workflow has finished two full runs, for 0.2.1 and 0.3.0. No load test on reference hardware.
 
 ## Where to look
 
 - [Guides](docs/guides/README.md): getting started, the walkthrough, integrating MCP clients, writing policies, deploying, identity providers.
-- Operations: the [production checklist](docs/guides/production-checklist.md), with [backup and restore](docs/guides/backup-restore.md), [upgrading](docs/guides/upgrading.md), [Kubernetes hardening](docs/guides/kubernetes-hardening.md) and [capacity](docs/guides/capacity.md); [high availability on Postgres](docs/guides/high-availability.md) (unreleased, experimental).
+- Operations: the [production checklist](docs/guides/production-checklist.md), with [backup and restore](docs/guides/backup-restore.md), [upgrading](docs/guides/upgrading.md), [Kubernetes hardening](docs/guides/kubernetes-hardening.md) and [capacity](docs/guides/capacity.md); [high availability on Postgres](docs/guides/high-availability.md) (experimental).
 - [FAQ](docs/faq.md) and [comparison](docs/comparison.md) with OAuth scopes, gateways, policy engines and SPIFFE.
 - [RFC-0001](docs/spec/rfc-0001-attenuo.md): the token model, the policy and audit design. The rest of the specifications, decisions and research notes are under [docs/](docs/README.md).
 - [Numbers](docs/numbers.md) and [status](docs/status.md) in full.
