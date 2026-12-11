@@ -2282,6 +2282,23 @@ mod tests {
              to_regclass('audit_anchors') AND t.tgname = 'audit_anchors_insert' AND \
              t.tgenabled IN ('O', 'A'))",
         ),
+        // The same for the anchors of the tenants' chains: the one trigger it turns off and on
+        // again around their insert, and checks on. It reads their rows back through
+        // `tenant_rows_for_verify`.
+        (
+            "postgres/import.rs",
+            "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER tenant_audit_anchors_insert",
+        ),
+        (
+            "postgres/import.rs",
+            "ALTER TABLE tenant_audit_anchors ENABLE TRIGGER tenant_audit_anchors_insert",
+        ),
+        (
+            "postgres/import.rs",
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = \
+             to_regclass('tenant_audit_anchors') AND t.tgname = 'tenant_audit_anchors_insert' \
+             AND t.tgenabled IN ('O', 'A'))",
+        ),
         // The signer stores a checkpoint it signed.
         (
             "postgres/log.rs",

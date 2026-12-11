@@ -189,8 +189,8 @@ pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::migrate_lock_id_for_tests;
 pub use import::{
-    import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
-    DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
+    import_sqlite, ChainKeys, ChainReport, ImportError, ImportOptions, ImportReport, ImportStep,
+    LeaseLapse, DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;

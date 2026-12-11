@@ -276,6 +276,12 @@ pub(crate) enum StoreCmd {
         /// `/.well-known/jwks.json`, with the keys a rotation retired).
         #[arg(long, value_name = "PATH")]
         jwks: std::path::PathBuf,
+        /// Directory of the JWK Sets of the chains other than the default, for a store with
+        /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
+        /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
+        /// imported chain). A store with such a chain is refused without it.
+        #[arg(long, value_name = "DIR")]
+        jwks_dir: Option<std::path::PathBuf>,
         /// Do every step and every check, then roll the copy back. Changes nothing.
         #[arg(long)]
         dry_run: bool,
