@@ -32,7 +32,7 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
 
 1. **Label the namespace** for Pod Security Admission: `kubectl label ns attenuo pod-security.kubernetes.io/enforce=restricted`.
 2. **Manage the issuer key yourself**: `issuerKey.existingSecret`. The default key on the data volume is lost with the volume, and then every token and every checkpoint signature stops verifying. Back it up apart from the database ([Backup and restore](backup-restore.md)).
-3. **Pin the image by digest** (`image.digest=sha256:...`) after checking its signature with `cosign verify` ([0.2.1 release notes](../release/0.2.1.md#verifying-the-container-image)). A tag can be moved; a digest cannot.
+3. **Pin the image by digest** (`image.digest=sha256:...`) after checking its signature with `cosign verify` ([0.3.0 release notes](../release/0.3.0.md#verifying-the-container-image)). A tag can be moved; a digest cannot.
 4. **Turn on the NetworkPolicy** and name your peers:
 
    ```yaml
@@ -67,7 +67,7 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
 9. **Ship checkpoints off the cluster** (`[audit.sink]`), with credentials that can add but not overwrite.
 10. **Prefer named operators** (`[[admin.operators]]`) over the static admin token, so the audit log says which person acted ([Deploying](deploying.md)). Any environment variable, the admin token included, is readable by processes of the same user in the container.
 11. **Set a `priorityClassName`**, so the pod is not the first one evicted under node pressure.
-12. **Or hold the issuer key in Vault** (`[issuer.vault]`, not in 0.2.1; [Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host)). Then no Secret holds the key, and the pod needs a Vault token in a file instead. See [The Vault token file](#the-vault-token-file).
+12. **Or hold the issuer key in Vault** (`[issuer.vault]`, since 0.3.0; [Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host)). Then no Secret holds the key, and the pod needs a Vault token in a file instead. See [The Vault token file](#the-vault-token-file).
 
 ## The Vault token file
 
