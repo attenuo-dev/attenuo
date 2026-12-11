@@ -186,7 +186,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The job took 20 to 27 minutes on main in December 2026 and more on a slow runner; at 30
+    # a run in which every test passed was cut off.
+    timeout-minutes: 50
     services:
       postgres:
         image: postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 # 17-alpine

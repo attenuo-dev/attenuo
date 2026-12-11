@@ -1,0 +1,1888 @@
+//! `attenuo tenant import` (the tenancy design, section 4.2): a stopped single-tenant
+//! server's SQLite file, pruned and signed, brought into a store enabled for tenancy as a
+//! tenant, on a SQLite target and on a Postgres target. The copy verifies under the source's
+//! key, every copied table reads back the same under the tenant, and no row of another tenant
+//! changes. Every refusal leaves the target as it was; the source is never changed. The source
+//! is hostile: a record that claims a tenant, a record from the future, a live lease hidden by
+//! a clock set back, a row bound passed, a trigger or a view of its own, a chain that does not
+//! verify under the keys given, are each refused before anything is written. After the import,
+//! the tenant is held until its two `tenant.import` records exist, and its chain is served only
+//! with a key of its own.
+//!
+//! The Postgres target runs only with `ATTENUO_TEST_POSTGRES_URL`; the SQLite target always.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use attenuo_audit::postgres::{import_sqlite, lead_for_tests};
+use attenuo_audit::tenant_import::{
+    codes, complete_import, import_progress, tenant_import, ImportPoint, ImportProgress,
+    TenantImport, TenantImportError, TenantImportMarker, TenantImportReport, TenantImportTarget,
+    IMPORT_TOOL, TENANT_IMPORT_MISMATCH, TENANT_IMPORT_UNRECORDED,
+};
+use attenuo_audit::{
+    canonical_record_json, entry_hash_from_json, Approval, ApprovalMethod, ApprovalState,
+    ApprovalStore, Approver, AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink,
+    AuditStore, ChainImport, ChainOptions, Checkpoint, CheckpointTrust, ExportSinkSpec,
+    ExportStart, Fence, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox, PostgresAudit,
+    PostgresConfig, PruneLimits, ReplayStore, RunLabel, RunLimits, RunState, SqliteAudit,
+    SqliteLeaseStore, WriterFence, TENANCY_READER_VERSION,
+};
+use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
+use attenuo_core::windows::window_charges;
+use attenuo_core::{
+    Charge, DecisionRecord, LeaseId, LimitKind, Limits, TenantId, ToolCall, WindowKind,
+};
+use attenuo_token::Issuer;
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+
+use crate::audit::{issuer, jwks_of, keys, now, prune_record};
+use crate::common::{chain, record, user};
+use crate::import::{file_digest, Target};
+use crate::import_chains::{enabled_store, hack, options, Keys};
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn tenant(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+fn id(s: &str) -> LeaseId {
+    LeaseId::new(s)
+}
+
+/// The real clock: the source's leases and approvals are made against it, and all of them
+/// have ended by the tests' `now`, which is later.
+fn wall() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+fn calls(lease: &str, max: u64) -> Charge {
+    Charge {
+        hop: 0,
+        cap: 0,
+        lease: id(lease),
+        kind: LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max,
+        usage: false,
+    }
+}
+
+/// An approval of the source's run `s0`, by its hop `lease`, numbered `n`.
+fn approval(n: u32, lease: &str, expires_at: OffsetDateTime) -> Approval {
+    let p = &lease[..lease.len() - 1];
+    Approval {
+        id: format!("00000000-0000-4000-9000-{n:012}"),
+        chain_id: id(&format!("{p}0")),
+        lease: id(lease),
+        call_hash: format!("src-h{n}"),
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        arguments: json!({"repo": "carol/site", "n": n}),
+        labels: Vec::new(),
+        untrusted_args: Vec::new(),
+        decision_id: format!("src-gated-{n}"),
+        chain: chain("carol", (&format!("{p}0"), lease)),
+        created_at: wall(),
+        expires_at,
+        state: ApprovalState::Pending,
+        approver: None,
+        decided_at: None,
+        consumed_by: None,
+        jkt: None,
+        x5t_s256: None,
+    }
+}
+
+/// A stopped single-tenant server's file at `dir/<name>`, signed by `signer` every two
+/// records: ten records, pruned through 4, its head signed; an export cursor; leases (one
+/// revoked) with bindings, subjects, resources, `cnf`, hop limits and a run label; budget
+/// charges; two approvals, one granted and one pending that has run out; notices, one of them
+/// delivered; and rows of the tables that are not moved (per-user windows, spans, replay
+/// markers, an MCP session); two records after the prune, the last the head. Every lease and
+/// approval ended by the tests' `now`.
+fn single(dir: &Path, name: &str, signer: &Issuer) -> PathBuf {
+    single_as(dir, name, signer, "s", 0)
+}
+
+/// [`single`], its leases named `<p>0` to `<p>2`, its other ids made with `p`, its approvals
+/// numbered from `n`: a second source whose ids are not the first's.
+fn single_as(dir: &Path, name: &str, signer: &Issuer, p: &str, n0: u32) -> PathBuf {
+    let path = dir.join(name);
+    let l = |i: u32| id(&format!("{p}{i}"));
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(signer.detached_signer(), 2);
+    for i in 0..10 {
+        log.append(record(1000 + i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let limits = PruneLimits {
+        min_age: Duration::days(90),
+        sink: None,
+        now: now(),
+    };
+    log.prune_through(4, Some("cd".repeat(32)), &limits, prune_record)
+        .unwrap();
+    while !log.prune_step(100).unwrap().done {}
+    for i in 10..12 {
+        log.append(record(1000 + i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    log.export_register(
+        &[ExportSinkSpec {
+            name: "siem".into(),
+            max_lag_records: Some(1_000),
+            start: ExportStart::Beginning,
+        }],
+        now(),
+    )
+    .unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    let exp = wall() + Duration::hours(1);
+    store.register(&l(0), None, exp).unwrap();
+    store.register(&l(1), Some(&l(0)), exp).unwrap();
+    store.register(&l(2), Some(&l(0)), exp).unwrap();
+    store.bind(&l(0), &format!("chain-digest-{p}0")).unwrap();
+    store
+        .record_originating_user(&l(0), "https://idp.example", "carol")
+        .unwrap();
+    store.record_subject(&l(1), "dave").unwrap();
+    store
+        .record_resources(&l(0), &["https://api.example/".to_string()])
+        .unwrap();
+    store.record_cnf(&l(0), None).unwrap();
+    store
+        .record_hop_limits(
+            &l(1),
+            &[HopLimit {
+                cap: 0,
+                server: "banking".into(),
+                tool: "send_money".into(),
+                limits: Limits::default().with_calls(30),
+            }],
+        )
+        .unwrap();
+    store
+        .add_label(
+            &l(0),
+            &RunLabel {
+                source: "github/read_file".into(),
+                decision_id: format!("{p}-d-label"),
+                seq: 5,
+                at: wall(),
+            },
+        )
+        .unwrap();
+    for n in 0..3 {
+        store
+            .charge(
+                &format!("{p}-d-{n}"),
+                &[calls(&format!("{p}1"), 30)],
+                wall(),
+            )
+            .unwrap();
+    }
+    let (granted, _) = store
+        .create_approval(&approval(n0 + 1, &format!("{p}1"), exp))
+        .unwrap();
+    store
+        .decide_approval(
+            &granted.id,
+            true,
+            &Approver {
+                subject: "carol".into(),
+                method: ApprovalMethod::IdToken,
+            },
+            wall(),
+        )
+        .unwrap();
+    store
+        .create_approval(&approval(n0 + 2, &format!("{p}1"), exp))
+        .unwrap();
+    for n in 1..=3 {
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: &format!("{p}-evt-{n}"),
+                    kind: "approval.pending",
+                    approval_id: &approval(n0 + 2, &format!("{p}1"), exp).id,
+                    body: format!("{{\"n\":{n}}}").as_bytes(),
+                },
+                wall(),
+            )
+            .unwrap();
+    }
+    let first = store.outbox_open(1).unwrap()[0].id;
+    store.outbox_delivered(first, wall()).unwrap();
+    // The tables that are not moved.
+    store
+        .add_spans(
+            &l(0),
+            6,
+            &[Fingerprint::of(FingerprintKind::Leaf, "src span")],
+        )
+        .unwrap();
+    let call = ToolCall::new("bank", "send_money", json!({"amount": 5}));
+    let windows = window_charges(
+        &user("carol"),
+        &call,
+        Some("amount"),
+        &WindowKind::ALL,
+        wall(),
+    );
+    store
+        .charge_windowed(&format!("{p}-d-w"), &[], &windows, wall(), false)
+        .unwrap();
+    store
+        .use_all_once(
+            &[(format!("iss\n{p}-jti").as_str(), 4_000_000_000)],
+            1_000,
+            100,
+        )
+        .unwrap();
+    store
+        .record_session(
+            "5e55101100000000000000000000000000000000000000000000000000000002",
+            "github",
+            &l(0),
+            wall(),
+        )
+        .unwrap();
+    store.revoke(&l(2), "test", wall()).unwrap();
+    drop(store);
+    checkpoint_wal(&path);
+    path
+}
+
+/// The head record of the file at `path` changed by `change`, hashed again, its checkpoint
+/// signed again by `signer`: a source made by hand whose chain still verifies.
+fn forge_head(path: &Path, signer: &Issuer, change: impl FnOnce(&mut DecisionRecord)) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let (seq, prev, json): (i64, String, String) = c
+        .query_row(
+            "SELECT seq, prev_hash, record_json FROM audit ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    drop(c);
+    let mut record: DecisionRecord = serde_json::from_str(&json).unwrap();
+    change(&mut record);
+    let json = canonical_record_json(&record);
+    let seq = u64::try_from(seq).unwrap();
+    let hash = entry_hash_from_json(seq, &prev, &json);
+    let cp = Checkpoint::sign(&signer.detached_signer(), seq, &hash, now()).unwrap();
+    hack(
+        path,
+        &format!(
+            "UPDATE audit SET record_json = '{}', entry_hash = '{hash}' WHERE seq = {seq};
+             DELETE FROM checkpoints WHERE seq = {seq};
+             INSERT INTO checkpoints (seq, head_hash, at, kid, signature)
+             VALUES ({seq}, '{hash}', '{}', '{}', '{}');",
+            json.replace('\'', "''"),
+            cp.at,
+            cp.kid,
+            cp.signature
+        ),
+    );
+}
+
+/// The ask of the tests: `source` as `name`, under the JWK Set of `signers`, now.
+fn ask(name: &str, source: &Path, signers: &[&Issuer]) -> TenantImport {
+    let mut ask = TenantImport::new(name, source, jwks_of(signers), "ops", now());
+    ask.reader = TENANCY_READER_VERSION;
+    ask
+}
+
+/// One target of the tests: an enabled SQLite file, or an enabled Postgres schema (the same
+/// store moved there by `attenuo store import`).
+enum Side {
+    Sqlite(PathBuf),
+    /// The schema, and the fence of the test's node once it leads it.
+    Postgres(Box<Target>, std::cell::OnceCell<Fence>),
+}
+
+impl Side {
+    fn target(&self) -> TenantImportTarget<'_> {
+        match self {
+            Self::Sqlite(p) => TenantImportTarget::Sqlite(p),
+            Self::Postgres(t, _) => TenantImportTarget::Postgres(&t.config),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "sqlite",
+            Self::Postgres(..) => "postgres",
+        }
+    }
+
+    fn text(&self, sql: &str) -> String {
+        match self {
+            Self::Sqlite(p) => {
+                let c = rusqlite::Connection::open(p).unwrap();
+                c.query_row(sql, [], |r| r.get::<_, Option<String>>(0))
+                    .unwrap()
+                    .unwrap_or_default()
+            }
+            Self::Postgres(t, _) => t.text(&format!("SELECT coalesce(({sql})::text, '')")),
+        }
+    }
+
+    fn int(&self, sql: &str) -> i64 {
+        match self {
+            Self::Sqlite(p) => {
+                let c = rusqlite::Connection::open(p).unwrap();
+                c.query_row(sql, [], |r| r.get(0)).unwrap()
+            }
+            Self::Postgres(t, _) => t.int(sql),
+        }
+    }
+
+    /// Change the target by hand (its guards on), as a writer of the store would.
+    fn exec(&self, sql: &str) {
+        match self {
+            Self::Sqlite(p) => {
+                rusqlite::Connection::open(p)
+                    .unwrap()
+                    .execute_batch(sql)
+                    .unwrap();
+            }
+            Self::Postgres(t, _) => t.batch(sql).unwrap(),
+        }
+    }
+
+    /// The tables of the target.
+    fn tables(&self) -> Vec<String> {
+        let sql = match self {
+            Self::Sqlite(_) => {
+                "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite%' ORDER BY name)"
+            }
+            Self::Postgres(..) => {
+                "SELECT string_agg(relname::text, ',' ORDER BY relname) FROM pg_catalog.pg_class \
+                 WHERE relnamespace = to_regnamespace(current_schema()) AND relkind = 'r'"
+            }
+        };
+        self.text(sql).split(',').map(str::to_owned).collect()
+    }
+
+    /// The tables of the target with a `tenant` column.
+    fn tenant_tables(&self) -> Vec<String> {
+        let sql = match self {
+            Self::Sqlite(_) => {
+                "SELECT group_concat(name, ',') FROM (SELECT m.name FROM sqlite_schema m, \
+                 pragma_table_info(m.name) p WHERE m.type = 'table' AND p.name = 'tenant' \
+                 ORDER BY m.name)"
+            }
+            Self::Postgres(..) => {
+                "SELECT string_agg(c.relname::text, ',' ORDER BY c.relname) \
+                 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                 WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relkind = 'r' \
+                 AND a.attname = 'tenant' AND NOT a.attisdropped"
+            }
+        };
+        self.text(sql).split(',').map(str::to_owned).collect()
+    }
+
+    /// Every table's row count and the whole of `audit_meta`: what a refusal must leave as it
+    /// was.
+    fn state(&self) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = self
+            .tables()
+            .into_iter()
+            .map(|t| {
+                let n = self.int(&format!("SELECT count(*) FROM \"{t}\""));
+                (t, n.to_string())
+            })
+            .collect();
+        let meta = match self {
+            Self::Sqlite(_) => {
+                "SELECT group_concat(key || '=' || value, ';') FROM (SELECT key, value \
+                 FROM audit_meta ORDER BY key)"
+            }
+            Self::Postgres(..) => {
+                "SELECT string_agg(key || '=' || value, ';' ORDER BY key COLLATE \"C\") \
+                 FROM audit_meta"
+            }
+        };
+        out.insert("audit_meta:".into(), self.text(meta));
+        out
+    }
+
+    /// The rows of `tenant` in each table with a `tenant` column.
+    fn rows_of(&self, tenant: &str) -> BTreeMap<String, i64> {
+        self.tenant_tables()
+            .into_iter()
+            .map(|t| {
+                let n = self.int(&format!(
+                    "SELECT count(*) FROM \"{t}\" WHERE tenant = '{tenant}'"
+                ));
+                (t, n)
+            })
+            .collect()
+    }
+
+    /// The triggers that are off (Postgres), or the triggers by name (SQLite).
+    fn triggers(&self) -> String {
+        match self {
+            Self::Sqlite(_) => self.text(
+                "SELECT group_concat(name || ':' || sql, ';') FROM (SELECT name, sql \
+                 FROM sqlite_schema WHERE type = 'trigger' ORDER BY name)",
+            ),
+            Self::Postgres(t, _) => t.triggers_off().to_string(),
+        }
+    }
+
+    /// The store, opened by a build that reads the tenancy records, leading on Postgres.
+    fn open(&self, k: &Keys) -> Box<dyn AuditStore> {
+        match self {
+            Self::Sqlite(p) => Box::new(
+                SqliteAudit::open_reading_for_tests(p, TENANCY_READER_VERSION)
+                    .unwrap()
+                    .with_checkpointing(k.default.detached_signer(), 1000),
+            ),
+            Self::Postgres(t, fence) => {
+                attenuo_audit::read_as_tenancy_build_for_tests(&t.config.schema);
+                let fence = fence.get_or_init(|| lead_for_tests(&t.config).unwrap());
+                Box::new(
+                    PostgresAudit::open(&t.config, fence)
+                        .unwrap()
+                        .with_checkpointing(k.default.detached_signer(), 1000),
+                )
+            }
+        }
+    }
+}
+
+/// The targets of `test` under `dir`: an enabled SQLite file always, and the same store on
+/// Postgres when a database is given. Each holds the default chain, the platform chain,
+/// `acme`'s chain and `beta`'s imported chain, and the lease tables of the default tenant.
+fn sides(test: &str, dir: &Path, k: &Keys) -> Vec<Side> {
+    let sq = dir.join("sqlite-target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let mut out = vec![Side::Sqlite(enabled_store(&sq, k))];
+    if let Some(config) = crate::base(test) {
+        out.push(Side::Postgres(
+            Box::new(postgres_target(&config, dir, k)),
+            std::cell::OnceCell::new(),
+        ));
+    }
+    out
+}
+
+/// The enabled store of [`sides`], moved to a new Postgres schema.
+fn postgres_target(config: &PostgresConfig, dir: &Path, k: &Keys) -> Target {
+    let pg = dir.join(format!("pg-target-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&pg).unwrap();
+    let path = enabled_store(&pg, k);
+    let key_dir = k.dir(&pg);
+    let target = Target::new(config);
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&k.default),
+        options(&key_dir).unwrap(),
+    )
+    .expect("the enabled store moves to Postgres");
+    target
+}
+
+/// `r` is refused with `code`; its detail.
+#[track_caller]
+fn refused(r: Result<TenantImportReport, TenantImportError>, code: &str) -> String {
+    match r {
+        Err(e) => {
+            assert_eq!(e.code(), Some(code), "{e}");
+            assert_eq!(e.exit_code(), 2, "{e}");
+            e.to_string()
+        }
+        Ok(other) => panic!("expected the refusal {code}, got {other:?}"),
+    }
+}
+
+/// `r` is refused with `code`, and the target is as `before` and the source unchanged.
+#[track_caller]
+fn refused_clean(
+    side: &Side,
+    before: &BTreeMap<String, String>,
+    source: &Path,
+    r: Result<TenantImportReport, TenantImportError>,
+    code: &str,
+) -> String {
+    let source_before = file_digest(source);
+    let why = refused(r, code);
+    assert_eq!(&side.state(), before, "{}: nothing is written", side.name());
+    assert_eq!(file_digest(source), source_before);
+    why
+}
+
+fn imported(r: Result<TenantImportReport, TenantImportError>) -> TenantImportMarker {
+    match r {
+        Ok(TenantImportReport::Imported(m)) => *m,
+        other => panic!("expected an import, got {other:?}"),
+    }
+}
+
+/// The design's round trip, on each target: a pruned single-tenant store becomes `gamma`.
+/// The import's chain is the source's, as an imported chain whose own section starts after the
+/// source's head; it verifies under the source's key and under nothing else; every copied
+/// table reads back under `gamma`; the tables that are not moved hold nothing of it; the
+/// marker reads back as written, names the source's key and the source's head; the source file
+/// is not changed by a byte; every trigger is on. An import again of the same source answers
+/// that it is done and writes nothing.
+#[test]
+fn a_pruned_single_tenant_store_becomes_a_tenant_and_verifies_under_its_key() {
+    let test = "a_pruned_single_tenant_store_becomes_a_tenant_and_verifies_under_its_key";
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let source_before = file_digest(&source);
+    for side in sides(test, dir.path(), &k) {
+        let triggers = side.triggers();
+        let ask = ask("gamma", &source, &[&src_key]);
+        let marker = imported(tenant_import(side.target(), &ask));
+        assert_eq!(
+            file_digest(&source),
+            source_before,
+            "the source is not changed"
+        );
+        assert_eq!(
+            side.triggers(),
+            triggers,
+            "{}: every trigger is on",
+            side.name()
+        );
+        assert_eq!(marker.source_kids, vec![src_key.key_id()]);
+        assert_eq!(marker.source_jwks["keys"].as_array().unwrap().len(), 1);
+        assert!(marker.source_jwks["keys"][0].get("d").is_none());
+        assert_eq!(
+            marker.source_head_seq, 13,
+            "ten records, the prune record, two more"
+        );
+        let stored = side.text("SELECT value FROM audit_meta WHERE key = 'tenant_import:gamma'");
+        assert_eq!(TenantImportMarker::parse(&stored).unwrap(), marker);
+
+        // The same source again: done already, nothing written.
+        let before = side.state();
+        match tenant_import(side.target(), &ask) {
+            Ok(TenantImportReport::Already(m)) => assert_eq!(*m, marker),
+            other => panic!("expected done already, got {other:?}"),
+        }
+        assert_eq!(side.state(), before);
+
+        // The chain, as an imported chain under `gamma`.
+        assert_eq!(
+            side.int("SELECT genesis_version FROM chain_meta WHERE tenant = 'gamma'"),
+            1
+        );
+        assert_eq!(
+            side.int("SELECT v2_from_seq FROM chain_meta WHERE tenant = 'gamma'"),
+            14
+        );
+        assert_eq!(
+            side.int("SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma'"),
+            9,
+            "the records above the anchor, through 4"
+        );
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let source_keys = keys(&src_key);
+        let trust = CheckpointTrust::of_keys(&keys(&issuer())).with_source_keys(&source_keys);
+        let r = store
+            .chain_verify_signed(&g, &trust.uncapped_keys())
+            .unwrap();
+        assert!(
+            r.ok && r.pruned_through == Some(4),
+            "{}: {r:?}",
+            side.name()
+        );
+        assert_eq!(r.last_signed_seq, Some(13));
+        // Under the keys of the target's own chains, it does not.
+        for other in [&k.default, &k.platform, &k.acme] {
+            let r = store.chain_verify_signed(&g, &keys(other)).unwrap();
+            assert!(!r.ok, "{}: {r:?}", side.name());
+        }
+        assert!(matches!(
+            import_progress(&*store, &g).unwrap(),
+            ImportProgress::Pending {
+                tenant_done: false,
+                platform_done: false,
+                ..
+            }
+        ));
+        drop(store);
+
+        // The copied tables, under `gamma`.
+        let rows = side.rows_of("gamma");
+        for (table, n) in [
+            ("leases", 3),
+            ("lease_bindings", 1),
+            ("lease_subjects", 2),
+            ("lease_resources", 1),
+            ("lease_cnf", 1),
+            ("hop_limits", 1),
+            ("run_labels", 1),
+            ("approvals", 2),
+            ("budget_counters", 1),
+            ("budget_charges", 3),
+            ("notice_outbox", 2),
+            ("tenant_export_cursors", 1),
+        ] {
+            assert_eq!(rows[table], n, "{}: table {table}", side.name());
+        }
+        assert_eq!(
+            side.text("SELECT tenant FROM leases WHERE id = 's2'"),
+            "gamma",
+            "the lease is the tenant's"
+        );
+        assert_eq!(
+            side.int("SELECT count(*) FROM leases WHERE id = 's2' AND revoked_at IS NOT NULL"),
+            1
+        );
+        // What is not moved holds nothing of `gamma`.
+        for table in [
+            "user_windows",
+            "user_window_charges",
+            "run_spans",
+            "run_span_counts",
+            "used_credentials",
+            "lease_sessions",
+        ] {
+            assert_eq!(
+                rows[table],
+                0,
+                "{}: table {table} is not moved",
+                side.name()
+            );
+        }
+    }
+}
+
+/// A dry run makes every check and the copy, and writes nothing: the target is as it was, and
+/// an import after it goes through.
+#[test]
+fn a_dry_run_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides("a_dry_run_writes_nothing", dir.path(), &k) {
+        let before = side.state();
+        let mut a = ask("gamma", &source, &[&src_key]);
+        a.dry_run = true;
+        let dry = match tenant_import(side.target(), &a) {
+            Ok(TenantImportReport::DryRun(m)) => *m,
+            other => panic!("expected a dry run, got {other:?}"),
+        };
+        assert_eq!(side.state(), before, "{}: nothing is written", side.name());
+        a.dry_run = false;
+        let done = imported(tenant_import(side.target(), &a));
+        assert_eq!(done.source_digest, dry.source_digest);
+        assert_ne!(side.state(), before);
+    }
+}
+
+/// An import writes no row of another tenant: every row of the default tenant, `acme`, `beta`
+/// and the platform is as it was, table by table.
+#[test]
+fn an_import_never_writes_a_row_of_another_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "an_import_never_writes_a_row_of_another_tenant",
+        dir.path(),
+        &k,
+    ) {
+        let others = ["default", "acme", "beta", "platform"];
+        let before: Vec<_> = others.iter().map(|t| side.rows_of(t)).collect();
+        let audit = side.int("SELECT count(*) FROM audit");
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let after: Vec<_> = others.iter().map(|t| side.rows_of(t)).collect();
+        assert_eq!(before, after, "{}", side.name());
+        assert_eq!(side.int("SELECT count(*) FROM audit"), audit);
+    }
+}
+
+/// A target that holds anything of the tenant is refused: a tenant with a chain of its own, an
+/// imported tenant, a name with only a row of the lease tables, a name with an import marker of
+/// another source. A retired name is refused by name.
+#[test]
+fn an_import_into_a_used_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let other_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let other = single(dir.path(), "other.db", &other_key);
+    for side in sides("an_import_into_a_used_name_is_refused", dir.path(), &k) {
+        side.exec(
+            "INSERT INTO leases (id, parent, expires_at, revoked_at, revoke_reason, tenant) \
+             VALUES ('only-lease', NULL, '2026-01-01T00:00:00Z', NULL, NULL, 'delta')",
+        );
+        side.exec(
+            "INSERT INTO tenant_names (tenant, state, changed_at, record_id) \
+             VALUES ('gone', 'retired', '2026-01-01T00:00:00Z', NULL)",
+        );
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &other, &[&other_key]),
+        ));
+        let before = side.state();
+        for (name, code) in [
+            ("acme", codes::TENANT_EXISTS),
+            ("beta", codes::TENANT_EXISTS),
+            ("delta", codes::TENANT_EXISTS),
+            ("gamma", codes::TENANT_EXISTS),
+            ("gone", codes::TENANT_NAME_RETIRED),
+        ] {
+            let why = refused_clean(
+                &side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask(name, &source, &[&src_key])),
+                code,
+            );
+            assert!(why.contains(name), "{why}");
+        }
+        // The same source with one row changed: the same head, another digest, so another
+        // source.
+        let changed = crate::import_chains::changed(
+            &other,
+            "other-changed.db",
+            "UPDATE leases SET revoke_reason = 'changed' WHERE id = 's2'",
+        );
+        refused_clean(
+            &side,
+            &before,
+            &changed,
+            tenant_import(side.target(), &ask("gamma", &changed, &[&other_key])),
+            codes::TENANT_EXISTS,
+        );
+    }
+}
+
+/// An id of a copied table the target holds under any tenant is refused, and nothing is
+/// written: a lease id, an approval id, a budget charge's decision id; an open notice's event
+/// id is refused as its own code.
+#[test]
+fn a_uuid_collision_is_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let base = single(dir.path(), "single.db", &src_key);
+    let cases = [
+        (
+            "lease",
+            "UPDATE leases SET id = 'r0' WHERE id = 's2'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "approval",
+            "UPDATE approvals SET id = '00000000-0000-4000-8000-000000000001' \
+             WHERE id = '00000000-0000-4000-9000-000000000001'",
+            codes::UUID_COLLISION,
+            "00000000-0000-4000-8000-000000000001",
+        ),
+        (
+            "charge",
+            "UPDATE budget_charges SET decision_id = 'd-1' WHERE decision_id = 's-d-1'",
+            codes::UUID_COLLISION,
+            "d-1",
+        ),
+        (
+            "notice",
+            "UPDATE notice_outbox SET event_id = 'evt-3' WHERE event_id = 's-evt-3'",
+            codes::EVENT_ID_COLLISION,
+            "evt-3",
+        ),
+        // A row that names a lease of the target (another tenant's) is refused too, though its
+        // own key is new: it would share that lease's counters.
+        (
+            "parent",
+            "UPDATE leases SET parent = 'r0' WHERE id = 's1'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "approval-lease",
+            "UPDATE approvals SET lease = 'r0'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "charge-lease",
+            "UPDATE budget_charges SET lease = 'r0' WHERE decision_id = 's-d-1'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+    ];
+    let sides = sides(
+        "a_uuid_collision_is_refused_and_nothing_is_written",
+        dir.path(),
+        &k,
+    );
+    for (name, sql, code, shown) in cases {
+        let source = crate::import_chains::changed(&base, &format!("{name}.db"), sql);
+        for side in &sides {
+            let before = side.state();
+            let why = refused_clean(
+                side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+                code,
+            );
+            assert!(why.contains(shown), "{name}: {why}");
+        }
+    }
+}
+
+/// A lease of the source that is live now is refused, with the count.
+#[test]
+fn a_source_with_a_live_lease_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let store = SqliteLeaseStore::open(&source).unwrap();
+    store
+        .register(&id("live"), None, now() + Duration::days(1))
+        .unwrap();
+    drop(store);
+    for side in sides("a_source_with_a_live_lease_is_refused", dir.path(), &k) {
+        let before = side.state();
+        let why = refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+            codes::LIVE_LEASES,
+        );
+        assert!(why.contains("1 live lease"), "{why}");
+    }
+}
+
+/// A lease counts as live at now, the target's time, whatever times the source gives. A source
+/// whose clock was set back, its newest record long before now, still shows a lease that is
+/// live now: it is refused. A lease that ended before now is history. A lease that ends two
+/// minutes after now is live even when the source's newest record is timed four minutes ahead
+/// (within the five minutes a record may be ahead): the source's times never move the cutoff.
+/// A revocation that is not an RFC 3339 time is refused, not read as a revocation.
+#[test]
+fn a_source_with_a_clock_set_back_still_shows_its_live_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    // The source's records are of the tests' first days; now is 200 days later.
+    let store = SqliteLeaseStore::open(&source).unwrap();
+    store
+        .register(&id("set-back"), None, now() + Duration::minutes(1))
+        .unwrap();
+    store
+        .register(
+            &id("between"),
+            None,
+            crate::common::t0() + Duration::days(100),
+        )
+        .unwrap();
+    drop(store);
+    checkpoint_wal(&source);
+    let sides = sides(
+        "a_source_with_a_clock_set_back_still_shows_its_live_lease",
+        dir.path(),
+        &k,
+    );
+    for side in &sides {
+        let before = side.state();
+        let why = refused_clean(
+            side,
+            &before,
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+            codes::LIVE_LEASES,
+        );
+        assert!(why.contains("1 live lease"), "{why}");
+    }
+    // Ended a minute before now: history, with the lease that ended between.
+    let ended = crate::import_chains::changed(
+        &source,
+        "ended.db",
+        &format!(
+            "UPDATE leases SET expires_at = '{}' WHERE id = 'set-back'",
+            rfc3339(now() - Duration::minutes(1))
+        ),
+    );
+    imported(tenant_import(
+        sides[0].target(),
+        &ask("gamma", &ended, &[&src_key]),
+    ));
+    // A newest record four minutes ahead of now, and a lease that ends two minutes after
+    // now: live.
+    let ahead = crate::import_chains::changed(
+        &source,
+        "ahead.db",
+        &format!(
+            "UPDATE leases SET expires_at = '{}' WHERE id = 'set-back'",
+            rfc3339(now() + Duration::minutes(2))
+        ),
+    );
+    forge_head(&ahead, &src_key, |r| r.at = now() + Duration::minutes(4));
+    // Into a target of its own: the first import holds the source's key.
+    let other = dir.path().join("other-target");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = Side::Sqlite(enabled_store(&other, &k));
+    let before = other.state();
+    let why = refused_clean(
+        &other,
+        &before,
+        &ahead,
+        tenant_import(other.target(), &ask("gamma", &ahead, &[&src_key])),
+        codes::LIVE_LEASES,
+    );
+    assert!(why.contains("1 live lease"), "{why}");
+    // A live lease whose revocation is not a time is not revoked: refused as a bad record.
+    let revoked = crate::import_chains::changed(
+        &source,
+        "revoked.db",
+        "UPDATE leases SET revoked_at = 'soon', revoke_reason = 'test' WHERE id = 'set-back'",
+    );
+    let why = refused_clean(
+        &other,
+        &before,
+        &revoked,
+        tenant_import(other.target(), &ask("gamma", &revoked, &[&src_key])),
+        codes::BAD_RECORD,
+    );
+    assert!(why.contains("revocation"), "{why}");
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// Every page of the file's write-ahead log moved into the file, so that a copy of the file
+/// alone holds every row.
+fn checkpoint_wal(path: &Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+}
+
+/// A pending approval that has not run out is refused; one that ran out is history.
+#[test]
+fn a_source_with_a_pending_approval_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let store = SqliteLeaseStore::open(&source).unwrap();
+    let until = now() + Duration::hours(1);
+    store.register(&id("s9"), Some(&id("s0")), until).unwrap();
+    store.create_approval(&approval(9, "s9", until)).unwrap();
+    store.revoke(&id("s9"), "test", wall()).unwrap();
+    drop(store);
+    for side in sides(
+        "a_source_with_a_pending_approval_is_refused",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        let why = refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+            codes::PENDING_APPROVALS,
+        );
+        assert!(why.contains("1 pending approval"), "{why}");
+    }
+}
+
+/// A record of the source's chain that names a tenant (hashed and signed so that the chain
+/// verifies) is refused: no record of a single-tenant store does.
+#[test]
+fn a_v1_record_claiming_a_tenant_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    forge_head(&source, &src_key, |r| r.tenant = Some("acme".into()));
+    for side in sides("a_v1_record_claiming_a_tenant_is_refused", dir.path(), &k) {
+        let before = side.state();
+        refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+            codes::BAD_RECORD,
+        );
+    }
+}
+
+/// A record, a checkpoint or an anchor timed more than five minutes after now is refused.
+#[test]
+fn a_record_from_the_future_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let record = crate::import_chains::changed(&source, "record.db", "");
+    forge_head(&record, &src_key, |r| r.at = now() + Duration::minutes(6));
+    let ahead = rfc3339(now() + Duration::hours(1));
+    let anchor = crate::import_chains::changed(
+        &source,
+        "anchor.db",
+        &format!("UPDATE audit_anchors SET at = '{ahead}'"),
+    );
+    let sides = sides("a_record_from_the_future_is_refused", dir.path(), &k);
+    for (file, what) in [(&record, "record"), (&anchor, "anchor")] {
+        for side in &sides {
+            let before = side.state();
+            let why = refused_clean(
+                side,
+                &before,
+                file,
+                tenant_import(side.target(), &ask("gamma", file, &[&src_key])),
+                codes::FUTURE_RECORD,
+            );
+            assert!(why.contains(what), "{why}");
+        }
+    }
+    // Five minutes ahead is allowed: a clock a little ahead is not refused.
+    let near = crate::import_chains::changed(&source, "near.db", "");
+    forge_head(&near, &src_key, |r| r.at = now() + Duration::minutes(4));
+    imported(tenant_import(
+        sides[0].target(),
+        &ask("gamma", &near, &[&src_key]),
+    ));
+}
+
+/// A table of the source with more rows than allowed is refused before any copy.
+#[test]
+fn a_source_past_the_row_bound_is_refused_before_any_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "a_source_past_the_row_bound_is_refused_before_any_copy",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        let mut a = ask("gamma", &source, &[&src_key]);
+        // The source's largest copied table is its audit table, of 9 rows.
+        a.max_rows = 8;
+        let why = refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &a),
+            codes::TOO_LARGE,
+        );
+        assert!(why.contains("audit"), "{why}");
+        a.max_rows = 9;
+        imported(tenant_import(side.target(), &a));
+    }
+}
+
+/// A trigger and a view of the source, which would write if they ran, never run: the source is
+/// read only, and its file does not change.
+#[test]
+fn a_source_trigger_never_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let c = rusqlite::Connection::open(&source).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS temp.x (n INTEGER);
+         CREATE TRIGGER planted AFTER UPDATE ON leases BEGIN
+             INSERT INTO audit_meta (key, value) VALUES ('planted', 'yes');
+         END;
+         CREATE VIEW planted_view AS SELECT * FROM leases;",
+    )
+    .unwrap();
+    drop(c);
+    let source_before = file_digest(&source);
+    for side in sides("a_source_trigger_never_runs", dir.path(), &k) {
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        assert_eq!(file_digest(&source), source_before);
+        assert_eq!(
+            side.int("SELECT count(*) FROM audit_meta WHERE key = 'planted'"),
+            0
+        );
+    }
+}
+
+/// A source that served tenants is refused: a row of another tenant than the default, a
+/// tenancy marker, a chain of a tenant.
+#[test]
+fn a_source_that_served_tenants_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let row = crate::import_chains::changed(
+        &source,
+        "row.db",
+        "UPDATE leases SET tenant = 'acme' WHERE id = 's2'",
+    );
+    let window = crate::import_chains::changed(
+        &source,
+        "window.db",
+        "UPDATE user_windows SET tenant = 'acme'",
+    );
+    let sides = sides("a_source_that_served_tenants_is_refused", dir.path(), &k);
+    let enabled = match &sides[0] {
+        Side::Sqlite(p) => p.clone(),
+        Side::Postgres(..) => unreachable!(),
+    };
+    let enabled_copy = crate::import_chains::changed(&enabled, "served.db", "");
+    // The tenancy marker alone, with the record format gate it comes with.
+    let marker: String = rusqlite::Connection::open(&enabled)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = 'tenancy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let marker_only = crate::import_chains::changed(
+        &source,
+        "marker.db",
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
+             UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+            marker.replace('\'', "''")
+        ),
+    );
+    for file in [&row, &window, &enabled_copy, &marker_only] {
+        for side in &sides {
+            let before = side.state();
+            refused_clean(
+                side,
+                &before,
+                file,
+                tenant_import(side.target(), &ask("gamma", file, &[&src_key, &k.default])),
+                codes::SOURCE_HAS_TENANTS,
+            );
+        }
+    }
+}
+
+/// The keys given must name every key that signed a retained checkpoint or anchor, and hold
+/// public keys only; the chain must verify under them.
+#[test]
+fn the_keys_given_are_checked_against_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let stranger = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    // A checkpoint whose signature is another checkpoint's.
+    let swapped = crate::import_chains::changed(
+        &source,
+        "swapped.db",
+        "UPDATE checkpoints SET signature = (SELECT signature FROM checkpoints \
+         ORDER BY seq LIMIT 1) WHERE seq = (SELECT max(seq) FROM checkpoints)",
+    );
+    for side in sides(
+        "the_keys_given_are_checked_against_the_source",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        let why = refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&stranger])),
+            codes::KEYS_MISSING,
+        );
+        assert!(why.contains(&src_key.key_id()), "{why}");
+        let mut private = ask("gamma", &source, &[&src_key]);
+        private.jwks["keys"][0]["d"] = json!("AAAA");
+        refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &private),
+            codes::KEYS_MISSING,
+        );
+        let mut empty = ask("gamma", &source, &[&src_key]);
+        empty.jwks = json!({"keys": []});
+        refused_clean(
+            &side,
+            &before,
+            &source,
+            tenant_import(side.target(), &empty),
+            codes::JWKS_INVALID,
+        );
+        refused_clean(
+            &side,
+            &before,
+            &swapped,
+            tenant_import(side.target(), &ask("gamma", &swapped, &[&src_key])),
+            codes::SOURCE_UNVERIFIED,
+        );
+        // Keys more than the signers are taken; only the signers are kept.
+        let m = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key, &stranger]),
+        ));
+        assert_eq!(m.source_kids, vec![src_key.key_id()]);
+    }
+}
+
+/// A key of the source that the target holds is refused (design 4.8: a key never serves two
+/// chains): the `[issuer]` key, the platform key, another tenant's key, the key of another
+/// import's source, or a key the target's configuration names.
+#[test]
+fn a_source_key_the_target_holds_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let sides = sides("a_source_key_the_target_holds_is_refused", dir.path(), &k);
+    for (n, key) in [&k.default, &k.platform, &k.acme, &k.beta_source]
+        .into_iter()
+        .enumerate()
+    {
+        let source = single(dir.path(), &format!("shared-{n}.db"), key);
+        for side in &sides {
+            let before = side.state();
+            let why = refused_clean(
+                side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask("gamma", &source, &[key])),
+                codes::KEY_SHARED,
+            );
+            assert!(why.contains(&key.key_id()), "{why}");
+        }
+    }
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in &sides {
+        let before = side.state();
+        let mut held = ask("gamma", &source, &[&src_key]);
+        held.held_kids
+            .insert(src_key.key_id(), "tenant delta's keys".into());
+        let why = refused_clean(
+            side,
+            &before,
+            &source,
+            tenant_import(side.target(), &held),
+            codes::KEY_SHARED,
+        );
+        assert!(why.contains("delta"), "{why}");
+    }
+    // A second import of a source signed by the first import's key is refused.
+    let first = &sides[0];
+    imported(tenant_import(
+        first.target(),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    let again = single(dir.path(), "again.db", &src_key);
+    let before = first.state();
+    refused_clean(
+        first,
+        &before,
+        &again,
+        tenant_import(first.target(), &ask("delta", &again, &[&src_key])),
+        codes::KEY_SHARED,
+    );
+    // A key that only another import's marker names (here added to the marker's key set, so
+    // the marker no longer reads as written) is taken all the same.
+    let named = issuer();
+    let named_jwks = jwks_of(&[&named]);
+    first.exec(&format!(
+        "UPDATE audit_meta SET value = json_set(value, '$.source_jwks.keys[#]', json('{}')) \
+         WHERE key = 'tenant_import:gamma'",
+        named_jwks["keys"][0]
+    ));
+    let third = single(dir.path(), "third.db", &named);
+    let before = first.state();
+    let why = refused_clean(
+        first,
+        &before,
+        &third,
+        tenant_import(first.target(), &ask("delta", &third, &[&named])),
+        codes::KEY_SHARED,
+    );
+    assert!(why.contains("tenant_import:gamma"), "{why}");
+}
+
+/// The names and the target's state: a name that is not a tenant's, the default and the
+/// platform; an operator name that is not allowed; a target that is not enabled; a target or
+/// source in use.
+#[test]
+fn the_name_the_operator_and_the_target_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let sides = sides(
+        "the_name_the_operator_and_the_target_are_checked",
+        dir.path(),
+        &k,
+    );
+    for side in &sides {
+        let before = side.state();
+        for name in ["default", "platform", "Gamma", "", "a/b"] {
+            refused_clean(
+                side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask(name, &source, &[&src_key])),
+                codes::BAD_NAME,
+            );
+        }
+        let mut bad = ask("gamma", &source, &[&src_key]);
+        bad.operator = "Ops Team".into();
+        refused_clean(
+            side,
+            &before,
+            &source,
+            tenant_import(side.target(), &bad),
+            codes::OPERATOR_INVALID,
+        );
+    }
+    // A source that a server holds.
+    {
+        let held = WriterFence::acquire(&source).unwrap();
+        refused(
+            tenant_import(sides[0].target(), &ask("gamma", &source, &[&src_key])),
+            codes::IN_USE,
+        );
+        drop(held);
+    }
+    // A target not enabled for tenancy.
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let plain = crate::import::populated(&plain, &k.default, 5, 0);
+    refused(
+        tenant_import(
+            TenantImportTarget::Sqlite(&plain),
+            &ask("gamma", &source, &[&src_key]),
+        ),
+        codes::TARGET_NOT_ENABLED,
+    );
+    for side in &sides {
+        match side {
+            Side::Sqlite(p) => {
+                let held = WriterFence::acquire(p).unwrap();
+                refused(
+                    tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+                    codes::IN_USE,
+                );
+                drop(held);
+            }
+            Side::Postgres(t, _) => {
+                let empty = Target::new(&t.config);
+                refused(
+                    tenant_import(
+                        TenantImportTarget::Postgres(&empty.config),
+                        &ask("gamma", &source, &[&src_key]),
+                    ),
+                    codes::TARGET_NOT_ENABLED,
+                );
+                let before = side.state();
+                let fence = lead_for_tests(&t.config).unwrap();
+                refused_clean(
+                    side,
+                    &before,
+                    &source,
+                    tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+                    codes::IN_USE,
+                );
+                drop(fence);
+            }
+        }
+    }
+}
+
+/// The tenant is held until both `tenant.import` records exist: the first at `v2_from_seq` of
+/// its chain, then the platform's. A run stopped between them finishes on the next run, and
+/// each record is the one the marker names.
+#[test]
+fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "a_tenant_with_an_import_marker_is_held_until_both_import_records_exist",
+        dir.path(),
+        &k,
+    ) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        // Stopped after the tenant's record.
+        let mut stop = |p: ImportPoint| {
+            if p == ImportPoint::AfterTenant {
+                Err(AuditError::Storage("stopped".into()))
+            } else {
+                Ok(())
+            }
+        };
+        assert!(complete_import(&*store, &g, now(), &mut stop).is_err());
+        assert!(matches!(
+            import_progress(&*store, &g).unwrap(),
+            ImportProgress::Pending {
+                tenant_done: true,
+                platform_done: false,
+                ..
+            }
+        ));
+        let mut go = |_: ImportPoint| Ok(());
+        let done = complete_import(&*store, &g, now(), &mut go).unwrap();
+        assert_eq!(done, ImportProgress::Done(Box::new(marker.clone())));
+        // Done: nothing more is written.
+        let platform_head = store
+            .chain_head(&TenantId::platform())
+            .unwrap()
+            .unwrap()
+            .seq;
+        complete_import(&*store, &g, now(), &mut go).unwrap();
+        assert_eq!(
+            store
+                .chain_head(&TenantId::platform())
+                .unwrap()
+                .unwrap()
+                .seq,
+            platform_head
+        );
+        let first = store.chain_range(&g, 14, 1).unwrap().remove(0);
+        assert_eq!(first.seq, 14);
+        assert_eq!(first.record.id, marker.tenant_record_id);
+        assert_eq!(first.record.tool, IMPORT_TOOL);
+        assert_eq!(first.record.tenant.as_deref(), Some("gamma"));
+        let twin = store
+            .chain_entry_by_record_id(
+                &TenantId::platform(),
+                &marker.platform_record_id.to_string(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(twin.record.tool, IMPORT_TOOL);
+        assert_eq!(twin.record.originating_subject, marker.subject());
+    }
+}
+
+/// A tenant whose first record of its own section is not the `tenant.import` record its marker
+/// names (another record written there first) is refused when read, and nothing more is
+/// written for it.
+#[test]
+fn a_first_own_record_other_than_the_import_record_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "a_first_own_record_other_than_the_import_record_is_refused",
+        dir.path(),
+        &k,
+    ) {
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        let first = store.chain_append(&g, record(3000), PLAIN).unwrap();
+        assert_eq!(first.seq, 14);
+        for result in [
+            import_progress(&*store, &g),
+            complete_import(&*store, &g, now(), &mut |_| Ok(())),
+        ] {
+            match result {
+                Err(AuditError::Tenancy { code, .. }) => {
+                    assert_eq!(code, TENANT_IMPORT_MISMATCH, "{}", side.name());
+                }
+                other => panic!("{}: expected a mismatch, got {other:?}", side.name()),
+            }
+        }
+        assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 14);
+    }
+}
+
+/// The tenant's next record is of the tenant's own section, and its checkpoint, signed by the
+/// tenant's key, covers the import: the chain verifies under the tenant's key and the source's
+/// keys marked as a source's, and under neither alone. A source key as the tenant's signer, or
+/// trusted for every row, is refused.
+#[test]
+fn an_imported_chain_needs_the_tenants_key_to_be_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "an_imported_chain_needs_the_tenants_key_to_be_served",
+        dir.path(),
+        &k,
+    ) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        let source_keys = marker.source_keys().unwrap();
+        // A source's key never counts for every row of the chain.
+        let wide = CheckpointTrust::of_keys(&keys(&src_key));
+        assert!(store.chain_apply_trust(&g, wide).is_err());
+        let trust = CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&source_keys);
+        store.chain_apply_trust(&g, trust.clone()).unwrap();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        let mut go = |_: ImportPoint| Ok(());
+        complete_import(&*store, &g, now(), &mut go).unwrap();
+        let next = store.chain_append(&g, record(2000), PLAIN).unwrap();
+        assert_eq!(next.seq, 15);
+        assert_eq!(next.record.tenant.as_deref(), Some("gamma"));
+        let cp = store.chain_checkpoint_signed(&g, now()).unwrap();
+        assert_eq!(cp.seq, 15);
+        assert_eq!(cp.kid, own.key_id());
+        assert_eq!(cp.tenant.as_deref(), Some("gamma"));
+        let r = store
+            .chain_verify_signed(&g, &store.chain_trust(&g).uncapped_keys())
+            .unwrap();
+        assert!(r.ok && r.last_signed_seq == Some(15), "{r:?}");
+        let r = store
+            .chain_verify_signed(
+                &g,
+                &CheckpointTrust::of_keys(&keys(&issuer()))
+                    .with_source_keys(&source_keys)
+                    .uncapped_keys(),
+            )
+            .unwrap();
+        assert!(!r.ok, "the source's keys alone do not serve it: {r:?}");
+        let r = store.chain_verify_signed(&g, &keys(&own)).unwrap();
+        assert!(
+            !r.ok,
+            "the tenant's key alone does not verify the imported section"
+        );
+        let r = store.chain_verify_signed(&g, &keys(&k.platform)).unwrap();
+        assert!(!r.ok, "the platform's key does not serve it");
+    }
+}
+
+/// An imported chain with no marker, and a marker for a chain that is not imported, are
+/// refused when read.
+#[test]
+fn an_import_without_its_marker_or_chain_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let section_dir = dir.path().join("section");
+    std::fs::create_dir_all(&section_dir).unwrap();
+    for side in sides(
+        "an_import_without_its_marker_or_chain_is_refused",
+        dir.path(),
+        &k,
+    ) {
+        let store = side.open(&k);
+        let section = section_of(&section_dir, &src_key);
+        let planted = tenant("planted");
+        store
+            .chain_import(&planted, &section, &keys(&src_key))
+            .unwrap();
+        match import_progress(&*store, &planted) {
+            Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_UNRECORDED),
+            other => panic!("expected unrecorded, got {other:?}"),
+        }
+        assert_eq!(
+            import_progress(&*store, &tenant("acme")).unwrap(),
+            ImportProgress::NotImported
+        );
+        drop(store);
+        side.exec(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{\"state\":\"done\"}')",
+        );
+        let store = side.open(&k);
+        match import_progress(&*store, &tenant("acme")) {
+            Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+    }
+}
+
+/// What a pruned single-tenant store signed by `signer` retains, for `chain_import`.
+fn section_of(dir: &Path, signer: &Issuer) -> ChainImport {
+    let path = dir.join(format!("section-{}.db", uuid::Uuid::new_v4().simple()));
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(signer.detached_signer(), 2);
+    for i in 0..4 {
+        log.append(record(3000 + i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    log.checkpoint_signed(now()).unwrap();
+    ChainImport {
+        entries: log.range(1, 100).unwrap(),
+        checkpoints: log.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    }
+}
+
+/// Two imported sections swapped past the guards, by a writer of the file, do not verify
+/// under either tenant's keys.
+#[test]
+fn swapping_two_imported_v1_sections_fails_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let (a_key, b_key) = (issuer(), issuer());
+    let a = single(dir.path(), "a.db", &a_key);
+    let b = single_as(dir.path(), "b.db", &b_key, "t", 50);
+    let sq = dir.path().join("target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let path = enabled_store(&sq, &k);
+    let side = Side::Sqlite(path.clone());
+    let ma = imported(tenant_import(side.target(), &ask("gamma", &a, &[&a_key])));
+    let mb = imported(tenant_import(side.target(), &ask("delta", &b, &[&b_key])));
+    hack(
+        &path,
+        "UPDATE tenant_audit SET tenant = 'swap' WHERE tenant = 'gamma';
+         UPDATE tenant_audit SET tenant = 'gamma' WHERE tenant = 'delta';
+         UPDATE tenant_audit SET tenant = 'delta' WHERE tenant = 'swap';",
+    );
+    let store = side.open(&k);
+    for (t, m) in [("gamma", &ma), ("delta", &mb)] {
+        let keys = CheckpointTrust::of_keys(&keys(&issuer()))
+            .with_source_keys(&m.source_keys().unwrap())
+            .uncapped_keys();
+        let r = store.chain_verify_signed(&tenant(t), &keys).unwrap();
+        assert!(!r.ok, "{t}: {r:?}");
+    }
+}
+
+/// A tenant's reads never yield another chain's row: the imported `gamma` and the native
+/// `acme` hold records of the same ids; each chain answers its own.
+#[test]
+fn a_tenants_reads_never_yield_another_chains_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "a_tenants_reads_never_yield_another_chains_row",
+        dir.path(),
+        &k,
+    ) {
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let acme = tenant("acme");
+        store
+            .chain_set_signer(&acme, Some(k.acme.detached_signer()))
+            .unwrap();
+        for i in 5..10 {
+            store.chain_append(&acme, record(1000 + i), PLAIN).unwrap();
+        }
+        let mine = store.chain_range(&g, 1, 100).unwrap();
+        assert!(!mine.is_empty());
+        for e in &mine {
+            assert!(e.record.tenant.is_none(), "an imported row names no tenant");
+            let found = store
+                .chain_entry_by_record_id(&g, &e.record.id.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.entry_hash, e.entry_hash);
+            if let Some(theirs) = store
+                .chain_entry_by_record_id(&acme, &e.record.id.to_string())
+                .unwrap()
+            {
+                assert_eq!(theirs.record.tenant.as_deref(), Some("acme"));
+                assert_ne!(theirs.entry_hash, e.entry_hash);
+            }
+        }
+        for other in ["acme", "beta"] {
+            let theirs = store.chain_range(&tenant(other), 1, 1000).unwrap();
+            for e in &theirs {
+                assert!(
+                    !mine.iter().any(|m| m.entry_hash == e.entry_hash),
+                    "{other} yields a row of gamma"
+                );
+            }
+        }
+    }
+}
+
+/// An export cursor of the source past the head of its chain, in any of its three positions, is
+/// refused before anything is written (exit 2): copied as the tenant's, it would skip the
+/// tenant's first own records, and a prune would delete them unexported.
+#[test]
+fn an_export_cursor_past_the_sources_head_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let base = single(dir.path(), "single.db", &src_key);
+    let sides = sides(
+        "an_export_cursor_past_the_sources_head_is_refused",
+        dir.path(),
+        &k,
+    );
+    for column in ["delivered_seq", "last_sent_seq", "inflight_through"] {
+        let source = crate::import_chains::changed(
+            &base,
+            &format!("{column}.db"),
+            &format!("UPDATE audit_export_cursors SET {column} = 999 WHERE name = 'siem'"),
+        );
+        for side in &sides {
+            let before = side.state();
+            let why = refused_clean(
+                side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+                "bad_value",
+            );
+            assert!(
+                why.contains(column) && why.contains("past the head"),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// A copied row that a trigger of the target changes as it is written is caught by the read
+/// back: the digests differ, the import fails (exit 3), and nothing is kept.
+#[test]
+fn a_target_trigger_that_changes_a_copied_row_fails_the_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let sq = dir.path().join("rogue-target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let side = Side::Sqlite(enabled_store(&sq, &k));
+    side.exec(
+        "CREATE TRIGGER rogue AFTER INSERT ON notice_outbox WHEN NEW.tenant = 'gamma' \
+         BEGIN UPDATE notice_outbox SET attempts = attempts + 1 WHERE id = NEW.id; END;",
+    );
+    let before = side.state();
+    match tenant_import(side.target(), &ask("gamma", &source, &[&src_key])) {
+        Err(e @ TenantImportError::Failed(_)) => {
+            assert_eq!(e.exit_code(), 3);
+            assert!(e.to_string().contains("notice_outbox"), "{e}");
+        }
+        other => panic!("expected the read back to fail, got {other:?}"),
+    }
+    assert_eq!(side.state(), before, "nothing is kept");
+}
+
+/// A tenant whose `tenant.import` record was pruned with the rows after it reads as done: the
+/// record was written before them. Read as not written, the tenant would be held for good.
+#[test]
+fn an_import_record_pruned_with_later_rows_reads_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    // No export cursor: one that has delivered nothing would hold the prune back.
+    let source = crate::import_chains::changed(
+        &single(dir.path(), "single.db", &src_key),
+        "no-cursor.db",
+        "DELETE FROM audit_export_cursors",
+    );
+    let sq = dir.path().join("pruned-target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let side = Side::Sqlite(enabled_store(&sq, &k));
+    let marker = imported(tenant_import(
+        side.target(),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    let store = side.open(&k);
+    let g = tenant("gamma");
+    let own = issuer();
+    let trust =
+        CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&marker.source_keys().unwrap());
+    store.chain_apply_trust(&g, trust).unwrap();
+    store
+        .chain_set_signer(&g, Some(own.detached_signer()))
+        .unwrap();
+    store
+        .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+        .unwrap();
+    complete_import(
+        &*store,
+        &g,
+        crate::common::t0() + Duration::days(1),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    // Records 15 to 18, signed at 16 and at 18.
+    for i in 0..4 {
+        store.chain_append(&g, record(2000 + i), PLAIN).unwrap();
+        if i % 2 == 1 {
+            store.chain_checkpoint_signed(&g, now()).unwrap();
+        }
+    }
+    let retention = store.chain_retention(&g).unwrap();
+    let limits = PruneLimits {
+        min_age: Duration::days(90),
+        sink: None,
+        now: now(),
+    };
+    retention
+        .prune_through_expecting(16, None, &Default::default(), &limits, &prune_record)
+        .unwrap();
+    while !retention.prune_step(100).unwrap().done {}
+    drop(retention);
+    let first = store.chain_range(&g, 14, 1).unwrap();
+    assert!(first.first().is_some_and(|e| e.seq > 14), "{first:?}");
+    assert_eq!(
+        import_progress(&*store, &g).unwrap(),
+        ImportProgress::Done(Box::new(marker))
+    );
+}

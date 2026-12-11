@@ -844,6 +844,40 @@ attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenu
 
 When it is available, it will run with every server stopped. It will check that no server runs on the store, that the store's schema is this build's, that the store holds no tenant chain and no unacknowledged single-writer marker, and that its audit log verifies by hash. Then it will write the tenancy marker and raise the store's `min_reader_version` to 2, in one transaction. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) then makes the platform chain's key and writes the two records that finish turning tenancy on. An older build refuses the store from then on. On Postgres it will take the migration's advisory lock on its own session, so it needs a session of its own: a direct connection to the server, or a pooler in session mode, not a pooler in transaction mode. When it finds that its transaction runs on another server session than the lock (as a pooler in transaction mode can do), it refuses with `session_moved` before it writes anything. Exit codes will be 0 when done (or when the store was already enabled), 2 when a check refused and nothing was written, 4 when a Postgres commit was not confirmed (run it again: it reads the marker), and 1 on any other error.
 
+### `tenant import`
+
+Not available yet. In this release the command reads nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`.
+
+```sh
+attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
+    --config /etc/attenuo/attenuo.toml --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
+attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
+    --config /etc/attenuo/attenuo.toml --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo
+```
+
+| Flag | Meaning |
+|---|---|
+| `--from <PATH>` | Required. The stopped single-tenant server's SQLite file, at this build's schema. |
+| `--as <TENANT>` | Required. The new tenant's name. `default` and `platform` are refused. |
+| `--jwks <PATH>` | Required. The public keys that signed the source's checkpoints and anchors (its `/.well-known/jwks.json`, with retired keys). A private key is refused. |
+| `--config <PATH>` | Required. The target servers' config file. |
+| `--db <PATH>` | The target's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
+| `--url <URL>` | The target's Postgres database URL, without a password, as for `store migrate`, with `--schema`, `--password-file` or `--password-env`, `--ca-file`, `--client-cert` and `--client-key` as there. |
+| `--operator <NAME>` | Who imports: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. Recorded in the import's marker and records. |
+| `--dry-run` | Make every check and the copy, then roll it back. |
+| `--batch-rows <N>` | Taken for later use, and not used yet: rows are written one at a time. |
+| `--max-rows <N>` | The most rows any copied table of the source may hold. Default 50,000,000. |
+
+When it is available, it will run with every server of the target stopped, on a target with tenancy on. It moves a single-tenant deployment's history, not its live state:
+
+- **The source is treated as hostile.** It is opened read-only and its triggers and views never run. Before anything is written it checks: types, sizes (16 MiB at most for a value), names matched by their bytes, duplicate record ids, unsigned rows, records from the future, export cursors past the source's head, and a chain that does not verify under the keys of `--jwks`. Rows at or below a prune boundary are skipped, not copied. A duplicate key in a copied table, or a value only a Postgres constraint refuses, is caught by the target's insert, which rolls everything back (exit 3). A source with a live lease (at now), a pending approval, a tenant of its own, or a single-writer marker is refused. A refusal's detail has the source's text escaped and cut.
+- **What it copies.** The audit log above the newest prune anchor, its checkpoints and anchors, the history of its leases, approvals and budget counters, its export cursors and its open notices, all under the new tenant's name. Per-user windows, span indexes, replay markers and MCP sessions are not copied.
+- **What it never does.** It never writes to a tenant that already exists (a name with any row, a retired name, or another import's marker), never reuses a key the target holds for anything else, and never writes a row of another tenant. An id of a copied table that the target already holds, or a row naming a lease the target holds, is refused (`uuid_collision`).
+- **One transaction.** The copy is read back, compared table by table and verified under the source's keys before it commits. The source's public keys are kept with the import in the store, and verify the imported records only: they never verify a token and never sign.
+- **The tenant is held** until a server starts with a signing key of the tenant's own (not a source key, which is refused as `tenant_key_imported`) and writes the `tenant.import` records, one in the tenant's chain and one in the platform chain. In this release only a SQLite start, with the tenant already in its tenants directory, writes them; a Postgres takeover and a reload do not, and a reload does not hold the tenant. This must change before the command is available ([tenancy design](../design/tenancy-enable-and-import.md) section 4.2, Known limits). Tokens of the source do not verify at the tenant: agents must get new tokens from `/t/<TENANT>/token`.
+
+Exit codes will be 0 when done (or when the same source was already imported), 2 when a check refused and nothing was written, 3 when it failed after it began writing (rolled back), 4 when a Postgres commit was not confirmed (run it again: it reads the import's marker), and 1 on any other error.
+
 ### `policy reload`
 
 Ask the server to re-read its policy file. Needs the admin token.

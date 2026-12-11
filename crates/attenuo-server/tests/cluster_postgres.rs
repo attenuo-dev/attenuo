@@ -5749,6 +5749,79 @@ async fn a_lease_connection_opened_again_runs_the_full_check() {
     );
 }
 
+/// Plan PR 8, the same rule when the call that meets the broken connection is not the tick's
+/// gate: a backend that ended may be seen only after the gate looked (the client reads the
+/// server's `FATAL` at its next poll), and the call that then opens a new connection must
+/// still have the full check run before the new connection is used. Here a call made after
+/// the backend is surely gone (`backend_pid`) opens the new connection, as a renewal does
+/// when the gate missed the end: the next tick runs the check and finds the database behind
+/// the sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_connection_opened_again_after_the_gate_looked_runs_the_full_check() {
+    let Some(mut db) =
+        Db::new("a_lease_connection_opened_again_after_the_gate_looked_runs_the_full_check").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let checks = |node: &Node| metric(node, "cluster_rollback_checks_total");
+    let before = checks(&a);
+    let la = a.state.clone().unwrap();
+    let pid = tokio::task::spawn_blocking(move || {
+        la.leadership.pause_ticks(true);
+        la.leadership
+            .with_lease_for_tests(|l| l.backend_pid())
+            .unwrap()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let head = head_of(&a).await;
+    hook.plant(&shipped_ahead(&db, head + 10));
+    db.admin
+        .execute_batch(&format!("SELECT pg_terminate_backend({pid})"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut alive = 0;
+        db.admin
+            .with_raw_tx(|tx| {
+                alive = tx.value_i64(&format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        if alive == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the backend did not end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let la = a.state.clone().unwrap();
+    let new_pid = tokio::task::spawn_blocking(move || {
+        la.leadership
+            .with_lease_for_tests(|l| l.backend_pid())
+            .unwrap()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_ne!(new_pid, pid, "the connection was not opened again");
+    // One tick: it must not renew on the new connection before the check.
+    let _ = a.try_tick().await;
+    assert!(
+        a.state().leadership.rollback_detected().is_some(),
+        "the new connection was used with no check"
+    );
+    assert!(checks(&a) > before);
+    assert_eq!(a.serving(), None);
+}
+
 /// Plan PR 9: a node does not start on a schema an `attenuo store import` began to fill and
 /// did not finish (its marker `pending`), and never takes the lease there; once the marker
 /// says `done`, a node starts and leads.

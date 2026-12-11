@@ -118,7 +118,19 @@ pub(crate) fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
         default_anchor,
         default_at_head,
         default_pruned_after_head,
+        import_markers: import_markers_of(conn)?,
     })
+}
+
+/// The import markers (`tenant_import:<tenant>`), key and value, in key order, each compared
+/// byte for byte.
+pub(crate) fn import_markers_of(conn: &Connection) -> Result<Vec<(String, String)>, AuditError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value FROM audit_meta WHERE substr(key, 1, 14) = 'tenant_import:' \
+         ORDER BY key COLLATE BINARY",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The entry `sql` (with `{}` for the columns) finds for the record id `id`: the first whose

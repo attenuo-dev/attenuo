@@ -34,6 +34,7 @@ pub(crate) mod admin_routes;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
+pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
 pub(crate) mod log_limit;
