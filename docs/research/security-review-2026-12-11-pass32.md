@@ -158,9 +158,9 @@ Each rule was broken by hand, one at a time, and the named tests were run on Pos
 | The platform key installed before the compare (SR-374) | `a_takeover_refused_for_its_digests_writes_nothing_of_the_platform_chain`, `a_standby_with_another_platform_key_refuses_the_takeover`, `a_takeover_over_a_record_that_does_not_verify_puts_no_platform_key_on_the_chain` |
 | The compare made with the key installed, not the key read | `a_standby_with_another_platform_key_refuses_the_takeover` |
 | The record in force checked as on a store not enabled | `a_standby_started_before_the_enable_finished_takes_over` |
-| A takeover's held records refused the platform chain on a pending store | `a_takeover_finishes_turning_tenancy_on_before_its_promotion` and others |
+| A takeover's held records refused the platform chain on a pending store | `a_takeover_finishes_turning_tenancy_on_before_its_promotion`, `a_takeover_refused_for_its_digests_writes_nothing_of_the_platform_chain` |
 | The platform chain given outside a takeover's hold | `a_pending_platform_record_is_refused_not_written_to_the_default_chain` |
-| A record in force that does not verify compares equal (SR-373) | `a_takeover_over_a_record_that_does_not_verify_puts_no_platform_key_on_the_chain` |
+| A record in force that does not verify compares equal (SR-373) | `a_takeover_over_a_record_that_does_not_verify_puts_no_platform_key_on_the_chain` (every set counted as differing) |
 | No write again from the report (SR-375) | `a_leader_records_the_digests_in_force_again_after_a_failed_record` |
 | A failed write not marked | `a_leader_records_the_digests_in_force_again_after_a_failed_record` |
 | The gauge always 0 | `a_leader_records_the_digests_in_force_again_after_a_failed_record` |

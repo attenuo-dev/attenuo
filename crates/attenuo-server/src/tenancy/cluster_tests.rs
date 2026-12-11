@@ -3852,7 +3852,10 @@ async fn a_takeover_over_a_record_that_does_not_verify_puts_no_platform_key_on_t
         installed,
         "a refused takeover put the key it read on the platform chain"
     );
-    assert_eq!(counter(&b, "mismatches", "platform_keys"), 1);
+    // Every set counts as differing, the ones b holds as the leader did among them.
+    for set in ["platform_keys", "keys", "policies", "guard"] {
+        assert_eq!(counter(&b, "mismatches", set), 1, "{set}");
+    }
     let refused = b.state().leadership.refused_override().expect("a value");
     assert_eq!((refused.epoch, refused.seq), (row.epoch, row.seq + 1));
     b.state()
