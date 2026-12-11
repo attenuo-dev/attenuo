@@ -217,12 +217,41 @@ impl TenantImportError {
         }
     }
 
+    /// A refusal. The source is hostile and its text reaches `detail` (a key id, an id, a
+    /// decode error): every control character is escaped and the text is cut at
+    /// [`DETAIL_MAX`] characters, so a detail is one line of bounded length wherever it is
+    /// shown.
     pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
         Self::Refused {
             code,
-            detail: detail.into(),
+            detail: bounded(&detail.into()),
         }
     }
+}
+
+/// The longest refusal detail, in characters.
+pub(crate) const DETAIL_MAX: usize = 2048;
+
+/// `text` with each control character escaped, cut at [`DETAIL_MAX`] characters.
+fn bounded(text: &str) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == DETAIL_MAX {
+            out.push_str(" [cut]");
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A value of the source as a detail shows it: quoted and escaped, at most 64 characters.
+fn shown(value: &str) -> String {
+    format!("{:?}", value.chars().take(64).collect::<String>())
 }
 
 impl std::fmt::Display for TenantImportError {
@@ -254,7 +283,7 @@ impl From<ImportError> for TenantImportError {
             {
                 Self::refused(codes::SOURCE_HAS_TENANTS, detail)
             }
-            ImportError::Refused { code, detail } => Self::Refused { code, detail },
+            ImportError::Refused { code, detail } => Self::refused(code, detail),
             ImportError::Failed(e) => Self::Error(e),
             other => Self::Error(AuditError::Storage(other.to_string())),
         }
@@ -435,8 +464,8 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
     let source = Source::open(&ask.source, ask.reader)?;
     refuse_tenants(&source)?;
     refuse_too_large(&source, ask.max_rows)?;
-    let (import, head_at) = read_chain(&source, ask.at)?;
-    refuse_live(&source, ask.at.max(head_at))?;
+    let import = read_chain(&source, ask.at)?;
+    refuse_live(&source, ask.at)?;
     // The keys that signed what is retained; each must be given.
     let signed: BTreeSet<String> = source
         .checkpoints
@@ -444,10 +473,11 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
         .map(|c| c.kid.clone())
         .chain(source.anchors.iter().map(|a| a.anchor.kid.clone()))
         .collect();
-    let missing: Vec<&str> = signed
+    let missing: Vec<String> = signed
         .iter()
         .filter(|k| !given.contains(k))
-        .map(String::as_str)
+        .take(10)
+        .map(|k| shown(k))
         .collect();
     if !missing.is_empty() {
         return Err(TenantImportError::refused(
@@ -471,7 +501,8 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
     }
     let (_, chain) = crate::chains::check_import(&tenant, &import, &keys)
         .map_err(|e| TenantImportError::refused(codes::SOURCE_UNVERIFIED, e.to_string()))?;
-    let (digests, unique) = digest_copied(&source)?;
+    let head_seq = source.head()?.map_or(source.floor, |(s, _)| s);
+    let (digests, unique) = digest_copied(&source, head_seq)?;
     let head = import
         .entries
         .last()
@@ -624,12 +655,8 @@ fn rfc3339(at: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
 }
 
-/// The retained chain of the source, each record checked (`bad_record`, `future_record`), and
-/// the time of its newest record.
-fn read_chain(
-    source: &Source,
-    now: OffsetDateTime,
-) -> Result<(ChainImport, OffsetDateTime), TenantImportError> {
+/// The retained chain of the source, each record checked (`bad_record`, `future_record`).
+fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, TenantImportError> {
     let late = now + FUTURE_SLACK;
     let future = |what: String| {
         Err(TenantImportError::refused(
@@ -646,7 +673,6 @@ fn read_chain(
     })?;
     let mut entries = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut newest = OffsetDateTime::UNIX_EPOCH;
     for e in source.entries_in(None, source.floor) {
         let e = match e {
             Ok(e) => e,
@@ -674,7 +700,6 @@ fn read_chain(
         if e.record.at > late {
             return future(format!("the record at seq {}", e.seq));
         }
-        newest = newest.max(e.record.at);
         entries.push(e);
     }
     for cp in &source.checkpoints {
@@ -703,12 +728,14 @@ fn read_chain(
         checkpoints: source.checkpoints.clone(),
         anchors: source.anchors.clone(),
     };
-    Ok((import, newest))
+    Ok(import)
 }
 
-/// Refuse a live lease at `cutoff` (`live_leases`), and a pending approval
-/// (`pending_approvals`). A source whose clock was set back cannot hide a live lease: the
-/// cutoff is the later of its newest record's time and now.
+/// Refuse a lease live at `now` (`live_leases`), and a pending approval
+/// (`pending_approvals`). The cutoff is the target's now, never a time the source gives: a
+/// source whose clock was set back cannot hide a live lease, and one whose records are timed
+/// ahead cannot make a live lease look ended. A lease's end and revocation must be RFC 3339
+/// times (`bad_record`).
 fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImportError> {
     let leases = spec("leases");
     let at = |name: &str| leases.columns.iter().position(|(c, _)| *c == name);
@@ -716,7 +743,14 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
     let mut live = 0u64;
     let mut unreadable = None;
     source.rows(leases, |v| {
-        let revoked = revoked.is_some_and(|i| !matches!(v[i], Value::Null));
+        let revoked = match revoked.map(|i| &v[i]) {
+            None | Some(Value::Null) => false,
+            Some(Value::Text(t)) if rfc3339(t).is_some() => true,
+            Some(_) => {
+                unreadable = Some("a revocation");
+                return Ok(());
+            }
+        };
         let expires = expires.and_then(|i| match &v[i] {
             Value::Text(t) => Some(t.clone()),
             _ => None,
@@ -727,14 +761,14 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
                     live += 1;
                 }
             }
-            _ => unreadable = Some(()),
+            _ => unreadable = Some("an end"),
         }
         Ok(())
     })?;
-    if unreadable.is_some() {
+    if let Some(what) = unreadable {
         return Err(TenantImportError::refused(
             codes::BAD_RECORD,
-            "a lease of the source has an end that is not an RFC 3339 time",
+            format!("a lease of the source has {what} that is not an RFC 3339 time"),
         ));
     }
     if live > 0 {
@@ -786,31 +820,95 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
     Ok(())
 }
 
-/// The digest of each copied table of the source, and the values of its unique column.
+/// The columns of the copied tables that name a lease, by table. Each value is checked
+/// against every lease of the target (any tenant's): a row that names another tenant's lease
+/// would share that lease's counters, so it is refused as a collision (`uuid_collision`).
+const LEASE_REFS: &[(&str, &str)] = &[
+    ("leases", "parent"),
+    ("lease_bindings", "id"),
+    ("lease_subjects", "id"),
+    ("lease_resources", "id"),
+    ("lease_cnf", "id"),
+    ("hop_limits", "lease"),
+    ("approvals", "lease"),
+    ("budget_counters", "lease"),
+    ("budget_charges", "lease"),
+];
+
+/// Refuse an export cursor past the head of the source's chain, in any of its positions
+/// (`bad_value`): copied as the tenant's, it would skip the tenant's own records, and a prune
+/// would delete them unexported. The Postgres store refuses it only at the insert.
+fn cursor_check(values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+    let columns = spec("audit_export_cursors").columns;
+    let name = match values.first() {
+        Some(Value::Text(t)) => shown(t),
+        _ => String::new(),
+    };
+    for column in ["delivered_seq", "last_sent_seq", "inflight_through"] {
+        let Some(i) = columns.iter().position(|(c, _)| *c == column) else {
+            continue;
+        };
+        if let Value::Int(seq) = values[i] {
+            if u64::try_from(seq).map_or(true, |s| s > head_seq) {
+                return Err(ImportError::Refused {
+                    code: "bad_value",
+                    detail: format!(
+                        "audit_export_cursors {name}: {column} {seq} is past the head of the \
+                         source's chain (seq {head_seq}); this store cannot be imported as it is"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The digest of each copied table of the source, and the values of its unique column; the
+/// list of the leases table also holds every lease id another column names ([`LEASE_REFS`]).
 #[allow(clippy::type_complexity)]
 fn digest_copied(
     source: &Source,
+    head_seq: u64,
 ) -> Result<(Vec<TableDigest>, Vec<Vec<String>>), TenantImportError> {
     let mut digests = Vec::new();
     let mut unique = Vec::new();
+    let mut lease_refs = Vec::new();
     for c in copied() {
         let mut d = Digester::new(c.target);
         let mut ids = Vec::new();
-        let at = c
-            .unique
-            .and_then(|u| c.spec.columns.iter().position(|(n, _)| *n == u));
+        let position = |u: &str| c.spec.columns.iter().position(|(n, _)| *n == u);
+        let at = c.unique.and_then(position);
+        let refs: Vec<usize> = LEASE_REFS
+            .iter()
+            .filter(|(t, _)| *t == c.spec.name)
+            .filter_map(|(_, col)| position(col))
+            .collect();
+        let cursors = c.spec.name == "audit_export_cursors";
         source.rows_where(c.spec, c.filter, &[], |values| {
-            crate::postgres::import::row_check(c.spec, &values, u64::MAX)?;
+            crate::postgres::import::row_check(c.spec, &values, head_seq)?;
+            if cursors {
+                cursor_check(&values, head_seq)?;
+            }
             if let Some(Value::Text(t)) = at.map(|i| &values[i]) {
                 ids.push(t.clone());
+            }
+            for i in &refs {
+                if let Value::Text(t) = &values[*i] {
+                    lease_refs.push(t.clone());
+                }
             }
             d.row(&c.project(values));
             Ok(())
         })?;
         digests.push(d.finish());
+        unique.push(ids);
+    }
+    if let Some(i) = copied().iter().position(|c| c.target == "leases") {
+        unique[i].append(&mut lease_refs);
+    }
+    for ids in &mut unique {
         ids.sort_unstable();
         ids.dedup();
-        unique.push(ids);
     }
     Ok((digests, unique))
 }
@@ -908,7 +1006,10 @@ impl Prepared {
         {
             return Err(TenantImportError::refused(
                 codes::KEY_SHARED,
-                format!("the source's key {kid} is held by {what}: a key never serves two chains"),
+                format!(
+                    "the source's key {} is held by {what}: a key never serves two chains",
+                    shown(kid)
+                ),
             ));
         }
         Ok(())
@@ -924,20 +1025,20 @@ impl Prepared {
                 continue;
             }
             let c = &copied()[*i];
-            let shown: Vec<&str> = values.iter().take(10).map(String::as_str).collect();
+            let values: Vec<String> = values.iter().take(10).map(|v| shown(v)).collect();
             let code = if c.target == "notice_outbox" {
                 codes::EVENT_ID_COLLISION
             } else {
                 codes::UUID_COLLISION
             };
+            let what = if c.target == "leases" {
+                "lease ids the source names (as a lease, or in a row that names a lease)".to_owned()
+            } else {
+                format!("{} of table {}", c.unique.unwrap_or("ids"), c.target)
+            };
             return Err(TenantImportError::refused(
                 code,
-                format!(
-                    "{} of table {} already exist in the target: {}",
-                    c.unique.unwrap_or("ids"),
-                    c.target,
-                    shown.join(", ")
-                ),
+                format!("{what} already exist in the target: {}", values.join(", ")),
             ));
         }
         Ok(())

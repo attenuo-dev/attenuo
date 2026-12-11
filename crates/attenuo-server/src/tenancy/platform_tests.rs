@@ -965,7 +965,7 @@ fn gamma_with_key(f: &Fixture, key: &str) {
 /// at every start; the source's key is not among the tenant's keys. A second start writes
 /// nothing more.
 #[test]
-fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
+fn a_start_writes_an_imported_tenants_import_records_and_serves_it() {
     let (f, _) = Fixture::new().pending();
     drop(f.start().unwrap());
     let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());

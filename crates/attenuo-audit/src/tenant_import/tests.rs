@@ -286,3 +286,27 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
     assert_eq!(marker_in(&markers, &acme), Some("b"));
     assert_eq!(marker_in(&markers, &TenantId::parse("beta").unwrap()), None);
 }
+
+/// A refusal's detail carries the source's text escaped and cut: no control character (a
+/// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
+/// its bound, whatever the source holds.
+#[test]
+fn a_refusal_detail_is_escaped_and_bounded() {
+    let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
+    let e = command::TenantImportError::refused(command::codes::KEYS_MISSING, hostile.clone());
+    let shown = e.to_string();
+    assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    assert!(shown.contains("kid\\n\\u{1b}[31mred\\r"), "{shown:?}");
+    assert!(
+        shown.chars().count() < command::DETAIL_MAX + 64,
+        "{}",
+        shown.len()
+    );
+    assert!(shown.ends_with("[cut]"));
+    // A refusal of the source's reader is bounded the same way.
+    let e = command::TenantImportError::from(crate::postgres::import::ImportError::Refused {
+        code: "bad_value",
+        detail: hostile,
+    });
+    assert!(!e.to_string().chars().any(char::is_control));
+}

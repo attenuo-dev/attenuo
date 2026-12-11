@@ -545,3 +545,21 @@ fn the_tenant_read_statements_read_the_entry_columns() {
     }
     assert!(super::tenant_chain::READ_STATEMENTS[2].contains(super::schema::RECORD_ID_EXPR));
 }
+
+/// The heads the single-writer latch remembers hold the platform chain's head with the
+/// tenants': left out, the first platform record after a start reads as one another process
+/// wrote, and latches the store.
+#[test]
+fn the_heads_the_latch_remembers_hold_the_platform_chain() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let a = log.chain_append(&t("chain-a"), record(1), PLAIN).unwrap();
+    let platform = TenantId::platform();
+    let p = log.chain_append(&platform, record(2), PLAIN).unwrap();
+    let p = log.chain_append(&platform, record(3), PLAIN).unwrap_or(p);
+    let heads = log
+        .with_connection(|c| super::tenant_chain::tenant_heads(c))
+        .unwrap();
+    assert_eq!(heads.get(&platform), Some(&(p.seq, p.entry_hash.clone())));
+    assert_eq!(heads.get(&t("chain-a")), Some(&(a.seq, a.entry_hash)));
+    assert_eq!(heads.len(), 2, "{heads:?}");
+}

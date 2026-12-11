@@ -491,6 +491,16 @@ impl Source {
         // No function a view or a trigger of the file names runs with side effects here.
         conn.pragma_update(None, "trusted_schema", "OFF")
             .map_err(sql)?;
+        // Read back: a build of SQLite that ignored the pragma would leave the file's views
+        // and triggers free to call functions with side effects.
+        let trusted: i64 = conn
+            .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
+            .map_err(sql)?;
+        if trusted != 0 {
+            return Err(ImportError::Failed(AuditError::Storage(
+                "SQLite did not turn trusted_schema off for the source".into(),
+            )));
+        }
         let data_version: i64 = conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(sql)?;

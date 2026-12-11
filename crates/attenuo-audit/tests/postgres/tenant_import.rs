@@ -815,6 +815,26 @@ fn a_uuid_collision_is_refused_and_nothing_is_written() {
             codes::EVENT_ID_COLLISION,
             "evt-3",
         ),
+        // A row that names a lease of the target (another tenant's) is refused too, though its
+        // own key is new: it would share that lease's counters.
+        (
+            "parent",
+            "UPDATE leases SET parent = 'r0' WHERE id = 's1'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "approval-lease",
+            "UPDATE approvals SET lease = 'r0'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "charge-lease",
+            "UPDATE budget_charges SET lease = 'r0' WHERE decision_id = 's-d-1'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
     ];
     let sides = sides(
         "a_uuid_collision_is_refused_and_nothing_is_written",
@@ -862,11 +882,12 @@ fn a_source_with_a_live_lease_is_refused() {
     }
 }
 
-/// A lease counts as live at the later of now and the source's newest record time (the
-/// design's cutoff). A source whose clock was set back, its newest record long before now,
-/// still shows a lease that is live now: it is refused. A lease that ended between the
-/// source's newest record and now is history, and so is one that ended between now and a
-/// newest record a little ahead of now (within the five minutes a record may be ahead).
+/// A lease counts as live at now, the target's time, whatever times the source gives. A source
+/// whose clock was set back, its newest record long before now, still shows a lease that is
+/// live now: it is refused. A lease that ended before now is history. A lease that ends two
+/// minutes after now is live even when the source's newest record is timed four minutes ahead
+/// (within the five minutes a record may be ahead): the source's times never move the cutoff.
+/// A revocation that is not an RFC 3339 time is refused, not read as a revocation.
 #[test]
 fn a_source_with_a_clock_set_back_still_shows_its_live_lease() {
     let dir = tempfile::tempdir().unwrap();
@@ -916,8 +937,8 @@ fn a_source_with_a_clock_set_back_still_shows_its_live_lease() {
         sides[0].target(),
         &ask("gamma", &ended, &[&src_key]),
     ));
-    // A newest record four minutes ahead of now, and a lease that ended two minutes after
-    // now: ended by the source's newest record, so history.
+    // A newest record four minutes ahead of now, and a lease that ends two minutes after
+    // now: live.
     let ahead = crate::import_chains::changed(
         &source,
         "ahead.db",
@@ -931,10 +952,29 @@ fn a_source_with_a_clock_set_back_still_shows_its_live_lease() {
     let other = dir.path().join("other-target");
     std::fs::create_dir_all(&other).unwrap();
     let other = Side::Sqlite(enabled_store(&other, &k));
-    imported(tenant_import(
-        other.target(),
-        &ask("gamma", &ahead, &[&src_key]),
-    ));
+    let before = other.state();
+    let why = refused_clean(
+        &other,
+        &before,
+        &ahead,
+        tenant_import(other.target(), &ask("gamma", &ahead, &[&src_key])),
+        codes::LIVE_LEASES,
+    );
+    assert!(why.contains("1 live lease"), "{why}");
+    // A live lease whose revocation is not a time is not revoked: refused as a bad record.
+    let revoked = crate::import_chains::changed(
+        &source,
+        "revoked.db",
+        "UPDATE leases SET revoked_at = 'soon', revoke_reason = 'test' WHERE id = 'set-back'",
+    );
+    let why = refused_clean(
+        &other,
+        &before,
+        &revoked,
+        tenant_import(other.target(), &ask("gamma", &revoked, &[&src_key])),
+        codes::BAD_RECORD,
+    );
+    assert!(why.contains("revocation"), "{why}");
 }
 
 fn rfc3339(t: OffsetDateTime) -> String {
@@ -1717,4 +1757,132 @@ fn a_tenants_reads_never_yield_another_chains_row() {
             }
         }
     }
+}
+
+/// An export cursor of the source past the head of its chain, in any of its three positions, is
+/// refused before anything is written (exit 2): copied as the tenant's, it would skip the
+/// tenant's first own records, and a prune would delete them unexported.
+#[test]
+fn an_export_cursor_past_the_sources_head_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let base = single(dir.path(), "single.db", &src_key);
+    let sides = sides(
+        "an_export_cursor_past_the_sources_head_is_refused",
+        dir.path(),
+        &k,
+    );
+    for column in ["delivered_seq", "last_sent_seq", "inflight_through"] {
+        let source = crate::import_chains::changed(
+            &base,
+            &format!("{column}.db"),
+            &format!("UPDATE audit_export_cursors SET {column} = 999 WHERE name = 'siem'"),
+        );
+        for side in &sides {
+            let before = side.state();
+            let why = refused_clean(
+                side,
+                &before,
+                &source,
+                tenant_import(side.target(), &ask("gamma", &source, &[&src_key])),
+                "bad_value",
+            );
+            assert!(
+                why.contains(column) && why.contains("past the head"),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// A copied row that a trigger of the target changes as it is written is caught by the read
+/// back: the digests differ, the import fails (exit 3), and nothing is kept.
+#[test]
+fn a_target_trigger_that_changes_a_copied_row_fails_the_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let sq = dir.path().join("rogue-target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let side = Side::Sqlite(enabled_store(&sq, &k));
+    side.exec(
+        "CREATE TRIGGER rogue AFTER INSERT ON notice_outbox WHEN NEW.tenant = 'gamma' \
+         BEGIN UPDATE notice_outbox SET attempts = attempts + 1 WHERE id = NEW.id; END;",
+    );
+    let before = side.state();
+    match tenant_import(side.target(), &ask("gamma", &source, &[&src_key])) {
+        Err(e @ TenantImportError::Failed(_)) => {
+            assert_eq!(e.exit_code(), 3);
+            assert!(e.to_string().contains("notice_outbox"), "{e}");
+        }
+        other => panic!("expected the read back to fail, got {other:?}"),
+    }
+    assert_eq!(side.state(), before, "nothing is kept");
+}
+
+/// A tenant whose `tenant.import` record was pruned with the rows after it reads as done: the
+/// record was written before them. Read as not written, the tenant would be held for good.
+#[test]
+fn an_import_record_pruned_with_later_rows_reads_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    // No export cursor: one that has delivered nothing would hold the prune back.
+    let source = crate::import_chains::changed(
+        &single(dir.path(), "single.db", &src_key),
+        "no-cursor.db",
+        "DELETE FROM audit_export_cursors",
+    );
+    let sq = dir.path().join("pruned-target");
+    std::fs::create_dir_all(&sq).unwrap();
+    let side = Side::Sqlite(enabled_store(&sq, &k));
+    let marker = imported(tenant_import(
+        side.target(),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    let store = side.open(&k);
+    let g = tenant("gamma");
+    let own = issuer();
+    let trust =
+        CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&marker.source_keys().unwrap());
+    store.chain_apply_trust(&g, trust).unwrap();
+    store
+        .chain_set_signer(&g, Some(own.detached_signer()))
+        .unwrap();
+    store
+        .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+        .unwrap();
+    complete_import(
+        &*store,
+        &g,
+        crate::common::t0() + Duration::days(1),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    // Records 15 to 18, signed at 16 and at 18.
+    for i in 0..4 {
+        store.chain_append(&g, record(2000 + i), PLAIN).unwrap();
+        if i % 2 == 1 {
+            store.chain_checkpoint_signed(&g, now()).unwrap();
+        }
+    }
+    let retention = store.chain_retention(&g).unwrap();
+    let limits = PruneLimits {
+        min_age: Duration::days(90),
+        sink: None,
+        now: now(),
+    };
+    retention
+        .prune_through_expecting(16, None, &Default::default(), &limits, &prune_record)
+        .unwrap();
+    while !retention.prune_step(100).unwrap().done {}
+    drop(retention);
+    let first = store.chain_range(&g, 14, 1).unwrap();
+    assert!(first.first().is_some_and(|e| e.seq > 14), "{first:?}");
+    assert_eq!(
+        import_progress(&*store, &g).unwrap(),
+        ImportProgress::Done(Box::new(marker))
+    );
 }
