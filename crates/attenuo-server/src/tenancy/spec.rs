@@ -383,7 +383,23 @@ pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
 ///
 /// As [`files_digest`].
 pub fn file_digests(parent: &Path, id: &TenantId) -> Result<Vec<(String, String)>, String> {
-    let inner = || -> Result<Vec<(String, String)>, String> {
+    files_read(parent, id).map(|(files, _)| files)
+}
+
+/// [`files_digest`], and whether `tenant.toml` enables the tenant (`enabled`, as it reads
+/// now): what the cluster report needs to tell a tenant that would have keys from one that
+/// would not.
+///
+/// # Errors
+///
+/// As [`files_digest`].
+pub fn files_digest_enabled(parent: &Path, id: &TenantId) -> Result<(String, bool), String> {
+    files_read(parent, id).map(|(files, enabled)| (digest(&files), enabled))
+}
+
+/// [`file_digests`], and `enabled` of `tenant.toml`.
+fn files_read(parent: &Path, id: &TenantId) -> Result<(Vec<(String, String)>, bool), String> {
+    let inner = || -> Result<(Vec<(String, String)>, bool), String> {
         let mut dir = TenantDir::open(parent, id.clone())?;
         let (file_path, bytes, text) = read_tenant_file(&dir)?;
         let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
@@ -393,7 +409,7 @@ pub fn file_digests(parent: &Path, id: &TenantId) -> Result<Vec<(String, String)
             )
         })?;
         let written = check_paths(&mut dir, &mut file)?;
-        digest_files(&dir, &file_path, &bytes, &written)
+        digest_files(&dir, &file_path, &bytes, &written).map(|files| (files, file.enabled))
     };
     inner().map_err(|e| format!("tenant `{id}`: {e}"))
 }

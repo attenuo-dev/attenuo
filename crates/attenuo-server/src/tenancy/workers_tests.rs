@@ -929,10 +929,28 @@ async fn each_tenants_export_sends_its_own_chain_only() {
         assert!(ids.len() >= roots, "{name}: {ids:?}");
         chains.insert(name, ids);
     }
+    // A sink delivers at least once: a batch sent again after a lost answer repeats records.
+    // So each hook must hold every record of its own chain, and nothing else.
     for (name, hook) in [("alpha", &a), ("beta", &b), ("default", &p)] {
-        let want = chains[name].len();
-        until(name, || hook.record_ids().len() >= want).await;
-        assert_eq!(hook.record_ids(), chains[name], "{name}");
+        let want: std::collections::BTreeSet<String> = chains[name].iter().cloned().collect();
+        until(name, || {
+            hook.record_ids()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .is_superset(&want)
+        })
+        .await;
+        // Each record in the order of its first delivery: the chain's own, in its order.
+        let mut first = Vec::new();
+        for id in hook.record_ids() {
+            if !first.contains(&id) {
+                first.push(id);
+            }
+        }
+        assert_eq!(
+            first, chains[name],
+            "{name}: only its own chain's records, each of them"
+        );
     }
     let mut seen: Vec<String> = chains.values().flatten().cloned().collect();
     seen.sort();
@@ -951,14 +969,14 @@ async fn each_tenants_export_sends_its_own_chain_only() {
             .is_some_and(|c| c.delivered_seq == head)
     })
     .await;
-    assert!(
+    // The sink counts a batch just after it moves the cursor: wait for the count too.
+    until("alpha's delivered count", || {
         sample(
             &state,
-            "attenuo_audit_export_records_delivered_total{sink=\"siem\",tenant=\"alpha\"}"
-        ) >= chains["alpha"].len() as u64,
-        "{}",
-        state.metrics.render()
-    );
+            "attenuo_audit_export_records_delivered_total{sink=\"siem\",tenant=\"alpha\"}",
+        ) >= chains["alpha"].len() as u64
+    })
+    .await;
     // A tenant's sink thread runs as export work, the platform's as no background work.
     for (name, want) in [
         ("alpha", Some(attenuo_audit::BackgroundJob::Export)),
