@@ -649,13 +649,18 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
                 match p.held {
                     Held::Strict { .. } => {
                         let tool = p.record.tool.clone();
-                        // The default tenant's record (the takeover reloads its sets).
-                        let audit = &s.tenants().default_tenant().stores.audit;
-                        let r = s.metrics.time_audit_append(|| {
-                            attenuo_audit::AuditSink::append(audit.as_ref(), p.record)
+                        // A platform record to the platform's chain, the default tenant's
+                        // (the takeover reloads its sets) to its own.
+                        let r = held_chain(s, &tool).and_then(|audit| {
+                            crate::routes::refuse_platform_tool_elsewhere(s, &audit, &tool)?;
+                            s.metrics
+                                .time_audit_append(|| {
+                                    attenuo_audit::AuditSink::append(audit.as_ref(), p.record)
+                                })
+                                .map_err(ApiError::from)
                         });
                         if let Err(e) = r {
-                            tracing::error!(tool, error = %e, "a takeover's record could not be written");
+                            tracing::error!(tool, error = ?e.detail, "a takeover's record could not be written");
                             if strict {
                                 return Err(format!(
                                     "the record of {tool} could not be written: the node does \
@@ -669,22 +674,34 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
                         actor,
                         tool,
                         arguments,
-                    } => {
-                        let _ = crate::routes::append_taken(
-                            s,
-                            s.tenants().default_tenant(),
-                            &actor,
-                            tool,
-                            &arguments,
-                            p.record,
-                            slack,
-                        );
-                    }
+                    } => match held_chain(s, tool) {
+                        Ok(audit) => {
+                            let _ = crate::routes::append_taken(
+                                s, &audit, &actor, tool, &arguments, p.record, slack,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(tool, error = ?e.detail, "a takeover's record could not be written");
+                        }
+                    },
                 }
             }
             Ok(())
         })
         .await
+}
+
+/// The chain a held record of `tool` goes to: the platform's for one of
+/// [`crate::routes::PLATFORM_TOOLS`], the default tenant's otherwise.
+fn held_chain(
+    s: &AppState,
+    tool: &str,
+) -> Result<Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>, ApiError> {
+    if crate::routes::is_platform_tool(tool) {
+        crate::routes::platform_audit(s)
+    } else {
+        Ok(Arc::clone(&s.tenants().default_tenant().stores.audit))
+    }
 }
 
 /// The end of a takeover whose reload failed. On Postgres one refusal record
@@ -713,9 +730,8 @@ pub(crate) async fn reload_failed(state: &Arc<AppState>, (term, epoch): (u64, u6
         });
         let _ = state
             .blocking(move |s| {
-                crate::routes::audit_admin(
+                crate::routes::audit_platform(
                     s,
-                    s.tenants().default_tenant(),
                     &crate::takeover::who(),
                     attenuo_audit::PROMOTE_TOOL,
                     attenuo_core::Decision::Deny,
@@ -813,23 +829,46 @@ async fn promote_on_postgres(
         .map_err(|e| format!("the digests in force could not be read: {e}"))?
         .flatten();
     let node = state.leadership.node_id().unwrap_or_default().to_owned();
-    let keys = state
+    // The newest record of the digests in force must verify (D16 of the tenancy design): on
+    // a store enabled for tenancy under the platform key, or under the `[issuer]` keys for
+    // the one record the store's marker names, the last made before the enable; any other
+    // `[issuer]`-signed record is refused. On any other store under the `[issuer]` keys, as
+    // before. Decided per record, so a takeover that finished the enable and then failed
+    // leaves the next one comparing the digests for real.
+    let issuer = state
         .tenants()
         .default_tenant()
         .keys()
         .checkpoint_keys
         .clone();
-    // What differs from the digests in force: every set when their record does not verify
-    // under a key the file lists, or does not parse.
+    // What differs from the digests in force: every set when their record does not verify,
+    // or does not parse.
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
         match &found {
             None => (None, None, Vec::new()),
-            Some(row) => match (row.verify(&keys), Digests::parse(&row.digests)) {
+            Some(row) => match (
+                check_in_force(state, row, &issuer),
+                Digests::parse(&row.digests),
+            ) {
                 (Ok(()), Some(old)) => {
                     let d = memory.differing(&old);
                     (Some(row.epoch), Some(old), d)
                 }
-                (Err(why), _) => {
+                (Err(InForceCheck::Signer(why)), _) => {
+                    tracing::error!(
+                        in_force_epoch = row.epoch,
+                        in_force_seq = row.seq,
+                        kid = %row.kid,
+                        why = %why,
+                        code = CLUSTER_IN_FORCE_SIGNER,
+                        "the newest record of the digests in force does not verify under the \
+                         platform key (cluster_in_force_signer): on a store enabled for \
+                         tenancy only the platform key vouches for the cluster's sets, and the \
+                         `[issuer]` key only for the last record made before the enable"
+                    );
+                    (Some(row.epoch), None, memory.all_sets())
+                }
+                (Err(InForceCheck::Unverified(why)), _) => {
                     tracing::error!(
                         in_force_epoch = row.epoch,
                         in_force_seq = row.seq,
@@ -896,9 +935,8 @@ async fn promote_on_postgres(
         });
         let _ = state
             .blocking(move |s| {
-                crate::routes::audit_admin(
+                crate::routes::audit_platform(
                     s,
-                    s.tenants().default_tenant(),
                     &crate::takeover::who(),
                     attenuo_audit::PROMOTE_TOOL,
                     attenuo_core::Decision::Deny,
@@ -944,6 +982,7 @@ async fn promote_on_postgres(
     });
     let reloaded: Vec<String> = held.iter().map(|p| p.record.tool.clone()).collect();
     let json = memory.json();
+    let default_sets = default_sets_changed(&differs, &memory, old_digests.as_ref());
     state
         .blocking(move |s| {
             let store = s
@@ -964,36 +1003,47 @@ async fn promote_on_postgres(
                 args,
                 s.now(),
             );
-            let change = store
-                .begin_change()
-                .map_err(|e| format!("the promotion could not begin ({e}): the node does not serve"))?;
-            if let Err(e) =
-                change.record_in_force(epoch, &json, &s.tenants().default_tenant().keys().issuer.detached_signer())
-            {
-                let why = format!("the digests in force could not be recorded: {e}");
-                let _ = change.abandon(e);
-                return Err(why);
+            // The promotion goes to the platform's chain: the platform chain once the store is
+            // enabled for tenancy, the default chain with tenancy off.
+            let chain = promotion_chain(s)?;
+            // D17 of the tenancy design: a takeover that changes one of the default tenant's
+            // sets says so in the default chain, since its promotion record is no longer
+            // there. Written before the promotion (the two chains have no write in common),
+            // naming its id, so that a failure of either leaves the digests in force as they
+            // were and the next takeover sees the change again. When the promotion then
+            // fails and is surely not written, a `deny` of the same tool naming the same
+            // promotion follows in the default chain, best effort (none when its commit gave
+            // no answer: the promotion may be in force); a crash in between leaves the `allow` alone, naming
+            // a promotion the platform chain does not hold.
+            let promotion_id = promotion.id;
+            let mut told = None;
+            if let (Some(platform), Some(changed)) = (chain.as_ref(), default_sets.as_ref()) {
+                if platform.is_platform() {
+                    write_default_sets(
+                        s,
+                        changed,
+                        promotion_id,
+                        (term, epoch),
+                        attenuo_core::Decision::Allow,
+                        crate::routes::REASON_ADMIN_ACTION,
+                    )?;
+                    told = Some(changed);
+                }
             }
-            let chained = s.metrics.time_audit_append(|| {
-                change.chain(
-                    vec![promotion],
-                    attenuo_audit::ChainOptions {
-                        slack: no_drift,
-                        synced: false,
-                    },
-                )
-            });
-            let committed = match chained {
-                Ok(_) => change.commit(),
-                Err(e) => Err(change.abandon(e)),
-            };
-            committed.map_err(|f| {
-                tracing::error!(error = %f.error, "neither the promotion record nor the digests in force were written");
-                format!(
-                    "the promotion record could not be written ({}): the node does not serve",
-                    f.error
-                )
-            })
+            let promoted =
+                promote_unit(s, store, chain.as_ref(), promotion, epoch, &json, no_drift);
+            if let Some(changed) = owed_deny(&promoted, told) {
+                // Best effort: a failure is logged by the write.
+                let _ = write_default_sets(
+                    s,
+                    changed,
+                    promotion_id,
+                    (term, epoch),
+                    attenuo_core::Decision::Deny,
+                    DEFAULT_SETS_NOT_PROMOTED,
+                );
+            }
+            promoted.map_err(|f| f.why)
         })
         .await?;
     let counters = state.leadership.counters();
@@ -1016,6 +1066,100 @@ async fn promote_on_postgres(
     Ok(())
 }
 
+/// The promotion's change unit: the record of the digests in force at `epoch` and the
+/// promotion record, in one transaction of `chain`'s change unit (the default chain's for
+/// `None`). Neither is written when either fails.
+#[cfg(feature = "postgres")]
+fn promote_unit(
+    s: &AppState,
+    store: &attenuo_audit::ClusterStore,
+    chain: Option<&attenuo_core::TenantId>,
+    promotion: attenuo_core::DecisionRecord,
+    epoch: u64,
+    json: &str,
+    no_drift: bool,
+) -> Result<(), UnitFailed> {
+    crate::routes::refuse_platform_tool_in_unit(s, chain, &promotion.tool)
+        .map_err(|e| UnitFailed::not_written(format!("{}: the node does not serve", e.detail)))?;
+    let change = match chain {
+        Some(t) => store.begin_change_in(t),
+        None => store.begin_change(),
+    }
+    .map_err(|e| {
+        UnitFailed::not_written(format!(
+            "the promotion could not begin ({e}): the node does not serve"
+        ))
+    })?;
+    let signer = in_force_signer(s, None)
+        .map_err(|why| UnitFailed::not_written(format!("{why}: the node does not serve")))?;
+    if let Err(e) = change.record_in_force(epoch, json, &signer) {
+        let why = format!("the digests in force could not be recorded: {e}");
+        let _ = change.abandon(e);
+        return Err(UnitFailed::not_written(why));
+    }
+    let chained = s.metrics.time_audit_append(|| {
+        change.chain(
+            vec![promotion],
+            attenuo_audit::ChainOptions {
+                slack: no_drift,
+                synced: false,
+            },
+        )
+    });
+    let committed = match chained {
+        Ok(_) => change.commit(),
+        Err(e) => Err(change.abandon(e)),
+    };
+    committed.map_err(|f| {
+        let may_be_in_log = f.error.may_be_in_log();
+        if may_be_in_log {
+            tracing::error!(error = %f.error, "the promotion's commit gave no answer: the promotion record and the digests in force may both be written, or neither");
+        } else {
+            tracing::error!(error = %f.error, "neither the promotion record nor the digests in force were written");
+        }
+        UnitFailed {
+            why: format!(
+                "the promotion record could not be written ({}): the node does not serve",
+                f.error
+            ),
+            may_be_in_log,
+        }
+    })
+}
+
+/// A promotion's change unit that failed ([`promote_unit`]): why, as text, and whether it may
+/// have been written after all (its commit's outcome is unknown,
+/// [`attenuo_audit::AuditError::may_be_in_log`]).
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct UnitFailed {
+    why: String,
+    may_be_in_log: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl UnitFailed {
+    /// A failure before the commit: nothing of the unit is written.
+    fn not_written(why: String) -> Self {
+        Self {
+            why,
+            may_be_in_log: false,
+        }
+    }
+}
+
+/// The sets `cluster.takeover.default_sets` told of (`told`) when its `deny` is owed after
+/// the promotion (`promoted`): only when the promotion failed and is surely not written. A
+/// promotion whose commit gave no answer may be in force: no `deny` then, the same rule as the
+/// follow-ups of `platform.access`.
+#[cfg(feature = "postgres")]
+fn owed_deny<'a>(promoted: &Result<(), UnitFailed>, told: Option<&'a Value>) -> Option<&'a Value> {
+    match promoted {
+        Err(f) if !f.may_be_in_log => told,
+        _ => None,
+    }
+}
+
 /// The record of a leader's reload in the digests in force, held from the reload's record
 /// (written with it) to its swap ([`record_reload`]). Dropped without [`done`](Self::done) (the
 /// reload failed after the record), the digests of what is in memory are recorded again.
@@ -1025,6 +1169,23 @@ pub(crate) struct InForceWrite<'a> {
     epoch: u64,
     done: bool,
     _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+/// Tests: drop a held record of a leader's reload at `epoch` without its swap, as a reload that
+/// failed after its record does.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn drop_in_force_write_for_tests(state: &AppState, epoch: u64) {
+    let lock = state
+        .leadership
+        .in_force_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(InForceWrite {
+        state,
+        epoch,
+        done: false,
+        _lock: lock,
+    });
 }
 
 impl InForceWrite<'_> {
@@ -1042,17 +1203,10 @@ impl Drop for InForceWrite<'_> {
         #[cfg(feature = "postgres")]
         if let Some(store) = self.state.leadership.cluster_store() {
             let digests = in_memory(self.state);
-            if let Err(e) = store.record_in_force(
-                self.epoch,
-                &digests.json(),
-                &self
-                    .state
-                    .tenants()
-                    .default_tenant()
-                    .keys()
-                    .issuer
-                    .detached_signer(),
-            ) {
+            let recorded = in_force_signer(self.state, None)
+                .map_err(attenuo_audit::AuditError::Storage)
+                .and_then(|signer| store.record_in_force(self.epoch, &digests.json(), &signer));
+            if let Err(e) = recorded {
                 tracing::error!(
                     error = %e,
                     "a reload failed after it recorded its digests in force, and the digests \
@@ -1082,16 +1236,10 @@ pub(crate) fn record_in_force_now(state: &AppState) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let digests = in_memory(state);
-        if let Err(e) = store.record_in_force(
-            epoch,
-            &digests.json(),
-            &state
-                .tenants()
-                .default_tenant()
-                .keys()
-                .issuer
-                .detached_signer(),
-        ) {
+        let recorded = in_force_signer(state, None)
+            .map_err(attenuo_audit::AuditError::Storage)
+            .and_then(|signer| store.record_in_force(epoch, &digests.json(), &signer));
+        if let Err(e) = recorded {
             tracing::error!(
                 error = %e,
                 "the digests in force could not be recorded after a change: a standby with the \
@@ -1113,6 +1261,10 @@ pub(crate) struct ReloadRecord {
     /// slack ([`crate::routes::audit_taken_action`]); `None`: applied only once its record
     /// is written ([`crate::routes::audit_admin`]).
     pub(crate) taken: Option<crate::routes::Slack>,
+    /// The chain the record goes to (the tenancy design, section 3.5): the platform's for the
+    /// operators, TLS, tenants and guard reloads, the default tenant's for its keys, policies
+    /// and agents reloads.
+    pub(crate) chain: crate::routes::RecordChain,
 }
 
 /// Write the record of a reload of `set` (its digest now `digest`) that passed its checks,
@@ -1209,11 +1361,19 @@ pub(crate) fn record_reload_with<'a>(
         arguments,
         now,
         taken,
+        chain,
     } = record;
+    let audit = match chain {
+        crate::routes::RecordChain::Platform => crate::routes::platform_audit(state)
+            .map_err(|e| crate::routes::not_audited(tool, &e))?,
+        crate::routes::RecordChain::Default => {
+            Arc::clone(&state.tenants().default_tenant().stores.audit)
+        }
+    };
     let id = match taken {
         Some(slack) => crate::routes::audit_taken_action(
             state,
-            state.tenants().default_tenant(),
+            &audit,
             &actor,
             tool,
             Vec::new(),
@@ -1222,9 +1382,9 @@ pub(crate) fn record_reload_with<'a>(
             slack,
         ),
         None => Some(
-            crate::routes::audit_admin(
+            crate::routes::audit_admin_in(
                 state,
-                state.tenants().default_tenant(),
+                &audit,
                 &actor,
                 tool,
                 attenuo_core::Decision::Allow,
@@ -1274,6 +1434,10 @@ impl<'a> Reload<'a> {
         let mut digests = in_memory(state);
         edit(&mut digests);
         let digests = digests.json();
+        // The key ceilings are signed by the chain's new signer (`signer`, the key in force
+        // when `None`); the digests in force by the platform key once the store is enabled
+        // for tenancy, whatever chain the unit is in (D16 of the tenancy design), and by the
+        // ceilings' signer otherwise, as before.
         let own;
         let signer = match signer {
             Some(s) => s,
@@ -1287,6 +1451,15 @@ impl<'a> Reload<'a> {
                 &own
             }
         };
+        let in_force_signer = in_force_signer(state, Some(signer))
+            .map_err(|why| in_force_refused(set, &AuditError::Storage(why)))?;
+        let chain = match record.chain {
+            crate::routes::RecordChain::Platform => promotion_chain(state)
+                .map_err(|why| crate::routes::not_audited(record.tool, &ApiError::internal(why)))?,
+            crate::routes::RecordChain::Default => None,
+        };
+        crate::routes::refuse_platform_tool_in_unit(state, chain.as_ref(), record.tool)
+            .map_err(|e| crate::routes::not_audited(record.tool, &e))?;
         let dropped: Vec<(String, Vec<u8>, u64)> = ceilings
             .map(|(plan, listed)| {
                 plan.ceilings()
@@ -1304,6 +1477,7 @@ impl<'a> Reload<'a> {
             arguments,
             now,
             taken: asked,
+            chain: _,
         } = record;
         let audit_record = crate::routes::admin_record(
             &actor,
@@ -1316,10 +1490,12 @@ impl<'a> Reload<'a> {
         );
         let id = audit_record.id;
         let logged = serde_json::to_string(&audit_record).unwrap_or_default();
-        let change = store
-            .begin_change()
-            .map_err(|e| in_force_refused(set, &e))?;
-        if let Err(e) = change.record_in_force(epoch, &digests, signer) {
+        let change = match &chain {
+            Some(t) => store.begin_change_in(t),
+            None => store.begin_change(),
+        }
+        .map_err(|e| in_force_refused(set, &e))?;
+        if let Err(e) = change.record_in_force(epoch, &digests, &in_force_signer) {
             let refused = in_force_refused(set, &e);
             let _ = change.abandon(e);
             return Err(refused);
@@ -1360,7 +1536,7 @@ impl<'a> Reload<'a> {
             }) => {}
             Err(failed) if taken.is_some() => {
                 // A defensive reload goes on without its record: the digests in force alone.
-                if let Err(e) = store.record_in_force(epoch, &digests, signer) {
+                if let Err(e) = store.record_in_force(epoch, &digests, &in_force_signer) {
                     write.done();
                     return Err(in_force_refused(set, &e));
                 }
@@ -1393,6 +1569,205 @@ impl<'a> Reload<'a> {
         }
         Ok((Some(write), Some(id)))
     }
+}
+
+/// Logged when the newest record of the digests in force on a store enabled for tenancy does
+/// not verify under the platform key (D16 of the tenancy design): an `[issuer]`-signed record,
+/// the default tenant's key, vouches for no set of the cluster once the store is enabled.
+#[cfg(feature = "postgres")]
+pub(crate) const CLUSTER_IN_FORCE_SIGNER: &str = "cluster_in_force_signer";
+
+/// The key a record of the digests in force is signed with (D16 of the tenancy design): the
+/// platform key once the store is enabled for tenancy, whatever chain the change is in;
+/// otherwise `signer` (a keys reload's new key), else the `[issuer]` key in force, as before.
+///
+/// # Errors
+///
+/// The store is enabled and this node holds no platform key (not expected: the store is
+/// marked enabled only once the key is installed). Nothing is signed with the `[issuer]` key
+/// in its place.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) fn in_force_signer(
+    state: &AppState,
+    signer: Option<&attenuo_token::DetachedSigner>,
+) -> Result<attenuo_token::DetachedSigner, String> {
+    if state.platform_chain().is_enabled() {
+        return state.platform_chain().signer().ok_or_else(|| {
+            "the store is enabled for tenancy and this node holds no platform key: the digests \
+             in force are not signed with another key"
+                .to_owned()
+        });
+    }
+    Ok(signer.cloned().unwrap_or_else(|| {
+        state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .issuer
+            .detached_signer()
+    }))
+}
+
+/// Why a record of the digests in force does not count ([`check_in_force`]).
+#[cfg(feature = "postgres")]
+pub(crate) enum InForceCheck {
+    /// On a store enabled for tenancy: not signed with the platform key, and not the one
+    /// record made before the enable that the `[issuer]` key vouches for
+    /// ([`CLUSTER_IN_FORCE_SIGNER`]).
+    Signer(String),
+    /// Not signed with a key the `[issuer]` keys list (a store not enabled).
+    Unverified(String),
+}
+
+/// Whether `row`, a record of the digests in force, counts (D16 of the tenancy design): on a
+/// store enabled for tenancy, signed with the platform key; or, for the one record the
+/// store's marker names (the last made before the enable, bound to the enable records by the
+/// marker's digest), signed with a key of `issuer`. Every other record on an enabled store is
+/// refused. On any other store, signed with a key of `issuer`, as before. The takeover's
+/// check and the node's report decide alike.
+#[cfg(feature = "postgres")]
+pub(crate) fn check_in_force(
+    state: &AppState,
+    row: &attenuo_audit::InForceRecord,
+    issuer: &attenuo_audit::CheckpointKeys,
+) -> Result<(), InForceCheck> {
+    let chain = state.platform_chain();
+    if !chain.is_enabled() {
+        return row.verify(issuer).map_err(InForceCheck::Unverified);
+    }
+    let Some(platform) = chain.checkpoint_keys() else {
+        return Err(InForceCheck::Signer(
+            "platform_key_unavailable: the store is enabled for tenancy and this node holds no \
+             platform key to check the digests in force with"
+                .into(),
+        ));
+    };
+    let by_platform = match row.verify(&platform) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let marked = chain
+        .pre_enable_in_force()
+        .is_some_and(|m| (m.epoch, m.seq) == (row.epoch, row.seq));
+    if marked && row.verify(issuer).is_ok() {
+        return Ok(());
+    }
+    Err(InForceCheck::Signer(if marked {
+        by_platform
+    } else {
+        format!(
+            "{by_platform}; it is not the record made before the store was enabled, which is the \
+             only one an `[issuer]` signature vouches for"
+        )
+    }))
+}
+
+/// The chain of a platform record's change unit: the platform chain once the store is
+/// enabled for tenancy, `None` (the default chain) with tenancy off.
+///
+/// # Errors
+///
+/// As [`crate::routes::platform_audit`]: the store's rules run with tenancy on and the store
+/// is not enabled yet on this node.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn promotion_chain(state: &AppState) -> Result<Option<attenuo_core::TenantId>, String> {
+    if state.platform_records().is_some() {
+        return Ok(Some(attenuo_core::TenantId::platform()));
+    }
+    if state.platform_records_required() {
+        return Err(
+            "a platform record before the store is enabled for tenancy on this node".to_owned(),
+        );
+    }
+    Ok(None)
+}
+
+/// The default tenant's sets (its keys, policies and agents) among the sets a takeover found
+/// different from those in force (`differs`), with their digests now and in force: what
+/// `cluster.takeover.default_sets` says (D17 of the tenancy design). `None` when none differs.
+#[cfg(feature = "postgres")]
+fn default_sets_changed(
+    differs: &[String],
+    memory: &Digests,
+    in_force: Option<&Digests>,
+) -> Option<Value> {
+    let sets: Vec<&str> = DEFAULT_SETS
+        .iter()
+        .copied()
+        .filter(|s| differs.iter().any(|d| d == s))
+        .collect();
+    if sets.is_empty() {
+        return None;
+    }
+    let pick = |d: Option<&Digests>| -> BTreeMap<&str, Option<String>> {
+        sets.iter()
+            .map(|s| (*s, d.and_then(|d| d.0.get(*s).cloned())))
+            .collect()
+    };
+    Some(json!({
+        "sets": sets,
+        "digests": pick(Some(memory)),
+        "in_force_digests": pick(in_force),
+    }))
+}
+
+/// The sets of the cluster's digests that are the default tenant's own material.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SETS: [&str; 3] = ["keys", "policies", "agents"];
+
+/// The tool of the record D17 of the tenancy design writes in the default chain.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SETS_TOOL: &str = "cluster.takeover.default_sets";
+
+/// The reason of the `deny` of [`DEFAULT_SETS_TOOL`] that follows when the promotion it named
+/// was not written: the change it told of never came into force.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SETS_NOT_PROMOTED: &str = "promotion_not_recorded";
+
+/// Write `cluster.takeover.default_sets` in the default chain: the default tenant's sets the
+/// takeover changed (`changed`, [`default_sets_changed`]), with the id of the promotion record
+/// it goes with. Written as an `allow` before the promotion; applied only with its record, so
+/// a failure refuses the takeover. Written again as a `deny` with
+/// [`DEFAULT_SETS_NOT_PROMOTED`] when the promotion it named then fails and is surely not
+/// written ([`owed_deny`]).
+///
+/// # Errors
+///
+/// The record could not be written, as text: the node does not serve.
+#[cfg(feature = "postgres")]
+fn write_default_sets(
+    s: &AppState,
+    changed: &Value,
+    promotion: uuid::Uuid,
+    (term, epoch): (u64, u64),
+    decision: attenuo_core::Decision,
+    reason: &str,
+) -> Result<(), String> {
+    let mut args = changed.clone();
+    args["promotion_record_id"] = json!(promotion);
+    args["term"] = json!(term);
+    args["new_epoch"] = json!(epoch);
+    args["node_id"] = json!(s.leadership.node_id().unwrap_or_default());
+    let record = crate::routes::admin_record(
+        &crate::takeover::who(),
+        DEFAULT_SETS_TOOL,
+        decision,
+        reason,
+        Vec::new(),
+        args,
+        s.now(),
+    );
+    let audit = &s.tenants().default_tenant().stores.audit;
+    s.metrics
+        .time_audit_append(|| attenuo_audit::AuditSink::append(audit.as_ref(), record))
+        .map(drop)
+        .map_err(|e| {
+            tracing::error!(error = %e, "the takeover's change of the default tenant's sets was not recorded in its chain");
+            format!(
+                "the record of {DEFAULT_SETS_TOOL} could not be written ({e}): the node does not \
+                 serve"
+            )
+        })
 }
 
 /// The refusal of a reload whose digests in force could not be recorded.
@@ -1502,7 +1877,10 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
     let mut verified: Option<bool> = None;
     #[cfg(feature = "postgres")]
     if let (Ok(f), Some(row)) = (&files, &in_force) {
-        let ok = f.keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
+        let ok = f
+            .keys
+            .as_ref()
+            .is_some_and(|k| check_in_force(state, row, k).is_ok());
         verified = Some(ok);
         match Digests::parse(&row.digests) {
             Some(old) if ok => drift = f.digests.drift(&old),
@@ -1752,7 +2130,12 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             "expired": lease.expired,
         });
         if let Some(row) = &in_force {
-            let verified = keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
+            // The same check as the takeover's and the node's report (D16 of the tenancy
+            // design): on an enabled store the platform key, or the `[issuer]` keys for the
+            // one record the store's marker names.
+            let verified = keys
+                .as_ref()
+                .is_some_and(|k| check_in_force(&state, row, k).is_ok());
             let old = Digests::parse(&row.digests);
             body["in_force"] = json!({
                 "epoch": row.epoch,
@@ -1796,6 +2179,8 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     "signer_kid": c.signer_kid,
                     "ceiling": c.ceiling,
                     "recorded_at": c.recorded_at,
+                    // The default chain's ceilings: signed by that chain's signer, the
+                    // `[issuer]` key, on an enabled store too (D16).
                     "verified": keys.as_ref().is_some_and(|k| c.verify(k).is_ok()),
                 })
             })
@@ -1807,6 +2192,24 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `deny` of `cluster.takeover.default_sets` is owed only after a promotion surely not
+    /// written: none after one that was, or whose commit gave no answer.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_default_sets_deny_is_owed_only_when_the_promotion_is_surely_not_written() {
+        let told = json!({"sets": ["agents"]});
+        let failed = |may_be_in_log| {
+            Err(UnitFailed {
+                why: String::new(),
+                may_be_in_log,
+            })
+        };
+        assert_eq!(owed_deny(&failed(false), Some(&told)), Some(&told));
+        assert_eq!(owed_deny(&failed(true), Some(&told)), None);
+        assert_eq!(owed_deny(&Ok(()), Some(&told)), None);
+        assert_eq!(owed_deny(&failed(false), None), None);
+    }
 
     fn digests(pairs: &[(&str, &str)]) -> Digests {
         Digests(

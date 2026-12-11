@@ -10,11 +10,11 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde_json::{json, Value};
 
-use super::{audit_admin, not_audited, REASON_ADMIN_ACTION};
+use super::{audit_platform, not_audited, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
-use crate::tenant::{TenantCtx, TenantState};
+use crate::tenant::TenantCtx;
 use crate::tls::{LoadError, Material, Problem, ServerTls};
 
 /// The audit record's tool.
@@ -59,13 +59,15 @@ const CONSOLE: &str = "admin_ui";
 /// a reload that passed every check cannot be appended, nothing is swapped: 503
 /// `admin_action_not_audited`, counted as `failed`.
 ///
-/// Its record goes to the chain of `tenant`, the default tenant: with tenancy off, platform
-/// records stay in the default chain (ADR-0039 section 6).
+/// Its record goes to the platform's chain: the platform chain once the store is enabled for
+/// tenancy, the default chain with tenancy off (ADR-0039 section 6). `tenant` is the route's
+/// context, the default tenant; the record is not its.
 pub async fn reload_tls(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = tenant;
     let main = state.main_tls.clone();
     let console = state.console_tls.clone();
     if main.is_none() && console.is_none() {
@@ -88,10 +90,10 @@ pub async fn reload_tls(
     // when this handler is dropped (the client went away, the request deadline): a
     // certificate is never put in force without its audit record, and the locks are never
     // released half way.
-    tenant
-        .blocking(&state, move |state, tenant| {
+    state
+        .blocking(move |state| {
             let _reloading = guards;
-            reload(state, tenant, main.as_deref(), console.as_deref(), &who)
+            reload(state, main.as_deref(), console.as_deref(), &who)
         })
         .await
 }
@@ -118,7 +120,6 @@ fn summary(new: &Material, previous_certificate_sha256: &str) -> Value {
 /// cannot be appended, nothing is swapped (fail closed) and the answer is the audit error.
 fn reload(
     state: &AppState,
-    tenant: &TenantState,
     main: Option<&ServerTls>,
     console: Option<&ServerTls>,
     who: &AdminIdentity,
@@ -158,9 +159,8 @@ fn reload(
                 args[CONSOLE]["previous_certificate_sha256"] = json!(previous);
             }
             args["refused_section"] = json!(e.section);
-            let _ = audit_admin(
+            let _ = audit_platform(
                 state,
-                tenant,
                 who,
                 TOOL,
                 Decision::Deny,
@@ -199,9 +199,8 @@ fn reload(
     // The certificates are this node's own: they are not among the digests in force, which a
     // reload of them does not change (`crate::cluster_status`, the `tls` set).
     // Audit first: no record, no swap.
-    let audit_id = audit_admin(
+    let audit_id = audit_platform(
         state,
-        tenant,
         who,
         TOOL,
         Decision::Allow,

@@ -11,16 +11,19 @@
 //! again and starts a new hour.
 //!
 //! **What the records hold.** The tenant, the reason and the end time are the record's
-//! arguments, which an audit record keeps as their digest only (as for every admin record):
-//! the log shows who entered and when, and the reason can be checked against the digest, but
-//! the reason's text is not in the record. Showing it to the tenant takes a readable member
-//! of the record, a change of the record's format owed to the step that gives the platform
-//! its own chain (plan PR 13).
+//! arguments, which an audit record keeps as their digest only (as for every admin record).
+//! Once the store is enabled for tenancy, both records also carry the `access` member
+//! (record format version 2; the tenancy design, sections 3.2 and 3.7): the tenant, the
+//! reason as text, the end, and the ids of the tenant's record and of the platform chain's.
+//! So the tenant reads in its own chain who entered, when, why and until when. The follow-up
+//! `deny`s carry the same member. The grant ends at the `expires_at` the records carry, never
+//! at a time taken later.
 //!
-//! **The platform's chain.** With tenancy on, platform records belong to the platform chain
-//! (ADR-0039 section 6). Until that chain exists (plan PR 13), every platform record of this
-//! server goes to the default chain, as the tenants reload's and the guard reload's do; so
-//! does this one. For the default tenant the two are one chain, and one record is written.
+//! **The platform's chain.** Platform records belong to the platform chain (ADR-0039 section
+//! 6): once the store is enabled for tenancy, the second record goes there, and for the
+//! default tenant that is two records in two chains. With a store not enabled (tenancy off,
+//! or the tests' states that run no store rules) the second record goes to the default chain
+//! as before, without the `access` member, and for the default tenant the two are one record.
 //!
 //! **Order.** The tenant's record first, then the platform's, then the grant: an access whose
 //! records cannot both be written is not granted (`admin_action_not_audited`). When the
@@ -150,6 +153,22 @@ fn tenant_of(state: &AppState, segment: &str) -> Result<(TenantId, u64), ApiErro
     }
 }
 
+/// Which chains get a follow-up `deny` of a `platform.access` whose append failed with
+/// `tenant` (the tenant chain's append, the first) or `platform` (the platform chain's, after
+/// the tenant chain's was written): `(tenant chain, platform chain)`. The chain whose append
+/// failed gets one when its record may be in it ([`attenuo_audit::AuditError::may_be_in_log`]);
+/// the tenant chain always does once its own record was written.
+fn follow_ups(
+    tenant: Option<&attenuo_audit::AuditError>,
+    platform: Option<&attenuo_audit::AuditError>,
+) -> (bool, bool) {
+    match (tenant, platform) {
+        (Some(e), _) => (e.may_be_in_log(), false),
+        (None, Some(e)) => (true, e.may_be_in_log()),
+        (None, None) => (false, false),
+    }
+}
+
 /// The grant, through [`crate::cluster::Leadership::change_memory`]: only in the term that
 /// wrote the records, only while the tenant is served, and only when the tenant's grants were
 /// not ended since the access checked it (`mark`): a tenants reload that loaded the tenant
@@ -262,13 +281,16 @@ enum Granted {
 /// here or `default`.
 ///
 /// Answers `{tenant, expires_at, audit_id, platform_audit_id}`: when the access ends, and the
-/// ids of the two records (`platform_audit_id` equals `audit_id` for the default tenant).
+/// ids of the two records. Once the store is enabled for tenancy the two are always in two
+/// chains, the tenant's and the platform's, with two ids, for the default tenant too; with
+/// tenancy off (or on a store not enabled) the default tenant's access is one record in the
+/// default chain and `platform_audit_id` equals `audit_id`.
 ///
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
 /// tenants reload changed, disabled or removed before the grant (its records are followed by a
-/// `deny` in both chains); when an operators reload removed or changed the credential, or it
+/// `deny` in each chain that holds one); when an operators reload removed or changed the credential, or it
 /// expired, before the grant, the answer a request with it would get now (the same
 /// follow-ups); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
@@ -334,8 +356,31 @@ async fn access_of(
         .blocking(move |s| {
             // A node that lost its term writes nothing and grants nothing.
             s.leadership.may_change()?;
-            let record = |decision, why: &str| {
-                crate::routes::admin_record(
+            // The platform's chain: the platform chain once the store is enabled for tenancy,
+            // the default chain otherwise.
+            let platform = crate::routes::platform_audit(s)?;
+            let enabled = platform.tenant().is_platform();
+            let tenant_chain = s.stores_of(t.clone()).audit;
+            // Two records in two chains, but for the default tenant on a store not enabled,
+            // whose two chains are one.
+            let two = enabled || !t.is_default();
+            let (tenant_record_id, platform_record_id) = if two {
+                (uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+            } else {
+                let one = uuid::Uuid::new_v4();
+                (one, one)
+            };
+            // The `access` member, once the store is enabled (a version 2 member): the reason
+            // and the end as text, and the ids of both records.
+            let access = enabled.then(|| attenuo_core::AccessInfo {
+                tenant: t.as_str().to_owned(),
+                reason: reason.clone(),
+                expires_at: until,
+                tenant_record_id,
+                platform_record_id,
+            });
+            let record = |decision, why: &str, id: Option<uuid::Uuid>| {
+                let mut r = crate::routes::admin_record(
                     &who,
                     TOOL,
                     decision,
@@ -343,50 +388,74 @@ async fn access_of(
                     Vec::new(),
                     args.clone(),
                     now,
-                )
+                );
+                if let Some(id) = id {
+                    r.id = id;
+                }
+                r.access = access.clone();
+                r
             };
-            let append = |chain: &TenantId, r| {
-                attenuo_audit::AuditSink::append(s.stores_of(chain.clone()).audit.as_ref(), r)
-                    .map_err(|e| crate::routes::not_audited(TOOL, &ApiError::from(e)))
+            let append = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>, r| {
+                attenuo_audit::AuditSink::append(audit, r).map(drop)
             };
-            // A follow-up `deny` in `chain`, best effort: a failure is logged.
-            let follow_up = |chain: &TenantId| {
-                if let Err(also) = append(chain, record(Decision::Deny, NOT_AUDITED)) {
+            let refused =
+                |e: attenuo_audit::AuditError| crate::routes::not_audited(TOOL, &ApiError::from(e));
+            // A follow-up `deny` in the chain of `audit`, best effort: a failure is logged.
+            let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>| {
+                if let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) {
                     tracing::error!(
                         tenant = %t,
-                        chain = %chain,
-                        error = ?also.detail,
+                        chain = %audit.tenant(),
+                        error = %also,
                         "the follow-up deny of a platform access not granted was not audited"
                     );
                 }
             };
-            let platform = TenantId::default_tenant();
             // The tenant's own chain first: the tenant sees the access in its log.
-            let first = record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
-            let audit_id = first.id;
-            append(&t, first)?;
-            // Then the platform's (the default chain until the platform chain exists).
-            let platform_audit_id = if t.is_default() {
-                audit_id
-            } else {
-                let second = record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
-                let id = second.id;
-                if let Err(e) = append(&platform, second) {
-                    follow_up(&t);
-                    return Err(e);
+            let first = record(
+                Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Some(tenant_record_id),
+            );
+            // A failed append whose record may be in its chain (`may_be_in_log`) gets its
+            // follow-up `deny` there too, as an allowed record of each chain does.
+            if let Err(e) = append(&tenant_chain, first) {
+                if follow_ups(Some(&e), None).0 {
+                    follow_up(&tenant_chain);
                 }
-                id
-            };
+                return Err(refused(e));
+            }
+            // Then the platform's.
+            if two {
+                let second = record(
+                    Decision::Allow,
+                    crate::routes::REASON_ADMIN_ACTION,
+                    Some(platform_record_id),
+                );
+                #[cfg(test)]
+                hooks::before_platform_append(s, t.as_str());
+                if let Err(e) = append(&platform, second) {
+                    let (tenant_too, platform_too) = follow_ups(None, Some(&e));
+                    if tenant_too {
+                        follow_up(&tenant_chain);
+                    }
+                    if platform_too {
+                        follow_up(&platform);
+                    }
+                    return Err(refused(e));
+                }
+            }
             // The grant changes what this node enforces: only in the term that wrote the
-            // records, and only for the tenant as it was checked. Refused, both chains get
-            // their `deny`.
+            // records, and only for the tenant as it was checked, until the end the records
+            // carry. Refused, both chains get their `deny`.
             if let Err(e) = grant(s, &who, &t, mark, until, now) {
-                follow_up(&t);
-                if !t.is_default() {
+                follow_up(&tenant_chain);
+                if two {
                     follow_up(&platform);
                 }
                 return Err(e);
             }
+            let (audit_id, platform_audit_id) = (tenant_record_id, platform_record_id);
             Ok::<_, ApiError>((audit_id, platform_audit_id))
         })
         .await?;
@@ -401,4 +470,64 @@ async fn access_of(
         "audit_id": audit_id,
         "platform_audit_id": platform_audit_id,
     })))
+}
+
+/// Tests: a hook run just before the platform chain's append of an access to a tenant.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// By the state's address and the tenant's name: tests run side by side.
+    static BEFORE_PLATFORM: Mutex<BTreeMap<(usize, String), Hook>> = Mutex::new(BTreeMap::new());
+
+    fn key(state: &crate::AppState, tenant: &str) -> (usize, String) {
+        (std::ptr::from_ref(state) as usize, tenant.to_owned())
+    }
+
+    /// Run `f` once, just before `state`'s platform chain append of the next access to
+    /// `tenant`.
+    pub(crate) fn on_platform_append(
+        state: &crate::AppState,
+        tenant: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        BEFORE_PLATFORM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key(state, tenant), Box::new(f));
+    }
+
+    pub(super) fn before_platform_append(state: &crate::AppState, tenant: &str) {
+        let hook = BEFORE_PLATFORM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key(state, tenant));
+        if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use attenuo_audit::AuditError;
+
+    use super::follow_ups;
+
+    /// The tenant chain's append fails: a follow-up there only when its record may be in it,
+    /// none in the platform chain (nothing was written there). The platform chain's fails:
+    /// the tenant chain's written record always gets one, the platform chain's when its record
+    /// may be in it.
+    #[test]
+    fn a_follow_up_goes_to_each_chain_that_may_hold_the_record() {
+        let open = AuditError::OutcomeUnknown { found: true };
+        let none = AuditError::Unstorable("refused".into());
+        assert_eq!(follow_ups(Some(&open), None), (true, false));
+        assert_eq!(follow_ups(Some(&none), None), (false, false));
+        assert_eq!(follow_ups(None, Some(&open)), (true, true));
+        assert_eq!(follow_ups(None, Some(&none)), (true, false));
+    }
 }

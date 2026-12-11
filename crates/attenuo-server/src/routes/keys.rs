@@ -46,6 +46,14 @@ pub struct KeysReloadBody {
     pub allow_mismatch: bool,
 }
 
+/// Whether a keys reload by `who` sent with a drop flag (`drop_flag`) is applied only with its
+/// record (D4 of the tenancy design): for a tenant's caller, the default tenant's own
+/// operator among them (an operator token with `tenant = "default"`, or a console session
+/// whose role there decides the request). A platform caller keeps the break-glass rule.
+pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bool {
+    matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
+}
+
 /// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
 /// and `previous_key_paths` from the config file the server was started with (the paths as the
 /// file on disk gives them now), read those key files (or connect to Vault again, read the
@@ -74,7 +82,8 @@ pub struct KeysReloadBody {
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read, holds no Ed25519
 /// key of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
-/// that is a tenant's (with tenancy on; checked under the keyring lock); 404 `tenant_unknown`
+/// that is a tenant's or the platform chain's (with tenancy on; checked under the keyring
+/// lock); 404 `tenant_unknown`
 /// for a tenant other than the default; 422 `keys_reload_drops_current`
 /// without `allow_drop_current`; 422 `keys_reload_drops_audit_key` without
 /// `allow_drop_audit_key`; 500 `server_error` when the file cannot be compared with the config
@@ -91,6 +100,10 @@ pub async fn reload_keys(
     } else {
         super::parse_json(&body)?
     };
+    // Only the default tenant's own operator (a credential scoped to `default`) is a tenant
+    // caller; see `taken` below.
+    let flags_need_record =
+        drop_flags_need_record(&who, opts.allow_drop_current || opts.allow_drop_audit_key);
     let path = state.config_path.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -394,6 +407,21 @@ pub async fn reload_keys(
             // tenant's.
             let (_keyring, clash) =
                 crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
+            // A key of the platform chain is never the default tenant's: the platform chain
+            // signs with a key of its own only (D2 of the tenancy design), at a takeover too.
+            if let Some(kid) = crate::tenancy::key_reload::platform_chain_kids(state)
+                .intersection(&new_kid_set)
+                .next()
+            {
+                return Ok(Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tenant_key_shared",
+                    format!(
+                        "the key `{kid}` is a key of the platform chain: the default tenant \
+                         signs and verifies with keys of its own only; {unchanged}"
+                    ),
+                )));
+            }
             let takeover = matches!(
                 crate::cluster::Scope::current(),
                 Some(crate::cluster::Scope::Takeover { .. })
@@ -471,7 +499,14 @@ pub async fn reload_keys(
                     tool: TOOL,
                     arguments: args,
                     now,
-                    taken: Some(slack),
+                    // D4 of the tenancy design: the drop flags follow the caller. A platform
+                    // caller (`[admin] token`, a platform admin with an access, the takeover,
+                    // and every credential with tenancy off) keeps the break-glass rule: the
+                    // reload stands without its record. The default tenant's own operator
+                    // gets a tenant's rule: a reload sent with a drop flag is applied only
+                    // with its record, as `POST /t/{tenant}/admin/keys/reload`.
+                    taken: (!flags_need_record).then_some(slack),
+                    chain: crate::routes::RecordChain::Default,
                 },
             )?;
             // Only while the request's term is the one served (a takeover's reload: while it
@@ -556,8 +591,8 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
     Err(ApiError::new(
         StatusCode::NOT_FOUND,
         "tenant_unknown",
-        "this reload is the platform's (the default tenant's); a tenant's keys are reloaded by \
-         its own keys reload",
+        "this reload is the default tenant's; a tenant's keys are reloaded by its own keys \
+         reload",
     ))
 }
 

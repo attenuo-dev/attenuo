@@ -304,9 +304,9 @@ impl Drop for ShareHold {
 
 impl ChainShares {
     /// Set the cap of `tenant`'s chain (at least 1) and mark it served, keeping its count;
-    /// the default tenant has no share and is ignored.
+    /// the default tenant and the platform chain have no share and are ignored.
     pub fn set(&self, tenant: &TenantId, cap: usize) {
-        if tenant.is_default() {
+        if tenant.is_default() || tenant.is_platform() {
             return;
         }
         let mut map = self.lock();
@@ -383,8 +383,11 @@ impl ChainShares {
     }
 
     /// A place of the share of `chain` for one append, or `None` when the append is not
-    /// limited by a share (the default chain, a chain with no share, an append that may use
-    /// the slack).
+    /// limited by a share (the default chain, the platform chain, a chain with no share, an
+    /// append that may use the slack). The platform chain is not a tenant's: it takes no
+    /// share and no place of the tenants' total, so tenants at their shares never hold off
+    /// the platform's records (a takeover's promotion among them); it counts in the writer's
+    /// own bounds only, as the default chain does.
     ///
     /// # Errors
     ///
@@ -394,7 +397,7 @@ impl ChainShares {
         if slack {
             return Ok(None);
         }
-        let Some(tenant) = chain.tenant() else {
+        let Some(tenant) = chain.tenant().filter(|t| !t.is_platform()) else {
             return Ok(None);
         };
         // Found (or made) and taken under the lock that `retain` drops shares under, so a
@@ -779,6 +782,32 @@ mod tests {
         let shares = ChainShares::default();
         shares.set(&TenantId::default_tenant(), 1);
         assert!(shares.tenants().is_empty());
+    }
+
+    /// The platform chain is no tenant's: with the tenants at their total and a default cap
+    /// set, its appends take no share and no place of the total, and a cap set for it is
+    /// ignored. So tenants that fill their shares never hold off the platform's records.
+    #[test]
+    fn the_platform_chain_takes_no_tenants_share() {
+        let shares = ChainShares::default();
+        let a = t("alpha");
+        let platform = TenantId::platform();
+        shares.set_tenants_total(1);
+        shares.set_default_cap(1);
+        shares.set(&a, 1);
+        shares.set(&platform, 1);
+        assert!(shares.get(&platform).is_none(), "no share is made for it");
+        let held = shares.hold(&ChainRef::of(&a), false).unwrap().unwrap();
+        assert_eq!(shares.tenants_held(), 1, "the tenants' total is full");
+        for _ in 0..3 {
+            assert!(shares
+                .hold(&ChainRef::of(&platform), false)
+                .unwrap()
+                .is_none());
+        }
+        assert!(shares.get(&platform).is_none());
+        assert_eq!(shares.tenants_held(), 1);
+        drop(held);
     }
 
     /// A chain's turn: one holder at a time, the waiters served in the order they came; a

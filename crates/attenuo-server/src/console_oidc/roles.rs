@@ -206,7 +206,7 @@ pub fn identity_for(
         who.role = role;
     };
     match (kind, prefixed) {
-        (ScopeKind::Platform | ScopeKind::PlatformUnprefixed, false) => {
+        (ScopeKind::Platform, false) => {
             if let Some(role) = roles.platform {
                 platform(&mut who, role);
             }
@@ -363,5 +363,49 @@ mod tests {
         assert!(!reach(Some(AdminRole::Operator)));
         assert!(!reach(Some(AdminRole::Viewer)));
         assert!(!reach(None));
+    }
+
+    /// D4 of the tenancy design for a console session: on the default tenant's keys reload
+    /// (unprefixed), a session whose default-tenant role decides the request is the default
+    /// tenant's own operator, so a drop flag needs its record; a session acting as the
+    /// platform's admin keeps the break-glass rule.
+    #[test]
+    fn a_session_with_a_default_role_needs_the_record_of_a_drop_flag() {
+        let default = TenantId::default_tenant();
+        let need = |platform: Option<AdminRole>, in_default: Option<AdminRole>| {
+            let roles = SessionRoles {
+                unscoped: None,
+                platform,
+                tenants: in_default
+                    .map(|r| (crate::tenant::DEFAULT_TENANT.to_owned(), r))
+                    .into_iter()
+                    .collect(),
+            };
+            let who = identity_for(
+                &session(),
+                &roles,
+                ScopeKind::Tenant,
+                &default,
+                false,
+                true,
+                |_: &AdminIdentity, _: &TenantId| false,
+            );
+            (
+                crate::routes::keys::drop_flags_need_record(&who, true),
+                crate::routes::keys::drop_flags_need_record(&who, false),
+            )
+        };
+        let admin = Some(AdminRole::Admin);
+        assert_eq!(
+            need(None, admin),
+            (true, false),
+            "the default tenant's role"
+        );
+        assert_eq!(
+            need(admin, admin),
+            (true, false),
+            "both: the tenant's role decides"
+        );
+        assert_eq!(need(admin, None), (false, false), "the platform's admin");
     }
 }

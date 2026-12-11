@@ -37,6 +37,10 @@ pub struct AppState {
     /// by the test seams that start with `[tenancy] enabled = true` accepted, until a release
     /// accepts it.
     store_rules: Option<crate::tenancy::platform::StoreRules>,
+    /// The platform chain as this node holds it: its key once installed and whether the store
+    /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
+    /// set, without the store's rules.
+    platform: Arc<crate::tenancy::platform::PlatformChain>,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
     pub startup_kid: String,
@@ -198,6 +202,29 @@ impl StoreRelease {
             fence,
             released: tokio::sync::watch::Sender::new(()),
         })
+    }
+}
+
+/// One predicate for "tenancy is on": the routes' scope gate keys on
+/// [`AppState::tenancy`], the platform records' chain on the store's rules
+/// ([`AppState::platform_records_required`]). A state that turns tenancy on must run the
+/// store's rules with tenancy on, so the two never differ: a platform record is never written
+/// to the default chain on a node whose routes are scoped. The one exception is the tests'
+/// older seam, which turns tenancy on over a state built with no store rules at all.
+///
+/// # Errors
+///
+/// The store's rules run with tenancy off, or (outside the tests) not at all.
+pub(crate) fn same_tenancy_predicate(
+    rules: Option<&crate::tenancy::platform::StoreRules>,
+) -> anyhow::Result<()> {
+    match rules {
+        Some(r) if r.tenancy_on => Ok(()),
+        None if cfg!(any(test, feature = "testing")) => Ok(()),
+        _ => anyhow::bail!(
+            "tenancy is being turned on over a store whose tenancy rules run with tenancy off \
+             or not at all"
+        ),
     }
 }
 
@@ -815,6 +842,10 @@ impl AppState {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
+            platform: at_start
+                .as_ref()
+                .map(|t| Arc::clone(&t.platform))
+                .unwrap_or_default(),
             startup_kid,
             startup_key_uses,
             audit,
@@ -973,6 +1004,7 @@ impl AppState {
         config: &Config,
         at_start: TenancyAtStart,
     ) -> anyhow::Result<Self> {
+        same_tenancy_predicate(self.store_rules.as_ref())?;
         let TenancyAtStart {
             tenancy,
             admin,
@@ -1054,6 +1086,48 @@ impl AppState {
     /// The store's tenancy rules a takeover runs again; `None` on every real start.
     pub(crate) fn store_rules(&self) -> Option<&crate::tenancy::platform::StoreRules> {
         self.store_rules.as_ref()
+    }
+
+    /// The platform chain as this node holds it (its key, and whether the store is enabled).
+    pub(crate) fn platform_chain(&self) -> &crate::tenancy::platform::PlatformChain {
+        &self.platform
+    }
+
+    /// The platform chain's handle on the audit log once the store is enabled for tenancy;
+    /// `None` otherwise (ADR-0039 section 6; the tenancy design, section 3.3). Only the
+    /// platform's writers (`crate::routes::platform_audit`) name it.
+    pub(crate) fn platform_records(
+        &self,
+    ) -> Option<Arc<attenuo_audit::TenantScoped<dyn AuditStore>>> {
+        self.platform.is_enabled().then(|| {
+            Arc::new(attenuo_audit::TenantScoped::new(
+                TenantId::platform(),
+                Arc::clone(&self.audit),
+            ))
+        })
+    }
+
+    /// Whether this node's platform records must go to the platform chain: the store's rules
+    /// run with tenancy on, so the store is pending or enabled. While it is still pending
+    /// (before the step that finishes turning tenancy on), a platform record has nowhere to go
+    /// and is refused, never written to the default chain.
+    pub(crate) fn platform_records_required(&self) -> bool {
+        self.store_rules.as_ref().is_some_and(|r| r.tenancy_on)
+    }
+
+    /// The handle the platform's records go to, for the one choice point
+    /// (`crate::routes::platform_audit`) only: the platform chain's once the store is enabled
+    /// for tenancy; the default tenant's on a node that runs no store rules with tenancy on
+    /// (tenancy off, where every record is as before); `None` on a node that runs them while
+    /// the platform chain is not ready, so the record is refused.
+    pub(crate) fn platform_record_chain(
+        &self,
+    ) -> Option<Arc<attenuo_audit::TenantScoped<dyn AuditStore>>> {
+        if let Some(platform) = self.platform_records() {
+            return Some(platform);
+        }
+        (!self.platform_records_required())
+            .then(|| Arc::clone(&self.tenants().default_tenant().stores.audit))
     }
 
     /// The admin credentials in force for one request: the platform config's
@@ -1636,6 +1710,9 @@ pub(crate) struct TenancyAtStart {
     /// The `kid`s of the key the rules put on the platform chain: the platform's, which no
     /// tenant may claim.
     platform_kids: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What the rules installed on the platform chain at the store's open, and whether the
+    /// store is enabled: the state takes it over.
+    platform: Arc<crate::tenancy::platform::PlatformChain>,
 }
 
 impl TenancyAtStart {
@@ -1701,6 +1778,7 @@ impl TenancyAtStart {
             default_kids: crate::tenancy::keys::kids_of(default_keys),
             platform_read: std::sync::Mutex::new(Some(platform_read)),
             platform_kids: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            platform: Arc::default(),
         })
     }
 
@@ -2702,8 +2780,12 @@ fn install_platform_at_start(
         attenuo_audit::TenancyState,
         Option<crate::tenancy::platform::PlatformKey>,
     )>,
+    at_start: Option<&TenancyAtStart>,
 ) -> anyhow::Result<()> {
-    crate::tenancy::platform::install_at_start(audit, enable.and_then(|(_, key)| key.as_ref()))
+    let (Some((state, key)), Some(t)) = (enable, at_start) else {
+        return Ok(());
+    };
+    crate::tenancy::platform::install_at_start(audit, state, key.as_ref(), &t.platform)
 }
 
 /// A SQLite start's end of turning tenancy on, once the signer runs
@@ -2733,6 +2815,7 @@ fn finish_enable_at_start(
             .cloned()
             .collect(),
         OffsetDateTime::now_utc(),
+        &t.platform,
     )
 }
 
@@ -2813,7 +2896,7 @@ fn open_storage(
         if let Some(t) = at_start {
             t.install_on(&*audit);
         }
-        install_platform_at_start(&*audit, enable.as_ref())?;
+        install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
         audit.start_checkpoint_signer();
         let as_store: Arc<dyn AuditStore> = audit.clone();
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
@@ -2871,7 +2954,7 @@ fn open_storage(
     if let Some(t) = at_start {
         t.install_on(&*audit);
     }
-    install_platform_at_start(&*audit, enable.as_ref())?;
+    install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
     audit.start_checkpoint_signer();
@@ -2994,7 +3077,7 @@ fn open_postgres(
     if let Some(t) = at_start {
         t.install_on(&audit);
     }
-    install_platform_at_start(&audit, enable.as_ref())?;
+    install_platform_at_start(&audit, enable.as_ref(), at_start)?;
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     audit.start();
     let audit = Arc::new(audit);

@@ -12,7 +12,7 @@ use attenuo_audit::postgres::{
 use attenuo_audit::{
     complete_enable, genesis_v2, AuditChainsIn, AuditLog, AuditRetention, AuditSink, AuditTenancy,
     ChainImport, ChainOptions, ChainRef, Checkpoint, CheckpointTrust, EnablePoint, ExportSinkSpec,
-    ExportStart, PostgresAudit, PruneLimits, SqliteAudit, TenancyMarker, TenancyState,
+    ExportStart, InForceMark, PostgresAudit, PruneLimits, SqliteAudit, TenancyMarker, TenancyState,
     TENANCY_READER_VERSION,
 };
 use attenuo_core::TenantId;
@@ -121,12 +121,22 @@ fn imported_section(dir: &Path, source: &Issuer) -> ChainImport {
 /// one more), `acme`'s chain of its own (pruned once, an export cursor, a name) and `beta`'s
 /// chain imported from a pruned single-tenant store and gone on with records of its own.
 fn enabled_store(dir: &Path, k: &Keys) -> PathBuf {
+    enabled_store_marked(dir, k, None)
+}
+
+/// [`enabled_store`], its tenancy marker carrying `mark` as the place of the cluster's digests
+/// in force before the enable (only the Postgres command writes one; the file is taken as it
+/// is).
+fn enabled_store_marked(dir: &Path, k: &Keys, mark: Option<InForceMark>) -> PathBuf {
     let path = populated(dir, &k.default, 30, 0);
     let section = imported_section(dir, &k.beta_source);
     let log = SqliteAudit::open_reading_for_tests(&path, TENANCY_READER_VERSION)
         .unwrap()
         .with_checkpointing(k.default.detached_signer(), 10);
-    let marker = TenancyMarker::new("ops", now()).unwrap();
+    let marker = TenancyMarker {
+        pre_enable_in_force: mark,
+        ..TenancyMarker::new("ops", now()).unwrap()
+    };
     log.enable_mark(&marker).unwrap();
     let platform = TenantId::platform();
     log.chain_set_signer(&platform, Some(k.platform.detached_signer()))
@@ -421,6 +431,46 @@ fn an_enabled_store_moves_to_postgres_chain_by_chain() {
         ),
         "not_empty",
     );
+}
+
+/// A tenancy marker that names the place of the digests in force before the enable is
+/// copied byte for byte: the copy's marker is the source's text, it reads back with the same
+/// place, and the copy is judged enabled and verifies like a marker without one.
+#[test]
+fn a_marker_with_an_in_force_place_imports_as_it_is() {
+    let Some((config, _, dir)) = setup("a_marker_with_an_in_force_place_imports_as_it_is") else {
+        return;
+    };
+    let k = Keys::new();
+    let mark = InForceMark { epoch: 3, seq: 7 };
+    let path = enabled_store_marked(dir.path(), &k, Some(mark));
+    let key_dir = k.dir(dir.path());
+    let source: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = 'tenancy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(source.contains("pre_enable_in_force"), "{source}");
+    let target = Target::new(&config);
+
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&k.default),
+        options(&key_dir).unwrap(),
+    )
+    .expect("the enabled store imports");
+    assert!(report.verify.ok);
+    assert_eq!(report.tenancy.as_deref(), Some("enabled"));
+    assert_eq!(report.markers, ["tenancy", "tenant_import:beta"]);
+    let copied = target.text("SELECT value FROM audit_meta WHERE key = 'tenancy'");
+    assert_eq!(copied, source, "the marker is copied as stored");
+    let parsed = TenancyMarker::parse(&copied).unwrap();
+    assert_eq!(parsed.pre_enable_in_force, Some(mark));
+    assert_eq!(parsed.to_text(), source);
 }
 
 /// Each chain is verified under its own keys, given out of band, never under the default

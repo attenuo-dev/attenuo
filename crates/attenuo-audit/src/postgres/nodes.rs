@@ -514,6 +514,34 @@ impl ClusterStore {
         Ok(ClusterChange::new(audit, &self.node_id))
     }
 
+    /// A change unit of the chain of `tenant` ([`RecordedChangesIn::begin_change`](crate::RecordedChangesIn::begin_change),
+    /// on the audit log given to [`ClusterStore::with_records`]) that also writes this node's
+    /// rows of the digests in force and of that chain's key ceilings, as
+    /// [`begin_change`](Self::begin_change) does for the default chain: the rows and the
+    /// unit's records commit in one transaction, or none of them does. Its records go to the
+    /// chain of `tenant` (a tenant's chain or the platform chain), in a transaction of that
+    /// tenant; the default tenant's unit is [`begin_change`](Self::begin_change)'s.
+    /// `cluster_in_force` and `audit_key_ceilings` have no row-level security, so the
+    /// tenant's scope does not hide them; a key ceiling written in the unit is a row of the
+    /// unit's chain, signed over bytes that name it, and the guard caps it at that chain's
+    /// head.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when no audit log was given.
+    pub fn begin_change_in(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<ClusterChange<'_>, AuditError> {
+        if tenant.is_default() {
+            return self.begin_change();
+        }
+        let audit = self.records.as_deref().ok_or_else(|| {
+            AuditError::Storage("the cluster tables have no audit log for change units".into())
+        })?;
+        Ok(ClusterChange::new_in(audit, &self.node_id, tenant))
+    }
+
     /// The takeover's schema and record-format gates (ADR-0037 sections 2 and 9; plan PR
     /// 7b-2b): a fenced read, at the node's epoch, of the schema's version and the newest
     /// step's `compatible_from`, the entry hash construction and `min_reader_version`. A node

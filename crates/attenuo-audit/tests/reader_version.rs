@@ -127,20 +127,29 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// code that turns tenancy on and keeps the platform chain: the step that finishes it
 /// (`enable.rs`), the store's tenancy rules and the platform key (`tenancy/platform.rs` and
 /// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
-/// (`tenancy/workers.rs`), its rollback check (`rollback.rs`) and the store's refusal to prune
-/// it (`chains.rs`), and the store import that moves the platform chain to Postgres
-/// (`sqlite/import_source.rs`). `platform` is also an ordinary word in code (a field, a
-/// variable, a module), so what counts is the constructor named as a path segment
+/// (`tenancy/workers.rs`), its rollback check (`rollback.rs`), the store's refusal to prune
+/// it (`chains.rs`), the store import that moves the platform chain to Postgres
+/// (`sqlite/import_source.rs`), the platform's writers (the choice point and its guard in
+/// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
+/// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
+/// (`chain_share.rs`, `postgres/mod.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
 #[test]
 fn the_platform_tenant_is_named_only_where_it_is_defined() {
     const ALLOWED: &[&str] = &[
         "attenuo-core/src/tenant.rs",
+        "attenuo-audit/src/chain_share.rs",
         "attenuo-audit/src/chains.rs",
         "attenuo-audit/src/enable.rs",
+        "attenuo-audit/src/postgres/mod.rs",
+        "attenuo-server/src/cluster_status.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-server/src/rollback.rs",
+        "attenuo-server/src/routes/mod.rs",
+        "attenuo-server/src/state.rs",
+        "attenuo-server/src/tenancy/access.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
         "attenuo-server/src/tenancy/platform.rs",

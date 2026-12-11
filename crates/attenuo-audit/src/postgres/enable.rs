@@ -17,7 +17,9 @@
 //! session holds it), so no `attenuo store migrate` or second command runs meanwhile. A real
 //! run also locks the leader lease's row (`in_use` when a node's lease is live), so a node
 //! that takes the lease meanwhile waits for the commit and then reads the raised
-//! `min_reader_version`, which a shipped build refuses. A
+//! `min_reader_version`, which a shipped build refuses. It locks `cluster_in_force` against
+//! inserts before its snapshot, so the newest record of the digests in force it names in the
+//! marker stays the newest until its commit. A
 //! `COMMIT` that fails, or comes with the warning of a commit that was not replicated, is not
 //! confirmed (exit code 4): the command run again reads the marker.
 
@@ -28,8 +30,8 @@ use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
 use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
-    already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, TenancyFacts,
-    TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
+    already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
+    TenancyFacts, TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
     REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
 };
 use crate::error::AuditError;
@@ -229,6 +231,28 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
         .transpose()?
         .unwrap_or(0);
     marker.default_head = u64::try_from(head).unwrap_or(0);
+    // The newest record of the digests in force: the last one an `[issuer]` signature may
+    // vouch for once the store is enabled. The command's run holds `cluster_in_force` in
+    // `SHARE` mode from before its snapshot to its commit ([`enable_tenancy`]), so no row is
+    // added between this read and the marker's commit; a node that was writing one when the
+    // command began is waited for and its row is seen. A row added after the commit (a node
+    // that missed the end of its lease) is not the marked one and is refused once the store
+    // is enabled: that fails closed.
+    marker.pre_enable_in_force = tx
+        .query_opt(
+            "SELECT epoch, seq FROM cluster_in_force ORDER BY epoch DESC, seq DESC LIMIT 1",
+            &[],
+        )?
+        .map(|r| -> Result<InForceMark, AuditError> {
+            let (epoch, seq): (i64, i64) = (get(&r, 0)?, get(&r, 1)?);
+            Ok(InForceMark {
+                epoch: u64::try_from(epoch)
+                    .map_err(|_| AuditError::Storage("cluster_in_force epoch < 0".into()))?,
+                seq: u64::try_from(seq)
+                    .map_err(|_| AuditError::Storage("cluster_in_force seq < 0".into()))?,
+            })
+        })
+        .transpose()?;
     let text = marker.to_text();
     tx.execute(
         "INSERT INTO audit_meta (key, value) VALUES ('tenancy', $1)",
@@ -312,7 +336,18 @@ pub fn enable_tenancy(
         return Err(in_use());
     }
     let result = (|| -> Result<EnableReport, EnableCommandError> {
-        let begin = format!("{mode}{}", Scope::Platform.settings_sql()?);
+        // A real run locks `cluster_in_force` against inserts (an insert's `ROW EXCLUSIVE`
+        // conflicts with `SHARE`) before any statement takes the transaction's snapshot: `SET
+        // LOCAL` and `LOCK TABLE` take none, so the snapshot is taken after the lock is
+        // granted and sees every row committed before it. The newest row the mark names is
+        // then the newest there is until the commit (a dry run writes nothing and takes no
+        // lock, which a read-only transaction may not).
+        let lock = if ask.dry_run {
+            ""
+        } else {
+            " LOCK TABLE cluster_in_force IN SHARE MODE;"
+        };
+        let begin = format!("{mode}{}{lock}", Scope::Platform.settings_sql()?);
         tx.batch(&begin)?;
         tx.open = true;
         let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {

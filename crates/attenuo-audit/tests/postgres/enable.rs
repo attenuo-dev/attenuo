@@ -174,6 +174,70 @@ fn a_row_above_the_head_is_never_marked() {
     assert_eq!(db.state(), before, "a refused command writes nothing");
 }
 
+/// The record of the digests in force the marker names is the newest there is at the
+/// command's commit: a record being written when the command begins is waited for (the
+/// command locks `cluster_in_force` against inserts before it takes its snapshot) and named,
+/// never one before it.
+#[test]
+fn the_mark_names_a_record_committed_while_the_command_waits() {
+    let Some(base) = base("the_mark_names_a_record_committed_while_the_command_waits") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let insert = |seq: u32| {
+        format!(
+            "SET LOCAL session_replication_role = replica; INSERT INTO cluster_in_force \
+             (epoch, seq, node_id, digests, kid, signature, recorded_at) VALUES \
+             (1, {seq}, 'n1', '{{}}', 'k', 's', now());"
+        )
+    };
+    db.dropper.with_raw_tx(|tx| tx.batch(&insert(1))).unwrap();
+    // A second session inserts the next record and holds its transaction open.
+    let holder = PostgresLeaseStore::open(&db.config, &Fence::new()).unwrap();
+    let (inserted_tx, inserted) = std::sync::mpsc::channel();
+    let (commit_tx, commit) = std::sync::mpsc::channel::<()>();
+    let second = insert(2);
+    let holding = std::thread::spawn(move || {
+        holder
+            .with_raw_tx(|tx| {
+                tx.batch(&second)?;
+                inserted_tx.send(()).unwrap();
+                commit.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    inserted.recv().unwrap();
+    let config = db.config.clone();
+    let command = std::thread::spawn(move || enable_tenancy(&config, &ask(false)));
+    // Until the command finished, or waits for the lock on the table.
+    let waiting = format!(
+        "SELECT count(*)::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+         WHERE c.relname = 'cluster_in_force' AND c.relnamespace = '{}'::regnamespace \
+         AND NOT l.granted",
+        db.config.schema
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !command.is_finished()
+        && db.text(&waiting).as_deref() == Some("0")
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    commit_tx.send(()).unwrap();
+    holding.join().unwrap();
+    command.join().unwrap().expect("enabled");
+    let marker = TenancyMarker::parse(
+        &db.text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        marker.pre_enable_in_force,
+        Some(attenuo_audit::InForceMark { epoch: 1, seq: 2 })
+    );
+}
+
 #[test]
 fn the_command_refuses_while_a_node_leads() {
     let Some(base) = base("the_command_refuses_while_a_node_leads") else {
