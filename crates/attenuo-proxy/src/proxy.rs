@@ -68,7 +68,7 @@ pub const REASON_SESSION_REGISTRY_FULL: &str = "session_registry_full";
 
 /// Reason code (JSON-RPC `data.reason`, HTTP 429) when a response would bind a new session but
 /// the caller's principal (root lease) already holds `max_sessions_per_principal` live
-/// bindings (SR-49).
+/// bindings at that upstream (SR-49).
 pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
 
 /// How long the proxy waits for the upstream to acknowledge the `DELETE` of a session it
@@ -1101,7 +1101,8 @@ async fn send_upstream(
 /// [`SessionOwner`], to bind a session id the upstream assigns in its response. A session id
 /// bound to someone else is refused with `403` (`session_mismatch`, recorded through
 /// [`Authorizer::record_rejection`]); one the proxy does not know gets `404`, the MCP signal
-/// to start a new session.
+/// to start a new session. Bindings are per upstream: a session id bound at another upstream
+/// only is unknown here.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
 async fn session_gate(
@@ -1118,7 +1119,7 @@ async fn session_gate(
         return Ok(owner);
     };
     let check = match &owner {
-        Some(o) => state.sessions.check(sid, o, state.clock.now()),
+        Some(o) => state.sessions.check(server, sid, o, state.clock.now()),
         None => SessionCheck::Mismatch,
     };
     match check {
@@ -1216,9 +1217,13 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
             .all(|h| h.capabilities.names_server(server))
 }
 
-/// Bind the session id a successful upstream response assigns to the caller. In MCP a server
+/// Bind the session id a successful upstream response assigns to the caller, at upstream
+/// `server`. In MCP a server
 /// assigns the session id on its answer to `initialize`, so only that answer binds one:
 /// `opens_session` is set for a `POST` of one `initialize` request that carried no session id.
+/// A JSON answer is read whole first ([`initialize_failed`]): one that holds no `result` (a
+/// JSON-RPC error) opened no session the client can use, so its id is removed and bound to no
+/// one, and an upstream that fails every `initialize` cannot use up the principal's share.
 /// On any other answer, a session id other than the one the request carried (`requested`) is
 /// removed from the response and bound to no one, as an invalid one is
 /// ([`sanitize_session_header`]): otherwise an upstream that names a fresh id on every answer
@@ -1236,6 +1241,7 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 async fn adopt_session(
     state: &AppState,
     upstream: &Upstream,
+    server: &str,
     owner: Option<&SessionOwner>,
     requested: Option<&str>,
     opens_session: bool,
@@ -1256,8 +1262,16 @@ async fn adopt_session(
         response.headers_mut().remove(HEADER_MCP_SESSION_ID);
         return;
     }
+    if initialize_failed(state, response).await {
+        tracing::warn!(
+            session = %session_tag(&sid),
+            "upstream named a session id on a failed answer to initialize; header removed"
+        );
+        response.headers_mut().remove(HEADER_MCP_SESSION_ID);
+        return;
+    }
     let outcome = match owner {
-        Some(o) => state.sessions.bind_at(&sid, o, state.clock.now()),
+        Some(o) => state.sessions.bind_at(server, &sid, o, state.clock.now()),
         None => (BindOutcome::Taken, None),
     };
     let (outcome, full_at) = outcome;
@@ -1300,7 +1314,7 @@ async fn adopt_session(
                 Value::Null,
                 CODE_TOO_MANY,
                 REASON_TOO_MANY_SESSIONS,
-                "attenuo: too many open sessions for this principal; close one or try again later",
+                "attenuo: too many open sessions for this principal at this upstream; close one or try again later",
                 Some(serde_json::json!({ "reason": REASON_TOO_MANY_SESSIONS })),
             );
             let mut resp = json_response(StatusCode::TOO_MANY_REQUESTS, &body);
@@ -1312,20 +1326,93 @@ async fn adopt_session(
     }
 }
 
-/// The upstream answered `404` to a request that carried session id `sid` (which the session
-/// gate found bound to the caller): in MCP that says the session is gone, so its binding ends
-/// here too and stops counting against the principal's share (SR-49). Otherwise an upstream
-/// that answers `404` to every session (hostile, or broken) would make a client that opens a
-/// new session on `404` use up the principal's bindings, and every upstream would refuse it
-/// `too_many_sessions` until they expired. The proxy never answers `404` itself past the
-/// session gate, so `404` here is the upstream's.
-fn forget_lost_session(state: &AppState, sid: Option<&str>, response: &Response) {
-    if let Some(sid) = sid.filter(|_| response.status() == StatusCode::NOT_FOUND) {
+/// Does the successful answer to `initialize` in `response` hold no usable session? Only a
+/// JSON body is looked at: it is read whole (bounded by `max_upstream_body_bytes` and the
+/// response timeout) and put back, and it failed when it is not one JSON-RPC response with a
+/// `result` and no `error`. A body that cannot be read replaces the response with `502`
+/// (`upstream_body_too_large`, or `upstream_invalid_response`), and counts as failed. An SSE
+/// answer is relayed as it streams and not looked at here.
+async fn initialize_failed(state: &AppState, response: &mut Response) -> bool {
+    let is_json = header_str(response.headers(), header::CONTENT_TYPE.as_str()).is_some_and(|ct| {
+        ct.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("application/json")
+    });
+    if !is_json {
+        return false;
+    }
+    let limit = state.max_upstream_body;
+    let deadline = tokio::time::Instant::now() + state.response_timeout;
+    let mut stream = std::mem::take(response.body_mut()).into_data_stream();
+    let mut out = Vec::new();
+    let read = loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Err(_) => break Err(None),
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(_))) => break Err(None),
+            Ok(Some(Ok(chunk))) if out.len() + chunk.len() > limit => break Err(Some(limit)),
+            Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+        }
+    };
+    match read {
+        Ok(()) => {}
+        Err(Some(limit)) => {
+            *response = upstream_body_too_large(limit);
+            return true;
+        }
+        Err(None) => {
+            tracing::error!("upstream answer to initialize could not be read");
+            let body = attenuo_error(
+                Value::Null,
+                CODE_UPSTREAM,
+                REASON_UPSTREAM_INVALID_RESPONSE,
+                "attenuo: upstream answer to initialize could not be read",
+                None,
+            );
+            *response = json_response(StatusCode::BAD_GATEWAY, &body);
+            return true;
+        }
+    }
+    let ok = serde_json::from_slice::<Value>(&out)
+        .ok()
+        .is_some_and(|v| v.get("result").is_some() && v.get("error").is_none());
+    *response.body_mut() = Body::from(out);
+    !ok
+}
+
+/// The upstream answered `404` to a `POST` or `DELETE` that carried session id `sid` (which
+/// the session gate found bound to the caller, `owner`): in MCP that says the session is gone,
+/// so its binding at `server` ends here too and stops counting against the principal's share
+/// (SR-49). Otherwise an upstream that answers `404` to every session (hostile, or broken)
+/// would make a client that opens a new session on `404` use up the principal's bindings
+/// there until they expired. The proxy never answers `404` itself past the session gate, so
+/// `404` here is the upstream's.
+///
+/// The binding is removed only if it is still `owner`'s when the answer comes
+/// ([`SessionRegistry::remove_if_owned`]): it may have expired and been bound to someone else
+/// while the request was out. A `404` to a `GET` ends nothing: an upstream that serves no
+/// listen stream may answer `GET` that way, and the session goes on.
+fn forget_lost_session(
+    state: &AppState,
+    server: &str,
+    method: &Method,
+    owner: Option<&SessionOwner>,
+    sid: Option<&str>,
+    response: &Response,
+) {
+    if response.status() != StatusCode::NOT_FOUND
+        || !(method == Method::POST || method == Method::DELETE)
+    {
+        return;
+    }
+    let (Some(sid), Some(owner)) = (sid, owner) else {
+        return;
+    };
+    if state.sessions.remove_if_owned(server, sid, owner) {
         tracing::info!(
             session = %session_tag(sid),
             "upstream answered 404 for the session; binding ended"
         );
-        state.sessions.remove(sid);
     }
 }
 
@@ -1817,16 +1904,29 @@ async fn passthrough_request(
             ),
             Err(f) => return upstream_error(f),
         };
-        forget_lost_session(&state, session_id.as_deref(), &response);
-        if let (true, Some(sid)) = (is_delete, session_id.as_deref()) {
+        let method = if is_delete {
+            Method::DELETE
+        } else {
+            Method::GET
+        };
+        forget_lost_session(
+            &state,
+            &server,
+            &method,
+            owner.as_ref(),
+            session_id.as_deref(),
+            &response,
+        );
+        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
             if response.status().is_success() {
-                state.sessions.remove(sid);
+                state.sessions.remove_if_owned(&server, sid, o);
             }
         }
         // A `GET` or `DELETE` never opens a session: a new id on its answer is removed.
         adopt_session(
             &state,
             &upstream,
+            &server,
             owner.as_ref(),
             session_id.as_deref(),
             false,
@@ -2179,10 +2279,18 @@ async fn post_request(
             &mut timing,
         )
         .await;
-        forget_lost_session(state, session_id.as_deref(), &response);
+        forget_lost_session(
+            state,
+            server,
+            &Method::POST,
+            owner.as_ref(),
+            session_id.as_deref(),
+            &response,
+        );
         adopt_session(
             state,
             upstream,
+            server,
             owner.as_ref(),
             session_id.as_deref(),
             timing.initialize,
@@ -2951,6 +3059,11 @@ async fn recheck_before_forward(
         out.decision_ids.remove(at);
     }
     out.lease_refusal = refusal;
+    // A single message stopped here with no record that names it is answered as a lease
+    // refused before the forward is: `401` ([`unauthorized_with`]), which only the proxy
+    // sends, so a client can trust that the lease is gone. A call named by a record keeps its
+    // denial, whose id the `X-Attenuo-Decision-Id` header carries.
+    out.lease_check = Some(Err(err));
     out.results.clear();
     out.list_requests.clear();
 }

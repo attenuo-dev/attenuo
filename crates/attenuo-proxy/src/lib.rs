@@ -50,8 +50,9 @@
 //!    binding, a response that would bind a new session is replaced by `503` with reason
 //!    `session_registry_full`. Expired bindings are reclaimed; live ones are never evicted.
 //!    One principal (root lease) holds at most [`ProxyConfig::max_sessions_per_principal`]
-//!    (default 64) live bindings; one more gets `429` with reason `too_many_sessions`, while
-//!    other principals keep working (SR-49). Either way the session the upstream just created
+//!    (default 64) live bindings at each upstream; one more there gets `429` with reason
+//!    `too_many_sessions`, while other principals, and its other upstreams, keep working
+//!    (SR-49). Either way the session the upstream just created
 //!    is deleted there with an MCP `DELETE`, best effort.
 //!
 //! 8. passes a `DPoP` proof (RFC 9449), with the method and path it must name, to

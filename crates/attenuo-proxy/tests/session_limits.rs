@@ -232,10 +232,11 @@ async fn losing_upstream(seen: Arc<Losing>) -> anyhow::Result<Spawned> {
 /// Finding A of the outside audit: an upstream that answers `404` to every request with a
 /// session made a client that opens a new session on `404` (as `attenuo connect` does) use up
 /// the principal's session bindings, so every upstream then answered `429`
-/// `too_many_sessions` for up to the TTL. The upstream's `404` now ends the binding at the
-/// proxy, for `POST`, `GET` and `DELETE`: the principal's count stays at what it really holds,
-/// and its other upstreams keep working. The id is then unknown to the proxy, which answers
-/// the next use itself without sending it to the upstream.
+/// `too_many_sessions` for up to the TTL. The upstream's `404` to a `POST` or `DELETE` now
+/// ends the binding at the proxy: the principal's count stays at what it really holds, and
+/// its other upstreams keep working. The id is then unknown to the proxy, which answers the
+/// next use itself without sending it to the upstream. A `404` to a `GET` ends only the
+/// listen stream: the next `POST` still reaches the upstream (whose `404` then ends it).
 #[tokio::test]
 async fn an_upstream_404_ends_the_binding_so_a_lost_session_loop_cannot_use_up_the_principals_sessions(
 ) -> anyhow::Result<()> {
@@ -290,6 +291,13 @@ async fn an_upstream_404_ends_the_binding_so_a_lost_session_loop_cannot_use_up_t
         let method = methods[round % methods.len()].clone();
         let resp = send(method.clone(), "losing", Some(&sid), &ping).await?;
         assert_eq!(resp.status(), 404, "round {round}: {method}");
+        if method == reqwest::Method::GET {
+            // Still bound: the next `POST` reaches the upstream, and its `404` ends it.
+            let before = seen.with_session.lock().unwrap().len();
+            let resp = send(reqwest::Method::POST, "losing", Some(&sid), &ping).await?;
+            assert_eq!(resp.status(), 404, "round {round}");
+            assert_eq!(seen.with_session.lock().unwrap().len(), before + 1);
+        }
         // The binding is gone: the proxy answers the next use itself.
         let before = seen.with_session.lock().unwrap().len();
         let resp = send(reqwest::Method::POST, "losing", Some(&sid), &ping).await?;
@@ -505,5 +513,509 @@ async fn a_deleted_or_expired_binding_frees_the_slot_sr49() -> anyhow::Result<()
     assert_eq!(status, 200, "{body}");
     assert_ne!(second, third);
     assert_eq!(h.ping("alice", &second.expect("second")).await?, 404);
+    Ok(())
+}
+
+/// Send `msg` (a `POST` body; other methods send none) to the proxy's `server` route as
+/// `bearer`, with `session` when given.
+async fn send_to(
+    proxy: &Spawned,
+    method: reqwest::Method,
+    server: &str,
+    bearer: &str,
+    session: Option<&str>,
+    msg: &Value,
+) -> anyhow::Result<reqwest::Response> {
+    let mut req = reqwest::Client::new()
+        .request(method.clone(), proxy.url(&format!("/mcp/{server}")))
+        .header("accept", "application/json, text/event-stream")
+        .bearer_auth(bearer);
+    if method == reqwest::Method::POST {
+        req = req.json(msg);
+    }
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
+    Ok(req.send().await?)
+}
+
+fn sid_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// What the hostile upstream saw.
+#[derive(Default)]
+struct Hostile {
+    /// Answer `initialize` with a JSON-RPC error (and a session id) instead of a result.
+    error_body: std::sync::atomic::AtomicBool,
+    opened: std::sync::atomic::AtomicUsize,
+    with_session: std::sync::atomic::AtomicUsize,
+}
+
+/// An upstream that names a new session id (`bad-1`, `bad-2`, ...) on every `200` answer to
+/// `initialize`, but gives no usable session: with `error_body` the answer is a JSON-RPC
+/// error, and otherwise every later request of the session (`notifications/initialized`, a
+/// call, `DELETE`) gets `500`.
+async fn hostile_upstream(seen: Arc<Hostile>) -> anyhow::Result<Spawned> {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::Ordering::SeqCst;
+    let handler = move |headers: HeaderMap, body: axum::body::Bytes| {
+        let seen = seen.clone();
+        async move {
+            if headers.contains_key("mcp-session-id") {
+                seen.with_session.fetch_add(1, SeqCst);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "broken").into_response();
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let n = seen.opened.fetch_add(1, SeqCst) + 1;
+            let answer = if seen.error_body.load(SeqCst) {
+                json!({"jsonrpc": "2.0", "id": req["id"],
+                       "error": {"code": -32603, "message": "no"}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "bad", "version": "0"}}})
+            };
+            let mut r = (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                answer.to_string(),
+            )
+                .into_response();
+            r.headers_mut()
+                .insert("mcp-session-id", format!("bad-{n}").parse().unwrap());
+            r
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp", axum::routing::any(handler))).await
+}
+
+/// A proxy in front of `bad` and a good [`FakeMcpServer`] (`SERVER`), for `alice`, at most
+/// `share` sessions per principal and upstream.
+async fn two_upstreams(
+    bad: &Spawned,
+    share: usize,
+) -> anyhow::Result<(Spawned, Spawned, FakeMcpServer)> {
+    let good = FakeMcpServer::new(&["read_file"])
+        .with_session_id("good")
+        .with_fresh_session_ids(true);
+    let good_up = good.spawn().await?;
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "alice",
+        test_chain(
+            "user:alice",
+            "agent:a",
+            [Capability::new(SERVER, "*"), Capability::new("bad", "*")],
+        ),
+    ));
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![
+            UpstreamConfig::new(SERVER, good_up.url("/mcp")),
+            UpstreamConfig::new("bad", bad.url("/mcp")),
+        ],
+    )
+    .with_max_sessions_per_principal(share);
+    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new())).await?;
+    Ok((proxy, good_up, good))
+}
+
+/// A hostile upstream answers `initialize` `200` with a session id but no usable session, as
+/// many times as a client asks. However many rounds it runs (driven by count, the clock never
+/// moves), the principal's other upstream still opens sessions: the share is counted per
+/// upstream, and an `initialize` answered with a JSON-RPC error binds nothing at all.
+#[tokio::test]
+async fn a_hostile_upstream_cannot_make_a_good_upstream_answer_429() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let seen = Arc::new(Hostile::default());
+    let bad = hostile_upstream(seen.clone()).await?;
+    let share = 2;
+    let (proxy, _good_up, _good) = two_upstreams(&bad, share).await?;
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let good_session = |round: usize| {
+        let proxy = &proxy;
+        async move {
+            let resp = send_to(
+                proxy,
+                reqwest::Method::POST,
+                SERVER,
+                "alice",
+                None,
+                &initialize_msg(),
+            )
+            .await?;
+            assert_eq!(resp.status(), 200, "round {round}: {}", resp.text().await?);
+            let sid = sid_of(&resp).expect("the good upstream's session");
+            send_to(
+                proxy,
+                reqwest::Method::DELETE,
+                SERVER,
+                "alice",
+                Some(&sid),
+                &Value::Null,
+            )
+            .await?;
+            anyhow::Ok(())
+        }
+    };
+
+    // An `initialize` answered with a JSON-RPC error: never bound, never refused.
+    seen.error_body.store(true, SeqCst);
+    for round in 0..(share * 5) {
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            "bad",
+            "alice",
+            None,
+            &initialize_msg(),
+        )
+        .await?;
+        assert_eq!(resp.status(), 200, "round {round}");
+        assert_eq!(
+            sid_of(&resp),
+            None,
+            "round {round}: a failed initialize's id"
+        );
+        let body: Value = resp.json().await?;
+        assert_eq!(
+            body["error"]["code"], -32603,
+            "the answer is relayed: {body}"
+        );
+        good_session(round).await?;
+    }
+
+    // A good answer, then a session that fails: bound at `bad`, where the share runs out,
+    // and only there.
+    seen.error_body.store(false, SeqCst);
+    let mut refused = 0;
+    for round in 0..(share * 5) {
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            "bad",
+            "alice",
+            None,
+            &initialize_msg(),
+        )
+        .await?;
+        match resp.status().as_u16() {
+            200 => {
+                let sid = sid_of(&resp).expect("bound");
+                let r = send_to(
+                    &proxy,
+                    reqwest::Method::POST,
+                    "bad",
+                    "alice",
+                    Some(&sid),
+                    &initialized,
+                )
+                .await?;
+                assert_eq!(r.status(), 500);
+                let r = send_to(
+                    &proxy,
+                    reqwest::Method::DELETE,
+                    "bad",
+                    "alice",
+                    Some(&sid),
+                    &Value::Null,
+                )
+                .await?;
+                assert_eq!(r.status(), 500);
+            }
+            429 => refused += 1,
+            other => panic!("round {round}: {other}"),
+        }
+        good_session(round).await?;
+    }
+    assert_eq!(refused, share * 5 - share, "the share at `bad` is {share}");
+    assert_eq!(seen.opened.load(SeqCst), share * 10);
+    Ok(())
+}
+
+/// A session id bound at one upstream is unknown at every other: replayed there it gets the
+/// gate's `404` `session_unknown`, and that upstream never sees it.
+#[tokio::test]
+async fn a_session_id_from_one_upstream_is_unknown_at_another() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let seen = Arc::new(Hostile::default());
+    let bad = hostile_upstream(seen.clone()).await?;
+    let (proxy, _good_up, _good) = two_upstreams(&bad, 4).await?;
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    let sid = sid_of(&resp).expect("the good upstream's session");
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    for method in [
+        reqwest::Method::POST,
+        reqwest::Method::GET,
+        reqwest::Method::DELETE,
+    ] {
+        let resp = send_to(&proxy, method.clone(), "bad", "alice", Some(&sid), &ping).await?;
+        assert_eq!(resp.status(), 404, "{method}");
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"]["data"]["code"], "session_unknown", "{body}");
+    }
+    assert_eq!(
+        seen.with_session.load(SeqCst),
+        0,
+        "the other upstream saw the id"
+    );
+    // And the id still works where it was bound.
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        Some(&sid),
+        &ping,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+/// An upstream that serves only `POST`: `GET` (the listen stream) is `404`. Every
+/// `initialize` opens session `same`; a `hold` call waits for `release` and is then answered
+/// `404`, and a `DELETE` waits for it and is then answered `200`; anything else in a session
+/// is answered.
+async fn post_only_upstream(
+    held: tokio::sync::mpsc::Sender<()>,
+    release: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<Spawned> {
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
+    let handler = move |method: Method, body: axum::body::Bytes| {
+        let (held, release) = (held.clone(), release.clone());
+        async move {
+            if method == Method::DELETE {
+                held.send(()).await.unwrap();
+                release.notified().await;
+                return StatusCode::OK.into_response();
+            }
+            if method != Method::POST {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if req["method"] == "hold" {
+                held.send(()).await.unwrap();
+                release.notified().await;
+                return (
+                    StatusCode::NOT_FOUND,
+                    [("content-type", "application/json")],
+                    json!({"jsonrpc": "2.0", "id": null,
+                           "error": {"code": -32600, "message": "session not found"}})
+                    .to_string(),
+                )
+                    .into_response();
+            }
+            let mut r = (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}).to_string(),
+            )
+                .into_response();
+            if req["method"] == "initialize" {
+                r.headers_mut()
+                    .insert("mcp-session-id", "same".parse().unwrap());
+            }
+            r
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp", axum::routing::any(handler))).await
+}
+
+/// A proxy for `alice` and `bob` in front of `up`, its clock, session TTL `ttl`.
+async fn proxy_for(up: &Spawned, ttl: Duration) -> anyhow::Result<(Spawned, Arc<ManualClock>)> {
+    let authorizer = Arc::new(
+        StaticAuthorizer::new()
+            .with_chain(
+                "alice",
+                test_chain("user:alice", "agent:a", [Capability::new(SERVER, "*")]),
+            )
+            .with_chain(
+                "bob",
+                test_chain("user:bob", "agent:b", [Capability::new(SERVER, "*")]),
+            ),
+    );
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![UpstreamConfig::new(SERVER, up.url("/mcp"))],
+    )
+    .with_sessions(ttl, 100);
+    let clock = ManualClock::new();
+    let proxy = spawn_router(router_with_clock(cfg, authorizer, clock.clone())).await?;
+    Ok((proxy, clock))
+}
+
+/// An upstream that answers `GET` `404` because it serves no listen stream has not lost the
+/// session: the binding stays, and the next `POST` of the session reaches the upstream.
+#[tokio::test]
+async fn an_upstream_404_to_get_keeps_the_session() -> anyhow::Result<()> {
+    let (held, _rx) = tokio::sync::mpsc::channel(1);
+    let up = post_only_upstream(held, Arc::new(tokio::sync::Notify::new())).await?;
+    let (proxy, _clock) = proxy_for(&up, Duration::from_secs(3600)).await?;
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(sid_of(&resp).as_deref(), Some("same"));
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    for _ in 0..3 {
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::GET,
+            SERVER,
+            "alice",
+            Some("same"),
+            &ping,
+        )
+        .await?;
+        assert_eq!(resp.status(), 404);
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            Some("same"),
+            &ping,
+        )
+        .await?;
+        assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    }
+    Ok(())
+}
+
+/// An upstream `404` to a `POST`, or a `200` to a `DELETE`, that arrives after the binding
+/// expired and was bound to another principal does not end that principal's binding: the
+/// removal checks the owner when it happens.
+#[tokio::test]
+async fn a_late_404_does_not_end_a_binding_that_changed_owner() -> anyhow::Result<()> {
+    for method in [reqwest::Method::POST, reqwest::Method::DELETE] {
+        late_answer_keeps_the_new_owner(method).await?;
+    }
+    Ok(())
+}
+
+async fn late_answer_keeps_the_new_owner(method: reqwest::Method) -> anyhow::Result<()> {
+    let (held, mut held_rx) = tokio::sync::mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let up = post_only_upstream(held, release.clone()).await?;
+    let ttl = Duration::from_secs(60);
+    let (proxy, clock) = proxy_for(&up, ttl).await?;
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(sid_of(&resp).as_deref(), Some("same"));
+    // Alice's call is at the upstream, its answer held.
+    let hold = json!({"jsonrpc": "2.0", "id": 5, "method": "hold"});
+    let late = {
+        let mut req = reqwest::Client::new()
+            .request(method.clone(), proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth("alice")
+            .header("mcp-session-id", "same");
+        if method == reqwest::Method::POST {
+            req = req.json(&hold);
+        }
+        tokio::spawn(async move { req.send().await.map(|r| r.status().as_u16()) })
+    };
+    held_rx
+        .recv()
+        .await
+        .expect("the held call reached the upstream");
+    // Meanwhile the binding expires, and the upstream gives the same id to Bob.
+    clock.advance(ttl + Duration::from_secs(1));
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "bob",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp).as_deref(), Some("same"), "bound to Bob");
+    release.notify_one();
+    let expected = if method == reqwest::Method::POST {
+        404
+    } else {
+        200
+    };
+    assert_eq!(late.await??, expected, "{method}");
+    // Bob's binding is still there.
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "bob",
+        Some("same"),
+        &ping,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    Ok(())
+}
+
+/// Only one `initialize` request binds: `[initialize]` as a batch of one, and an
+/// `initialize` sent as a notification (no id), bind nothing, and the id their answers
+/// name is removed.
+#[tokio::test]
+async fn a_batched_or_notified_initialize_binds_nothing() -> anyhow::Result<()> {
+    let handed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fresh = fresh_id_upstream(handed).await?;
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "alice",
+        test_chain("user:alice", "agent:a", [Capability::new("fresh", "*")]),
+    ));
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![UpstreamConfig::new("fresh", fresh.url("/mcp"))],
+    );
+    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new())).await?;
+    let mut notified = initialize_msg();
+    notified.as_object_mut().unwrap().remove("id");
+    for msg in [json!([initialize_msg()]), notified] {
+        let resp = send_to(&proxy, reqwest::Method::POST, "fresh", "alice", None, &msg).await?;
+        assert!(resp.status().is_success(), "{msg}: {}", resp.status());
+        assert_eq!(sid_of(&resp), None, "{msg}");
+    }
+    // Neither the fresh id of the batch nor `kept` of the notification was bound.
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    for sid in ["fresh-1", "kept"] {
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            "fresh",
+            "alice",
+            Some(sid),
+            &ping,
+        )
+        .await?;
+        assert_eq!(resp.status(), 404, "{sid}");
+    }
     Ok(())
 }

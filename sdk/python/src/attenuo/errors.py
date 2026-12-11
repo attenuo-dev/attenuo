@@ -339,8 +339,8 @@ class RateLimited(ApiError):
       upstream), so it is safe to retry after ``retry_after``. The client's ``max_retries``
       retries it.
     - ``too_many_sessions`` (proxy): the principal holds ``[proxy] max_sessions_per_principal``
-      live sessions; the upstream answered ``initialize`` and the proxy then closed that
-      session. Close a session first; not retried for you.
+      live sessions at that upstream; the upstream answered ``initialize`` and the proxy then
+      closed that session. Close a session first; not retried for you.
 
     On ``/mcp/{server}`` a ``-32007`` counts as the proxy's own only with a ``Retry-After``
     header (see :class:`Unavailable`).

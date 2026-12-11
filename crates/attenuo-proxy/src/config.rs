@@ -108,9 +108,10 @@ pub struct ProxyConfig {
     /// [`crate::session::DEFAULT_MAX_SESSIONS`].
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
-    /// Most live session bindings one principal (the chain's root lease) holds. One more gets
-    /// `429` with reason `too_many_sessions`, and the session the upstream just opened is
-    /// deleted there (SR-49). Default
+    /// Most live session bindings one principal (the chain's root lease) holds at each
+    /// upstream: counted per upstream, so one upstream cannot use up the principal's sessions
+    /// at the others. One more there gets `429` with reason `too_many_sessions`, and the
+    /// session the upstream just opened is deleted there (SR-49). Default
     /// [`crate::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL`].
     #[serde(default = "default_max_sessions_per_principal")]
     pub max_sessions_per_principal: usize,

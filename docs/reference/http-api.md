@@ -263,7 +263,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `server_error` | 500 |  |  | An internal error; the cause is in the server log only. |
 | `session_mismatch` |  | `-32003` (403) |  | The `Mcp-Session-Id` belongs to another principal. |
 | `session_registry_full` |  | `-32006` (503) |  | No free session slot (`[proxy] max_sessions`). |
-| `session_unknown` |  | `-32600` (404) |  | The `Mcp-Session-Id` is not bound; start a new session. |
+| `session_unknown` |  | `-32600` (404) |  | The `Mcp-Session-Id` is not bound at this upstream; start a new session. |
 | `signer_unavailable` | 503 `temporarily_unavailable` |  |  | The external signer that holds the issuer key (`[issuer.vault]`) gave no usable signature (unreachable, too slow, refused the token, or answered with a signature that does not verify), so nothing was signed: no token, approval token or audit checkpoint, and the request's audit record was not written; retry later. `GET /admin/audit/checkpoint` answers it when the checkpoint signer gave no checkpoint within the signing budget (2500 ms). |
 | `sink_behind` | 409 |  |  | The checkpoint sink is degraded or has not delivered the checkpoint at the requested boundary. |
 | `step_up_required` | 401 |  |  | A console session asked for a step-up action (the reloads, budget refunds, the audit prune, revocation of leases by selector, revocation of console sessions, an approval grant; see [Step-up](#step-up)) while its sign-in at the identity provider is older than `step_up_max_age_seconds`, has no `auth_time`, or lacks `step_up_acr`. The `step_up` member says where to start a step-up. An admin bearer never gets it. |
@@ -290,7 +290,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `too_many_constraints` | 400 `invalid_scope` |  |  | A request (an exchange, a hop-0 request, `POST /admin/root-token`) has more than 1,024 argument constraints over all its capabilities. |
 | `too_many_one_of_values` | 400 `invalid_scope` |  |  | A request (an exchange, a hop-0 request, `POST /admin/root-token`) has more than 1,024 `one_of` values over all its capabilities. |
 | `too_many_pending_approvals` | 429 |  |  | The run already has the maximum number of pending approvals. |
-| `too_many_sessions` |  | `-32007` (429) |  | The principal holds `[proxy] max_sessions_per_principal` live sessions. |
+| `too_many_sessions` |  | `-32007` (429) |  | The principal holds `[proxy] max_sessions_per_principal` live sessions at this upstream. |
 | `tool_not_in_catalog` |  | `-32003` (200) | yes | The tool is not in the catalog and unknown tools are denied. |
 | `tool_not_listed` |  | `-32003` (200) | yes | The upstream never listed the tool and the catalog does not know it. |
 | `ttl_out_of_range` | 400 `invalid_grant` |  |  | The requested lifetime gives no representable expiry (`POST /admin/root-token`; an exchange clamps it to the parent's instead). |
@@ -673,7 +673,7 @@ Other refusals of the proxy. Each also carries its stable code in `data.code` (l
 | HTTP status | JSON-RPC code | `data.reason` | When |
 | --- | --- | --- | --- |
 | 404 | `-32004` | none | no `[[upstreams]]` entry is called `server` |
-| 404 | `-32600` | none | the `Mcp-Session-Id` is not bound (unknown, expired, ended by a `DELETE`, or ended because the upstream answered `404` for it); start a new session |
+| 404 | `-32600` | none | the `Mcp-Session-Id` is not bound at this upstream (unknown, assigned by another upstream, expired, ended by a `DELETE`, or ended because the upstream answered `404` to a `POST` or `DELETE` with it); start a new session. An upstream `404` to a `GET` ends only that listen stream, not the session |
 | 400 | `-32600` | none | more than one `Mcp-Session-Id` header, or one that is not visible ASCII |
 | 403 | `-32003` | `session_mismatch` | the session belongs to another principal; audited, with `X-Attenuo-Decision-Id` |
 | 400 | `-32700` / `-32600` | none | the body is not JSON / not a JSON-RPC object or a non-empty batch |
@@ -681,7 +681,7 @@ Other refusals of the proxy. Each also carries its stable code in `data.code` (l
 | 502 | `-32005` | `upstream_body_too_large` | an upstream body the proxy buffers is over `[proxy] max_upstream_body_bytes` |
 | 502 | `-32005` | `upstream_auth_refused` | the upstream answered `401`, or `407` as an answer (not to a `CONNECT`, which is `upstream_unreachable`): it refused attenuo's credentials for it; the upstream's body is not relayed |
 | 503 | `-32006` | `session_registry_full` | no free session slot (`[proxy] max_sessions`), with `Retry-After: 30` |
-| 429 | `-32007` | `too_many_sessions` | the principal holds `[proxy] max_sessions_per_principal` live sessions, with `Retry-After: 30` |
+| 429 | `-32007` | `too_many_sessions` | the principal holds `[proxy] max_sessions_per_principal` live sessions at this upstream, with `Retry-After: 30` |
 | 429 | `-32007` | `rate_limited` | the run (root lease) used up `[limits] mcp_requests_per_minute`, with `Retry-After` until its minute ends; counted after the token verified, never recorded |
 | 503 | `-32006` | `overloaded` | `[limits] max_in_flight` requests are already being handled, with `Retry-After: 1` |
 
@@ -1338,7 +1338,7 @@ The SDKs wrap it: Python `AdminClient.revoke_by_selector(user=..., chain_id=...,
 
 #### Revoke by session
 
-When the proxy binds a new MCP session (the upstream assigns an `Mcp-Session-Id`, normally in its answer to `initialize`), the server records the session's SHA-256, the upstream server name and the chain id of the caller (`RunState::record_session`; SQLite table `lease_sessions`). Only a request whose token and DPoP proof verified and whose leases are live can open a session, so nothing else can write a binding. The raw id is never stored; the session tag in audit records and logs is the first 12 hex characters of the same hash. A binding is write-once per session and server: the first chain is kept. It is deleted once its chain's root lease is revoked, or has been expired for longer than `[leases] session_retention_seconds` (default 86400), by a background pass every minute (see [config](config.md#leases)); a pruned session then resolves like one the server never saw.
+When the proxy binds a new MCP session (the upstream assigns an `Mcp-Session-Id`, which the proxy takes only from its successful answer to `initialize`), the server records the session's SHA-256, the upstream server name and the chain id of the caller (`RunState::record_session`; SQLite table `lease_sessions`). Only a request whose token and DPoP proof verified and whose leases are live can open a session, so nothing else can write a binding. The raw id is never stored; the session tag in audit records and logs is the first 12 hex characters of the same hash. A binding is write-once per session and server: the first chain is kept. It is deleted once its chain's root lease is revoked, or has been expired for longer than `[leases] session_retention_seconds` (default 86400), by a background pass every minute (see [config](config.md#leases)); a pruned session then resolves like one the server never saw.
 
 `{"session": "<id>"}` hashes the id, looks up the chains recorded for it (one per upstream the session was opened with, normally one) and then behaves as `chain_id` for each of them, preview included. The answer's `selector` is `{"session_tag": "...", "chain_ids": [...]}`, never the raw id. A session the server has no record of (a wrong id, or one opened before the server recorded sessions) resolves to `chain_ids: []` and matches nothing: a 200 with empty lists, as for an unknown `chain_id`. The proxy's next request on a revoked session's chain is refused (HTTP 401 `lease_revoked` for `initialize`, `ping`, `tools/list` and session `GET`s; a `-32003` denial for `tools/call`). There is no selector for the session tag that audit records and logs show: it is a 48-bit prefix of the hash, so it can match more than one session. Revoke by the raw id, or by the `chain_id` of the record.
 

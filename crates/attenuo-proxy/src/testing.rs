@@ -140,6 +140,9 @@ pub struct FakeMcpServer {
     tool_errors: Vec<(String, Value)>,
     /// `tools/call` names answered with a message in the proxy's stream-end shape.
     lookalike_tools: Vec<String>,
+    /// `tools/call` names answered with an SSE stream that sends one notification and then
+    /// stays open ([`Self::with_hanging_tool`]).
+    hanging_tools: Vec<String>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
@@ -189,6 +192,7 @@ impl FakeMcpServer {
             replay: Vec::new(),
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
+            hanging_tools: Vec::new(),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
@@ -269,6 +273,14 @@ impl FakeMcpServer {
     /// hostile upstream could, to pass for the proxy cutting the call's stream.
     pub fn with_stream_end_lookalike(mut self, name: &str) -> Self {
         self.lookalike_tools.push(name.to_owned());
+        self
+    }
+
+    /// Answer `tools/call` for `name` with an SSE stream that sends one
+    /// `notifications/message` event (`data` "working") and then stays open without an
+    /// answer, as a long call does, until the client or the proxy ends it.
+    pub fn with_hanging_tool(mut self, name: &str) -> Self {
+        self.hanging_tools.push(name.to_owned());
         self
     }
 
@@ -568,6 +580,35 @@ async fn fake_handle(
                 .into_response()
         }
     };
+    let hangs = method_of(&parsed) == Some("tools/call")
+        && parsed["params"]["name"]
+            .as_str()
+            .is_some_and(|n| server.hanging_tools.iter().any(|t| t == n));
+    if hangs {
+        // Recorded as any call is; its answer is never sent.
+        let _ = server.respond_one(&parsed, session_id.as_deref());
+        let first = Bytes::from(format!(
+            "event: message\ndata: {}\n\n",
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "info", "data": "working"}})
+        ));
+        let body = axum::body::Body::from_stream(
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                .chain(futures_util::stream::pending()),
+        );
+        let mut response = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
+            .into_response();
+        if !server.fresh_sessions {
+            if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
+                response.headers_mut().insert("mcp-session-id", sid);
+            }
+        }
+        return response;
+    }
     let reply = match &parsed {
         Value::Array(items) => {
             let replies: Vec<Value> = items

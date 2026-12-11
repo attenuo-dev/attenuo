@@ -1,29 +1,36 @@
 //! `Mcp-Session-Id` binding (SR-11).
 //!
 //! The upstream assigns a session id in a response header to `initialize`; the proxy binds an
-//! id only from that answer, and removes a new one from any other. The proxy
+//! id only from a successful answer (one that is not a JSON-RPC error), and removes a new one
+//! from any other. A binding is keyed by the upstream server and the session id, so an id
+//! one upstream assigned is unknown at every other. The proxy
 //! records which principal the id was assigned to: the originating user (`subject`, `issuer`)
 //! and the chain's root lease, so every agent of one delegation run shares the session and
-//! nobody else can use it. A later request carrying the id must come from the same principal:
+//! nobody else can use it. A later request carrying the id, to the same upstream, must come
+//! from the same principal:
 //!
 //! | Session id in the request | Result |
 //! |---|---|
 //! | none | forwarded; a session id in the answer to `initialize` is bound to the caller |
 //! | bound to the caller | forwarded; the binding's idle timer restarts |
 //! | bound to someone else | 403, JSON-RPC `-32003` with reason `session_mismatch`, audited |
-//! | unknown (never assigned through this proxy, or idle past the TTL) | 404, the MCP signal to start a new session |
+//! | unknown (never assigned through this proxy to this upstream, or idle past the TTL) | 404, the MCP signal to start a new session |
 //!
 //! A response that names a session id already bound to another principal has the header
-//! removed. A successful `DELETE` ends the binding, and so does an upstream `404` to a request
-//! that carried the id (the MCP signal that the session is gone). The registry is in memory
+//! removed. A successful `DELETE` ends the binding, and so does an upstream `404` to a `POST`
+//! or `DELETE` that carried the id (the MCP signal that the session is gone), if the binding
+//! still belongs to the caller then. An upstream `404` to a `GET` ends only the listen
+//! stream: an upstream that serves no listen stream may answer `GET` with `404`. The
+//! registry is in memory
 //! and bounded
 //! (SR-36): expired bindings (idle past the TTL) are dropped as new ones arrive, oldest first and
 //! without a scan, and when every slot holds a live binding a new one is refused, so the
 //! response that would have created it gets `503` with reason `session_registry_full`. A live
 //! binding of another user is never evicted to make room. Each principal (the chain's root lease:
 //! one user's root grant, shared by every agent it delegates to) may hold at most
-//! `max_per_principal` live bindings (SR-49); one more gets `429` with reason
-//! `too_many_sessions`, so one user cannot fill the registry and lock everyone else out. Session
+//! `max_per_principal` live bindings at each upstream (SR-49); one more there gets `429` with
+//! reason `too_many_sessions`, so one user cannot fill the registry and lock everyone else
+//! out, and one upstream cannot use up the share the principal has at the others. Session
 //! ids are secrets that grant access to a session, so logs only carry [`session_tag`], a short
 //! hash prefix.
 //!
@@ -331,35 +338,38 @@ pub enum BindOutcome {
     PrincipalFull,
 }
 
+/// A binding's key: the upstream server's name and the session id. The same id at two
+/// upstreams is two sessions, so a session id one upstream assigned never opens a session at
+/// another.
+type Key = (String, String);
+
+fn key(server: &str, session_id: &str) -> Key {
+    (server.to_owned(), session_id.to_owned())
+}
+
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, Entry>,
-    /// `(last_seen, seq)` to session id, oldest first, so expired entries are found without a
-    /// scan.
-    by_age: BTreeMap<(Instant, u64), String>,
-    /// Live bindings per root lease (SR-49). A lease with none has no key.
-    per_principal: HashMap<LeaseId, usize>,
+    entries: HashMap<Key, Entry>,
+    /// `(last_seen, seq)` to binding key, oldest first, so expired entries are found without
+    /// a scan.
+    by_age: BTreeMap<(Instant, u64), Key>,
+    /// Live bindings per root lease and upstream server (SR-49). A pair with none has no key.
+    per_principal: HashMap<(LeaseId, String), usize>,
     next_seq: u64,
 }
 
 impl Inner {
-    fn insert(
-        &mut self,
-        session_id: &str,
-        owner: SessionOwner,
-        now: Instant,
-        place: Option<SessionPlace>,
-    ) {
-        self.remove(session_id);
+    fn insert(&mut self, k: Key, owner: SessionOwner, now: Instant, place: Option<SessionPlace>) {
+        self.remove(&k);
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.by_age.insert((now, seq), session_id.to_owned());
+        self.by_age.insert((now, seq), k.clone());
         *self
             .per_principal
-            .entry(owner.root_lease.clone())
+            .entry((owner.root_lease.clone(), k.0.clone()))
             .or_default() += 1;
         self.entries.insert(
-            session_id.to_owned(),
+            k,
             Entry {
                 owner,
                 last_seen: now,
@@ -369,36 +379,37 @@ impl Inner {
         );
     }
 
-    fn touch(&mut self, session_id: &str, now: Instant) {
-        if let Some(e) = self.entries.get_mut(session_id) {
+    fn touch(&mut self, k: &Key, now: Instant) {
+        if let Some(e) = self.entries.get_mut(k) {
             let id = self
                 .by_age
                 .remove(&(e.last_seen, e.seq))
-                .unwrap_or_else(|| session_id.to_owned());
+                .unwrap_or_else(|| k.clone());
             e.last_seen = now;
             self.by_age.insert((now, e.seq), id);
         }
     }
 
-    fn remove(&mut self, session_id: &str) {
-        if let Some(e) = self.entries.remove(session_id) {
+    fn remove(&mut self, k: &Key) {
+        if let Some(e) = self.entries.remove(k) {
             self.by_age.remove(&(e.last_seen, e.seq));
-            self.uncount(&e.owner);
+            self.uncount(&e.owner, &k.0);
         }
     }
 
-    fn uncount(&mut self, owner: &SessionOwner) {
-        if let Some(n) = self.per_principal.get_mut(&owner.root_lease) {
+    fn uncount(&mut self, owner: &SessionOwner, server: &str) {
+        let pk = (owner.root_lease.clone(), server.to_owned());
+        if let Some(n) = self.per_principal.get_mut(&pk) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                self.per_principal.remove(&owner.root_lease);
+                self.per_principal.remove(&pk);
             }
         }
     }
 
-    fn held_by(&self, owner: &SessionOwner) -> usize {
+    fn held_by(&self, owner: &SessionOwner, server: &str) -> usize {
         self.per_principal
-            .get(&owner.root_lease)
+            .get(&(owner.root_lease.clone(), server.to_owned()))
             .copied()
             .unwrap_or(0)
     }
@@ -409,16 +420,16 @@ impl Inner {
             if now.saturating_duration_since(*seen) < ttl {
                 break;
             }
-            if let Some((_, id)) = self.by_age.pop_first() {
-                if let Some(e) = self.entries.remove(&id) {
-                    self.uncount(&e.owner);
+            if let Some((_, k)) = self.by_age.pop_first() {
+                if let Some(e) = self.entries.remove(&k) {
+                    self.uncount(&e.owner, &k.0);
                 }
             }
         }
     }
 }
 
-/// The in-memory session id to owner map.
+/// The in-memory map of (upstream server, session id) to owner.
 pub struct SessionRegistry {
     inner: Mutex<Inner>,
     ttl: Duration,
@@ -455,7 +466,8 @@ impl SessionRegistry {
         self
     }
 
-    /// Set the most live bindings one principal (root lease) may hold (SR-49); at least one.
+    /// Set the most live bindings one principal (root lease) may hold at each upstream server
+    /// (SR-49); at least one.
     pub fn with_max_per_principal(mut self, max: usize) -> Self {
         self.max_per_principal = max.max(1);
         self
@@ -470,27 +482,37 @@ impl SessionRegistry {
         now.saturating_duration_since(e.last_seen) >= self.ttl
     }
 
-    /// Is `session_id` bound to `owner`? Refreshes the idle timer when it is.
-    pub fn check(&self, session_id: &str, owner: &SessionOwner, now: Instant) -> SessionCheck {
+    /// Is `session_id` at upstream `server` bound to `owner`? Refreshes the idle timer when it
+    /// is. An id bound at another server only is [`SessionCheck::Unknown`] here.
+    pub fn check(
+        &self,
+        server: &str,
+        session_id: &str,
+        owner: &SessionOwner,
+        now: Instant,
+    ) -> SessionCheck {
+        let k = key(server, session_id);
         let mut inner = self.lock();
-        let (expired, owned) = match inner.entries.get(session_id) {
+        let (expired, owned) = match inner.entries.get(&k) {
             None => return SessionCheck::Unknown,
             Some(e) => (self.expired(e, now), &e.owner == owner),
         };
         if expired {
-            inner.remove(session_id);
+            inner.remove(&k);
             SessionCheck::Unknown
         } else if owned {
-            inner.touch(session_id, now);
+            inner.touch(&k, now);
             SessionCheck::Owned
         } else {
             SessionCheck::Mismatch
         }
     }
 
-    /// Bind `session_id` to `owner`, unless it is live and bound to someone else
-    /// ([`BindOutcome::Taken`]), the owner's root lease already holds `max_per_principal` live
-    /// bindings ([`BindOutcome::PrincipalFull`], SR-49), or the registry is full of live
+    /// Bind `session_id` at upstream `server` to `owner`, unless it is live and bound to
+    /// someone else ([`BindOutcome::Taken`]), the owner's root lease already holds
+    /// `max_per_principal` live bindings at `server` ([`BindOutcome::PrincipalFull`], SR-49:
+    /// counted per upstream, so one upstream cannot use up the share a principal has at
+    /// another), or the registry is full of live
     /// bindings ([`BindOutcome::Full`]). This registry's expired bindings are dropped first,
     /// oldest first, in time proportional to how many expired, so only its live bindings count
     /// against its own limits; a live binding is never evicted.
@@ -499,28 +521,36 @@ impl SessionRegistry {
     /// each pool of the chain. The expired bindings of the other registries in those pools
     /// are not dropped here: each registry drops its own at its next bind or check, or at a
     /// [`SessionPool::sweep`] of a pool that watches it. Until then they hold their places.
-    pub fn bind(&self, session_id: &str, owner: &SessionOwner, now: Instant) -> BindOutcome {
-        self.bind_at(session_id, owner, now).0
+    pub fn bind(
+        &self,
+        server: &str,
+        session_id: &str,
+        owner: &SessionOwner,
+        now: Instant,
+    ) -> BindOutcome {
+        self.bind_at(server, session_id, owner, now).0
     }
 
     /// [`SessionRegistry::bind`], with the bound that refused it when the outcome is
     /// [`BindOutcome::Full`]: the registry's own most, or the pool of the chain that was full.
     pub fn bind_at(
         &self,
+        server: &str,
         session_id: &str,
         owner: &SessionOwner,
         now: Instant,
     ) -> (BindOutcome, Option<FullAt>) {
+        let k = key(server, session_id);
         let mut inner = self.lock();
         inner.purge_expired(now, self.ttl);
-        if let Some(e) = inner.entries.get(session_id) {
+        if let Some(e) = inner.entries.get(&k) {
             if &e.owner != owner {
                 return (BindOutcome::Taken, None);
             }
-            inner.touch(session_id, now);
+            inner.touch(&k, now);
             return (BindOutcome::Bound, None);
         }
-        if inner.held_by(owner) >= self.max_per_principal {
+        if inner.held_by(owner, server) >= self.max_per_principal {
             return (BindOutcome::PrincipalFull, None);
         }
         if inner.entries.len() >= self.max {
@@ -534,7 +564,7 @@ impl SessionRegistry {
             },
             None => None,
         };
-        inner.insert(session_id, owner.clone(), now, place);
+        inner.insert(k, owner.clone(), now, place);
         (BindOutcome::Bound, None)
     }
 
@@ -544,9 +574,24 @@ impl SessionRegistry {
         self.lock().purge_expired(now, self.ttl);
     }
 
-    /// Forget a session (after a successful `DELETE`).
-    pub fn remove(&self, session_id: &str) {
-        self.lock().remove(session_id);
+    /// Forget session `session_id` at upstream `server` (after a successful `DELETE`).
+    pub fn remove(&self, server: &str, session_id: &str) {
+        self.lock().remove(&key(server, session_id));
+    }
+
+    /// Forget session `session_id` at upstream `server` only if it is still bound to `owner`,
+    /// checked under the lock at the time of removal; `true` when it was removed. For an end
+    /// the upstream reported after the request left (its `404`): by then the binding may have
+    /// expired and been bound again to someone else, whose binding must stay.
+    pub fn remove_if_owned(&self, server: &str, session_id: &str, owner: &SessionOwner) -> bool {
+        let k = key(server, session_id);
+        let mut inner = self.lock();
+        if inner.entries.get(&k).is_some_and(|e| &e.owner == owner) {
+            inner.remove(&k);
+            true
+        } else {
+            false
+        }
     }
 
     /// How many bindings the registry holds, expired ones not yet swept included.
@@ -579,6 +624,8 @@ pub fn session_tag(session_id: &str) -> String {
 mod tests {
     use super::*;
 
+    const UP: &str = "up";
+
     fn owner(subject: &str, lease: &str) -> SessionOwner {
         SessionOwner {
             subject: subject.into(),
@@ -592,27 +639,27 @@ mod tests {
         let reg = SessionRegistry::new(Duration::from_secs(10), 10);
         let t = Instant::now();
         let (alice, bob) = (owner("alice", "l1"), owner("bob", "l2"));
-        assert_eq!(reg.check("s1", &alice, t), SessionCheck::Unknown);
-        assert_eq!(reg.bind("s1", &alice, t), BindOutcome::Bound);
-        assert_eq!(reg.check("s1", &alice, t), SessionCheck::Owned);
-        assert_eq!(reg.check("s1", &bob, t), SessionCheck::Mismatch);
+        assert_eq!(reg.check(UP, "s1", &alice, t), SessionCheck::Unknown);
+        assert_eq!(reg.bind(UP, "s1", &alice, t), BindOutcome::Bound);
+        assert_eq!(reg.check(UP, "s1", &alice, t), SessionCheck::Owned);
+        assert_eq!(reg.check(UP, "s1", &bob, t), SessionCheck::Mismatch);
         // The same user under another root lease (another run) is someone else too.
         assert_eq!(
-            reg.check("s1", &owner("alice", "l9"), t),
+            reg.check(UP, "s1", &owner("alice", "l9"), t),
             SessionCheck::Mismatch
         );
         assert_eq!(
-            reg.bind("s1", &bob, t),
+            reg.bind(UP, "s1", &bob, t),
             BindOutcome::Taken,
             "cannot steal a live binding"
         );
         // Use keeps it alive; idleness past the TTL expires it.
         let t2 = t + Duration::from_secs(8);
-        assert_eq!(reg.check("s1", &alice, t2), SessionCheck::Owned);
+        assert_eq!(reg.check(UP, "s1", &alice, t2), SessionCheck::Owned);
         let t3 = t2 + Duration::from_secs(10);
-        assert_eq!(reg.check("s1", &alice, t3), SessionCheck::Unknown);
-        assert_eq!(reg.bind("s1", &bob, t3), BindOutcome::Bound);
-        reg.remove("s1");
+        assert_eq!(reg.check(UP, "s1", &alice, t3), SessionCheck::Unknown);
+        assert_eq!(reg.bind(UP, "s1", &bob, t3), BindOutcome::Bound);
+        reg.remove(UP, "s1");
         assert!(reg.is_empty());
     }
 
@@ -624,28 +671,28 @@ mod tests {
         let (a, b) = (owner("a", "l"), owner("b", "l2"));
         for (i, s) in ["s1", "s2", "s3"].iter().enumerate() {
             assert_eq!(
-                reg.bind(s, &a, t + Duration::from_millis(i as u64)),
+                reg.bind(UP, s, &a, t + Duration::from_millis(i as u64)),
                 BindOutcome::Bound
             );
         }
         // Another user flooding the registry gets nothing, and a's sessions survive.
-        assert_eq!(reg.bind("s4", &b, t), BindOutcome::Full);
+        assert_eq!(reg.bind(UP, "s4", &b, t), BindOutcome::Full);
         assert_eq!(reg.len(), 3);
         for s in ["s1", "s2", "s3"] {
-            assert_eq!(reg.check(s, &a, t), SessionCheck::Owned, "{s}");
+            assert_eq!(reg.check(UP, s, &a, t), SessionCheck::Owned, "{s}");
         }
         // Re-binding an id already held is not a new slot.
-        assert_eq!(reg.bind("s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s1", &a, t), BindOutcome::Bound);
         // Once idle past the TTL, entries are reclaimed, oldest first.
         let later = t + Duration::from_secs(10) + Duration::from_millis(1);
         assert_eq!(
-            reg.check("s3", &a, later - Duration::from_secs(1)),
+            reg.check(UP, "s3", &a, later - Duration::from_secs(1)),
             SessionCheck::Owned
         );
-        assert_eq!(reg.bind("s4", &b, later), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s4", &b, later), BindOutcome::Bound);
         assert_eq!(reg.len(), 2, "s1 and s2 expired, s3 was refreshed");
-        assert_eq!(reg.check("s3", &a, later), SessionCheck::Owned);
-        assert_eq!(reg.check("s1", &a, later), SessionCheck::Unknown);
+        assert_eq!(reg.check(UP, "s3", &a, later), SessionCheck::Owned);
+        assert_eq!(reg.check(UP, "s1", &a, later), SessionCheck::Unknown);
     }
 
     /// SR-49: one principal (root lease) holds at most `max_per_principal` live bindings, other
@@ -655,29 +702,75 @@ mod tests {
         let reg = SessionRegistry::new(Duration::from_secs(10), 100).with_max_per_principal(2);
         let t = Instant::now();
         let (a, a_other_run, b) = (owner("a", "l1"), owner("a", "l3"), owner("b", "l2"));
-        assert_eq!(reg.bind("s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s1", &a, t), BindOutcome::Bound);
         assert_eq!(
-            reg.bind("s2", &a, t + Duration::from_secs(1)),
+            reg.bind(UP, "s2", &a, t + Duration::from_secs(1)),
             BindOutcome::Bound
         );
-        assert_eq!(reg.bind("s3", &a, t), BindOutcome::PrincipalFull);
+        assert_eq!(reg.bind(UP, "s3", &a, t), BindOutcome::PrincipalFull);
         // Re-binding a held id is not a new slot.
-        assert_eq!(reg.bind("s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s1", &a, t), BindOutcome::Bound);
         // Other principals, including another root grant of the same user, are unaffected.
-        assert_eq!(reg.bind("b1", &b, t), BindOutcome::Bound);
-        assert_eq!(reg.bind("x1", &a_other_run, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "b1", &b, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "x1", &a_other_run, t), BindOutcome::Bound);
         // A removed binding frees a slot.
-        reg.remove("s2");
-        assert_eq!(reg.bind("s3", &a, t), BindOutcome::Bound);
-        assert_eq!(reg.bind("s4", &a, t), BindOutcome::PrincipalFull);
+        reg.remove(UP, "s2");
+        assert_eq!(reg.bind(UP, "s3", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s4", &a, t), BindOutcome::PrincipalFull);
         // Expired bindings stop counting: s1 and s3 were last seen at t.
         let later = t + Duration::from_secs(10);
-        assert_eq!(reg.bind("s4", &a, later), BindOutcome::Bound);
-        assert_eq!(reg.bind("s5", &a, later), BindOutcome::Bound);
-        assert_eq!(reg.bind("s6", &a, later), BindOutcome::PrincipalFull);
+        assert_eq!(reg.bind(UP, "s4", &a, later), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s5", &a, later), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s6", &a, later), BindOutcome::PrincipalFull);
         let inner = reg.lock();
         let counted: usize = inner.per_principal.values().sum();
         assert_eq!(counted, inner.entries.len());
+    }
+
+    /// A binding is keyed by upstream and session id: the same id at another upstream is
+    /// unknown there and binds apart, and the SR-49 share is counted at each upstream, so a
+    /// principal at its share at one upstream still binds at another.
+    #[test]
+    fn bindings_and_the_share_are_per_upstream() {
+        let reg = SessionRegistry::new(Duration::from_secs(10), 100).with_max_per_principal(2);
+        let t = Instant::now();
+        let (a, b) = (owner("a", "l1"), owner("b", "l2"));
+        assert_eq!(reg.bind("bad", "s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind("bad", "s2", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind("bad", "s3", &a, t), BindOutcome::PrincipalFull);
+        assert_eq!(reg.check("good", "s1", &a, t), SessionCheck::Unknown);
+        assert_eq!(reg.bind("good", "s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind("good", "g2", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind("good", "g3", &a, t), BindOutcome::PrincipalFull);
+        // The same id at another upstream can be someone else's.
+        assert_eq!(reg.bind("other", "s1", &b, t), BindOutcome::Bound);
+        assert_eq!(reg.check("bad", "s1", &a, t), SessionCheck::Owned);
+        assert_eq!(reg.check("other", "s1", &a, t), SessionCheck::Mismatch);
+        // Removing at one upstream leaves the same id at another.
+        reg.remove("bad", "s1");
+        assert_eq!(reg.check("bad", "s1", &a, t), SessionCheck::Unknown);
+        assert_eq!(reg.check("good", "s1", &a, t), SessionCheck::Owned);
+        assert_eq!(reg.bind("bad", "s3", &a, t), BindOutcome::Bound);
+        let inner = reg.lock();
+        let counted: usize = inner.per_principal.values().sum();
+        assert_eq!(counted, inner.entries.len());
+    }
+
+    /// `remove_if_owned` removes only a binding still held by the owner named, at the
+    /// upstream named: one that expired and was bound again to someone else stays.
+    #[test]
+    fn remove_if_owned_leaves_another_owners_binding() {
+        let reg = SessionRegistry::new(Duration::from_secs(10), 100);
+        let t = Instant::now();
+        let (a, b) = (owner("a", "l1"), owner("b", "l2"));
+        assert_eq!(reg.bind(UP, "s1", &a, t), BindOutcome::Bound);
+        let later = t + Duration::from_secs(10);
+        assert_eq!(reg.bind(UP, "s1", &b, later), BindOutcome::Bound);
+        assert!(!reg.remove_if_owned(UP, "s1", &a));
+        assert!(!reg.remove_if_owned("elsewhere", "s1", &b));
+        assert_eq!(reg.check(UP, "s1", &b, later), SessionCheck::Owned);
+        assert!(reg.remove_if_owned(UP, "s1", &b));
+        assert!(reg.is_empty());
     }
 
     #[test]
@@ -686,17 +779,17 @@ mod tests {
         let t = Instant::now();
         let a = owner("a", "l");
         for i in 0..50u64 {
-            reg.bind(&format!("s{i}"), &a, t + Duration::from_millis(i));
+            reg.bind(UP, &format!("s{i}"), &a, t + Duration::from_millis(i));
         }
         for i in (0..50u64).step_by(2) {
             assert_eq!(
-                reg.check(&format!("s{i}"), &a, t + Duration::from_secs(3)),
+                reg.check(UP, &format!("s{i}"), &a, t + Duration::from_secs(3)),
                 SessionCheck::Owned
             );
         }
-        reg.remove("s1");
+        reg.remove(UP, "s1");
         // Odd ones (never refreshed) expire; even ones (refreshed at +3 s) do not.
-        reg.bind("new", &a, t + Duration::from_secs(6));
+        reg.bind(UP, "new", &a, t + Duration::from_secs(6));
         assert_eq!(reg.len(), 26);
         let inner = reg.lock();
         assert_eq!(inner.by_age.len(), inner.entries.len());
@@ -717,24 +810,24 @@ mod tests {
         let t = Instant::now();
         let (alice, bob) = (owner("alice", "la"), owner("bob", "lb"));
         for i in 0..3 {
-            assert_eq!(a.bind(&format!("a{i}"), &alice, t), BindOutcome::Bound);
+            assert_eq!(a.bind(UP, &format!("a{i}"), &alice, t), BindOutcome::Bound);
         }
         // A at its share: refused, and the total is not touched.
-        assert_eq!(a.bind("a3", &alice, t), BindOutcome::Full);
+        assert_eq!(a.bind(UP, "a3", &alice, t), BindOutcome::Full);
         assert_eq!((pa.held(), total.held()), (3, 3));
         // B still gets its sessions, up to what the total leaves.
-        assert_eq!(b.bind("b0", &bob, t), BindOutcome::Bound);
-        assert_eq!(b.bind("b1", &bob, t), BindOutcome::Bound);
+        assert_eq!(b.bind(UP, "b0", &bob, t), BindOutcome::Bound);
+        assert_eq!(b.bind(UP, "b1", &bob, t), BindOutcome::Bound);
         // The total is full: B is refused below its own share, and B's pool is not touched.
-        assert_eq!(b.bind("b2", &bob, t), BindOutcome::Full);
+        assert_eq!(b.bind(UP, "b2", &bob, t), BindOutcome::Full);
         assert_eq!((pb.held(), total.held()), (2, 5));
         // Rebinding a held id takes no new place.
-        assert_eq!(a.bind("a0", &alice, t), BindOutcome::Bound);
+        assert_eq!(a.bind(UP, "a0", &alice, t), BindOutcome::Bound);
         assert_eq!(total.held(), 5);
         // A removed binding gives its places back in every pool.
-        a.remove("a0");
+        a.remove(UP, "a0");
         assert_eq!((pa.held(), total.held()), (2, 4));
-        assert_eq!(b.bind("b2", &bob, t), BindOutcome::Bound);
+        assert_eq!(b.bind(UP, "b2", &bob, t), BindOutcome::Bound);
         assert_eq!((pb.held(), total.held()), (3, 5));
     }
 
@@ -747,25 +840,25 @@ mod tests {
         let t = Instant::now();
         let a = owner("a", "l");
         for i in 0..4 {
-            assert_eq!(reg.bind(&format!("s{i}"), &a, t), BindOutcome::Bound);
+            assert_eq!(reg.bind(UP, &format!("s{i}"), &a, t), BindOutcome::Bound);
         }
         pool.set_most(2);
         for i in 0..4 {
-            assert_eq!(reg.check(&format!("s{i}"), &a, t), SessionCheck::Owned);
+            assert_eq!(reg.check(UP, &format!("s{i}"), &a, t), SessionCheck::Owned);
         }
-        assert_eq!(reg.bind("s4", &a, t), BindOutcome::Full);
-        reg.remove("s0");
-        reg.remove("s1");
+        assert_eq!(reg.bind(UP, "s4", &a, t), BindOutcome::Full);
+        reg.remove(UP, "s0");
+        reg.remove(UP, "s1");
         assert_eq!(
-            reg.bind("s4", &a, t),
+            reg.bind(UP, "s4", &a, t),
             BindOutcome::Full,
             "2 held, the most is 2"
         );
-        reg.remove("s2");
-        assert_eq!(reg.bind("s4", &a, t), BindOutcome::Bound);
+        reg.remove(UP, "s2");
+        assert_eq!(reg.bind(UP, "s4", &a, t), BindOutcome::Bound);
         assert_eq!(pool.held(), 2);
         pool.set_most(10);
-        assert_eq!(reg.bind("s5", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s5", &a, t), BindOutcome::Bound);
     }
 
     /// Places come back on every way a binding ends: removed, expired (swept by a later bind,
@@ -778,14 +871,14 @@ mod tests {
         let a = owner("a", "l");
         let reg = SessionRegistry::new(Duration::from_secs(10), 100).with_pool(Arc::clone(&pool));
         for i in 0..5 {
-            assert_eq!(reg.bind(&format!("s{i}"), &a, t), BindOutcome::Bound);
+            assert_eq!(reg.bind(UP, &format!("s{i}"), &a, t), BindOutcome::Bound);
         }
-        reg.remove("s0");
+        reg.remove(UP, "s0");
         assert_eq!((pool.held(), total.held()), (4, 4));
         let later = t + Duration::from_secs(10);
-        assert_eq!(reg.check("s1", &a, later), SessionCheck::Unknown);
+        assert_eq!(reg.check(UP, "s1", &a, later), SessionCheck::Unknown);
         assert_eq!((pool.held(), total.held()), (3, 3));
-        assert_eq!(reg.bind("new", &a, later), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "new", &a, later), BindOutcome::Bound);
         assert_eq!(
             (pool.held(), total.held()),
             (1, 1),
@@ -812,8 +905,8 @@ mod tests {
             panic!("poison the lock");
         })
         .join();
-        assert_eq!(reg.bind("p", &a, t), BindOutcome::Bound);
-        reg.remove("p");
+        assert_eq!(reg.bind(UP, "p", &a, t), BindOutcome::Bound);
+        reg.remove(UP, "p");
         assert_eq!((pool.held(), total.held()), (0, 0));
     }
 
@@ -840,8 +933,8 @@ mod tests {
                         let a = owner("a", &format!("l{r}-{w}"));
                         for i in 0..200 {
                             let id = format!("{r}-{w}-{i}");
-                            if reg.bind(&id, &a, t) == BindOutcome::Bound && i % 3 == 0 {
-                                reg.remove(&id);
+                            if reg.bind(UP, &id, &a, t) == BindOutcome::Bound && i % 3 == 0 {
+                                reg.remove(UP, &id);
                             }
                         }
                     });
@@ -871,20 +964,20 @@ mod tests {
         let (q, b) = (owner("q", "lq"), owner("b", "lb"));
         for i in 0..3 {
             assert_eq!(
-                quiet.bind(&format!("q{i}"), &q, clock.now()),
+                quiet.bind(UP, &format!("q{i}"), &q, clock.now()),
                 BindOutcome::Bound
             );
         }
-        assert_eq!(busy.bind("b0", &b, clock.now()), BindOutcome::Bound);
+        assert_eq!(busy.bind(UP, "b0", &b, clock.now()), BindOutcome::Bound);
         clock.advance(ttl);
         // The quiet registry's bindings expired, but it has not bound or checked since: the
         // busy one's own bind drops only its own expired binding.
         assert_eq!(
-            busy.bind_at("b1", &b, clock.now()),
+            busy.bind_at(UP, "b1", &b, clock.now()),
             (BindOutcome::Bound, None)
         );
         assert_eq!(
-            busy.bind_at("b2", &b, clock.now()),
+            busy.bind_at(UP, "b2", &b, clock.now()),
             (BindOutcome::Full, Some(FullAt::Pool("pool"))),
             "the quiet registry's expired bindings still hold 3 places"
         );
@@ -893,7 +986,7 @@ mod tests {
         assert_eq!((pool.held(), quiet.len()), (1, 0));
         for i in 2..5 {
             assert_eq!(
-                busy.bind(&format!("b{i}"), &b, clock.now()),
+                busy.bind(UP, &format!("b{i}"), &b, clock.now()),
                 BindOutcome::Bound
             );
         }
@@ -917,30 +1010,30 @@ mod tests {
         let t = Instant::now();
         let a = owner("a", "la");
         let reg = SessionRegistry::new(Duration::from_secs(10), 100).with_pool(Arc::clone(&share));
-        assert_eq!(reg.bind_at("s0", &a, t), (BindOutcome::Bound, None));
+        assert_eq!(reg.bind_at(UP, "s0", &a, t), (BindOutcome::Bound, None));
         assert_eq!(
-            reg.bind_at("s1", &a, t),
+            reg.bind_at(UP, "s1", &a, t),
             (BindOutcome::Full, Some(FullAt::Pool("tenant_share")))
         );
         share.set_most(5);
         let other =
             SessionRegistry::new(Duration::from_secs(10), 100).with_pool(Arc::clone(&whole));
-        assert_eq!(other.bind("o0", &a, t), BindOutcome::Bound);
-        assert_eq!(other.bind("o1", &a, t), BindOutcome::Bound);
+        assert_eq!(other.bind(UP, "o0", &a, t), BindOutcome::Bound);
+        assert_eq!(other.bind(UP, "o1", &a, t), BindOutcome::Bound);
         assert_eq!(
-            reg.bind_at("s1", &a, t),
+            reg.bind_at(UP, "s1", &a, t),
             (BindOutcome::Full, Some(FullAt::Pool("whole")))
         );
         whole.set_most(10);
-        assert_eq!(reg.bind("s1", &a, t), BindOutcome::Bound);
+        assert_eq!(reg.bind(UP, "s1", &a, t), BindOutcome::Bound);
         assert_eq!(
-            reg.bind_at("s2", &a, t),
+            reg.bind_at(UP, "s2", &a, t),
             (BindOutcome::Full, Some(FullAt::Pool("tenants_total")))
         );
         let small = SessionRegistry::new(Duration::from_secs(10), 1).with_pool(Arc::clone(&whole));
-        assert_eq!(small.bind("x0", &a, t), BindOutcome::Bound);
+        assert_eq!(small.bind(UP, "x0", &a, t), BindOutcome::Bound);
         assert_eq!(
-            small.bind_at("x1", &a, t),
+            small.bind_at(UP, "x1", &a, t),
             (BindOutcome::Full, Some(FullAt::Registry))
         );
         assert_eq!(FullAt::Registry.as_str(), "registry_max");

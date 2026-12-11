@@ -190,7 +190,9 @@ async fn too_few_recheck_denials_still_name_a_real_record() {
 }
 
 /// The same when the lease refusal record cannot be written either: the call is still
-/// stopped, and its answer names no id at all, nil or otherwise.
+/// stopped, and its answer names no id at all, nil or otherwise. With no record to name, a
+/// single call is answered `401`, as a lease refused before the decision is: only the proxy
+/// sends `401`, so a client can trust it says the lease is gone.
 #[tokio::test]
 async fn too_few_recheck_denials_and_no_record_name_no_id() {
     let s = setup().await;
@@ -213,8 +215,35 @@ async fn too_few_recheck_denials_and_no_record_name_no_id() {
         "{:?}",
         resp.headers()
     );
+    assert_eq!(resp.status(), 401);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], json!(CODE_DENIED), "{body}");
+    assert_eq!(body["error"]["code"], json!(CODE_UNAUTHORIZED), "{body}");
+    // The authorizer gave no denial to take the reason from.
+    assert_eq!(body["error"]["data"]["reason"], "lease_error", "{body}");
     assert!(body["error"]["data"].get("decision_id").is_none(), "{body}");
     assert!(s.upstream.recorded_calls().is_empty());
+}
+
+/// The gateway route answers the same unnamed stop `401` too.
+#[tokio::test]
+async fn too_few_recheck_denials_and_no_record_are_a_gateway_401() {
+    let s = setup().await;
+    s.authorizer.answer_no_recheck_denials(true);
+    s.authorizer.fail_rejections(true);
+    s.authorizer.revoke_after_next_allow(BEARER);
+    let resp = s
+        .client
+        .post(s.proxy.url("/ext-authz/v1/mcp/s"))
+        .bearer_auth(BEARER)
+        .header("x-attenuo-gateway-secret", GATEWAY_SECRET)
+        .header("x-envoy-auth-partial-body", "false")
+        .body(call(1).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert!(resp
+        .headers()
+        .get(attenuo_proxy::DECISION_ID_HEADER)
+        .is_none());
 }

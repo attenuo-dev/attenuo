@@ -778,6 +778,44 @@ async fn an_upstreams_own_lease_revoked_error_does_not_end_it() {
     }
 }
 
+/// A lease revoked while the answer to a `tools/call` streams: the proxy ends the stream with
+/// its stream-end event (`id: null`, `-32001`, `lease_revoked`). The client gets it as the
+/// call's answer (with the call's id), and the connector ends with status 3 at once, with no
+/// further request from the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_during_a_streamed_call_ends_it() {
+    let fake = FakeMcpServer::new(&["read_file", "slow"])
+        .with_tool_annotations("slow", json!({"readOnlyHint": true}))
+        .with_hanging_tool("slow");
+    let s = setup(fake, |cfg| cfg.proxy.stream_recheck_seconds = 1).await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    c.initialize().await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+                  "params":{"name":"slow","arguments":{}}}))
+        .await;
+    // The call's stream is open: its first event reached the client.
+    let v = c.recv().await;
+    assert_eq!(v["params"]["data"], "working", "{v}");
+
+    let mut revoke = attenuo();
+    revoke
+        .env("ATTENUO_ADMIN_TOKEN", &s.admin)
+        .args(["--server", &s.url, "lease", "revoke", "--user", "alice"]);
+    ok(&run(revoke).await);
+    let v = c.recv().await;
+    assert_eq!(v["id"], 7, "{v}");
+    assert_eq!(v["error"]["code"], -32001, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let (code, stderr) = c.wait_exit().await;
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(
+        stderr.matches("the lease was revoked").count(),
+        1,
+        "{stderr}"
+    );
+}
+
 /// A listen stream that carries an upstream's error saying `lease_revoked` (`id: null`, but
 /// not the `-32001` of the proxy's stream-end event, which the proxy would have rewritten)
 /// does not end the connector: the stream's next notification still reaches stdout, and stdin
@@ -1349,6 +1387,8 @@ struct Sessions {
     lose_all: AtomicBool,
     /// A message sent first on each listen stream.
     listen_first: std::sync::Mutex<Option<Value>>,
+    /// The session of each `DELETE`, in order.
+    deleted: std::sync::Mutex<Vec<String>>,
 }
 
 async fn session_server(st: Arc<Sessions>) -> Spawned {
@@ -1435,7 +1475,16 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 .into_response()
         }
     };
-    spawn_router(axum::Router::new().route("/mcp/github", get(listen).post(post)))
+    let delete = move |headers: HeaderMap| {
+        let st = st.clone();
+        async move {
+            if let Some(s) = sent(&headers) {
+                st.deleted.lock().unwrap().push(s);
+            }
+            StatusCode::OK
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp/github", get(listen).post(post).delete(delete)))
         .await
         .unwrap()
 }
@@ -1499,11 +1548,23 @@ async fn a_lost_session_is_opened_again_with_the_clients_initialize() {
     let v = c.ask(json!(3), "echo").await;
     assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
     assert_eq!(st.attempts.load(Ordering::SeqCst), 3);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(st.attempts.load(Ordering::SeqCst), 3);
-    // Ready again: the next request opens a new session.
+    // Ready again: a request after the pause (1 s after the failed try) opens a new session.
+    // A request in the pause gets `session_ended` and tries nothing; nothing tries on its
+    // own, so the new session is the only try after the failed one, however long this takes.
     st.fail_init.store(false, Ordering::SeqCst);
-    let v = c.ask(json!(4), "echo").await;
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut id = 100;
+    let v = loop {
+        id += 1;
+        let v = c.ask(json!(id), "echo").await;
+        if v["result"].is_object() {
+            break v;
+        }
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+        assert_eq!(st.attempts.load(Ordering::SeqCst), 3, "a try in the pause");
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(v["result"]["session"], "s-3", "{v}");
     assert_eq!(st.attempts.load(Ordering::SeqCst), 4);
 
@@ -1517,13 +1578,30 @@ async fn a_lost_session_is_opened_again_with_the_clients_initialize() {
 /// session at once (each `initialize` opens one, every request on it gets `404`). Each request
 /// used to send the client's `initialize` again and open one more session. Now a new session
 /// that no request could use makes the next try wait 1, 2, 4, ... s, and a request in the
-/// pause gets `session_ended` at once. When the upstream works again, a request after the
-/// pause opens a session that lasts, and the next loss opens a new one at once.
+/// pause gets `session_ended` at once. Each new session that will not be used is ended with
+/// `DELETE`. When the upstream works again, a request after the pause opens a session that
+/// lasts, and the next loss opens a new one at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upstream_that_loses_every_session_does_not_make_each_request_open_one() {
+    /// Tries that may start within `elapsed` of the first: the pauses after each are 1, 2, 4,
+    /// 8, 16 s, then 30 s each (`backoff`), so try `n + 1` starts at least the sum of the
+    /// first `n` pauses after the first.
+    fn most_tries(elapsed: Duration) -> usize {
+        let mut at = Duration::ZERO;
+        let mut tries = 1;
+        for n in 1u32.. {
+            at += Duration::from_secs(1u64 << (n - 1).min(5)).min(Duration::from_secs(30));
+            if at > elapsed {
+                break;
+            }
+            tries += 1;
+        }
+        tries
+    }
     let st = Arc::new(Sessions::default());
     st.lose_all.store(true, Ordering::SeqCst);
     let server = session_server(st.clone()).await;
+    // Before any try: an upper bound on the time since the first.
     let started = std::time::Instant::now();
     let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
     c.initialize().await;
@@ -1531,20 +1609,22 @@ async fn an_upstream_that_loses_every_session_does_not_make_each_request_open_on
         let v = c.ask(json!(i), "echo").await;
         assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
     }
-    // The client's initialize, one try at once, and one more try for each pause that could
-    // have ended meanwhile (they end 1, 3, 7, 15, ... s after the first try).
-    let elapsed = started.elapsed().as_secs();
-    let pauses = (1..=6u32).filter(|k| (1u64 << k) - 1 <= elapsed).count();
+    // The client's initialize, then the tries the pauses allow in the time this took (one
+    // at once, at most), whether that is a second or a minute.
+    let elapsed = started.elapsed();
     let attempts = st.attempts.load(Ordering::SeqCst);
     assert!(
-        (2..=2 + pauses).contains(&attempts),
-        "{attempts} initialize requests in {elapsed} s; stderr:\n{}",
+        (2..=1 + most_tries(elapsed)).contains(&attempts),
+        "{attempts} initialize requests in {elapsed:?}; stderr:\n{}",
         c.stderr()
     );
+    // Every session a try opened, and no request could use, was ended.
+    let opened: Vec<String> = (2..=attempts).map(|n| format!("s-{n}")).collect();
+    assert_eq!(*st.deleted.lock().unwrap(), opened);
 
-    // The upstream works again: after the pause, a request gets its answer.
+    // The upstream works again: after the pause (30 s at most), a request gets its answer.
     st.lose_all.store(false, Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + WAIT;
+    let deadline = std::time::Instant::now() + WAIT + Duration::from_secs(30);
     let mut id = 100;
     loop {
         id += 1;

@@ -23,7 +23,8 @@
 //!   stream, is final: requests in flight are answered with an error, nothing more is sent,
 //!   no new token is fetched, and the process exits with status 3. Only when attenuo says it
 //!   ([`attenuo_says_revoked`]): an upstream's own error that says `lease_revoked` is passed
-//!   on like any other answer.
+//!   on like any other answer. A message is judged as it came, before the request's id is
+//!   put in its `"id": null`, so the proxy's stream-end event on a call's answer still ends it.
 //! - **Requests** may be in flight together, up to `--max-in-flight`; stdin is not held up
 //!   by a slow call. `initialize` and notifications are sent in the order they are read.
 //!   A request that gets no answer (the network, a timeout, an HTTP error without a JSON-RPC
@@ -35,7 +36,8 @@
 //!   the proxy no longer knows the session (`404`), they are sent again once to open a new
 //!   one (the answer is not written), and the request is sent once more. When the last new
 //!   session did not last (no request got a `2xx` on it), the next is opened only after a
-//!   pause of 1, 2, 4, ... s (at most [`MAX_BACKOFF`]); a request in the pause gets an error.
+//!   pause of 1, 2, 4, ... s (at most [`MAX_BACKOFF`], on the monotonic clock); a request in
+//!   the pause gets an error. A new session that will not be used is ended with `DELETE`.
 //! - **Listen stream.** After `notifications/initialized`, a `GET` opens the server-to-client
 //!   stream. `405` (the upstream has none) ends it quietly. Its requests and notifications are
 //!   written to stdout; it is opened again, with a growing pause, when it ends.
@@ -1121,13 +1123,14 @@ struct Req<'a> {
     tracked: bool,
 }
 
-/// The tries to open a new session for a lost one ([`Conn::resume`]).
+/// The tries to open a new session for a lost one ([`Conn::resume`]). Times are of the
+/// monotonic clock: a change of the wall clock neither shortens nor stretches a pause.
 #[derive(Default)]
 struct Resumes {
     /// The time and the error of the last try that failed.
-    failed: Option<(i64, String)>,
+    failed: Option<(tokio::time::Instant, String)>,
     /// When the last try started.
-    last_try: Option<i64>,
+    last_try: Option<tokio::time::Instant>,
 }
 
 /// What the parts of the connector share.
@@ -1469,7 +1472,7 @@ impl Conn {
     /// (at most [`MAX_BACKOFF`]); a request in that pause gets `session_ended` at once, so
     /// such an upstream cannot make each request open a session.
     async fn resume(self: &Arc<Self>, lost: &str) -> Result<(), Failure> {
-        let asked = now_ms();
+        let asked = tokio::time::Instant::now();
         let mut tries = self.resuming.lock().await;
         if self.session().as_deref() != Some(lost) {
             // Another request opened a new one already.
@@ -1482,19 +1485,19 @@ impl Conn {
         }
         let in_a_row = self.lost_in_a_row.load(Ordering::SeqCst);
         if let Some(last) = tries.last_try.filter(|_| in_a_row > 0) {
-            let next = last.saturating_add(ms(backoff(in_a_row)));
+            let next = last + backoff(in_a_row);
             if asked < next {
                 return Err(fail(
                     "session_ended",
                     format!(
                         "attenuo connect: the MCP session has ended, and the last new one did \
                          not last; the next is opened in {} s at the earliest",
-                        (next - asked + 999) / 1000
+                        (next - asked).as_millis().div_ceil(1000)
                     ),
                 ));
             }
         }
-        tries.last_try = Some(now_ms());
+        tries.last_try = Some(tokio::time::Instant::now());
         self.lost_in_a_row
             .store(in_a_row.saturating_add(1), Ordering::SeqCst);
         match self.replay().await {
@@ -1516,7 +1519,7 @@ impl Conn {
                     bare(&f.message)
                 );
                 errln!("{}; the next request tries again", escape_quoted(&why));
-                tries.failed = Some((now_ms(), why.clone()));
+                tries.failed = Some((tokio::time::Instant::now(), why.clone()));
                 Err(fail("session_ended", why))
             }
         }
@@ -1552,38 +1555,57 @@ impl Conn {
             mode: Mode::Replay,
             tracked: false,
         };
-        let answered = if Self::is_sse(&resp) {
-            self.relay_sse(resp, req).await?
-        } else {
-            let decisions = Self::decisions(&resp);
-            let bytes = self.read_bounded(resp, self.max_message).await?;
-            self.relay_json(status, decisions.as_deref(), &bytes, req, false)
-                .await?
-        };
-        if !answered {
-            return Err(fail("session_ended", "initialize got no result"));
+        let opened = async {
+            let answered = if Self::is_sse(&resp) {
+                self.relay_sse(resp, req).await?
+            } else {
+                let decisions = Self::decisions(&resp);
+                let bytes = self.read_bounded(resp, self.max_message).await?;
+                self.relay_json(status, decisions.as_deref(), &bytes, req, false)
+                    .await?
+            };
+            if !answered {
+                return Err(fail("session_ended", "initialize got no result"));
+            }
+            if let Some(n) = initialized {
+                let body = serde_json::to_vec(&n).unwrap_or_default();
+                let resp = self.post(&body, &token, session.as_deref(), true).await?;
+                if !resp.status().is_success() {
+                    return Err(fail(
+                        "session_ended",
+                        format!(
+                            "notifications/initialized was answered HTTP {}",
+                            resp.status()
+                        ),
+                    ));
+                }
+            }
+            Ok(())
         }
-        if let Some(n) = initialized {
-            let body = serde_json::to_vec(&n).unwrap_or_default();
-            let resp = self.post(&body, &token, session.as_deref(), true).await?;
-            if !resp.status().is_success() {
-                return Err(fail(
-                    "session_ended",
-                    format!(
-                        "notifications/initialized was answered HTTP {}",
-                        resp.status()
-                    ),
-                ));
+        .await;
+        match opened {
+            Ok(()) => {
+                self.set_session(session);
+                Ok(())
+            }
+            Err(f) => {
+                // A session that will not be used is ended, so it holds nothing at the proxy
+                // or the upstream. Not after a revocation: nothing more is sent then.
+                if let Some(s) = session.filter(|_| !self.tokens.is_revoked()) {
+                    self.delete_session(&s, &token).await;
+                }
+                Err(f)
             }
         }
-        self.set_session(session);
-        Ok(())
     }
 
     /// Write one message that came back for `req`, in an answer described by `origin`. `true`
     /// when it is the request's answer (with [`Mode::Replay`], a result).
     async fn relay_one(&self, mut v: Value, req: Req<'_>, origin: Origin<'_>) -> bool {
         let response = is_response(&v);
+        // Judged on the message as it came: the proxy's stream-end event has a null id, which
+        // the fill below would replace with the request's.
+        let revoked = response && attenuo_says_revoked(&v, origin);
         let answered = match req.id {
             Some(id) if response => {
                 fill_null_id(&mut v, id);
@@ -1602,7 +1624,6 @@ impl Conn {
                 }
             }
         }
-        let revoked = response && attenuo_says_revoked(&v, origin);
         match (req.mode, req.id) {
             (Mode::Replay, _) => {}
             (_, Some(id)) if answered => self.emit_answer(id, &v, req.tracked).await,
@@ -1777,10 +1798,15 @@ impl Conn {
             return;
         };
         let token = self.tokens.current().token;
+        self.delete_session(&session, &token).await;
+    }
+
+    /// `DELETE` session `session`. A server without sessions may answer `405`.
+    async fn delete_session(&self, session: &str, token: &str) {
         let mut req = self
             .http
             .delete(&self.url)
-            .bearer_auth(&*token)
+            .bearer_auth(token)
             .header("mcp-session-id", session)
             .timeout(STOP_GRACE);
         if let Some(p) = self.protocol() {
