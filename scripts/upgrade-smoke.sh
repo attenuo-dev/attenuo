@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Upgrade a database written by a released attenuo to this checkout, then try to go back.
 #
-#   scripts/upgrade-smoke.sh                 old release v0.2.1
-#   OLD_REF=v0.2.0 scripts/upgrade-smoke.sh
+#   scripts/upgrade-smoke.sh                 old release v0.3.0
+#   OLD_REF=v0.2.1 scripts/upgrade-smoke.sh
 #
 # What it does (docs/guides/upgrading.md):
 #
@@ -25,7 +25,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-OLD_REF="${OLD_REF:-v0.2.1}"
+OLD_REF="${OLD_REF:-v0.3.0}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/attenuo-upgrade-smoke.XXXXXX")"
 PIDS=()
