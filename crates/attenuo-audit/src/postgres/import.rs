@@ -607,6 +607,7 @@ pub(crate) const TENANT_EXPORT_CURSORS: TableSpec = TableSpec {
         ("delivered_at", OptText),
         ("created_at", Text),
         ("blind_key", Blob),
+        ("blind_key_wrapped", OptBlob),
     ],
     sqlite_order: "tenant, name",
     pg_order: "tenant COLLATE \"C\", name COLLATE \"C\"",

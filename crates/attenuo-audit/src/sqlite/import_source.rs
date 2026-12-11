@@ -675,9 +675,9 @@ impl Source {
         for table in crate::postgres::import::ENCRYPTION_TABLES
             .iter()
             .copied()
-            .chain(["audit_export_cursors"])
+            .chain(["audit_export_cursors", "tenant_export_cursors"])
         {
-            let filter = if table == "audit_export_cursors" {
+            let filter = if table.ends_with("_export_cursors") {
                 " WHERE blind_key_wrapped IS NOT NULL"
             } else {
                 ""

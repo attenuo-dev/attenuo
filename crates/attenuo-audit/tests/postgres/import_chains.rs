@@ -911,6 +911,15 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         "bad_value",
     );
     assert!(why.contains("keeps a row at seq 0"), "{why}");
+    // A tenant's export cursor whose blind key is wrapped (customer-held keys, schema 21),
+    // which this version does not import, as the default chain's.
+    let why = try_file(
+        "wrapped-cursor.db",
+        "UPDATE tenant_export_cursors SET blind_key = NULL, blind_key_wrapped = randomblob(40) \
+         WHERE tenant = 'acme'",
+        "encryption",
+    );
+    assert!(why.contains("tenant_export_cursors"), "{why}");
     // A seq that is not an integer, under the floor: refused as any other row there.
     let why = try_file(
         "below-floor-real.db",
