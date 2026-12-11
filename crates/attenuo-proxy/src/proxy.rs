@@ -1293,6 +1293,23 @@ async fn adopt_session(
     }
 }
 
+/// The upstream answered `404` to a request that carried session id `sid` (which the session
+/// gate found bound to the caller): in MCP that says the session is gone, so its binding ends
+/// here too and stops counting against the principal's share (SR-49). Otherwise an upstream
+/// that answers `404` to every session (hostile, or broken) would make a client that opens a
+/// new session on `404` use up the principal's bindings, and every upstream would refuse it
+/// `too_many_sessions` until they expired. The proxy never answers `404` itself past the
+/// session gate, so `404` here is the upstream's.
+fn forget_lost_session(state: &AppState, sid: Option<&str>, response: &Response) {
+    if let Some(sid) = sid.filter(|_| response.status() == StatusCode::NOT_FOUND) {
+        tracing::info!(
+            session = %session_tag(sid),
+            "upstream answered 404 for the session; binding ended"
+        );
+        state.sessions.remove(sid);
+    }
+}
+
 /// After [`adopt_session`]: the digest of the session id the response still carries when the
 /// request did not carry it (an `initialize` the upstream answered with a new session that
 /// the proxy bound to the caller), for [`Authorizer::record_session`], so the session can be
@@ -1781,6 +1798,7 @@ async fn passthrough_request(
             ),
             Err(f) => return upstream_error(f),
         };
+        forget_lost_session(&state, session_id.as_deref(), &response);
         match (is_delete, session_id.as_deref()) {
             (true, Some(sid)) if response.status().is_success() => state.sessions.remove(sid),
             (true, _) => {}
@@ -2137,6 +2155,7 @@ async fn post_request(
             &mut timing,
         )
         .await;
+        forget_lost_session(state, session_id.as_deref(), &response);
         adopt_session(
             state,
             upstream,

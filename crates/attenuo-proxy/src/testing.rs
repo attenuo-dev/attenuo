@@ -136,6 +136,8 @@ pub struct FakeMcpServer {
     deleted: Arc<Mutex<Vec<String>>>,
     /// `tools/call` names answered with a JSON-RPC error instead of a result.
     failing_tools: Vec<String>,
+    /// Tools answered with an error object of the test's choice ([`Self::with_tool_error`]).
+    tool_errors: Vec<(String, Value)>,
     /// `tools/call` names answered with a message in the proxy's stream-end shape.
     lookalike_tools: Vec<String>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
@@ -182,6 +184,7 @@ impl FakeMcpServer {
             sessions_opened: Arc::new(AtomicU64::new(0)),
             deleted: Arc::new(Mutex::new(Vec::new())),
             failing_tools: Vec::new(),
+            tool_errors: Vec::new(),
             listen: false,
             replay: Vec::new(),
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
@@ -251,6 +254,14 @@ impl FakeMcpServer {
     /// Answer `tools/call` for `name` with a JSON-RPC error (`-32000`, "tool failed").
     pub fn with_failing_tool(mut self, name: &str) -> Self {
         self.failing_tools.push(name.to_owned());
+        self
+    }
+
+    /// Answer `tools/call` for `name` with a JSON-RPC error that has `error` as its `error`
+    /// member, by the call's id: an upstream's own error, which may say anything (a `-32003`
+    /// with `data.reason` `lease_revoked`, say).
+    pub fn with_tool_error(mut self, name: &str, error: Value) -> Self {
+        self.tool_errors.push((name.to_owned(), error));
         self
     }
 
@@ -453,6 +464,9 @@ impl FakeMcpServer {
                 }
                 if self.failing_tools.contains(&name) {
                     return Some(error_response(id, -32000, "tool failed", None));
+                }
+                if let Some((_, error)) = self.tool_errors.iter().find(|(t, _)| *t == name) {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
                 }
                 if self.lookalike_tools.contains(&name) {
                     return Some(stream_end_lookalike());

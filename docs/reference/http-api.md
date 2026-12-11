@@ -673,7 +673,7 @@ Other refusals of the proxy. Each also carries its stable code in `data.code` (l
 | HTTP status | JSON-RPC code | `data.reason` | When |
 | --- | --- | --- | --- |
 | 404 | `-32004` | none | no `[[upstreams]]` entry is called `server` |
-| 404 | `-32600` | none | the `Mcp-Session-Id` is not bound (unknown or expired); start a new session |
+| 404 | `-32600` | none | the `Mcp-Session-Id` is not bound (unknown, expired, ended by a `DELETE`, or ended because the upstream answered `404` for it); start a new session |
 | 400 | `-32600` | none | more than one `Mcp-Session-Id` header, or one that is not visible ASCII |
 | 403 | `-32003` | `session_mismatch` | the session belongs to another principal; audited, with `X-Attenuo-Decision-Id` |
 | 400 | `-32700` / `-32600` | none | the body is not JSON / not a JSON-RPC object or a non-empty batch |

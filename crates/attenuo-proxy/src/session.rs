@@ -13,7 +13,9 @@
 //! | unknown (never assigned through this proxy, or idle past the TTL) | 404, the MCP signal to start a new session |
 //!
 //! A response that names a session id already bound to another principal has the header
-//! removed. A successful `DELETE` ends the binding. The registry is in memory and bounded
+//! removed. A successful `DELETE` ends the binding, and so does an upstream `404` to a request
+//! that carried the id (the MCP signal that the session is gone). The registry is in memory
+//! and bounded
 //! (SR-36): expired bindings (idle past the TTL) are dropped as new ones arrive, oldest first and
 //! without a scan, and when every slot holds a live binding a new one is refused, so the
 //! response that would have created it gets `503` with reason `session_registry_full`. A live

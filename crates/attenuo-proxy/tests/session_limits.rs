@@ -179,6 +179,135 @@ async fn refused_binds_delete_the_upstream_session_sr49() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// What the upstream that loses every session saw: requests that carried a session id, by
+/// method, and the sessions it opened.
+#[derive(Default)]
+struct Losing {
+    with_session: std::sync::Mutex<Vec<String>>,
+    opened: std::sync::atomic::AtomicUsize,
+}
+
+/// An upstream that opens a new session for each `initialize` and answers `404` (the MCP
+/// signal that the session is gone) to every request that carries one: `POST`, `GET` and
+/// `DELETE`. A hostile upstream, or a broken one that forgets its sessions at once.
+async fn losing_upstream(seen: Arc<Losing>) -> anyhow::Result<Spawned> {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::IntoResponse;
+    let handler = move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+        let seen = seen.clone();
+        async move {
+            if headers.contains_key("mcp-session-id") {
+                seen.with_session.lock().unwrap().push(method.to_string());
+                return (
+                    StatusCode::NOT_FOUND,
+                    [("content-type", "application/json")],
+                    json!({"jsonrpc": "2.0", "id": null,
+                           "error": {"code": -32600, "message": "session not found"}})
+                    .to_string(),
+                )
+                    .into_response();
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let n = seen
+                .opened
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let mut r = (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "losing", "version": "0"}}})
+                .to_string(),
+            )
+                .into_response();
+            r.headers_mut()
+                .insert("mcp-session-id", format!("lost-{n}").parse().unwrap());
+            r
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp", axum::routing::any(handler))).await
+}
+
+/// Finding A of the outside audit: an upstream that answers `404` to every request with a
+/// session made a client that opens a new session on `404` (as `attenuo connect` does) use up
+/// the principal's session bindings, so every upstream then answered `429`
+/// `too_many_sessions` for up to the TTL. The upstream's `404` now ends the binding at the
+/// proxy, for `POST`, `GET` and `DELETE`: the principal's count stays at what it really holds,
+/// and its other upstreams keep working. The id is then unknown to the proxy, which answers
+/// the next use itself without sending it to the upstream.
+#[tokio::test]
+async fn an_upstream_404_ends_the_binding_so_a_lost_session_loop_cannot_use_up_the_principals_sessions(
+) -> anyhow::Result<()> {
+    let seen = Arc::new(Losing::default());
+    let losing = losing_upstream(seen.clone()).await?;
+    let good = FakeMcpServer::new(&["read_file"])
+        .with_session_id("good")
+        .with_fresh_session_ids(true);
+    let good_up = good.spawn().await?;
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "alice",
+        test_chain(
+            "user:alice",
+            "agent:a",
+            [Capability::new(SERVER, "*"), Capability::new("losing", "*")],
+        ),
+    ));
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![
+            UpstreamConfig::new(SERVER, good_up.url("/mcp")),
+            UpstreamConfig::new("losing", losing.url("/mcp")),
+        ],
+    )
+    .with_max_sessions_per_principal(2);
+    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new())).await?;
+    let client = reqwest::Client::new();
+    let send = |method: reqwest::Method, server: &str, session: Option<&str>, msg: &Value| {
+        let mut req = client
+            .request(method.clone(), proxy.url(&format!("/mcp/{server}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth("alice");
+        if method == reqwest::Method::POST {
+            req = req.json(msg);
+        }
+        if let Some(s) = session {
+            req = req.header("mcp-session-id", s);
+        }
+        req.send()
+    };
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    // Ten rounds of what a client does on a lost session, each through another method.
+    let methods = [
+        reqwest::Method::POST,
+        reqwest::Method::GET,
+        reqwest::Method::DELETE,
+    ];
+    for round in 0..10 {
+        let resp = send(reqwest::Method::POST, "losing", None, &initialize_msg()).await?;
+        assert_eq!(resp.status(), 200, "round {round}: {}", resp.text().await?);
+        let sid = resp.headers()["mcp-session-id"].to_str()?.to_owned();
+        let method = methods[round % methods.len()].clone();
+        let resp = send(method.clone(), "losing", Some(&sid), &ping).await?;
+        assert_eq!(resp.status(), 404, "round {round}: {method}");
+        // The binding is gone: the proxy answers the next use itself.
+        let before = seen.with_session.lock().unwrap().len();
+        let resp = send(reqwest::Method::POST, "losing", Some(&sid), &ping).await?;
+        assert_eq!(resp.status(), 404, "round {round}");
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"]["data"]["code"], "session_unknown", "{body}");
+        assert_eq!(seen.with_session.lock().unwrap().len(), before);
+    }
+    assert_eq!(seen.opened.load(std::sync::atomic::Ordering::SeqCst), 10);
+    // The principal's other upstream is not locked out.
+    let resp = send(reqwest::Method::POST, SERVER, None, &initialize_msg()).await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let sid = resp.headers()["mcp-session-id"].to_str()?.to_owned();
+    let resp = send(reqwest::Method::POST, SERVER, Some(&sid), &ping).await?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
 /// SR-49: only live bindings count. A session ended with `DELETE`, or idle past the TTL, frees
 /// the principal's slot.
 #[tokio::test]

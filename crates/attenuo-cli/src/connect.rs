@@ -21,7 +21,9 @@
 //! - **Lease.** `POST /token/renew` once when a token is new, then at a third of the
 //!   `expires_in` it answers. `lease_revoked`, from a renewal, a request or the listen
 //!   stream, is final: requests in flight are answered with an error, nothing more is sent,
-//!   no new token is fetched, and the process exits with status 3.
+//!   no new token is fetched, and the process exits with status 3. Only when attenuo says it
+//!   ([`attenuo_says_revoked`]): an upstream's own error that says `lease_revoked` is passed
+//!   on like any other answer.
 //! - **Requests** may be in flight together, up to `--max-in-flight`; stdin is not held up
 //!   by a slow call. `initialize` and notifications are sent in the order they are read.
 //!   A request that gets no answer (the network, a timeout, an HTTP error without a JSON-RPC
@@ -31,7 +33,9 @@
 //!   `notifications/cancelled` stops the local work for that request; it gets no answer.
 //! - **Session.** The client's `initialize` and `notifications/initialized` are kept. When
 //!   the proxy no longer knows the session (`404`), they are sent again once to open a new
-//!   one (the answer is not written), and the request is sent once more.
+//!   one (the answer is not written), and the request is sent once more. When the last new
+//!   session did not last (no request got a `2xx` on it), the next is opened only after a
+//!   pause of 1, 2, 4, ... s (at most [`MAX_BACKOFF`]); a request in the pause gets an error.
 //! - **Listen stream.** After `notifications/initialized`, a `GET` opens the server-to-client
 //!   stream. `405` (the upstream has none) ends it quietly. Its requests and notifications are
 //!   written to stdout; it is opened again, with a growing pause, when it ends.
@@ -46,7 +50,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +61,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
+
+use attenuo_core::jsonrpc::{CODE_DENIED, CODE_UNAUTHORIZED};
 
 use crate::cli::ConnectArgs;
 use crate::client::stable_code;
@@ -584,10 +590,58 @@ pub(crate) fn classify_renewal(status: u16, body: &str) -> Renewal {
 }
 
 /// Whether a message or an error body says the lease was revoked: `error.data.reason` of a
-/// JSON-RPC error, or the `code` of an attenuo error body.
+/// JSON-RPC error, or the `code` of an attenuo error body. Only for an answer that is
+/// attenuo's own (a `401`, a renewal); a message that may be an upstream's is read with
+/// [`attenuo_says_revoked`].
 pub(crate) fn says_revoked(v: &Value) -> bool {
     v.pointer("/error/data/reason").and_then(Value::as_str) == Some(LEASE_REVOKED)
         || (v.get("method").is_none() && stable_code(v) == Some(LEASE_REVOKED))
+}
+
+/// Where a message relayed to the client came from: what [`attenuo_says_revoked`] needs to
+/// tell attenuo's own word from an upstream's.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin<'a> {
+    /// The HTTP status of the answer that carried it.
+    pub(crate) status: StatusCode,
+    /// It was an event of an SSE body.
+    pub(crate) sse: bool,
+    /// The answer's `X-Attenuo-Decision-Id` header.
+    pub(crate) decisions: Option<&'a str>,
+}
+
+/// Whether `v` is attenuo's own word that the lease was revoked, and not an upstream's error
+/// that only says so. The proxy relays an upstream's JSON-RPC errors unchanged, so
+/// `data.reason` alone proves nothing. It counts only:
+///
+/// - in an HTTP `401`: only the proxy answers with one (an upstream's `401` reaches the client
+///   as a `502`);
+/// - as the proxy's stream-end event in an SSE body: a response with a null or no `id` and
+///   error `-32001`. The proxy rewrites an upstream event of that shape to `-32005` before it
+///   is relayed;
+/// - as a `-32003` denial whose `data.decision_id` the answer's `X-Attenuo-Decision-Id` names
+///   (SR-32): the proxy forwards no such header from an upstream.
+///
+/// The SDKs read the proxy's answers by the same rules.
+pub(crate) fn attenuo_says_revoked(v: &Value, origin: Origin<'_>) -> bool {
+    if origin.status == StatusCode::UNAUTHORIZED {
+        return says_revoked(v);
+    }
+    if v.pointer("/error/data/reason").and_then(Value::as_str) != Some(LEASE_REVOKED) {
+        return false;
+    }
+    let code = v.pointer("/error/code").and_then(Value::as_f64);
+    let stream_end = origin.sse
+        && v.get("method").is_none()
+        && v.get("id").is_none_or(Value::is_null)
+        && code == Some(CODE_UNAUTHORIZED as f64);
+    let proven = code == Some(CODE_DENIED as f64)
+        && v.pointer("/error/data/decision_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .zip(origin.decisions)
+            .is_some_and(|(id, header)| header.split(',').any(|h| h.trim() == id));
+    stream_end || proven
 }
 
 /// `--server` is `http://` to a host that is not loopback: the bearer travels in cleartext.
@@ -1067,6 +1121,15 @@ struct Req<'a> {
     tracked: bool,
 }
 
+/// The tries to open a new session for a lost one ([`Conn::resume`]).
+#[derive(Default)]
+struct Resumes {
+    /// The time and the error of the last try that failed.
+    failed: Option<(i64, String)>,
+    /// When the last try started.
+    last_try: Option<i64>,
+}
+
 /// What the parts of the connector share.
 struct Conn {
     http: reqwest::Client,
@@ -1083,8 +1146,11 @@ struct Conn {
     max_stream: usize,
     /// The client's last `initialize` and `notifications/initialized`, to open a new session.
     handshake: Mutex<(Option<Value>, Option<Value>)>,
-    /// Held while a new session is opened; the time and the error of the last try that failed.
-    resuming: tokio::sync::Mutex<Option<(i64, String)>>,
+    /// Held while a new session is opened: the tries so far.
+    resuming: tokio::sync::Mutex<Resumes>,
+    /// New sessions opened for lost ones, or tries that failed, since a request last got a
+    /// `2xx` on a session. Above zero, the next try waits [`backoff`] of it.
+    lost_in_a_row: AtomicU32,
     /// The listen stream's task, once `notifications/initialized` was accepted.
     listen: Mutex<Option<AbortHandle>>,
     /// Requests in flight, by [`id_key`]. An entry leaves the table when its answer is
@@ -1266,6 +1332,14 @@ impl Conn {
         }
     }
 
+    /// The answer's `X-Attenuo-Decision-Id` header, which only attenuo sets.
+    fn decisions(resp: &reqwest::Response) -> Option<String> {
+        resp.headers()
+            .get("x-attenuo-decision-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }
+
     fn is_sse(resp: &reqwest::Response) -> bool {
         resp.headers()
             .get(CONTENT_TYPE)
@@ -1319,6 +1393,7 @@ impl Conn {
                     ),
                 ));
             }
+            let decisions = Self::decisions(&resp);
             if status == StatusCode::UNAUTHORIZED {
                 let bytes = self.read_bounded(resp, self.max_message).await?;
                 let refusal: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1330,7 +1405,9 @@ impl Conn {
                 }
                 if says_revoked(&refusal) {
                     // Final: no new token. The client gets the proxy's answer, then the end.
-                    let r = self.relay_json(status, &bytes, req, false).await;
+                    let r = self
+                        .relay_json(status, decisions.as_deref(), &bytes, req, false)
+                        .await;
                     self.on_revoked();
                     return r;
                 }
@@ -1347,7 +1424,9 @@ impl Conn {
                         ),
                     }
                 }
-                return self.relay_json(status, &bytes, req, false).await;
+                return self
+                    .relay_json(status, decisions.as_deref(), &bytes, req, false)
+                    .await;
             }
             let session_gone = status == StatusCode::NOT_FOUND && sent_session.is_some();
             if session_gone && !new_session && self.can_resume() {
@@ -1358,6 +1437,10 @@ impl Conn {
                 }
                 continue;
             }
+            if sent_session.is_some() && status.is_success() {
+                // The session works: a later loss may open a new one at once.
+                self.lost_in_a_row.store(0, Ordering::SeqCst);
+            }
             if initialize && status.is_success() {
                 if let Some(s) = Self::session_from(&resp) {
                     self.set_session(Some(s));
@@ -1367,7 +1450,9 @@ impl Conn {
                 return self.relay_sse(resp, req).await;
             }
             let bytes = self.read_bounded(resp, self.max_message).await?;
-            return self.relay_json(status, &bytes, req, session_gone).await;
+            return self
+                .relay_json(status, decisions.as_deref(), &bytes, req, session_gone)
+                .await;
         }
     }
 
@@ -1379,22 +1464,42 @@ impl Conn {
     /// The proxy no longer knows session `lost`: send the client's `initialize` and
     /// `notifications/initialized` again to open a new one, once for all the requests that
     /// found it lost. A try that failed while this caller waited is its answer too; the next
-    /// request tries again.
+    /// request tries again. When the last try gave no session that a request then used (an
+    /// upstream that loses every session, hostile or broken), the next waits 1, 2, 4, ... s
+    /// (at most [`MAX_BACKOFF`]); a request in that pause gets `session_ended` at once, so
+    /// such an upstream cannot make each request open a session.
     async fn resume(self: &Arc<Self>, lost: &str) -> Result<(), Failure> {
         let asked = now_ms();
-        let mut last = self.resuming.lock().await;
+        let mut tries = self.resuming.lock().await;
         if self.session().as_deref() != Some(lost) {
             // Another request opened a new one already.
             return Ok(());
         }
-        if let Some((ended, why)) = &*last {
+        if let Some((ended, why)) = &tries.failed {
             if *ended >= asked {
                 return Err(fail("session_ended", why.clone()));
             }
         }
+        let in_a_row = self.lost_in_a_row.load(Ordering::SeqCst);
+        if let Some(last) = tries.last_try.filter(|_| in_a_row > 0) {
+            let next = last.saturating_add(ms(backoff(in_a_row)));
+            if asked < next {
+                return Err(fail(
+                    "session_ended",
+                    format!(
+                        "attenuo connect: the MCP session has ended, and the last new one did \
+                         not last; the next is opened in {} s at the earliest",
+                        (next - asked + 999) / 1000
+                    ),
+                ));
+            }
+        }
+        tries.last_try = Some(now_ms());
+        self.lost_in_a_row
+            .store(in_a_row.saturating_add(1), Ordering::SeqCst);
         match self.replay().await {
             Ok(()) => {
-                *last = None;
+                tries.failed = None;
                 errln!(
                     "attenuo connect: the proxy did not know the MCP session any more (it ended, \
                      or the proxy restarted); a new one was opened with the client's initialize"
@@ -1411,7 +1516,7 @@ impl Conn {
                     bare(&f.message)
                 );
                 errln!("{}; the next request tries again", escape_quoted(&why));
-                *last = Some((now_ms(), why.clone()));
+                tries.failed = Some((now_ms(), why.clone()));
                 Err(fail("session_ended", why))
             }
         }
@@ -1450,8 +1555,10 @@ impl Conn {
         let answered = if Self::is_sse(&resp) {
             self.relay_sse(resp, req).await?
         } else {
+            let decisions = Self::decisions(&resp);
             let bytes = self.read_bounded(resp, self.max_message).await?;
-            self.relay_json(status, &bytes, req, false).await?
+            self.relay_json(status, decisions.as_deref(), &bytes, req, false)
+                .await?
         };
         if !answered {
             return Err(fail("session_ended", "initialize got no result"));
@@ -1473,9 +1580,9 @@ impl Conn {
         Ok(())
     }
 
-    /// Write one message that came back for `req`. `true` when it is the request's answer
-    /// (with [`Mode::Replay`], a result).
-    async fn relay_one(&self, mut v: Value, req: Req<'_>) -> bool {
+    /// Write one message that came back for `req`, in an answer described by `origin`. `true`
+    /// when it is the request's answer (with [`Mode::Replay`], a result).
+    async fn relay_one(&self, mut v: Value, req: Req<'_>, origin: Origin<'_>) -> bool {
         let response = is_response(&v);
         let answered = match req.id {
             Some(id) if response => {
@@ -1495,7 +1602,7 @@ impl Conn {
                 }
             }
         }
-        let revoked = response && says_revoked(&v);
+        let revoked = response && attenuo_says_revoked(&v, origin);
         match (req.mode, req.id) {
             (Mode::Replay, _) => {}
             (_, Some(id)) if answered => self.emit_answer(id, &v, req.tracked).await,
@@ -1518,10 +1625,11 @@ impl Conn {
         answered && (req.mode != Mode::Replay || v.get("result").is_some())
     }
 
-    /// A JSON answer, or none (`202`).
+    /// A JSON answer, or none (`202`), with its `X-Attenuo-Decision-Id` header (`decisions`).
     async fn relay_json(
         &self,
         status: StatusCode,
+        decisions: Option<&str>,
         bytes: &[u8],
         req: Req<'_>,
         session_gone: bool,
@@ -1548,7 +1656,12 @@ impl Conn {
         }
         match serde_json::from_slice::<Value>(bytes) {
             Ok(v) if is_jsonrpc(&v) => {
-                let answered = self.relay_one(v, req).await;
+                let origin = Origin {
+                    status,
+                    sse: false,
+                    decisions,
+                };
+                let answered = self.relay_one(v, req, origin).await;
                 if req.id.is_none() && !status.is_success() {
                     // Not delivered; the caller logs it.
                     return Err(http_failure());
@@ -1565,6 +1678,12 @@ impl Conn {
 
     /// An SSE answer: every JSON-RPC message in it, in order, up to the request's answer.
     async fn relay_sse(&self, mut resp: reqwest::Response, req: Req<'_>) -> Result<bool, Failure> {
+        let decisions = Self::decisions(&resp);
+        let origin = Origin {
+            status: resp.status(),
+            sse: true,
+            decisions: decisions.as_deref(),
+        };
         let mut buf: Vec<u8> = Vec::new();
         let mut scan_from = 0;
         let mut total = 0usize;
@@ -1596,7 +1715,7 @@ impl Conn {
                     .and_then(|d| serde_json::from_str::<Value>(&d).ok())
                     .filter(is_jsonrpc)
                 {
-                    if self.relay_one(v, req).await {
+                    if self.relay_one(v, req, origin).await {
                         // The answer is the last message of the request's stream.
                         return Ok(true);
                     }
@@ -1623,7 +1742,7 @@ impl Conn {
             .and_then(|d| serde_json::from_str::<Value>(&d).ok())
             .filter(is_jsonrpc)
         {
-            return Ok(self.relay_one(v, req).await);
+            return Ok(self.relay_one(v, req, origin).await);
         }
         Ok(false)
     }
@@ -1775,6 +1894,13 @@ async fn listen(conn: Arc<Conn>) {
     }
 }
 
+/// What a message of the listen stream is: an SSE event of a `200` that carries no decision.
+const LISTEN_ORIGIN: Origin<'static> = Origin {
+    status: StatusCode::OK,
+    sse: true,
+    decisions: None,
+};
+
 /// Write the requests and notifications of one listen stream until it ends. `true` when it
 /// carried at least one. A response on it (the proxy's end-of-stream error, for one) answers
 /// nothing the client sent, so it is not written; one that says `lease_revoked` ends it all.
@@ -1806,7 +1932,7 @@ async fn relay_listen(
             if v.get("method").is_some_and(Value::is_string) {
                 conn.emit(&v).await;
                 any = true;
-            } else if says_revoked(&v) {
+            } else if attenuo_says_revoked(&v, LISTEN_ORIGIN) {
                 conn.on_revoked();
                 return any;
             }
@@ -2239,7 +2365,8 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
         max_message,
         max_stream: usize::try_from(args.max_stream_bytes).unwrap_or(usize::MAX),
         handshake: Mutex::new((None, None)),
-        resuming: tokio::sync::Mutex::new(None),
+        resuming: tokio::sync::Mutex::new(Resumes::default()),
+        lost_in_a_row: AtomicU32::new(0),
         listen: Mutex::new(None),
         in_flight: Mutex::new(HashMap::new()),
     });
@@ -2523,6 +2650,84 @@ mod tests {
         // A notification from the server is not a refusal, whatever it carries.
         assert!(!says_revoked(
             &json!({"jsonrpc":"2.0","method":"x","code":"lease_revoked"})
+        ));
+    }
+
+    /// Finding B of the outside audit: `lease_revoked` ends the connector only when attenuo
+    /// says it: in a `401`, as the proxy's stream-end event in an SSE body, or in a `-32003`
+    /// whose decision id the `X-Attenuo-Decision-Id` header names (SR-32). The same words in
+    /// an upstream's own error, relayed in a `200`, do not.
+    #[test]
+    fn only_attenuos_own_answers_say_the_lease_was_revoked() {
+        let id = "0b7c1d1e-0000-4000-8000-000000000001";
+        let err = |rpc_id: Value, code: Value| {
+            json!({"jsonrpc":"2.0","id":rpc_id,"error":{"code":code,"message":"m",
+                "data":{"reason":"lease_revoked","decision_id":id}}})
+        };
+        let at = |status: u16, sse: bool, decisions: Option<&'static str>| Origin {
+            status: StatusCode::from_u16(status).unwrap(),
+            sse,
+            decisions,
+        };
+        // A 401 is attenuo's: its body counts, an attenuo error body too.
+        assert!(attenuo_says_revoked(
+            &err(json!(1), json!(-32001)),
+            at(401, false, None)
+        ));
+        assert!(attenuo_says_revoked(
+            &json!({"error":"invalid_token","code":"lease_revoked"}),
+            at(401, false, None)
+        ));
+        // The stream-end event: only in an SSE body, only with a null or no id and -32001.
+        let end = err(Value::Null, json!(-32001));
+        assert!(attenuo_says_revoked(&end, at(200, true, None)));
+        assert!(attenuo_says_revoked(&end, LISTEN_ORIGIN));
+        assert!(attenuo_says_revoked(
+            &err(Value::Null, json!(-32001.0)),
+            at(200, true, None)
+        ));
+        let mut no_id = end.clone();
+        no_id.as_object_mut().unwrap().remove("id");
+        assert!(attenuo_says_revoked(&no_id, at(200, true, None)));
+        assert!(!attenuo_says_revoked(&end, at(200, false, None)));
+        assert!(!attenuo_says_revoked(
+            &err(json!(1), json!(-32001)),
+            at(200, true, None)
+        ));
+        for code in [json!(-32003), json!(-32603), json!(-32000)] {
+            assert!(!attenuo_says_revoked(
+                &err(Value::Null, code.clone()),
+                LISTEN_ORIGIN
+            ));
+        }
+        // A -32003 counts when the header names its decision id, and only then.
+        let denied = err(json!(1), json!(-32003));
+        let header = "0b7c1d1e-0000-4000-8000-000000000000, 0b7c1d1e-0000-4000-8000-000000000001";
+        assert!(attenuo_says_revoked(&denied, at(200, false, Some(header))));
+        assert!(attenuo_says_revoked(&denied, at(200, true, Some(header))));
+        assert!(!attenuo_says_revoked(&denied, at(200, false, None)));
+        assert!(!attenuo_says_revoked(
+            &denied,
+            at(200, false, Some("0b7c1d1e-0000-4000-8000-000000000000"))
+        ));
+        let mut no_decision = denied.clone();
+        no_decision["error"]["data"]["decision_id"] = json!("");
+        assert!(!attenuo_says_revoked(
+            &no_decision,
+            at(200, false, Some(""))
+        ));
+        // A -32001 with the header's id but outside a 401 or an SSE stream end: not attenuo's.
+        assert!(!attenuo_says_revoked(
+            &err(json!(1), json!(-32001)),
+            at(200, false, Some(id))
+        ));
+        // Another reason, or an attenuo error body outside a 401, never counts.
+        let mut other = end.clone();
+        other["error"]["data"]["reason"] = json!("lease_expired");
+        assert!(!attenuo_says_revoked(&other, at(200, true, None)));
+        assert!(!attenuo_says_revoked(
+            &json!({"jsonrpc":"2.0","code":"lease_revoked"}),
+            LISTEN_ORIGIN
         ));
     }
 
