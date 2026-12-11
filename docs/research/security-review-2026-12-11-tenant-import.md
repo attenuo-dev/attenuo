@@ -1,7 +1,7 @@
 # Security review, pass 33
 
 - Date: 2026-12-11
-- Branch: `feat/tenancy-tenant-import` (read at `dec5326f` against its merge base `d25079a0`; fixed on top of main `a3b49f4e` merged in)
+- Branch: `feat/tenancy-tenant-import` (read at `dec5326f` against its merge base `d25079a0`; fixed on top of main `a3b49f4e` merged in; read again at `513419a4`)
 - Related: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 6, [enabling tenancy and importing tenants](../design/tenancy-enable-and-import.md) (section 4.2), [CLI reference](../reference/cli.md#tenant-import), [threat model](../spec/threat-model.md)
 
 ## Scope and method
@@ -21,18 +21,18 @@ The questions asked:
 7. Which rules would a mutation leave unseen?
 8. Do the docs say what is built?
 
-Nothing found is reachable in this build: the CLI arm only prints the refusal, and tenancy is still refused at start. The verdict was to fix first.
+Nothing found is reachable in this build: the CLI arm only prints the refusal, and tenancy is still refused at start. The first reading recorded SR-378 to SR-386; its verdict was to fix first. The second reading checked the fixes against the first reading's findings, found them right, and recorded four more (SR-387 to SR-390), none of which blocks the merge; its verdict was to merge.
 
 ## Summary
 
-| Severity | Found | Fixed (here) | Fixed in part | Open (blocker of 13c-8) | Accepted |
+| Severity | Found | Fixed (here) | Fixed in part | Open (before 13c-8) | Accepted |
 |---|---|---|---|---|---|
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 |
 | Medium | 3 | 1 (SR-378) | 0 | 2 (SR-379, SR-380) | 0 |
-| Low | 4 | 3 (SR-381, SR-382, SR-384) | 0 | 0 | 1 (SR-383) |
-| Info | 2 | 0 | 0 | 0 | 2 (SR-385, SR-386) |
-| **Total** | **9** | **4** | **0** | **2** | **3** |
+| Low | 5 | 3 (SR-381, SR-382, SR-384) | 0 | 1 (SR-387) | 1 (SR-383) |
+| Info | 5 | 0 | 0 | 2 (SR-388, SR-389) | 3 (SR-385, SR-386, SR-390) |
+| **Total** | **13** | **4** | **0** | **5** | **4** |
 
 The review rated SR-379 Medium now and High once tenancy is on; it is counted as Medium here. SR-380 is rated Medium (latent).
 
@@ -47,6 +47,10 @@ The review rated SR-379 Medium now and High once tenancy is on; it is counted as
 | SR-384 | Low | `tenant_import::command` | A copied row could name another tenant's lease | Fixed: every lease-naming column checked against the target's leases |
 | SR-385 | Info | both targets | A duplicate key, or a value only a Postgres constraint refuses, is refused at the insert (exit 3), not before (exit 2) | Accepted: rolled back, documented |
 | SR-386 | Info | `postgres/tenant_import.rs` | A Postgres dry run spends identity values | Accepted: documented |
+| SR-387 | Low | `tenant_import::command` | A failure or an error carries database text that is not escaped or cut | Open: before the command is turned on |
+| SR-388 | Info | `tenant_import::command` | `bounded()` escapes control characters only, not characters that change text direction | Open |
+| SR-389 | Info | `cluster_status` | `tenant_keys_digest` counts every import hold as no keys, pending and mismatch included | Open: joined to SR-379 |
+| SR-390 | Info | `tenant_import::command` | A `revoked_at` in the future is read as revoked | Accepted: the stores read it the same way |
 
 ## Findings
 
@@ -86,6 +90,22 @@ A duplicate key in a copied table, and a value only a Postgres constraint refuse
 
 A dry run inserts and rolls back, so the approvals' positions and the notices' ids it took are spent. Nothing reads meaning into a gap. Documented.
 
+### SR-387: database text in failures and errors (Low, open)
+
+Found in the second reading. `TenantImportError::Failed`, `Error` and `NotConfirmed` carry the text of a database error as it comes, not escaped and not cut: only `Refused` goes through `bounded()` (SR-382). A Postgres duplicate-key error's `DETAIL` may quote a value of the source, and a SQLite error may name something of the source's schema. Plausible: how the Postgres client renders a `DbError` into that text was not verified. Nothing prints it today. Before the command is turned on, the command or the library must bound these as it bounds a refusal. The design's Known limits say so.
+
+### SR-388: characters that change text direction (Info, open)
+
+Found in the second reading. `bounded()` escapes control characters only. A format character such as U+202E (right-to-left override) passes in the part of a detail that `shown()` does not wrap, for example a decode error. It cannot break a line or forge a log line, but it can make a detail read otherwise on a terminal. Open, to be settled with SR-387.
+
+### SR-389: an import hold counted as no keys in the digest (Info, open, joined to SR-379)
+
+Found in the second reading. `tenant_keys_digest` (`cluster_status.rs`) maps every `KeyLoadError::Import` code to no keys, `tenant_import_pending` and `tenant_import_mismatch` included, where the key files are fine. Harmless today, since the hold is made at a single-node SQLite start only. When the hold reaches Postgres (SR-379), a node that holds a tenant would report a digest that differs from the leader's for the same files. To be settled with SR-379.
+
+### SR-390: a `revoked_at` in the future (Info, accepted)
+
+Found in the second reading. `refuse_live` reads any `revoked_at` that is an RFC 3339 time as a revocation, also one after now, so a live lease with a revocation in the future is imported as history. Accepted: both stores read a lease as revoked when `revoked_at` is not null, whatever its time (`revoked_at IS NULL` in `sqlite/leases.rs` and the Postgres store), so the lease is revoked in the target as it was in the source, and no token of the source verifies at the tenant anyway.
+
 ## Pinned checks
 
 What the review found unpinned, and what was done:
@@ -116,7 +136,7 @@ Each fix's rule was broken by hand and its test run on a SQLite target; each mut
 
 ## Not covered
 
-The review did not run Postgres, and did not verify that a keys reload lifts an `Import` hold (SR-379). It did not check that every table of `OTHER_TENANT_TABLES` has a test case, nor the marker's read back after its insert on either target, nor the keyring screen's `tenant_key_shared` branch for another tenant's import.
+The review did not run Postgres, and did not verify that a keys reload lifts an `Import` hold (SR-379). The tests of the head timed ahead with a live lease, of a revocation that is not a time, of the rogue trigger and of the pruned `tenant.import` record run on a SQLite target only. On Postgres, the read-back digest compare, `verify_back` and the `audit_ready` check have no test that makes them fire. It did not check that every table of `OTHER_TENANT_TABLES` has a test case, nor the marker's read back after its insert on either target, nor the keyring screen's `tenant_key_shared` branch for another tenant's import.
 
 ## Docs
 
