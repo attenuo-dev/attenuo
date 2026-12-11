@@ -436,7 +436,7 @@ pub fn in_memory(state: &AppState) -> Digests {
 
 /// What the digests of the tenants' keys in `d` say for the digests in force, on this node:
 /// a tenant whose keys its last takeover could not read keeps the digest that takeover found
-/// in force (`Leadership::kept_keys`, while the tenant has no keys: [`prune_kept`]) for as long
+/// in force (`Leadership::kept_keys`, until the tenant has keys: [`prune_kept`]) for as long
 /// as `d` says its keys could not be read or are not that digest ([`UNREADABLE`]; a tenant
 /// disabled, or refused its keys as another's, is [`NOKEY`]), and a
 /// keys change recorded ahead of its swap ([`record_ahead`]) names its new keys. Reads only:
@@ -518,9 +518,13 @@ pub(crate) fn kept_refusal(
     )))
 }
 
-/// Drop each kept digest whose tenant has keys in force now, or has no entry in the keyring
-/// (disabled, removed): only a tenant with no keys keeps one. Called by every change that gives
-/// a tenant keys or takes its entry away, under the keyring lock.
+/// Drop each kept digest whose tenant has keys in force now: a tenant with a kept digest is
+/// given only keys of that digest ([`kept_refusal`]), so those are the keys the last leader
+/// enforced. A tenant disabled or removed keeps its kept digest, so that enabling or adding it
+/// again with other keys is refused as well (a first load would take any keys its files
+/// give, and make one for a missing file); the next takeover sets the kept digests anew, and
+/// an operator accepts other keys there. Called by every change that gives a tenant keys or
+/// takes its entry away, under the keyring lock.
 pub(crate) fn prune_kept(state: &AppState) {
     let keyring = state.tenants().keyring();
     state
@@ -529,9 +533,10 @@ pub(crate) fn prune_kept(state: &AppState) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|name, _| {
-            name.strip_prefix(TENANT_KEYS_PREFIX)
+            !name
+                .strip_prefix(TENANT_KEYS_PREFIX)
                 .and_then(|t| keyring.get(t))
-                .is_some_and(|e| e.keys().is_err())
+                .is_some_and(|e| e.keys().is_ok())
         });
 }
 
@@ -1026,51 +1031,68 @@ fn reloads(held: &[Pending]) -> Value {
 pub(crate) type HeldRecords = std::sync::Mutex<Option<(u64, Vec<Pending>)>>;
 
 /// Hold `record` back when the work on this thread is a takeover's (its records come after
-/// the promotion record), and answer `None`; otherwise give it back to be written now.
+/// the promotion record), and answer `None`; otherwise give it back to be written now. In a
+/// takeover's scope a record is given back only to the attempt that runs now, once it handed
+/// its held records over (its promotion or its refusal); a step of an attempt that ended (cut
+/// off at its time limit, still on the blocking pool) gets `None` and its record is not
+/// written, whatever attempt holds now or whether one does.
 pub(crate) fn hold(
     state: &AppState,
     record: attenuo_core::DecisionRecord,
     held: Held,
 ) -> Option<attenuo_core::DecisionRecord> {
-    let Some(crate::cluster::Scope::Takeover { attempt, .. }) = crate::cluster::Scope::current()
+    let Some(crate::cluster::Scope::Takeover {
+        term,
+        epoch,
+        attempt,
+    }) = crate::cluster::Scope::current()
     else {
         return Some(record);
     };
-    let mut slot = state
-        .leadership
-        .held_records
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match slot.as_mut() {
-        Some((a, list)) if *a == attempt => {
-            list.push(Pending { record, held });
-            None
+    let record = {
+        let mut slot = state
+            .leadership
+            .held_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_mut() {
+            Some((a, list)) if *a == attempt => {
+                list.push(Pending { record, held });
+                return None;
+            }
+            Some(_) => None,
+            None => Some(record),
         }
-        // A step of an attempt that ended (cut off at its time limit): what it changed was
-        // put back, and its record is not written.
-        Some(_) => {
+    };
+    match record {
+        Some(record) if state.leadership.runs_takeover(term, epoch, attempt) => Some(record),
+        // A step of an attempt that ended: what it changed was put back, and its record is
+        // not written.
+        dropped => {
             tracing::warn!(
-                tool = %record.tool,
+                tool = ?dropped.as_ref().map(|r| r.tool.as_str()),
+                attempt,
                 "a record of a takeover attempt that ended is not written"
             );
             None
         }
-        None => Some(record),
     }
 }
 
 /// Whether a record made now is held back for a takeover's promotion record ([`hold`]): a
-/// step of a takeover attempt, while its records are held.
+/// step of the takeover attempt whose records are held now.
 pub(crate) fn holding(state: &AppState) -> bool {
-    matches!(
-        crate::cluster::Scope::current(),
-        Some(crate::cluster::Scope::Takeover { .. })
-    ) && state
+    let Some(crate::cluster::Scope::Takeover { attempt, .. }) = crate::cluster::Scope::current()
+    else {
+        return false;
+    };
+    state
         .leadership
         .held_records
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
+        .as_ref()
+        .is_some_and(|(a, _)| *a == attempt)
 }
 
 /// Start holding back the records of the takeover attempt that runs on this task.

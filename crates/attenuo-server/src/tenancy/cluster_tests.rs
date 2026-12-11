@@ -3604,9 +3604,9 @@ fn kept_on(node: &Node) -> std::collections::BTreeMap<String, String> {
 /// on the new leader gives it only keys of that digest: a tenants reload makes no key for it
 /// when its key file is missing, and leaves it with no keys when its files give other keys
 /// (`tenant_keys_not_in_force`), as does a keys reload of the tenant; the digests in force do
-/// not change. Its own key put back, a tenants reload puts it in force and the kept digest
-/// goes. Disabled, the tenant keeps no digest, and enabled again it loads its files' keys,
-/// as any tenant enabled again. A report reads the kept digests and changes none.
+/// not change. Disabled, the tenant keeps its kept digest, so enabled again it is held to it
+/// the same way. Its own key put back, a tenants reload puts it in force and the kept digest
+/// goes. A report reads the kept digests and changes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force() {
     for disable in [false, true] {
@@ -3694,27 +3694,41 @@ async fn a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force() {
         assert_eq!(keys_digest_on(&b, "acme"), acme);
 
         if disable {
-            // Disabled: no digest kept. Enabled again: its files' keys, recorded.
+            // Disabled: the digest stays kept, and the digests in force say no keys. Enabled
+            // again, a first load: another key is refused as before, and a missing key file
+            // makes none.
             db.write_tenant("beta", "enabled = false\n");
             reload_tenants_on(&b).await.unwrap();
-            assert!(kept_on(&b).is_empty());
+            assert_eq!(
+                kept_on(&b).get("tenant-keys:beta").map(|d| json!(d)),
+                Some(kept.clone())
+            );
             assert_eq!(in_force_on(&db).await["tenant-keys:beta"], json!("nokey"));
             db.write_tenant("beta", "");
             reload_tenants_on(&b).await.unwrap();
-            assert_eq!(signing_kid(&b, "beta"), other.key_id());
-            assert_eq!(
-                in_force_on(&db).await["tenant-keys:beta"],
-                json!(digest_of(&other))
-            );
-        } else {
-            // Its own key back: in force, and the kept digest goes.
-            std::fs::write(&signing, &own).unwrap();
+            let entry = b.state().tenants().tenant_keys("beta").unwrap();
+            assert_eq!(entry.keys().unwrap_err().code(), "tenant_keys_not_in_force");
+            assert_eq!(chain_signer(&b, "beta"), None);
+            assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
+            db.write_tenant("beta", "enabled = false\n");
             reload_tenants_on(&b).await.unwrap();
-            assert_eq!(json!(keys_digest_on(&b, "beta")), kept);
-            assert!(chain_signer(&b, "beta").is_some());
-            assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+            std::fs::remove_file(&signing).unwrap();
+            db.write_tenant("beta", "");
+            reload_tenants_on(&b).await.unwrap();
+            assert!(
+                !signing.exists(),
+                "a key was made for a tenant enabled again"
+            );
+            assert_eq!(chain_signer(&b, "beta"), None);
             assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
         }
+        // Its own key back: in force, and the kept digest goes.
+        std::fs::write(&signing, &own).unwrap();
+        reload_tenants_on(&b).await.unwrap();
+        assert_eq!(json!(keys_digest_on(&b, "beta")), kept);
+        assert!(chain_signer(&b, "beta").is_some());
+        assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+        assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
     }
 }
 

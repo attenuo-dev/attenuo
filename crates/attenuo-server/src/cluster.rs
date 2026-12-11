@@ -1025,6 +1025,26 @@ impl Leadership {
         }
     }
 
+    /// Tests: as a node where the takeover attempt `attempt` of `(term, epoch)` runs
+    /// (`Some`), or none does (`None`).
+    #[cfg(test)]
+    pub(crate) fn set_taking_over_for_tests(&self, running: Option<(u64, u64, u64)>) {
+        *self
+            .taking_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = running;
+    }
+
+    /// Whether the takeover attempt `attempt` of `(term, epoch)` runs now: begun and not yet
+    /// ended (finished, failed or cut off at its time limit).
+    pub(crate) fn runs_takeover(&self, term: u64, epoch: u64, attempt: u64) -> bool {
+        *self
+            .taking_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == Some((term, epoch, attempt))
+    }
+
     /// The takeover's own work may change nothing more in memory; a change that passed its
     /// check before has ended.
     fn end_takeover(&self) {
