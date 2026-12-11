@@ -1,14 +1,14 @@
 # Security review, pass 34
 
 - Date: 2026-12-11
-- Branch: `feat/tenancy-retire-names` (PR #542; read at `5e89cc79`, fixed on top of main `a3b49f4e` merged in)
+- Branch: `feat/tenancy-retire-names` (PR #542; read at `5e89cc79`, fixed on top of main `a3b49f4e` merged in; read again at `b8c0870e`, with main `b5610614` merged in)
 - Related: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 12, [enabling tenancy and importing tenants](../design/tenancy-enable-and-import.md) (section 4.4), [HTTP API](../reference/http-api.md#tenant-names), [configuration](../reference/config.md), [threat model](../spec/threat-model.md)
 
 ## Scope and method
 
 The tenant name guard, which this release still refuses to turn on. In scope: the `tenant_names` table on both stores and its store methods (`tenant_names`, `tenant_names_serve`, `tenant_name_retire`, `tenant_name_reuse`, `tenant_name_counts`), the guard at a start, at each tenants reload and at a takeover (`tenancy::names::Guard`), a name's last act and its twin in the platform's records, the retire route `POST /admin/tenants/{tenant}/retire`, `[[tenancy.reuse_names]]` with its confirmation and key check, the crash repairs, and the SQLite store's memory of the platform chain's head. Only a server started through the test seams reaches any of it.
 
-The review read the branch once, from the worktree. It built nothing, ran nothing and executed no SQL. Each finding was then checked against the code before it was fixed. The fixes, their tests and the mutations below were built and run on this branch, on SQLite and on a real Postgres primary with a streaming standby.
+The review read the branch twice, from the worktree. It built nothing, ran nothing and executed no SQL. Each finding was then checked against the code before it was fixed. The fixes, their tests and the mutations below were built and run on this branch, on SQLite and on a real Postgres primary with a streaming standby.
 
 The questions asked:
 
@@ -19,6 +19,8 @@ The questions asked:
 
 The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (SR-393 to SR-395, SR-397) and four Info (SR-396, SR-398 to SR-400). Its verdict was to fix first: SR-391 before tenancy can be turned on, and SR-392 and SR-393 by a code change or by claims that say what the code does. Nothing here is reachable today, since `[tenancy] enabled = true` is still refused at start.
 
+The second reading confirmed the fixes and recorded one Low finding (SR-401: an unknown outcome of a retire that in fact did not commit drops the tenant from memory and from the digests in force while its row stays `served`) and two Info (SR-402, SR-403). Its verdict was to merge after a docs fix; the three are open, and the way out of SR-401 is documented.
+
 ## Summary
 
 | Severity | Found | Fixed (here) | Fixed in part | Proposed (maintainer decides) | Accepted |
@@ -26,9 +28,9 @@ The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (S
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 1 | 1 (SR-391) | 0 | 0 | 0 |
 | Medium | 1 | 0 | 1 (SR-392) | 0 | 0 |
-| Low | 4 | 2 (SR-395, SR-397) | 2 (SR-393, SR-394) | 0 | 0 |
-| Info | 4 | 3 (SR-398 to SR-400) | 0 | 0 | 1 (SR-396, stated, open) |
-| **Total** | **10** | **6** | **3** | **0** | **1** |
+| Low | 5 | 2 (SR-395, SR-397) | 2 (SR-393, SR-394) | 0 | 1 (SR-401, open) |
+| Info | 6 | 3 (SR-398 to SR-400) | 0 | 0 | 3 (SR-396, SR-402, SR-403, stated, open) |
+| **Total** | **13** | **6** | **3** | **0** | **4** |
 
 | ID | Severity | Component | Title | Status |
 |---|---|---|---|---|
@@ -42,6 +44,9 @@ The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (S
 | SR-398 | Info | tests | The twin's tool, kind and decision, the newest act by seq, the passing over of twinless records and the end of a refused tenant's grants were not pinned | Fixed: tests |
 | SR-399 | Info | source guards | The trust guard and the platform-tenant guard each gained an entry wider than needed | Fixed: both entries gone |
 | SR-400 | Info | docs | Several docs said what no code does | Fixed |
+| SR-401 | Low | `retire_under_lock` | An unknown outcome that in fact did not commit drops the tenant from memory and the digests in force while its row stays `served`, so a takeover before the next reload ends in `cluster_digest_mismatch` | Open before tenancy is turned on; a tenants reload is the way out |
+| SR-402 | Info | `retire_under_lock` | A failed tenant-chain append records the unchanged digests in force again, with the in-force lock held across the append | Open, harmless |
+| SR-403 | Info | tenant import | The import's retired-name check reads the row only, so on SQLite a served row whose last act retired the name accepts an import | Open before the tenant import is turned on |
 
 ## Findings
 
@@ -55,7 +60,7 @@ The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (S
 
 - **What it is.** The keys for the check are found by the tenant's name (`<keys_directory>/<name>/signing.pem` and `previous/`, or Vault `<key_prefix><name>`), never from the directory's own files, and a retire leaves them in place. So a new party's directory dropped under a retired name, with the confirmation copied from the refusal, passes: the check reads the old tenant's keys. It verifies a signature against the JWKS, which includes `previous/*.pem`, which may be public keys only.
 - **Decision.** A proof by the party, such as a signature over the confirmation by the current signing key, was considered and not built: the signing key is a server-held file under the name, the same file the check reads, so a signature with it proves no more than the check does. A real proof needs a key the party holds and the server does not, which the tenancy design has none of. Every claim now says what the check proves: the key files under the name are still the old chain's, and the operator's confirmation is the control (`tenancy::names` module docs, the refusal text, [HTTP API](../reference/http-api.md#tenant-names), [configuration](../reference/config.md), design 4.4, the CHANGELOG and the PR text).
-- **Open** before tenancy is turned on, in the threat model.
+- **Open** before tenancy is turned on, in the threat model. On Postgres it means more: serving a retired name again is the schema owner's step, and after it the server checks no key at all.
 
 ### SR-393: what the confirmation binds (Low, fixed in part)
 
@@ -105,6 +110,20 @@ The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (S
 - The HTTP reference no longer says that a start never serves a retired name: on SQLite a start does serve one whose newest recorded act is a reuse (a reuse stopped before its row, put right).
 - Design 4.4 "Records" no longer says the rows change in the reload's change unit on Postgres.
 - The known limits say that a retire's outcome can be unknown, and what a writer of the SQLite file can do.
+
+### SR-401: an unknown outcome that did not commit (Low, open)
+
+- **What it is.** When the retire's commit (Postgres) or its platform record (SQLite) returns an unknown outcome, the route drops the tenant from memory as retired and, on Postgres, the digests of memory are recorded without it (`tenancy/names.rs`, the `may_be_in_log` branches of `retire_under_lock`). When the write did not in fact land, the row stays `served`. Until the leader's next tenants reload, a takeover's reload loads the directory again, computes `tenant:<name>`, and ends in `cluster_digest_mismatch`; a retry of the retire answers `409 tenant_not_disabled`, since the registry holds no spec for the tenant.
+- **Way out.** Run `POST /admin/tenants/reload` on the leader: it loads the directory again and records the digests in force with it, and the retire can then be retried. The HTTP reference and the known limits say so.
+- **Owed.** After an unknown outcome, read the row back and settle by it.
+
+### SR-402: the digests recorded again after a failed append (Info, open)
+
+- A retire whose tenant-chain append fails drops its in-force unit not done, so the unchanged digests of memory are recorded again, with the in-force lock held across the append. Nothing changes; it costs one write.
+
+### SR-403: the tenant import reads the name row only (Info, open)
+
+- The tenant import's check for a retired name reads the row only. On SQLite a `served` row whose last act retired the name (the crash window between a retire's records and its row) would accept an import under that name. Open before the tenant import is turned on.
 
 ## Not covered
 
