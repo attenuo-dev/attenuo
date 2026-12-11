@@ -3057,9 +3057,24 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let a = db.start_as("a", &url, true, false).await.expect("a starts");
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
+    // A second record in the same epoch: the mark is the newest, not the first.
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("a serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(crate::cluster_status::record_in_force_now)
+                .await;
+        },
+    )
+    .await;
     let before = newest_in_force(&db).await;
+    assert_eq!((before.epoch, before.seq), (1, 2));
     let issuer_kid = a.state().tenants().default_tenant().keys().issuer.key_id();
     assert_eq!(before.kid, issuer_kid);
+    let first = in_force_at(&db, 1, 1);
+    assert_eq!(first.kid, issuer_kid);
     drop(a);
     db.run_out();
 
@@ -3095,6 +3110,36 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
         before,
         "nothing came into force"
     );
+    // Only the record at the marked place counts under the `[issuer]` keys: the first record
+    // of the same epoch, signed with the same key, does not.
+    let issuer = b
+        .state()
+        .tenants()
+        .default_tenant()
+        .keys()
+        .checkpoint_keys
+        .clone();
+    assert!(crate::cluster_status::check_in_force(b.state(), &before, &issuer).is_ok());
+    assert!(matches!(
+        crate::cluster_status::check_in_force(b.state(), &first, &issuer),
+        Err(crate::cluster_status::InForceCheck::Signer(_))
+    ));
+    // `GET /admin/cluster` verifies it too.
+    let body = route_of(&b).await;
+    assert_eq!(body["in_force"]["verified"], true, "{body}");
+    assert_eq!(
+        (
+            body["in_force"]["epoch"].as_u64(),
+            body["in_force"]["seq"].as_u64()
+        ),
+        (Some(1), Some(2))
+    );
+    for set in crate::cluster_status::DEFAULT_SETS {
+        assert!(
+            !body["drift"].as_array().unwrap().iter().any(|d| d == set),
+            "{set}: {body}"
+        );
+    }
     // The node's report verifies the record on the enabled store.
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
@@ -3135,6 +3180,71 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
+    let body = route_of(&b).await;
+    assert_eq!(body["in_force"]["verified"], true, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+
+    // An `[issuer]`-signed record at another place on this marked store does not count, in
+    // the route either.
+    let state = Arc::clone(b.state());
+    let digests = newest_in_force(&db).await.digests;
+    let (term, epoch) = state.leadership.serving().expect("b serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(move |s| {
+                    let issuer = s.tenants().default_tenant().keys().issuer.detached_signer();
+                    s.leadership
+                        .cluster_store()
+                        .unwrap()
+                        .record_in_force(epoch, &digests, &issuer)
+                })
+                .await
+        },
+    )
+    .await
+    .unwrap();
+    let row = newest_in_force(&db).await;
+    assert_eq!(row.kid, issuer_kid);
+    assert!(matches!(
+        crate::cluster_status::check_in_force(b.state(), &row, &issuer),
+        Err(crate::cluster_status::InForceCheck::Signer(_))
+    ));
+    let body = route_of(&b).await;
+    assert_eq!(body["in_force"]["verified"], false, "{body}");
+    assert_eq!(db.report_of(&b).await["in_force_verified"], false);
+}
+
+/// `GET /admin/cluster` on `node`, its body.
+async fn route_of(node: &Node) -> Value {
+    crate::cluster_status::cluster_status(axum::extract::State(Arc::clone(node.state())))
+        .await
+        .unwrap()
+        .0
+}
+
+/// The record of the digests in force at `(epoch, seq)`, read as the database's owner.
+fn in_force_at(db: &Db, epoch: u64, seq: u64) -> attenuo_audit::InForceRecord {
+    let text = db
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT row_to_json(t)::text FROM cluster_in_force t WHERE epoch = {epoch} \
+                 AND seq = {seq}"
+            ))
+        })
+        .unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    attenuo_audit::InForceRecord {
+        epoch: v["epoch"].as_u64().unwrap(),
+        seq: v["seq"].as_u64().unwrap(),
+        node_id: v["node_id"].as_str().unwrap().to_owned(),
+        digests: v["digests"].as_str().unwrap().to_owned(),
+        kid: v["kid"].as_str().unwrap().to_owned(),
+        signature: v["signature"].as_str().unwrap().to_owned(),
+        recorded_at: None,
+    }
 }
 
 /// Every writer of the digests in force signs with the platform key on an enabled store (D16

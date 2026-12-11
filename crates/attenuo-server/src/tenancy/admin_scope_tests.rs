@@ -2338,6 +2338,36 @@ async fn an_access_whose_first_record_may_be_in_the_chain_is_denied_there() {
     assert!(platform_records_of(&state, tool).is_empty());
 }
 
+/// An access whose platform record fails with its outcome open, the record in the platform
+/// chain after all: both chains get their follow-up `deny`, so neither shows an access that
+/// was never granted.
+#[tokio::test]
+async fn an_access_whose_platform_record_may_be_in_its_chain_is_denied_in_both() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let tool = crate::tenancy::access::TOOL;
+    let token = platform_op("admin");
+    let beta = tenant(&state, "beta").await;
+    let armed = Arc::clone(&state);
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        armed
+            .unscoped_audit()
+            .fail_next_commit(attenuo_audit::CommitFault::ErrorAfterCommit, true);
+    });
+    let (status, body) = access(&app, "beta", &token).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    let decisions = |records: Vec<attenuo_core::DecisionRecord>| -> Vec<attenuo_core::Decision> {
+        records
+            .into_iter()
+            .filter(|r| r.access.as_ref().is_some_and(|a| a.tenant == "beta"))
+            .map(|r| r.decision)
+            .collect()
+    };
+    let both = [attenuo_core::Decision::Allow, attenuo_core::Decision::Deny];
+    assert_eq!(decisions(records_of(&beta, tool)), both);
+    assert_eq!(decisions(platform_records_of(&state, tool)), both);
+}
+
 /// The default tenant's keys reload refuses a key of the platform chain (D2 of the tenancy
 /// design): the default tenant never signs with the platform's key. The refusal is the
 /// default tenant's record.

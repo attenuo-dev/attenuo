@@ -432,6 +432,8 @@ async fn access_of(
                     crate::routes::REASON_ADMIN_ACTION,
                     Some(platform_record_id),
                 );
+                #[cfg(test)]
+                hooks::before_platform_append(s, t.as_str());
                 if let Err(e) = append(&platform, second) {
                     let (tenant_too, platform_too) = follow_ups(None, Some(&e));
                     if tenant_too {
@@ -468,6 +470,45 @@ async fn access_of(
         "audit_id": audit_id,
         "platform_audit_id": platform_audit_id,
     })))
+}
+
+/// Tests: a hook run just before the platform chain's append of an access to a tenant.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// By the state's address and the tenant's name: tests run side by side.
+    static BEFORE_PLATFORM: Mutex<BTreeMap<(usize, String), Hook>> = Mutex::new(BTreeMap::new());
+
+    fn key(state: &crate::AppState, tenant: &str) -> (usize, String) {
+        (std::ptr::from_ref(state) as usize, tenant.to_owned())
+    }
+
+    /// Run `f` once, just before `state`'s platform chain append of the next access to
+    /// `tenant`.
+    pub(crate) fn on_platform_append(
+        state: &crate::AppState,
+        tenant: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        BEFORE_PLATFORM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key(state, tenant), Box::new(f));
+    }
+
+    pub(super) fn before_platform_append(state: &crate::AppState, tenant: &str) {
+        let hook = BEFORE_PLATFORM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key(state, tenant));
+        if let Some(f) = hook {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1011,8 +1011,9 @@ async fn promote_on_postgres(
             // there. Written before the promotion (the two chains have no write in common),
             // naming its id, so that a failure of either leaves the digests in force as they
             // were and the next takeover sees the change again. When the promotion then
-            // fails, a `deny` of the same tool naming the same promotion follows in the
-            // default chain, best effort; a crash in between leaves the `allow` alone, naming
+            // fails and is surely not written, a `deny` of the same tool naming the same
+            // promotion follows in the default chain, best effort (none when its commit gave
+            // no answer: the promotion may be in force); a crash in between leaves the `allow` alone, naming
             // a promotion the platform chain does not hold.
             let promotion_id = promotion.id;
             let mut told = None;
@@ -1031,7 +1032,7 @@ async fn promote_on_postgres(
             }
             let promoted =
                 promote_unit(s, store, chain.as_ref(), promotion, epoch, &json, no_drift);
-            if let (Err(_), Some(changed)) = (&promoted, told) {
+            if let Some(changed) = owed_deny(&promoted, told) {
                 // Best effort: a failure is logged by the write.
                 let _ = write_default_sets(
                     s,
@@ -1042,7 +1043,7 @@ async fn promote_on_postgres(
                     DEFAULT_SETS_NOT_PROMOTED,
                 );
             }
-            promoted
+            promoted.map_err(|f| f.why)
         })
         .await?;
     let counters = state.leadership.counters();
@@ -1077,20 +1078,24 @@ fn promote_unit(
     epoch: u64,
     json: &str,
     no_drift: bool,
-) -> Result<(), String> {
+) -> Result<(), UnitFailed> {
     crate::routes::refuse_platform_tool_in_unit(s, chain, &promotion.tool)
-        .map_err(|e| format!("{}: the node does not serve", e.detail))?;
+        .map_err(|e| UnitFailed::not_written(format!("{}: the node does not serve", e.detail)))?;
     let change = match chain {
         Some(t) => store.begin_change_in(t),
         None => store.begin_change(),
     }
-    .map_err(|e| format!("the promotion could not begin ({e}): the node does not serve"))?;
-    let signer =
-        in_force_signer(s, None).map_err(|why| format!("{why}: the node does not serve"))?;
+    .map_err(|e| {
+        UnitFailed::not_written(format!(
+            "the promotion could not begin ({e}): the node does not serve"
+        ))
+    })?;
+    let signer = in_force_signer(s, None)
+        .map_err(|why| UnitFailed::not_written(format!("{why}: the node does not serve")))?;
     if let Err(e) = change.record_in_force(epoch, json, &signer) {
         let why = format!("the digests in force could not be recorded: {e}");
         let _ = change.abandon(e);
-        return Err(why);
+        return Err(UnitFailed::not_written(why));
     }
     let chained = s.metrics.time_audit_append(|| {
         change.chain(
@@ -1106,12 +1111,53 @@ fn promote_unit(
         Err(e) => Err(change.abandon(e)),
     };
     committed.map_err(|f| {
-        tracing::error!(error = %f.error, "neither the promotion record nor the digests in force were written");
-        format!(
-            "the promotion record could not be written ({}): the node does not serve",
-            f.error
-        )
+        let may_be_in_log = f.error.may_be_in_log();
+        if may_be_in_log {
+            tracing::error!(error = %f.error, "the promotion's commit gave no answer: the promotion record and the digests in force may both be written, or neither");
+        } else {
+            tracing::error!(error = %f.error, "neither the promotion record nor the digests in force were written");
+        }
+        UnitFailed {
+            why: format!(
+                "the promotion record could not be written ({}): the node does not serve",
+                f.error
+            ),
+            may_be_in_log,
+        }
     })
+}
+
+/// A promotion's change unit that failed ([`promote_unit`]): why, as text, and whether it may
+/// have been written after all (its commit's outcome is unknown,
+/// [`attenuo_audit::AuditError::may_be_in_log`]).
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct UnitFailed {
+    why: String,
+    may_be_in_log: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl UnitFailed {
+    /// A failure before the commit: nothing of the unit is written.
+    fn not_written(why: String) -> Self {
+        Self {
+            why,
+            may_be_in_log: false,
+        }
+    }
+}
+
+/// The sets `cluster.takeover.default_sets` told of (`told`) when its `deny` is owed after
+/// the promotion (`promoted`): only when the promotion failed and is surely not written. A
+/// promotion whose commit gave no answer may be in force: no `deny` then, the same rule as the
+/// follow-ups of `platform.access`.
+#[cfg(feature = "postgres")]
+fn owed_deny<'a>(promoted: &Result<(), UnitFailed>, told: Option<&'a Value>) -> Option<&'a Value> {
+    match promoted {
+        Err(f) if !f.may_be_in_log => told,
+        _ => None,
+    }
 }
 
 /// The record of a leader's reload in the digests in force, held from the reload's record
@@ -1682,7 +1728,8 @@ pub(crate) const DEFAULT_SETS_NOT_PROMOTED: &str = "promotion_not_recorded";
 /// takeover changed (`changed`, [`default_sets_changed`]), with the id of the promotion record
 /// it goes with. Written as an `allow` before the promotion; applied only with its record, so
 /// a failure refuses the takeover. Written again as a `deny` with
-/// [`DEFAULT_SETS_NOT_PROMOTED`] when the promotion it named then fails.
+/// [`DEFAULT_SETS_NOT_PROMOTED`] when the promotion it named then fails and is surely not
+/// written ([`owed_deny`]).
 ///
 /// # Errors
 ///
@@ -2083,7 +2130,12 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             "expired": lease.expired,
         });
         if let Some(row) = &in_force {
-            let verified = keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
+            // The same check as the takeover's and the node's report (D16 of the tenancy
+            // design): on an enabled store the platform key, or the `[issuer]` keys for the
+            // one record the store's marker names.
+            let verified = keys
+                .as_ref()
+                .is_some_and(|k| check_in_force(&state, row, k).is_ok());
             let old = Digests::parse(&row.digests);
             body["in_force"] = json!({
                 "epoch": row.epoch,
@@ -2127,6 +2179,8 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     "signer_kid": c.signer_kid,
                     "ceiling": c.ceiling,
                     "recorded_at": c.recorded_at,
+                    // The default chain's ceilings: signed by that chain's signer, the
+                    // `[issuer]` key, on an enabled store too (D16).
                     "verified": keys.as_ref().is_some_and(|k| c.verify(k).is_ok()),
                 })
             })
@@ -2138,6 +2192,24 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `deny` of `cluster.takeover.default_sets` is owed only after a promotion surely not
+    /// written: none after one that was, or whose commit gave no answer.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_default_sets_deny_is_owed_only_when_the_promotion_is_surely_not_written() {
+        let told = json!({"sets": ["agents"]});
+        let failed = |may_be_in_log| {
+            Err(UnitFailed {
+                why: String::new(),
+                may_be_in_log,
+            })
+        };
+        assert_eq!(owed_deny(&failed(false), Some(&told)), Some(&told));
+        assert_eq!(owed_deny(&failed(true), Some(&told)), None);
+        assert_eq!(owed_deny(&Ok(()), Some(&told)), None);
+        assert_eq!(owed_deny(&failed(false), None), None);
+    }
 
     fn digests(pairs: &[(&str, &str)]) -> Digests {
         Digests(
