@@ -3069,8 +3069,8 @@ mod tests {
     }
 
     /// A reload that hangs is cut off at its time limit, and one that panics is caught: each
-    /// is counted, the node does not serve and steps down, and the task that ran it (a job
-    /// timer's) goes on.
+    /// is counted, the node does not serve and steps down, the cut-off attempt no longer
+    /// runs, and the task that ran it (a job timer's) goes on.
     #[tokio::test(start_paused = true)]
     async fn a_hung_or_panicking_reload_steps_down() {
         let l = Arc::new(Leadership::manual(None));
@@ -3100,6 +3100,13 @@ mod tests {
         assert_eq!(c.takeover_timeouts.load(Ordering::SeqCst), 1);
         assert_eq!(c.takeover_reloads[1].load(Ordering::SeqCst), 1);
         assert_eq!(l.state().role, Role::Standby);
+        // The cut-off attempt has ended: its step, still pending, gets no record written
+        // (`cluster_status::hold`) and changes nothing in memory.
+        assert_eq!(
+            *l.taking_over.lock().unwrap(),
+            None,
+            "the cut-off attempt still runs"
+        );
         tokio::time::advance(MAX_RELOAD_BACKOFF).await;
         let mut timer = JobTimer::new(Duration::from_secs(3600), &l);
         l.set_serving(Some(2));
