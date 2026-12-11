@@ -46,6 +46,7 @@ mod leases;
 mod liveness;
 mod log;
 mod migrations;
+mod names;
 mod outbox;
 #[cfg(test)]
 mod outcome_tests;

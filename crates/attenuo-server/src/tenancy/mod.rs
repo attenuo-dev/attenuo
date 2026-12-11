@@ -38,6 +38,7 @@ pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
 pub(crate) mod log_limit;
+pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;
 pub(crate) mod policy_reload;
@@ -900,6 +901,9 @@ pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Change
 
 #[cfg(test)]
 mod registry_tests;
+
+#[cfg(test)]
+mod names_tests;
 
 #[cfg(test)]
 mod admin_scope_tests;

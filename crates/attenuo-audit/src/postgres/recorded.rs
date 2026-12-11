@@ -213,6 +213,35 @@ impl<'a> ClusterChange<'a> {
             .step(|tx| super::nodes::insert_ceiling(tx, &row, &signer_key).map(End::Commit))
     }
 
+    /// Retire the name of `tenant` in the unit's transaction, as
+    /// [`AuditTenancy::tenant_name_retire`](crate::AuditTenancy::tenant_name_retire) does in one
+    /// of its own: its row from `served` to `retired` with `record_id` (the id of the record
+    /// the unit chains) and `now`, and the tenant's export cursors inactive. Only in a unit of
+    /// the platform chain ([`ClusterStore::begin_change_in`](super::ClusterStore::begin_change_in)
+    /// with the platform's name), so the row and the platform's record commit together.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] in a unit of another chain; [`AuditError::Tenancy`] for a name
+    /// with no `served` row; the fence's refusals; a store fault.
+    pub fn retire_name(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let platform = TenantId::platform();
+        if self.unit.tenant.as_ref() != Some(&platform) {
+            return Err(AuditError::Storage(
+                "a name is retired only in a change unit of the platform chain".into(),
+            ));
+        }
+        self.unit.step(|tx| {
+            super::names::retire_in(tx, tenant, record_id, now, super::Scope::Tenant(&platform))
+                .map(End::Commit)
+        })
+    }
+
     /// Chain `records` after the rows, as [`ChangeUnit::chain`].
     ///
     /// # Errors

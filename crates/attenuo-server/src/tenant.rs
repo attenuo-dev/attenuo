@@ -1045,6 +1045,11 @@ mod tests {
         // policy and keys reloads take the tenant from their `TenantCtx`.
         "tenancy/access.rs",
         "tenancy/admin_routes.rs",
+        // The name guard (ADR-0039 section 12): the platform's table of tenant names, read
+        // and written at a start and at a tenants reload, and a name's retire, a platform
+        // route (`POST /admin/tenants/{tenant}/retire`) for a tenant that is disabled or has
+        // no directory, so has no `TenantState`.
+        "tenancy/names.rs",
         // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
         // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
@@ -1134,6 +1139,10 @@ mod tests {
         // The store's tenancy rules at a start and at a takeover: platform code that reads the
         // store's tenancy state and writes the platform chain, never for a request.
         "tenancy/platform.rs",
+        // The name guard: the table of tenant names is the platform's (no tenant's handle
+        // reads it), and what a retired name would take over is counted across a tenant that
+        // is not served. Its route is a platform admin's, for a tenant with no `TenantState`.
+        "tenancy/names.rs",
     ];
 
     fn src() -> PathBuf {

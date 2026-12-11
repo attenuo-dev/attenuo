@@ -1413,6 +1413,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
          tenancy on)",
     ),
     (
+        "/admin/tenants/{tenant}/retire",
+        "a retire acts on the leader, with its records (mounted only with tenancy on)",
+    ),
+    (
         "/admin/guard/reload",
         "a reload acts on the leader, with its record (mounted only with tenancy on)",
     ),
@@ -3437,6 +3441,7 @@ mod tests {
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
+            ("tenancy/names.rs", ".replace_others(", 1, GUARDED),
             (
                 "tenancy/mod.rs",
                 "hold_memory(",
@@ -3547,7 +3552,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
-            ("metrics.rs", 136, "metrics, read by no decision (the tenants' notifier, export and egress series, each tenant's session share gauges, and whether the tenancy digest sets are written, among them)"),
+            ("metrics.rs", 138, "metrics, read by no decision (the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, and the count of directories refused for a retired name among them)"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
             (
@@ -3558,7 +3563,7 @@ mod tests {
                  records were written; each ends by itself after its hour)",
             ),
             ("sink.rs", 17, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once; the lanes of the tenants' chains, each a queue of its own gated as the sink is, with its start tries and the lanes stopped and not yet joined; a lane's deliverer, built once on its own thread; and the test deliverer's records"),
-            ("state.rs", 6, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants' first keys, the keyring installed on the store, the platform key read and the kids put on the platform chain), held by the start alone before any state serves and consumed by install_tenancy"),
+            ("state.rs", 7, "the operators' reload lock; the lock that puts the tenants' shares in force one change at a time, so an older set of tenants is never set last; and what a start with tenancy on read before the stores opened (TenancyAtStart: the tenants, which the name guard changes once the store is open, the tenants' first keys, the keyring installed on the store, the platform key read and the kids put on the platform chain), held by the start alone before any state serves and consumed by install_tenancy"),
             ("rollback.rs", 5, "the full check's view of the tenants registered now, set once by install_tenancy before the state serves; it reads the registry in force and changes nothing; how a reconnect holds a tenant, set once by takeover::install, which only takes keys away (Leadership::hold_memory); and the tenants the last start or takeover run held, taken by the start (which takes their keys away before the state serves) or by the takeover's re-read of the keys (which judges them before their keys go in force, under the takeover's change_memory); and what reads the platform chain's key for a node that holds none, set once by takeover::install with tenancy on, which installs a key only where none is, held to the rules of a start, before the chain is judged; and a test hook called after a run read whether the database holds the platform chain (cfg(test))"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),

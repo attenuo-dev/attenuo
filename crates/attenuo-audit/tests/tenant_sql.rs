@@ -506,6 +506,29 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "its definition",
     ),
     (
+        "attenuo-audit/src/postgres/names.rs",
+        "Scope::Platform",
+        2,
+        "the retire of a tenant's name: `tenant_names` is reached only in the platform scope \
+         (forced row-level security), so the retire sets it for its one update of the name, \
+         then that tenant's own scope for the update of its export cursors, then the scope \
+         it was given back; and the store's own retire, which is given the platform scope",
+    ),
+    (
+        "attenuo-audit/src/postgres/names.rs",
+        "platform_snapshot",
+        1,
+        "the read of `tenant_names` (every tenant's name and its state, no other table), made \
+         by any node with no fence so a standby refuses a retired name too",
+    ),
+    (
+        "attenuo-audit/src/postgres/names.rs",
+        "platform_write_with",
+        2,
+        "the insert of a served name (`tenant_names` only) and the retire of a name, whose \
+         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`)",
+    ),
+    (
         "attenuo-audit/src/postgres/retention.rs",
         "platform_fenced_snapshot",
         2,

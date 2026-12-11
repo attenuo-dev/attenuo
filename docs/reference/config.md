@@ -1134,6 +1134,21 @@ A token exchange, and a request with an IdP token, count the tenant's live lease
 
 Each count reads only what may count: the tenant's unrevoked leases and its pending approvals whose expiry is not yet past, through indexes that hold nothing else, so its cost follows what the tenant holds now, not its history. On the experimental Postgres store the writes counted against one quota of one tenant wait for each other; one that waits longer than the store's `lock_timeout` (or its `statement_timeout`, when that is not longer) is answered `503 overloaded`, and nothing is written.
 
+### `[[tenancy.reuse_names]]`
+
+Retired tenant names to serve again ([Tenant names](http-api.md#tenant-names)). None by default. Only to bring the same tenant back, never to give a name to another party: a new party gets a new name. The list is read at start; a tenants reload (`POST /admin/tenants/reload`) serves a listed name again while `confirm` is the digest now (of what the name would take over, the retire the row names and the directory's files) and the keys found under the name still verify the old chain. The key check shows only that the key files under the name are still the old chain's, not who supplied the directory: your confirmation is the control. Live leases and pending approvals fall as they expire, so a confirmation goes stale with time; the refusal always gives the current one. A start does not take the entry. An entry whose name is not retired is logged at each start and reload, so remove the entry once the name is served. On Postgres the server never serves a retired name again: it checks the entry and names the schema owner's step.
+
+```toml
+[[tenancy.reuse_names]]
+name = "acme"
+confirm = "<the 64 hex characters the refusal of acme's directory gives>"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | The retired tenant name. A name that is not a tenant name (`default` and `platform` among them), or a name listed twice, stops the start. |
+| `confirm` | required | The confirmation from the refusal of the name's directory (its `last_error`, or the tenants reload's `refused` entry): 64 lower-case hex characters, the digest of the counts the refusal lists. Anything else stops the start. Any change of the counts makes it stale, and the next refusal gives the new one. |
+
 ### `[tenancy.overrides.<tenant>]`
 
 The caps of one tenant, set by the platform in place of the `[tenancy]` keys of the same name. An override may lower a cap or raise it, within the same bound as the `[tenancy]` key (ADR-0039 section 8). A key left out keeps the `[tenancy]` value. The tenant's own `[limits]` may still lower each cap below its override, never raise it.

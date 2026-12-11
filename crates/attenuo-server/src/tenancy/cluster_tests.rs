@@ -34,6 +34,8 @@ struct Db {
     dir: tempfile::TempDir,
     /// Whether the schema was enabled for tenancy, which a start with tenancy on needs.
     enabled: std::sync::atomic::AtomicBool,
+    /// `[tenancy] reuse_names` of the next [`Db::start`].
+    reuse: std::sync::Mutex<Vec<crate::config::ReuseName>>,
 }
 
 impl Db {
@@ -91,6 +93,7 @@ impl Db {
             reader: Arc::new(reader),
             dir,
             enabled: std::sync::atomic::AtomicBool::new(false),
+            reuse: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1315,6 +1318,7 @@ impl Db {
             keys_directory: Some(self.keys()),
             egress_allow: vec!["10.0.0.0/8".into()],
             max_live_leases: Some(1000),
+            reuse_names: self.reuse.lock().unwrap().clone(),
             ..TenancySection::default()
         });
         let mut pg = self.config.clone();
@@ -4480,4 +4484,204 @@ async fn every_record_of_the_digests_in_force_is_signed_with_the_platform_key() 
         assert_eq!(row.kid, platform_kid, "again {again}");
         last = row;
     }
+}
+
+/// `POST /admin/tenants/{tenant}/retire` on the leader `node`, as a request of the term it
+/// serves, by the operator of the tests.
+async fn retire_on(node: &Node, tenant: &str) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let tenant = tenant.to_owned();
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            super::names::retire(
+                axum::extract::State(state),
+                axum::extract::Path(tenant),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+                crate::routes::extract::Body(axum::body::Bytes::from_static(
+                    br#"{"reason": "the contract ended"}"#,
+                )),
+            )
+            .await
+            .map(|j| j.0)
+        },
+    )
+    .await
+}
+
+/// A retire with no tenants reload after it: the retire's unit writes the digests in force
+/// without the tenant and drops it from the leader's registry, so the next node's takeover,
+/// which refuses the retired directory, finds the same digests and leads (no
+/// `cluster_digest_mismatch`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_after_a_retire_with_no_reload_leads() {
+    let Some(db) = Db::new("a_takeover_after_a_retire_with_no_reload_leads").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "display_name = \"Beta\"\n");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let named = |node: &Node| {
+        crate::cluster_status::in_memory(node.state())
+            .json()
+            .contains("tenant:acme")
+    };
+    assert!(named(&a), "a disabled tenant has its digest in force");
+    retire_on(&a, "acme").await.unwrap();
+    // The leader's registry no longer has the tenant, with no reload.
+    assert!(!named(&a));
+    let why = last_error_on(&a, "acme").expect("retired");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(a.state().tenants().others().entries["acme"].spec.is_none());
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(
+        b.eventually_serving().await.is_some(),
+        "the takeover finds the digests in force it computes"
+    );
+    let why = last_error_on(&b, "acme").expect("refused at the takeover");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(b
+        .state()
+        .tenants()
+        .routable(&attenuo_core::TenantId::parse("beta").unwrap())
+        .is_some());
+}
+
+/// `tenant`'s `last_error` on `node`.
+fn last_error_on(node: &Node, tenant: &str) -> Option<String> {
+    node.state().tenants().others().entries[tenant]
+        .last_error
+        .clone()
+}
+
+/// On Postgres the leader writes the names (a node that does not lead only reads them), a
+/// retire commits the platform chain's record, the row and the export cursors in one unit
+/// (the tenant's own chain has its record first, with the same id), a retired name is
+/// refused at the next start and at the takeover's reload, and a current confirmation is
+/// refused with a message that names the schema owner's step: the runtime role never moves a
+/// row from `retired`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
+    let Some(db) = Db::new("a_retire_on_postgres_commits_its_record_and_its_row_together").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "display_name = \"Beta\"\n");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    // A node that does not lead yet writes no name.
+    assert_eq!(db.count("SELECT count(*) FROM tenant_names"), 0);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    assert_eq!(
+        db.count("SELECT count(*) FROM tenant_names WHERE state = 'served'"),
+        2,
+        "the takeover's reload writes them"
+    );
+    db.admin
+        .execute_batch(
+            "INSERT INTO tenant_export_cursors (tenant, name, delivered_seq, created_at, \
+             blind_key) VALUES ('acme', 'siem', 0, 'now', decode(repeat('ab', 32), 'hex')), \
+             ('beta', 'siem', 0, 'now', decode(repeat('ab', 32), 'hex'))",
+        )
+        .unwrap();
+
+    let err = retire_on(&a, "beta").await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_not_disabled");
+    let body = retire_on(&a, "acme").await.unwrap();
+    let id = body["audit_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = 'retired' \
+             AND record_id = '{id}'"
+        )),
+        1
+    );
+    for chain in ["acme", "platform"] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM tenant_audit WHERE tenant = '{chain}' AND tool = '{}' \
+                 AND record_id = '{id}'",
+                attenuo_audit::TOOL_TENANT_RETIRED
+            )),
+            1,
+            "{chain}"
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM tenant_export_cursors WHERE tenant = 'acme' AND active"),
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM tenant_export_cursors WHERE tenant = 'beta' AND active"),
+        1
+    );
+    let err = retire_on(&a, "acme").await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_name_retired");
+
+    // A new party's directory under the name: the leader's reload refuses it, and so does
+    // the next node at its start, before it leads, and at its takeover's reload.
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    let body = reload_tenants_on(&a).await.unwrap();
+    let why = body["changes"]["refused"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert_eq!(chain_signer(&a, "acme"), None);
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    let why = last_error_on(&b, "acme").expect("refused at start");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert_eq!(chain_signer(&b, "acme"), None);
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some());
+    let why = last_error_on(&b, "acme").expect("refused at the takeover");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(b
+        .state()
+        .tenants()
+        .routable(&attenuo_core::TenantId::parse("beta").unwrap())
+        .is_some());
+
+    // A current confirmation: refused, naming the owner's step; the row stays retired.
+    let confirm = {
+        let at = why.find("confirm = \"").unwrap() + "confirm = \"".len();
+        why[at..at + 64].to_owned()
+    };
+    *db.reuse.lock().unwrap() = vec![crate::config::ReuseName {
+        name: "acme".into(),
+        confirm,
+    }];
+    b.state().leadership.pause_ticks(true);
+    drop(b);
+    db.run_out();
+    let c = db.start_with("c", &url, false).await.expect("c starts");
+    assert_eq!(c.tick().await, Role::Leader { epoch: 3 });
+    assert!(c.eventually_serving().await.is_some());
+    let body = reload_tenants_on(&c).await.unwrap();
+    let why = body["changes"]["refused"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(why.contains("schema owner's step"), "{why}");
+    assert_eq!(
+        db.count("SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = 'retired'"),
+        1
+    );
 }

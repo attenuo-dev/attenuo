@@ -1005,6 +1005,24 @@ impl AppState {
         at_start: TenancyAtStart,
     ) -> anyhow::Result<Self> {
         same_tenancy_predicate(self.store_rules.as_ref())?;
+        let installed = at_start
+            .keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !installed {
+            // The stores were opened without this start's tenancy (the tests' seams): the
+            // name guard runs here, before any tenant's keys go on the store.
+            let writes = match crate::tenancy::names::writes_of(&self) {
+                crate::tenancy::names::Writes::Sqlite => crate::tenancy::names::Writes::Sqlite,
+                _ => crate::tenancy::names::Writes::None,
+            };
+            at_start.guard_names(
+                &**self.unscoped_audit(),
+                writes,
+                crate::tenancy::names::records_of(&self),
+            )?;
+        }
         let TenancyAtStart {
             tenancy,
             admin,
@@ -1014,6 +1032,9 @@ impl AppState {
             keyring,
             ..
         } = at_start;
+        let tenants = tenants
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changing = crate::in_force::Changing::unshared(&mut self);
         self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
@@ -1708,8 +1729,9 @@ pub(crate) struct TenancyAtStart {
     admin: crate::operators::AdminCredentials,
     /// The platform guard (`[tenancy] guard_policies`).
     guard: crate::tenant::GuardInForce,
-    /// The tenants, each checked with the guard.
-    tenants: crate::tenancy::Tenants,
+    /// The tenants, each checked with the guard, then with the name guard once the store is
+    /// open ([`TenancyAtStart::guard_names`]).
+    tenants: std::sync::Mutex<crate::tenancy::Tenants>,
     /// The key of each enabled tenant, read (and made when missing).
     read: std::sync::Mutex<std::collections::BTreeMap<String, crate::tenancy::keys::KeyRead>>,
     /// The keyring, once [`TenancyAtStart::install_on`] put it on the store.
@@ -1783,7 +1805,7 @@ impl TenancyAtStart {
             tenancy,
             admin,
             guard,
-            tenants,
+            tenants: std::sync::Mutex::new(tenants),
             read: std::sync::Mutex::new(read),
             keyring: std::sync::Mutex::new(None),
             metrics: Arc::clone(metrics),
@@ -1834,7 +1856,58 @@ impl TenancyAtStart {
     /// judges besides the chains the database lists.
     #[cfg(feature = "postgres")]
     fn registered(&self) -> Vec<TenantId> {
-        crate::tenancy::registered(&self.tenants)
+        crate::tenancy::registered(
+            &self
+                .tenants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The name guard at a start (`crate::tenancy::names::at_start`), once the store is open
+    /// and before the tenants' keys go on it ([`TenancyAtStart::install_on`]): a tenant whose
+    /// name is retired loses its spec and the key read for it, so its chain never gets the
+    /// keys of the directory that holds its name now. `writes` is what this start may write:
+    /// nothing on Postgres, whose leader writes at its takeover's tenants reload.
+    ///
+    /// # Errors
+    ///
+    /// The guard's: a store that cannot be read or written refuses the start.
+    fn guard_names(
+        &self,
+        audit: &dyn AuditStore,
+        writes: crate::tenancy::names::Writes,
+        records: crate::tenancy::names::PlatformRecords,
+    ) -> anyhow::Result<()> {
+        let reuse = self
+            .tenancy
+            .platform()
+            .tenancy
+            .as_ref()
+            .map(|t| t.reuse_names.clone())
+            .unwrap_or_default();
+        let mut tenants = self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let verdict = crate::tenancy::names::at_start(
+            audit,
+            &mut tenants,
+            &reuse,
+            writes,
+            records,
+            OffsetDateTime::now_utc(),
+        )
+        .map_err(|why| anyhow::anyhow!("the tenant names at start: {why}"))?;
+        self.metrics.name_reuse_refused(verdict.refused.len());
+        let mut read = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in verdict.refused.keys() {
+            read.remove(name);
+        }
+        Ok(())
     }
 
     /// Settle the tenants' keys against the platform's (the default tenant's keys and every
@@ -1869,13 +1942,18 @@ impl TenancyAtStart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let none = crate::tenancy::keys::Keyring::new();
-        let keyring = Arc::new(self.tenancy.keyring_for(
-            &platform,
-            &self.metrics,
-            &none,
-            &self.tenants,
-            read,
-        ));
+        let keyring = Arc::new(
+            self.tenancy.keyring_for(
+                &platform,
+                &self.metrics,
+                &none,
+                &self
+                    .tenants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                read,
+            ),
+        );
         install_chain_keys_on(audit, &keyring, &none);
         *self
             .keyring
@@ -2882,6 +2960,26 @@ fn rules_before_signer(
     Ok(Some(out))
 }
 
+/// Where the platform's records are at a start, for the name guard: the default chain with
+/// no store rules with tenancy on, the platform chain once the store is enabled, none while
+/// it is pending.
+fn records_at_start(
+    rules: Option<&crate::tenancy::platform::StoreRules>,
+    enable: Option<&(
+        attenuo_audit::TenancyState,
+        Option<crate::tenancy::platform::PlatformKey>,
+    )>,
+) -> crate::tenancy::names::PlatformRecords {
+    use crate::tenancy::names::PlatformRecords;
+    if !rules.is_some_and(|r| r.tenancy_on) {
+        return PlatformRecords::Default;
+    }
+    match enable {
+        Some((attenuo_audit::TenancyState::Enabled(_), _)) => PlatformRecords::Platform,
+        _ => PlatformRecords::NotReady,
+    }
+}
+
 /// Install the platform key that [`rules_before_signer`] answered to use, once each tenant's
 /// chain has its keys: the store then refuses a key a tenant's chain holds, under a ceiling
 /// too ([`crate::tenancy::platform::install`]).
@@ -3005,6 +3103,11 @@ fn open_storage(
         // signer's first pass.
         let enable = rules_before_signer(&*audit, rules, at_start)?;
         if let Some(t) = at_start {
+            t.guard_names(
+                &*audit,
+                crate::tenancy::names::Writes::Sqlite,
+                records_at_start(rules, enable.as_ref()),
+            )?;
             t.install_on(&*audit);
         }
         install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
@@ -3067,6 +3170,11 @@ fn open_storage(
     // first pass.
     let enable = rules_before_signer(&*audit, rules, at_start)?;
     if let Some(t) = at_start {
+        t.guard_names(
+            &*audit,
+            crate::tenancy::names::Writes::Sqlite,
+            records_at_start(rules, enable.as_ref()),
+        )?;
         t.install_on(&*audit);
     }
     install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
@@ -3194,6 +3302,13 @@ fn open_postgres(
     // With tenancy on, each registered tenant's chain gets its keys before the full rollback
     // check, so each tenant's chain is judged under its own keys (plan PR 13).
     if let Some(t) = at_start {
+        // A node that does not lead yet only reads the names: its takeover's tenants reload
+        // writes them.
+        t.guard_names(
+            &audit,
+            crate::tenancy::names::Writes::None,
+            records_at_start(rules, enable.as_ref()),
+        )?;
         t.install_on(&audit);
     }
     install_platform_at_start(&audit, enable.as_ref(), at_start)?;

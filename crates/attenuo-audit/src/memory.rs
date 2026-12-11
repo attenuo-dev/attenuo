@@ -35,6 +35,8 @@ pub struct MemoryAudit {
     keys: crate::chain_keys::ChainKeys<crate::CheckpointTrust>,
     /// Each tenant's share of the writer (`crate::chain_share`), held as on every store.
     shares: crate::chain_share::ChainShares,
+    /// `tenant_names` ([`crate::names`]), in memory.
+    names: Mutex<BTreeMap<TenantId, crate::names::TenantName>>,
 }
 
 impl MemoryAudit {
@@ -128,6 +130,104 @@ impl crate::AuditTenancy for MemoryAudit {
         Err(AuditError::ChainNotServed(
             "the memory store keeps no tenancy marker".into(),
         ))
+    }
+
+    fn tenant_names(&self) -> Result<Vec<crate::names::TenantName>, AuditError> {
+        Ok(self.names.lock()?.values().cloned().collect())
+    }
+
+    fn tenant_names_serve(
+        &self,
+        names: &[TenantId],
+        now: time::OffsetDateTime,
+    ) -> Result<Vec<TenantId>, AuditError> {
+        for n in names {
+            crate::names::check_name(n)?;
+        }
+        let mut rows = self.names.lock()?;
+        let mut inserted = Vec::new();
+        for n in names {
+            if !rows.contains_key(n) {
+                rows.insert(
+                    n.clone(),
+                    crate::names::TenantName {
+                        tenant: n.clone(),
+                        state: crate::names::NameState::Served,
+                        changed_at: now,
+                        record_id: None,
+                    },
+                );
+                inserted.push(n.clone());
+            }
+        }
+        Ok(inserted)
+    }
+
+    fn tenant_name_retire(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.name_move(tenant, crate::names::NameState::Retired, record_id, now)
+    }
+
+    fn tenant_name_reuse(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.name_move(tenant, crate::names::NameState::Served, record_id, now)
+    }
+
+    /// The memory store holds no lease-store table and no export cursor of a tenant: only
+    /// the chain counts.
+    fn tenant_name_counts(
+        &self,
+        tenant: &TenantId,
+        _now: time::OffsetDateTime,
+    ) -> Result<crate::names::NameCounts, AuditError> {
+        crate::names::check_name(tenant)?;
+        let chain = self.tenants.lock()?;
+        let entries = chain.get(tenant).map_or(&[][..], Vec::as_slice);
+        Ok(crate::names::NameCounts {
+            head_seq: entries.last().map_or(0, |e| e.seq),
+            entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            ..crate::names::NameCounts::default()
+        })
+    }
+}
+
+impl MemoryAudit {
+    /// Move `tenant`'s name to `to` from the other state.
+    fn name_move(
+        &self,
+        tenant: &TenantId,
+        to: crate::names::NameState,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        use crate::names::NameState;
+        crate::names::check_name(tenant)?;
+        let mut rows = self.names.lock()?;
+        let found = rows.get(tenant).map(|r| r.state);
+        let from = match to {
+            NameState::Retired => NameState::Served,
+            NameState::Served => NameState::Retired,
+        };
+        if found != Some(from) {
+            return Err(match to {
+                NameState::Retired => crate::names::not_served(tenant, found),
+                NameState::Served => crate::names::not_retired(tenant, found),
+            });
+        }
+        if let Some(row) = rows.get_mut(tenant) {
+            row.state = to;
+            row.changed_at = now;
+            row.record_id = Some(record_id.to_owned());
+        }
+        Ok(())
     }
 }
 
