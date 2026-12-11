@@ -2161,6 +2161,16 @@ impl Metrics {
         }
         header_lines(
             out,
+            "cluster_in_force_unrecorded",
+            "1 while the leader could not record the digests of what it enforces in force after \
+             a change (Postgres): its report tries again every 5 s, and it is 0 once one is \
+             written. Always 0 on SQLite.",
+            "gauge",
+        );
+        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_in_force_unrecorded {n}");
+        header_lines(
+            out,
             "cluster_clock_skew_seconds",
             "The database's clock less this node's, at the last tick of the leader lease \
              (Postgres): positive when this node's clock is behind. 0 on SQLite and before the \

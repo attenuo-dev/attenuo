@@ -29,7 +29,9 @@
 //! it connects to Vault). No digest holds a key or a `kid`: each is a SHA-256 of `kid`s, which
 //! are themselves digests of public keys. They are compared as the sets are, and a takeover
 //! whose keys differ from the ones in force is refused, with the same override. The platform
-//! chain's key is compared before the takeover puts it on the chain.
+//! chain's key a takeover reads is compared with the others at its promotion, before it is put
+//! on the chain. Until a tenant kept at a takeover has keys again, a reload gives it only keys
+//! of the digest kept (`kept_refusal`).
 //!
 //! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
 //! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
@@ -361,6 +363,8 @@ pub(crate) fn tenant_keys_digest(
         }
         Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
         Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
+        // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
+        Err(KeyLoadError::NotInForce(_)) => UNREADABLE.to_owned(),
     }
 }
 
@@ -431,19 +435,21 @@ pub fn in_memory(state: &AppState) -> Digests {
 }
 
 /// What the digests of the tenants' keys in `d` say for the digests in force, on this node:
-/// a tenant whose keys it could not read ([`UNREADABLE`]) keeps the digest its last takeover
-/// found in force (`Leadership::kept_keys`; dropped once the tenant is not unreadable), and a
-/// keys change recorded ahead of its swap ([`record_ahead`]) names its new keys.
+/// a tenant whose keys its last takeover could not read keeps the digest that takeover found
+/// in force (`Leadership::kept_keys`, while the tenant has no keys: [`prune_kept`]) for as long
+/// as `d` says its keys could not be read or are not that digest ([`UNREADABLE`]; a tenant
+/// disabled, or refused its keys as another's, is [`NOKEY`]), and a
+/// keys change recorded ahead of its swap ([`record_ahead`]) names its new keys. Reads only:
+/// a report or a `GET` changes nothing here.
 pub(crate) fn settle_keys(state: &AppState, d: &mut Digests) {
     {
-        let mut kept = state
+        let kept = state
             .leadership
             .kept_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.retain(|name, _| d.0.get(name).is_none_or(|now| now == UNREADABLE));
         for (name, digest) in kept.iter() {
-            if let Some(now) = d.0.get_mut(name) {
+            if let Some(now) = d.0.get_mut(name).filter(|now| *now == UNREADABLE) {
                 now.clone_from(digest);
             }
         }
@@ -458,6 +464,75 @@ pub(crate) fn settle_keys(state: &AppState, d: &mut Digests) {
             now.clone_from(digest);
         }
     }
+}
+
+/// The digest kept for the tenant `name` ([`settle_keys`]), if any.
+fn kept_for(state: &AppState, name: &str) -> Option<String> {
+    state
+        .leadership
+        .kept_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&format!("{TENANT_KEYS_PREFIX}{name}"))
+        .cloned()
+}
+
+/// The tenants with a kept digest: a reload makes no key for them (a key made is never the
+/// one in force).
+pub(crate) fn kept_tenants(state: &AppState) -> std::collections::BTreeSet<String> {
+    state
+        .leadership
+        .kept_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .filter_map(|k| k.strip_prefix(TENANT_KEYS_PREFIX))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Why the keys `keys` read for the tenant `name` may not go in force: the tenant has a kept
+/// digest ([`settle_keys`]) and `keys` are of another one. A reload gives such a tenant only
+/// the keys the last leader enforced; other keys go in force only at a takeover an operator
+/// accepts them at (`--accept-cluster-digests`), as for a standby whose key files differ.
+/// Logged; `None` when the keys may go in force.
+pub(crate) fn kept_refusal(
+    state: &AppState,
+    name: &str,
+    keys: &crate::issuer_keys::IssuerKeys,
+) -> Option<crate::tenancy::keys::KeyLoadError> {
+    let kept = kept_for(state, name)?;
+    if keys_digest(keys) == kept {
+        return None;
+    }
+    tracing::warn!(
+        tenant = %name,
+        "the keys read for a tenant are not the ones the digests in force name for it, and this \
+         node could not read its keys at its takeover: they are not put in force \
+         (tenant_keys_not_in_force)"
+    );
+    Some(crate::tenancy::keys::KeyLoadError::NotInForce(format!(
+        "tenant `{name}`: the keys read are not the ones in force on the cluster, and this node \
+         could not read the tenant's keys when it took over; put back the key files the last \
+         leader used, or take over with --accept-cluster-digests to accept these keys"
+    )))
+}
+
+/// Drop each kept digest whose tenant has keys in force now, or has no entry in the keyring
+/// (disabled, removed): only a tenant with no keys keeps one. Called by every change that gives
+/// a tenant keys or takes its entry away, under the keyring lock.
+pub(crate) fn prune_kept(state: &AppState) {
+    let keyring = state.tenants().keyring();
+    state
+        .leadership
+        .kept_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|name, _| {
+            name.strip_prefix(TENANT_KEYS_PREFIX)
+                .and_then(|t| keyring.get(t))
+                .is_some_and(|e| e.keys().is_err())
+        });
 }
 
 /// The [`GUARD`] digest of `guard`: the SHA-256 of the file it was loaded from, [`NONE`]
@@ -1149,11 +1224,15 @@ pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> 
 }
 
 /// The takeover's steps after its reload, which put the files in force and held its records
-/// back: on Postgres, compare the digests of what is now in force with the newest record of
-/// the digests in force (signed by a key the file lists); write the promotion record, which
-/// says what the rollback check the takeover ran first found (`rollback_check`), with the digests in force at the new epoch (one transaction),
-/// then the reload's records. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
-/// reload put in force is put back, the node does not serve and steps down.
+/// back: on Postgres, compare the digests of what is now in force, with the platform chain's
+/// key the takeover read (`platform`), with the newest record of the digests in force (signed
+/// by a key the file lists); then put that key on the platform chain
+/// ([`crate::tenancy::platform::finish_takeover`]); then write the promotion record, which
+/// says what the rollback check the takeover ran first found (`rollback_check`), with the
+/// digests in force at the new epoch (one transaction), then the reload's records. Elsewhere,
+/// the platform chain's key, then the reload's records. Any refusal fails the takeover: what
+/// the reload put in force is put back, the node does not serve and steps down; a refusal of
+/// the digests leaves the platform chain as it was.
 ///
 /// # Errors
 ///
@@ -1162,16 +1241,34 @@ pub(crate) async fn promote(
     state: &Arc<AppState>,
     (term, epoch): (u64, u64),
     rollback_check: Option<Value>,
+    platform: Option<crate::tenancy::platform::TakeoverKey>,
 ) -> Result<(), String> {
     let held = end_holding(state);
     #[cfg(feature = "postgres")]
     if state.leadership.cluster_store().is_some() {
         let rollback_check = rollback_check.unwrap_or(Value::Null);
-        return promote_on_postgres(state, (term, epoch), held, rollback_check).await;
+        return promote_on_postgres(state, (term, epoch), held, rollback_check, platform).await;
     }
     let _ = (term, epoch, rollback_check);
+    finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
     write_held(state, held, true).await
+}
+
+/// Put the platform key the takeover read on the platform chain
+/// ([`crate::tenancy::platform::finish_takeover`]), when it read one.
+async fn finish_platform(
+    state: &Arc<AppState>,
+    platform: Option<crate::tenancy::platform::TakeoverKey>,
+) -> Result<(), String> {
+    match platform {
+        Some(key) => {
+            state
+                .blocking(move |s| crate::tenancy::platform::finish_takeover(s, &key))
+                .await
+        }
+        None => Ok(()),
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -1180,6 +1277,7 @@ async fn promote_on_postgres(
     (term, epoch): (u64, u64),
     held: Vec<Pending>,
     rollback_check: Value,
+    platform: Option<crate::tenancy::platform::TakeoverKey>,
 ) -> Result<(), String> {
     let found = state
         .blocking(|s| {
@@ -1209,7 +1307,12 @@ async fn promote_on_postgres(
             .and_then(|row| Digests::parse(&row.digests))
             .as_ref(),
     );
-    let memory = in_memory(state);
+    let mut memory = in_memory(state);
+    // The platform chain's key is the one this takeover read, not yet on the chain: it goes on
+    // only once these digests pass, so a refused takeover leaves the chain as it was.
+    if let Some(key) = &platform {
+        memory.set(PLATFORM_KEYS, key.digest());
+    }
     let combined = memory.combined();
     // What differs from the digests in force: every set when their record does not verify
     // under a key the file lists, or does not parse.
@@ -1302,9 +1405,12 @@ async fn promote_on_postgres(
              {sets}"
         ));
     }
-    // The digest check passed: the keys the reload put in force are the cluster's, so the
-    // stores' own threads (the checkpoint signer, the drain) may act at the new epoch, before
-    // the promotion record (which may need a checkpoint at the bound of unsigned entries).
+    // The digest check passed: the platform key read goes on the platform chain (judged
+    // first, and on a pending store the step finished), then the keys the reload put in force
+    // are the cluster's, so the stores' own threads (the checkpoint signer, the drain) may act
+    // at the new epoch, before the promotion record (which may need a checkpoint at the bound
+    // of unsigned entries).
+    finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
     // The promotion record: the first record of the term. With no digest differing it may
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
@@ -1389,6 +1495,7 @@ async fn promote_on_postgres(
         state.leadership.accepted_digests_used();
     }
     state.leadership.note_refused_override(None);
+    note_in_force(state, true);
     tracing::info!(
         term,
         epoch,
@@ -1401,85 +1508,26 @@ async fn promote_on_postgres(
     Ok(())
 }
 
-/// A takeover's comparison of the platform chain's key it read (`keys`) with the newest record
-/// of the digests in force, before it puts that key on the platform chain or writes a record
-/// with it: the key cannot be taken off the chain again if the takeover is then refused. Passes
-/// when there is no record (the first leader), when the record does not verify under the
-/// default tenant's keys in memory or does not parse (the default keys may have changed on
-/// disk: the promotion compares every set under the keys its reload reads, and refuses), when
-/// the digests match, and when an operator accepted files over exactly that record (the
-/// promotion checks they are these files). Otherwise refused as the promotion refuses a set
-/// (`cluster_digest_mismatch`, counted as `platform_keys`), leaving the value that accepts
-/// these files when nothing but the platform chain's key differs.
-///
-/// # Errors
-///
-/// Why the takeover may not go on, as text.
-#[cfg(feature = "postgres")]
-pub(crate) fn platform_keys_before_install(
-    state: &AppState,
-    keys: &crate::issuer_keys::IssuerKeys,
-) -> Result<(), String> {
-    let Some(store) = state.leadership.cluster_store() else {
-        return Ok(());
-    };
-    let Some(row) = store
-        .newest_in_force()
-        .map_err(|e| format!("the digests in force could not be read: {e}"))?
-    else {
-        return Ok(());
-    };
-    let default_keys = state.tenants().default_tenant().keys();
-    let Some(old) = row
-        .verify(&default_keys.checkpoint_keys)
-        .ok()
-        .and_then(|()| Digests::parse(&row.digests))
-    else {
-        return Ok(());
-    };
-    let read = keys_digest(keys);
-    if old.0.get(PLATFORM_KEYS) == Some(&read) {
-        return Ok(());
-    }
-    if state
-        .leadership
-        .accepted_digests()
-        .is_some_and(|a| a.epoch == row.epoch && a.seq == row.seq)
-    {
-        return Ok(());
-    }
-    count_refused_takeover(&state.leadership.counters(), &[PLATFORM_KEYS.to_owned()]);
-    let mut files = in_memory(state);
-    files.set(PLATFORM_KEYS, read);
-    let wanted = DigestOverride {
-        combined: files.combined(),
-        epoch: row.epoch,
-        seq: row.seq,
-    };
-    tracing::error!(
-        differing = PLATFORM_KEYS,
-        accept_value = %wanted.value(),
-        "takeover refused before the platform chain's key is put on it: the key read differs \
-         from the one the last leader enforced (cluster_digest_mismatch); copy the leader's key \
-         files here, or, for keys changed on purpose, start this node with \
-         --accept-cluster-digests <accept_value>"
-    );
-    state.leadership.note_refused_override(Some(wanted));
-    Err(format!(
-        "cluster_digest_mismatch: this node's files differ from the digests in force in \
-         {PLATFORM_KEYS}"
-    ))
-}
-
 /// Keep the tenants' keys digests of `in_force` (the newest record of the digests in force,
 /// verified; `None` keeps none) for the tenants whose keys this node could not read
-/// ([`settle_keys`]).
+/// ([`UNREADABLE`] in memory, [`settle_keys`]); every other kept digest goes.
 #[cfg(feature = "postgres")]
 fn keep_in_force_keys(state: &AppState, in_force: Option<&Digests>) {
+    let mut mine = Digests::default();
+    if let Some(tenancy) = state.tenancy() {
+        mine.set_tenant_keys(
+            tenancy.key_source(),
+            &state.tenants().others(),
+            &state.tenants().keyring(),
+        );
+    }
     let kept = in_force
         .map(|d| {
             d.0.iter()
-                .filter(|(name, _)| name.starts_with(TENANT_KEYS_PREFIX))
+                .filter(|(name, _)| {
+                    name.starts_with(TENANT_KEYS_PREFIX)
+                        && mine.0.get(*name).map(String::as_str) == Some(UNREADABLE)
+                })
                 .map(|(name, digest)| (name.clone(), digest.clone()))
                 .collect()
         })
@@ -1517,7 +1565,7 @@ impl Drop for InForceWrite<'_> {
         #[cfg(feature = "postgres")]
         if let Some(store) = self.state.leadership.cluster_store() {
             let digests = in_memory(self.state);
-            if let Err(e) = store.record_in_force(
+            let written = store.record_in_force(
                 self.epoch,
                 &digests.json(),
                 &self
@@ -1527,7 +1575,9 @@ impl Drop for InForceWrite<'_> {
                     .keys()
                     .issuer
                     .detached_signer(),
-            ) {
+            );
+            note_in_force(self.state, written.is_ok());
+            if let Err(e) = written {
                 tracing::error!(
                     error = %e,
                     "a reload failed after it recorded its digests in force, and the digests \
@@ -1557,7 +1607,7 @@ pub(crate) fn record_in_force_now(state: &AppState) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let digests = in_memory(state);
-        if let Err(e) = store.record_in_force(
+        let written = store.record_in_force(
             epoch,
             &digests.json(),
             &state
@@ -1566,15 +1616,56 @@ pub(crate) fn record_in_force_now(state: &AppState) {
                 .keys()
                 .issuer
                 .detached_signer(),
-        ) {
+        );
+        note_in_force(state, written.is_ok());
+        if let Err(e) = written {
             tracing::error!(
                 error = %e,
                 "the digests in force could not be recorded after a change: a standby with the \
-                 new files is refused at a takeover until they are recorded or accepted"
+                 new files is refused at a takeover until they are recorded or accepted; this \
+                 leader's report tries again every few seconds \
+                 (cluster_in_force_unrecorded)"
             );
         }
     }
     let _ = state;
+}
+
+/// Note whether the digests of what this leader enforces were recorded in force after a change
+/// (`ClusterCounters::in_force_unrecorded`).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn note_in_force(state: &AppState, written: bool) {
+    state
+        .leadership
+        .counters()
+        .in_force_unrecorded
+        .store(u64::from(!written), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// On a leader serving a term whose digests in force could not be recorded after a change
+/// ([`record_in_force_now`]), record them again now, in that term. Elsewhere the mark is
+/// cleared: the next leader records its own at its promotion. From the report tick.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+async fn record_in_force_again(state: &Arc<AppState>) {
+    let counters = state.leadership.counters();
+    if counters
+        .in_force_unrecorded
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
+        return;
+    }
+    let Some((term, epoch)) = state.leadership.serving() else {
+        note_in_force(state, true);
+        return;
+    };
+    state
+        .blocking(move |s| {
+            crate::cluster::Scope::run(Some(crate::cluster::Scope::Term { term, epoch }), || {
+                record_in_force_now(s);
+            });
+        })
+        .await;
 }
 
 /// A change recorded in the digests in force ahead of its swap ([`record_ahead`]): while it
@@ -2116,6 +2207,12 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
         },
         "drift": drift,
         "in_force_verified": verified,
+        "in_force_unrecorded": state
+            .leadership
+            .counters()
+            .in_force_unrecorded
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1,
         "clock_skew_seconds": clock_seconds(state),
     });
     (report, drift)
@@ -2151,6 +2248,7 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
         if state.leadership.cluster_store().is_none() {
             return Ok(());
         }
+        record_in_force_again(state).await;
         let (report, drift) = own_report(state).await;
         set_drift(&state.leadership.counters(), &drift);
         if !drift.is_empty() {

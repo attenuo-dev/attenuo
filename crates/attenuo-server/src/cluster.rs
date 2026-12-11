@@ -249,6 +249,10 @@ pub struct ClusterCounters {
     /// Requests the gate answered `503 not_leader` because the takeover reload was not done
     /// within [`GATE_WAIT`], or [`GATE_WAITERS`] requests waited already (tests read it).
     pub gate_gave_up: AtomicU64,
+    /// `1` while the digests of what this leader enforces could not be recorded in force after
+    /// a change (a reload given up after it recorded its digests ahead, or a change recorded
+    /// after its swap), `0` once a record of them is written: its report tick tries again.
+    pub in_force_unrecorded: AtomicU64,
 }
 
 /// How long a request of a leader-only route waits at the gate for the takeover reload of the
@@ -3497,7 +3501,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 47, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, and the requests that wait at the gate), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 48, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),

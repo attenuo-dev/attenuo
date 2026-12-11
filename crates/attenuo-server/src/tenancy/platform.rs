@@ -460,29 +460,66 @@ pub(crate) fn finish_at_start(
     Ok(())
 }
 
+/// The platform key a takeover read, to put on the platform chain once the takeover's digests
+/// are compared ([`finish_takeover`]): the store's tenancy state then, the key, and the store's
+/// place (for the step's test seams).
+pub(crate) struct TakeoverKey {
+    state: TenancyState,
+    keys: IssuerKeys,
+    place: String,
+}
+
+impl TakeoverKey {
+    /// The cluster's digest of the key read (`platform-keys`): what the takeover compares with
+    /// the digests in force, and records once it is on the chain.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn digest(&self) -> String {
+        crate::cluster_status::keys_digest(&self.keys)
+    }
+}
+
 /// The takeover's re-run of the rules (D18 of the tenancy design), right after the version
-/// check and the rollback check and before the DPoP fence: the rules of a start, the platform
-/// key read again (made on a pending store with an empty platform chain), compared with the
-/// one the digests in force name (`crate::cluster_status::platform_keys_before_install`), the
-/// platform chain judged under it, then, on a pending store, the step, with no checkpoint asked for (the
-/// signer does not sign at the new term before the takeover's keys are in force). Nothing
-/// outside a state the test seams started.
+/// check and the rollback check and before the DPoP fence: the rules of a start, and the
+/// platform key read again (made on a pending store with an empty platform chain) and held to
+/// rule 7. Nothing is put on the platform chain and nothing is written to it here: the key is
+/// compared with the digests in force at the promotion, with every other set, and only then
+/// judged, installed and, on a pending store, the step finished ([`finish_takeover`]). So a
+/// takeover refused for its digests leaves the platform chain as it was. `None` with tenancy
+/// off, and outside a state the test seams started.
 ///
 /// # Errors
 ///
 /// Why the takeover may not go on, as text: the node steps down.
-pub(crate) async fn at_takeover(state: &Arc<crate::state::AppState>) -> Result<(), String> {
+pub(crate) async fn at_takeover(
+    state: &Arc<crate::state::AppState>,
+) -> Result<Option<TakeoverKey>, String> {
     let Some(rules) = state.store_rules().cloned() else {
-        return Ok(());
+        return Ok(None);
     };
     state
         .blocking(move |s| {
-            takeover_step(s, &rules).map_err(|e| {
+            takeover_read(s, &rules).map_err(|e| {
                 tracing::error!(error = %format!("{e:#}"), "takeover refused by the store's tenancy rules");
                 format!("{e:#}")
             })
         })
         .await
+}
+
+/// Put the platform key a takeover read on the platform chain, once the takeover's digests
+/// were compared with the ones in force and passed (or were accepted): the platform chain
+/// judged under it first, then the key installed, then, on a pending store, the step that
+/// finishes turning tenancy on, with no checkpoint asked for (the signer does not sign at the
+/// new term before the takeover's keys are in force). Blocking.
+///
+/// # Errors
+///
+/// Why the takeover may not go on, as text: the node steps down.
+pub(crate) fn finish_takeover(s: &crate::state::AppState, key: &TakeoverKey) -> Result<(), String> {
+    finish_step(s, key).map_err(|e| {
+        tracing::error!(error = %format!("{e:#}"), "takeover refused by the store's tenancy rules");
+        format!("{e:#}")
+    })
 }
 
 /// The cluster's digest of the platform chain's key in force on this node (`platform-keys`,
@@ -552,11 +589,14 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     load().map_err(|e| format!("{e:#}"))
 }
 
-fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<()> {
+fn takeover_read(
+    s: &crate::state::AppState,
+    rules: &StoreRules,
+) -> anyhow::Result<Option<TakeoverKey>> {
     let audit = Arc::clone(s.unscoped_audit());
     let state = check_store(&*audit, rules)?;
     if !rules.tenancy_on {
-        return Ok(());
+        return Ok(None);
     }
     let tenancy = s
         .tenancy()
@@ -573,15 +613,19 @@ fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resu
             &others,
         )?,
     };
-    // The key read against the one the last leader enforced, before it is judged, put on the
-    // platform chain or named by a record: none of that can be undone if the takeover is then
-    // refused for its digests.
-    #[cfg(feature = "postgres")]
-    crate::cluster_status::platform_keys_before_install(s, &keys).map_err(anyhow::Error::msg)?;
+    Ok(Some(TakeoverKey {
+        state,
+        keys,
+        place: rules.place.clone(),
+    }))
+}
+
+fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<()> {
+    let audit = Arc::clone(s.unscoped_audit());
     #[cfg(feature = "postgres")]
     if let Some(check) = s.leadership.full_check() {
         check
-            .judge_tenant(&TenantId::platform(), &keys.checkpoint_keys)
+            .judge_tenant(&TenantId::platform(), &key.keys.checkpoint_keys)
             .map_err(|v| match v {
                 attenuo_audit::RollbackVerdict::Rollback(why) => {
                     s.leadership.found_rollback(&why);
@@ -593,9 +637,15 @@ fn takeover_step(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Resu
                 ),
             })?;
     }
-    install(&*audit, &keys)?;
-    if matches!(state, TenancyState::Pending(_)) {
-        complete(&audit, &keys.issuer.key_id(), s.now(), false, &rules.place)?;
+    install(&*audit, &key.keys)?;
+    if matches!(key.state, TenancyState::Pending(_)) {
+        complete(
+            &audit,
+            &key.keys.issuer.key_id(),
+            s.now(),
+            false,
+            &key.place,
+        )?;
     }
     Ok(())
 }

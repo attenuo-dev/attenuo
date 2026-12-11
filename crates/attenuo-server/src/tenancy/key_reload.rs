@@ -183,7 +183,8 @@ async fn keyless_claims(
         return Ok(Vec::new());
     }
     let platform = platform_kids(state);
-    let (read, late) = read_keys_noting_late(state, tenancy, specs, Missing::Claim).await;
+    let (read, late) =
+        read_keys_noting_late(state, tenancy, specs, Missing::Claim, &BTreeSet::new()).await;
     if let Some(name) = late.first() {
         // A tenants reload could read it and find a claim: no claim is left out for being
         // slow. The other tenant is not named to this tenant's admin.
@@ -305,7 +306,9 @@ fn settle_against(
 /// tenants reload removed, disabled or loaded it again while this one ran; 422 `key_file_unreadable`,
 /// `key_file_invalid`, `key_duplicate` or `keys_signer_failed` when the key cannot be read
 /// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
-/// of the platform or of another tenant; 422 `keys_reload_drops_current` and
+/// of the platform or of another tenant; 422 `tenant_keys_not_in_force` for keys of another
+/// digest than the one in force, for a tenant whose keys this node could not read at its
+/// takeover; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides. The 422s are audited as a `deny` in
 /// the tenant's chain. `admin_action_not_audited`, and nothing changes, when the record cannot
 /// be written for a reload sent with `allow_drop_current` or `allow_drop_audit_key`, or for one
@@ -379,6 +382,15 @@ pub async fn reload_tenant_keys(
                 })
         })
         .await;
+    // A tenant whose keys this node could not read at its takeover gets only the keys the
+    // digests in force name for it, before its chain is judged under any
+    // (`crate::cluster_status::kept_refusal`, `tenant_keys_not_in_force`).
+    let read = read.and_then(
+        |k| match crate::cluster_status::kept_refusal(state, tenant, &k) {
+            Some(e) => Err(e),
+            None => Ok(k),
+        },
+    );
     // A tenant with no keys gets them only once its chain is judged under them
     // ([`judge_before_keys`]).
     let read = if current.is_none() {
@@ -405,15 +417,19 @@ pub async fn reload_tenant_keys(
         Ok(new) => new,
         Err(e) => {
             let text = format!("tenant `{tenant}`: {e}; {UNCHANGED}");
-            let refusal = if matches!(e, KeyLoadError::Unjudged(_)) {
-                ApiError::new(
+            let refusal = match e {
+                KeyLoadError::Unjudged(_) => ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",
                     text,
                 )
-                .with_description("tenant_chain_unjudged")
-            } else {
-                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), text)
+                .with_description("tenant_chain_unjudged"),
+                KeyLoadError::NotInForce(_) => ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tenant_keys_not_in_force",
+                    text,
+                ),
+                _ => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), text),
             };
             return Err(refused(state, &id, who, json!({}), refusal, now).await);
         }
@@ -798,6 +814,8 @@ pub async fn reload_tenant_keys(
                             );
                             crate::state::install_chain_key(s, &name, None);
                         }
+                        // The tenant has keys now: a digest kept for it goes.
+                        crate::cluster_status::prune_kept(s);
                     }
                     refusal
                 }
@@ -933,17 +951,34 @@ pub(crate) async fn read_keys(
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
     missing: Missing,
 ) -> BTreeMap<String, KeyRead> {
-    read_keys_noting_late(state, tenancy, specs, missing)
+    read_keys_noting_late(state, tenancy, specs, missing, &BTreeSet::new())
         .await
         .0
 }
 
-/// [`read_keys`], with the tenants whose read was late.
+/// The first keys of the tenants of `specs`, for a tenants reload: [`read_keys`] with a missing
+/// signing key made ([`Missing::Make`]), except for the tenants of `never_make`, read as a keys
+/// reload reads them ([`Missing::Fail`]): those whose keys the digests in force still name
+/// (`crate::cluster_status::kept_tenants`), which a key made could never match.
+pub(crate) async fn read_first_keys(
+    state: &Arc<AppState>,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
+    never_make: &BTreeSet<String>,
+) -> BTreeMap<String, KeyRead> {
+    read_keys_noting_late(state, tenancy, specs, Missing::Make, never_make)
+        .await
+        .0
+}
+
+/// [`read_keys`], with the tenants whose read was late; the tenants of `never_make` are read
+/// with [`Missing::Fail`] whatever `missing` says.
 async fn read_keys_noting_late(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
     missing: Missing,
+    never_make: &BTreeSet<String>,
 ) -> (BTreeMap<String, KeyRead>, BTreeSet<String>) {
     #[cfg(not(test))]
     let deadline = KEY_READ_DEADLINE;
@@ -969,6 +1004,11 @@ async fn read_keys_noting_late(
     let mut reads = tokio::task::JoinSet::new();
     for spec in specs {
         let name = spec.id.as_str().to_owned();
+        let missing = if never_make.contains(&name) {
+            Missing::Fail
+        } else {
+            missing
+        };
         let url = crate::tenancy::keys::issuer_config(tenancy.platform(), &spec)
             .map(|c| c.issuer)
             .unwrap_or_default();

@@ -153,6 +153,11 @@ pub enum KeyLoadError {
     /// The tenant's chain could not be judged against the rollback reference under the keys
     /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
     Unjudged(Unjudged),
+    /// Keys read for a tenant whose keys this node could not read at its takeover, while the
+    /// digests in force still name the keys the last leader enforced for it: keys of another
+    /// digest are not put in force by a reload (`tenant_keys_not_in_force`). Only a takeover
+    /// an operator accepts them at puts them in force.
+    NotInForce(String),
 }
 
 /// Why a tenant's keys are held ([`KeyLoadError::Unjudged`]): the text shown, and the
@@ -225,6 +230,7 @@ impl KeyLoadError {
             Self::Signer(_) => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
+            Self::NotInForce(_) => "tenant_keys_not_in_force",
         }
     }
 }
@@ -232,7 +238,10 @@ impl KeyLoadError {
 impl std::fmt::Display for KeyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::File(_, shown) | Self::Signer(shown) | Self::Shared(shown) => f.write_str(shown),
+            Self::File(_, shown)
+            | Self::Signer(shown)
+            | Self::Shared(shown)
+            | Self::NotInForce(shown) => f.write_str(shown),
             Self::Unjudged(held) => f.write_str(&held.shown),
         }
     }
