@@ -3893,11 +3893,14 @@ async fn a_leader_records_the_digests_in_force_again_after_a_failed_record() {
         json!(digest_of(&k1))
     );
     assert_eq!(unrecorded(), 1);
-    assert!(a
-        .state()
-        .metrics
-        .render()
-        .contains("attenuo_cluster_in_force_unrecorded 1"));
+    let gauge = |want: &str| {
+        a.state()
+            .metrics
+            .render()
+            .lines()
+            .any(|l| l == format!("attenuo_cluster_in_force_unrecorded {want}"))
+    };
+    assert!(gauge("1"), "{}", a.state().metrics.render());
     // The report tries again, and fails again.
     let report = db.report_of(&a).await;
     assert_eq!(report["in_force_unrecorded"], json!(true), "{report}");
@@ -3912,5 +3915,6 @@ async fn a_leader_records_the_digests_in_force_again_after_a_failed_record() {
     let report = db.report_of(&a).await;
     assert_eq!(report["in_force_unrecorded"], json!(false), "{report}");
     assert_eq!(unrecorded(), 0);
+    assert!(gauge("0"));
     assert_eq!(in_force_on(&db).await["tenant-keys:acme"], json!(old));
 }
