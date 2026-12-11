@@ -763,6 +763,20 @@ fn an_import_into_a_used_name_is_refused() {
             );
             assert!(why.contains(name), "{why}");
         }
+        // The same source with one row changed: the same head, another digest, so another
+        // source.
+        let changed = crate::import_chains::changed(
+            &other,
+            "other-changed.db",
+            "UPDATE leases SET revoke_reason = 'changed' WHERE id = 's2'",
+        );
+        refused_clean(
+            &side,
+            &before,
+            &changed,
+            tenant_import(side.target(), &ask("gamma", &changed, &[&other_key])),
+            codes::TENANT_EXISTS,
+        );
     }
 }
 
@@ -1110,7 +1124,25 @@ fn a_source_that_served_tenants_is_refused() {
         Side::Postgres(..) => unreachable!(),
     };
     let enabled_copy = crate::import_chains::changed(&enabled, "served.db", "");
-    for file in [&row, &window, &enabled_copy] {
+    // The tenancy marker alone, with the record format gate it comes with.
+    let marker: String = rusqlite::Connection::open(&enabled)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = 'tenancy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let marker_only = crate::import_chains::changed(
+        &source,
+        "marker.db",
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
+             UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+            marker.replace('\'', "''")
+        ),
+    );
+    for file in [&row, &window, &enabled_copy, &marker_only] {
         for side in &sides {
             let before = side.state();
             refused_clean(
@@ -1244,6 +1276,25 @@ fn a_source_key_the_target_holds_is_refused() {
         tenant_import(first.target(), &ask("delta", &again, &[&src_key])),
         codes::KEY_SHARED,
     );
+    // A key that only another import's marker names (here added to the marker's key set, so
+    // the marker no longer reads as written) is taken all the same.
+    let named = issuer();
+    let named_jwks = jwks_of(&[&named]);
+    first.exec(&format!(
+        "UPDATE audit_meta SET value = json_set(value, '$.source_jwks.keys[#]', json('{}')) \
+         WHERE key = 'tenant_import:gamma'",
+        named_jwks["keys"][0]
+    ));
+    let third = single(dir.path(), "third.db", &named);
+    let before = first.state();
+    let why = refused_clean(
+        first,
+        &before,
+        &third,
+        tenant_import(first.target(), &ask("delta", &third, &[&named])),
+        codes::KEY_SHARED,
+    );
+    assert!(why.contains("tenant_import:gamma"), "{why}");
 }
 
 /// The names and the target's state: a name that is not a tenant's, the default and the
@@ -1411,6 +1462,50 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
             .unwrap();
         assert_eq!(twin.record.tool, IMPORT_TOOL);
         assert_eq!(twin.record.originating_subject, marker.subject());
+    }
+}
+
+/// A tenant whose first record of its own section is not the `tenant.import` record its marker
+/// names (another record written there first) is refused when read, and nothing more is
+/// written for it.
+#[test]
+fn a_first_own_record_other_than_the_import_record_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "a_first_own_record_other_than_the_import_record_is_refused",
+        dir.path(),
+        &k,
+    ) {
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        let first = store.chain_append(&g, record(3000), PLAIN).unwrap();
+        assert_eq!(first.seq, 14);
+        for result in [
+            import_progress(&*store, &g),
+            complete_import(&*store, &g, now(), &mut |_| Ok(())),
+        ] {
+            match result {
+                Err(AuditError::Tenancy { code, .. }) => {
+                    assert_eq!(code, TENANT_IMPORT_MISMATCH, "{}", side.name());
+                }
+                other => panic!("{}: expected a mismatch, got {other:?}", side.name()),
+            }
+        }
+        assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 14);
     }
 }
 

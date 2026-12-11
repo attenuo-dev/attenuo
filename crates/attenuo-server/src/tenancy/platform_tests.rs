@@ -1062,3 +1062,38 @@ fn an_import_marker_that_differs_from_its_chain_holds_the_tenant() {
         0
     );
 }
+
+/// Wherever a served imported tenant's chain is given keys that hold a key of its source (a
+/// reload, a keys reload, a takeover's re-read: the paths with no screen of the keyring), the
+/// chain gets no signer, and keeps none of the source's keys as a key of its own rows.
+#[test]
+fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let config = crate::state::issuer_config(&f.config).unwrap();
+    let source = attenuo_token::Issuer::generate(config.clone());
+    imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &f.new_key_pem());
+    let state = f.start().unwrap();
+    let gamma = TenantId::parse("gamma").unwrap();
+    let audit = state.unscoped_audit();
+    let entry = state.tenants().keyring()["gamma"].clone();
+    let own = entry.keys().expect("gamma is served").issuer.key_id();
+    assert_eq!(audit.chain_signer_kid(&gamma), Some(own.clone()));
+    // The tenant's keys swapped for its source's.
+    let copy = attenuo_token::Issuer::from_pem(config, &source.private_key_pem()).unwrap();
+    let stolen = entry.with_keys(crate::issuer_keys::IssuerKeys::new(copy).unwrap());
+    crate::state::install_chain_key_on(&**audit, "gamma", Some(&stolen));
+    assert_eq!(
+        audit.chain_signer_kid(&gamma),
+        None,
+        "a source's key signs nothing of the tenant's"
+    );
+    // Its own keys again: served as before, the source's key for the imported section only.
+    crate::state::install_chain_key_on(&**audit, "gamma", Some(&entry));
+    assert_eq!(audit.chain_signer_kid(&gamma), Some(own));
+    let r = audit
+        .chain_verify_signed(&gamma, &audit.chain_trust(&gamma).uncapped_keys())
+        .unwrap();
+    assert!(r.ok, "{r:?}");
+}
