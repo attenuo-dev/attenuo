@@ -2,7 +2,10 @@
 //! `text/event-stream` is not searched for results or lists, so while a call or a list of the
 //! request is pending its body is not relayed, whatever the status (`200`, `202`): a body that
 //! is not empty fails closed, as a client may still read it as an answer. An empty one keeps
-//! its status. A `202` with a JSON body is screened like any other.
+//! its status, and a `404` to a request with a session id is the proxy's own `404`
+//! `session_unknown`. A `202` with a JSON body is screened like any other. The proxy's own
+//! replies to a batch reach the client as JSON when the upstream's answer holds nothing a
+//! client reads.
 
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +37,11 @@ async fn upstream(answers: Answers) -> Spawned {
     let handler = move |axum::Json(req): axum::Json<Value>| {
         let answers = answers.clone();
         async move {
-            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            let method = if req.is_array() {
+                "batch".to_owned()
+            } else {
+                req["method"].as_str().unwrap_or_default().to_owned()
+            };
             if method == "initialize" {
                 let result = json!({"jsonrpc": "2.0", "id": req["id"], "result": {
                     "protocolVersion": "2025-06-18", "capabilities": {},
@@ -48,7 +55,7 @@ async fn upstream(answers: Answers) -> Spawned {
                 )
                     .into_response();
             }
-            if req.get("id").is_none() {
+            if req.get("id").is_none() && !req.is_array() {
                 return StatusCode::ACCEPTED.into_response();
             }
             let answer = answers
@@ -254,4 +261,183 @@ async fn a_202_with_a_json_body_is_screened() {
         .await;
     assert_eq!(status, 202, "{body}");
     assert!(!body.contains("delete_repo"), "{body}");
+}
+
+fn denied(id: i64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+           "params": {"name": "delete_repo", "arguments": {}}})
+}
+
+fn empty(status: u16, content_type: Option<&'static str>) -> Answer {
+    Answer {
+        status,
+        content_type,
+        empty: true,
+        answers: None,
+    }
+}
+
+/// The proxy's answer is its own `404` for an unknown session, and the binding is gone: the
+/// next request of the session is refused by the proxy (the upstream would answer it).
+async fn assert_session_ended(s: &Setup, what: &str, got: &(u16, Option<String>, String)) {
+    assert_withheld(what, got);
+    assert_eq!(got.0, 404, "{what}: {}", got.2);
+    assert!(got.2.contains("session_unknown"), "{what}: {}", got.2);
+    s.answer("ping", plain(200, Some("application/json")));
+    let (status, _, body) = s
+        .post(json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}))
+        .await;
+    assert_eq!(status, 404, "{what}: the binding is ended: {body}");
+    assert!(body.contains("session_unknown"), "{what}: {body}");
+}
+
+/// A `404` of another type, with a body, while a call or a list is pending: the body is
+/// dropped, but the session is lost all the same, so the client gets the proxy's own `404`
+/// and starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_404_of_another_type_ends_the_session() {
+    for t in TYPES {
+        let s = setup().await;
+        s.answer("tools/call", plain(404, t));
+        let got = s.post(call(1)).await;
+        assert_session_ended(&s, &format!("call {t:?}"), &got).await;
+
+        let s = setup().await;
+        s.answer("tools/list", plain(404, t));
+        let got = s
+            .post(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .await;
+        assert_session_ended(&s, &format!("list {t:?}"), &got).await;
+
+        // An earlier call is awaited; the `ping` is answered `404`.
+        let s = setup().await;
+        s.answer("tools/call", empty(202, None));
+        s.post(call(1)).await;
+        s.answer("ping", plain(404, t));
+        let got = s
+            .post(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+            .await;
+        assert_session_ended(&s, &format!("ping {t:?}"), &got).await;
+    }
+}
+
+/// A list request answered `202` with no body is awaited; a later `ping` answered with a body
+/// of another type that may hold that list fails closed, though the `ping` has no list of its
+/// own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_lists_answer_in_a_later_body_of_another_type_fails_closed() {
+    for t in TYPES {
+        let s = setup().await;
+        s.answer("tools/list", empty(202, None));
+        let (code, _, body) = s
+            .post(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .await;
+        assert_eq!((code, body.as_str()), (202, ""));
+        s.answer(
+            "ping",
+            Answer {
+                answers: Some(2),
+                ..plain(200, t)
+            },
+        );
+        let got = s
+            .post(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+            .await;
+        let what = format!("{t:?}");
+        assert_withheld(&what, &got);
+        assert_eq!(got.0, 502, "{what}: {}", got.2);
+        assert!(got.2.contains("upstream_invalid_response"), "{what}");
+    }
+}
+
+/// A call and a list pending together, and a body of another type: the list cannot be
+/// filtered, so the answer is the `502`, not the call's denial. Both in one batch, and an
+/// earlier call awaited with a later list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_and_a_list_pending_together_fail_as_a_list() {
+    for t in TYPES {
+        let what = format!("batch {t:?}");
+        let s = setup().await;
+        s.answer("batch", plain(200, t));
+        let got = s
+            .post(json!([call(1), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]))
+            .await;
+        assert_withheld(&what, &got);
+        assert_eq!(got.0, 502, "{what}: {}", got.2);
+        assert!(got.2.contains("upstream_invalid_response"), "{what}");
+
+        let what = format!("earlier call {t:?}");
+        let s = setup().await;
+        s.answer("tools/call", empty(202, None));
+        s.post(call(1)).await;
+        s.answer("tools/list", plain(200, t));
+        let got = s
+            .post(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .await;
+        assert_withheld(&what, &got);
+        assert_eq!(got.0, 502, "{what}: {}", got.2);
+        assert!(got.2.contains("upstream_invalid_response"), "{what}");
+    }
+}
+
+/// A batch of a denied call and a notification: whatever the upstream answers for the
+/// notification (an empty JSON `202`, a body of another type, or none), the proxy's denial
+/// reaches the client as JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxys_own_replies_are_answered_as_json() {
+    let answers = [
+        empty(202, Some("application/json")),
+        empty(202, None),
+        plain(202, None),
+        plain(200, Some("text/plain")),
+    ];
+    for answer in answers {
+        let s = setup().await;
+        s.answer("batch", answer);
+        let got = s
+            .post(json!([denied(5), {"jsonrpc": "2.0", "method": "notifications/progress"}]))
+            .await;
+        let what = format!(
+            "{} {:?} empty={}",
+            answer.status, answer.content_type, answer.empty
+        );
+        assert_withheld(&what, &got);
+        assert_eq!(got.0, 200, "{what}: {}", got.2);
+        let v: Value = serde_json::from_str(&got.2).unwrap();
+        let items = v.as_array().unwrap_or_else(|| panic!("{what}: {v}"));
+        assert_eq!(items.len(), 1, "{what}: {v}");
+        assert_eq!(items[0]["id"], 5, "{what}: {v}");
+        assert!(items[0]["error"].is_object(), "{what}: {v}");
+    }
+}
+
+/// A batch of a denied call and an allowed one whose answer will come later (an empty `202`
+/// or `204`, of any type): the denial reaches the client as JSON, and the allowed call stays
+/// awaited.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxys_own_replies_are_answered_while_a_call_waits() {
+    for status in [202, 204] {
+        for t in TYPES {
+            let s = setup().await;
+            s.answer("batch", empty(status, t));
+            let got = s.post(json!([denied(5), call(6)])).await;
+            let what = format!("{status} {t:?}");
+            assert_withheld(&what, &got);
+            assert_eq!(got.0, 200, "{what}: {}", got.2);
+            let v: Value = serde_json::from_str(&got.2).unwrap();
+            assert_eq!(v.as_array().map(Vec::len), Some(1), "{what}: {v}");
+            assert_eq!(v[0]["id"], 5, "{what}: {v}");
+            // The allowed call is awaited: a later body of another type may hold its answer.
+            s.answer("ping", plain(200, t));
+            let later = s
+                .post(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}))
+                .await;
+            assert_withheld(&what, &later);
+            assert_eq!(
+                later.0, 502,
+                "{what}: the awaited call fails closed: {}",
+                later.2
+            );
+        }
+    }
 }

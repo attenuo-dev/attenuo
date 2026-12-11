@@ -3580,7 +3580,7 @@ mod tests {
             ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),
             ("proxy/session.rs", 3, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term; the places a session pool holds and its most (with tenancy on, set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it; and the registries a pool sweeps, which only drops bindings already expired"),
             ("session_shares.rs", 3, "each tenant's share of the proxy's sessions, by name, and the size of the share a tenant whose proxy is built before its share is set gets (both set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it"),
-            ("proxy/testing.rs", 27, "the test upstream's own records, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session): tests only, the upstream's own behaviour, never what the node enforces"),
+            ("proxy/testing.rs", 28, "the test upstream's own records, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session, the answer of a session it loses once): tests only, the upstream's own behaviour, never what the node enforces"),
         ];
         let mut calls = std::collections::BTreeMap::new();
         for (name, code) in sources(true).into_iter().chain(proxy_sources(true)) {

@@ -12,8 +12,11 @@
 //! batch) or in the events of an SSE body, event by event. Every matching response is
 //! recorded, so an upstream that answers one id twice gets two records, not one unlabelled
 //! answer. A body whose media type is neither `application/json` nor `text/event-stream` is
-//! not searched, so while a call or a list of the request is pending it is not relayed at all,
-//! whatever the status (a `202` too): an empty one keeps its status, any other fails closed.
+//! not searched. The proxy decides when the answer's headers arrive: if the request has a call
+//! or list request of its own, or an earlier one of its session and run is awaited then, such
+//! a body is not relayed, whatever the status. An empty one keeps its status, a `404` to a
+//! request with a session id becomes the proxy's own `session_unknown`, and any other fails
+//! closed.
 //!
 //! An upstream may also answer on the `GET` listen stream: after answering the `POST` with
 //! `202`, or when the client resumes a `POST` stream that broke off (`Last-Event-ID`). So the
@@ -23,7 +26,8 @@
 //! claims it and is recorded (and withheld on failure) exactly like a `POST` answer, with the
 //! chain and `decision_id` of the call. When the map is full, the run holding the most calls
 //! gives up its oldest (SR-86), so one run cannot push out the calls of the others. So does a response in the body of a *later* `POST` of
-//! the same upstream, session and run (SR-85): clients route a response by its id whatever
+//! the same upstream, session and run, when the call was remembered before that `POST`'s
+//! answer headers arrived (SR-85): clients route a response by its id whatever
 //! stream or body it arrives in, so an upstream could otherwise answer call 1 inside its
 //! answer to a `ping`, or to call 2, and get it to the agent unrecorded. The map is bounded ([`MAX_AWAITED_RESULTS`],
 //! [`MAX_AWAITED_RESULTS_PER_SESSION`]) and entries expire after [`AWAITED_RESULT_TTL`]. A

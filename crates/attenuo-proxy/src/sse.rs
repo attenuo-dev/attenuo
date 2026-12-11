@@ -460,6 +460,32 @@ where
     process_stream(upstream, move |chunk| framer.push(chunk))
 }
 
+/// `inner` (whole events, as [`frame_stream`] yields them, after any later rewrite) with every
+/// event held to `limit` as it is finally written: the first event over it ends the stream
+/// with an error instead.
+pub(crate) fn held_to<S>(
+    inner: S,
+    limit: usize,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send,
+{
+    let mut failed = false;
+    inner
+        .map(move |chunk| {
+            let chunk = chunk?;
+            for event in split_events(&chunk) {
+                within(event.len(), limit)?;
+            }
+            Ok(chunk)
+        })
+        .take_while(move |item| {
+            let go = !failed;
+            failed |= item.is_err();
+            futures_util::future::ready(go)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

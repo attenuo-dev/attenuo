@@ -695,10 +695,6 @@ fn is_response(v: &Value) -> bool {
     })
 }
 
-/// The JSON-RPC response in a plain JSON or `text/event-stream` body: a plain body only when
-/// it is a response ([`is_response`]), and in a stream the first response to request
-/// [`MCP_REQUEST_ID`] (see [`answers`]). [`Client::mcp`] then checks a plain body's id too;
-/// `attenuo init` checks the id of its own requests.
 /// The JSON-RPC response in an answer of this media type: a body is read only when its media
 /// type is exactly `application/json` or `text/event-stream`, the two the proxy screens; any
 /// other body holds no answer, whatever it looks like.
@@ -710,6 +706,10 @@ pub(crate) fn rpc_answer(text: &str, media: Media) -> Option<Value> {
     }
 }
 
+/// The JSON-RPC response in a plain JSON or `text/event-stream` body: a plain body only when
+/// it is a response ([`is_response`]), and in a stream the first response to request
+/// [`MCP_REQUEST_ID`] (see [`answers`]). [`Client::mcp`] then checks a plain body's id too;
+/// `attenuo init` checks the id of its own requests.
 pub(crate) fn parse_rpc_body(text: &str, sse: bool) -> Option<Value> {
     if !sse {
         return serde_json::from_str(text).ok().filter(is_response);

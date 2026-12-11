@@ -1573,8 +1573,9 @@ impl Conn {
         let status = resp.status();
         if !status.is_success() {
             if status == StatusCode::UNAUTHORIZED {
+                let json = Self::is_json(&resp);
                 let bytes = self.read_bounded(resp, MAX_RENEW_ANSWER).await?;
-                if says_revoked(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)) {
+                if json && says_revoked(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)) {
                     self.on_revoked();
                     return Err(revoked_failure());
                 }
@@ -1934,11 +1935,14 @@ async fn listen(conn: Arc<Conn>) {
                     Ok(Ok(resp)) if resp.status() == StatusCode::METHOD_NOT_ALLOWED => return,
                     Ok(Ok(resp)) if resp.status() == StatusCode::NOT_FOUND => return,
                     Ok(Ok(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
+                        let json = Conn::is_json(&resp);
                         let bytes = conn
                             .read_bounded(resp, MAX_RENEW_ANSWER)
                             .await
                             .unwrap_or_default();
-                        if says_revoked(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)) {
+                        if json
+                            && says_revoked(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+                        {
                             conn.on_revoked();
                             return;
                         }

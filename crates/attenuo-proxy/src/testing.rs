@@ -151,6 +151,9 @@ pub struct FakeMcpServer {
     /// Answer `404` to every `POST` that carries a session id, as an upstream that lost every
     /// session does ([`Self::set_lose_sessions`]).
     lose_sessions: Arc<AtomicBool>,
+    /// The `Content-Type` and body of a `404` that answers the next `POST` with a session id
+    /// ([`Self::lose_session_once`]).
+    lost_answer: Arc<Mutex<Option<(String, String)>>>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
@@ -204,6 +207,7 @@ impl FakeMcpServer {
             raw_answers: Arc::new(Mutex::new(HashMap::new())),
             delete_status: Arc::new(AtomicU16::new(0)),
             lose_sessions: Arc::new(AtomicBool::new(false)),
+            lost_answer: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
@@ -320,6 +324,14 @@ impl FakeMcpServer {
     /// id: the upstream lost every session.
     pub fn set_lose_sessions(&self, on: bool) {
         self.lose_sessions.store(on, Ordering::SeqCst);
+    }
+
+    /// Answer the next `POST` that carries a session id (on any clone) with `404`, this
+    /// `Content-Type` and this body, as an upstream that lost the session and says so in a
+    /// body of its own; the requests after it are answered as before.
+    pub fn lose_session_once(&self, content_type: &str, body: &str) {
+        *self.lost_answer.lock().expect("lost answer mutex") =
+            Some((content_type.to_owned(), body.to_owned()));
     }
 
     /// Answer `tools/call` for `name` with an SSE stream that sends one
@@ -626,6 +638,13 @@ async fn fake_handle(
                 .into_response()
         }
     };
+    let lost = session_id
+        .is_some()
+        .then(|| server.lost_answer.lock().expect("lost answer mutex").take())
+        .flatten();
+    if let Some((t, b)) = lost {
+        return (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, t)], b).into_response();
+    }
     if session_id.is_some() && server.lose_sessions.load(Ordering::SeqCst) {
         return (
             StatusCode::NOT_FOUND,

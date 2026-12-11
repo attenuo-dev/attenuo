@@ -1054,6 +1054,111 @@ async fn a_body_of_another_media_type_is_no_answer() {
     }
 }
 
+/// The proxy's refusal saying `lease_revoked` in a `401` whose media type is not
+/// `application/json` is no refusal: neither the request's answer, nor the `initialize` sent
+/// again for a lost session, nor the listen stream ends the connector.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_401_of_another_media_type_is_no_revocation() {
+    // The request's answer.
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    *st.typed_body.lock().unwrap() = Some(revoked_refusal());
+    *st.typed_answer.lock().unwrap() = Some((401, Some("text/plain")));
+    let v = c.ask(json!(1), "echo").await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    *st.typed_answer.lock().unwrap() = None;
+    let v = c.ask(json!(2), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The `initialize` sent again.
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    let v = c.ask(json!(9), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    *st.plain_init.lock().unwrap() = Some((2, 401, revoked_refusal()));
+    *st.valid.lock().unwrap() = None;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The listen stream.
+    let st = Arc::new(Sessions::default());
+    st.plain_listen_401.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    wait_until("a listen stream", || {
+        !st.listened.lock().unwrap().is_empty()
+    })
+    .await;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The answer to the `initialize` sent again for a lost session is read only as
+/// `application/json` (or SSE): a `text/plain` body that holds its result opens no session,
+/// and the request gets an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_initialize_answered_in_another_media_type_opens_no_session() {
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    let result = json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",
+        "capabilities":{},"serverInfo":{"name":"sessions","version":"1"}}});
+    let v = c.ask(json!(9), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    *st.plain_init.lock().unwrap() = Some((2, 200, result.to_string()));
+    *st.valid.lock().unwrap() = None;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    assert_eq!(
+        st.initialized.load(Ordering::SeqCst),
+        1,
+        "no new session was opened"
+    );
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// Through a real attenuo server: the MCP server loses the session and says so in a `404`
+/// whose body is not JSON, while a call waits for its answer. The proxy drops the body but
+/// keeps the `404`, as its own `session_unknown`, so the connector opens a new session with
+/// the client's `initialize` and the call is answered there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_lost_in_a_body_of_another_type_is_opened_again() {
+    for t in ["text/plain", "application/octet-stream"] {
+        let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+        let s = setup(fake, |_| {}).await;
+        let script = mint_script(s.tmp.path(), false);
+        let mut c = Connector::spawn(connect_with_script(&s, &script));
+        c.initialize().await;
+        let v = c.call(json!(1), "read_file").await;
+        assert_eq!(v["result"]["isError"], false, "{t}: {v}");
+        let opened = s.fake.sessions_opened();
+        s.fake.lose_session_once(t, "no such session");
+        let v = c.call(json!(2), "read_file").await;
+        assert_eq!(v["result"]["isError"], false, "{t}: {v}");
+        assert_eq!(s.fake.sessions_opened(), opened + 1, "{t}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{t}: {stderr}");
+        assert!(stderr.contains("a new one was opened"), "{t}: {stderr}");
+    }
+}
+
 /// SSE bodies that hide a message from a reader that drops every byte order mark, or that
 /// carry it under a field name no reader knows. `{msg}` is replaced by the message.
 const HIDDEN: [&str; 4] = [
@@ -1742,6 +1847,20 @@ struct Sessions {
     /// Answer every other request with this status and `Content-Type` (none when `None`), the
     /// answer in the body as JSON.
     typed_answer: std::sync::Mutex<Option<(u16, Option<&'static str>)>>,
+    /// With `typed_answer`, this body in place of the answer.
+    typed_body: std::sync::Mutex<Option<String>>,
+    /// From this `initialize` on (counted from 1), answer it with this status, `text/plain`
+    /// and this body (naming a new session all the same).
+    plain_init: std::sync::Mutex<Option<(usize, u16, String)>>,
+    /// Answer each listen stream `401` with `text/plain` and [`revoked_refusal`].
+    plain_listen_401: AtomicBool,
+}
+
+/// The proxy's refusal saying `lease_revoked`, as JSON text.
+fn revoked_refusal() -> String {
+    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: lease_revoked","data":{"reason":"lease_revoked"}}})
+    .to_string()
 }
 
 /// An SSE body that holds the proxy's stream-end event (`lease_revoked`) for a reader that
@@ -1793,6 +1912,20 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                         .into_response();
                     r.headers_mut()
                         .insert("mcp-session-id", format!("r-{attempt}").parse().unwrap());
+                    return r;
+                }
+                let plain = st.plain_init.lock().unwrap().clone();
+                if let Some((_, status, body)) = plain.filter(|(from, ..)| attempt >= *from) {
+                    let sid = format!("s-{}", st.opened.fetch_add(1, Ordering::SeqCst) + 1);
+                    *st.valid.lock().unwrap() = Some(sid.clone());
+                    let mut r = (
+                        StatusCode::from_u16(status).unwrap(),
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        body,
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
                     return r;
                 }
                 if st.fail_init.load(Ordering::SeqCst) {
@@ -1856,8 +1989,13 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
             }
             let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}});
             if let Some((status, kind)) = *st.typed_answer.lock().unwrap() {
-                let mut r =
-                    (StatusCode::from_u16(status).unwrap(), answer.to_string()).into_response();
+                let body = st
+                    .typed_body
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| answer.to_string());
+                let mut r = (StatusCode::from_u16(status).unwrap(), body).into_response();
                 r.headers_mut().remove(header::CONTENT_TYPE);
                 if let Some(k) = kind {
                     r.headers_mut()
@@ -1886,6 +2024,14 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 return StatusCode::NOT_FOUND.into_response();
             }
             st.listened.lock().unwrap().push(sent.clone().unwrap());
+            if st.plain_listen_401.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    revoked_refusal(),
+                )
+                    .into_response();
+            }
             if st.odd_listen.load(Ordering::SeqCst) {
                 return (
                     StatusCode::OK,

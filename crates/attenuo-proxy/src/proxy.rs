@@ -1137,14 +1137,7 @@ async fn session_gate(
         SessionCheck::Owned => Ok(owner),
         SessionCheck::Unknown => {
             tracing::warn!(session = %session_tag(sid), "request rejected: unknown session");
-            let body = attenuo_error(
-                Value::Null,
-                CODE_INVALID_REQUEST,
-                REASON_SESSION_UNKNOWN,
-                "attenuo: session not found; start a new session",
-                None,
-            );
-            Err(json_response(StatusCode::NOT_FOUND, &body))
+            Err(session_unknown())
         }
         SessionCheck::Mismatch => {
             let tag = session_tag(sid);
@@ -1462,6 +1455,19 @@ fn new_session_digest(requested: Option<&str>, response: &Response) -> Option<St
     }
     let sid = header_str(response.headers(), HEADER_MCP_SESSION_ID)?;
     (requested != Some(sid)).then(|| session_digest(sid))
+}
+
+/// The proxy's own `404` for a session it does not know (`session_unknown`), which MCP clients
+/// answer by opening a new session.
+fn session_unknown() -> Response {
+    let body = attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        REASON_SESSION_UNKNOWN,
+        "attenuo: session not found; start a new session",
+        None,
+    );
+    json_response(StatusCode::NOT_FOUND, &body)
 }
 
 /// End, at the upstream, a session the proxy refused to bind (SR-49): the MCP `DELETE` with
@@ -2575,9 +2581,10 @@ async fn handle_post_inner(
         }
         let lists = Arc::new(lists);
         let has_lists = lists.may_answer();
-        // Clients route a response by its id, whatever body it comes in: an answer to an earlier
-        // call of this session and run in this body is labelled too (SR-85), so a `POST` with no
-        // allowed call of its own is still read while such calls are awaited. Clients do not read
+        // Clients route a response by its id, whatever body it comes in: an answer in this body
+        // to an earlier call of this session and run, awaited now, as the headers arrive, is
+        // labelled too (SR-85), so a `POST` with no allowed call of its own is still read while
+        // such calls are awaited. Clients do not read
         // the body of a `POST` that carried no request, so that one is left alone.
         let labeller = if !screened.results.is_empty() {
             Some(
@@ -2673,7 +2680,21 @@ async fn handle_post_inner(
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
             match read_upstream_body(resp, state.max_upstream_body, deadline).await {
+                Ok(b) if b.is_empty() && status.is_success() && !screened.replies.is_empty() => {
+                    own_replies(&screened, is_batch)
+                }
                 Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
+                // The upstream lost the session: its body is dropped, but the `404` stays, so
+                // the binding is ended ([`forget_lost_session`]) and the client opens a new
+                // session. The request's own calls never ran there: nothing will answer them.
+                Ok(_) | Err(UpstreamBodyError::TooLarge)
+                    if status == StatusCode::NOT_FOUND && session_id.is_some() =>
+                {
+                    if let Some(l) = labeller.as_ref() {
+                        l.strike_own();
+                    }
+                    session_unknown()
+                }
                 Ok(_) | Err(UpstreamBodyError::TooLarge) => match labeller.as_ref() {
                     Some(labeller) if !has_lists => {
                         tracing::error!(
@@ -2702,6 +2723,10 @@ async fn handle_post_inner(
                 },
                 Err(UpstreamBodyError::Failed(f)) => upstream_error(f),
             }
+        } else if !screened.replies.is_empty() && !is_sse && resp.status().is_success() {
+            // A body of another type, to a batch the proxy answered in part: a client reads
+            // neither the body nor replies put in front of it, so the replies are the answer.
+            own_replies(&screened, is_batch)
         } else if upstream.credential.is_some() && !is_sse {
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             let prelude = sse_prelude(&screened.replies);
@@ -3268,6 +3293,10 @@ async fn buffer_and_rewrite(
                 && screened.list_requests.is_empty()
                 && labeller.is_none_or(|l| l.failure_replies().is_empty()) =>
         {
+            if status.is_success() && !screened.replies.is_empty() {
+                // The proxy's own replies are then the whole answer.
+                return own_replies(screened, is_batch);
+            }
             return build_response(status, &headers, Body::from(bytes));
         }
         Err(e) => {
@@ -3397,6 +3426,18 @@ fn label_failure(screened: &Screened, labeller: &Labeller, is_batch: bool) -> Re
         );
         return json_response(StatusCode::BAD_GATEWAY, &body);
     }
+    let body = if is_batch || items.len() > 1 {
+        Value::Array(items)
+    } else {
+        items.pop().unwrap_or(Value::Null)
+    };
+    json_response(StatusCode::OK, &body)
+}
+
+/// The proxy's own replies to a request, as one JSON body (an array for a batch), when the
+/// upstream's answer holds nothing a client reads: it is empty, or neither JSON nor SSE.
+fn own_replies(screened: &Screened, is_batch: bool) -> Response {
+    let mut items = screened.replies.clone();
     let body = if is_batch || items.len() > 1 {
         Value::Array(items)
     } else {
@@ -3540,7 +3581,12 @@ where
                 disown_stream_end(msg);
             },
         )),
-        None => Box::pin(disown_stream(crate::sse::frame_stream(upstream, limit))),
+        // A look-alike stream-end event is written again after framing, so the limit is
+        // checked once more on what goes out.
+        None => Box::pin(crate::sse::held_to(
+            disown_stream(crate::sse::frame_stream(upstream, limit)),
+            limit,
+        )),
     }
 }
 
@@ -3684,6 +3730,44 @@ fn add_decision_header(response: &mut Response, ids: &[Uuid]) {
 mod tests {
     use super::*;
     use crate::credential::CredentialKind;
+
+    /// A relayed event stream with no filter is held to its limit after the look-alike of
+    /// the stream end is written again: an event that fits as it came, and is longer once
+    /// rewritten, ends the stream with an error.
+    #[tokio::test]
+    async fn an_event_rewritten_after_framing_is_held_to_the_limit() {
+        use futures_util::StreamExt;
+        let event = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"x\"}}\n\n";
+        let run = |limit: usize| async move {
+            let upstream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                Bytes::from_static(event.as_bytes()),
+            )]);
+            sse_events(upstream, limit, None::<fn(&mut Value)>)
+                .collect::<Vec<_>>()
+                .await
+        };
+        let wide = run(64 * 1024).await;
+        assert_eq!(wide.len(), 1);
+        let written = wide[0].as_ref().unwrap();
+        assert!(
+            written.len() > event.len(),
+            "the look-alike is written again"
+        );
+        assert!(String::from_utf8_lossy(written).contains("-32005"));
+
+        let tight = run(event.len()).await;
+        assert_eq!(tight.len(), 1, "the stream ends at the first error");
+        assert!(
+            tight[0].is_err(),
+            "an event over the limit as written is not relayed"
+        );
+
+        let exact = run(written.len()).await;
+        assert!(
+            exact[0].is_ok(),
+            "an event at the limit as written is relayed"
+        );
+    }
 
     /// ADR-0030: the credential is inserted last, replacing every value of its header that
     /// is already there, whatever its case; the other headers stay.
