@@ -214,6 +214,44 @@ impl AuditTenancy for SqliteAudit {
         tx.commit()?;
         Ok(stored)
     }
+
+    fn tenant_names(&self) -> Result<Vec<crate::names::TenantName>, AuditError> {
+        self.names_read()
+    }
+
+    fn tenant_names_serve(
+        &self,
+        names: &[attenuo_core::TenantId],
+        now: time::OffsetDateTime,
+    ) -> Result<Vec<attenuo_core::TenantId>, AuditError> {
+        self.names_serve(names, now)
+    }
+
+    fn tenant_name_retire(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.name_retire(tenant, record_id, now)
+    }
+
+    fn tenant_name_reuse(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.name_reuse(tenant, record_id, now)
+    }
+
+    fn tenant_name_counts(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        now: time::OffsetDateTime,
+    ) -> Result<crate::names::NameCounts, AuditError> {
+        self.name_counts(tenant, now)
+    }
 }
 
 /// `attenuo store enable-tenancy` on the SQLite file at `path` (the server's

@@ -142,6 +142,7 @@ mod leases;
 mod liveness;
 mod log;
 mod migrations;
+mod names;
 mod nodes;
 mod outbox;
 mod pending;

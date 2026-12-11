@@ -134,6 +134,26 @@ pub struct TenancySection {
     /// directory is in `directory`, never `default`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub overrides: std::collections::BTreeMap<String, TenantOverride>,
+    /// Retired tenant names to serve again, each with the confirmation the refusal of its
+    /// directory printed (`crate::tenancy::names`). A name is served again only to bring the
+    /// same tenant back, never to give it to another party: a new party gets a new name. An
+    /// entry is taken only while its `confirm` is the digest of what the name would take over
+    /// now, and only when the tenant's keys verify the newest signed checkpoint (or anchor) of
+    /// the name's old chain. Remove the entry once the name is served again: a start warns
+    /// about an entry whose name is not retired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reuse_names: Vec<ReuseName>,
+}
+
+/// One entry of `[tenancy] reuse_names`: `{name = "...", confirm = "<digest>"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseName {
+    /// The retired tenant name.
+    pub name: String,
+    /// The digest, 64 lower-case hex characters, that the refusal of the name's directory
+    /// printed (in the server log and in the tenant's `last_error`).
+    pub confirm: String,
 }
 
 /// `[tenancy.overrides.<tenant>]`: the caps the platform sets for one tenant, each in place of
@@ -195,6 +215,7 @@ impl Default for TenancySection {
             max_policy_bytes: DEFAULT_MAX_POLICY_BYTES,
             max_sessions: None,
             overrides: std::collections::BTreeMap::new(),
+            reuse_names: Vec::new(),
         }
     }
 }
@@ -980,7 +1001,42 @@ impl TenancySection {
                 );
             }
         }
+        self.check_reuse_names()?;
         Ok(dir)
+    }
+
+    /// `[tenancy] reuse_names`: each `name` a tenant name (not `default` or `platform`), at
+    /// most once, and each `confirm` 64 lower-case hex characters.
+    ///
+    /// # Errors
+    ///
+    /// The first entry refused; the message names it.
+    pub fn check_reuse_names(&self) -> anyhow::Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &self.reuse_names {
+            attenuo_core::TenantId::parse(&entry.name).map_err(|e| {
+                anyhow::anyhow!(
+                    "[tenancy] reuse_names: {:?} is not a tenant name: {e}",
+                    entry.name
+                )
+            })?;
+            if !seen.insert(entry.name.as_str()) {
+                anyhow::bail!("[tenancy] reuse_names: {:?} is listed twice", entry.name);
+            }
+            let hex = entry.confirm.len() == 64
+                && entry
+                    .confirm
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex {
+                anyhow::bail!(
+                    "[tenancy] reuse_names: the confirm of {:?} is not 64 lower-case hex \
+                     characters: copy it from the refusal of the name's directory",
+                    entry.name
+                );
+            }
+        }
+        Ok(())
     }
 }
 
