@@ -356,6 +356,9 @@ pub struct Metrics {
     /// 1 while the shares of the tenants served add up to more than the tenants' total of a
     /// pool, by [`SHARE_POOLS`] index.
     shares_oversubscribed: [AtomicU64; SHARE_POOLS.len()],
+    /// Tenant directories refused because their name is retired, at a start or a tenants
+    /// reload (`tenant_name_reuse_refused_total`, written only with tenancy on).
+    name_reuse_refused: AtomicU64,
     /// The waits and refusals of background work for its store connections (Postgres), from
     /// the audit store ([`Metrics::watch_job_connections`]).
     job_connections: std::sync::OnceLock<Arc<attenuo_audit::JobConnections>>,
@@ -506,6 +509,7 @@ impl Default for Metrics {
             lease_refusal_suppressed: Mutex::default(),
             tenants: Mutex::new(None),
             shares_oversubscribed: Default::default(),
+            name_reuse_refused: AtomicU64::new(0),
             job_connections: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
@@ -716,6 +720,12 @@ impl Metrics {
         self.rate_limited[by as usize][cause as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count `n` tenant directories refused because their name is retired.
+    pub(crate) fn name_reuse_refused(&self, n: usize) {
+        self.name_reuse_refused
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
     /// With tenancy on: write the series of the tenants `served` (each served tenant other
     /// than the default, with its share of the audit writer when the store has one) from now
     /// on. A tenant served before keeps its counts; one not in `served` loses its series. The
@@ -841,6 +851,17 @@ impl Metrics {
                 g.load(Ordering::Relaxed)
             );
         }
+        header_lines(
+            out,
+            "tenant_name_reuse_refused_total",
+            "Tenant directories refused at a start or a tenants reload because their name was retired (POST /admin/tenants/{tenant}/retire) and no current confirmation in [tenancy] reuse_names served it again. Counted at each pass that refuses it.",
+            "counter",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_tenant_name_reuse_refused_total {}",
+            self.name_reuse_refused.load(Ordering::Relaxed)
+        );
         let jobs = self.job_connections.get();
         for (name, help, read) in [
             (

@@ -325,6 +325,7 @@ max_live_leases = 1000
 max_pending_approvals = 100
 max_policy_bytes = 1048576
 max_sessions = 1000
+reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
 [tenancy.overrides.acme]
 max_in_flight = 32

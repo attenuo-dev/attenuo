@@ -43,6 +43,7 @@ pub mod fsutil;
 pub mod lease;
 pub mod log;
 pub mod memory;
+pub mod names;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -115,6 +116,10 @@ pub use log::{
 #[doc(hidden)]
 pub use log::{read_as_tenancy_build_for_tests, TENANCY_READER_VERSION};
 pub use memory::MemoryAudit;
+pub use names::{
+    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
+    TOOL_TENANT_RETIRED,
+};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
     RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,

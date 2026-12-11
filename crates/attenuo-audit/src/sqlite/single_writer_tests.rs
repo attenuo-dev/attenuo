@@ -845,3 +845,33 @@ fn the_latch_command_refuses_a_file_for_a_newer_reader() {
     }
     assert_eq!(latch_rows(&path), before, "nothing written");
 }
+
+/// A restart remembers the head of every chain the file holds, the platform chain's among
+/// them (its name is reserved, so it is no tenant name): the platform's next record after a
+/// restart is chained on, and another writer's record on it still latches the store.
+#[test]
+fn a_restart_remembers_the_platform_chains_head() {
+    use crate::chains::AuditChainsIn as _;
+    let opts = crate::pending::ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let platform = attenuo_core::TenantId::platform();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sqlite");
+    {
+        let a = ours(&path);
+        a.chain_append(&platform, record(0), opts).unwrap();
+        a.chain_append(&acme, record(1), opts).unwrap();
+    }
+    let a = ours(&path);
+    assert_eq!(a.chain_append(&platform, record(2), opts).unwrap().seq, 2);
+    assert_eq!(a.chain_append(&acme, record(3), opts).unwrap().seq, 2);
+    assert_eq!(a.append_stats().single_writer_latched, None);
+    theirs(&path)
+        .chain_append(&platform, record(4), opts)
+        .unwrap();
+    let r = a.chain_append(&platform, record(5), opts);
+    assert!(is_latched(&r, 2, 3), "{r:?}");
+}

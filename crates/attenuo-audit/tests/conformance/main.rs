@@ -326,6 +326,11 @@ macro_rules! with_cases {
             tenancy_a_head_past_the_chain_or_pruned_is_judged_as_found => cases::tenancy::a_head_past_the_chain_or_pruned_is_judged_as_found, [SignedLog];
             tenancy_the_platform_chain_is_not_pruned => cases::tenancy::the_platform_chain_is_not_pruned, [SignedLog];
             tenancy_a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused => cases::tenancy::a_first_record_planted_on_a_store_pruned_before_the_mark_is_refused, [SignedLog];
+            // The names tenants were served under (ADR-0039 section 12): served once,
+            // retired only from served, served again where the store may.
+            names_a_name_is_served_once_and_retired_only_from_served => cases::names::a_name_is_served_once_and_retired_only_from_served, [];
+            names_a_retired_name_is_served_again_only_where_the_store_may => cases::names::a_retired_name_is_served_again_only_where_the_store_may, [];
+            names_a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows => cases::names::a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows, [SignedLog];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

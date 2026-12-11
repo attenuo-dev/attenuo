@@ -129,12 +129,15 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
 /// (`tenancy/workers.rs`), its rollback check (`rollback.rs`), the store's refusal to prune
 /// it (`chains.rs`), the store import that moves the platform chain to Postgres
-/// (`sqlite/import_source.rs`), the heads the SQLite store's single-writer latch remembers
-/// (`sqlite/tenant_chain.rs`), the twin record of a tenant's import, which the leader
+/// (`sqlite/import_source.rs`) and the name of a stored chain it reads back
+/// (`chains.rs`, for the heads the SQLite store's single-writer latch remembers), the twin record of a tenant's import, which the leader
 /// writes to the platform chain (`tenant_import.rs`), the platform's writers (the choice point and its guard in
 /// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
 /// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
-/// (`chain_share.rs`, `postgres/mod.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`chain_share.rs`, `postgres/mod.rs`); the names tenants were served under, where the
+/// platform has no name row (`names.rs`), a name is retired only in a change unit of the
+/// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
+/// write the platform's records (`tenancy/names.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -145,10 +148,11 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/chain_share.rs",
         "attenuo-audit/src/chains.rs",
         "attenuo-audit/src/enable.rs",
+        "attenuo-audit/src/names.rs",
         "attenuo-audit/src/postgres/mod.rs",
+        "attenuo-audit/src/postgres/recorded.rs",
         "attenuo-server/src/cluster_status.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
-        "attenuo-audit/src/sqlite/tenant_chain.rs",
         "attenuo-audit/src/tenant_import.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
@@ -156,6 +160,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/tenancy/access.rs",
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
+        "attenuo-server/src/tenancy/names.rs",
         "attenuo-server/src/tenancy/platform.rs",
         "attenuo-server/src/tenancy/platform_tests.rs",
         "attenuo-server/src/tenancy/workers.rs",

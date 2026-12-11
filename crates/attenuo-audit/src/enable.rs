@@ -543,6 +543,78 @@ pub trait AuditTenancy: Send + Sync {
     /// Postgres the database's refusal for a role that is not the schema's owner; a store
     /// fault.
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError>;
+
+    /// Every row of `tenant_names` ([`crate::names`]), by name. A plain read, made by any
+    /// node (on Postgres in the platform scope, with no fence, so a standby reads it too).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for more rows than
+    /// [`TENANT_NAMES_MAX`](crate::names::TENANT_NAMES_MAX) (nothing is left out);
+    /// [`AuditError::Corrupt`] for a row that is not a tenant's name or state; a store fault.
+    fn tenant_names(&self) -> Result<Vec<crate::names::TenantName>, AuditError>;
+
+    /// Insert a `served` row for each of `names` that has no row, at `now`; a name that has
+    /// one keeps it as it is, retired or not. Answers the names inserted. On Postgres a
+    /// fenced write: only the leader inserts.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for `default` or `platform` (nothing is written); the
+    /// fence's refusals; a store fault.
+    fn tenant_names_serve(
+        &self,
+        names: &[TenantId],
+        now: OffsetDateTime,
+    ) -> Result<Vec<TenantId>, AuditError>;
+
+    /// Retire `tenant`'s name, in one transaction: its row moves from `served` to `retired`
+    /// with `record_id` (the platform chain's `tenant.retired` record) and `now`, and each of
+    /// the tenant's export cursors is marked inactive (the rows stay). The record is written
+    /// before, by the caller; on Postgres a change unit of the platform chain does both in one
+    /// transaction (`ClusterChange::retire_name`). On Postgres a fenced write.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Tenancy`] `tenant_name_retired` for a name retired already and
+    /// `tenant_name_unknown` for a name with no row, with nothing written;
+    /// [`AuditError::ChainNotServed`] for `default` or `platform`; the fence's refusals; a
+    /// store fault.
+    fn tenant_name_retire(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError>;
+
+    /// Serve the retired name `tenant` again: its row moves from `retired` to `served` with
+    /// `record_id` (the platform chain's `tenant.name_reused` record) and `now`. The caller
+    /// checked the operator's confirmation and the tenant's keys, and wrote the records first.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Tenancy`] `tenant_name_not_retired` for a name that is not retired;
+    /// [`AuditError::ChainNotServed`] for `default` or `platform`, and on Postgres always:
+    /// there it is the schema owner's step, which the runtime role may not take; a store
+    /// fault.
+    fn tenant_name_reuse(
+        &self,
+        tenant: &TenantId,
+        record_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError>;
+
+    /// What serving `tenant` again would take over ([`crate::names::NameCounts`]), counted at
+    /// `now`, read in one snapshot within that tenant's rows (no fence).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for `default` or `platform`; a store fault.
+    fn tenant_name_counts(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<crate::names::NameCounts, AuditError>;
 }
 
 /// The point [`complete_enable`] reached, for a test hook between its steps.

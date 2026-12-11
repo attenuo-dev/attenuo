@@ -1106,6 +1106,7 @@ async fn without_tenancy_the_routes_are_absent() {
         ("POST", "/admin/tenants/reload"),
         ("POST", "/admin/guard/reload"),
         ("POST", "/admin/tenants/acme/access"),
+        ("POST", "/admin/tenants/acme/retire"),
     ] {
         let (status, _) = send(&app, method, path, &token).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
@@ -1123,6 +1124,11 @@ async fn without_tenancy_the_routes_are_absent() {
     let mut expected = crate::cluster_status::SETS.to_vec();
     expected.sort_unstable();
     assert_eq!(sets, expected);
+    // No series of the name guard either.
+    assert!(!state
+        .metrics
+        .render()
+        .contains("tenant_name_reuse_refused_total"));
     // `[tenancy] enabled = false` is the same as no section.
     let mut off = f.config.clone();
     off.tenancy.as_mut().unwrap().enabled = false;

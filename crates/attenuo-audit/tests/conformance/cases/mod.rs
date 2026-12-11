@@ -12,6 +12,7 @@ pub mod issued;
 pub mod labels;
 pub mod leases;
 pub mod limits;
+pub mod names;
 pub mod node_marker;
 pub mod outbox;
 pub mod pending_records;

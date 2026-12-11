@@ -833,12 +833,7 @@ pub(super) fn tenant_heads(
         let (tenant, seq, hash) = row?;
         // The platform chain too: its name is no tenant's, and a head of it left out here
         // would read as one another process wrote at the first platform record after a start.
-        let chain = if tenant == TenantId::platform().as_str() {
-            Some(TenantId::platform())
-        } else {
-            TenantId::parse(&tenant).ok()
-        };
-        if let Some(t) = chain {
+        if let Ok(t) = crate::chains::stored_chain_tenant(&tenant) {
             out.insert(t, (u64::try_from(seq).unwrap_or(0), hash));
         }
     }

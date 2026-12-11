@@ -1238,7 +1238,11 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
 /// `now` is counted in SQL, through `leases_tenant_expiry_idx`; one that ends in the second of
 /// `now`, and one written with another offset (`leases_tenant_offset_idx`, whose text does not
 /// sort as time), is read and compared with `now` itself (`quota::second_bounds`).
-fn live_leases(conn: &Connection, t: &str, now: OffsetDateTime) -> Result<u64, AuditError> {
+pub(super) fn live_leases(
+    conn: &Connection,
+    t: &str,
+    now: OffsetDateTime,
+) -> Result<u64, AuditError> {
     let (floor, next) = crate::quota::second_bounds(now);
     let sure: i64 = conn
         .prepare_cached(

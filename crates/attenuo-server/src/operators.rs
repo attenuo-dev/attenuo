@@ -1076,7 +1076,8 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   prune and the anchors, `GET /admin/cluster`, which a standby serves with the
 ///   operators it loaded, so it asks for the highest role, the tenant registry's platform
 ///   routes `GET /admin/tenants`, `POST /admin/tenants/reload`,
-///   `POST /admin/tenants/{tenant}/access` and `POST /admin/guard/reload`, mounted only with
+///   `POST /admin/tenants/{tenant}/access`, `POST /admin/tenants/{tenant}/retire` and
+///   `POST /admin/guard/reload`, mounted only with
 ///   tenancy on, and `POST /admin/console/sessions/revoke`, which ends every console session
 ///   of an account, a platform route of ADR-0039).
 ///
@@ -1251,6 +1252,12 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
     (
         "POST",
         "/admin/tenants/{tenant}/access",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/tenants/{tenant}/retire",
         AdminRole::Admin,
         ScopeKind::Platform,
     ),
@@ -2301,6 +2308,7 @@ mod tests {
                 "/admin/tenants",
                 "/admin/tenants/reload",
                 "/admin/tenants/{tenant}/access",
+                "/admin/tenants/{tenant}/retire",
                 "/admin/guard/reload",
                 "/admin/console/sessions/revoke",
             ]

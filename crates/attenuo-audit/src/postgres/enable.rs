@@ -300,6 +300,50 @@ impl AuditTenancy for PostgresAudit {
             Ok(super::End::Commit(stored))
         })
     }
+
+    fn tenant_names(&self) -> Result<Vec<crate::names::TenantName>, AuditError> {
+        self.names_read()
+    }
+
+    fn tenant_names_serve(
+        &self,
+        names: &[attenuo_core::TenantId],
+        now: time::OffsetDateTime,
+    ) -> Result<Vec<attenuo_core::TenantId>, AuditError> {
+        self.names_serve(names, now)
+    }
+
+    fn tenant_name_retire(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        record_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.name_retire(tenant, record_id, now)
+    }
+
+    /// Refused: serving a retired name again is the schema owner's step on Postgres
+    /// (`tenant_names_guard` refuses the runtime role any move from `retired`).
+    fn tenant_name_reuse(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        _record_id: &str,
+        _now: time::OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        crate::names::check_name(tenant)?;
+        Err(AuditError::ChainNotServed(format!(
+            "on Postgres serving the retired name {tenant} again is a step of the schema's \
+             owner, not of the server"
+        )))
+    }
+
+    fn tenant_name_counts(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        now: time::OffsetDateTime,
+    ) -> Result<crate::names::NameCounts, AuditError> {
+        self.name_counts(tenant, now)
+    }
 }
 
 /// `attenuo store enable-tenancy` on the Postgres schema of `config`, logged in as the
