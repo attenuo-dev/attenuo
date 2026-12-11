@@ -31,6 +31,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 ### Fixed
 
 - A SQLite store enabled for tenancy remembers the platform chain's head when it opens. Before, the platform's first record after a restart closed the single-writer latch as if another process had written to the log. Tenancy still cannot be turned on, so no server ran into it.
+- Postgres (experimental): a leader's lease connection opened again now always passes the full rollback check before it is used. The tick looks at the connection before it renews, and only a break it saw there made the check owed; a backend that ended just after that look (its end read at the next call) had the renewal open a new connection and renew on it with no check, so a database behind the sink was not found at that reconnect.
 
 ## [0.3.0] - 2026-12-10
 
