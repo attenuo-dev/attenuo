@@ -25,8 +25,8 @@
 
 set -eu
 
-# The commit that moved the demo to the 0.2.1 image.
-DEFAULT_REF=43de672ba9c1281c6d194e74d5a3017e7fca2af3
+# The commit that moved the demo to the 0.3.0 image.
+DEFAULT_REF=3e98b79ea6bbea6dca1eb61e25213bcbb495b0e4
 REF="${ATTENUO_DEMO_REF:-$DEFAULT_REF}"
 BASE_URL="${ATTENUO_DEMO_BASE_URL:-https://raw.githubusercontent.com/attenuo-dev/attenuo}"
 FILES="compose.image.yml config.docker.toml policy.cedar fake_github_mcp.py run-docker.sh"
