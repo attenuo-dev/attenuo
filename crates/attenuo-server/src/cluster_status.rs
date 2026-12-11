@@ -556,9 +556,11 @@ pub(crate) fn prune_kept(state: &AppState) {
 
 /// Drop the digest kept for the tenant `name`, if any: called once its name is retired (both
 /// of the retire's records written), as the digests in force no longer name it. A tenant
-/// served again under the name is another party's, taken only with an operator's
-/// confirmation (`[tenancy] reuse_names`) and keys that verify the old chain; it is not held
-/// to the retired tenant's keys. A retire whose records may not be written keeps the digest.
+/// served again under the name is taken only by an operator's act and is not held to the
+/// retired tenant's keys. A kept digest exists on Postgres only, where that act is the
+/// schema owner's step: the server checks no keys there, so the step itself has to compare
+/// the keys with the last ones in force for the name. A retire whose records may not be
+/// written keeps the digest.
 pub(crate) fn forget_kept(state: &AppState, name: &str) {
     state
         .leadership
