@@ -113,6 +113,18 @@ pub struct Tenancy {
     /// meanwhile waits for it.
     pub(crate) head_reads:
         std::sync::Mutex<std::collections::BTreeMap<String, readiness::InFlightRead>>,
+    /// The tenants (and `platform`) whose key files a cluster report is reading now
+    /// (`crate::cluster_status::on_disk`): a report reads at most one tenant's files once at a
+    /// time, so reads that end late never pile up.
+    pub(crate) report_key_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Tests: run with the tenant's name on the blocking thread of a cluster report's read of
+    /// its key files, before it reads, so a test can hold a read past the report's bound.
+    #[cfg(test)]
+    pub(crate) before_report_key_read: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: the bound of a cluster report's reads of key files, in place of
+    /// [`key_reload::KEY_READ_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) report_key_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
     /// Tests: run with the tenant's name on the blocking thread of a readiness read of its
     /// chain head, before it reads; an `Err` fails the read, and a hook that blocks stalls it.
     #[cfg(test)]
@@ -130,6 +142,10 @@ pub struct Tenancy {
     #[cfg(test)]
     pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
 }
+
+/// Each tenant directory found, by name: the digest of its files and whether its
+/// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
+pub type FilesStates = BTreeMap<String, Result<(String, bool), String>>;
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
@@ -193,6 +209,11 @@ impl Tenancy {
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
             head_reads: std::sync::Mutex::default(),
+            report_key_reads: std::sync::Mutex::default(),
+            #[cfg(test)]
+            before_report_key_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            report_key_reads_deadline: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_head_read: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -360,11 +381,25 @@ impl Tenancy {
     ///
     /// When the directory itself cannot be read.
     pub fn files_digests(&self) -> Result<BTreeMap<String, Result<String, String>>, String> {
+        Ok(self
+            .files_states()?
+            .into_iter()
+            .map(|(name, d)| (name, d.map(|(digest, _)| digest)))
+            .collect())
+    }
+
+    /// As [`files_digests`](Self::files_digests), each digest with whether the tenant's
+    /// `tenant.toml` enables it now ([`spec::files_digest_enabled`]).
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read.
+    pub fn files_states(&self) -> Result<FilesStates, String> {
         let (ids, _) = self.entries()?;
         Ok(ids
             .into_iter()
             .map(|id| {
-                let d = spec::files_digest(&self.directory, &id);
+                let d = spec::files_digest_enabled(&self.directory, &id);
                 (id.as_str().to_owned(), d)
             })
             .collect())
@@ -498,13 +533,19 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
         let mut taken = Vec::new();
         for (tenant, why) in &held {
             let name = tenant.as_str();
-            if let Some(k) = next.get(name).filter(|k| k.keys().is_ok()) {
+            if let Some((k, held)) = next
+                .get(name)
+                .and_then(|k| k.keys().ok().map(|held| (k, held)))
+            {
                 let refused = k.replaced(
                     k.issuer_url().to_owned(),
-                    Err(keys::KeyLoadError::Unjudged(format!(
-                        "its audit chain could not be judged against the rollback reference \
-                         under its keys when the node's database connection was opened again: \
-                         {why}; it has no keys until a reload judges it"
+                    Err(keys::KeyLoadError::Unjudged(keys::Unjudged::of(
+                        format!(
+                            "its audit chain could not be judged against the rollback \
+                             reference under its keys when the node's database connection was \
+                             opened again: {why}; it has no keys until a reload judges it"
+                        ),
+                        Some(&held),
                     ))),
                 );
                 next.insert(name.to_owned(), Arc::new(refused));

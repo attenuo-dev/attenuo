@@ -95,7 +95,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
-            crate::tenancy::platform::at_takeover(&state).await?;
+            // The platform key is read and held to the rules here, and put on the platform
+            // chain only at the promotion, once every digest was compared.
+            let platform = crate::tenancy::platform::at_takeover(&state).await?;
             take_dpop_fence(&state).await?;
             *kept
                 .lock()
@@ -114,7 +116,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
-            crate::cluster_status::promote(&state, pair, rollback_check).await
+            crate::cluster_status::promote(&state, pair, rollback_check, platform).await
         })
     }));
     let weak = Arc::downgrade(state);
