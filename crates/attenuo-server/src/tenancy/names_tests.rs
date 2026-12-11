@@ -749,6 +749,19 @@ async fn a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_s
     let s = f.start();
     s.records_only("acme", TOOL_TENANT_RETIRED, true);
     s.records_only("beta", TOOL_TENANT_RETIRED, false);
+    // A tenants reload reads them back too, and the tenant served till now keeps nothing.
+    let body = s.reload().await;
+    let acme = body["changes"]["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "acme")
+        .cloned()
+        .expect("acme refused");
+    assert_eq!(acme["kept_previous"], false);
+    assert!(!s.serves("acme"));
+    assert_eq!(s.chain_kid("acme"), None);
+    assert!(s.serves("beta"));
     drop(s);
     let s = f.start();
     assert_eq!(s.row("acme"), Some(NameState::Retired));
