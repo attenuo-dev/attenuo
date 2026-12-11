@@ -906,8 +906,12 @@ impl LeaderLease {
     /// [`conn`](Self::conn), and when opening it found the full rollback check owed (a
     /// connection opened again, or a new timeline: a standby was promoted), that check first,
     /// as [`gate`](Self::gate) runs it before a tick: no transaction runs on a connection
-    /// opened again, or on one to a promoted standby, before the check passed (finding C4). Not while the node steps down after a rollback it found
-    /// (the step down's own transaction).
+    /// opened again, or on one to a promoted standby, before the check passed (finding C4).
+    /// Not while the node steps down after a rollback it found (the step down's own
+    /// transaction). Any other step down that has to open the connection again runs the
+    /// check first too: when the check cannot be made, or finds a rollback, the release is
+    /// not sent and the lease runs out at its time to live. The node has stopped serving by
+    /// then, so this only delays the next leader.
     fn checked_conn(&mut self) -> Result<&mut PgConn, AuditError> {
         self.conn()?;
         if self.check_owed && self.rollback.is_none() {
