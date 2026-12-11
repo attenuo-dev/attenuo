@@ -116,7 +116,7 @@ pub use log::{
 pub use log::{read_as_tenancy_build_for_tests, TENANCY_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use names::{
-    NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
+    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
 pub use pending::{

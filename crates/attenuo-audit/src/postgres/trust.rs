@@ -2360,15 +2360,6 @@ mod tests {
             "postgres/enable.rs",
             "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
         ),
-        // The counts of a tenant name (the retire route and its refusal): how far the tenant's
-        // chain went, by its head's seq or, once the head row is gone, its newest anchor's
-        // `through_seq`. A count only, shown to the operator and part of the digest they
-        // confirm; no checkpoint or signature is read and nothing is trusted on it.
-        (
-            "postgres/names.rs",
-            "SELECT COALESCE((SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
-             (SELECT MAX(through_seq) FROM tenant_audit_anchors WHERE tenant = $1), 0)",
-        ),
         // The enable command's hash walk of the default chain starts at the newest anchor's
         // seq and hash, as `attenuo audit verify` does without keys; the signed verify is the
         // server's.

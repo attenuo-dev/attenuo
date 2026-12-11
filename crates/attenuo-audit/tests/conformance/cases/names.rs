@@ -225,7 +225,11 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
         (1, 1, 1, lease),
         "{name}"
     );
-    assert_ne!(ca.digest(&a), cb.digest(&b), "{name}");
+    assert_ne!(
+        ca.digest(&a, Default::default()),
+        cb.digest(&b, Default::default()),
+        "{name}"
+    );
     log.tenant_names_serve(&[a.clone(), b.clone()], t0())
         .unwrap();
     log.tenant_name_retire(&a, "r-1", now()).unwrap();
@@ -246,7 +250,11 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
     assert_eq!(cursors(&b), vec![("siem".to_owned(), true)], "{name}");
     let after = log.tenant_name_counts(&a, now()).unwrap();
     assert_eq!(after.active_export_cursors, 0, "{name}");
-    assert_ne!(after.digest(&a), ca.digest(&a), "{name}: the digest moved");
+    assert_ne!(
+        after.digest(&a, Default::default()),
+        ca.digest(&a, Default::default()),
+        "{name}: the digest moved"
+    );
     assert_eq!(log.tenant_name_counts(&b, now()).unwrap(), cb, "{name}");
     // A name with no chain and no rows counts nothing.
     assert_eq!(

@@ -450,6 +450,23 @@ pub trait AuditChainsIn: Send + Sync {
     ) -> Result<Vec<AuditEntry>, AuditError>;
 }
 
+/// The tenant a stored chain's name is kept under: `platform` (which [`TenantId::parse`]
+/// refuses as reserved), or a name `parse` takes. For readers of the chains a store holds,
+/// such as the heads a SQLite store loads at its open.
+///
+/// # Errors
+///
+/// The name is neither.
+pub(crate) fn stored_chain_tenant(
+    name: &str,
+) -> Result<TenantId, attenuo_core::tenant::TenantIdError> {
+    if name == attenuo_core::tenant::PLATFORM {
+        Ok(TenantId::platform())
+    } else {
+        TenantId::parse(name)
+    }
+}
+
 /// `entries`, read for the tenant chain `chain` (named with its stored form), each checked to
 /// be a record of that chain at its seq ([`ChainRef::check_record_at`]): a read of a tenant's
 /// chain never answers with a row of another chain, even if a statement lost its tenant filter

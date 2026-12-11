@@ -831,14 +831,8 @@ pub(super) fn tenant_heads(
     let mut out = BTreeMap::new();
     for row in rows {
         let (tenant, seq, hash) = row?;
-        // The platform chain's name is reserved, so `parse` refuses it; its head is
-        // remembered as any tenant's.
-        let id = if tenant == attenuo_core::tenant::PLATFORM {
-            Ok(TenantId::platform())
-        } else {
-            TenantId::parse(&tenant)
-        };
-        if let Ok(t) = id {
+        // The platform chain's head is remembered as any tenant's.
+        if let Ok(t) = crate::chains::stored_chain_tenant(&tenant) {
             out.insert(t, (u64::try_from(seq).unwrap_or(0), hash));
         }
     }

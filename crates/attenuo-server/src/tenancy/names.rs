@@ -183,7 +183,7 @@ impl Guard<'_> {
                 (NameState::Served, LastAct::Retired(record)) => {
                     // The row was not changed after the records (a stop between them): the name
                     // is retired. Fail closed, and put the row right where the store may.
-                    let reason = self.retired_reason(&id, dir, None)?;
+                    let reason = self.retired_reason(&id, dir, &record, None)?;
                     if self.writes != Writes::None {
                         // The row names the record that retired it, as a retire's own write does.
                         self.repair_retired(&id, &record)?;
@@ -217,12 +217,14 @@ impl Guard<'_> {
                         );
                     }
                 }
-                (NameState::Retired, _) => match self.retired(&id, dir)? {
-                    Some(reason) => {
-                        verdict.refused.insert(dir.name.to_owned(), reason);
+                (NameState::Retired, _) => {
+                    match self.retired(&id, dir, row.record_id.as_deref().unwrap_or(""))? {
+                        Some(reason) => {
+                            verdict.refused.insert(dir.name.to_owned(), reason);
+                        }
+                        None => verdict.reused.push(dir.name.to_owned()),
                     }
-                    None => verdict.reused.push(dir.name.to_owned()),
-                },
+                }
             }
         }
         if self.writes != Writes::None && !new.is_empty() {
@@ -322,23 +324,29 @@ impl Guard<'_> {
 
     /// A retired name found in the directory: `Some(why)` to refuse it, `None` when a
     /// confirmed reuse served it again.
-    fn retired(&self, tenant: &TenantId, dir: &Dir<'_>) -> Result<Option<String>, String> {
+    fn retired(
+        &self,
+        tenant: &TenantId,
+        dir: &Dir<'_>,
+        retired_by: &str,
+    ) -> Result<Option<String>, String> {
         let entry = self.reuse.iter().find(|e| e.name == dir.name);
         let counts = self
             .audit
             .tenant_name_counts(tenant, self.now)
             .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
-        let digest = counts.digest(tenant);
+        let digest = counts.digest(tenant, binding(dir, retired_by));
         let Some(entry) = entry else {
             return self
-                .retired_reason(tenant, dir, Some((&counts, &digest)))
+                .retired_reason(tenant, dir, retired_by, Some((&counts, &digest)))
                 .map(Some);
         };
         if entry.confirm != digest {
-            let base = self.retired_reason(tenant, dir, Some((&counts, &digest)))?;
+            let base = self.retired_reason(tenant, dir, retired_by, Some((&counts, &digest)))?;
             return Ok(Some(format!(
                 "{base}; the confirm listed in [tenancy] reuse_names is not the digest of the \
-                 counts now: something changed since it was taken"
+                 counts now with the retire and the tenant's files: something changed since it \
+                 was taken"
             )));
         }
         match self.writes {
@@ -404,6 +412,7 @@ impl Guard<'_> {
         &self,
         tenant: &TenantId,
         dir: &Dir<'_>,
+        retired_by: &str,
         counts: Option<(&NameCounts, &str)>,
     ) -> Result<String, String> {
         let owned;
@@ -414,7 +423,7 @@ impl Guard<'_> {
                     .audit
                     .tenant_name_counts(tenant, self.now)
                     .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
-                let d = c.digest(tenant);
+                let d = c.digest(tenant, binding(dir, retired_by));
                 owned = (c, d);
                 (&owned.0, owned.1.as_str())
             }
@@ -458,6 +467,15 @@ impl Guard<'_> {
             Some(a) => keys.verify_anchor_in(&chain, &a.anchor),
             None => Err("the old chain has no signed checkpoint or anchor".into()),
         }
+    }
+}
+
+/// What a confirmation for `dir` binds beside the counts: the retire its row names and the
+/// digest of its files (`""` when they do not load).
+fn binding<'a>(dir: &Dir<'a>, retired_by: &'a str) -> attenuo_audit::ConfirmBinding<'a> {
+    attenuo_audit::ConfirmBinding {
+        retired_by,
+        files: dir.spec.map_or("", |s| s.digest.as_str()),
     }
 }
 

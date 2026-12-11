@@ -151,7 +151,6 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/postgres/recorded.rs",
         "attenuo-server/src/cluster_status.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
-        "attenuo-audit/src/sqlite/tenant_chain.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
         "attenuo-server/src/state.rs",

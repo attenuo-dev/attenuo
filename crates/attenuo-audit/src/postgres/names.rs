@@ -159,9 +159,10 @@ impl PostgresAudit {
                 let n: i64 = get(&tx.query_one(sql, &[&t])?, 0)?;
                 Ok(u64::try_from(n).unwrap_or(0))
             };
+            // A head row is never deleted (`tenant_audit_heads_no_delete`), and a chain with an
+            // anchor has one, so the head alone gives the seq.
             let head_seq = count(
-                "SELECT COALESCE((SELECT seq FROM tenant_audit_heads WHERE tenant = $1), \
-                 (SELECT MAX(through_seq) FROM tenant_audit_anchors WHERE tenant = $1), 0)",
+                "SELECT COALESCE((SELECT seq FROM tenant_audit_heads WHERE tenant = $1), 0)",
             )?;
             let entries = count("SELECT count(*) FROM tenant_audit WHERE tenant = $1")?;
             let lease_sessions = count("SELECT count(*) FROM lease_sessions WHERE tenant = $1")?;

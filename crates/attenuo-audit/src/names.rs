@@ -110,18 +110,36 @@ pub struct NameCounts {
     pub active_export_cursors: u64,
 }
 
+/// What a confirmation binds beside the name and the counts ([`NameCounts::digest`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ConfirmBinding<'a> {
+    /// The record id of the retire the name's row names (`""` when it names none): a
+    /// confirmation is for one retire on one store, and cannot be worked out before it.
+    pub retired_by: &'a str,
+    /// The digest of the directory's files that would be served (`""` when they do not
+    /// load): a confirmation taken for some files does not serve others.
+    pub files: &'a str,
+}
+
 impl NameCounts {
     /// The digest an operator confirms to serve `tenant` again: the SHA-256, in lower-case
-    /// hex, of the JSON `{"tenant": <name>, "counts": <the counts>}` with the members in the
-    /// order above. Any change of a count makes another digest.
-    pub fn digest(&self, tenant: &TenantId) -> String {
+    /// hex, of the JSON `{"tenant": <name>, "retired_by": <id>, "files": <digest>, "counts":
+    /// <the counts>}` with the members in that order and the counts' in the order above. Any
+    /// change of a count, of the retire or of the files makes another digest. It binds no
+    /// hash of the chain, and the counts of live leases and pending approvals fall as they
+    /// expire, so a confirmation also goes stale with time.
+    pub fn digest(&self, tenant: &TenantId, bound: ConfirmBinding<'_>) -> String {
         #[derive(Serialize)]
         struct Confirmed<'a> {
             tenant: &'a str,
+            retired_by: &'a str,
+            files: &'a str,
             counts: &'a NameCounts,
         }
         let json = serde_json::to_vec(&Confirmed {
             tenant: tenant.as_str(),
+            retired_by: bound.retired_by,
+            files: bound.files,
             counts: self,
         })
         .unwrap_or_default();
@@ -179,9 +197,25 @@ mod tests {
         let a = TenantId::parse("acme").unwrap();
         let b = TenantId::parse("beta").unwrap();
         let base = NameCounts::default();
-        let d = base.digest(&a);
+        let bound = ConfirmBinding {
+            retired_by: "r1",
+            files: "f1",
+        };
+        let d = base.digest(&a, bound);
         assert_eq!(d.len(), 64);
-        assert_ne!(d, base.digest(&b));
+        assert_ne!(d, base.digest(&b, bound));
+        for other in [
+            ConfirmBinding {
+                retired_by: "r2",
+                ..bound
+            },
+            ConfirmBinding {
+                files: "f2",
+                ..bound
+            },
+        ] {
+            assert_ne!(d, base.digest(&a, other));
+        }
         let bumps: [fn(&mut NameCounts); 9] = [
             |c| c.head_seq += 1,
             |c| c.entries += 1,
@@ -196,7 +230,7 @@ mod tests {
         for bump in bumps {
             let mut c = base.clone();
             bump(&mut c);
-            assert_ne!(c.digest(&a), d);
+            assert_ne!(c.digest(&a, bound), d);
         }
     }
 

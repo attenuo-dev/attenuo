@@ -624,6 +624,41 @@ async fn retire_marks_the_export_cursors_inactive_and_records_it_in_both_chains(
     assert_eq!(cursors("beta"), vec![("siem".to_owned(), true)]);
 }
 
+/// A confirmation is for the files it was taken with: other files under the name (here a
+/// display name added) make it stale, though no count changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_does_not_serve_other_files() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    f.tenant("acme", true);
+    let body = s.reload().await;
+    let confirm = confirm_in(body["changes"]["refused"][0]["reason"].as_str().unwrap());
+    drop(s);
+    let toml = f
+        .root
+        .join("tenants/acme")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("display_name = \"Other\"\n{text}")).unwrap();
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    let body = s.reload().await;
+    let why = body["changes"]["refused"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(why.contains("not the digest of the counts now"), "{why}");
+    assert_ne!(confirm_in(&why), confirm);
+    assert!(!s.serves("acme"));
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+}
+
 /// A retired name is served again only with the current confirmation, by a tenants reload:
 /// a wrong one is refused, a current one at a start waits for the reload, and one that went
 /// stale (the old chain grew) is refused. Then `tenant.name_reused` is in both chains, one id,
