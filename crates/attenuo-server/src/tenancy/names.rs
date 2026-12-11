@@ -910,6 +910,7 @@ fn retire_under_lock(
             return Err(refused(e));
         }
         drop_retired(s, tenant);
+        crate::cluster_status::forget_kept(s, tenant.as_str());
         if let Some(u) = in_force {
             u.write.done();
         }
@@ -931,6 +932,7 @@ fn retire_under_lock(
     // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
     // when there are any, are recorded from memory as `in_force` drops.
     drop_retired(s, tenant);
+    crate::cluster_status::forget_kept(s, tenant.as_str());
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
         // Both records are written: the name is retired, and the next start or tenants
         // reload reads them back and retires the row.

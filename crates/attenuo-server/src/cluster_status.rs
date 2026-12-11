@@ -534,8 +534,8 @@ pub(crate) fn kept_refusal(
 
 /// Drop each kept digest whose tenant has keys in force now: a tenant with a kept digest is
 /// given only keys of that digest ([`kept_refusal`]), so those are the keys the last leader
-/// enforced. A tenant disabled or removed keeps its kept digest, so that enabling or adding it
-/// again with other keys is refused as well (a first load would take any keys its files
+/// enforced. A tenant disabled or removed keeps its kept digest (until its name is retired:
+/// [`forget_kept`]), so that enabling or adding it again with other keys is refused as well (a first load would take any keys its files
 /// give, and make one for a missing file); the next takeover sets the kept digests anew, and
 /// an operator accepts other keys there. Called by every change that gives a tenant keys or
 /// takes its entry away, under the keyring lock.
@@ -552,6 +552,20 @@ pub(crate) fn prune_kept(state: &AppState) {
                 .and_then(|t| keyring.get(t))
                 .is_some_and(|e| e.keys().is_ok())
         });
+}
+
+/// Drop the digest kept for the tenant `name`, if any: called once its name is retired (both
+/// of the retire's records written), as the digests in force no longer name it. A tenant
+/// served again under the name is another party's, taken only with an operator's
+/// confirmation (`[tenancy] reuse_names`) and keys that verify the old chain; it is not held
+/// to the retired tenant's keys. A retire whose records may not be written keeps the digest.
+pub(crate) fn forget_kept(state: &AppState, name: &str) {
+    state
+        .leadership
+        .kept_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&format!("{TENANT_KEYS_PREFIX}{name}"));
 }
 
 /// The [`GUARD`] digest of `guard`: the SHA-256 of the file it was loaded from, [`NONE`]
