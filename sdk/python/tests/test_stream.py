@@ -342,15 +342,16 @@ def test_sse_is_read_by_its_exact_media_type() -> None:
 
     for t in ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]:
         assert is_event_stream(t), t
-    for t in [
+    others: list[str | None] = [
         "application/x; a=text/event-stream",
         "text/event-streams",
         "application/json",
         "",
         None,
         "text/event-\u017ftream",
-    ]:
-        assert not is_event_stream(t), t
+    ]
+    for other in others:
+        assert not is_event_stream(other), other
 
 
 async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> None:  # noqa: F811
