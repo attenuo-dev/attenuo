@@ -1,13 +1,14 @@
 //! `Mcp-Session-Id` binding (SR-11).
 //!
-//! The upstream assigns a session id in a response header (normally to `initialize`). The proxy
+//! The upstream assigns a session id in a response header to `initialize`; the proxy binds an
+//! id only from that answer, and removes a new one from any other. The proxy
 //! records which principal the id was assigned to: the originating user (`subject`, `issuer`)
 //! and the chain's root lease, so every agent of one delegation run shares the session and
 //! nobody else can use it. A later request carrying the id must come from the same principal:
 //!
 //! | Session id in the request | Result |
 //! |---|---|
-//! | none | forwarded; a session id in the response is bound to the caller |
+//! | none | forwarded; a session id in the answer to `initialize` is bound to the caller |
 //! | bound to the caller | forwarded; the binding's idle timer restarts |
 //! | bound to someone else | 403, JSON-RPC `-32003` with reason `session_mismatch`, audited |
 //! | unknown (never assigned through this proxy, or idle past the TTL) | 404, the MCP signal to start a new session |

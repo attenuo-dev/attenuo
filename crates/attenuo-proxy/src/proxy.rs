@@ -1216,7 +1216,15 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
             .all(|h| h.capabilities.names_server(server))
 }
 
-/// Bind the session id a successful upstream response assigns to the caller. A session id
+/// Bind the session id a successful upstream response assigns to the caller. In MCP a server
+/// assigns the session id on its answer to `initialize`, so only that answer binds one:
+/// `opens_session` is set for a `POST` of one `initialize` request that carried no session id.
+/// On any other answer, a session id other than the one the request carried (`requested`) is
+/// removed from the response and bound to no one, as an invalid one is
+/// ([`sanitize_session_header`]): otherwise an upstream that names a fresh id on every answer
+/// would use up the caller's principal's share (SR-49) with no new session asked for, and the
+/// agent would see a session id the proxy does not know. The request's own id sent back
+/// passes; the session gate already checked it. A session id
 /// already bound to another principal is removed from the response. When the registry has no
 /// free slot, the whole response is replaced by `503` `session_registry_full` (SR-36); when the
 /// caller's principal already holds its share, by `429` `too_many_sessions` (SR-49). The
@@ -1224,19 +1232,30 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// binding is given up for it. In both refusals the session the upstream just created is
 /// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
 /// refused attempts leave nothing open.
+#[allow(clippy::too_many_arguments)]
 async fn adopt_session(
     state: &AppState,
     upstream: &Upstream,
     owner: Option<&SessionOwner>,
+    requested: Option<&str>,
+    opens_session: bool,
     protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
-    if !response.status().is_success() {
-        return;
-    }
     let Some(sid) = header_str(response.headers(), HEADER_MCP_SESSION_ID).map(str::to_owned) else {
         return;
     };
+    if requested == Some(sid.as_str()) {
+        return;
+    }
+    if !opens_session || requested.is_some() || !response.status().is_success() {
+        tracing::warn!(
+            session = %session_tag(&sid),
+            "upstream named a new session id on an answer that opens no session; header removed"
+        );
+        response.headers_mut().remove(HEADER_MCP_SESSION_ID);
+        return;
+    }
     let outcome = match owner {
         Some(o) => state.sessions.bind_at(&sid, o, state.clock.now()),
         None => (BindOutcome::Taken, None),
@@ -1799,20 +1818,22 @@ async fn passthrough_request(
             Err(f) => return upstream_error(f),
         };
         forget_lost_session(&state, session_id.as_deref(), &response);
-        match (is_delete, session_id.as_deref()) {
-            (true, Some(sid)) if response.status().is_success() => state.sessions.remove(sid),
-            (true, _) => {}
-            (false, _) => {
-                adopt_session(
-                    &state,
-                    &upstream,
-                    owner.as_ref(),
-                    version.as_ref(),
-                    &mut response,
-                )
-                .await;
+        if let (true, Some(sid)) = (is_delete, session_id.as_deref()) {
+            if response.status().is_success() {
+                state.sessions.remove(sid);
             }
         }
+        // A `GET` or `DELETE` never opens a session: a new id on its answer is removed.
+        adopt_session(
+            &state,
+            &upstream,
+            owner.as_ref(),
+            session_id.as_deref(),
+            false,
+            version.as_ref(),
+            &mut response,
+        )
+        .await;
         response
     }
     .instrument(span)
@@ -2033,6 +2054,9 @@ struct AllowedCall {
 struct PostTiming {
     /// At least one message got a per-call decision.
     decided: bool,
+    /// The body is one `initialize` request: its answer may assign a session
+    /// ([`adopt_session`]).
+    initialize: bool,
     /// The upstream round trip, up to its response headers.
     upstream: Option<Duration>,
     /// When the upstream's response headers arrived.
@@ -2160,6 +2184,8 @@ async fn post_request(
             state,
             upstream,
             owner.as_ref(),
+            session_id.as_deref(),
+            timing.initialize,
             version.as_ref(),
             &mut response,
         )
@@ -2221,6 +2247,10 @@ async fn handle_post_inner(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
+    timing.initialize = !is_batch
+        && messages
+            .first()
+            .is_some_and(|m| is_request(m) && method_of(m) == Some("initialize"));
     if is_batch && messages.is_empty() {
         let body = attenuo_error(
             Value::Null,

@@ -304,9 +304,11 @@ async fn session_ids_are_bound_to_the_principal() -> anyhow::Result<()> {
             .bearer_auth(bearer)
             .header("accept", "application/json, text/event-stream");
         if method == reqwest::Method::POST {
+            // Without a session, `initialize`: only its answer assigns one.
+            let rpc = if sid.is_some() { "ping" } else { "initialize" };
             req = req
                 .header("content-type", "application/json")
-                .body(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string());
+                .body(json!({"jsonrpc": "2.0", "id": 1, "method": rpc}).to_string());
         }
         if let Some(s) = sid {
             req = req.header("mcp-session-id", s);

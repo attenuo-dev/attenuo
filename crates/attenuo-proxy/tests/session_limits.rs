@@ -308,6 +308,179 @@ async fn an_upstream_404_ends_the_binding_so_a_lost_session_loop_cannot_use_up_t
     Ok(())
 }
 
+/// An upstream that puts a session id on every answer: an `initialize` without a session
+/// opens `kept` (or, with `params.fail`, answers `500` naming `failed`); every other `POST`
+/// answer, and the `GET` listen stream, name a fresh id (`fresh-1`, `fresh-2`, ...), except a
+/// request that sends `echo` as its method, whose answer names the session the request
+/// carried. Counts the fresh ids it handed out.
+async fn fresh_id_upstream(handed: Arc<std::sync::atomic::AtomicUsize>) -> anyhow::Result<Spawned> {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::IntoResponse;
+    let handler = move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+        let handed = handed.clone();
+        async move {
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let sent = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if req["method"] == "initialize" && req["params"]["fail"] == true {
+                let mut r = (StatusCode::INTERNAL_SERVER_ERROR, "failed").into_response();
+                r.headers_mut()
+                    .insert("mcp-session-id", "failed".parse().unwrap());
+                return r;
+            }
+            let sid = if req["method"] == "initialize" && sent.is_none() {
+                "kept".to_owned()
+            } else if req["method"] == "echo" {
+                sent.unwrap_or_default()
+            } else {
+                let n = handed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                format!("fresh-{n}")
+            };
+            let mut r = if method == Method::GET {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    String::new(),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": {},
+                        "serverInfo": {"name": "fresh", "version": "0"}}})
+                    .to_string(),
+                )
+                    .into_response()
+            };
+            r.headers_mut()
+                .insert("mcp-session-id", sid.parse().unwrap());
+            r
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp", axum::routing::any(handler))).await
+}
+
+/// An upstream that names a fresh `Mcp-Session-Id` on every answer used to have each one bound
+/// to the caller's principal, so a few ordinary requests on one session used up the
+/// principal's share and every upstream answered `429` `too_many_sessions`, with no client
+/// loop at all. In MCP a server assigns the session id on the answer to `initialize`: the proxy
+/// binds a session id only from the answer to an `initialize` that carried none. On any other
+/// answer a session id other than the one the request carried is removed, as an invalid one
+/// is, so the agent never sees a session the proxy would not let it back into; the request's
+/// own id sent back passes.
+#[tokio::test]
+async fn only_the_answer_to_initialize_binds_a_session_and_other_new_ids_are_removed(
+) -> anyhow::Result<()> {
+    let handed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fresh = fresh_id_upstream(handed.clone()).await?;
+    let good = FakeMcpServer::new(&["read_file"])
+        .with_session_id("good")
+        .with_fresh_session_ids(true);
+    let good_up = good.spawn().await?;
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "alice",
+        test_chain(
+            "user:alice",
+            "agent:a",
+            [Capability::new(SERVER, "*"), Capability::new("fresh", "*")],
+        ),
+    ));
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse()?,
+        vec![
+            UpstreamConfig::new(SERVER, good_up.url("/mcp")),
+            UpstreamConfig::new("fresh", fresh.url("/mcp")),
+        ],
+    )
+    .with_max_sessions_per_principal(2);
+    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new())).await?;
+    let client = reqwest::Client::new();
+    let send = |method: reqwest::Method, server: &str, session: Option<&str>, msg: &Value| {
+        let mut req = client
+            .request(method.clone(), proxy.url(&format!("/mcp/{server}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth("alice");
+        if method == reqwest::Method::POST {
+            req = req.json(msg);
+        }
+        if let Some(s) = session {
+            req = req.header("mcp-session-id", s);
+        }
+        req.send()
+    };
+    let sid_of = |resp: &reqwest::Response| {
+        resp.headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let resp = send(reqwest::Method::POST, "fresh", None, &initialize_msg()).await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp).as_deref(), Some("kept"));
+    for round in 0..6 {
+        let resp = send(reqwest::Method::POST, "fresh", Some("kept"), &ping).await?;
+        assert_eq!(resp.status(), 200, "round {round}: {}", resp.text().await?);
+        assert_eq!(
+            sid_of(&resp),
+            None,
+            "round {round}: a fresh id reached the agent"
+        );
+        let resp = send(reqwest::Method::GET, "fresh", Some("kept"), &ping).await?;
+        assert_eq!(resp.status(), 200, "round {round}");
+        assert_eq!(sid_of(&resp), None, "round {round}: GET");
+    }
+    // A `POST` without a session that is not `initialize`, a `GET` without one, and an
+    // `initialize` that carries a session: their answers bind nothing either.
+    let resp = send(reqwest::Method::POST, "fresh", None, &ping).await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp), None);
+    let resp = send(reqwest::Method::GET, "fresh", None, &ping).await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp), None, "GET without a session");
+    let resp = send(
+        reqwest::Method::POST,
+        "fresh",
+        Some("kept"),
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sid_of(&resp), None, "initialize inside a session");
+    // A failed `initialize` assigns nothing: the id on its error answer is removed too.
+    let mut failing = initialize_msg();
+    failing["params"]["fail"] = json!(true);
+    let resp = send(reqwest::Method::POST, "fresh", None, &failing).await?;
+    assert_eq!(resp.status(), 500);
+    assert_eq!(sid_of(&resp), None, "failed initialize");
+    // The fresh ids were never bound: the proxy answers them itself.
+    let n = handed.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(n, 15);
+    let resp = send(
+        reqwest::Method::POST,
+        "fresh",
+        Some(&format!("fresh-{n}")),
+        &ping,
+    )
+    .await?;
+    assert_eq!(resp.status(), 404);
+    // The request's own session id sent back passes.
+    let echo = json!({"jsonrpc": "2.0", "id": 3, "method": "echo"});
+    let resp = send(reqwest::Method::POST, "fresh", Some("kept"), &echo).await?;
+    assert_eq!(sid_of(&resp).as_deref(), Some("kept"));
+    // The principal still has room: its other upstream opens a session.
+    let resp = send(reqwest::Method::POST, SERVER, None, &initialize_msg()).await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let sid = sid_of(&resp).expect("the good upstream's session");
+    let resp = send(reqwest::Method::POST, SERVER, Some(&sid), &ping).await?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
 /// SR-49: only live bindings count. A session ended with `DELETE`, or idle past the TTL, frees
 /// the principal's slot.
 #[tokio::test]
