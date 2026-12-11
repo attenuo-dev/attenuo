@@ -230,6 +230,14 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "the import's copy (a table name in its list of tables)",
     ),
     (
+        "attenuo-audit/src/tenant_import/command.rs",
+        "run_spans",
+        Kind::Other,
+        "`attenuo tenant import`'s tables a tenant's rows may be in and that it does not copy \
+         (OTHER_TENANT_TABLES): read on the read-only source only, to refuse a row of another \
+         tenant; the import writes no span row and no count",
+    ),
+    (
         "attenuo-audit/src/postgres/migrations.rs",
         "run_spans",
         Kind::Other,

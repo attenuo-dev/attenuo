@@ -358,7 +358,8 @@ fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
 /// in force (loaded from files or from Vault), or of the keys it read and holds while its
 /// chain is not judged ([`crate::tenancy::keys::Unjudged`]); [`UNREADABLE`] for a tenant
 /// whose keys could not be read, or not in time (a key file that cannot be read or is not a
-/// key, Vault's answer); [`NOKEY`] for a tenant whose keys were refused as another's, held
+/// key, Vault's answer); [`NOKEY`] for a tenant whose keys were refused as another's (another tenant's, or the
+/// imported store's), held
 /// with none read, or that has no Vault key (no pin: its files give none either).
 pub(crate) fn tenant_keys_digest(
     source: &crate::tenancy::keys::KeySource,
@@ -373,7 +374,9 @@ pub(crate) fn tenant_keys_digest(
             NOKEY.to_owned()
         }
         Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
-        Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
+        // Keys refused as another's: a key another tenant holds, or a key of the store this
+        // tenant was imported from. None of them is in force.
+        Err(KeyLoadError::Shared(_) | KeyLoadError::Import(..)) => NOKEY.to_owned(),
         // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
         Err(KeyLoadError::NotInForce(_)) => UNREADABLE.to_owned(),
     }

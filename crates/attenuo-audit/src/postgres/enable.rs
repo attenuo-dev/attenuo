@@ -158,7 +158,20 @@ pub(super) fn facts_in(
         default_anchor,
         default_at_head,
         default_pruned_after_head,
+        import_markers: import_markers_in(tx)?,
     })
+}
+
+/// The import markers (`tenant_import:<tenant>`), key and value, in key order.
+pub(super) fn import_markers_in(tx: &mut Tx<'_>) -> Result<Vec<(String, String)>, AuditError> {
+    tx.query(
+        "SELECT key, value FROM audit_meta WHERE left(key, 14) = 'tenant_import:' \
+         ORDER BY key COLLATE \"C\"",
+        &[],
+    )?
+    .iter()
+    .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+    .collect()
 }
 
 /// The first of `rows` whose decoded record has the id `id`.

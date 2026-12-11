@@ -61,6 +61,10 @@ mod single_writer;
 mod single_writer_tests;
 mod span_counts;
 mod tenant_chain;
+#[cfg(feature = "postgres")]
+mod tenant_import;
+#[cfg(feature = "postgres")]
+pub(crate) use tenant_import::tenant_import_into;
 #[cfg(test)]
 mod tenant_chain_tests;
 mod tenant_export_cursor;

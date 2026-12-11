@@ -229,6 +229,86 @@ pub(crate) enum Command {
     /// build says so and exits 1.
     #[command(subcommand)]
     Store(StoreCmd),
+    /// Bring a tenant into a store offline, with every server stopped. Not available yet.
+    #[command(subcommand)]
+    Tenant(TenantCmd),
+}
+
+/// `attenuo tenant`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum TenantCmd {
+    /// Import a stopped single-tenant server's SQLite file as a tenant. Not available yet.
+    ///
+    /// In this release the command checks nothing and writes nothing: it answers the refusal
+    /// `not_available` and exits 2, in every build. When it is available it will treat the
+    /// source file as hostile, check every value in it before anything is written, copy the
+    /// source's audit log and history into the target under the tenant's name in one
+    /// transaction, verify the copy under the keys of `--jwks` before it commits, and keep the
+    /// source's public keys with the import, for the imported records only. The tenant is held
+    /// until a server starts with a signing key of the tenant's own and writes its
+    /// `tenant.import` records.
+    Import {
+        /// The stopped single-tenant server's SQLite file.
+        #[arg(long, value_name = "PATH")]
+        from: std::path::PathBuf,
+        /// The tenant's name.
+        #[arg(long = "as", value_name = "TENANT")]
+        tenant: String,
+        /// JWKS file with every key that signed the source's checkpoints and anchors (public
+        /// keys only).
+        #[arg(long, value_name = "PATH")]
+        jwks: std::path::PathBuf,
+        /// The target servers' config file.
+        #[arg(long, value_name = "PATH")]
+        config: std::path::PathBuf,
+        /// The target's SQLite file: its `[audit] sqlite_path`.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "url",
+            required_unless_present = "url"
+        )]
+        db: Option<std::path::PathBuf>,
+        /// The target's Postgres database URL, without a password, as for `store migrate`.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// The Postgres schema that holds the target.
+        #[arg(long, value_name = "NAME", default_value = "attenuo", requires = "url")]
+        schema: String,
+        /// A file holding the Postgres password (readable by its owner only).
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "url",
+            conflicts_with = "password_env"
+        )]
+        password_file: Option<std::path::PathBuf>,
+        /// The environment variable that holds the Postgres password.
+        #[arg(long, value_name = "NAME", requires = "url")]
+        password_env: Option<String>,
+        /// PEM file of the CA certificates to verify the Postgres server with.
+        #[arg(long, value_name = "PATH", requires = "url")]
+        ca_file: Option<std::path::PathBuf>,
+        /// PEM file of a client certificate chain to present (with `--client-key`).
+        #[arg(long, value_name = "PATH", requires_all = ["client_key", "ca_file"])]
+        client_cert: Option<std::path::PathBuf>,
+        /// PEM file of the client certificate's key (readable by its owner only).
+        #[arg(long, value_name = "PATH", requires = "client_cert")]
+        client_key: Option<std::path::PathBuf>,
+        /// Who imports: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in the
+        /// import's marker and records.
+        #[arg(long, value_name = "NAME")]
+        operator: Option<String>,
+        /// Make every check and the copy, then roll it back. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Rows per insert statement.
+        #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+        batch_rows: u64,
+        /// The most rows any copied table of the source may hold.
+        #[arg(long, value_name = "N", default_value_t = 50_000_000, value_parser = clap::value_parser!(u64).range(1..))]
+        max_rows: u64,
+    },
 }
 
 /// `attenuo store`.

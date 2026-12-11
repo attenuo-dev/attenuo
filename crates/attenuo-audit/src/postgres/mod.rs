@@ -156,6 +156,8 @@ mod retention;
 mod signer;
 mod tenant_chain;
 mod tenant_export_cursor;
+mod tenant_import;
+pub(crate) use tenant_import::tenant_import_into;
 mod tenant_retention;
 mod tls;
 mod trust;

@@ -843,3 +843,257 @@ fn tenancy_on_needs_the_store_rules_on_too() {
     // The tests' older seam: no store rules at all.
     assert!(crate::state::same_tenancy_predicate(None).is_ok());
 }
+
+/// A tenant `gamma` brought into the store of `f` as `attenuo tenant import` leaves it, with
+/// the store stopped: the chain of a single-tenant store signed by `source` (its head signed),
+/// as an imported chain, and its import marker. Answers the marker.
+fn imported_by_hand(
+    f: &Fixture,
+    source: &attenuo_token::Issuer,
+    change: impl FnOnce(&mut attenuo_audit::tenant_import::TenantImportMarker),
+) -> attenuo_audit::tenant_import::TenantImportMarker {
+    use attenuo_audit::AuditLog as _;
+    let single = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(source.detached_signer(), 2);
+    for i in 0..4 {
+        single.append(source_record(i)).unwrap();
+        single.settle_checkpoints().unwrap();
+    }
+    single
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
+    let import = attenuo_audit::ChainImport {
+        entries: single.range(1, 100).unwrap(),
+        checkpoints: single.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    };
+    let head = import.entries.last().unwrap().clone();
+    let jwks = source_jwks(source);
+    let keys = attenuo_audit::CheckpointKeys::from_jwks(&jwks).unwrap();
+    let gamma = TenantId::parse("gamma").unwrap();
+    let store = f.store();
+    store.chain_import(&gamma, &import, &keys).unwrap();
+    drop(store);
+    let mut marker = attenuo_audit::tenant_import::TenantImportMarker {
+        state: "done".into(),
+        source_head_seq: head.seq,
+        source_head_hash: head.entry_hash,
+        source_digest: "ab".repeat(32),
+        source_kids: vec![source.key_id()],
+        source_jwks: jwks,
+        operator: "ops".into(),
+        at: time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap(),
+        tenant_record_id: uuid::Uuid::new_v4(),
+        platform_record_id: uuid::Uuid::new_v4(),
+    };
+    change(&mut marker);
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:gamma', ?1)",
+        [marker.to_text()],
+    )
+    .unwrap();
+    marker
+}
+
+/// A record of the single-tenant store, the `i`th.
+fn source_record(i: usize) -> attenuo_core::DecisionRecord {
+    use attenuo_core::{
+        AgentId, Capability, CapabilitySet, Decision, DelegationChain, LeaseId, OriginatingUser,
+        ToolCall,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.example".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let chain = DelegationChain::root(
+        user,
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+        now,
+        time::Duration::hours(1),
+        LeaseId::new(format!("source-{i}")),
+    )
+    .unwrap();
+    let call = ToolCall::new("github", "read_file", serde_json::json!({ "i": i }));
+    attenuo_core::DecisionRecord::new(now, Decision::Allow, "ok", &chain, &call, Vec::new())
+}
+
+/// The public JWK Set of `issuer`, as an operator gives it to the import.
+fn source_jwks(issuer: &attenuo_token::Issuer) -> serde_json::Value {
+    use base64::Engine as _;
+    let pem = issuer.public_key_pem();
+    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    serde_json::json!({"keys": [{
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "kid": issuer.key_id(),
+        "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[12..]),
+    }]})
+}
+
+/// The tenant `gamma` in the tenants directory, its signing key the PEM `key`.
+fn gamma_with_key(f: &Fixture, key: &str) {
+    let dir = f.root.join("tenants/gamma");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::tenancy::spec::TENANT_FILE),
+        "display_name = \"gamma\"\n",
+    )
+    .unwrap();
+    let keys = f.root.join("keys/gamma");
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&keys).unwrap();
+    std::fs::write(keys.join("signing.pem"), key).unwrap();
+}
+
+/// An imported tenant with a key of its own: the start writes its `tenant.import` record at
+/// the first seq of its own section and the twin in the platform chain, and serves it; its
+/// chain trusts the source's key for the imported section only, given again from the marker
+/// at every start; the source's key is not among the tenant's keys. A second start writes
+/// nothing more.
+#[test]
+fn a_start_writes_an_imported_tenants_import_records_and_serves_it() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let marker = imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &f.new_key_pem());
+    let gamma = TenantId::parse("gamma").unwrap();
+    for start in 0..2 {
+        let state = f.start().unwrap();
+        let keyring = state.tenants().keyring();
+        let keys = keyring["gamma"].keys().expect("gamma is served");
+        assert!(
+            !crate::tenancy::keys::kids_of(&keys).contains(&source.key_id()),
+            "the source's key never verifies a token of the tenant"
+        );
+        let audit = state.unscoped_audit();
+        assert_eq!(
+            attenuo_audit::tenant_import::import_progress(&**audit, &gamma).unwrap(),
+            attenuo_audit::tenant_import::ImportProgress::Done(Box::new(marker.clone())),
+            "start {start}"
+        );
+        let first = audit.chain_range(&gamma, 5, 1).unwrap().remove(0);
+        assert_eq!(first.record.id, marker.tenant_record_id);
+        // The source's key is in the chain's trust, as a source's: the chain verifies.
+        let trust = audit.chain_trust(&gamma);
+        assert!(trust.kids().any(|k| k == source.key_id()));
+        let r = audit
+            .chain_verify_signed(&gamma, &trust.uncapped_keys())
+            .unwrap();
+        assert!(r.ok, "start {start}: {r:?}");
+        let platform = audit.chain_range(&TenantId::platform(), 1, 100).unwrap();
+        assert_eq!(
+            platform
+                .iter()
+                .filter(|e| e.record.tool == attenuo_audit::tenant_import::IMPORT_TOOL)
+                .count(),
+            1,
+            "start {start}"
+        );
+        drop(state);
+    }
+}
+
+/// An imported tenant whose signing key is the source's key is held with no keys
+/// (`tenant_key_imported`), its chain is given no key, and nothing is written for it.
+#[test]
+fn an_imported_key_as_the_tenants_signer_is_refused() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &source.private_key_pem());
+    let state = f.start().unwrap();
+    let keyring = state.tenants().keyring();
+    let Err(e) = keyring["gamma"].keys() else {
+        panic!("a tenant signs with its source's key");
+    };
+    assert_eq!(e.code(), "tenant_key_imported");
+    let gamma = TenantId::parse("gamma").unwrap();
+    let audit = state.unscoped_audit();
+    assert_eq!(audit.chain_signer_kid(&gamma), None);
+    assert!(matches!(
+        attenuo_audit::tenant_import::import_progress(&**audit, &gamma).unwrap(),
+        attenuo_audit::tenant_import::ImportProgress::Pending {
+            tenant_done: false,
+            platform_done: false,
+            ..
+        }
+    ));
+}
+
+/// An imported tenant whose marker does not agree with its chain (another head) is held with
+/// no keys (`tenant_import_mismatch`), and nothing is written for it.
+#[test]
+fn an_import_marker_that_differs_from_its_chain_holds_the_tenant() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    imported_by_hand(&f, &source, |m| m.source_head_seq += 1);
+    gamma_with_key(&f, &f.new_key_pem());
+    let state = f.start().unwrap();
+    let keyring = state.tenants().keyring();
+    let Err(e) = keyring["gamma"].keys() else {
+        panic!("a tenant whose marker differs is served");
+    };
+    assert_eq!(e.code(), "tenant_import_mismatch");
+    let gamma = TenantId::parse("gamma").unwrap();
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&gamma), None);
+    assert_eq!(
+        state
+            .unscoped_audit()
+            .chain_range(&gamma, 5, 1)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// Wherever a served imported tenant's chain is given keys that hold a key of its source (a
+/// reload, a keys reload, a takeover's re-read: the paths with no screen of the keyring), the
+/// chain gets no signer, and keeps none of the source's keys as a key of its own rows.
+#[test]
+fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let config = crate::state::issuer_config(&f.config).unwrap();
+    let source = attenuo_token::Issuer::generate(config.clone());
+    imported_by_hand(&f, &source, |_| {});
+    gamma_with_key(&f, &f.new_key_pem());
+    let state = f.start().unwrap();
+    let gamma = TenantId::parse("gamma").unwrap();
+    let audit = state.unscoped_audit();
+    let entry = state.tenants().keyring()["gamma"].clone();
+    let own = entry.keys().expect("gamma is served").issuer.key_id();
+    assert_eq!(audit.chain_signer_kid(&gamma), Some(own.clone()));
+    // The tenant's keys swapped for its source's.
+    let copy = attenuo_token::Issuer::from_pem(config, &source.private_key_pem()).unwrap();
+    let stolen = entry.with_keys(crate::issuer_keys::IssuerKeys::new(copy).unwrap());
+    crate::state::install_chain_key_on(&**audit, "gamma", Some(&stolen));
+    assert_eq!(
+        audit.chain_signer_kid(&gamma),
+        None,
+        "a source's key signs nothing of the tenant's"
+    );
+    // Its own keys again: served as before, the source's key for the imported section only.
+    crate::state::install_chain_key_on(&**audit, "gamma", Some(&entry));
+    assert_eq!(audit.chain_signer_kid(&gamma), Some(own));
+    let r = audit
+        .chain_verify_signed(&gamma, &audit.chain_trust(&gamma).uncapped_keys())
+        .unwrap();
+    assert!(r.ok, "{r:?}");
+}

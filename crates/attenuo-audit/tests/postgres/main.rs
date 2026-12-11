@@ -55,6 +55,7 @@ mod recorded;
 mod replication;
 mod row_security;
 mod tenant_chain;
+mod tenant_import;
 mod tenant_keep;
 mod tenant_reads;
 mod tenant_ship;

@@ -831,7 +831,8 @@ pub(super) fn tenant_heads(
     let mut out = BTreeMap::new();
     for row in rows {
         let (tenant, seq, hash) = row?;
-        // The platform chain's head is remembered as any tenant's.
+        // The platform chain too: its name is no tenant's, and a head of it left out here
+        // would read as one another process wrote at the first platform record after a start.
         if let Ok(t) = crate::chains::stored_chain_tenant(&tenant) {
             out.insert(t, (u64::try_from(seq).unwrap_or(0), hash));
         }

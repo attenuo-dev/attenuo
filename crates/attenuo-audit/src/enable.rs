@@ -253,6 +253,9 @@ pub struct TenancyFacts {
     /// names, and keeps a later one: rows after that head were deleted, which only a prune
     /// does. `false` without a platform record.
     pub default_pruned_after_head: bool,
+    /// The import markers (`tenant_import:<tenant>`), key and value as stored, in key order
+    /// ([`crate::tenant_import`]).
+    pub import_markers: Vec<(String, String)>,
 }
 
 /// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
