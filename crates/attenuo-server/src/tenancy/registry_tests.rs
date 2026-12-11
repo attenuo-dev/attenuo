@@ -439,6 +439,29 @@ fn a_tenant_file_cannot_map_a_console_role_outside_the_tenant() {
     );
 }
 
+/// A tenant's `[[console_roles]]` are in its digest (`tenant:<name>` of the cluster's digests,
+/// in force and on disk), so two nodes whose `tenant.toml` map other roles differ there, as
+/// for any change of its files; the platform's own mappings and `tenant_claims` are the
+/// `console_roles` set (finding C of the outside audit).
+#[test]
+fn a_tenants_console_roles_are_in_its_digest() {
+    let mut f = Fixture::new();
+    f.config.admin_ui.oidc = Some(oidc_listing(&["groups"]));
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let mut seen = Vec::new();
+    for role in ["admin", "viewer"] {
+        f.write(
+            "acme",
+            &format!("[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"{role}\"\n"),
+        );
+        let spec = f.load("acme").unwrap();
+        assert_eq!(spec.file.console_roles.len(), 1);
+        assert_eq!(spec::files_digest(&f.dir, &id).unwrap(), spec.digest);
+        seen.push(spec.digest);
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
 /// The platform's `[admin_ui.oidc] tenant_claims` names the claims a tenant may map: a tenant
 /// whose `[[console_roles]]` read another claim (or any, when the platform lists none) is
 /// still served, with no console role and the reason on its spec; listing the claim gives the

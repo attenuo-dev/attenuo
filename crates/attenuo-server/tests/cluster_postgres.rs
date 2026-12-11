@@ -3211,6 +3211,11 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
     );
     assert_eq!(mine["drift"], json!([]), "{mine}");
     assert_eq!(mine["in_force"]["verified"], json!(true), "{mine}");
+    // Without console sign-in there is no `console_roles` set: the digests are as before.
+    assert!(
+        mine["in_memory"]["digests"].get("console_roles").is_none(),
+        "{mine}"
+    );
 
     // A reload records the digests again, the policy's new digest in them.
     let text = "permit(principal, action, resource) when { context has nothing };";
@@ -3351,6 +3356,182 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
     // The takeover's reloads are in its promotion record, not records of their own.
     assert_no_reload_record(&records[allow..]);
     assert_eq!(gauge(&b, 1), 0);
+}
+
+/// The `[admin_ui.oidc]` of the shared config, with a client secret file in `db`'s directory
+/// and the role mappings `roles` (`(value, role)` of the claim `groups`, each on the platform).
+fn console_section(db: &Db, roles: &[(&str, &str)]) -> String {
+    console_section_with(db, roles, "")
+}
+
+/// [`console_section`] with `more` (lines of `[admin_ui.oidc]`) added to the section.
+fn console_section_with(db: &Db, roles: &[(&str, &str)], more: &str) -> String {
+    let secret = db.path("console-secret");
+    if !secret.exists() {
+        std::fs::write(&secret, format!("s{}\n", uuid::Uuid::new_v4().simple())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut t = format!(
+        "[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\n\
+         [admin_ui.oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"console\"\n\
+         client_secret_file = {:?}\n\
+         redirect_uri = \"http://localhost:9/admin/ui/callback\"\n{more}\n",
+        secret.display().to_string()
+    );
+    for (value, role) in roles {
+        t.push_str(&format!(
+            "[[admin_ui.oidc.roles]]\nclaim = \"groups\"\nvalue = \"{value}\"\n\
+             scope = \"platform\"\nrole = \"{role}\"\n\n"
+        ));
+    }
+    t
+}
+
+/// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
+/// a set of the cluster's digests, `console_roles`. A node whose mappings differ from the ones
+/// in force shows the drift in `GET /admin/cluster` and in its gauge; the leader's operators
+/// reload records the new mappings in force; and a standby whose file still has older
+/// mappings does not take over with them: its takeover is refused (`cluster_digest_mismatch`,
+/// counted under `console_roles`) until its file has the leader's mappings. The refused
+/// takeover puts back the mappings the standby had in memory, not the ones in its file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_older_console_roles_does_not_take_over() {
+    let Some(db) = Db::new("a_standby_with_older_console_roles_does_not_take_over").await else {
+        return;
+    };
+    let older = console_section(&db, &[("ops", "admin"), ("staff", "viewer")]);
+    let newer = console_section(&db, &[("ops", "admin")]);
+    db.write_config(&Files {
+        extra: &older,
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let in_force = |row: &attenuo_audit::InForceRecord| -> Value {
+        serde_json::from_str::<Value>(&row.digests).unwrap()["console_roles"].clone()
+    };
+    let first = in_force(&newest_in_force(&db).await.unwrap());
+    assert!(first.is_string(), "{first}");
+    assert_eq!(cluster(&b).await["drift"], json!([]));
+
+    // The leader narrows the mappings: the standby's file has them too, so no drift.
+    db.write_config(&Files {
+        extra: &newer,
+        ..Files::default()
+    });
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!(["console_roles"]), "{v}");
+    let (status, v) = reload(&a, "/admin/operators/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["console_roles"], "changed", "{v}");
+    let second = in_force(&newest_in_force(&db).await.unwrap());
+    assert_ne!(second, first);
+    assert_eq!(cluster(&b).await["drift"], json!([]));
+
+    // The standby's file gets mappings of its own (a node not updated, then edited): neither
+    // the ones in its memory (the older two) nor the ones in force. Drift, and no takeover
+    // with them.
+    let third = console_section(
+        &db,
+        &[("ops", "admin"), ("staff", "viewer"), ("qa", "viewer")],
+    );
+    db.write_config(&Files {
+        extra: &third,
+        ..Files::default()
+    });
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!(["console_roles"]), "{v}");
+    attenuo_server::cluster_status::report_now(b.state.as_ref().unwrap())
+        .await
+        .unwrap();
+    let set = attenuo_server::cluster_status::drift_set("console_roles").unwrap();
+    let counter =
+        |c: &[std::sync::atomic::AtomicU64]| c[set].load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(counter(&b.counters().digest_drift), 1);
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a standby with older mappings served"
+    );
+    assert_eq!(counter(&b.counters().takeover_digest_mismatches), 1);
+    assert_eq!(
+        b.state().console_oidc().unwrap().roles().len(),
+        2,
+        "the refused takeover puts back the mappings the standby had in memory, not its file's"
+    );
+    // The leader's mappings reach its file: it takes over with them.
+    db.write_config(&Files {
+        extra: &newer,
+        ..Files::default()
+    });
+    assert!(eventually_serving(&b).await.is_some());
+    drop(stalled);
+    assert_eq!(b.state().console_oidc().unwrap().roles().len(), 1);
+    assert_eq!(in_force(&newest_in_force(&db).await.unwrap()), second);
+}
+
+/// The `console_roles` digest of a node's files takes the mappings from the file and every other
+/// sign-in setting from memory, as the takeover does: those settings are read only at start.
+/// A file without `[admin_ui.oidc]` keeps the digest in memory (turning sign-in off takes a
+/// restart), both in what `GET /admin/cluster` compares and in what the leader's operators
+/// reload records in force; and a file whose `tenant_claims` differ from the ones the node
+/// started with shows no drift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_settings_are_compared_as_they_are_in_memory() {
+    let Some(db) = Db::new("console_settings_are_compared_as_they_are_in_memory").await else {
+        return;
+    };
+    let roles = [("ops", "admin"), ("staff", "viewer")];
+    let started = console_section_with(&db, &roles, "tenant_claims = [\"team\"]\n");
+    db.write_config(&Files {
+        extra: &started,
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let in_force = |row: &attenuo_audit::InForceRecord| -> Value {
+        serde_json::from_str::<Value>(&row.digests).unwrap()["console_roles"].clone()
+    };
+    let first_row = newest_in_force(&db).await.unwrap();
+    let first = in_force(&first_row);
+    assert!(first.is_string(), "{first}");
+    assert_eq!(cluster(&b).await["drift"], json!([]));
+
+    // Other `tenant_claims` in the file, the same mappings: read at start only, so no drift.
+    let other_claims = console_section_with(&db, &roles, "tenant_claims = [\"dept\"]\n");
+    db.write_config(&Files {
+        extra: &other_claims,
+        ..Files::default()
+    });
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!([]), "{v}");
+
+    // No `[admin_ui.oidc]` at all: the mappings in memory stay, so no drift either.
+    db.write_config(&Files::default());
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!([]), "{v}");
+    // The leader's operators reload keeps the digest in force.
+    let (status, v) = reload(&a, "/admin/operators/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["console_roles"], "restart_needed", "{v}");
+    let row = newest_in_force(&db).await.unwrap();
+    assert!(
+        (row.epoch, row.seq) > (first_row.epoch, first_row.seq),
+        "the reload recorded no digests in force"
+    );
+    assert_eq!(in_force(&row), first);
+    assert_eq!(a.state().console_oidc().unwrap().roles().len(), 2);
+    assert_eq!(cluster(&b).await["drift"], json!([]));
 }
 
 /// Files changed on purpose while no leader ran (an operator edited the policy with every

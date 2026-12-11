@@ -1717,6 +1717,64 @@ async fn a_reload_recomputes_every_sessions_role() {
     assert!(reloads.len() >= 6, "{}", reloads.len());
 }
 
+/// The role mappings are a set of the cluster's digests (`console_roles`), so a node whose
+/// mappings differ shows drift and a takeover compares them: the operators reload that puts
+/// new mappings in force changes the digest in memory. The digest is of the mappings as a
+/// set: the highest role any matching mapping gives wins, so their order and a repeated
+/// mapping decide nothing and change nothing. A file without the section keeps the mappings
+/// in force, and their digest. The digest holds no claim value in clear. (The digest of the
+/// files on disk, and the drift and the refused takeover it makes, are in
+/// `tests/cluster_postgres.rs`, `a_standby_with_older_console_roles_does_not_take_over`.)
+#[tokio::test]
+async fn the_console_roles_are_a_digest_set_that_a_reload_updates() {
+    let h = H::start_config(|cfg, dir| {
+        let path = dir.join("attenuo.toml");
+        std::fs::write(&path, "").unwrap();
+        cfg.source_path = Some(path);
+    })
+    .await;
+    let set = "console_roles";
+    let in_memory = |h: &H| {
+        crate::cluster_status::in_memory(&h.state)
+            .0
+            .get(set)
+            .cloned()
+            .expect("a console_roles digest with sign-in on")
+    };
+    let start = in_memory(&h);
+    assert_eq!(start.len(), 64, "{start}");
+    for value in [VIEWERS, ADMINS, "groups"] {
+        assert!(!start.contains(value));
+    }
+
+    // Another order, one mapping twice: the same set, the same digest.
+    let same = roles_file(
+        &h,
+        &[(ADMINS, "admin"), (VIEWERS, "viewer"), (ADMINS, "admin")],
+    );
+    let (st, v) = h.reload(&same).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(in_memory(&h), start);
+
+    // Other mappings: the digest in force is theirs from the reload on.
+    let narrowed = roles_file(&h, &[(VIEWERS, "viewer"), (ADMINS, "viewer")]);
+    let want = crate::cluster_status::console_roles_digest(
+        &crate::config::roles_from_toml(&narrowed).unwrap().unwrap(),
+        &h.oidc.digest_settings(),
+    );
+    assert_ne!(want, start);
+    let (st, v) = h.reload(&narrowed).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["console_roles"], "changed");
+    assert_eq!(in_memory(&h), want);
+
+    // No section: the mappings in force stay, and so does their digest.
+    let (st, v) = h.reload("").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["console_roles"], "restart_needed");
+    assert_eq!(in_memory(&h), want);
+}
+
 #[tokio::test]
 async fn token_login_is_counted_or_refused() {
     let h = H::start().await;
