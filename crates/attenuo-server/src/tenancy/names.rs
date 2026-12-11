@@ -166,9 +166,17 @@ impl Guard<'_> {
                 new.push(id);
                 continue;
             };
-            let last = self
-                .last_act(&id)
-                .map_err(|e| format!("the records of tenant `{}` cannot be read: {e}", dir.name))?;
+            // A Postgres node that does not lead cannot read the chains, and needs no last
+            // act: there a retire commits its record and its row together, and the server
+            // never writes a reuse, so a row never disagrees with what the server wrote. The
+            // row alone decides; the leader's reload reads the records again.
+            let last = if self.writes == Writes::None {
+                LastAct::None
+            } else {
+                self.last_act(&id).map_err(|e| {
+                    format!("the records of tenant `{}` cannot be read: {e}", dir.name)
+                })?
+            };
             match (row.state, last) {
                 (NameState::Served, LastAct::Retired) => {
                     // The row was not changed after the records (a stop between them): the name
