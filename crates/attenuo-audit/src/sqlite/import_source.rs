@@ -249,7 +249,7 @@ fn quoted(name: &str) -> String {
 }
 
 /// The value at `i` of `row`, of type `ty`, or a refusal naming `table` and `key`.
-fn value_of(
+pub(crate) fn value_of(
     row: &rusqlite::Row<'_>,
     i: usize,
     ty: Ty,
@@ -488,6 +488,9 @@ impl Source {
         )
         .map_err(sql)?;
         conn.pragma_update(None, "query_only", "ON").map_err(sql)?;
+        // No function a view or a trigger of the file names runs with side effects here.
+        conn.pragma_update(None, "trusted_schema", "OFF")
+            .map_err(sql)?;
         let data_version: i64 = conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(sql)?;
@@ -1389,7 +1392,7 @@ impl Source {
 
     /// The entries of the default chain (`tenant` `None`) or of the chain of `tenant`, with
     /// `seq > after`, as [`Source::entries_after`] reads them.
-    fn entries_in<'s>(
+    pub(crate) fn entries_in<'s>(
         &'s self,
         tenant: Option<&'s str>,
         after: u64,

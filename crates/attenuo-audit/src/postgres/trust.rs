@@ -1117,6 +1117,23 @@ pub(super) fn tenant_imported_kids(
     rows.iter().map(|row| get::<String>(row, 0)).collect()
 }
 
+/// Every `kid` that signed a checkpoint or an anchor of any chain the schema holds (the
+/// default chain, every tenant's and the platform's), read in `tx` begun in the platform
+/// scope: `attenuo tenant import` refuses a source key among them (`key_shared`). Only the
+/// key ids are read, never a row acted on.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn every_signing_kid(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, AuditError> {
+    let rows = tx.query(
+        "SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors \
+         UNION SELECT kid FROM tenant_checkpoints UNION SELECT kid FROM tenant_audit_anchors",
+        &[],
+    )?;
+    rows.iter().map(|row| get::<String>(row, 0)).collect()
+}
+
 /// The seq of the first checkpoint or anchor row of the imported section of the tenant chain
 /// `chain` (named with its stored form: below its `v2_from_seq`) whose signature does not
 /// verify under `trust`; `None` when each one does, and for a chain that is not imported: the
