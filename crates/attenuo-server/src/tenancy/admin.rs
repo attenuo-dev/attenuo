@@ -240,8 +240,19 @@ pub(crate) async fn reload_tenants(
         )
         .with_code("tenants_directory_unreadable")
     })?;
+    // The name guard (`crate::tenancy::names`), on the leader under this lock: each name
+    // found gets its row, and a directory whose name was retired is refused, unless a
+    // current confirmation serves it again for the same party.
+    let guarded = Arc::clone(&tenancy);
+    let named_by = who.clone();
+    let (mut scan, verdict) = state
+        .blocking(move |s| {
+            let verdict = crate::tenancy::names::at_reload(s, &guarded, &named_by, &scan, now)?;
+            Ok::<_, ApiError>((scan, verdict))
+        })
+        .await?;
+    crate::tenancy::names::refuse_in_scan(&mut scan, &verdict);
     let old = state.tenants().others();
-    let mut scan = scan;
     // A tenant's operator that has the token of a platform credential refuses the tenant,
     // which keeps what it had (ADR-0039 section 4). An operators reload holds this reload's
     // lock from its check to its swap, so the platform's set does not change meanwhile.
@@ -249,7 +260,9 @@ pub(crate) async fn reload_tenants(
     // A new tenant directory that would leave a default share no place is refused, and is
     // not served; the directories counted before are not changed.
     crate::tenancy::refuse_unfit_dirs(&mut scan, &old, &tenancy);
-    let (next, changes) = crate::tenancy::merge(&old, scan, now);
+    let (mut next, mut changes) = crate::tenancy::merge(&old, scan, now);
+    // A tenant refused for its retired name keeps nothing it had.
+    let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
     for r in &changes.refused {
         tracing::warn!(
             tenant = %r.name,
@@ -299,6 +312,7 @@ pub(crate) async fn reload_tenants(
         .iter()
         .chain(&changes.disabled)
         .chain(&changes.removed)
+        .chain(&dropped)
         .cloned()
         .collect();
     let keys_of = Arc::clone(&tenancy);

@@ -1014,6 +1014,7 @@ impl TenancySection {
     pub fn check_reuse_names(&self) -> anyhow::Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.reuse_names {
+            // `default` and `platform` are reserved: no tenant name.
             attenuo_core::TenantId::parse(&entry.name).map_err(|e| {
                 anyhow::anyhow!(
                     "[tenancy] reuse_names: {:?} is not a tenant name: {e}",

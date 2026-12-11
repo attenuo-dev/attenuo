@@ -812,6 +812,10 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
                 "/admin/tenants/{tenant}/access",
                 post(tenancy::access::grant_access),
             )
+            .route(
+                "/admin/tenants/{tenant}/retire",
+                post(tenancy::names::retire),
+            )
             .route("/admin/guard/reload", post(tenancy::guard::reload_guard));
     }
     admin_routes

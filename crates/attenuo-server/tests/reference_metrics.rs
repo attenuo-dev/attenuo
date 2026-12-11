@@ -34,6 +34,7 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("tenant_job_connection_waits_total", "counter"),
     ("tenant_job_connection_refusals_total", "counter"),
     ("tenant_decisions_total", "counter"),
+    ("tenant_name_reuse_refused_total", "counter"),
     ("egress_own_listener_refused_total", "counter"),
 ];
 

@@ -33,9 +33,9 @@ pub use store::{
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
 pub use tenancy::{
-    default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, TenancySection,
-    TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey, Unfit,
-    DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES,
+    default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, ReuseName,
+    TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey,
+    Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
