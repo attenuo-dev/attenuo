@@ -11,8 +11,9 @@
 //     pending for the browser to grant;
 //   - carol gets a chain of two leases (root and a coder hop) and bob two chains (one with a
 //     coder hop), for the lease page's "Revoke chain…" and "Revoke all for <user>…" actions;
-//   - the fake upstream gives every response the session id `fake-session-1`, so the coder's
-//     first call that reaches it binds that session to alice's chain, for "Revoke by session…".
+//   - the fake upstream gives every response the session id `fake-session-1`, and the proxy
+//     binds a session only from the answer to `initialize`, so the coder sends one first: that
+//     binds the session to alice's chain, for "Revoke by session…".
 'use strict';
 
 const { execFileSync } = require('node:child_process');
@@ -105,6 +106,35 @@ function call(e, token, tool, args, expect) {
   return cliJson(e, argv, { token, expect });
 }
 
+/**
+ * An MCP `initialize` through the proxy, which opens the upstream's session and binds it to the
+ * token's chain. The token goes to curl in a config on standard input, never in argv.
+ */
+function initialize(e, token) {
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 0,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'console-smoke', version: '0' } },
+  });
+  const config = [
+    `url = "${e.server}/mcp/github"`,
+    'request = "POST"',
+    `header = "Authorization: Bearer ${token}"`,
+    'header = "Content-Type: application/json"',
+    'header = "Accept: application/json, text/event-stream"',
+    `data = ${JSON.stringify(body)}`,
+    'silent',
+    'show-error',
+    'fail',
+    'include',
+  ].join('\n');
+  const out = execFileSync('curl', ['--config', '-'], { input: config, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  if (!new RegExp(`^mcp-session-id: ${FAKE_SESSION}\\s*$`, 'im').test(out)) {
+    throw new Error('setup: initialize through the proxy opened no session');
+  }
+}
+
 function populate(e) {
   const root = cliJson(e, ['token', 'root', '--subject', 'alice', '--agent', 'assistant', '--cap', 'github:*']).json;
   const coderCap = JSON.stringify({ server: 'github', tool: 'read_file', limits: { distinct: { arg: 'repo', max: 1 } } });
@@ -114,6 +144,7 @@ function populate(e) {
     { token: root.access_token, stdin: `${TESTER_SECRET}\n` }).json;
   cli(e, ['lease', 'revoke', tester.lease, '--reason', 'smoke test: tester finished']);
 
+  initialize(e, coder.access_token);
   const denied = call(e, coder.access_token, 'read_file', { repo: 'alice/private-salaries', path: '2025.csv' }, [2]).json;
   const allowed = call(e, coder.access_token, 'read_file', { repo: 'alice/public-docs', path: 'README.md' }, [0]).json;
   const exhausted = call(e, coder.access_token, 'read_file', { repo: 'alice/public-site', path: 'index.html' }, [2]).json;
@@ -170,12 +201,13 @@ function populate(e) {
 }
 
 /**
- * On the read-only server: alice's root token and one allowed call, which binds the fake
- * upstream's session to that chain there. Returns {lease, session}.
+ * On the read-only server: alice's root token, an `initialize`, which binds the fake
+ * upstream's session to that chain there, and one allowed call. Returns {lease, session}.
  */
 function populateReadOnly(e) {
   const ro = { ...e, server: e.roServer };
   const root = cliJson(ro, ['token', 'root', '--subject', 'alice', '--agent', 'assistant', '--cap', 'github:*']).json;
+  initialize(ro, root.access_token);
   const res = call(ro, root.access_token, 'read_file', { repo: 'alice/public-docs', path: 'README.md' }, [0]).json;
   if (res.error) throw new Error('setup: the read-only server refused an allowed call');
   return { lease: root.lease, session: FAKE_SESSION };
