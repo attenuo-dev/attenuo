@@ -105,7 +105,7 @@ pub const PLATFORM_KEYS: &str = "platform-keys";
 pub const NOKEY: &str = "nokey";
 
 /// The digest of the console's role mappings, with console sign-in on (`[admin_ui.oidc]`):
-/// [`console_roles_digest`] of `[[admin_ui.oidc.roles]]` in force and `tenant_claims`. The
+/// `console_roles_digest` of `[[admin_ui.oidc.roles]]` in force and `tenant_claims`. The
 /// operators reload updates it. Compared after the [`SETS`] and before the guard.
 pub const CONSOLE_ROLES: &str = "console_roles";
 
@@ -3634,7 +3634,7 @@ mod tests {
                 "{roles:?} {claims:?}"
             );
         };
-        other(&[admins.clone()], &claims);
+        other(std::slice::from_ref(&admins), &claims);
         other(
             &[
                 admins.clone(),
