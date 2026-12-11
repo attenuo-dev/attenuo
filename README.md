@@ -127,11 +127,11 @@ All measured on a shared 4-core development container, so read them as indicativ
 
 attenuo is pre-alpha and has not been used in production. Release 0.2.1 was tagged on 2026-11-24 and published on 2026-11-25 ([release notes](docs/release/0.2.1.md)). The full account is in [docs/status.md](docs/status.md).
 
-- **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 22 fuzz targets with no open crash.
+- **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 28 fuzz targets with no open crash.
 - **Proof.** A Lean model of the covering rule proves that delegation never widens authority in the model. The Rust code is not verified against it; a differential test finds the two in agreement on 31,500 generated cases.
-- **Security review.** Twenty-eight review passes recorded 327 findings. Each is fixed or accepted with reasons, except two Info items that state rules for later changes; fifteen of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
+- **Security review.** Twenty-nine review passes recorded 339 findings. Each is fixed or accepted with reasons, except two Info items that state rules for later changes; sixteen of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
 - **Unreleased and experimental: Postgres and high availability.** After 0.2.1, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
-- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and the release workflow. No load test on reference hardware.
+- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and a real Vault. The release workflow has finished one full run, for 0.2.1. No load test on reference hardware.
 
 ## Where to look
 

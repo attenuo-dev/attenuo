@@ -49,12 +49,18 @@ const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
 
 /// A row of `to` at `seq` made from the row of `from` at `from_seq`: linked to `prev` (an SQL
 /// expression), hashed as `hash` says (`rehash`: as `audit_entry_hash` makes it; else as
-/// stored), holding the record of the row it copies, at the leader epoch.
+/// stored), holding the record of the row it copies, at the leader epoch. A record id is in a
+/// chain once, so a copy within one chain takes a record id that ends in `seq`.
 fn copy_row(from: &str, from_seq: u64, to: &str, seq: u64, prev: &str, rehash: bool) -> String {
     let hash = if rehash {
         format!("audit_entry_hash({seq}, {prev}, a.record_json)")
     } else {
         "a.entry_hash".to_string()
+    };
+    let rows = if from == to {
+        format!("({})", crate::audit::fresh_id_rows("tenant_audit", seq))
+    } else {
+        "tenant_audit".to_string()
     };
     format!(
         "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, decision, \
@@ -63,7 +69,7 @@ fn copy_row(from: &str, from_seq: u64, to: &str, seq: u64, prev: &str, rehash: b
          SELECT '{to}', {seq}, {prev}, {hash}, a.record_id, a.at, a.decision, a.reason, \
          a.originating_subject, a.agents, a.chain_depth, a.chain_digest, a.leases, a.server, \
          a.tool, a.arguments_digest, a.session_id, a.policy_ids, a.record_json, a.kind, \
-         a.chain_id, {EPOCH} FROM tenant_audit a WHERE a.tenant = '{from}' AND a.seq = {from_seq}"
+         a.chain_id, {EPOCH} FROM {rows} a WHERE a.tenant = '{from}' AND a.seq = {from_seq}"
     )
 }
 

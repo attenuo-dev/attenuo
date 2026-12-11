@@ -499,6 +499,23 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
                 "tenant_names(record_id)",
             ],
         );
+        // The encryption tables (schema 21): rows inserted, never deleted (a key row only
+        // through `encryption_shred`), and only these columns changed.
+        add(
+            &["SELECT", "INSERT"],
+            &["encryption_keys", "encryption_state", "encryption_forget"],
+        );
+        add(
+            &["UPDATE"],
+            &[
+                "encryption_keys(state)",
+                "encryption_keys(claimed_by)",
+                "encryption_keys(claimed_epoch)",
+                "encryption_keys(retired_at)",
+                "encryption_state(values_sealed_at)",
+                "encryption_forget(generation)",
+            ],
+        );
     }
     if prune {
         add(

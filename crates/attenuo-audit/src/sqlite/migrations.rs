@@ -39,7 +39,7 @@ use super::outbox::OUTBOX_SCHEMA;
 use super::replay::REPLAY_SCHEMA;
 use super::schema::{
     create_record_id_index, ANCHOR_SCHEMA, AUDIT_SCHEMA, CHECKPOINT_SCHEMA, LEASE_SCHEMA,
-    META_SCHEMA,
+    META_SCHEMA, RECORD_ID_EXPR,
 };
 use super::tenant_chain::{IMPORTED_CHAIN_SCHEMA, TENANT_CHAIN_SCHEMA, TENANT_PRUNE_SCHEMA};
 use super::tenant_export_cursor::TENANT_EXPORT_CURSOR_SCHEMA;
@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -238,6 +238,20 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       keys dropped is not trusted for its chain at all; nothing is read or \
                       written",
         apply: v20_key_ceilings_per_chain,
+    },
+    Migration {
+        version: 21,
+        description: "customer-held encryption keys (ADR-0040 section 8): `encryption_keys`, \
+                      `encryption_state` and `encryption_forget`, empty, a sealing time and a \
+                      forget marker kept by triggers; record ids unique among a chain's rows (the \
+                      expression indexes of `audit` and `tenant_audit` made again unique, a \
+                      file that holds a record id twice in a chain refused); `audit_meta` \
+                      gets `entry_hash_sealed`; `audit_export_cursors` and \
+                      `tenant_export_cursors` made again with `blind_key_wrapped` beside a \
+                      nullable `blind_key`, exactly one of them set, their rows copied as they \
+                      are; a sealed audit row refused in a form the schema does not know, \
+                      before min_reader_version is 3, or under a key the file does not hold; no row of a chain is written",
+        apply: v21_customer_keys,
     },
 ];
 
@@ -905,6 +919,297 @@ fn v20_key_ceilings_per_chain(_conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 21's new tables and their guards (ADR-0040 section 8), as Postgres's version 21
+/// has them; on SQLite, which has no roles, the guards catch mistakes only.
+///
+/// `encryption_keys` holds the wrapped DEKs and index keys, one row per `(tenant, dek_id)`;
+/// it has no trigger of its own: a key row changes state and is deleted by a shred. `encryption_state`
+/// holds the time each tenant's values were all sealed: a row is written once, never renamed
+/// or deleted, and `values_sealed_at` once set never changes. `encryption_forget` holds each
+/// tenant's forget marker: written once at 1, never renamed or deleted, its generation moved
+/// up by exactly one. The times are RFC 3339 and real times, as Postgres's cast takes them: a
+/// date that `strftime` gives back unchanged (so no month 13 or 30 February), not the year 0,
+/// and an offset of at most 15:59. `claimed_by`
+/// is a node id (`<name>/<32 hex digits>`). `audit_sealed_form` and `tenant_audit_sealed_form`
+/// refuse a row whose record has a `sealed` member other than the string
+/// `attenuo-sealed-record-v1` or a `dek` that is not a string, a sealed row while
+/// `audit_meta.min_reader_version` is below 3 (the format of sealed records), and a sealed row
+/// whose envelope's `dek` names no `dek` key row of its tenant (`default` for the default
+/// chain), read when the row is inserted. On SQLite a writer of the file can do all of that
+/// itself; the triggers stop mistakes.
+/// SQLite runs no delete trigger for a row that a `REPLACE` conflict removes, so the second
+/// insert of a tenant is refused before SQLite resolves the conflict, and a row is changed only
+/// by an `UPDATE`. All three are `WITHOUT ROWID`.
+const ENCRYPTION_SCHEMA: &str = r#"
+CREATE TABLE encryption_keys (
+    tenant        TEXT    NOT NULL CHECK (length(tenant) BETWEEN 1 AND 40
+                                          AND tenant GLOB '[a-z]*'
+                                          AND tenant NOT GLOB '*[^a-z0-9-]*'),
+    dek_id        TEXT    NOT NULL CHECK (length(dek_id) BETWEEN 1 AND 64
+                                          AND dek_id NOT GLOB '*[^A-Za-z0-9_-]*'),
+    purpose       TEXT    NOT NULL CHECK (purpose IN ('dek', 'index')),
+    kek_backend   TEXT    NOT NULL CHECK (length(kek_backend) BETWEEN 1 AND 32
+                                          AND kek_backend NOT GLOB '*[^a-z0-9-]*'),
+    kek_ref       TEXT    NOT NULL CHECK (length(kek_ref) BETWEEN 1 AND 512),
+    kek_version   INTEGER NOT NULL CHECK (kek_version >= 1),
+    wrapped       BLOB    NOT NULL CHECK (typeof(wrapped) = 'blob'
+                                          AND length(wrapped) BETWEEN 1 AND 8192),
+    commitment    TEXT    NOT NULL CHECK (length(commitment) = 64
+                                          AND commitment NOT GLOB '*[^0-9a-f]*'),
+    state         TEXT    NOT NULL CHECK (state IN ('spare', 'active', 'retired')),
+    claimed_by    TEXT    NULL CHECK (claimed_by IS NULL OR typeof(claimed_by) = 'text'
+                                          AND length(claimed_by) BETWEEN 34 AND 97
+                                          AND substr(claimed_by, -33, 1) = '/'
+                                          AND substr(claimed_by, -32) NOT GLOB '*[^0-9a-f]*'
+                                          AND substr(claimed_by, 1, length(claimed_by) - 33)
+                                              NOT GLOB '*[^!-~]*'),
+    claimed_epoch INTEGER NULL CHECK (claimed_epoch >= 0),
+    created_at    TEXT    NOT NULL CHECK (
+    (typeof(created_at) = 'text' AND length(created_at) BETWEEN 20 AND 35
+        AND substr(created_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(created_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(created_at, 1, 10)) IS substr(created_at, 1, 10)
+        AND substr(created_at, 12, 2) <= '23'
+        AND (substr(created_at, 20) = 'Z'
+             OR (substr(created_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(created_at, 21, 2) <= '15')
+             OR (substr(created_at, 20) GLOB '.[0-9]*Z' AND length(created_at) <= 30
+                 AND substr(created_at, 21, length(created_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(created_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(created_at, -5, 2) <= '15'
+                 AND substr(created_at, 21, length(created_at) - 26) NOT GLOB '*[^0-9]*')))),
+    retired_at    TEXT    NULL CHECK (retired_at IS NULL OR
+    (typeof(retired_at) = 'text' AND length(retired_at) BETWEEN 20 AND 35
+        AND substr(retired_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(retired_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(retired_at, 1, 10)) IS substr(retired_at, 1, 10)
+        AND substr(retired_at, 12, 2) <= '23'
+        AND (substr(retired_at, 20) = 'Z'
+             OR (substr(retired_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(retired_at, 21, 2) <= '15')
+             OR (substr(retired_at, 20) GLOB '.[0-9]*Z' AND length(retired_at) <= 30
+                 AND substr(retired_at, 21, length(retired_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(retired_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(retired_at, -5, 2) <= '15'
+                 AND substr(retired_at, 21, length(retired_at) - 26) NOT GLOB '*[^0-9]*')))),
+    PRIMARY KEY (tenant, dek_id),
+    CHECK (state <> 'spare' OR (claimed_by IS NOT NULL AND claimed_epoch IS NOT NULL)),
+    CHECK ((state = 'retired') = (retired_at IS NOT NULL))
+) WITHOUT ROWID;
+CREATE TABLE encryption_state (
+    tenant           TEXT NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
+                                                     AND tenant GLOB '[a-z]*'
+                                                     AND tenant NOT GLOB '*[^a-z0-9-]*'),
+    values_sealed_at TEXT NULL CHECK (values_sealed_at IS NULL OR
+    (typeof(values_sealed_at) = 'text' AND length(values_sealed_at) BETWEEN 20 AND 35
+        AND substr(values_sealed_at, 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(values_sealed_at, 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(values_sealed_at, 1, 10)) IS substr(values_sealed_at, 1, 10)
+        AND substr(values_sealed_at, 12, 2) <= '23'
+        AND (substr(values_sealed_at, 20) = 'Z'
+             OR (substr(values_sealed_at, 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(values_sealed_at, 21, 2) <= '15')
+             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*Z' AND length(values_sealed_at) <= 30
+                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(values_sealed_at, 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(values_sealed_at, -5, 2) <= '15'
+                 AND substr(values_sealed_at, 21, length(values_sealed_at) - 26) NOT GLOB '*[^0-9]*'))))
+) WITHOUT ROWID;
+CREATE TABLE encryption_forget (
+    tenant     TEXT    NOT NULL PRIMARY KEY CHECK (length(tenant) BETWEEN 1 AND 40
+                                                   AND tenant GLOB '[a-z]*'
+                                                   AND tenant NOT GLOB '*[^a-z0-9-]*'),
+    generation INTEGER NOT NULL CHECK (generation >= 1)
+) WITHOUT ROWID;
+CREATE TRIGGER encryption_state_once BEFORE INSERT ON encryption_state
+WHEN EXISTS (SELECT 1 FROM encryption_state s WHERE s.tenant = NEW.tenant)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant''s encryption_state row is written once');
+END;
+CREATE TRIGGER encryption_state_no_delete BEFORE DELETE ON encryption_state BEGIN
+    SELECT RAISE(ABORT, 'attenuo: encryption_state rows are never deleted');
+END;
+CREATE TRIGGER encryption_state_update BEFORE UPDATE ON encryption_state BEGIN
+    SELECT RAISE(ABORT, 'attenuo: encryption_state rows are never renamed')
+        WHERE NEW.tenant IS NOT OLD.tenant;
+    SELECT RAISE(ABORT, 'attenuo: the values of a tenant are sealed; values_sealed_at never changes')
+        WHERE OLD.values_sealed_at IS NOT NULL
+          AND NEW.values_sealed_at IS NOT OLD.values_sealed_at;
+END;
+CREATE TRIGGER encryption_forget_once BEFORE INSERT ON encryption_forget BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a tenant''s forget marker is written once, then only advanced')
+        WHERE EXISTS (SELECT 1 FROM encryption_forget f WHERE f.tenant = NEW.tenant);
+    SELECT RAISE(ABORT, 'attenuo: a forget marker starts at 1')
+        WHERE NEW.generation IS NOT 1;
+END;
+CREATE TRIGGER encryption_forget_no_delete BEFORE DELETE ON encryption_forget BEGIN
+    SELECT RAISE(ABORT, 'attenuo: encryption_forget rows are never deleted');
+END;
+CREATE TRIGGER encryption_forget_update BEFORE UPDATE ON encryption_forget BEGIN
+    SELECT RAISE(ABORT, 'attenuo: encryption_forget rows are never renamed')
+        WHERE NEW.tenant IS NOT OLD.tenant;
+    SELECT RAISE(ABORT, 'attenuo: a forget marker moves up by one')
+        WHERE NEW.generation IS NOT OLD.generation + 1;
+END;
+CREATE TRIGGER audit_sealed_form BEFORE INSERT ON audit
+WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
+        WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1'
+           OR json_type(NEW.record_json, '$.dek') IS NOT 'text';
+    SELECT RAISE(ABORT, 'attenuo: a sealed record needs min_reader_version 3')
+        WHERE COALESCE((SELECT CAST(m.value AS INTEGER) FROM audit_meta m
+                        WHERE m.key = 'min_reader_version'), 1) < 3;
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
+        WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = 'default'
+                          AND k.purpose = 'dek'
+                          AND k.dek_id = json_extract(NEW.record_json, '$.dek'));
+END;
+CREATE TRIGGER tenant_audit_sealed_form BEFORE INSERT ON tenant_audit
+WHEN json_valid(NEW.record_json) AND json_type(NEW.record_json, '$.sealed') IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed in a form this schema does not know')
+        WHERE json_type(NEW.record_json, '$.sealed') IS NOT 'text'
+           OR json_extract(NEW.record_json, '$.sealed') IS NOT 'attenuo-sealed-record-v1'
+           OR json_type(NEW.record_json, '$.dek') IS NOT 'text';
+    SELECT RAISE(ABORT, 'attenuo: a sealed record needs min_reader_version 3')
+        WHERE COALESCE((SELECT CAST(m.value AS INTEGER) FROM audit_meta m
+                        WHERE m.key = 'min_reader_version'), 1) < 3;
+    SELECT RAISE(ABORT, 'attenuo: the audit row is sealed under a key the store does not hold')
+        WHERE NOT EXISTS (SELECT 1 FROM encryption_keys k WHERE k.tenant = NEW.tenant
+                          AND k.purpose = 'dek'
+                          AND k.dek_id = json_extract(NEW.record_json, '$.dek'));
+END;
+"#;
+
+/// Migration 21's export cursor tables: each made again, with the columns of migrations 9 and
+/// 17, `blind_key` nullable and `blind_key_wrapped` (a wrapped blind key, from 1 to 1024
+/// bytes) beside it, exactly one of the two set; every row copied as it is.
+const WRAPPED_BLIND_KEY_SCHEMA: &str = r#"
+CREATE TABLE audit_export_cursors_v21 (
+    name              TEXT PRIMARY KEY,
+    delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
+    delivered_hash    TEXT NULL,
+    last_sent_seq     INTEGER NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+    inflight_through  INTEGER NULL,
+    pending_dropped   INTEGER NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+    dropped_total     INTEGER NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+    last_drop_from    INTEGER NULL,
+    last_drop_through INTEGER NULL,
+    last_drop_at      TEXT NULL,
+    max_lag_records   INTEGER NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+    active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    delivered_at      TEXT NULL,
+    created_at        TEXT NOT NULL,
+    blind_key         BLOB NULL CHECK (length(blind_key) = 32),
+    blind_key_wrapped BLOB NULL CHECK (length(blind_key_wrapped) BETWEEN 1 AND 1024),
+    CHECK ((blind_key IS NULL) <> (blind_key_wrapped IS NULL))
+);
+INSERT INTO audit_export_cursors_v21 (name, delivered_seq, delivered_hash, last_sent_seq,
+    inflight_through, pending_dropped, dropped_total, last_drop_from, last_drop_through,
+    last_drop_at, max_lag_records, active, delivered_at, created_at, blind_key)
+SELECT name, delivered_seq, delivered_hash, last_sent_seq, inflight_through, pending_dropped,
+    dropped_total, last_drop_from, last_drop_through, last_drop_at, max_lag_records, active,
+    delivered_at, created_at, blind_key
+FROM audit_export_cursors ORDER BY rowid;
+DROP TABLE audit_export_cursors;
+ALTER TABLE audit_export_cursors_v21 RENAME TO audit_export_cursors;
+CREATE TABLE tenant_export_cursors_v21 (
+    tenant            TEXT    NOT NULL,
+    name              TEXT    NOT NULL,
+    delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
+    delivered_hash    TEXT NULL,
+    last_sent_seq     INTEGER NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+    inflight_through  INTEGER NULL,
+    pending_dropped   INTEGER NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+    dropped_total     INTEGER NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+    last_drop_from    INTEGER NULL,
+    last_drop_through INTEGER NULL,
+    last_drop_at      TEXT NULL,
+    max_lag_records   INTEGER NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+    active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    delivered_at      TEXT NULL,
+    created_at        TEXT NOT NULL,
+    blind_key         BLOB NULL CHECK (length(blind_key) = 32),
+    blind_key_wrapped BLOB NULL CHECK (length(blind_key_wrapped) BETWEEN 1 AND 1024),
+    PRIMARY KEY (tenant, name),
+    CHECK ((blind_key IS NULL) <> (blind_key_wrapped IS NULL))
+);
+INSERT INTO tenant_export_cursors_v21 (tenant, name, delivered_seq, delivered_hash,
+    last_sent_seq, inflight_through, pending_dropped, dropped_total, last_drop_from,
+    last_drop_through, last_drop_at, max_lag_records, active, delivered_at, created_at,
+    blind_key)
+SELECT tenant, name, delivered_seq, delivered_hash, last_sent_seq, inflight_through,
+    pending_dropped, dropped_total, last_drop_from, last_drop_through, last_drop_at,
+    max_lag_records, active, delivered_at, created_at, blind_key
+FROM tenant_export_cursors ORDER BY rowid;
+DROP TABLE tenant_export_cursors;
+ALTER TABLE tenant_export_cursors_v21 RENAME TO tenant_export_cursors;
+"#;
+
+/// Migration 21: customer-held encryption keys (ADR-0040 section 8), as Postgres's version 21.
+/// Nothing writes the new forms yet.
+///
+/// - Record ids unique among a chain's rows: `audit_record_id_idx` and
+///   `tenant_audit_record_id_idx` (expression indexes on the record's `id`) are made again
+///   unique. A chain that holds a record id twice is refused first, naming it, and the file
+///   stays at version 20. Each index reads its table once; no row is written. The rows a
+///   prune deleted are not in the index: a copy of an archived record can be appended after
+///   the prune, and only a verify of the archive with the live rows finds it.
+/// - `audit_meta` gets `entry_hash_sealed`, the construction of a sealed entry
+///   ([`ENTRY_HASH_SEALED_VERSION`](crate::seal::ENTRY_HASH_SEALED_VERSION)). As `entry_hash`,
+///   it has no trigger on SQLite.
+/// - The tables of [`ENCRYPTION_SCHEMA`], empty.
+/// - The export cursor tables made again ([`WRAPPED_BLIND_KEY_SCHEMA`]), a few rows each.
+///
+/// SQLite has no hash function, so no trigger checks the v3 hash of a sealed entry, as none
+/// checks v2. No verify computes v3 yet either: that comes with the code that writes sealed
+/// entries.
+fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
+    let twice: Option<(Option<String>, String)> = conn
+        .query_row(
+            &format!(
+                "SELECT NULL, r FROM (SELECT {RECORD_ID_EXPR} AS r FROM audit) \
+                 WHERE r IS NOT NULL GROUP BY r HAVING COUNT(*) > 1 \
+                 UNION ALL \
+                 SELECT * FROM (SELECT tenant, r FROM \
+                     (SELECT tenant, {RECORD_ID_EXPR} AS r FROM tenant_audit) \
+                     WHERE r IS NOT NULL GROUP BY tenant, r HAVING COUNT(*) > 1) \
+                 LIMIT 1"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((tenant, id)) = twice {
+        let chain = tenant.map_or_else(
+            || "the default chain".to_owned(),
+            |t| format!("the chain of tenant {t}"),
+        );
+        let id: String = id.chars().take(64).collect();
+        return Err(AuditError::Storage(format!(
+            "{chain} holds the record id {id:?} more than once, and schema 21 makes record ids \
+             unique per chain: the file was changed outside attenuo. It stays at schema 20; \
+             find out who changed it and restore it from a backup"
+        )));
+    }
+    conn.execute_batch(&format!(
+        "DROP INDEX audit_record_id_idx;
+         CREATE UNIQUE INDEX audit_record_id_idx ON audit({RECORD_ID_EXPR});
+         DROP INDEX tenant_audit_record_id_idx;
+         CREATE UNIQUE INDEX tenant_audit_record_id_idx ON tenant_audit
+             (tenant, {RECORD_ID_EXPR});"
+    ))?;
+    conn.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('entry_hash_sealed', ?1)",
+        [crate::seal::ENTRY_HASH_SEALED_VERSION],
+    )?;
+    conn.execute_batch(ENCRYPTION_SCHEMA)?;
+    conn.execute_batch(WRAPPED_BLIND_KEY_SCHEMA)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -951,12 +1256,115 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
+/// The SQL of [`undo_customer_keys_sql`] but for the export cursor tables: the encryption
+/// tables dropped, `entry_hash_sealed` deleted, the record id indexes not unique.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_customer_keys_tables {
+    () => {
+        "DROP TRIGGER IF EXISTS audit_sealed_form; DROP TRIGGER IF EXISTS tenant_audit_sealed_form;
+         DROP TABLE encryption_keys; DROP TABLE encryption_state; DROP TABLE encryption_forget;
+         DELETE FROM audit_meta WHERE key = 'entry_hash_sealed';
+         DROP INDEX audit_record_id_idx;
+         CREATE INDEX audit_record_id_idx ON audit(CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);
+         DROP INDEX tenant_audit_record_id_idx;
+         CREATE INDEX tenant_audit_record_id_idx ON tenant_audit
+             (tenant, CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END);"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`] for `audit_export_cursors`.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_audit_cursors_wrapped {
+    () => {
+        "CREATE TABLE audit_export_cursors_v20 (
+             name              TEXT PRIMARY KEY,
+             delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
+             delivered_hash    TEXT NULL,
+             last_sent_seq     INTEGER NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+             inflight_through  INTEGER NULL,
+             pending_dropped   INTEGER NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+             dropped_total     INTEGER NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+             last_drop_from    INTEGER NULL,
+             last_drop_through INTEGER NULL,
+             last_drop_at      TEXT NULL,
+             max_lag_records   INTEGER NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+             active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+             delivered_at      TEXT NULL,
+             created_at        TEXT NOT NULL,
+             blind_key         BLOB NOT NULL CHECK (length(blind_key) = 32)
+         );
+         INSERT INTO audit_export_cursors_v20 SELECT name, delivered_seq, delivered_hash,
+             last_sent_seq, inflight_through, pending_dropped, dropped_total, last_drop_from,
+             last_drop_through, last_drop_at, max_lag_records, active, delivered_at, created_at,
+             blind_key FROM audit_export_cursors ORDER BY rowid;
+         DROP TABLE audit_export_cursors;
+         ALTER TABLE audit_export_cursors_v20 RENAME TO audit_export_cursors;"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`] for `tenant_export_cursors`.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_tenant_cursors_wrapped {
+    () => {
+        "CREATE TABLE tenant_export_cursors_v20 (
+             tenant            TEXT    NOT NULL,
+             name              TEXT    NOT NULL,
+             delivered_seq     INTEGER NOT NULL CHECK (delivered_seq >= 0),
+             delivered_hash    TEXT NULL,
+             last_sent_seq     INTEGER NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+             inflight_through  INTEGER NULL,
+             pending_dropped   INTEGER NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+             dropped_total     INTEGER NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+             last_drop_from    INTEGER NULL,
+             last_drop_through INTEGER NULL,
+             last_drop_at      TEXT NULL,
+             max_lag_records   INTEGER NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+             active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+             delivered_at      TEXT NULL,
+             created_at        TEXT NOT NULL,
+             blind_key         BLOB NOT NULL CHECK (length(blind_key) = 32),
+             PRIMARY KEY (tenant, name)
+         );
+         INSERT INTO tenant_export_cursors_v20 SELECT tenant, name, delivered_seq,
+             delivered_hash, last_sent_seq, inflight_through, pending_dropped, dropped_total,
+             last_drop_from, last_drop_through, last_drop_at, max_lag_records, active,
+             delivered_at, created_at, blind_key FROM tenant_export_cursors ORDER BY rowid;
+         DROP TABLE tenant_export_cursors;
+         ALTER TABLE tenant_export_cursors_v20 RENAME TO tenant_export_cursors;"
+    };
+}
+
+/// The SQL of [`undo_customer_keys_sql`]: the file as migration 20 left it.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_customer_keys {
+    () => {
+        concat!(
+            undo_customer_keys_tables!(),
+            " ",
+            undo_audit_cursors_wrapped!(),
+            " ",
+            undo_tenant_cursors_wrapped!()
+        )
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 20, before
+/// migration 21: the encryption tables dropped, `entry_hash_sealed` deleted, the record id
+/// indexes made again not unique, and the export cursor tables made again without
+/// `blind_key_wrapped`, their rows copied (it fails on a cursor whose blind key is wrapped).
+/// The other `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_customer_keys_sql() -> &'static str {
+    undo_customer_keys!()
+}
+
 /// The SQL of [`undo_imported_chains_sql`]: `chain_meta` and its guards as migrations 14, 15
-/// and 18 left them.
+/// and 18 left them, after [`undo_customer_keys_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_imported_chains {
     () => {
-        "DROP TRIGGER tenant_audit_chain; DROP TRIGGER tenant_checkpoints_insert; \
+        concat!(undo_customer_keys!(), "DROP TRIGGER tenant_audit_chain; DROP TRIGGER tenant_checkpoints_insert; \
          DROP TRIGGER tenant_audit_anchors_insert; DROP TRIGGER chain_meta_no_change; \
          DROP TRIGGER chain_meta_no_delete; DROP TRIGGER chain_meta_once; \
          DROP TRIGGER tenant_checkpoints_once; DROP TRIGGER tenant_audit_entry_hash_once; \
@@ -1061,7 +1469,7 @@ macro_rules! undo_imported_chains {
                         WHERE m.key = 'min_reader_version'), 1) < 2
          BEGIN
              SELECT RAISE(ABORT, 'attenuo: a record of format 2 needs min_reader_version 2');
-         END; "
+         END; ")
     };
 }
 
@@ -1273,6 +1681,16 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
+    if table_exists_rusqlite(conn, "encryption_keys")? {
+        conn.execute_batch(undo_customer_keys_tables!())?;
+        if table_exists_rusqlite(conn, "audit_export_cursors")? {
+            conn.execute_batch(undo_audit_cursors_wrapped!())?;
+        }
+        if table_exists_rusqlite(conn, "tenant_export_cursors")? {
+            conn.execute_batch(undo_tenant_cursors_wrapped!())?;
+        }
+    }
     // Migration 18's table, triggers and key, where the copy has them.
     conn.execute_batch(
         "DROP TABLE IF EXISTS tenant_names; \
