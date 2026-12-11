@@ -104,6 +104,7 @@ pub(crate) enum Ty {
     Int,
     OptInt,
     Blob,
+    OptBlob,
     /// SQLite `INTEGER` 0 or 1, Postgres `boolean`.
     Bool,
 }
@@ -116,6 +117,7 @@ impl Ty {
             Self::Int => "an integer",
             Self::OptInt => "an integer or NULL",
             Self::Blob => "bytes",
+            Self::OptBlob => "bytes or NULL",
             Self::Bool => "0 or 1",
         }
     }
@@ -124,7 +126,7 @@ impl Ty {
         match self {
             Self::Text | Self::OptText => "text",
             Self::Int | Self::OptInt => "bigint",
-            Self::Blob => "bytea",
+            Self::Blob | Self::OptBlob => "bytea",
             Self::Bool => "boolean",
         }
     }
@@ -147,7 +149,7 @@ pub(crate) struct TableSpec {
     overriding: bool,
 }
 
-use Ty::{Blob, Bool, Int, OptInt, OptText, Text};
+use Ty::{Blob, Bool, Int, OptBlob, OptInt, OptText, Text};
 
 /// The audit log (its retained rows), copied apart.
 pub(crate) const AUDIT: TableSpec = TableSpec {
@@ -473,6 +475,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("delivered_at", OptText),
             ("created_at", Text),
             ("blind_key", Blob),
+            ("blind_key_wrapped", OptBlob),
         ],
         sqlite_order: "name",
         pg_order: "name COLLATE \"C\"",
@@ -656,6 +659,13 @@ pub(crate) const CHAIN_TABLES: &[&str] = &[
 /// would also carry sessions from a file that may have been copied or kept elsewhere into the
 /// new store. The target must hold none, as every other table.
 pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_logins", "console_sessions"];
+
+/// The tables of customer-held encryption keys that both stores have (schema 21). The import
+/// copies none of them: a source file that holds a row of one, or an export cursor whose
+/// blind key is wrapped, is refused (`encryption`), and the target must hold none, as every
+/// other table.
+pub(crate) const ENCRYPTION_TABLES: &[&str] =
+    &["encryption_keys", "encryption_state", "encryption_forget"];
 
 /// Why an import did not happen.
 #[derive(Debug, thiserror::Error)]
@@ -1109,7 +1119,10 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_checkpoints) THEN 'tenant_checkpoints' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_export_cursors) THEN 'tenant_export_cursors' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_names) THEN 'tenant_names' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_keys) THEN 'encryption_keys' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_state) THEN 'encryption_state' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -1159,7 +1172,7 @@ impl Batch {
                 .map(|(_, ty)| match ty {
                     Ty::Text | Ty::OptText => Col::Text(Vec::new()),
                     Ty::Int | Ty::OptInt => Col::Int(Vec::new()),
-                    Ty::Blob => Col::Blob(Vec::new()),
+                    Ty::Blob | Ty::OptBlob => Col::Blob(Vec::new()),
                     Ty::Bool => Col::Bool(Vec::new()),
                 })
                 .collect(),
@@ -1216,6 +1229,7 @@ fn values_of(row: &tokio_postgres::Row, spec: &TableSpec) -> Result<Vec<Value>, 
                 Ty::Int => Value::Int(get(row, i)?),
                 Ty::OptInt => get::<Option<i64>>(row, i)?.map_or(Value::Null, Value::Int),
                 Ty::Blob => Value::Blob(get(row, i)?),
+                Ty::OptBlob => get::<Option<Vec<u8>>>(row, i)?.map_or(Value::Null, Value::Blob),
                 Ty::Bool => Value::Int(i64::from(get::<bool>(row, i)?)),
             })
         })
@@ -1749,6 +1763,7 @@ fn check_target(tx: &mut Tx<'_>, reader: u32) -> Result<(), ImportError> {
         .chain(POSTGRES_ONLY.iter().copied())
         .chain(NOT_COPIED_TABLES.iter().copied())
         .chain(CHAIN_TABLES.iter().copied())
+        .chain(ENCRYPTION_TABLES.iter().copied())
         .collect();
     let unknown: Vec<&str> = tables
         .iter()
@@ -1789,7 +1804,7 @@ fn check_target(tx: &mut Tx<'_>, reader: u32) -> Result<(), ImportError> {
         .as_deref()
         .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
         .is_some_and(|v| v["state"] == "pending");
-    let mut want_meta = vec!["entry_hash", "min_reader_version"];
+    let mut want_meta = vec!["entry_hash", "entry_hash_sealed", "min_reader_version"];
     if marker.is_some() {
         want_meta.push(IMPORT_MARKER_KEY);
         want_meta.sort_unstable();

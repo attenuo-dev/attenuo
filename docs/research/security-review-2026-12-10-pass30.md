@@ -193,6 +193,6 @@ Of the 9, 8 fail a named test and one is equivalent.
 
 ## Not changed
 
-- No schema change: the schema stays 20, and neither migration list changed.
+- No schema change: this change adds none and neither migration list changed. It was read at schema 20; schema 21 (customer-held keys), merged in from main afterwards, is refused by the import (`encryption`) and is not part of this review.
 - No new HTTP error code and no new route. The import's new refusal codes are the CLI's (`chain_unsigned`, `tenancy_records_unsigned`, and those the CLI reference lists); no HTTP route answers them.
 - Tenancy is still refused at start, the shipped `READER_VERSION` is still 1, and a shipped build refuses every store with tenancy on (`unknown_schema`). Nothing changes for a store without tenancy.

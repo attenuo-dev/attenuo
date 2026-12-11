@@ -1020,6 +1020,91 @@ fn a_source_with_a_tenant_chain_is_refused() {
     .expect("the default chain alone imports");
 }
 
+/// A source written with customer-held encryption keys (schema 21) is refused, as this
+/// version does not import them: a key row, a sealing time, a forget marker, a cursor whose
+/// blind key is wrapped. An `entry_hash_sealed` other than the one schema 21 writes, or none,
+/// is a schema this build does not know. Nothing is written; the file without them imports.
+#[test]
+fn a_source_with_encryption_rows_is_refused() {
+    let Some((config, issuer, dir)) = setup("a_source_with_encryption_rows_is_refused") else {
+        return;
+    };
+    let clean = populated(dir.path(), &issuer, 30, 0);
+    let target = Target::new(&config);
+    let try_copy = |name: &str, change: &str, code: &str| -> String {
+        let copy = dir.path().join(name);
+        std::fs::copy(&clean, &copy).unwrap();
+        tamper(&copy, change);
+        let why = refused(
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            code,
+        );
+        assert_eq!(target.marker(), "none");
+        why
+    };
+    for (table, row) in [
+        (
+            "encryption_keys",
+            "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+             kek_version, wrapped, commitment, state, created_at) VALUES ('default', 'd1', \
+             'dek', 'file', 'r', 1, x'00', printf('%064d', 0), 'active', \
+             '2026-01-01T00:00:00Z')",
+        ),
+        (
+            "encryption_state",
+            "INSERT INTO encryption_state (tenant, values_sealed_at) \
+             VALUES ('default', '2026-01-01T00:00:00Z')",
+        ),
+        (
+            "encryption_forget",
+            "INSERT INTO encryption_forget (tenant, generation) VALUES ('acme', 1)",
+        ),
+    ] {
+        let why = try_copy(&format!("{table}.db"), row, "encryption");
+        assert!(why.contains(table), "{why}");
+    }
+    let why = try_copy(
+        "wrapped-cursor.db",
+        "INSERT INTO audit_export_cursors (name, delivered_seq, created_at, \
+         blind_key_wrapped) VALUES ('c', 0, '2026-01-01T00:00:00Z', x'00')",
+        "encryption",
+    );
+    assert!(why.contains("blind key is wrapped"), "{why}");
+    let why = try_copy(
+        "sealed-meta.db",
+        "UPDATE audit_meta SET value = 'attenuo-audit-entry-v9' \
+         WHERE key = 'entry_hash_sealed'",
+        "unknown_schema",
+    );
+    assert!(why.contains("entry_hash_sealed"), "{why}");
+    let why = try_copy(
+        "no-sealed-meta.db",
+        "DELETE FROM audit_meta WHERE key = 'entry_hash_sealed'",
+        "unknown_schema",
+    );
+    assert!(why.contains("entry_hash_sealed"), "{why}");
+    // A cursor whose blind key is clear is copied as before.
+    let clear = dir.path().join("clear-cursor.db");
+    std::fs::copy(&clean, &clear).unwrap();
+    tamper(
+        &clear,
+        "INSERT INTO audit_export_cursors (name, delivered_seq, created_at, blind_key) \
+         VALUES ('c', 0, '2026-01-01T00:00:00Z', zeroblob(32))",
+    );
+    import_sqlite(
+        &clear,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("a file without customer-held keys imports");
+}
+
 /// The source's own refusals: a file a server holds, one with a table or an `audit_meta` key
 /// this build does not know, one at another schema version, one with a single-writer latch
 /// marker, one that is not a database.

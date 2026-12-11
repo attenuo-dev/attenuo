@@ -1149,8 +1149,13 @@ fn an_anchor_a_dropped_key_signs_later_moves_no_read() {
     // 9, a checkpoint at 8, and an anchor through 8 whose prune record is 9, signed with the
     // dropped key.
     let seven = a.range(7, 1).unwrap().remove(0);
-    let h8 = attenuo_audit::compute_entry_hash(8, &seven.entry_hash, &seven.record);
-    let h9 = attenuo_audit::compute_entry_hash(9, &h8, &seven.record);
+    let h8 = attenuo_audit::compute_entry_hash(
+        8,
+        &seven.entry_hash,
+        &crate::audit::copied_record(&seven.record, 8),
+    );
+    let h9 =
+        attenuo_audit::compute_entry_hash(9, &h8, &crate::audit::copied_record(&seven.record, 9));
     let anchor = Anchor::sign(
         &dropped.detached_signer(),
         8,
@@ -1222,8 +1227,13 @@ fn a_node_that_takes_over_does_not_trust_a_key_another_node_dropped() {
     // Planted after the drop, signed with the dropped key: checkpoints at 8 and 9, and an
     // anchor through 8 with its prune record at 9.
     let seven = leader.range(7, 1).unwrap().remove(0);
-    let h8 = attenuo_audit::compute_entry_hash(8, &seven.entry_hash, &seven.record);
-    let h9 = attenuo_audit::compute_entry_hash(9, &h8, &seven.record);
+    let h8 = attenuo_audit::compute_entry_hash(
+        8,
+        &seven.entry_hash,
+        &crate::audit::copied_record(&seven.record, 8),
+    );
+    let h9 =
+        attenuo_audit::compute_entry_hash(9, &h8, &crate::audit::copied_record(&seven.record, 9));
     let anchor = Anchor::sign(
         &dropped.detached_signer(),
         8,
