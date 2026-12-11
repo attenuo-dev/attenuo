@@ -29,7 +29,9 @@
 //! configured is moved and counted the same way before anything is sent.
 //!
 //! **Omitted arguments.** With `omit_arguments` the lines carry no plain hash, only
-//! HMAC-SHA256 of each under the sink's blind key, from its cursor row ([`wire`]).
+//! HMAC-SHA256 of each under the sink's blind key, from its cursor row: the line's own hashes
+//! and every hash or digest a record carries in its members (`stream.blinded`;
+//! [`wire::omit_arguments`]).
 //!
 //! **Secrets.** Read once here, at start, from a variable or a secret file
 //! (`upstream_credentials::read_secret`); kept in memory that is zeroed on drop, and

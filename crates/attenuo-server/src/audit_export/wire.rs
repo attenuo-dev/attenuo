@@ -12,9 +12,16 @@
 //! record with a guessed argument, hash it, compare). It has `blinded_entry_hash` and
 //! `blinded_prev_hash` instead, HMAC-SHA256 of each hash's hex text under the sink's blind key
 //! ([`Blind`]), and `stream.hashes` is [`BLINDED_HASHES`]. They still link line to line, and a
-//! seq sent again with other contents still shows as a different value.
+//! seq sent again with other contents still shows as a different value. The hashes a record
+//! carries in its own members (a single-writer acknowledgement's head hashes, the hashes of
+//! the records that turn tenancy on, a result's digest) are blinded the same way and listed in
+//! `stream.blinded` ([`omit_arguments`]).
 
 use attenuo_audit::AuditEntry;
+use attenuo_core::{
+    AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, RecordLabels, ResultInfo,
+    SingleWriterInfo, TenancyInfo,
+};
 use serde_json::{json, Map, Value};
 
 /// The `stream.format` of every line.
@@ -66,8 +73,58 @@ pub struct StreamInfo<'a> {
     pub blind: Option<&'a Blind>,
 }
 
-/// Remove from a record (as JSON) every member that holds or is computed from the call's
-/// arguments, and return the paths removed, for `stream.omitted`:
+/// What [`omit_arguments`] did to one record: the paths it removed (`stream.omitted`) and the
+/// paths whose value it replaced with HMAC-SHA256 under the blind key (`stream.blinded`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Omitted {
+    /// Removed, sorted.
+    pub removed: Vec<&'static str>,
+    /// Blinded, sorted.
+    pub blinded: Vec<&'static str>,
+}
+
+impl Omitted {
+    /// Blind the hash `value` at `path` under `blind`; with no key, remove it.
+    fn seal(&mut self, path: &'static str, value: &mut String, blind: Option<&Blind>) {
+        match blind {
+            Some(b) => {
+                *value = b.hash(value);
+                self.blinded.push(path);
+            }
+            None => self.removed.push(path),
+        }
+    }
+
+    /// [`seal`](Self::seal) for a member that may be absent.
+    fn seal_some(&mut self, path: &'static str, value: &mut Option<String>, blind: Option<&Blind>) {
+        if let Some(v) = value {
+            self.seal(path, v, blind);
+        }
+    }
+}
+
+/// Take out of `v` the member at the dotted `path`, when it is there.
+fn remove_path(v: &mut Value, path: &str) {
+    let mut at = v;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let Some(obj) = at.as_object_mut() else {
+            return;
+        };
+        if parts.peek().is_none() {
+            obj.remove(part);
+            return;
+        }
+        match obj.get_mut(part) {
+            Some(next) => at = next,
+            None => return,
+        }
+    }
+}
+
+/// The record as a sink with `omit_arguments` sends it, as JSON, and what was done to it.
+///
+/// Removed, whole, every member that holds or is computed from the call's arguments:
 ///
 /// - `arguments_digest` and `approval.call_hash`: digests of the arguments, which a guess at
 ///   them can be checked against;
@@ -77,40 +134,177 @@ pub struct StreamInfo<'a> {
 ///   counts), the same;
 /// - `labels.untrusted_args` whole: which arguments carried untrusted content, and where.
 ///
-/// What stays tells what happened without the values: the decision and its `reason` (a
-/// `budget_exhausted` deny still says a limit refused the call), the tool, the chain and
-/// the other labels.
-pub fn omit_arguments(record: &mut Value) -> Vec<&'static str> {
-    let mut removed = Vec::new();
-    let Some(obj) = record.as_object_mut() else {
-        return removed;
-    };
-    for key in ["arguments_digest", "budget", "usage"] {
-        if obj.remove(key).is_some() {
-            removed.push(key);
+/// Blinded (HMAC-SHA256 of the hex text under `blind`, as the line's own hashes; removed when
+/// there is no key): every other member that holds a hash of the chain or a digest a guess
+/// could be checked against. A plain entry hash in a record would let a reader test guesses
+/// at the omitted members of the record it names, as the line's own `entry_hash` would:
+///
+/// - `single_writer.expected_hash`, `found_hash` and `head_hash` (entry hashes), and
+///   `unreadable_marker_sha256`;
+/// - `tenancy.platform_genesis`, `default_head_hash`, `platform_first_hash` (chain hashes) and
+///   `marker`;
+/// - `result.digest`: the digest of a tool's answer, which echoes its arguments for some tools;
+/// - `id_jag_ceiling.claims_digest`: the digest of ID-JAG claim values.
+///
+/// A blinded entry hash equals the `blinded_entry_hash` of that entry's own line, so a
+/// receiver still links the records. What stays tells what happened without the values: the
+/// decision and its `reason` (a `budget_exhausted` deny still says a limit refused the call),
+/// the tool, the chain (`chain_digest`, of signed tokens, which no guess reaches) and the
+/// other labels.
+///
+/// Every member of the record, and of each part with a member under these rules, is named
+/// below with no `..`: a member added later does not compile until it is placed under one of
+/// the rules, so a new hash cannot leave in clear by default.
+pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value, Omitted) {
+    let mut r = record.clone();
+    let mut o = Omitted::default();
+    let DecisionRecord {
+        id: _,
+        at: _,
+        kind: _,
+        chain_id: _,
+        decision: _,
+        reason: _,
+        originating_subject: _,
+        agents: _,
+        chain_depth: _,
+        chain_digest: _,
+        leases: _,
+        server: _,
+        tool: _,
+        arguments_digest: _,
+        session_id: _,
+        policy_ids: _,
+        policy_source: _,
+        dpop_bound: _,
+        cert_bound: _,
+        decision_id: _,
+        result,
+        labels,
+        approval,
+        budget,
+        usage,
+        search: _,
+        id_jag_ceiling,
+        upstream_credential: _,
+        single_writer,
+        tenant: _,
+        tenancy,
+        access,
+    } = &mut r;
+    o.removed.push("arguments_digest");
+    if budget.take().is_some() {
+        o.removed.push("budget");
+    }
+    if usage.take().is_some() {
+        o.removed.push("usage");
+    }
+    if let Some(ApprovalInfo {
+        id: _,
+        by: _,
+        call_hash,
+        expires_at: _,
+        approver: _,
+        method: _,
+        outcome: _,
+        presented: _,
+        blocked_until: _,
+    }) = approval
+    {
+        if call_hash.take().is_some() {
+            o.removed.push("approval.call_hash");
         }
     }
-    if let Some(Value::Object(a)) = obj.get_mut("approval") {
-        if a.remove("call_hash").is_some() {
-            removed.push("approval.call_hash");
+    if let Some(RecordLabels {
+        tainted_by: _,
+        untrusted_args,
+    }) = labels
+    {
+        if !untrusted_args.is_empty() {
+            untrusted_args.clear();
+            o.removed.push("labels.untrusted_args");
         }
     }
-    if let Some(Value::Object(l)) = obj.get_mut("labels") {
-        if l.remove("untrusted_args").is_some() {
-            removed.push("labels.untrusted_args");
-        }
+    if let Some(ResultInfo {
+        digest,
+        size: _,
+        error: _,
+        label: _,
+        fingerprints: _,
+    }) = result
+    {
+        o.seal("result.digest", digest, blind);
     }
-    removed.sort_unstable();
-    removed
+    if let Some(CeilingInfo {
+        claims: _,
+        claims_digest,
+    }) = id_jag_ceiling
+    {
+        o.seal("id_jag_ceiling.claims_digest", claims_digest, blind);
+    }
+    if let Some(SingleWriterInfo {
+        expected_seq: _,
+        expected_hash,
+        found_seq: _,
+        found_hash,
+        latched_at: _,
+        unreadable_marker_sha256,
+        head_seq: _,
+        head_hash,
+        acknowledged_at: _,
+        chain: _,
+    }) = single_writer
+    {
+        o.seal_some("single_writer.expected_hash", expected_hash, blind);
+        o.seal_some("single_writer.found_hash", found_hash, blind);
+        o.seal_some(
+            "single_writer.unreadable_marker_sha256",
+            unreadable_marker_sha256,
+            blind,
+        );
+        o.seal("single_writer.head_hash", head_hash, blind);
+    }
+    if let Some(TenancyInfo {
+        step: _,
+        platform_genesis,
+        platform_kid: _,
+        default_head_seq: _,
+        default_head_hash,
+        platform_first_hash,
+        marker,
+    }) = tenancy
+    {
+        o.seal("tenancy.platform_genesis", platform_genesis, blind);
+        o.seal_some("tenancy.default_head_hash", default_head_hash, blind);
+        o.seal_some("tenancy.platform_first_hash", platform_first_hash, blind);
+        o.seal("tenancy.marker", marker, blind);
+    }
+    if let Some(AccessInfo {
+        tenant: _,
+        reason: _,
+        expires_at: _,
+        tenant_record_id: _,
+        platform_record_id: _,
+    }) = access
+    {}
+    let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+    for path in &o.removed {
+        remove_path(&mut v, path);
+    }
+    o.removed.sort_unstable();
+    o.blinded.sort_unstable();
+    (v, o)
 }
 
 /// The line object for `entry` (not yet serialized).
 pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
-    let mut record = serde_json::to_value(&entry.record).unwrap_or(Value::Null);
-    let omitted = if info.omit_arguments {
-        omit_arguments(&mut record)
+    let (record, omitted) = if info.omit_arguments {
+        omit_arguments(&entry.record, info.blind)
     } else {
-        Vec::new()
+        (
+            serde_json::to_value(&entry.record).unwrap_or(Value::Null),
+            Omitted::default(),
+        )
     };
     let mut stream = Map::new();
     stream.insert("format".into(), json!(STREAM_FORMAT));
@@ -119,8 +313,11 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     if info.dropped > 0 {
         stream.insert("dropped".into(), json!(info.dropped));
     }
-    if !omitted.is_empty() {
-        stream.insert("omitted".into(), json!(omitted));
+    if !omitted.removed.is_empty() {
+        stream.insert("omitted".into(), json!(omitted.removed));
+    }
+    if !omitted.blinded.is_empty() {
+        stream.insert("blinded".into(), json!(omitted.blinded));
     }
     let mut line = Map::new();
     line.insert("type".into(), json!("entry"));
@@ -340,9 +537,18 @@ mod tests {
         assert!(w["stream"].get("hashes").is_none());
         assert_eq!(w["entry_hash"], e.entry_hash);
         assert_eq!(w["record"]["budget"]["refused"]["requested"], 4321);
+        assert!(v["stream"].get("blinded").is_none(), "{line}");
         // A record with none of those members lists only what it had.
-        let mut bare = json!({"arguments_digest": "x"});
-        assert_eq!(omit_arguments(&mut bare), vec!["arguments_digest"]);
+        let mut bare = entry().record;
+        bare.approval = None;
+        let (_, o) = omit_arguments(&bare, Some(&blind));
+        assert_eq!(
+            o,
+            Omitted {
+                removed: vec!["arguments_digest"],
+                blinded: Vec::new()
+            }
+        );
     }
 
     /// The attack on an unsalted hash: a reader of an `omit_arguments` line guesses the
@@ -395,6 +601,168 @@ mod tests {
         let other = Blind::new([43; 32]);
         assert_ne!(line["blinded_entry_hash"], other.hash(&e.entry_hash));
         assert_eq!(format!("{blind:?}"), "Blind([redacted])");
+    }
+
+    /// Every 64-hex run in `text`.
+    fn hex64(text: &str) -> Vec<String> {
+        let b = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 64 {
+                out.push(text[start..i].to_owned());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// A record of `kind` with every optional member set, each digest member holding a hash of
+    /// the chain (`hashes`: the entry hashes before it, and digests of guessable values).
+    fn full_record(kind: attenuo_core::RecordKind, hashes: &[String]) -> DecisionRecord {
+        let call = ToolCall::new("bank", "send", json!({"amount": 5, "to": "bob"}));
+        serde_json::from_value(json!({
+            "id": "00000000-0000-4000-8000-000000000003",
+            "at": "2026-11-29T10:00:01Z",
+            "kind": kind.as_str(),
+            "chain_id": "l1",
+            "decision": "allow",
+            "reason": "admin_action",
+            "originating_subject": "alice",
+            "agents": ["agent:planner"],
+            "chain_depth": 1,
+            "chain_digest": "ab".repeat(32),
+            "leases": ["l1"],
+            "server": "bank",
+            "tool": "admin.audit.single_writer.acknowledge",
+            "arguments_digest": call.arguments_digest(),
+            "session_id": "s1",
+            "policy_ids": ["p1"],
+            "policy_source": "platform",
+            "dpop_bound": true,
+            "cert_bound": true,
+            "decision_id": "00000000-0000-4000-8000-000000000001",
+            "result": {"digest": hashes[2], "size": 3, "error": true, "label": "untrusted",
+                       "fingerprints": 1},
+            "labels": {"tainted_by": [1],
+                       "untrusted_args": [{"arg": "to", "seq": 1, "kind": "leaf"}]},
+            "approval": {"id": "00000000-0000-4000-8000-000000000002",
+                         "call_hash": call.call_hash()},
+            "budget": {"refused": {"hop": 0, "cap": 1, "kind": "sum", "arg": "amount",
+                                   "max": 10, "used": 9, "requested": 4}},
+            "usage": {"calls": 3, "amount": 9, "destination_seen": true},
+            "search": {"evaluated": 2, "permitted": 1},
+            "id_jag_ceiling": {"claims": ["scope"], "claims_digest": hashes[3]},
+            "upstream_credential": "bearer",
+            "single_writer": {"expected_seq": 1, "expected_hash": hashes[0],
+                              "found_seq": 2, "found_hash": hashes[1],
+                              "latched_at": "2026-11-29T10:00:00Z",
+                              "unreadable_marker_sha256": hashes[4],
+                              "head_seq": 2, "head_hash": hashes[1],
+                              "acknowledged_at": "2026-11-29T10:00:01Z", "chain": "acme"},
+            "tenant": "acme",
+            "tenancy": {"step": "default_mark", "platform_genesis": hashes[5],
+                        "platform_kid": "kid-1", "default_head_seq": 2,
+                        "default_head_hash": hashes[1], "platform_first_hash": hashes[0],
+                        "marker": hashes[4]},
+            "access": {"tenant": "acme", "reason": "ticket 7",
+                       "expires_at": "2026-11-29T11:00:00Z",
+                       "tenant_record_id": "00000000-0000-4000-8000-000000000004",
+                       "platform_record_id": "00000000-0000-4000-8000-000000000005"},
+        }))
+        .unwrap()
+    }
+
+    /// With `omit_arguments` no plain hash of the chain, and no plain digest a guess could be
+    /// checked against, leaves in any record kind: not the line's own hashes, and not the ones
+    /// a record carries in its members (a single-writer acknowledgement's expected, found and
+    /// head hashes, the hashes of the records that turn tenancy on, a result's digest, an
+    /// ID-JAG ceiling's digest). Every 64-hex value left in the line is the HMAC of a hash
+    /// under the sink's blind key, or the delegation chain's digest (of signed tokens, which no
+    /// guess reaches). A blinded head hash is the blinded entry hash of the head's own line,
+    /// so a receiver still links an acknowledgement to the records it names.
+    #[test]
+    fn an_omitted_line_carries_no_plain_chain_hash_in_any_record_kind() {
+        let blind = Blind::new([9; 32]);
+        let first = entry();
+        let second = AuditEntry::next(Some(&first), entry().record);
+        let hashes = vec![
+            first.entry_hash.clone(),
+            second.entry_hash.clone(),
+            attenuo_core::digest::sha256_json(&json!({"echo": 5})),
+            attenuo_core::digest::sha256_json(&json!({"scope": "read"})),
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"marker")),
+            "cd".repeat(32),
+        ];
+        let info = StreamInfo {
+            sink: "siem",
+            prev_seq: 2,
+            dropped: 0,
+            omit_arguments: true,
+            blind: Some(&blind),
+        };
+        let head_line: Value = serde_json::from_str(&webhook_line(&second, &info)).unwrap();
+        for kind in attenuo_core::RecordKind::ALL {
+            let e = AuditEntry::next(Some(&second), full_record(kind, &hashes));
+            let line = webhook_line(&e, &info);
+            let mut plain = hashes.clone();
+            plain.extend([e.entry_hash.clone(), e.prev_hash.clone()]);
+            plain.push(e.record.arguments_digest.clone());
+            for h in &plain {
+                assert!(!line.contains(h.as_str()), "{kind}: plain {h} in {line}");
+            }
+            let blinded: Vec<String> = plain.iter().map(|h| blind.hash(h)).collect();
+            for found in hex64(&line) {
+                assert!(
+                    blinded.contains(&found) || found == e.record.chain_digest,
+                    "{kind}: {found} is neither blinded nor allowed in {line}"
+                );
+            }
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                v["record"]["single_writer"]["head_hash"], head_line["blinded_entry_hash"],
+                "{kind}: {line}"
+            );
+            assert_eq!(v["record"]["single_writer"]["head_seq"], 2);
+            assert_eq!(v["record"]["tenancy"]["platform_kid"], "kid-1");
+            let blinded = [
+                "id_jag_ceiling.claims_digest",
+                "result.digest",
+                "single_writer.expected_hash",
+                "single_writer.found_hash",
+                "single_writer.head_hash",
+                "single_writer.unreadable_marker_sha256",
+                "tenancy.default_head_hash",
+                "tenancy.marker",
+                "tenancy.platform_first_hash",
+                "tenancy.platform_genesis",
+            ];
+            assert_eq!(v["stream"]["blinded"], json!(blinded), "{kind}");
+            // With no key, each of them is removed instead, and listed as removed.
+            let keyless = webhook_line(
+                &e,
+                &StreamInfo {
+                    blind: None,
+                    ..info
+                },
+            );
+            for h in &plain {
+                assert!(
+                    !keyless.contains(h.as_str()),
+                    "{kind}: plain {h} in {keyless}"
+                );
+            }
+            let w: Value = serde_json::from_str(&keyless).unwrap();
+            assert!(w["stream"].get("blinded").is_none(), "{keyless}");
+            let removed = w["stream"]["omitted"].as_array().unwrap();
+            for path in blinded {
+                assert!(removed.contains(&json!(path)), "{kind}: {path}: {keyless}");
+            }
+        }
     }
 
     #[test]

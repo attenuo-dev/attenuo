@@ -149,7 +149,14 @@ With blinded lines the receiver can still:
 
 It cannot recompute a record's hash, so it cannot check the lines against the signed checkpoints or with `attenuo audit verify`. Someone with the database file can, because the key is in it.
 
-`omit_arguments` does not touch `result.digest` and `result.size` of `tool_result` records. They come from the tool's answer, and a tool that echoes its input makes them depend on the arguments. If that matters, leave `tool_result` out with `kinds`.
+Some records carry hashes of the chain, or digests, in their own members. With `omit_arguments` each of them is blinded the same way, HMAC-SHA256 of its hex text under the sink's key, and `stream.blinded` lists the paths that line blinded:
+
+- `single_writer.expected_hash`, `single_writer.found_hash`, `single_writer.head_hash` and `single_writer.unreadable_marker_sha256` (the record of an acknowledged single-writer latch);
+- `tenancy.platform_genesis`, `tenancy.default_head_hash`, `tenancy.platform_first_hash` and `tenancy.marker` (the records that turn tenancy on);
+- `result.digest` of `tool_result` records (a tool that echoes its input makes it depend on the arguments);
+- `id_jag_ceiling.claims_digest` of root token records.
+
+A blinded entry hash equals the `blinded_entry_hash` of that record's own line, so you can still find the record an acknowledgement names. `result.size` stays as it is. It can still tell something about an answer that echoes its input: if that matters, leave `tool_result` out with `kinds`. `chain_digest` stays as it is: it is a digest of the signed delegation chain, which no guess can rebuild.
 
 ## Limits
 
