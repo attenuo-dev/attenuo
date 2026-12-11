@@ -428,6 +428,43 @@ fn a_first_record_the_runtime_role_plants_is_checked() {
     assert_eq!(code, attenuo_audit::enable::TENANCY_RECORDS_MISMATCH);
 }
 
+/// The audit layer itself takes an ordinary record on the empty platform chain of a pending
+/// store, from the runtime role as from any writer; only the next read of the store's state
+/// refuses it, since the chain's first record is not the one the marker names. No node starts
+/// or takes over on the store after that. So keeping such a record out is the server's job:
+/// it appends nothing to the platform chain before the step that finishes turning tenancy on.
+#[test]
+fn an_ordinary_record_on_a_pending_platform_chain_is_taken_and_then_refused() {
+    let name = "an_ordinary_record_on_a_pending_platform_chain_is_taken_and_then_refused";
+    let Some(base) = base(name) else {
+        return;
+    };
+    if !roles_ready(name, &base) {
+        return;
+    }
+    let db = Stopped::new(&base, 3);
+    let EnableReport::Marked(_) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    let fence = attenuo_audit::postgres::lead_for_tests(&db.config).unwrap();
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let log = PostgresAudit::open(&runtime, &fence).unwrap();
+    assert_eq!(log.tenancy_state().unwrap().as_str(), "pending");
+    attenuo_audit::AuditChainsIn::chain_append(
+        &log,
+        &attenuo_core::TenantId::platform(),
+        record(1),
+        attenuo_audit::ChainOptions::default(),
+    )
+    .expect("the audit layer takes the record");
+    let Err(attenuo_audit::AuditError::Tenancy { code, .. }) = log.tenancy_state() else {
+        panic!("an ordinary first record of the platform chain was taken as the step's");
+    };
+    assert_eq!(code, attenuo_audit::enable::TENANCY_RECORDS_MISMATCH);
+}
+
 /// A first record the runtime role writes in the server's form, with an anchor of the default
 /// chain it plants past the head that record names, leaves the store pending: the rows after
 /// that head are kept, so the anchor row is no prune and does not stand for the default

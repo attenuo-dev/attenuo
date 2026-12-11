@@ -2548,6 +2548,98 @@ fn only_the_choice_point_names_the_platform_chains_handle() {
     assert_eq!(by_hand, ["state.rs"]);
 }
 
+/// Only the takeover attempt whose records are held gets the platform chain's handle on a
+/// pending store, and a record is given back to be written in a takeover's scope only to the
+/// attempt that runs now: a step of an attempt that ended (cut off at its time limit, still on
+/// the blocking pool) gets neither, whether a newer attempt holds or no attempt does.
+#[tokio::test]
+async fn a_step_of_an_ended_takeover_attempt_gets_no_handle_and_writes_nothing() {
+    use crate::cluster::Scope;
+    let f = Fixture::new();
+    let (_app, state) = enabled_server(&f, &f.config, None);
+    state.platform_chain().unmark_for_tests();
+    assert!(state.platform_records().is_none());
+    let (term, epoch) = (state.leadership.state().term, 1);
+    let in_attempt = |attempt: u64| {
+        Some(Scope::Takeover {
+            term,
+            epoch,
+            attempt,
+        })
+    };
+    let record = || {
+        crate::routes::admin_record(
+            &crate::operators::AdminIdentity::legacy(),
+            "admin.operators.reload",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            json!({}),
+            state.now(),
+        )
+    };
+    let hold = |attempt: u64| {
+        Scope::run(in_attempt(attempt), || {
+            crate::cluster_status::hold(
+                &state,
+                record(),
+                crate::cluster_status::Held::Strict {
+                    arguments: json!({}),
+                },
+            )
+            .is_some()
+        })
+    };
+    let handle = |attempt: u64| {
+        Scope::run(in_attempt(attempt), || {
+            state.platform_record_chain().is_some()
+        })
+    };
+    // Attempt 2 runs and holds its records.
+    state
+        .leadership
+        .set_taking_over_for_tests(Some((term, epoch, 2)));
+    *state.leadership.held_records.lock().unwrap() = Some((2, Vec::new()));
+    assert!(handle(2), "the attempt that holds");
+    assert!(!handle(1), "an ended attempt while another holds");
+    assert!(!hold(1));
+    assert!(!hold(2), "held, not given back");
+    assert_eq!(
+        state
+            .leadership
+            .held_records
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, l)| l.len()),
+        Some(1),
+        "only the holding attempt's record is kept"
+    );
+    // Attempt 2 handed its records over (its promotion): its own record is written, one of
+    // attempt 1 is not, and neither gets the platform chain's handle any more.
+    *state.leadership.held_records.lock().unwrap() = None;
+    assert!(
+        hold(2),
+        "the running attempt writes its promotion's records"
+    );
+    assert!(!hold(1), "an ended attempt's step after the handover");
+    assert!(!handle(1));
+    assert!(!handle(2));
+    // No attempt runs: nothing of any attempt is written.
+    state.leadership.set_taking_over_for_tests(None);
+    assert!(!hold(2));
+    assert!(!hold(1));
+    // Outside a takeover the record is written as always.
+    assert!(crate::cluster_status::hold(
+        &state,
+        record(),
+        crate::cluster_status::Held::Strict {
+            arguments: json!({}),
+        },
+    )
+    .is_some());
+}
+
 /// A node that runs the store's tenancy rules writes no platform record before its platform
 /// chain is ready (a pending store, before the step that finishes it): the record is refused
 /// and the default chain gets nothing, nor does an access grant anything.

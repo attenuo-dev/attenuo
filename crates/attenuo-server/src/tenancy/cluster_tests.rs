@@ -3608,12 +3608,12 @@ fn kept_on(node: &Node) -> std::collections::BTreeMap<String, String> {
 /// on the new leader gives it only keys of that digest: a tenants reload makes no key for it
 /// when its key file is missing, and leaves it with no keys when its files give other keys
 /// (`tenant_keys_not_in_force`), as does a keys reload of the tenant; the digests in force do
-/// not change. Its own key put back, a tenants reload puts it in force and the kept digest
-/// goes. Disabled, the tenant keeps no digest, and enabled again it loads its files' keys,
-/// as any tenant enabled again. A report reads the kept digests and changes none.
+/// not change. Disabled or removed, the tenant keeps its kept digest, so enabled or added
+/// again it is held to it the same way. Its own key put back, a tenants reload puts it in force and the kept digest
+/// goes. A report reads the kept digests and changes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force() {
-    for disable in [false, true] {
+    for how in ["enabled", "disabled", "removed"] {
         let Some(db) = Db::new("a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force").await
         else {
             return;
@@ -3646,7 +3646,7 @@ async fn a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force() {
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         reload_tenants_on(&b).await.unwrap();
-        assert!(!signing.exists(), "disable {disable}: a key was made");
+        assert!(!signing.exists(), "{how}: a key was made");
         assert!(b
             .state()
             .tenants()
@@ -3697,29 +3697,148 @@ async fn a_tenant_kept_at_a_takeover_gets_only_the_keys_in_force() {
             .remove("tenant-keys:acme");
         assert_eq!(keys_digest_on(&b, "acme"), acme);
 
-        if disable {
-            // Disabled: no digest kept. Enabled again: its files' keys, recorded.
-            db.write_tenant("beta", "enabled = false\n");
+        if how != "enabled" {
+            // Disabled or removed: the digest stays kept. Enabled or added again, a first
+            // load: another key is refused as before, and a missing key file makes none.
+            let away = |db: &Db| {
+                if how == "disabled" {
+                    db.write_tenant("beta", "enabled = false\n");
+                } else {
+                    std::fs::remove_dir_all(db.tenants().join("beta")).unwrap();
+                }
+            };
+            away(&db);
             reload_tenants_on(&b).await.unwrap();
-            assert!(kept_on(&b).is_empty());
-            assert_eq!(in_force_on(&db).await["tenant-keys:beta"], json!("nokey"));
+            assert_eq!(
+                kept_on(&b).get("tenant-keys:beta").map(|d| json!(d)),
+                Some(kept.clone()),
+                "{how}"
+            );
+            let away_digest = if how == "disabled" {
+                json!("nokey")
+            } else {
+                Value::Null
+            };
+            assert_eq!(in_force_on(&db).await["tenant-keys:beta"], away_digest);
             db.write_tenant("beta", "");
             reload_tenants_on(&b).await.unwrap();
-            assert_eq!(signing_kid(&b, "beta"), other.key_id());
+            let entry = b.state().tenants().tenant_keys("beta").unwrap();
             assert_eq!(
-                in_force_on(&db).await["tenant-keys:beta"],
-                json!(digest_of(&other))
+                entry.keys().unwrap_err().code(),
+                "tenant_keys_not_in_force",
+                "{how}"
             );
-        } else {
-            // Its own key back: in force, and the kept digest goes.
-            std::fs::write(&signing, &own).unwrap();
+            assert_eq!(chain_signer(&b, "beta"), None);
+            assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
+            away(&db);
             reload_tenants_on(&b).await.unwrap();
-            assert_eq!(json!(keys_digest_on(&b, "beta")), kept);
-            assert!(chain_signer(&b, "beta").is_some());
-            assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+            std::fs::remove_file(&signing).unwrap();
+            db.write_tenant("beta", "");
+            reload_tenants_on(&b).await.unwrap();
+            assert!(
+                !signing.exists(),
+                "{how}: a key was made for a tenant back again"
+            );
+            assert_eq!(chain_signer(&b, "beta"), None);
             assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
         }
+        // Its own key back: in force, and the kept digest goes.
+        std::fs::write(&signing, &own).unwrap();
+        reload_tenants_on(&b).await.unwrap();
+        assert_eq!(json!(keys_digest_on(&b, "beta")), kept);
+        assert!(chain_signer(&b, "beta").is_some());
+        assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+        assert_eq!(in_force_on(&db).await["tenant-keys:beta"], kept);
     }
+}
+
+/// A retire drops the digest kept for the tenant, as it drops the tenant from the digests in
+/// force: the name stands for no keys any more. A tenant served again under the name (the
+/// schema owner's step on Postgres, with an operator's confirmation and keys that verify the
+/// old chain) is not held to the retired tenant's kept digest; until that step the name stays
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_drops_the_kept_keys_digest_of_the_name() {
+    for enabled in [false, true] {
+        retire_a_kept_tenant(enabled).await;
+    }
+}
+
+/// [`a_retire_drops_the_kept_keys_digest_of_the_name`] on a store not enabled for tenancy (the
+/// retire's records go to the default chain), or on one enabled at the first takeover (the
+/// retire's records and row in one unit on the platform chain).
+async fn retire_a_kept_tenant(enabled: bool) {
+    let Some(db) = Db::new("a_retire_drops_the_kept_keys_digest_of_the_name").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = if enabled {
+        db.start_with("a", &url, false).await.expect("a starts")
+    } else {
+        db.node_with_key_files("a").await
+    };
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = if enabled {
+        db.start_with("b", &url, false).await.expect("b starts")
+    } else {
+        db.node_with_key_files("b").await
+    };
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let dir = db.keys().join("beta");
+    let signing = dir.join(super::keys::SIGNING_FILE);
+    let kept = in_force_on(&db).await["tenant-keys:beta"].clone();
+    db.spoil_key("beta");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    assert_eq!(
+        tenancy_of(&b),
+        if enabled { "enabled" } else { "not_enabled" }
+    );
+    assert_eq!(
+        kept_on(&b).get("tenant-keys:beta").map(|d| json!(d)),
+        Some(kept.clone())
+    );
+
+    // Disabled: the digest stays kept, and keys of another digest are refused for the name.
+    db.write_tenant("beta", "enabled = false\n");
+    reload_tenants_on(&b).await.unwrap();
+    assert!(kept_on(&b).contains_key("tenant-keys:beta"));
+    let other = b
+        .state()
+        .tenants()
+        .tenant_keys("acme")
+        .unwrap()
+        .keys()
+        .unwrap();
+    let refusal = crate::cluster_status::kept_refusal(b.state(), "beta", &other);
+    assert_eq!(refusal.map(|e| e.code()), Some("tenant_keys_not_in_force"));
+    // Retired: the kept digest goes, with the tenant's digests in force.
+    retire_on(&b, "beta").await.unwrap();
+    assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
+    let in_force = in_force_on(&db).await;
+    assert_eq!(in_force["tenant-keys:beta"], Value::Null, "{in_force}");
+    assert_eq!(in_force["tenant:beta"], Value::Null, "{in_force}");
+    // What a tenant served again under the name meets at its load: no kept digest (a key may
+    // be made, other keys are not refused as not in force). Serving it again is the schema
+    // owner's step, with the records of the reuse; without it the name stays refused.
+    assert!(!crate::cluster_status::kept_tenants(b.state()).contains("beta"));
+    assert!(crate::cluster_status::kept_refusal(b.state(), "beta", &other).is_none());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(&signing, new_key().private_key_pem()).unwrap();
+    db.write_tenant("beta", "");
+    reload_tenants_on(&b).await.unwrap();
+    let why = last_error_on(&b, "beta").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert_eq!(chain_signer(&b, "beta"), None);
+    assert!(kept_on(&b).is_empty());
+    assert_eq!(in_force_on(&db).await["tenant-keys:beta"], Value::Null);
 }
 
 /// A takeover compares every digest, the platform chain's key read among them, before it puts
