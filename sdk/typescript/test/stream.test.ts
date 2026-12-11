@@ -13,7 +13,7 @@ import {
   TransportTimeoutError,
   UnauthorizedError,
 } from "../src/index.js";
-import { isEventStream, parseRpcBody, rpcBodyText } from "../src/wire.js";
+import { isEventStream, parseRpcAnswer, parseRpcBody, rpcBodyText } from "../src/wire.js";
 import { jsonResponse, mockFetch } from "./helpers.js";
 
 const URL_ = "http://ob.test";
@@ -372,6 +372,43 @@ describe("callToolStream", () => {
       expect(err instanceof UnauthorizedError, `${boms}`).toBe(cut);
       expect(err).toBeInstanceOf(AttenuoError);
     }
+  });
+
+  it("reads a body as an answer only under application/json or text/event-stream", async () => {
+    const answer = JSON.stringify(result("planted"));
+    const types = ["text/plain", "application/octet-stream", "application/jsonx", "text/json"];
+    for (const t of [...types, undefined]) {
+      expect(parseRpcAnswer(answer, t, 1), `${t}`).toBeUndefined();
+    }
+    for (const t of ["application/json", " Application/JSON ; charset=utf-8"]) {
+      expect(parseRpcAnswer(answer, t, 1)).toEqual(result("planted"));
+    }
+    // Through `callTool`, `202` and `200`: a planted answer under another type is no answer.
+    for (const status of [200, 202]) {
+      for (const t of [...types, undefined]) {
+        const headers: Record<string, string> = t === undefined ? {} : { "content-type": t };
+        const { fetch } = mockFetch(() => new Response(answer, { status, headers }));
+        const err = await new AttenuoClient(URL_, { fetch })
+          .callTool("TOK", "github", "read_file")
+          .catch((e: unknown) => e);
+        expect(err, `${status} ${t}`).toBeInstanceOf(AttenuoError);
+        expect(String(err)).toMatch(/no JSON-RPC response/);
+      }
+    }
+  });
+
+  it("refuses a JSON body that opens with a byte order mark, as the proxy does", async () => {
+    const answer = JSON.stringify(result("x"));
+    expect(parseRpcBody("\ufeff" + answer, false, 1)).toBeUndefined();
+    expect(parseRpcBody(answer, false, 1)).toEqual(result("x"));
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode(answer)]);
+    const { fetch } = mockFetch(
+      () => new Response(bytes, { headers: { "content-type": "application/json" } }),
+    );
+    const err = await new AttenuoClient(URL_, { fetch })
+      .callTool("TOK", "github", "read_file")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttenuoError);
   });
 
   it("reads SSE by its exact media type, in any case and with parameters", () => {

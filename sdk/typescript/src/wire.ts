@@ -52,6 +52,17 @@ export function isEventStream(contentType: string | null | undefined): boolean {
   return mediaType.trim().toLowerCase() === "text/event-stream";
 }
 
+/**
+ * Is a `Content-Type` that of a JSON body? Only when its media type (before any `;`, trimmed, in
+ * any case) is exactly `application/json`, as the proxy reads it: the proxy screens no other
+ * body, so a message in a body of any other type was never labelled or filtered and is not an
+ * answer.
+ */
+export function isJson(contentType: string | null | undefined): boolean {
+  const mediaType = (contentType ?? "").split(";")[0] ?? "";
+  return mediaType.trim().toLowerCase() === "application/json";
+}
+
 type Json = Record<string, unknown>;
 
 export function normalizeBase(url: string): string {
@@ -849,9 +860,8 @@ export async function sessionClosed(res: Response): Promise<boolean> {
     await res.body?.cancel();
     return false;
   }
-  const sse = isEventStream(res.headers.get("content-type"));
   const text = await rpcBodyText(res);
-  rpcMessageResult(res, parseRpcBody(text, sse), text);
+  rpcMessageResult(res, parseRpcAnswer(text, res.headers.get("content-type")), text);
   throw errorFromResponse(res.status, text, res.headers);
 }
 
@@ -883,15 +893,27 @@ export async function rpcBodyText(res: Response): Promise<string> {
 }
 
 /**
+ * `parseRpcBody` for a body of this `Content-Type`: read only when its media type is exactly
+ * `application/json` or `text/event-stream`, the two the proxy screens; any other body holds no
+ * answer, whatever it looks like.
+ */
+export function parseRpcAnswer(
+  text: string,
+  contentType: string | null | undefined,
+  requestId?: number,
+): Json | undefined {
+  if (isEventStream(contentType)) return parseRpcBody(text, true, requestId);
+  if (isJson(contentType)) return parseRpcBody(text, false, requestId);
+  return undefined;
+}
+
+/**
  * The JSON-RPC response in a plain JSON or `text/event-stream` body: with `requestId`, only a
  * response to that request (an error may also carry a null id). An upstream can answer under
  * another id; the proxy records no tool result for such a message, so taking it as the call's
  * answer would hand over text that was never labelled.
  */
 export function parseRpcBody(text: string, sse: boolean, requestId?: number): Json | undefined {
-  // One byte order mark may open the body, and only one is dropped, as the proxy drops it.
-  // `text` must keep every mark (`rpcBodyText`): `Response.text()` in Node drops two.
-  if (text.startsWith("\ufeff")) text = text.slice(1);
   const answers = (v: Json): boolean => answersRequest(v, requestId);
   const asMessage = (s: string): Json | undefined => {
     try {
@@ -903,6 +925,10 @@ export function parseRpcBody(text: string, sse: boolean, requestId?: number): Js
     }
   };
   if (!sse) return asMessage(text);
+  // One byte order mark may open an SSE body, and only one is dropped, as the proxy drops it;
+  // a JSON body that opens with one is refused, as the proxy refuses it. `text` must keep every
+  // mark (`rpcBodyText`): `Response.text()` in Node drops two.
+  if (text.startsWith("\ufeff")) text = text.slice(1);
   // An SSE event's data may span several `data:` lines; events are separated by blank lines.
   // A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of the
   // events it screened into one.
@@ -950,9 +976,12 @@ export async function rpcResult(
   res: Response,
   requestId?: number,
 ): Promise<{ result: Json; decisionId?: string }> {
-  const sse = isEventStream(res.headers.get("content-type"));
   const text = await rpcBodyText(res);
-  return rpcMessageResult(res, parseRpcBody(text, sse, requestId), text);
+  return rpcMessageResult(
+    res,
+    parseRpcAnswer(text, res.headers.get("content-type"), requestId),
+    text,
+  );
 }
 
 /**

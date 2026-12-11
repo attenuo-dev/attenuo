@@ -11,7 +11,9 @@
 //! matches the id of an allowed call of the same HTTP request, in a JSON body (single or
 //! batch) or in the events of an SSE body, event by event. Every matching response is
 //! recorded, so an upstream that answers one id twice gets two records, not one unlabelled
-//! answer.
+//! answer. A body whose media type is neither `application/json` nor `text/event-stream` is
+//! not searched, so while a call or a list of the request is pending it is not relayed at all,
+//! whatever the status (a `202` too): an empty one keeps its status, any other fails closed.
 //!
 //! An upstream may also answer on the `GET` listen stream: after answering the `POST` with
 //! `202`, or when the client resumes a `POST` stream that broke off (`Last-Event-ID`). So the

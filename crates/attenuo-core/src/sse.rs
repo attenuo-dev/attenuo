@@ -18,8 +18,14 @@
 ///
 /// # Errors
 ///
-/// No event ends in `buf`: the `Err` holds the start of the line that is not complete yet.
+/// No event ends in `buf`: the `Err` holds where to scan from once more bytes came. That is
+/// the last byte read of the line that is not complete yet, when it has one that is not a line
+/// end (so a scan that goes on from there knows the line is not empty and reads each byte at
+/// most twice however small the pieces it comes in), and the start of that line otherwise.
 pub fn event_end(buf: &[u8], from: usize) -> Result<usize, usize> {
+    // Where to go on from in a line that starts at `start` and whose bytes up to `end`
+    // (excluded) are not line ends.
+    let resume = |start: usize, end: usize| if end > start { end - 1 } else { start };
     let mut i = from;
     let mut line_start = from;
     while let Some(&b) = buf.get(i) {
@@ -28,7 +34,7 @@ pub fn event_end(buf: &[u8], from: usize) -> Result<usize, usize> {
             b'\r' => match buf.get(i + 1) {
                 Some(b'\n') => 2,
                 Some(_) => 1,
-                None => return Err(line_start),
+                None => return Err(resume(line_start, i)),
             },
             _ => {
                 i += 1;
@@ -42,7 +48,7 @@ pub fn event_end(buf: &[u8], from: usize) -> Result<usize, usize> {
         }
         line_start = i;
     }
-    Err(line_start)
+    Err(resume(line_start, buf.len()))
 }
 
 /// The lines of `text`, each without its end (`\r\n`, `\r` or `\n`). A last line with no end
@@ -206,11 +212,41 @@ mod tests {
     fn a_last_cr_waits_for_the_next_byte() {
         assert_eq!(event_end(b"data: 1\n\r", 0), Err(8));
         assert_eq!(event_end(b"data: 1\n\r\n", 0), Ok(10));
-        assert_eq!(event_end(b"data: 1\r", 0), Err(0));
+        assert_eq!(event_end(b"data: 1\r", 0), Err(6));
         assert_eq!(event_end(b"data: 1\r\r", 0), Err(8));
         assert_eq!(event_end(b"data: 1\r\rx", 0), Ok(9));
-        assert_eq!(event_end(b"data: 1", 0), Err(0));
+        assert_eq!(event_end(b"data: 1", 0), Err(6));
         assert_eq!(event_end(b"", 0), Err(0));
+        // Going on from there, the line is still known not to be empty.
+        assert_eq!(event_end(b"data: 1\r\n\n", 6), Ok(10));
+        assert_eq!(event_end(b"data: 1\n\n", 6), Ok(9));
+    }
+
+    /// A long line that comes in small pieces is read in linear time: each scan goes on from
+    /// where the last stopped, so every byte is read at most twice.
+    #[test]
+    fn a_long_line_in_small_pieces_is_read_once() {
+        let mut whole = b"data: ".to_vec();
+        whole.extend(std::iter::repeat_n(b'x', 10_000));
+        whole.extend_from_slice(b"\r\n\r\n");
+        let mut from = 0;
+        let mut read = 0;
+        for n in 1..=whole.len() {
+            let buf = &whole[..n];
+            read += buf.len() - from;
+            match event_end(buf, from) {
+                Ok(end) => {
+                    assert_eq!(end, whole.len());
+                    break;
+                }
+                Err(at) => from = at,
+            }
+        }
+        assert!(
+            read <= 2 * whole.len(),
+            "{read} bytes read for {}",
+            whole.len()
+        );
     }
 
     #[test]

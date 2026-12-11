@@ -269,7 +269,7 @@ export async function* callStream(
       finished = true;
       // Every byte order mark kept: `parseRpcBody` drops the one that may open the body.
       const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(concat(parts, total));
-      const msg = w.parseRpcBody(text, sse, requestId);
+      const msg = w.parseRpcAnswer(text, res.headers.get("content-type"), requestId);
       const { result, decisionId } = w.rpcMessageResult(res, msg, text);
       yield streamEvent(msg ?? {}, undefined, decisionId, w.toolResult(result, decisionId));
       return;

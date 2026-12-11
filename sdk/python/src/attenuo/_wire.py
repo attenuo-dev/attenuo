@@ -57,6 +57,15 @@ def is_event_stream(content_type: str | None) -> bool:
     return media_type.isascii() and media_type.lower() == "text/event-stream"
 
 
+def is_json(content_type: str | None) -> bool:
+    """Is a ``Content-Type`` that of a JSON body? Only when its media type (before any ``;``,
+    stripped, in any case) is exactly ``application/json``, as the proxy reads it: the proxy
+    screens no other body, so a message in a body of any other type was never labelled or
+    filtered and is not an answer."""
+    media_type = (content_type or "").split(";", 1)[0].strip()
+    return media_type.isascii() and media_type.lower() == "application/json"
+
+
 def normalize_base(url: str) -> str:
     base = url.rstrip("/")
     if not base.startswith(("http://", "https://")):
@@ -741,6 +750,19 @@ def answers(msg: dict[str, Any], request_id: int | None, null_error: bool = True
 _SSE_LINE_END = re.compile(r"\r\n|\r")
 
 
+def parse_rpc_answer(
+    text: str, content_type: str | None, request_id: int | None = None
+) -> dict[str, Any] | None:
+    """:func:`parse_rpc_body` for a body of this ``Content-Type``: read only when its media type
+    is exactly ``application/json`` or ``text/event-stream``, the two the proxy screens; any
+    other body holds no answer, whatever it looks like."""
+    if is_event_stream(content_type):
+        return parse_rpc_body(text, True, request_id)
+    if is_json(content_type):
+        return parse_rpc_body(text, False, request_id)
+    return None
+
+
 def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[str, Any] | None:
     """The JSON-RPC response in a plain JSON or ``text/event-stream`` body: with
     ``request_id``, only a response to that request."""
@@ -900,8 +922,7 @@ def rpc_result(
     """
     decision_id = resp.headers.get(DECISION_ID_HEADER)
     if msg is _UNPARSED:
-        sse = is_event_stream(resp.headers.get("content-type"))
-        msg = parse_rpc_body(resp.text, sse, request_id)
+        msg = parse_rpc_answer(resp.text, resp.headers.get("content-type"), request_id)
     if msg is None:
         if resp.is_success:
             raise AttenuoError(f"no JSON-RPC response in body: {resp.text[:200]}")

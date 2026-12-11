@@ -45,6 +45,9 @@ struct Cutter {
     scan: usize,
     limit: usize,
     start: bool,
+    /// Bytes the scans read, counted for the tests that hold them to linear time.
+    #[cfg(test)]
+    read: usize,
 }
 
 impl Cutter {
@@ -54,6 +57,8 @@ impl Cutter {
             scan: 0,
             limit,
             start: true,
+            #[cfg(test)]
+            read: 0,
         }
     }
 
@@ -72,7 +77,13 @@ impl Cutter {
         }
         let mut end = 0;
         loop {
-            match attenuo_core::sse::event_end(&self.buf, self.scan) {
+            let from = self.scan;
+            let found = attenuo_core::sse::event_end(&self.buf, from);
+            #[cfg(test)]
+            {
+                self.read += found.unwrap_or(self.buf.len()) - from;
+            }
+            match found {
                 Ok(e) => {
                     end = e;
                     self.scan = e;
@@ -84,7 +95,7 @@ impl Cutter {
             }
         }
         if self.buf.len() - end > self.limit {
-            return Err(io::Error::other("SSE event larger than the proxy's limit"));
+            return Err(too_large());
         }
         // Whole events end in a line break, so no character is split at `end`.
         if std::str::from_utf8(&self.buf[..end]).is_err() {
@@ -105,6 +116,21 @@ fn relayed(event: &[u8]) -> Result<String, io::Error> {
     let text = std::str::from_utf8(event)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSE event is not UTF-8"))?;
     Ok(attenuo_core::sse::canonical(text))
+}
+
+/// An SSE event over the proxy's limit, as it came or as the proxy wrote it.
+fn too_large() -> io::Error {
+    io::Error::other("SSE event larger than the proxy's limit")
+}
+
+/// `written`, the bytes of one event as the proxy writes it, is within `limit`: writing an
+/// event again can make it longer (a bare `data` line gains `: `, a number may be printed
+/// longer), and a client that holds events to the same limit must be able to read it.
+fn within(written: usize, limit: usize) -> Result<(), io::Error> {
+    if written > limit {
+        return Err(too_large());
+    }
+    Ok(())
 }
 
 /// Incremental SSE event splitter and rewriter.
@@ -142,7 +168,8 @@ impl SseRewriter {
     ///
     /// [`io::ErrorKind::InvalidData`] when a completed event is not UTF-8 or a rewritten value
     /// cannot be re-encoded, and an [`io::ErrorKind::Other`] error when the incomplete event left
-    /// in the buffer exceeds the limit. The stream should end at the first error.
+    /// in the buffer, or an event as it is written, exceeds the limit. The stream should end at
+    /// the first error.
     pub fn push(
         &mut self,
         chunk: &[u8],
@@ -151,7 +178,9 @@ impl SseRewriter {
         let events = self.cut.push(chunk)?;
         let mut out = Vec::new();
         for event in split_events(&events) {
+            let before = out.len();
             rewrite_event(event, f, &mut out)?;
+            within(out.len() - before, self.cut.limit)?;
         }
         Ok(out)
     }
@@ -351,13 +380,16 @@ impl SseFramer {
     ///
     /// # Errors
     ///
-    /// An [`io::ErrorKind::Other`] error when the incomplete event left in the buffer exceeds
-    /// the limit, and [`io::ErrorKind::InvalidData`] when a completed event is not UTF-8.
+    /// An [`io::ErrorKind::Other`] error when the incomplete event left in the buffer, or an
+    /// event as it is written, exceeds the limit, and [`io::ErrorKind::InvalidData`] when a
+    /// completed event is not UTF-8.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, io::Error> {
         let events = self.cut.push(chunk)?;
         let mut out = Vec::with_capacity(events.len());
         for event in split_events(&events) {
-            out.extend_from_slice(relayed(event)?.as_bytes());
+            let text = relayed(event)?;
+            within(text.len(), self.cut.limit)?;
+            out.extend_from_slice(text.as_bytes());
         }
         Ok(out)
     }
@@ -517,11 +549,40 @@ mod tests {
 
     #[test]
     fn the_event_limit_is_configurable_sr36() {
-        let mut r = SseRewriter::with_limit(8);
+        let mut r = SseRewriter::with_limit(9);
         assert!(r.push(b"data: 1\n\n", &mut |_| {}).is_ok());
         assert!(r.push(b"data: 123456789", &mut |_| {}).is_err());
-        let mut f = SseFramer::with_limit(8);
+        let mut f = SseFramer::with_limit(9);
         assert!(f.push(b"data: 123456789").is_err());
+    }
+
+    /// An event is held to the limit as the proxy writes it, not only as it came: writing it
+    /// again can make it longer, and a client that holds events to the same limit must be able
+    /// to read what the proxy relays. A whole event over the limit in one chunk is refused too.
+    #[test]
+    fn an_event_is_held_to_the_limit_as_it_is_written() {
+        // `data\n\n` (6 bytes) is written `data: \n\n` (8).
+        for limit in [6, 7] {
+            assert!(
+                SseFramer::with_limit(limit).push(b"data\n\n").is_err(),
+                "{limit}"
+            );
+        }
+        assert_eq!(
+            SseFramer::with_limit(8).push(b"data\n\n").unwrap(),
+            b"data: \n\n"
+        );
+        // `1e5` is re-encoded `100000.0`: 13 bytes in, 18 out.
+        let grows = b"data: [1e5]\n\n";
+        let mut r = SseRewriter::with_limit(17);
+        assert!(r.push(grows, &mut |_| {}).is_err());
+        let mut r = SseRewriter::with_limit(18);
+        assert_eq!(r.push(grows, &mut |_| {}).unwrap(), b"data: [100000.0]\n\n");
+        // A whole event over the limit, in one chunk.
+        assert!(SseFramer::with_limit(8).push(b"data: 1234\n\n").is_err());
+        assert!(SseRewriter::with_limit(8)
+            .push(b"data: 1234\n\n", &mut |_| {})
+            .is_err());
     }
 
     #[test]
@@ -700,6 +761,38 @@ mod tests {
         assert_eq!(
             String::from_utf8(framed).unwrap(),
             "id: 1\ndata: {\"mark\":\ndata: 1}\n\n:\ndata: 2\n\ndata: \"\u{e9}\"\n\n"
+        );
+    }
+
+    /// The scans read each byte a bounded number of times, however the stream is cut: a long
+    /// line byte by byte, and many events in one piece.
+    #[test]
+    fn the_scan_reads_in_linear_time() {
+        let mut long = b"data: \"".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 20_000));
+        long.extend_from_slice(b"\"\r\n\r\n");
+        let mut f = SseFramer::new();
+        let mut out = Vec::new();
+        for b in long.chunks(1) {
+            out.extend(f.push(b).unwrap());
+        }
+        assert_eq!(out.len(), long.len() - 2);
+        assert!(
+            f.cut.read <= 2 * long.len(),
+            "{} for {}",
+            f.cut.read,
+            long.len()
+        );
+        let many = b"data: 1\n\n".repeat(5_000);
+        let mut r = SseRewriter::new();
+        for piece in many.chunks(7) {
+            r.push(piece, &mut |_| {}).unwrap();
+        }
+        assert!(
+            r.cut.read <= 2 * many.len(),
+            "{} for {}",
+            r.cut.read,
+            many.len()
         );
     }
 

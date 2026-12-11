@@ -105,4 +105,6 @@ def answering(request: httpx.Request, response: httpx.Response) -> httpx.Respons
     if not isinstance(asked.get("id"), int) or "jsonrpc" not in answer:
         return response
     headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
-    return httpx.Response(response.status_code, headers=headers, json={**answer, "id": asked["id"]})
+    # The answer's own headers, its `Content-Type` (or none) included.
+    content = json.dumps({**answer, "id": asked["id"]}).encode()
+    return httpx.Response(response.status_code, headers=headers, content=content)

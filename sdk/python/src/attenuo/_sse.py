@@ -305,7 +305,8 @@ class CallStream:
         whole = httpx.Response(self.resp.status_code, headers=self.resp.headers, content=body)
         result, decision_id = w.rpc_result(whole, request_id=self.request_id)
         self.done = True
-        msg = w.parse_rpc_body(whole.text, self.sse, self.request_id) or {}
+        content_type = whole.headers.get("content-type")
+        msg = w.parse_rpc_answer(whole.text, content_type, self.request_id) or {}
         return [StreamEvent(msg, None, decision_id, w.tool_result(result, decision_id))]
 
     def _events(self, sse: Iterable[SseEvent]) -> Iterator[StreamEvent]:

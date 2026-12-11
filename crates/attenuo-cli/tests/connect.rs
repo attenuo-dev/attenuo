@@ -1029,6 +1029,31 @@ async fn an_upstreams_lease_revoked_on_the_listen_stream_does_not_end_it() {
     }
 }
 
+/// An answer whose media type is not exactly `application/json` (or `text/event-stream`) is
+/// not read as an answer, whatever its body and status: the proxy screens no other body, so the
+/// request gets an error and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_of_another_media_type_is_no_answer() {
+    for status in [200, 202] {
+        for kind in [Some("text/plain"), None, Some("application/octet-stream")] {
+            let st = Arc::new(Sessions::default());
+            let server = session_server(st.clone()).await;
+            let mut c =
+                Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+            c.initialize().await;
+            *st.typed_answer.lock().unwrap() = Some((status, kind));
+            let v = c.ask(json!(1), "echo").await;
+            assert!(v["error"].is_object(), "{status} {kind:?}: {v}");
+            assert!(v.get("result").is_none(), "{status} {kind:?}: {v}");
+            *st.typed_answer.lock().unwrap() = Some((status, Some("application/json")));
+            let v = c.ask(json!(2), "echo").await;
+            assert_eq!(v["result"]["session"], "s-1", "{status}: {v}");
+            let (code, _, stderr) = c.finish().await;
+            assert_eq!(code, Some(0), "{status} {kind:?}: {stderr}");
+        }
+    }
+}
+
 /// SSE bodies that hide a message from a reader that drops every byte order mark, or that
 /// carry it under a field name no reader knows. `{msg}` is replaced by the message.
 const HIDDEN: [&str; 4] = [
@@ -1714,6 +1739,9 @@ struct Sessions {
     sse_answer: std::sync::Mutex<Option<String>>,
     /// Send this body on each listen stream, `{note}` in it replaced by its notification.
     listen_body: std::sync::Mutex<Option<String>>,
+    /// Answer every other request with this status and `Content-Type` (none when `None`), the
+    /// answer in the body as JSON.
+    typed_answer: std::sync::Mutex<Option<(u16, Option<&'static str>)>>,
 }
 
 /// An SSE body that holds the proxy's stream-end event (`lease_revoked`) for a reader that
@@ -1827,6 +1855,16 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 return StatusCode::ACCEPTED.into_response();
             }
             let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}});
+            if let Some((status, kind)) = *st.typed_answer.lock().unwrap() {
+                let mut r =
+                    (StatusCode::from_u16(status).unwrap(), answer.to_string()).into_response();
+                r.headers_mut().remove(header::CONTENT_TYPE);
+                if let Some(k) = kind {
+                    r.headers_mut()
+                        .insert(header::CONTENT_TYPE, k.parse().unwrap());
+                }
+                return r;
+            }
             if let Some(body) = st.sse_answer.lock().unwrap().as_ref() {
                 return (
                     StatusCode::OK,

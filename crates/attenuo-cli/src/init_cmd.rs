@@ -257,7 +257,7 @@ impl Mcp<'_> {
             loop {
                 let end = match event_end(&bytes, scan_from) {
                     Ok(end) => end,
-                    // No event ends up to here: the scan goes on from the line it stopped in.
+                    // No event ends up to here: the scan goes on from where it stopped.
                     Err(resume) => {
                         scan_from = resume;
                         break;

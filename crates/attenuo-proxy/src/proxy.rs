@@ -2664,43 +2664,44 @@ async fn handle_post_inner(
                 labeller,
                 state.echo_check(upstream, server),
             )
-        } else if let Some(labeller) = labeller
-            .as_ref()
-            .filter(|_| !has_lists && !matches!(resp.status().as_u16(), 202 | 204))
-        {
-            // Neither JSON nor SSE: the proxy cannot find the results in it, so it cannot record
-            // them, and an unrecorded result must not reach the agent (ADR-0009). An empty body
-            // (a redirect, say) carries nothing and keeps its status; anything else fails closed.
+        } else if has_lists || labeller.is_some() {
+            // Neither JSON nor SSE, whatever the status (a `202` or `204` too): the proxy cannot
+            // find the results or the lists in it, so it can neither record nor filter them, and
+            // an unrecorded result or an unfiltered list must not reach the agent (ADR-0009). An
+            // empty body (a redirect, a `202`, say) carries nothing and keeps its status; any
+            // other body fails closed, as a client may still read it as an answer.
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
             match read_upstream_body(resp, state.max_upstream_body, deadline).await {
                 Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
-                Ok(_) | Err(UpstreamBodyError::TooLarge) => {
-                    tracing::error!(
-                        content_type = ?content_type,
-                        status = %status,
-                        "upstream answered a mediated call with a body the proxy cannot label"
-                    );
-                    label_failure(&screened, labeller, is_batch)
-                }
+                Ok(_) | Err(UpstreamBodyError::TooLarge) => match labeller.as_ref() {
+                    Some(labeller) if !has_lists => {
+                        tracing::error!(
+                            content_type = ?content_type,
+                            status = %status,
+                            "upstream answered a mediated call with a body the proxy cannot label"
+                        );
+                        label_failure(&screened, labeller, is_batch)
+                    }
+                    _ => {
+                        tracing::error!(
+                            content_type = ?content_type,
+                            status = %status,
+                            "upstream answered a list request with a body the proxy cannot filter"
+                        );
+                        let body = attenuo_error(
+                            Value::Null,
+                            CODE_UPSTREAM,
+                            REASON_UPSTREAM_INVALID_RESPONSE,
+                            "attenuo: upstream answered a list request with an unsupported \
+                             content type",
+                            None,
+                        );
+                        json_response(StatusCode::BAD_GATEWAY, &body)
+                    }
+                },
                 Err(UpstreamBodyError::Failed(f)) => upstream_error(f),
             }
-        } else if has_lists && !matches!(resp.status().as_u16(), 202 | 204) {
-            // Neither JSON nor SSE: the proxy cannot tell what is in it, and a list result must
-            // not reach the client unfiltered. Fail closed.
-            tracing::error!(
-                content_type = ?content_type,
-                status = %resp.status(),
-                "upstream answered a list request with a body the proxy cannot filter"
-            );
-            let body = attenuo_error(
-                Value::Null,
-                CODE_UPSTREAM,
-                REASON_UPSTREAM_INVALID_RESPONSE,
-                "attenuo: upstream answered a list request with an unsupported content type",
-                None,
-            );
-            json_response(StatusCode::BAD_GATEWAY, &body)
         } else if upstream.credential.is_some() && !is_sse {
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             let prelude = sse_prelude(&screened.replies);

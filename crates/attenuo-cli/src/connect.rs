@@ -1366,6 +1366,14 @@ impl Conn {
             .is_some_and(|v| media_of(v.as_bytes()) == Media::EventStream)
     }
 
+    /// Whether the answer's media type is exactly `application/json`, the only body read as a
+    /// JSON-RPC message ([`Self::relay_json`]): the proxy screens no other.
+    fn is_json(resp: &reqwest::Response) -> bool {
+        resp.headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|v| media_of(v.as_bytes()) == Media::Json)
+    }
+
     /// Send one message from the client and write what comes back. For a request (`id`),
     /// `Ok(true)` when its answer was written.
     async fn forward(
@@ -1413,9 +1421,13 @@ impl Conn {
                 ));
             }
             let decisions = Self::decisions(&resp);
+            let json = Self::is_json(&resp);
             if status == StatusCode::UNAUTHORIZED {
                 let bytes = self.read_bounded(resp, self.max_message).await?;
-                let refusal: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let refusal: Value = json
+                    .then(|| serde_json::from_slice(&bytes).ok())
+                    .flatten()
+                    .unwrap_or(Value::Null);
                 if let Some((reason, hint)) = resource_refusal(&refusal) {
                     errln!(
                         "attenuo connect: the proxy refused the token for {} ({reason})\n{hint}",
@@ -1425,7 +1437,7 @@ impl Conn {
                 if says_revoked(&refusal) {
                     // Final: no new token. The client gets the proxy's answer, then the end.
                     let r = self
-                        .relay_json(status, decisions.as_deref(), &bytes, req, false)
+                        .relay_json(status, decisions.as_deref(), &bytes, json, req, false)
                         .await;
                     self.on_revoked();
                     return r;
@@ -1444,7 +1456,7 @@ impl Conn {
                     }
                 }
                 return self
-                    .relay_json(status, decisions.as_deref(), &bytes, req, false)
+                    .relay_json(status, decisions.as_deref(), &bytes, json, req, false)
                     .await;
             }
             let session_gone = status == StatusCode::NOT_FOUND && sent_session.is_some();
@@ -1470,7 +1482,14 @@ impl Conn {
             }
             let bytes = self.read_bounded(resp, self.max_message).await?;
             return self
-                .relay_json(status, decisions.as_deref(), &bytes, req, session_gone)
+                .relay_json(
+                    status,
+                    decisions.as_deref(),
+                    &bytes,
+                    json,
+                    req,
+                    session_gone,
+                )
                 .await;
         }
     }
@@ -1576,8 +1595,9 @@ impl Conn {
                 self.relay_sse(resp, req).await?
             } else {
                 let decisions = Self::decisions(&resp);
+                let json = Self::is_json(&resp);
                 let bytes = self.read_bounded(resp, self.max_message).await?;
-                self.relay_json(status, decisions.as_deref(), &bytes, req, false)
+                self.relay_json(status, decisions.as_deref(), &bytes, json, req, false)
                     .await?
             };
             if !answered {
@@ -1664,11 +1684,14 @@ impl Conn {
     }
 
     /// A JSON answer, or none (`202`), with its `X-Attenuo-Decision-Id` header (`decisions`).
+    /// A body is read as a message only when `json` (its media type is exactly
+    /// `application/json`): the proxy screens no other, so any other body is no answer.
     async fn relay_json(
         &self,
         status: StatusCode,
         decisions: Option<&str>,
         bytes: &[u8],
+        json: bool,
         req: Req<'_>,
         session_gone: bool,
     ) -> Result<bool, Failure> {
@@ -1692,8 +1715,11 @@ impl Conn {
                 Err(http_failure())
             };
         }
-        match serde_json::from_slice::<Value>(bytes) {
-            Ok(v) if is_jsonrpc(&v) => {
+        let parsed = json
+            .then(|| serde_json::from_slice::<Value>(bytes).ok())
+            .flatten();
+        match parsed {
+            Some(v) if is_jsonrpc(&v) => {
                 let origin = Origin {
                     status,
                     sse: false,
@@ -1772,7 +1798,7 @@ impl Conn {
                 }
             }
             buf.drain(..start);
-            // No event ends up to here: the scan goes on from the line it stopped in.
+            // No event ends up to here: the scan goes on from where it stopped.
             scan_from -= start;
             if buf.len() > self.max_message {
                 return Err(fail(

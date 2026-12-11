@@ -26,7 +26,7 @@ from attenuo import (
     Unauthorized,
 )
 from attenuo._sse import SseParser
-from attenuo._wire import parse_rpc_body
+from attenuo._wire import parse_rpc_answer, parse_rpc_body
 
 from .helpers import Signer
 from .test_client import Recorder, call, make  # noqa: F401  (pytest fixture)
@@ -402,6 +402,36 @@ async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> Non
     assert events[0].is_final and events[0].last_event_id is None
     assert events[0].message == result("plain")
     assert events[0].result is not None and events[0].result.text == "plain"
+
+
+_OTHER_TYPES = ["text/plain", "application/octet-stream", "application/jsonx", "text/json", None]
+
+
+@pytest.mark.parametrize("status", [200, 202])
+@pytest.mark.parametrize("content_type", _OTHER_TYPES)
+async def test_a_body_not_of_json_or_sse_type_is_no_answer(
+    make: Any,  # noqa: F811
+    status: int,
+    content_type: str | None,
+) -> None:
+    # The proxy screens only JSON and SSE bodies: a planted answer under another type is none.
+    headers = {} if content_type is None else {"content-type": content_type}
+    body = json.dumps(result("planted")).encode()
+    client, _ = make(lambda r: httpx.Response(status, content=body, headers=headers))
+    with pytest.raises(AttenuoError, match="no JSON-RPC response"):
+        await call(client, "call_tool", "TOK", "github", "read_file")
+    with pytest.raises(AttenuoError, match="no JSON-RPC response"):
+        await collect(client.call_tool_stream("TOK", "github", "read_file"))
+    assert parse_rpc_answer(body.decode(), content_type, 1) is None
+    assert parse_rpc_answer(body.decode(), "Application/JSON; charset=utf-8", 1) == result(
+        "planted"
+    )
+
+
+def test_a_json_body_that_opens_with_a_byte_order_mark_is_refused() -> None:
+    body = json.dumps(result("x"))
+    assert parse_rpc_body("\ufeff" + body, False, 1) is None
+    assert parse_rpc_body(body, False, 1) == result("x")
 
 
 async def test_stream_denial_raises_before_anything_is_yielded(make: Any) -> None:  # noqa: F811

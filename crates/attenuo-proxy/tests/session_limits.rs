@@ -1284,6 +1284,64 @@ async fn a_delete_releases_the_binding_only_once_it_was_sent() -> anyhow::Result
     Ok(())
 }
 
+/// A `DELETE` whose send fails (here the upstream holds it past the proxy's response
+/// deadline) releases the binding too: the client gets the proxy's `504`, and the place is
+/// free again.
+#[tokio::test]
+async fn a_delete_whose_send_fails_releases_the_binding() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let delete = |headers: axum::http::HeaderMap| async move {
+        if headers.get("mcp-session-id").is_some_and(|v| v == "held") {
+            std::future::pending::<()>().await;
+        }
+        axum::http::StatusCode::OK
+    };
+    let opened = Arc::new(AtomicUsize::new(0));
+    let post = move |axum::Json(req): axum::Json<Value>| {
+        let n = opened.fetch_add(1, SeqCst);
+        async move {
+            let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}).to_string();
+            let sid = if n == 0 {
+                "held".to_owned()
+            } else {
+                format!("other-{n}")
+            };
+            (
+                [
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("mcp-session-id".to_owned(), sid),
+                ],
+                body,
+            )
+        }
+    };
+    let up =
+        spawn_router(axum::Router::new().route("/mcp", axum::routing::post(post).delete(delete)))
+            .await?;
+    let proxy = proxy_before(up.addr, |c| {
+        c.with_sessions(Duration::from_secs(3600), 100)
+            .with_max_sessions_per_principal(1)
+            .with_upstream_timeouts(Duration::from_secs(5), Duration::from_secs(1))
+    })
+    .await?;
+    let msg = initialize_msg();
+    let init = || send_to(&proxy, reqwest::Method::POST, SERVER, "alice", None, &msg);
+    assert_eq!(init().await?.status(), 200);
+    assert_eq!(init().await?.status(), 429);
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::DELETE,
+        SERVER,
+        "alice",
+        Some("held"),
+        &Value::Null,
+    )
+    .await?;
+    assert_eq!(resp.status(), 504);
+    assert_eq!(init().await?.status(), 200);
+    Ok(())
+}
+
 /// An upstream head for a `200` with `content_type` (none when `None`), `len` bytes of body and
 /// the session id `sid`.
 fn head_with(content_type: Option<&str>, len: usize, sid: &str) -> String {
