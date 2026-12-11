@@ -683,3 +683,71 @@ async fn a_password_in_the_url_is_never_shown() {
     let t = assert_exit(&out, 1);
     assert!(!t.contains(&secret), "{t}");
 }
+
+/// `--jwks-dir`: a keys file that holds a private key is a refusal (exit 2, its code with
+/// `--json`), before the file or the schema is read; the keys of the chains of a store
+/// without tenancy are not needed, and a directory of them changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keys_directory_with_a_private_key_is_refused() {
+    let Some(pg) = postgres("a_keys_directory_with_a_private_key_is_refused") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, jwks) = signed_file(dir.path());
+    let keys_dir = dir.path().join("chain-keys");
+    std::fs::create_dir(&keys_dir).unwrap();
+    let mut private: Value = serde_json::from_slice(&std::fs::read(&jwks).unwrap()).unwrap();
+    // The private part is built at run time; any member `d` is refused.
+    private["keys"][0]["d"] = Value::String("x".repeat(43));
+    std::fs::write(keys_dir.join("acme.json"), private.to_string()).unwrap();
+    let (db_arg, jwks_arg, dir_arg) = (
+        db.to_str().unwrap().to_string(),
+        jwks.to_str().unwrap().to_string(),
+        keys_dir.to_str().unwrap().to_string(),
+    );
+    let args = [
+        "--from",
+        db_arg.as_str(),
+        "--jwks",
+        jwks_arg.as_str(),
+        "--jwks-dir",
+        dir_arg.as_str(),
+    ];
+    let out = store(&pg, true, "import", &args).await;
+    let t = assert_exit(&out, 2);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"]["code"], "jwks_private", "{t}");
+    assert!(!t.contains(&"x".repeat(43)), "{t}");
+    // A key file's name is printed in the refusal escaped, in text and with `--json`: an
+    // escape sequence and a bidirectional override reach no terminal.
+    std::fs::remove_file(keys_dir.join("acme.json")).unwrap();
+    let hostile = "a\u{1b}]52;c;aGk=\u{7}\u{1b}[2Kb\u{202e}c.json";
+    std::fs::copy(&jwks, keys_dir.join(hostile)).unwrap();
+    for json_out in [false, true] {
+        let out = store(&pg, json_out, "import", &args).await;
+        let t = assert_exit(&out, 2);
+        assert!(
+            !t.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+            "a control character was printed raw: {t:?}"
+        );
+        assert!(t.contains("jwks_invalid"), "{t}");
+        assert!(t.contains("u{1b}") && t.contains("u{202e}"), "{t}");
+    }
+    std::fs::remove_file(keys_dir.join(hostile)).unwrap();
+    // A directory of public keys only: the store without tenancy imports (dry run).
+    std::fs::copy(&jwks, keys_dir.join("acme.json")).unwrap();
+    assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let out = store(&pg, true, "import", &dry).await;
+    let t = assert_exit(&out, 0);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["chains"], json!([]), "{t}");
+    assert!(v["tenancy"].is_null(), "{t}");
+    let h = handle(&pg).await;
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
+    tokio::task::spawn_blocking(move || h.execute_batch(&sql).unwrap())
+        .await
+        .unwrap();
+}

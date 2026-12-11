@@ -123,8 +123,28 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/import_source.rs",
         "SELECT EXISTS (SELECT 1 FROM {})",
-        "`attenuo store import`: the check that the file holds no row of any tenant's audit \
-         chain (schema 14), which this version does not import; it reads no row's data",
+        "`attenuo store import`: the check that a file with no tenancy marker holds no row \
+         of the tenants' export cursors or names, of any tenant; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT EXISTS (SELECT 1 FROM {} GROUP BY {} HAVING count(*) > 1)",
+        "`attenuo store import`: the check that no tenant table of the file holds two rows of \
+         one key, the tenant part of the key, across every tenant; it reads no row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE length(CAST({} AS BLOB)) > ?1)",
+        "`attenuo store import`: the check that no value of a column is larger than the \
+         import reads, of any tenant, before the tenancy judge reads the chain tables' rows \
+         whole and before the checks of the tenant tables read tenants back; it reads no \
+         row's data",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT count(*) FROM {}",
+        "`attenuo store import`: the rows each tenant table of the file holds, every tenant's, \
+         to compare with the rows the copy takes; it reads no row's data",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",

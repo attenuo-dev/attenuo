@@ -42,6 +42,7 @@ mod customer_keys;
 mod enable;
 mod fault_matrix;
 mod import;
+mod import_chains;
 mod lock_facts;
 mod locks;
 mod migrate_tenant;
