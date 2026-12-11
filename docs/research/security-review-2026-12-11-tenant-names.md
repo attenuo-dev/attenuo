@@ -114,9 +114,23 @@ The reading recorded one High finding (SR-391), one Medium (SR-392), four Low (S
 
 ## Mutations
 
-Each rule was broken by hand, one at a time, and the named tests were run (the Postgres ones on a real primary). The full table, with the rules of the branch before this pass, is in the PR.
+Each rule was broken by hand, one at a time, and the named tests were run (the Postgres one on a real primary). The table of the rules from before this pass is in the PR.
 
-The table of this pass's rules is added once its run on this branch ends.
+| Rule broken | Test that failed |
+|---|---|
+| The repair stores the row's old record id (SR-397) | `a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_start`, `a_start_repairs_a_retire_with_its_own_record_id` |
+| The twin's tool not checked (SR-398) | `a_twin_of_another_tool_kind_or_decision_does_not_count` |
+| The twin's kind not checked | `a_twin_of_another_tool_kind_or_decision_does_not_count` |
+| The twin's decision not checked | `a_twin_of_another_tool_kind_or_decision_does_not_count` |
+| A reuse always wins over a retire | `the_newest_act_of_a_name_wins` |
+| Only the newest record of a tool is read | `an_act_with_no_twin_is_passed_over` |
+| A refused name keeps its platform access grants | `a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_start` |
+| A retire leaves the registry as it was (SR-391), SQLite | `a_retire_drops_the_tenant_from_the_registry_at_once` |
+| The same on Postgres, with the digests in force | `a_takeover_after_a_retire_with_no_reload_leads` |
+| The confirmation does not bind the files (SR-393) | `a_confirmation_does_not_serve_other_files` |
+| The confirmation does not bind the retire's record id | `the_digest_changes_with_every_count_and_the_name` |
+
+Every mutation fails a named test.
 
 ## Not changed
 
