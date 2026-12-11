@@ -650,7 +650,7 @@ The database file does not shrink after a prune: SQLite reuses the freed pages f
 attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /backups/attenuo-2026-11-29.sqlite
 ```
 
-Unreleased (after 0.2.1). Copy the server's SQLite file to a new file while the server runs. It reads the file named by `--db` directly, so run it on the server's host (or in its pod) as the user the server runs as. It talks to no server and needs no token. Use the same attenuo version as the server.
+Since 0.3.0. Copy the server's SQLite file to a new file while the server runs. It reads the file named by `--db` directly, so run it on the server's host (or in its pod) as the user the server runs as. It talks to no server and needs no token. Use the same attenuo version as the server.
 
 The steps:
 
@@ -723,7 +723,7 @@ attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite
 attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite --acknowledge-head-seq 1042
 ```
 
-Unreleased. Show the single-writer latch marker of the server's SQLite file, and acknowledge it ([ADR-0038](../decisions/0038-single-writer-latch.md)). Offline: stop every server on the file first. It talks to no server and needs no token.
+Since 0.3.0. Show the single-writer latch marker of the server's SQLite file, and acknowledge it ([ADR-0038](../decisions/0038-single-writer-latch.md)). Offline: stop every server on the file first. It talks to no server and needs no token.
 
 A server that finds another process's write in its audit log latches: it appends nothing more and writes a marker into the file (an `audit_meta` row), so that it starts latched again after a restart. This command prints the marker: when the latch closed, the head the server had written last (seq and entry hash), the head it found instead, the head now, how many rows lie after the server's head, and the first 100 of them (seq, time, kind, tool, decision, entry hash). When the row at the server's head no longer has its hash, it says that the head moved back or its row was replaced. Every text read from the file is printed with its control characters escaped.
 
@@ -761,7 +761,7 @@ attenuo store activate-format --url postgres://attenuo_migrate@db.internal/atten
   --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --reader-version 1
 ```
 
-Unreleased. Set up the Postgres store of [ADR-0037](../decisions/0037-postgres-and-high-availability.md) offline: these commands talk to Postgres, never to an attenuo server, and need no token. They exist only in a build with the `postgres` cargo feature (install it with that feature turned on); in any other build each one prints that the build has no Postgres support and exits 1. Log in as the schema's owner, the migration login of the role script (`attenuo_migrate`), never the runtime login: the runtime login cannot change the schema, and `store import` refuses it. The step-by-step guide is [Moving from SQLite to Postgres](../guides/migrate-sqlite-to-postgres.md).
+Since 0.3.0. Set up the Postgres store of [ADR-0037](../decisions/0037-postgres-and-high-availability.md) offline: these commands talk to Postgres, never to an attenuo server, and need no token. They exist only in a build with the `postgres` cargo feature (install it with that feature turned on); in any other build each one prints that the build has no Postgres support and exits 1. Log in as the schema's owner, the migration login of the role script (`attenuo_migrate`), never the runtime login: the runtime login cannot change the schema, and `store import` refuses it. The step-by-step guide is [Moving from SQLite to Postgres](../guides/migrate-sqlite-to-postgres.md).
 
 The connection flags, the same for all three:
 

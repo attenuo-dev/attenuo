@@ -1,4 +1,4 @@
-# Release workflow. First full run: tag v0.2.1 (tagged 2026-11-24). It built the four binary
+# Release workflow. Full runs: tag v0.2.1 (2026-11-24) and tag v0.3.0 (2026-12-11). Each built the four binary
 # archives with their checksums, pushed and signed the multi-arch (amd64, arm64) image, and
 # created the draft release. Earlier runs did not get this far: at v0.1.0 the draft-release
 # job failed on the SBOM file name, and at v0.2.0 the image job failed, so nothing was released.
@@ -153,7 +153,7 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          # The installer's default is now Cosign v3. Releases 0.1.0 to 0.2.1 were signed with
+          # The installer's default is now Cosign v3. Releases 0.1.0 to 0.3.0 were signed with
           # Cosign v2.5.2; keep that until a move to v3 is tested on a test tag.
           cosign-release: v2.5.2
       - name: Sign the image (keyless)
