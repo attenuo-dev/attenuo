@@ -1332,7 +1332,11 @@ impl Conn {
     /// Keep the `Mcp-Session-Id` an `initialize` answer carries.
     fn session_from(resp: &reqwest::Response) -> Option<String> {
         let v = resp.headers().get("mcp-session-id")?;
-        match v.to_str().ok().filter(|s| header_safe(s)) {
+        match v
+            .to_str()
+            .ok()
+            .filter(|s| attenuo_core::session_id::is_valid_session_id(s.as_bytes()))
+        {
             Some(s) => Some(s.to_string()),
             None => {
                 errln!(
@@ -1601,8 +1605,9 @@ impl Conn {
                 Ok(())
             }
             Err(f) => {
-                // A session that will not be used is ended, so it holds nothing at the proxy
-                // or the upstream. Not after a revocation: nothing more is sent then.
+                // A session that will not be used is ended: the proxy releases its binding
+                // whatever the upstream answers, and an upstream that ends sessions ends it.
+                // Not after a revocation: nothing more is sent then.
                 if let Some(s) = session.filter(|_| !self.tokens.is_revoked()) {
                     self.delete_session(&s, &token).await;
                 }
@@ -1739,10 +1744,17 @@ impl Conn {
             }
             buf.extend_from_slice(&chunk);
             let mut start = 0;
-            while let Some((end, next)) = event_end(&buf, scan_from) {
+            loop {
+                let end = match event_end(&buf, scan_from) {
+                    Ok(end) => end,
+                    Err(resume) => {
+                        scan_from = resume;
+                        break;
+                    }
+                };
                 let event = parse_event(&String::from_utf8_lossy(&buf[start..end]));
-                start = next;
-                scan_from = next;
+                start = end;
+                scan_from = end;
                 if let Some(v) = event
                     .data
                     .and_then(|d| serde_json::from_str::<Value>(&d).ok())
@@ -1755,8 +1767,8 @@ impl Conn {
                 }
             }
             buf.drain(..start);
-            // No blank line up to here; one may still straddle the end of the buffer.
-            scan_from = (scan_from - start).max(buf.len().saturating_sub(2));
+            // No event ends up to here: the scan goes on from the line it stopped in.
+            scan_from -= start;
             if buf.len() > self.max_message {
                 return Err(fail(
                     "too_large",
@@ -1963,10 +1975,17 @@ async fn relay_listen(
     while let Ok(Some(chunk)) = resp.chunk().await {
         buf.extend_from_slice(&chunk);
         let mut start = 0;
-        while let Some((end, next)) = event_end(&buf, scan_from) {
+        loop {
+            let end = match event_end(&buf, scan_from) {
+                Ok(end) => end,
+                Err(resume) => {
+                    scan_from = resume;
+                    break;
+                }
+            };
             let event = parse_event(&String::from_utf8_lossy(&buf[start..end]));
-            start = next;
-            scan_from = next;
+            start = end;
+            scan_from = end;
             if let Some(id) = event.id.filter(|i| header_safe(i)) {
                 *last_id = Some(id);
             }
@@ -1986,7 +2005,7 @@ async fn relay_listen(
             }
         }
         buf.drain(..start);
-        scan_from = (scan_from - start).max(buf.len().saturating_sub(2));
+        scan_from -= start;
         if buf.len() > conn.max_message {
             errln!(
                 "attenuo connect: an event of the listen stream is larger than {} bytes \
@@ -2701,10 +2720,8 @@ mod tests {
         ));
     }
 
-    /// Finding B of the outside audit: `lease_revoked` ends the connector only when attenuo
-    /// says it: in a `401`, as the proxy's stream-end event in an SSE body, or in a `-32003`
-    /// whose decision id the `X-Attenuo-Decision-Id` header names (SR-32). The same words in
-    /// an upstream's own error, relayed in a `200`, do not.
+    /// Only a `2xx` to a request (a message with an id) sent on a session ends the pause after
+    /// lost sessions: not one to a notification, not an error, not one sent with no session.
     #[test]
     fn only_a_request_answered_on_a_session_ends_the_pause() {
         assert!(session_works(true, true, StatusCode::OK));
@@ -2719,6 +2736,10 @@ mod tests {
         );
     }
 
+    /// `lease_revoked` ends the connector only when attenuo says it: in a `401`, as the
+    /// proxy's stream-end event in an SSE body, or in a `-32003` whose decision id the
+    /// `X-Attenuo-Decision-Id` header names (SR-32). The same words in an upstream's own
+    /// error, relayed in a `200`, do not.
     #[test]
     fn only_attenuos_own_answers_say_the_lease_was_revoked() {
         let id = "0b7c1d1e-0000-4000-8000-000000000001";

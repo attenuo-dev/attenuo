@@ -892,10 +892,12 @@ export function parseRpcBody(text: string, sse: boolean, requestId?: number): Js
   };
   if (!sse) return asMessage(text);
   // An SSE event's data may span several `data:` lines; events are separated by blank lines.
-  for (const block of text.replace(/\r\n/g, "\n").split("\n\n")) {
+  // A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of the
+  // events it screened into one.
+  for (const block of text.replace(/\r\n?/g, "\n").split("\n\n")) {
     const data = block
       .split("\n")
-      .filter((l) => l.startsWith("data:"))
+      .filter((l) => l === "data" || l.startsWith("data:"))
       .map((l) => l.slice(5).replace(/^ /, ""))
       .join("\n");
     if (!data.trim()) continue;

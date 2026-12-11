@@ -13,7 +13,7 @@ import {
   TransportTimeoutError,
   UnauthorizedError,
 } from "../src/index.js";
-import { isEventStream } from "../src/wire.js";
+import { isEventStream, parseRpcBody } from "../src/wire.js";
 import { jsonResponse, mockFetch } from "./helpers.js";
 
 const URL_ = "http://ob.test";
@@ -308,6 +308,17 @@ describe("callToolStream", () => {
       expect(String(err)).toMatch(/no JSON-RPC response/);
     },
   );
+
+  it("frames an SSE body as the proxy frames it", () => {
+    // A bare CR ends a line, and CR CR an event, as the proxy reads them: the two halves of
+    // this message are two events the proxy screened apart, and neither is a message.
+    const split = 'data: {"jsonrpc":"2.0","id":null,\r\r"error":{"code":-32001,"message":"m"}}\n\n';
+    expect(parseRpcBody(split, true)).toBeUndefined();
+    // CR, LF and CRLF line ends in one body; a `data` line with no colon is an empty line of
+    // data.
+    const mixed = 'data: {"jsonrpc":"2.0",\rdata\r\ndata: "id":1,"result":{"a":2}}\r\r';
+    expect(parseRpcBody(mixed, true)).toEqual({ jsonrpc: "2.0", id: 1, result: { a: 2 } });
+  });
 
   it("reads SSE by its exact media type, in any case and with parameters", () => {
     for (const t of ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]) {

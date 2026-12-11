@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -146,6 +146,11 @@ pub struct FakeMcpServer {
     /// `initialize` answered with this `Content-Type` and body instead of its result
     /// ([`Self::with_initialize_answer`]).
     initialize_answer: Arc<Mutex<Option<(String, String)>>>,
+    /// The status of every answer to a `DELETE` (`0`: `200`), [`Self::set_delete_status`].
+    delete_status: Arc<AtomicU16>,
+    /// Answer `404` to every `POST` that carries a session id, as an upstream that lost every
+    /// session does ([`Self::set_lose_sessions`]).
+    lose_sessions: Arc<AtomicBool>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
@@ -197,6 +202,8 @@ impl FakeMcpServer {
             lookalike_tools: Vec::new(),
             hanging_tools: Vec::new(),
             initialize_answer: Arc::new(Mutex::new(None)),
+            delete_status: Arc::new(AtomicU16::new(0)),
+            lose_sessions: Arc::new(AtomicBool::new(false)),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
@@ -294,6 +301,17 @@ impl FakeMcpServer {
             .initialize_answer
             .lock()
             .expect("initialize answer mutex") = answer.map(|(t, b)| (t.to_owned(), b.to_owned()));
+    }
+
+    /// Answer every `DELETE` with this status from now on (on every clone too).
+    pub fn set_delete_status(&self, status: StatusCode) {
+        self.delete_status.store(status.as_u16(), Ordering::SeqCst);
+    }
+
+    /// From now on (on every clone too), answer `404` to every `POST` that carries a session
+    /// id: the upstream lost every session.
+    pub fn set_lose_sessions(&self, on: bool) {
+        self.lose_sessions.store(on, Ordering::SeqCst);
     }
 
     /// Answer `tools/call` for `name` with an SSE stream that sends one
@@ -600,6 +618,15 @@ async fn fake_handle(
                 .into_response()
         }
     };
+    if session_id.is_some() && server.lose_sessions.load(Ordering::SeqCst) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            error_response(Value::Null, CODE_INVALID_REQUEST, "session not found", None)
+                .to_string(),
+        )
+            .into_response();
+    }
     let hangs = method_of(&parsed) == Some("tools/call")
         && parsed["params"]["name"]
             .as_str()
@@ -762,7 +789,10 @@ async fn fake_delete(
         .lock()
         .expect("deleted mutex")
         .push(sid.to_owned());
-    StatusCode::OK
+    match server.delete_status.load(Ordering::SeqCst) {
+        0 => StatusCode::OK,
+        n => StatusCode::from_u16(n).unwrap_or(StatusCode::OK),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

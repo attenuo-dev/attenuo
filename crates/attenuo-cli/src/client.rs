@@ -446,7 +446,10 @@ impl Client {
         let is_sse = headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("event-stream"));
+            .is_some_and(|v| {
+                attenuo_core::media::media_of(v.as_bytes())
+                    == attenuo_core::media::Media::EventStream
+            });
         // A refusal before the proxy (`{"error": code}`, not JSON-RPC) is an API error.
         match parse_rpc_body(&text, is_sse)
             .filter(|v| answers(v, MCP_REQUEST_ID))
@@ -703,9 +706,19 @@ pub(crate) fn parse_rpc_body(text: &str, sse: bool) -> Option<Value> {
     if !sse {
         return serde_json::from_str(text).ok().filter(is_response);
     }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data:"))
-        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+    // Events as the proxy frames them ([`attenuo_core::sse`]), each one's `data:` lines
+    // joined; a last event that no empty line ended is read too.
+    let mut start = 0;
+    let mut events = Vec::new();
+    while let Ok(end) = crate::sse::event_end(text.as_bytes(), start) {
+        events.push(&text[start..end]);
+        start = end;
+    }
+    events.push(&text[start..]);
+    events
+        .into_iter()
+        .filter_map(|e| crate::sse::parse_event(e).data)
+        .filter_map(|d| serde_json::from_str::<Value>(&d).ok())
         .find(|v| answers(v, MCP_REQUEST_ID))
 }
 
@@ -734,6 +747,12 @@ mod tests {
         assert_eq!(parse_rpc_body(sse, true).unwrap()["result"]["a"], 1);
         assert!(parse_rpc_body("event: ping\n\n", true).is_none());
         assert!(parse_rpc_body("<html>", false).is_none());
+        // Lines and events end in `\r`, `\n` or `\r\n`, as the proxy reads them: a bare
+        // `\r\r` ends an event, so the two halves are not read as one message.
+        let split = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\r\rdata: \"result\":{}}\n\n";
+        assert!(parse_rpc_body(split, true).is_none());
+        let cr = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\rdata: \"result\":{\"a\":2}}\r\r";
+        assert_eq!(parse_rpc_body(cr, true).unwrap()["result"]["a"], 2);
     }
 
     /// Only the answer under the request's own id counts, as the proxy matches it: a response

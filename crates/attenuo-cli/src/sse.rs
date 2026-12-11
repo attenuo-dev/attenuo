@@ -2,21 +2,8 @@
 //! arrive. Used by `init` (the answer to one request) and `connect` (every message of a
 //! stream, in order).
 
-/// The first blank line (the end of an SSE event) in `buf` at or after `from`: where the
-/// event's text ends, and where the next event starts. A blank line is `\n\n`, or `\n\r\n`
-/// when lines end in CRLF.
-pub(crate) fn event_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    while let Some(off) = buf.get(i..)?.iter().position(|b| *b == b'\n') {
-        let nl = i + off;
-        match buf.get(nl + 1..) {
-            Some([b'\n', ..]) => return Some((nl, nl + 2)),
-            Some([b'\r', b'\n', ..]) => return Some((nl, nl + 3)),
-            _ => i = nl + 1,
-        }
-    }
-    None
-}
+pub(crate) use attenuo_core::sse::event_end;
+use attenuo_core::sse::{field, lines};
 
 /// The parts of one SSE event that matter here.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,23 +15,21 @@ pub(crate) struct Event {
     pub data: Option<String>,
 }
 
-/// Split one event's text into its fields.
+/// Split one event's text into its fields. Lines end in `\r\n`, `\r` or `\n`, as the proxy
+/// reads them ([`attenuo_core::sse`]).
 pub(crate) fn parse_event(event: &str) -> Event {
     let mut out = Event::default();
-    for line in event.lines() {
-        // A last line that ended in CRLF still holds its `\r` here.
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(d) = line.strip_prefix("data:") {
-            let d = d.strip_prefix(' ').unwrap_or(d);
-            match out.data.as_mut() {
+    for (name, value) in lines(event).into_iter().filter_map(field) {
+        match name {
+            "data" => match out.data.as_mut() {
                 Some(data) => {
                     data.push('\n');
-                    data.push_str(d);
+                    data.push_str(value);
                 }
-                None => out.data = Some(d.to_string()),
-            }
-        } else if let Some(id) = line.strip_prefix("id:") {
-            out.id = Some(id.strip_prefix(' ').unwrap_or(id).to_string());
+                None => out.data = Some(value.to_string()),
+            },
+            "id" => out.id = Some(value.to_string()),
+            _ => {}
         }
     }
     out
@@ -54,16 +39,57 @@ pub(crate) fn parse_event(event: &str) -> Event {
 mod tests {
     use super::*;
 
+    /// The events of `buf`, read as `connect` reads them: cut at each end, then parsed.
+    fn events(buf: &[u8]) -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Ok(end) = event_end(buf, start) {
+            out.push(parse_event(&String::from_utf8_lossy(&buf[start..end])));
+            start = end;
+        }
+        out
+    }
+
+    fn data(d: &str) -> Event {
+        Event {
+            id: None,
+            data: Some(d.into()),
+        }
+    }
+
     #[test]
-    fn sse_events_end_at_a_blank_line() {
-        assert_eq!(event_end(b"data: 1\n\ndata: 2\n\n", 0), Some((7, 9)));
-        assert_eq!(event_end(b"data: 1\n\ndata: 2\n\n", 9), Some((16, 18)));
-        assert_eq!(event_end(b"data: 1\r\n\r\nrest", 0), Some((8, 11)));
-        assert_eq!(event_end(b"event: m\ndata: 1\n\n", 0), Some((16, 18)));
-        assert_eq!(event_end(b"data: 1\n", 0), None);
-        assert_eq!(event_end(b"data: 1\ndata", 0), None);
-        assert_eq!(event_end(b"", 0), None);
-        assert_eq!(event_end(b"abc", 7), None);
+    fn sse_events_end_at_a_blank_line_whatever_ends_the_lines() {
+        for (buf, want) in [
+            (&b"data: 1\n\ndata: 2\n\n"[..], vec![data("1"), data("2")]),
+            (
+                b"data: 1\r\n\r\ndata: 2\r\n\r\n",
+                vec![data("1"), data("2")],
+            ),
+            (b"data: 1\r\rdata: 2\r\r\n", vec![data("1"), data("2")]),
+            (b"data: 1\r\ndata: 2\rdata: 3\n\r\n", vec![data("1\n2\n3")]),
+            (b"data: 1\n\r\ndata: 2\r\n\n", vec![data("1"), data("2")]),
+            (b"data: 1\n", vec![]),
+            (b"data: 1\n\r", vec![]),
+            (b"", vec![]),
+        ] {
+            assert_eq!(events(buf), want, "{:?}", String::from_utf8_lossy(buf));
+        }
+    }
+
+    /// An upstream that ends a line with a bare `\r` inside what a reader that knows only
+    /// `\n` takes for one `data:` line: the proxy reads two events, neither the stream-end
+    /// event, and so does the connector, which once read one event holding it.
+    #[test]
+    fn a_bare_cr_cannot_join_two_events_into_a_stream_end_event() {
+        let body = b"data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\
+                     \"message\":\"m\",\"data\":{\"reason\":\"lease_revoked\"}}}\n\n";
+        let got = events(body);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[0].data.as_deref(),
+            Some("{\"jsonrpc\":\"2.0\",\"id\":null,")
+        );
+        assert_eq!(got[1].data, None);
     }
 
     #[test]
@@ -81,6 +107,13 @@ mod tests {
             Event {
                 id: Some("9".into()),
                 data: Some("x".into()),
+            }
+        );
+        assert_eq!(
+            parse_event("data\rdata: x\rid:3"),
+            Event {
+                id: Some("3".into()),
+                data: Some("\nx".into()),
             }
         );
     }

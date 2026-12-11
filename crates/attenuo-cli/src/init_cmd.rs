@@ -228,7 +228,10 @@ impl Mcp<'_> {
         let sse = headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("event-stream"));
+            .is_some_and(|v| {
+                attenuo_core::media::media_of(v.as_bytes())
+                    == attenuo_core::media::Media::EventStream
+            });
         let mut bytes: Vec<u8> = Vec::new();
         // Where the next unread SSE event starts, and from where its end is still to be
         // looked for: every byte is scanned once, however small the pieces it arrives in.
@@ -249,18 +252,23 @@ impl Mcp<'_> {
                 continue;
             }
             // An SSE answer may stay open after the response event: stop once it is there.
-            while let Some((end, next)) = event_end(&bytes, scan_from) {
+            loop {
+                let end = match event_end(&bytes, scan_from) {
+                    Ok(end) => end,
+                    // No event ends up to here: the scan goes on from the line it stopped in.
+                    Err(resume) => {
+                        scan_from = resume;
+                        break;
+                    }
+                };
                 let event = String::from_utf8_lossy(&bytes[event_start..end]);
-                event_start = next;
-                scan_from = next;
+                event_start = end;
+                scan_from = end;
                 if let Some(v) = sse_event_reply(&event) {
                     reply = Some(v);
                     break 'read;
                 }
             }
-            // No blank line up to here. One may still straddle the end (`\n` now, `\n` or
-            // `\r\n` in the next piece), so step back over at most two bytes.
-            scan_from = scan_from.max(bytes.len().saturating_sub(2));
         }
         let rest = String::from_utf8_lossy(&bytes[event_start..]);
         let reply = match reply {

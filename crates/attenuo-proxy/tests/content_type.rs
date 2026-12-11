@@ -73,3 +73,30 @@ async fn json_and_sse_keep_their_bare_media_type() {
     assert_eq!(ct.as_deref(), Some("text/event-stream"));
     assert!(got.contains("\"result\""), "{got}");
 }
+
+/// An answer with no `Content-Type` (the `202` to a notification) reaches the agent with none:
+/// the proxy names a type only for a body that has one.
+#[tokio::test]
+async fn an_answer_with_no_content_type_keeps_none() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = fake.spawn().await.unwrap();
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+        "t",
+        test_chain("user:a", "agent:a", [Capability::new("s", "*")]),
+    ));
+    let cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![UpstreamConfig::new("s", up.url("/mcp"))],
+    );
+    let proxy = spawn_router(router(cfg, authorizer)).await.unwrap();
+    let resp = reqwest::Client::new()
+        .post(proxy.url("/mcp/s"))
+        .bearer_auth("t")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.headers().get("content-type"), None);
+}

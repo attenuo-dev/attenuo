@@ -729,7 +729,7 @@ async fn a_request_that_finds_the_lease_revoked_ends_it() {
     assert_eq!(runs(s.tmp.path()), 1);
 }
 
-/// Finding B of the outside audit: an upstream's own JSON-RPC error that says `lease_revoked`
+/// An upstream's own JSON-RPC error that says `lease_revoked`
 /// (here a `-32003` in the words of the proxy's denial, naming a decision id no record has)
 /// is relayed to the client as it came, and the connector goes on: only attenuo's own answers
 /// end it. Before, it took the upstream's word, sent nothing more and exited 3. Then the lease
@@ -837,6 +837,104 @@ async fn a_body_that_is_not_sse_by_its_media_type_is_not_read_as_sse() {
     assert_eq!(v["error"]["data"]["reason"], "not_jsonrpc", "{v}");
     let v = c.ask(json!(1), "echo").await;
     assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// An upstream's SSE answer whose events end at a bare `\r` (`\r\r`): read as the proxy
+/// reads it, two events and no answer, not one stream-end event saying `lease_revoked`. The
+/// client's `initialize` gets an error, and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_cr_in_an_sse_answer_does_not_make_a_stream_end_event() {
+    let st = Arc::new(Sessions::default());
+    st.cr_init.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The same answers to the `initialize` the connector sends again for a lost session
+/// (`replay`): an SSE body framed with a bare `\r`, and one under a media type that only
+/// names `text/event-stream` in a parameter. Neither is read as the stream-end event: the
+/// request gets `session_ended`, and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_initialize_reads_sse_as_the_proxy_does() {
+    for odd in [false, true] {
+        let st = Arc::new(Sessions::default());
+        let server = session_server(st.clone()).await;
+        let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+        c.initialize().await;
+        let v = c.ask(json!(1), "echo").await;
+        assert_eq!(v["result"]["session"], "s-1", "{v}");
+        // The session is lost, and the next `initialize` gets the odd answer.
+        if odd {
+            st.odd_init.store(true, Ordering::SeqCst);
+        } else {
+            st.cr_init.store(true, Ordering::SeqCst);
+        }
+        *st.valid.lock().unwrap() = None;
+        let v = c.ask(json!(2), "echo").await;
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{odd}: {v}");
+        assert_eq!(st.attempts.load(Ordering::SeqCst), 2, "{odd}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{odd}: {stderr}");
+        assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+    }
+}
+
+/// The same through a real attenuo server, on the forward path and on the replay: the MCP
+/// server answers `initialize` over SSE with events that end at a bare `\r`. The proxy
+/// relays them with `\n` line ends, and the connector reads two events, neither of them the
+/// stream-end event, and does not exit 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_cr_through_the_proxy_does_not_end_the_connector() {
+    // The forward path: the client's own `initialize`.
+    let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
+    s.fake
+        .set_initialize_answer(Some(("text/event-stream", &cr_split())));
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let v = c.call(json!(1), "read_file").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The replay: the session is lost, and the `initialize` sent again gets that answer.
+    let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    c.initialize().await;
+    let v = c.call(json!(1), "read_file").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    s.fake
+        .set_initialize_answer(Some(("text/event-stream", &cr_split())));
+    s.fake.set_lose_sessions(true);
+    let v = c.call(json!(2), "read_file").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
     let (code, _, stderr) = c.finish().await;
     assert_eq!(code, Some(0), "{stderr}");
     assert!(!stderr.contains("the lease was revoked"), "{stderr}");
@@ -1484,6 +1582,17 @@ struct Sessions {
     /// Answer each listen stream with [`ODD_TYPE`] and an SSE-looking body that holds the
     /// proxy's stream-end event (`lease_revoked`).
     odd_listen: AtomicBool,
+    /// Answer `initialize` over SSE with [`cr_split`] (and still open the session).
+    cr_init: AtomicBool,
+}
+
+/// An SSE body that holds the proxy's stream-end event (`lease_revoked`) for a reader that
+/// ends lines and events at `\n` only, and two events, neither of them the stream-end event,
+/// for the proxy, which also ends them at a bare `\r`.
+fn cr_split() -> String {
+    "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\"message\":\"m\",\
+     \"data\":{\"reason\":\"lease_revoked\"}}}\n\n"
+        .to_owned()
 }
 
 /// A media type that names `text/event-stream` only in a parameter.
@@ -1533,6 +1642,17 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 }
                 let sid = format!("s-{}", st.opened.fetch_add(1, Ordering::SeqCst) + 1);
                 *st.valid.lock().unwrap() = Some(sid.clone());
+                if st.cr_init.load(Ordering::SeqCst) {
+                    let mut r = (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        cr_split(),
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
+                    return r;
+                }
                 if st.odd_init.load(Ordering::SeqCst) {
                     let mut r = (
                         StatusCode::OK,
@@ -1741,7 +1861,7 @@ async fn a_revocation_during_the_replay_sends_no_delete() {
     );
 }
 
-/// Finding A of the outside audit, on the connector's side: an upstream that loses every
+/// On the connector's side: an upstream that loses every
 /// session at once (each `initialize` opens one, every request on it gets `404`). Each request
 /// used to send the client's `initialize` again and open one more session. Now a new session
 /// that no request could use makes the next try wait 1, 2, 4, ... s, and a request in the

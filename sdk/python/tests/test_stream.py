@@ -354,6 +354,19 @@ def test_sse_is_read_by_its_exact_media_type() -> None:
         assert not is_event_stream(other), other
 
 
+def test_an_sse_body_is_framed_as_the_proxy_frames_it() -> None:
+    from attenuo._wire import parse_rpc_body
+
+    # A bare CR ends a line, and CR CR an event, as the proxy reads them: the two halves of
+    # this message are two events the proxy screened apart, and neither is a message.
+    split = 'data: {"jsonrpc":"2.0","id":null,\r\r"error":{"code":-32001,"message":"m"}}\n\n'
+    assert parse_rpc_body(split, True) is None
+    # CR, LF and CRLF line ends in one body; a `data` line with no colon is an empty line of
+    # data.
+    mixed = 'data: {"jsonrpc":"2.0",\rdata\r\ndata: "id":1,"result":{"a":2}}\r\r'
+    assert parse_rpc_body(mixed, True) == {"jsonrpc": "2.0", "id": 1, "result": {"a": 2}}
+
+
 async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> None:  # noqa: F811
     client, _ = make(
         lambda r: httpx.Response(200, json=result("plain"), headers={"X-Attenuo-Decision-Id": "d"})

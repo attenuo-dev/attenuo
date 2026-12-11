@@ -8,13 +8,15 @@
 //! passed through; an event whose `data` does not parse is dropped (SR-80); the stream is never
 //! buffered beyond one event.
 //!
-//! The framing rules are those of the WHATWG SSE specification: lines end in `\n`, `\r\n` or
-//! `\r`; an empty line ends an event; several `data:` lines of one event are joined with `\n`;
-//! one space after the colon is dropped; a final event that is not terminated by an empty line
+//! The framing rules are those of the WHATWG SSE specification ([`attenuo_core::sse`], which
+//! `attenuo connect` reads with too): lines end in `\n`, `\r\n` or `\r`; an empty line ends
+//! an event; several `data:` lines of one event are joined with `\n`; one space after the
+//! colon is dropped; a final event that is not terminated by an empty line
 //! is discarded (a client would discard it too). A UTF-8 byte order mark that opens the stream
 //! is dropped, as clients drop it, and an event that is not UTF-8 ends the stream with an
 //! error: a client that decodes leniently would read it, so the proxy must not relay what it
-//! could not read (SR-77).
+//! could not read (SR-77). Every event goes out with `\n` line ends only, so a client that
+//! knows no other line end reads the same events as the proxy did.
 
 use std::io;
 
@@ -77,7 +79,7 @@ impl SseRewriter {
     /// Feed a chunk of the stream; returns the bytes of every event completed by it, rewritten.
     /// `f` is called with the parsed JSON of each event that carries valid JSON `data`, and may
     /// modify it. Such an event is re-serialized (so duplicate object keys cannot survive);
-    /// an event with no data is emitted byte for byte, one whose data does not parse is dropped.
+    /// an event with no data is emitted as it came (but for its line ends, all `\n`), one whose data does not parse is dropped.
     ///
     /// # Errors
     ///
@@ -106,61 +108,13 @@ impl SseRewriter {
 }
 
 /// Byte offset just past the first complete event in `buf` (past its terminating empty line).
+/// The rules are those `attenuo connect` reads with ([`attenuo_core::sse`]).
 fn find_event_end(buf: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    let mut line_start = 0;
-    while i < buf.len() {
-        let term = match buf[i] {
-            b'\n' => 1,
-            b'\r' => match buf.get(i + 1) {
-                Some(b'\n') => 2,
-                Some(_) => 1,
-                // `\r` last in the buffer: it may be the first half of `\r\n`.
-                None => return None,
-            },
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let empty_line = i == line_start;
-        i += term;
-        if empty_line {
-            return Some(i);
-        }
-        line_start = i;
-    }
-    None
+    attenuo_core::sse::event_end(buf, 0).ok()
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                lines.push(&text[start..i]);
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                lines.push(&text[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    if start < bytes.len() {
-        lines.push(&text[start..]);
-    }
-    lines
+    attenuo_core::sse::lines(text)
 }
 
 /// Split `buf`, which holds whole events (as [`frame_stream`] and [`rewrite_stream`] emit
@@ -261,24 +215,12 @@ pub(crate) fn message_event(message: &Value) -> Vec<u8> {
 
 /// The values of an event's `data` lines.
 fn data_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("data"))
-        .filter_map(|rest| {
-            // `data:value` or `data: value`; a bare `data` line is an empty data line.
-            if rest.is_empty() {
-                Some("")
-            } else {
-                rest.strip_prefix(':')
-                    .map(|v| v.strip_prefix(' ').unwrap_or(v))
-            }
-        })
-        .collect()
+    attenuo_core::sse::data_values(lines)
 }
 
 /// Run `f` over the JSON `data` of one whole `event` and write the event to `out`: re-encoded
-/// (other fields kept) when the data is JSON, byte for byte when it has no data, and not at
-/// all when its data does not parse (SR-80).
+/// (other fields kept) when the data is JSON, as it came (line ends written `\n`) when it has
+/// no data, and not at all when its data does not parse (SR-80).
 pub(crate) fn rewrite_event(
     event: &[u8],
     f: &mut impl FnMut(&mut Value),
@@ -293,7 +235,7 @@ pub(crate) fn rewrite_event(
         .flatten();
     let Some(mut message) = parsed else {
         if data.is_empty() {
-            out.extend_from_slice(event);
+            out.extend_from_slice(&attenuo_core::sse::with_lf(event));
         } else {
             // Data the proxy cannot parse, which a client with another JSON parser may still
             // read: `f` never saw it, so it is not relayed (SR-80).
@@ -326,9 +268,10 @@ pub(crate) fn rewrite_event(
     Ok(())
 }
 
-/// Incremental SSE event splitter that emits complete events byte for byte, holding back a
-/// partial one. Used where the proxy relays a stream unchanged but must be able to append an
-/// event of its own at any point (see [`crate::guard`]).
+/// Incremental SSE event splitter that emits complete events as they came (but for line ends,
+/// written `\n`, [`attenuo_core::sse::with_lf`]), holding back a partial one. Used where the
+/// proxy relays a stream unchanged but must be able to append an event of its own at any point
+/// (see [`crate::guard`]).
 pub struct SseFramer {
     buf: Vec<u8>,
     limit: usize,
@@ -357,7 +300,7 @@ impl SseFramer {
     }
 
     /// Feed a chunk; returns the bytes of every event it completes, unchanged, but for a byte
-    /// order mark that opens the stream, which is dropped.
+    /// order mark that opens the stream, which is dropped, and line ends, all written `\n`.
     ///
     /// # Errors
     ///
@@ -383,7 +326,19 @@ impl SseFramer {
                 "SSE event is not UTF-8",
             ));
         }
-        Ok(self.buf.drain(..end).collect())
+        let events: Vec<u8> = self.buf.drain(..end).collect();
+        Ok(lf_only(events))
+    }
+}
+
+/// `events` (whole events) with every line end written as `\n`
+/// ([`attenuo_core::sse::with_lf`]): what the proxy relays is framed the same way for a
+/// client that knows only `\n` line ends as for one that knows `\r` too, so no client can read
+/// an event the proxy did not screen.
+fn lf_only(events: Vec<u8>) -> Vec<u8> {
+    match attenuo_core::sse::with_lf(&events) {
+        std::borrow::Cow::Borrowed(_) => events,
+        std::borrow::Cow::Owned(lf) => lf,
     }
 }
 
@@ -608,16 +563,32 @@ mod tests {
     }
 
     #[test]
-    fn framer_emits_whole_events_unchanged() {
+    fn framer_emits_whole_events_with_lf_line_ends() {
         let whole = "event: message\r\ndata: {\"a\":1}\r\n\r\n: ping\n\ndata: x\rdata: y\r\r\n";
+        // The same events, every line end (`\r\n`, `\r`, `\n`) written `\n`.
+        let lf = "event: message\ndata: {\"a\":1}\n\n: ping\n\ndata: x\ndata: y\n\n";
         for cut in 0..whole.len() {
             let (a, b) = whole.as_bytes().split_at(cut);
             let mut f = SseFramer::new();
             let mut out = f.push(a).unwrap();
             out.extend(f.push(b).unwrap());
             out.extend(f.push(b"\n").unwrap());
-            assert_eq!(out, format!("{whole}\n").as_bytes(), "cut at {cut}");
+            assert_eq!(out, format!("{lf}\n").as_bytes(), "cut at {cut}");
         }
+        // A bare `\r\r` ends an event for the proxy: a client that knows only `\n` sees the
+        // same two events.
+        let mut f = SseFramer::new();
+        assert_eq!(
+            f.push(b"data: {\"id\":null,\r\r\"error\":{\"code\":-32001}}\n\n")
+                .unwrap(),
+            b"data: {\"id\":null,\n\n\"error\":{\"code\":-32001}}\n\n"
+        );
+        // The rewriter too, for an event it passes on without data.
+        let mut r = SseRewriter::new();
+        assert_eq!(
+            r.push(b": c\r\rid: 1\r\n\r\n", &mut |_| {}).unwrap(),
+            b": c\n\nid: 1\n\n"
+        );
         let mut f = SseFramer::new();
         assert_eq!(f.push(b"data: 1\n\ndata: 2\n").unwrap(), b"data: 1\n\n");
         assert_eq!(f.push(b"\n").unwrap(), b"data: 2\n\n");

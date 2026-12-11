@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -737,6 +738,9 @@ def answers(msg: dict[str, Any], request_id: int | None, null_error: bool = True
     return msg_id == request_id
 
 
+_SSE_LINE_END = re.compile(r"\r\n|\r")
+
+
 def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[str, Any] | None:
     """The JSON-RPC response in a plain JSON or ``text/event-stream`` body: with
     ``request_id``, only a response to that request."""
@@ -747,9 +751,13 @@ def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[
             return None
         return v if isinstance(v, dict) and answers(v, request_id) else None
     # An SSE event's data may span several `data:` lines; events are separated by blank lines.
-    for block in text.replace("\r\n", "\n").split("\n\n"):
+    # A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of
+    # the events it screened into one.
+    for block in _SSE_LINE_END.sub("\n", text).split("\n\n"):
         data = "\n".join(
-            line[5:].removeprefix(" ") for line in block.split("\n") if line.startswith("data:")
+            line[5:].removeprefix(" ") if line != "data" else ""
+            for line in block.split("\n")
+            if line == "data" or line.startswith("data:")
         )
         if not data.strip():
             continue

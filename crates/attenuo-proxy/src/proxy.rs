@@ -1337,14 +1337,20 @@ async fn adopt_session(
 /// body that cannot be read does elsewhere: `502` `upstream_body_too_large` over the bound,
 /// `504` `upstream_timeout` past the deadline, `502` `upstream_unreachable` when the
 /// connection fails; it counts as failed. An SSE answer is relayed as it streams and not looked
-/// at here.
+/// at here: it does not fail. Any other answer (no body, no `Content-Type`, another media type)
+/// fails: it holds no answer to `initialize`.
 async fn initialize_failed(
     state: &AppState,
     deadline: tokio::time::Instant,
     response: &mut Response,
 ) -> bool {
-    if media_of_headers(response.headers()) != Media::Json {
-        return false;
+    match media_of_headers(response.headers()) {
+        Media::Json => {}
+        // Relayed as it streams, and not looked at: binds.
+        Media::EventStream => return false,
+        // No body that can answer `initialize` (none, no `Content-Type`, another type, which
+        // the client gets as `application/octet-stream`): no session the client can use.
+        Media::Other => return true,
     }
     let limit = state.max_upstream_body;
     let mut stream = std::mem::take(response.body_mut()).into_data_stream();
@@ -1600,10 +1606,12 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Is `value` a session id the MCP specification allows: non-empty, visible ASCII only
-/// (`0x21..=0x7E`)?
+/// Is `value` a session id the proxy takes: non-empty, visible ASCII only (`0x21..=0x7E`), as
+/// the MCP specification allows, and at most
+/// [`attenuo_core::session_id::MAX_SESSION_ID_BYTES`] long, the bound `attenuo connect`
+/// holds to as well ([`attenuo_core::session_id::is_valid_session_id`]).
 fn is_valid_session_id(value: &[u8]) -> bool {
-    !value.is_empty() && value.iter().all(|b| (0x21..=0x7E).contains(b))
+    attenuo_core::session_id::is_valid_session_id(value)
 }
 
 /// The request's `Mcp-Session-Id`, checked (SR-27). More than one such header, or a value
@@ -1644,8 +1652,8 @@ fn with_session_header(mut headers: HeaderMap, session_id: Option<&str>) -> Head
 }
 
 /// Drop every `Mcp-Session-Id` of an upstream response unless there is exactly one and it is
-/// visible ASCII, so a client never sees two session ids, or one the proxy could not bind
-/// (SR-27).
+/// one the proxy takes ([`is_valid_session_id`]: visible ASCII, at most 256 bytes), so a
+/// client never sees two session ids, or one the proxy could not bind (SR-27).
 fn sanitize_session_header(headers: &mut HeaderMap) {
     let mut values = headers.get_all(HEADER_MCP_SESSION_ID).iter();
     let Some(first) = values.next() else {
@@ -1847,6 +1855,13 @@ async fn passthrough_request(
         }
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
+        // The client is done with the session: its binding is released whatever the upstream
+        // answers (`405`, which MCP allows, a `5xx`, no answer), so a session the upstream
+        // will not end does not hold one of the principal's places until its TTL. Only the
+        // owner's `DELETE` releases it.
+        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
+            state.sessions.remove_if_owned(&server, sid, o);
+        }
         let limit = state.max_upstream_body;
         let version = protocol_version_of(&headers);
         let mut req_headers =
@@ -1863,7 +1878,8 @@ async fn passthrough_request(
                 return two_content_types_response(&server);
             }
             // Refused for attenuo's own credentials, not the agent's token: `502`, the body
-            // unread, and the session left as it is (a `DELETE` did not end it).
+            // unread, and the upstream's session left as it is (a `DELETE` did not end it,
+            // though the proxy's binding of it is released).
             Ok(resp) if refuses_proxy_auth(resp.status()) => {
                 return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
@@ -1936,11 +1952,6 @@ async fn passthrough_request(
             session_id.as_deref(),
             &response,
         );
-        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
-            if response.status().is_success() {
-                state.sessions.remove_if_owned(&server, sid, o);
-            }
-        }
         // A `GET` or `DELETE` never opens a session: a new id on its answer is removed.
         adopt_session(
             &state,
@@ -3424,6 +3435,11 @@ fn stream_response(
     let headers = resp.headers().clone();
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
     let body = match guard {
+        // Unguarded (the answer to a `DELETE`): an SSE body is still framed and screened as
+        // every other is, so no client reads an event the proxy did not.
+        None if is_event_stream(&headers) => Body::from_stream(prelude.chain(disown_stream(
+            crate::sse::frame_stream(resp.bytes_stream(), limit),
+        ))),
         None => {
             let raw = resp
                 .bytes_stream()

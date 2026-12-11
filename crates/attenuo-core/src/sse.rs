@@ -1,0 +1,243 @@
+//! The framing of a `text/event-stream` body (Server-Sent Events), as the WHATWG SSE
+//! specification gives it: a line ends in `\r\n`, `\r` or `\n`; an empty line ends an event;
+//! a field is the text before the first `:` of a line, its value the text after it, less one
+//! leading space; a line with no `:` is a field with an empty value; a line that starts with
+//! `:` is a comment.
+//!
+//! The proxy screens an SSE answer with these rules, and `attenuo connect` reads one with the
+//! same rules, so the two cannot see different events in the same bytes: an upstream that
+//! frames its events with a bare `\r` cannot get the connector to read an event the proxy did
+//! not screen.
+
+/// Where the first event of `buf` ends, scanning from `from`: `Ok` with the offset just past
+/// the empty line that ends it, or `Err` with the offset to scan from once more bytes came.
+/// `from` is `0`, the start of an event, or an offset an earlier `Err` gave for the same
+/// buffer.
+///
+/// A `\r` that is the last byte of `buf` may be the first half of `\r\n`: it ends nothing yet.
+///
+/// # Errors
+///
+/// No event ends in `buf`: the `Err` holds the start of the line that is not complete yet.
+pub fn event_end(buf: &[u8], from: usize) -> Result<usize, usize> {
+    let mut i = from;
+    let mut line_start = from;
+    while let Some(&b) = buf.get(i) {
+        let term = match b {
+            b'\n' => 1,
+            b'\r' => match buf.get(i + 1) {
+                Some(b'\n') => 2,
+                Some(_) => 1,
+                None => return Err(line_start),
+            },
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let empty_line = i == line_start;
+        i += term;
+        if empty_line {
+            return Ok(i);
+        }
+        line_start = i;
+    }
+    Err(line_start)
+}
+
+/// The lines of `text`, each without its end (`\r\n`, `\r` or `\n`). A last line with no end
+/// is a line too.
+pub fn lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\n' => {
+                out.push(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                out.push(&text[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// One line read as a field: its name and value. `None` for an empty line and a comment.
+pub fn field(line: &str) -> Option<(&str, &str)> {
+    if line.is_empty() || line.starts_with(':') {
+        return None;
+    }
+    Some(match line.split_once(':') {
+        Some((name, value)) => (name, value.strip_prefix(' ').unwrap_or(value)),
+        None => (line, ""),
+    })
+}
+
+/// The values of the `data` fields of `lines`, in order.
+pub fn data_values<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    lines
+        .iter()
+        .filter_map(|l| field(l))
+        .filter(|(name, _)| *name == "data")
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// `event` (whole lines, as [`event_end`] cuts them) with every line end written as `\n`.
+/// Borrowed when it holds no `\r`. A client that splits lines on `\n` only, and events on
+/// `\n\n` only, then reads the same lines and events as one that follows the specification.
+pub fn with_lf(event: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !event.contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(event);
+    }
+    let mut out = Vec::with_capacity(event.len());
+    let mut i = 0;
+    while let Some(&b) = event.get(i) {
+        if b == b'\r' {
+            out.push(b'\n');
+            i += if event.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn events(buf: &[u8]) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Ok(end) = event_end(buf, start) {
+            out.push(&buf[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    #[test]
+    fn an_event_ends_at_an_empty_line_whatever_ends_the_lines() {
+        // LF, CRLF, CR, and each mixed with the others.
+        for (buf, want) in [
+            (
+                &b"data: 1\n\ndata: 2\n\n"[..],
+                vec![&b"data: 1\n\n"[..], b"data: 2\n\n"],
+            ),
+            (
+                b"data: 1\r\n\r\ndata: 2\r\n\r\n",
+                vec![b"data: 1\r\n\r\n", b"data: 2\r\n\r\n"],
+            ),
+            (
+                b"data: 1\r\rdata: 2\r\r\n",
+                vec![b"data: 1\r\r", b"data: 2\r\r\n"],
+            ),
+            (
+                b"data: 1\r\ndata: 2\n\r\n",
+                vec![b"data: 1\r\ndata: 2\n\r\n"],
+            ),
+            (
+                b"data: 1\n\r\ndata: 2\r\n\n",
+                vec![b"data: 1\n\r\n", b"data: 2\r\n\n"],
+            ),
+            (b"data: 1\r\n\rx", vec![b"data: 1\r\n\r"]),
+        ] {
+            assert_eq!(events(buf), want, "{:?}", String::from_utf8_lossy(buf));
+        }
+        // `\r\r` inside what an LF-only reader takes for one line ends the event.
+        let body = b"data: {\"id\":null,\r\r\"error\":{\"code\":-32001}}\n\n";
+        assert_eq!(events(body).len(), 2);
+    }
+
+    #[test]
+    fn a_last_cr_waits_for_the_next_byte() {
+        assert_eq!(event_end(b"data: 1\n\r", 0), Err(8));
+        assert_eq!(event_end(b"data: 1\n\r\n", 0), Ok(10));
+        assert_eq!(event_end(b"data: 1\r", 0), Err(0));
+        assert_eq!(event_end(b"data: 1\r\r", 0), Err(8));
+        assert_eq!(event_end(b"data: 1\r\rx", 0), Ok(9));
+        assert_eq!(event_end(b"data: 1", 0), Err(0));
+        assert_eq!(event_end(b"", 0), Err(0));
+    }
+
+    #[test]
+    fn a_scan_resumes_where_it_stopped() {
+        let whole = b"id: 1\r\ndata: a\r\ndata: b\r\n\r\nrest";
+        for cut in 0..whole.len() {
+            let mut buf = whole[..cut].to_vec();
+            let from = match event_end(&buf, 0) {
+                Ok(end) => {
+                    assert_eq!(end, 27, "{cut}");
+                    continue;
+                }
+                Err(from) => from,
+            };
+            buf.extend_from_slice(&whole[cut..]);
+            assert_eq!(event_end(&buf, from), Ok(27), "{cut}");
+        }
+    }
+
+    #[test]
+    fn lines_end_in_cr_lf_or_crlf() {
+        assert_eq!(lines("a\nb\r\nc\rd"), vec!["a", "b", "c", "d"]);
+        assert_eq!(lines("a\r\r\nb\n"), vec!["a", "", "b"]);
+        assert_eq!(lines(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn fields_follow_the_specification() {
+        assert_eq!(field("data: x"), Some(("data", "x")));
+        assert_eq!(field("data:x"), Some(("data", "x")));
+        assert_eq!(field("data:  x"), Some(("data", " x")));
+        assert_eq!(field("data"), Some(("data", "")));
+        assert_eq!(field("id:7"), Some(("id", "7")));
+        assert_eq!(field(": keep-alive"), None);
+        assert_eq!(field(""), None);
+        assert_eq!(field("dataX: y"), Some(("dataX", "y")));
+        assert_eq!(
+            data_values(&lines("data: a\r: c\rdata\rdata:b\rid: 1")),
+            vec!["a", "", "b"]
+        );
+    }
+
+    #[test]
+    fn line_ends_become_lf() {
+        assert_eq!(
+            &*with_lf(b"data: a\r\rdata: b\r\n\r\n"),
+            b"data: a\n\ndata: b\n\n"
+        );
+        assert!(matches!(
+            with_lf(b"data: a\n\n"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // The events and lines read back are those of the original.
+        let raw = b"data: {\"a\":\r\rdata: 1}\r\n\r\n";
+        let lf = with_lf(raw);
+        let text = std::str::from_utf8(&lf).unwrap();
+        assert_eq!(
+            text.split("\n\n").filter(|e| !e.is_empty()).count(),
+            events(raw).len()
+        );
+    }
+}

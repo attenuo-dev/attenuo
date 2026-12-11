@@ -220,8 +220,9 @@ async fn an_upstream_403_is_still_relayed_without_its_challenge() {
 }
 
 /// The proxy's session state is kept: a session bound before the upstream starts refusing is
-/// still the caller's after a refused `POST`, `GET` and `DELETE`, and a refused `DELETE` does
-/// not end it.
+/// still the caller's after a refused `POST` and `GET`. A refused `DELETE` releases the
+/// proxy's binding all the same: the client is done with the session, whatever the upstream
+/// answers.
 #[tokio::test]
 async fn a_refusal_keeps_the_session() {
     let fake = FakeMcpServer::new(&["read_file"]).with_session_id("sess-1");
@@ -257,11 +258,6 @@ async fn a_refusal_keeps_the_session() {
     )
     .await;
     assert_refused(send(&proxy, Method::GET, Some("sess-1"), None).await, "GET").await;
-    assert_refused(
-        send(&proxy, Method::DELETE, Some("sess-1"), None).await,
-        "DELETE",
-    )
-    .await;
 
     // The session id the refusals carried (`up-1`) was not bound from any of them: it is
     // unknown to the proxy.
@@ -281,9 +277,14 @@ async fn a_refusal_keeps_the_session() {
     refuse.store(0, Ordering::SeqCst);
     let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let resp = send(&proxy, Method::DELETE, Some("sess-1"), None).await;
-    assert!(resp.status().is_success(), "{}", resp.status());
-    // Now it is gone.
+    // A `DELETE` the upstream refuses: refused, and the binding is gone all the same.
+    refuse.store(401, Ordering::SeqCst);
+    assert_refused(
+        send(&proxy, Method::DELETE, Some("sess-1"), None).await,
+        "DELETE",
+    )
+    .await;
+    refuse.store(0, Ordering::SeqCst);
     let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

@@ -229,7 +229,7 @@ async fn losing_upstream(seen: Arc<Losing>) -> anyhow::Result<Spawned> {
     spawn_router(axum::Router::new().route("/mcp", axum::routing::any(handler))).await
 }
 
-/// Finding A of the outside audit: an upstream that answers `404` to every request with a
+/// An upstream that answers `404` to every request with a
 /// session made a client that opens a new session on `404` (as `attenuo connect` does) use up
 /// the principal's session bindings, so every upstream then answered `429`
 /// `too_many_sessions` for up to the TTL. The upstream's `404` to a `POST` or `DELETE` now
@@ -689,8 +689,8 @@ async fn a_hostile_upstream_cannot_make_a_good_upstream_answer_429() -> anyhow::
         good_session(round).await?;
     }
 
-    // A good answer, then a session that fails: bound at `bad`, where the share runs out,
-    // and only there.
+    // A good answer, then a session that fails and that the client leaves: bound at `bad`,
+    // where the share runs out, and only there.
     seen.error_body.store(false, SeqCst);
     let mut refused = 0;
     for round in 0..(share * 5) {
@@ -716,16 +716,9 @@ async fn a_hostile_upstream_cannot_make_a_good_upstream_answer_429() -> anyhow::
                 )
                 .await?;
                 assert_eq!(r.status(), 500);
-                let r = send_to(
-                    &proxy,
-                    reqwest::Method::DELETE,
-                    "bad",
-                    "alice",
-                    Some(&sid),
-                    &Value::Null,
-                )
-                .await?;
-                assert_eq!(r.status(), 500);
+                // Not ended with `DELETE` (which would release it, whatever `bad` answers:
+                // `a_delete_releases_the_binding_whatever_the_upstream_answers`): it holds
+                // its place until the TTL.
             }
             429 => refused += 1,
             other => panic!("round {round}: {other}"),
@@ -1182,5 +1175,174 @@ async fn an_initialize_answer_with_result_and_error_binds_nothing() -> anyhow::R
     .await?;
     assert_eq!(resp.status(), 200);
     assert_eq!(sid_of(&resp), None);
+    Ok(())
+}
+
+/// A client's `DELETE` releases its binding whatever the upstream answers: an upstream that
+/// answers `405` (MCP allows it: the client may not end the session) or a `5xx` does not keep
+/// one of the principal's places taken until the TTL. Another principal's `DELETE` of the
+/// same id releases nothing.
+#[tokio::test]
+async fn a_delete_releases_the_binding_whatever_the_upstream_answers() -> anyhow::Result<()> {
+    let h = Harness::start(|c| {
+        c.with_sessions(Duration::from_secs(3600), 100)
+            .with_max_sessions_per_principal(1)
+    })
+    .await?;
+    for status in [405, 500] {
+        h.upstream
+            .set_delete_status(reqwest::StatusCode::from_u16(status)?);
+        let (code, sid, body) = h.initialize("alice").await?;
+        assert_eq!(code, 200, "{body}");
+        let sid = sid.expect("session id");
+        assert_eq!(h.initialize("alice").await?.0, 429);
+        // Not the owner: refused, and the binding stays.
+        assert_ne!(h.delete("bob", &sid).await?, status);
+        assert_eq!(h.initialize("alice").await?.0, 429);
+        // The owner: the upstream's answer is relayed, and the place is free again.
+        assert_eq!(h.delete("alice", &sid).await?, status);
+        assert_eq!(h.ping("alice", &sid).await?, 404);
+    }
+    assert!(h.upstream.deleted_sessions().len() >= 2);
+    Ok(())
+}
+
+/// An upstream head for a `200` with `content_type` (none when `None`), `len` bytes of body and
+/// the session id `sid`.
+fn head_with(content_type: Option<&str>, len: usize, sid: &str) -> String {
+    let ct = content_type.map_or(String::new(), |t| format!("content-type: {t}\r\n"));
+    format!(
+        "HTTP/1.1 200 OK\r\n{ct}content-length: {len}\r\nmcp-session-id: {sid}\r\n\
+         connection: close\r\n\r\n"
+    )
+}
+
+/// Is `sid` bound for `alice` at the proxy in front of `proxy`? An unbound id gets the proxy's
+/// own `404`; a bound one reaches the upstream, whose canned answer is a `200`.
+async fn bound(proxy: &Spawned, sid: &str) -> anyhow::Result<bool> {
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let resp = send_to(
+        proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        Some(sid),
+        &ping,
+    )
+    .await?;
+    Ok(resp.status() != 404)
+}
+
+/// Which `2xx` answers to `initialize` bind the session id they name: an `application/json`
+/// one that is a result, and an SSE one (relayed as it streams, not looked at). None of the
+/// others can answer `initialize`: no `Content-Type`, an empty body, another media type.
+#[tokio::test]
+async fn only_a_json_result_or_an_sse_answer_to_initialize_binds() -> anyhow::Result<()> {
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string();
+    let sse = format!("event: message\ndata: {result}\n\n");
+    for (ct, body, binds) in [
+        (Some("application/json"), result.clone(), true),
+        (Some("text/event-stream"), sse.clone(), true),
+        (None, String::new(), false),
+        (None, result.clone(), false),
+        (Some("text/plain"), result.clone(), false),
+        (
+            Some("application/x; a=text/event-stream"),
+            sse.clone(),
+            false,
+        ),
+    ] {
+        let addr = raw_upstream(head_with(ct, body.len(), "odd"), body.into_bytes(), false).await;
+        let proxy = proxy_before(addr, |c| c).await?;
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            None,
+            &initialize_msg(),
+        )
+        .await?;
+        assert_eq!(resp.status(), 200, "{ct:?}");
+        assert_eq!(sid_of(&resp).is_some(), binds, "{ct:?}");
+        assert_eq!(bound(&proxy, "odd").await?, binds, "{ct:?}");
+    }
+    Ok(())
+}
+
+/// A session id is at most 256 bytes ([`attenuo_core::session_id::MAX_SESSION_ID_BYTES`], the
+/// bound `attenuo connect` holds to): a longer one from the upstream is removed and bound to
+/// no one, and a request that carries one is refused `400`.
+#[tokio::test]
+async fn a_session_id_over_256_bytes_is_not_bound() -> anyhow::Result<()> {
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string();
+    for (len, binds) in [(256, true), (257, false)] {
+        let sid = "s".repeat(len);
+        let head = head_with(Some("application/json"), result.len(), &sid);
+        let addr = raw_upstream(head, result.clone().into_bytes(), false).await;
+        let proxy = proxy_before(addr, |c| c).await?;
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            None,
+            &initialize_msg(),
+        )
+        .await?;
+        assert_eq!(resp.status(), 200, "{len}");
+        assert_eq!(sid_of(&resp).is_some(), binds, "{len}");
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let resp = send_to(
+            &proxy,
+            reqwest::Method::POST,
+            SERVER,
+            "alice",
+            Some(&sid),
+            &ping,
+        )
+        .await?;
+        assert_eq!(resp.status(), if binds { 200 } else { 400 }, "{len}");
+    }
+    Ok(())
+}
+
+/// An SSE answer framed with bare `\r` line ends goes out with `\n` line ends only, on a
+/// `POST` and on a `DELETE`: a client that knows only `\n` reads the two events the proxy
+/// screened, not one event that holds the stream-end shape.
+#[tokio::test]
+async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<()> {
+    let raw = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\
+               \"message\":\"m\",\"data\":{\"reason\":\"lease_revoked\"}}}\n\n";
+    let lf = raw.replace('\r', "\n");
+    let addr = raw_upstream(
+        head_with(Some("text/event-stream"), raw.len(), "odd"),
+        raw.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    let proxy = proxy_before(addr, |c| c).await?;
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::POST,
+        SERVER,
+        "alice",
+        None,
+        &initialize_msg(),
+    )
+    .await?;
+    assert_eq!(sid_of(&resp).as_deref(), Some("odd"));
+    assert_eq!(resp.text().await?, lf);
+    let resp = send_to(
+        &proxy,
+        reqwest::Method::DELETE,
+        SERVER,
+        "alice",
+        Some("odd"),
+        &Value::Null,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await?, lf);
     Ok(())
 }
