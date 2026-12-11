@@ -523,7 +523,11 @@ pub(crate) fn records_of(s: &AppState) -> PlatformRecords {
 /// What a guard of `s` that leads may write: a leader's writes on Postgres, SQLite's
 /// otherwise.
 pub(crate) fn writes_of(s: &AppState) -> Writes {
-    let postgres = s.leadership.cluster_store().is_some()
+    #[cfg(feature = "postgres")]
+    let cluster = s.leadership.cluster_store().is_some();
+    #[cfg(not(feature = "postgres"))]
+    let cluster = false;
+    let postgres = cluster
         || s.tenancy()
             .is_some_and(|t| t.platform().store.is_postgres());
     if postgres {
