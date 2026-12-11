@@ -26,6 +26,10 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - BREAKING (CLI): `attenuo store import` no longer refuses every SQLite file that holds a tenant's audit chain (`tenant_chains`) or the tenancy marker (`tenancy_enabled`): it copies a store tenancy was turned on for (see Added), and refuses with the codes listed there instead (`tenant_rows_without_tenancy` for tenant rows in a file without the marker, `tenancy_marker_mismatch` or `tenancy_records_mismatch` for a marker the chains do not bear out). A script that matched the two old codes must match the new ones. A file written by a 0.3.0 server never holds either, since tenancy cannot be turned on.
 - BREAKING (Rust API): `attenuo_audit::postgres::ImportReport` has the new fields `chains`, `tenancy` and `markers`, and `ImportStep` the new variants `TenantAnchorTriggerOff` and `TenantChains`. Code that builds the report literally or matches the steps exhaustively must add them.
 
+### Fixed
+
+- Postgres (experimental): a leader's lease connection opened again now always passes the full rollback check before it is used. The tick looks at the connection before it renews, and only a break it saw there made the check owed; a backend that ended just after that look (its end read at the next call) had the renewal open a new connection and renew on it with no check, so a database behind the sink was not found at that reconnect.
+
 ## [0.3.0] - 2026-12-10
 
 Upgrading from 0.2.1 migrates the database from schema version 5 to 20, and that cannot be undone: back up the database first. Many entries below are marked BREAKING; read them and the [upgrade notes](docs/release/0.3.0.md#upgrade-from-021) before you upgrade. The Security section has fixes that change what some clients and MCP servers see. Postgres with high availability, and console sign-in through an identity provider, are experimental. Multi-tenancy is partly built but cannot be turned on in this release. Customer-held encryption keys are partly built too, and `[encryption]` is refused at start. attenuo is still pre-alpha and has not been used in production.
