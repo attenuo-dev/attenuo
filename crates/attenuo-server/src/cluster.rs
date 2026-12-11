@@ -3414,6 +3414,7 @@ mod tests {
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),
             ("tenancy/policy_reload.rs", ".replace_others(", 1, GUARDED),
+            ("tenancy/names.rs", ".replace_others(", 1, GUARDED),
             (
                 "tenancy/mod.rs",
                 "hold_memory(",

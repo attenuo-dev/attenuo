@@ -4480,6 +4480,53 @@ async fn retire_on(node: &Node, tenant: &str) -> Result<Value, crate::error::Api
     .await
 }
 
+/// A retire with no tenants reload after it: the retire's unit writes the digests in force
+/// without the tenant and drops it from the leader's registry, so the next node's takeover,
+/// which refuses the retired directory, finds the same digests and leads (no
+/// `cluster_digest_mismatch`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_after_a_retire_with_no_reload_leads() {
+    let Some(db) = Db::new("a_takeover_after_a_retire_with_no_reload_leads").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "display_name = \"Beta\"\n");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let named = |node: &Node| {
+        crate::cluster_status::in_memory(node.state())
+            .json()
+            .contains("tenant:acme")
+    };
+    assert!(named(&a), "a disabled tenant has its digest in force");
+    retire_on(&a, "acme").await.unwrap();
+    // The leader's registry no longer has the tenant, with no reload.
+    assert!(!named(&a));
+    let why = last_error_on(&a, "acme").expect("retired");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(a.state().tenants().others().entries["acme"].spec.is_none());
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(
+        b.eventually_serving().await.is_some(),
+        "the takeover finds the digests in force it computes"
+    );
+    let why = last_error_on(&b, "acme").expect("refused at the takeover");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(b
+        .state()
+        .tenants()
+        .routable(&attenuo_core::TenantId::parse("beta").unwrap())
+        .is_some());
+}
+
 /// `tenant`'s `last_error` on `node`.
 fn last_error_on(node: &Node, tenant: &str) -> Option<String> {
     node.state().tenants().others().entries[tenant]

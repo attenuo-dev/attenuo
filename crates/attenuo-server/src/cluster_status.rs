@@ -252,6 +252,17 @@ impl Digests {
         }
     }
 
+    /// Take out `name`'s digests (its files' and its keys'): what [`set_tenants`] and
+    /// [`set_tenant_keys`] give once its spec is dropped (a retired name's tenant).
+    ///
+    /// [`set_tenants`]: Self::set_tenants
+    /// [`set_tenant_keys`]: Self::set_tenant_keys
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn drop_tenant(&mut self, name: &str) {
+        self.0.remove(&format!("{TENANT_PREFIX}{name}"));
+        self.0.remove(&format!("{TENANT_KEYS_PREFIX}{name}"));
+    }
+
     /// Replace the tenants' digests with those of `tenants` (each loaded tenant's).
     pub(crate) fn set_tenants(&mut self, tenants: &crate::tenancy::Tenants) {
         self.0.retain(|k, _| !k.starts_with(TENANT_PREFIX));
@@ -2064,6 +2075,66 @@ pub(crate) fn record_reload_with<'a>(
         ),
     };
     Ok((None, id))
+}
+
+/// The digests in force a change unit of a leader on Postgres writes with its own rows: the
+/// in-force lock, held until [`InForceUnit::write`] is done or dropped, the digests in memory
+/// edited by `edit`, and their signer. `None` off a leader's term on Postgres.
+#[cfg(feature = "postgres")]
+pub(crate) struct InForceUnit<'a> {
+    /// Done once the memory matches [`digests`](Self::digests); dropped before, it records
+    /// the digests in memory again ([`InForceWrite`]).
+    pub(crate) write: InForceWrite<'a>,
+    /// The term's epoch.
+    pub(crate) epoch: u64,
+    /// The edited digests, as JSON.
+    pub(crate) digests: String,
+    /// The key the record of the digests in force is signed with ([`in_force_signer`]).
+    pub(crate) signer: attenuo_token::DetachedSigner,
+}
+
+/// [`InForceUnit`] for `state` with the digests in memory edited by `edit`.
+///
+/// # Errors
+///
+/// No key signs the record ([`in_force_signer`]).
+#[cfg(feature = "postgres")]
+pub(crate) fn in_force_unit<'a>(
+    state: &'a AppState,
+    edit: impl FnOnce(&mut Digests),
+) -> Result<Option<InForceUnit<'a>>, String> {
+    let (Some(_), Some(crate::cluster::Scope::Term { epoch, .. })) = (
+        state.leadership.cluster_store(),
+        crate::cluster::Scope::current(),
+    ) else {
+        return Ok(None);
+    };
+    let lock = state
+        .leadership
+        .in_force_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let write = InForceWrite {
+        state,
+        epoch,
+        done: false,
+        _lock: lock,
+    };
+    let signer = match in_force_signer(state, None) {
+        Ok(s) => s,
+        Err(why) => {
+            write.done();
+            return Err(why);
+        }
+    };
+    let mut digests = in_memory(state);
+    edit(&mut digests);
+    Ok(Some(InForceUnit {
+        write,
+        epoch,
+        digests: digests.json(),
+        signer,
+    }))
 }
 
 /// A reload on a leader on Postgres serving the term of `epoch` ([`record_reload`]).

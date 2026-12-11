@@ -135,7 +135,9 @@ pub(crate) struct Verdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LastAct {
     None,
-    Retired,
+    /// Retired by the record with this id.
+    Retired(String),
+    /// Served again by the record with this id.
     Reused(String),
 }
 
@@ -178,13 +180,13 @@ impl Guard<'_> {
                 })?
             };
             match (row.state, last) {
-                (NameState::Served, LastAct::Retired) => {
+                (NameState::Served, LastAct::Retired(record)) => {
                     // The row was not changed after the records (a stop between them): the name
                     // is retired. Fail closed, and put the row right where the store may.
                     let reason = self.retired_reason(&id, dir, None)?;
                     if self.writes != Writes::None {
-                        let id_text = row.record_id.clone().unwrap_or_default();
-                        self.repair_retired(&id, &id_text)?;
+                        // The row names the record that retired it, as a retire's own write does.
+                        self.repair_retired(&id, &record)?;
                     }
                     verdict.refused.insert(dir.name.to_owned(), reason);
                 }
@@ -274,7 +276,7 @@ impl Guard<'_> {
                 if self.twin(&id, tool)? {
                     if best.as_ref().is_none_or(|(seq, _)| e.seq > *seq) {
                         let act = if tool == TOOL_TENANT_RETIRED {
-                            LastAct::Retired
+                            LastAct::Retired(id)
                         } else {
                             LastAct::Reused(id)
                         };
@@ -753,6 +755,22 @@ fn retire_under_lock(
     reason: &str,
     now: OffsetDateTime,
 ) -> Result<String, ApiError> {
+    let rows = s.unscoped_audit().tenant_names().map_err(|e| {
+        tracing::error!(error = %e, "retire: the tenant names cannot be read");
+        names_unavailable()
+    })?;
+    // A retired name first: once retired, the registry holds the tenant with no spec.
+    match rows.iter().find(|r| &r.tenant == tenant) {
+        None => return Err(crate::tenancy::routes::tenant_unknown()),
+        Some(r) if r.state == NameState::Retired => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "tenant_name_retired",
+                "the name is retired already; nothing changed",
+            ));
+        }
+        Some(_) => {}
+    }
     // The tenant as the last tenants reload left it: a directory must be a disabled
     // tenant's, loaded with no error, or not be there at all.
     if let Some(e) = s.tenants().others().entries.get(tenant.as_str()) {
@@ -765,21 +783,6 @@ fn retire_under_lock(
                  files load) or has no directory is retired; nothing was retired",
             ));
         }
-    }
-    let rows = s.unscoped_audit().tenant_names().map_err(|e| {
-        tracing::error!(error = %e, "retire: the tenant names cannot be read");
-        names_unavailable()
-    })?;
-    match rows.iter().find(|r| &r.tenant == tenant) {
-        None => return Err(crate::tenancy::routes::tenant_unknown()),
-        Some(r) if r.state == NameState::Retired => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "tenant_name_retired",
-                "the name is retired already; nothing changed",
-            ));
-        }
-        Some(_) => {}
     }
     let platform = crate::routes::platform_audit(s)?;
     let args = json!({"tenant": tenant.as_str(), "reason": reason});
@@ -817,7 +820,13 @@ fn retire_under_lock(
             );
         }
     };
-    // The tenant's own chain first: its history ends with why.
+    // A leader on Postgres writes the digests in force without the tenant with the retire:
+    // every takeover after it refuses the directory and drops the tenant, so digests in force
+    // that still named it would refuse the takeover (`cluster_digest_mismatch`).
+    #[cfg(feature = "postgres")]
+    let in_force = crate::cluster_status::in_force_unit(s, |d| d.drop_tenant(tenant.as_str()))
+        .map_err(|why| crate::routes::not_audited(TOOL_TENANT_RETIRED, &ApiError::internal(why)))?;
+    // The tenant's own chain first: its history ends with the retire.
     let tenant_chain = s.stores_of(tenant.clone()).audit;
     if let Err(e) = append(
         &tenant_chain,
@@ -837,6 +846,11 @@ fn retire_under_lock(
     ) {
         let unit = || -> Result<(), AuditError> {
             let change = store.begin_change_in(platform.tenant())?;
+            if let Some(u) = &in_force {
+                if let Err(e) = change.record_in_force(u.epoch, &u.digests, &u.signer) {
+                    return Err(change.abandon(e).error);
+                }
+            }
             if let Err(e) = change.retire_name(tenant, &id_text, now) {
                 return Err(change.abandon(e).error);
             }
@@ -854,6 +868,11 @@ fn retire_under_lock(
             follow_up(&tenant_chain);
             if e.may_be_in_log() {
                 follow_up(&platform);
+                // The unit may have committed: the tenant is dropped as retired (fail closed),
+                // and the digests in force are recorded again from memory as `in_force` drops.
+                drop_retired(s, tenant);
+            } else if let Some(u) = in_force {
+                u.write.done();
             }
             if matches!(&e, AuditError::Tenancy { code, .. } if *code == NAME_RETIRED) {
                 return Err(ApiError::new(
@@ -863,6 +882,10 @@ fn retire_under_lock(
                 ));
             }
             return Err(refused(e));
+        }
+        drop_retired(s, tenant);
+        if let Some(u) = in_force {
+            u.write.done();
         }
         return Ok(id_text);
     }
@@ -874,9 +897,14 @@ fn retire_under_lock(
         follow_up(&tenant_chain);
         if e.may_be_in_log() {
             follow_up(&platform);
+            drop_retired(s, tenant);
         }
         return Err(refused(e));
     }
+    // Both records are written: the name is retired. Elsewhere than in a leader's change
+    // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
+    // when there are any, are recorded from memory as `in_force` drops.
+    drop_retired(s, tenant);
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
         // Both records are written: the name is retired, and the next start or tenants
         // reload reads them back and retires the row.
@@ -889,6 +917,32 @@ fn retire_under_lock(
         return Err(names_unavailable());
     }
     Ok(id_text)
+}
+
+/// After a retire: `tenant` keeps nothing it had, as a tenants reload that refuses its
+/// directory leaves it (no spec, no grant; its `last_error` says the name is retired), so the
+/// registry and the digests in force no longer name it before the next reload.
+fn drop_retired(s: &AppState, tenant: &TenantId) {
+    let mut next = (*s.tenants().others()).clone();
+    let Some(e) = next.entries.get_mut(tenant.as_str()) else {
+        return;
+    };
+    e.spec = None;
+    e.loaded_at = None;
+    e.last_error = Some(format!(
+        "tenant `{tenant}`: {NAME_RETIRED}: the name was retired and is not served"
+    ));
+    let changed = s.leadership.change_memory(|c| {
+        s.tenants().replace_others(c, next);
+        s.admin_access.forget_tenant(tenant.as_str());
+    });
+    if let Err(e) = changed {
+        // A node that no longer leads: the next leader's takeover refuses the directory.
+        tracing::warn!(tenant = %tenant, error = ?e, "retire: the registry was not changed");
+        return;
+    }
+    crate::cluster_status::prune_kept(s);
+    crate::tenancy::forget_unserved(s);
 }
 
 /// The reason of a retire's follow-up `deny`.

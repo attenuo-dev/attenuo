@@ -13,7 +13,7 @@ use attenuo_audit::{
     AuditSink as _, ExportSinkSpec, ExportStart, NameState, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
-use attenuo_core::{Decision, TenantId};
+use attenuo_core::{Decision, RecordKind, TenantId};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
@@ -297,6 +297,18 @@ impl Server {
     /// chain, one id) and nothing else: what a stop between the records and the row leaves.
     /// With `twin` false, the platform chain's record is left out.
     fn records_only(&self, tenant: &str, tool: &str, twin: bool) -> String {
+        let twin = twin.then_some((tool, RecordKind::Admin, Decision::Allow));
+        self.records_with_twin(tenant, tool, twin)
+    }
+
+    /// [`records_only`](Self::records_only) with the platform chain's record, when written,
+    /// of the tool, kind and decision given (same id).
+    fn records_with_twin(
+        &self,
+        tenant: &str,
+        tool: &str,
+        twin: Option<(&str, RecordKind, Decision)>,
+    ) -> String {
         let t = TenantId::parse(tenant).unwrap();
         let record = crate::routes::admin_record(
             &crate::takeover::who(),
@@ -313,13 +325,28 @@ impl Server {
             .audit
             .append(record.clone())
             .unwrap();
-        if twin {
+        if let Some((tool, kind, decision)) = twin {
+            let mut twin = record;
+            twin.tool = tool.to_owned();
+            twin.kind = kind;
+            twin.decision = decision;
             crate::routes::platform_audit(&self.state)
                 .unwrap()
-                .append(record)
+                .append(twin)
                 .unwrap();
         }
         id
+    }
+
+    /// The record id `tenant`'s row names.
+    fn row_record(&self, tenant: &str) -> Option<String> {
+        self.state
+            .unscoped_audit()
+            .tenant_names()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tenant.as_str() == tenant)
+            .and_then(|r| r.record_id)
     }
 }
 
@@ -746,10 +773,16 @@ async fn a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_s
     f.tenant("acme", true);
     f.tenant("beta", true);
     let s = f.start();
-    s.records_only("acme", TOOL_TENANT_RETIRED, true);
+    let retired = s.records_only("acme", TOOL_TENANT_RETIRED, true);
     s.records_only("beta", TOOL_TENANT_RETIRED, false);
-    // A tenants reload reads them back too, and the tenant served till now keeps nothing.
+    let ended = s.state.admin_access.ended_for("acme");
+    // A tenants reload reads them back too, and the tenant served till now keeps nothing: no
+    // spec, no key, no platform access grant.
     let body = s.reload().await;
+    assert!(s.state.admin_access.ended_for("acme") > ended);
+    assert_eq!(s.state.admin_access.ended_for("beta"), 0);
+    // The row names the record that retired the name.
+    assert_eq!(s.row_record("acme"), Some(retired.clone()));
     let acme = body["changes"]["refused"]
         .as_array()
         .unwrap()
@@ -764,6 +797,7 @@ async fn a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_s
     drop(s);
     let s = f.start();
     assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert_eq!(s.row_record("acme"), Some(retired));
     assert!(!s.serves("acme"));
     assert!(s
         .last_error("acme")
@@ -771,6 +805,129 @@ async fn a_stop_between_a_retires_records_and_its_row_is_put_right_at_the_next_s
         .contains("tenant_name_retired"));
     assert_eq!(s.row("beta"), Some(NameState::Served));
     assert!(s.serves("beta"));
+}
+
+/// The repair at a start, not a reload, also names the record that retired the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_repairs_a_retire_with_its_own_record_id() {
+    let f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    let retired = s.records_only("acme", TOOL_TENANT_RETIRED, true);
+    drop(s);
+    let s = f.start();
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert_eq!(s.row_record("acme"), Some(retired));
+    assert!(!s.serves("acme"));
+}
+
+/// A twin counts only as the same act: the platform chain's record of the same id but of
+/// another tool, another kind or another decision is no twin, and the name stays served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_of_another_tool_kind_or_decision_does_not_count() {
+    let f = Fixture::new();
+    let cases = [
+        (
+            "t-tool",
+            TOOL_TENANT_NAME_REUSED,
+            RecordKind::Admin,
+            Decision::Allow,
+        ),
+        (
+            "t-kind",
+            TOOL_TENANT_RETIRED,
+            RecordKind::Decision,
+            Decision::Allow,
+        ),
+        (
+            "t-deny",
+            TOOL_TENANT_RETIRED,
+            RecordKind::Admin,
+            Decision::Deny,
+        ),
+        (
+            "t-same",
+            TOOL_TENANT_RETIRED,
+            RecordKind::Admin,
+            Decision::Allow,
+        ),
+    ];
+    for (t, ..) in &cases {
+        f.tenant(t, true);
+    }
+    let s = f.start();
+    for (t, tool, kind, decision) in &cases {
+        s.records_with_twin(
+            t,
+            TOOL_TENANT_RETIRED,
+            Some((tool, *kind, decision.clone())),
+        );
+    }
+    s.reload().await;
+    for (t, ..) in &cases[..3] {
+        assert_eq!(s.row(t), Some(NameState::Served), "{t}");
+        assert!(s.serves(t), "{t}");
+    }
+    assert_eq!(s.row("t-same"), Some(NameState::Retired));
+    assert!(!s.serves("t-same"));
+}
+
+/// The newest act wins by its seq: a retire written after a reuse (both stopped before their
+/// rows) leaves the name retired, and a reuse after a retire serves it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_newest_act_of_a_name_wins() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    f.tenant("beta", false);
+    let s = f.start();
+    for t in ["acme", "beta"] {
+        assert_eq!(s.retire(t).await.0, StatusCode::OK, "{t}");
+    }
+    // acme: reused, then retired again; beta: retired again, then reused.
+    s.records_only("acme", TOOL_TENANT_NAME_REUSED, true);
+    s.records_only("acme", TOOL_TENANT_RETIRED, true);
+    s.records_only("beta", TOOL_TENANT_RETIRED, true);
+    s.records_only("beta", TOOL_TENANT_NAME_REUSED, true);
+    f.tenant("acme", true);
+    f.tenant("beta", true);
+    drop(s);
+    let s = f.start();
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert!(!s.serves("acme"));
+    assert_eq!(s.row("beta"), Some(NameState::Served));
+    assert!(s.serves("beta"));
+}
+
+/// Records whose twin was never written are passed over: a reuse with its twin, then a newer
+/// reuse that stopped before its twin, still serves the name again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_act_with_no_twin_is_passed_over() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    s.records_only("acme", TOOL_TENANT_NAME_REUSED, true);
+    s.records_only("acme", TOOL_TENANT_NAME_REUSED, false);
+    s.records_only("acme", TOOL_TENANT_NAME_REUSED, false);
+    f.tenant("acme", true);
+    drop(s);
+    let s = f.start();
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert!(s.serves("acme"));
+}
+
+/// A retire with no tenants reload after it: the registry already holds the tenant as
+/// refused for its retired name (no spec, `last_error` says so), as the next reload would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_drops_the_tenant_from_the_registry_at_once() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    assert!(s.state.tenants().others().entries["acme"].spec.is_some());
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    let entry = s.state.tenants().others().entries["acme"].clone();
+    assert!(entry.spec.is_none());
+    assert!(entry.last_error.unwrap().contains("tenant_name_retired"));
 }
 
 /// A stop between a reuse's records and its row: the next start on SQLite serves the row,
