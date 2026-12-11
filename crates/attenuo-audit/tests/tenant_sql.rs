@@ -160,6 +160,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
          does not import; it reads no row's data",
     ),
     (
+        "attenuo-audit/src/sqlite/tenant_import.rs",
+        "SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors",
+        "`attenuo tenant import`: every key id that signed a row of any chain of the target, \
+         every tenant's, so that a source key that serves another chain is refused \
+         (`key_shared`); it reads the key ids only",
+    ),
+    (
         "attenuo-audit/src/sqlite/span_counts.rs",
         "DELETE FROM run_span_counts",
         "the repair at open of rows that are not well formed (a count that is not a positive \
@@ -169,6 +176,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
 
 /// `(file under crates, snippet, why it needs no tenant)`, for the Postgres store.
 const PG_NO_TENANT: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/trust.rs",
+        "SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors",
+        "`attenuo tenant import`: every key id that signed a row of any chain of the target, \
+         every tenant's, so that a source key that serves another chain is refused \
+         (`key_shared`); it reads the key ids only",
+    ),
     (
         "attenuo-audit/src/postgres/enable.rs",
         "SELECT EXISTS (SELECT 1 FROM chain_meta LIMIT 1)",
@@ -530,6 +544,14 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          tenant chains (`chain_meta`, `tenant_audit_heads`), read with no fence by the full \
          rollback check, which a standby and a node taking over run; each chain is then read \
          in a transaction of its own tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/tenant_import.rs",
+        "Scope::Platform",
+        1,
+        "`attenuo tenant import`: its transaction checks that no tenant's row holds the new \
+         tenant's name, a key id or an id of the copy, every tenant's rows; it writes the new \
+         tenant's rows under that tenant's setting, which platform scope does not replace",
     ),
 ];
 

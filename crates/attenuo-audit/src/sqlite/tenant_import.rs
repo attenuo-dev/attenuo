@@ -19,36 +19,6 @@ use crate::tenant_import::command::{
 };
 use crate::tenant_import::marker_key;
 
-/// The tables of a SQLite store that hold rows of one tenant (every one with a `tenant`
-/// column): an import refuses a tenant that holds a row in any of them.
-const TENANT_TABLES: &[&str] = &[
-    "leases",
-    "lease_bindings",
-    "lease_subjects",
-    "lease_resources",
-    "lease_cnf",
-    "hop_limits",
-    "lease_sessions",
-    "run_labels",
-    "run_spans",
-    "run_span_counts",
-    "approvals",
-    "budget_counters",
-    "budget_charges",
-    "user_windows",
-    "user_window_charges",
-    "used_credentials",
-    "notice_outbox",
-    "chain_meta",
-    "tenant_audit",
-    "tenant_checkpoints",
-    "tenant_audit_anchors",
-    "tenant_export_cursors",
-    "encryption_keys",
-    "encryption_state",
-    "encryption_forget",
-];
-
 fn err(e: rusqlite::Error) -> TenantImportError {
     TenantImportError::Error(AuditError::from(e))
 }
@@ -119,10 +89,12 @@ pub(crate) fn tenant_import_into(
     let triggers = triggers(&tx).map_err(TenantImportError::Error)?;
     write(&tx, &prepared, &triggers).map_err(TenantImportError::Failed)?;
     if prepared.dry_run {
-        tx.rollback().map_err(|e| TenantImportError::Failed(e.into()))?;
+        tx.rollback()
+            .map_err(|e| TenantImportError::Failed(e.into()))?;
         return Ok(TenantImportReport::DryRun(Box::new(prepared.marker)));
     }
-    tx.commit().map_err(|e| TenantImportError::Failed(e.into()))?;
+    tx.commit()
+        .map_err(|e| TenantImportError::Failed(e.into()))?;
     Ok(TenantImportReport::Imported(Box::new(prepared.marker)))
 }
 
@@ -183,23 +155,6 @@ fn check_target(
     if let Some(text) = meta(tx, &marker_key(&p.tenant))? {
         return p.already(&text).map(Some);
     }
-    for table in TENANT_TABLES {
-        let used: bool = tx
-            .query_row(
-                &format!(
-                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE tenant = ?1 COLLATE BINARY)"
-                ),
-                [t],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        if used {
-            return Err(TenantImportError::refused(
-                codes::TENANT_EXISTS,
-                format!("the target holds rows of tenant {t} in table {table}"),
-            ));
-        }
-    }
     let state: Option<String> = tx
         .query_row(
             "SELECT state FROM tenant_names WHERE tenant = ?1 COLLATE BINARY",
@@ -213,6 +168,36 @@ fn check_target(
             codes::TENANT_NAME_RETIRED,
             format!("the name {t} is retired: a retired name is not given to an import"),
         ));
+    }
+    // Every table of the file with a `tenant` column, read from the file itself, so that a
+    // table a later schema adds is never missed.
+    let mut stmt = tx
+        .prepare(
+            "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) p \
+             WHERE m.type = 'table' AND p.name = 'tenant' ORDER BY m.name COLLATE BINARY",
+        )
+        .map_err(err)?;
+    let tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .and_then(Iterator::collect)
+        .map_err(err)?;
+    drop(stmt);
+    for table in &tables {
+        let used: bool = tx
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE tenant = ?1 COLLATE BINARY)"
+                ),
+                [t],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if used {
+            return Err(TenantImportError::refused(
+                codes::TENANT_EXISTS,
+                format!("the target holds rows of tenant {t} in table {table}"),
+            ));
+        }
     }
     let mut stmt = tx
         .prepare(
@@ -361,15 +346,11 @@ fn read_back(tx: &Connection, tenant: &str) -> Result<Vec<TableDigest>, AuditErr
         while let Some(row) = rows.next()? {
             let mut values = Vec::with_capacity(columns.len());
             for (i, (column, ty)) in columns.iter().zip(&types).enumerate() {
-                let v = crate::sqlite::import_source::value_of(
-                    row,
-                    i,
-                    *ty,
-                    c.target,
-                    column,
-                    &|| String::new(),
-                )
-                .map_err(|e| AuditError::Storage(e.to_string()))?;
+                let v =
+                    crate::sqlite::import_source::value_of(row, i, *ty, c.target, column, &|| {
+                        String::new()
+                    })
+                    .map_err(|e| AuditError::Storage(e.to_string()))?;
                 values.push(v);
             }
             d.row(&values);

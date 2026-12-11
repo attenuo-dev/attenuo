@@ -129,7 +129,8 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// its tests, `tenancy/keys.rs`, `tenancy/key_reload.rs`), the platform chain's lane
 /// (`tenancy/workers.rs`), its rollback check (`rollback.rs`), the store's refusal to prune
 /// it (`chains.rs`), the store import that moves the platform chain to Postgres
-/// (`sqlite/import_source.rs`), the platform's writers (the choice point and its guard in
+/// (`sqlite/import_source.rs`), the twin record of a tenant's import, which the leader
+/// writes to the platform chain (`tenant_import.rs`), the platform's writers (the choice point and its guard in
 /// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
 /// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
 /// (`chain_share.rs`, `postgres/mod.rs`). `platform` is also an ordinary word in code (a field, a variable, a
@@ -146,6 +147,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-audit/src/postgres/mod.rs",
         "attenuo-server/src/cluster_status.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
+        "attenuo-audit/src/tenant_import.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
         "attenuo-server/src/state.rs",

@@ -35,8 +35,8 @@ pub(crate) mod command;
 
 #[cfg(feature = "postgres")]
 pub use command::{
-    codes, tenant_import, TenantImport, TenantImportError, TenantImportReport,
-    TenantImportTarget, DEFAULT_MAX_ROWS, FUTURE_SLACK, TOKENS_NOTE,
+    codes, tenant_import, TenantImport, TenantImportError, TenantImportReport, TenantImportTarget,
+    DEFAULT_MAX_ROWS, FUTURE_SLACK, TOKENS_NOTE,
 };
 
 /// The prefix of the `audit_meta` key of a tenant's import marker.
@@ -145,7 +145,12 @@ impl TenantImportMarker {
         let keys = marker.parse_keys().map_err(|e| bad(&e))?;
         let kids: Vec<&str> = keys.kids().collect();
         if marker.source_kids.is_empty()
-            || kids != marker.source_kids.iter().map(String::as_str).collect::<Vec<_>>()
+            || kids
+                != marker
+                    .source_kids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
         {
             return Err(bad("does not name exactly the keys it holds"));
         }
@@ -394,22 +399,26 @@ fn progress_with(
         Some(_) => true,
     };
     let platform = TenantId::platform();
-    let platform_done = match store.chain_entry_by_record_id(
-        &platform,
-        &marker.platform_record_id.to_string(),
-    ) {
-        Ok(Some(e)) => {
-            if !is_the_record(&e.record, &marker, tenant, ImportRecord::Platform, &platform) {
-                return Err(mismatch(format!(
-                    "the platform chain's record with the id the import marker of tenant \
+    let platform_done =
+        match store.chain_entry_by_record_id(&platform, &marker.platform_record_id.to_string()) {
+            Ok(Some(e)) => {
+                if !is_the_record(
+                    &e.record,
+                    &marker,
+                    tenant,
+                    ImportRecord::Platform,
+                    &platform,
+                ) {
+                    return Err(mismatch(format!(
+                        "the platform chain's record with the id the import marker of tenant \
                      `{tenant}` names is not its `tenant.import` record"
-                )));
+                    )));
+                }
+                true
             }
-            true
-        }
-        Ok(None) => false,
-        Err(e) => return Err(e),
-    };
+            Ok(None) => false,
+            Err(e) => return Err(e),
+        };
     let marker = Box::new(marker);
     if tenant_done && platform_done {
         Ok(ImportProgress::Done(marker))
@@ -466,9 +475,7 @@ pub fn complete_import(
         hook(ImportPoint::BeforeTenant)?;
         let record = import_record(&marker, tenant, ImportRecord::Tenant, now);
         let entry: AuditEntry = store.chain_append(tenant, record, opts).map_err(unknown)?;
-        let v2_from = store
-            .chain_meta(tenant)?
-            .map_or(0, |m| m.v2_from_seq());
+        let v2_from = store.chain_meta(tenant)?.map_or(0, |m| m.v2_from_seq());
         if entry.seq != v2_from {
             return Err(AuditError::Tenancy {
                 code: TENANT_IMPORT_PENDING,

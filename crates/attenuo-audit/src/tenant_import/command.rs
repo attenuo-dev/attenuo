@@ -557,9 +557,8 @@ fn public_jwks(jwks: &serde_json::Value, kids: &BTreeSet<String>) -> serde_json:
         .filter_map(|k| {
             let kid = k.get("kid")?.as_str()?;
             let x = k.get("x")?.as_str()?;
-            kids.contains(kid).then(|| {
-                serde_json::json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": x})
-            })
+            kids.contains(kid)
+                .then(|| serde_json::json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": x}))
         })
         .collect();
     keys.sort_by(|a, b| a["kid"].as_str().cmp(&b["kid"].as_str()));
@@ -688,10 +687,7 @@ fn read_chain(
     for a in &source.anchors {
         match rfc3339(&a.anchor.at) {
             Some(t) if t > late => {
-                return future(format!(
-                    "the anchor through seq {}",
-                    a.anchor.through_seq
-                ))
+                return future(format!("the anchor through seq {}", a.anchor.through_seq))
             }
             Some(_) => {}
             None => {
@@ -853,6 +849,28 @@ fn source_digest(import: &ChainImport, digests: &[TableDigest]) -> String {
     attenuo_core::digest::sha256_bytes(all.as_bytes())
 }
 
+/// The kids an import marker's text names, in `source_kids` or in `source_jwks`, read as
+/// loosely as JSON allows (nothing for text that is not JSON).
+fn marker_kids(text: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let listed = v
+        .get("source_kids")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str);
+    let in_jwks = v
+        .get("source_jwks")
+        .and_then(|j| j.get("keys"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.get("kid").and_then(serde_json::Value::as_str));
+    listed.chain(in_jwks).map(str::to_owned).collect()
+}
+
 impl Prepared {
     /// Refuse a key of the source that the target holds: one `held_kids` names, one that
     /// signed a row of any chain of the target (`signed`), or one of another import's marker
@@ -871,16 +889,16 @@ impl Prepared {
                 .entry(kid)
                 .or_insert_with(|| "a chain of the target store".into());
         }
-        let others: Vec<(String, TenantImportMarker)> = markers
+        // Every kid another marker names, read loosely: a marker in another form (or one that
+        // does not parse) still names keys that are taken.
+        let others: Vec<(&String, String)> = markers
             .iter()
-            .filter_map(|(k, v)| TenantImportMarker::parse(v).ok().map(|m| (k.clone(), m)))
+            .flat_map(|(key, text)| marker_kids(text).into_iter().map(move |kid| (key, kid)))
             .collect();
-        for (key, m) in &others {
-            for kid in &m.source_kids {
-                holders
-                    .entry(kid)
-                    .or_insert_with(|| format!("the import {key}"));
-            }
+        for (key, kid) in &others {
+            holders
+                .entry(kid)
+                .or_insert_with(|| format!("the import {key}"));
         }
         if let Some((kid, what)) = self
             .marker
@@ -890,9 +908,7 @@ impl Prepared {
         {
             return Err(TenantImportError::refused(
                 codes::KEY_SHARED,
-                format!(
-                    "the source's key {kid} is held by {what}: a key never serves two chains"
-                ),
+                format!("the source's key {kid} is held by {what}: a key never serves two chains"),
             ));
         }
         Ok(())
@@ -900,7 +916,9 @@ impl Prepared {
 
     /// The tables whose unique column holds a value the target holds too (`found`, per
     /// [`copied`] table), as a refusal naming the table and its first ten values.
-    pub(crate) fn refuse_collisions(found: &[(usize, Vec<String>)]) -> Result<(), TenantImportError> {
+    pub(crate) fn refuse_collisions(
+        found: &[(usize, Vec<String>)],
+    ) -> Result<(), TenantImportError> {
         for (i, values) in found {
             if values.is_empty() {
                 continue;

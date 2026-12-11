@@ -1219,7 +1219,10 @@ impl Batch {
 }
 
 /// A row of Postgres decoded by the spec's types; a boolean as 0 or 1.
-pub(crate) fn values_of(row: &tokio_postgres::Row, spec: &TableSpec) -> Result<Vec<Value>, AuditError> {
+pub(crate) fn values_of(
+    row: &tokio_postgres::Row,
+    spec: &TableSpec,
+) -> Result<Vec<Value>, AuditError> {
     spec.columns
         .iter()
         .enumerate()
@@ -1281,7 +1284,11 @@ fn holds_nul_escape(record_json: &str) -> bool {
 /// The checks of a row beyond its types (which [`Source::rows`] checks), for what the Postgres
 /// store refuses and SQLite let through: a record holding U+0000, an export cursor past the
 /// head (`head_seq`, the newest retained entry, or the prune boundary).
-pub(crate) fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+pub(crate) fn row_check(
+    spec: &TableSpec,
+    values: &[Value],
+    head_seq: u64,
+) -> Result<(), ImportError> {
     // A value a `CHECK` of the Postgres table refuses (finding D6): refused here, with its
     // table, row and column, and not at its insert halfway through the copy.
     let bad = |row: String, column: &str, value: String, rule: &str| {

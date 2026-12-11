@@ -1,3 +1,288 @@
-//! The marker and the records of an import.
+//! The marker and the records of an import: a marker reads back only in the form the import
+//! writes it, and each record binds the values of the marker.
 
 use super::*;
+
+fn jwks(n: usize) -> serde_json::Value {
+    use base64::Engine as _;
+    let keys: Vec<serde_json::Value> = (0..n)
+        .map(|_| {
+            let i = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+                issuer: "https://attenuo.test".into(),
+                audience: "attenuo".into(),
+                max_depth: 4,
+                default_ttl: time::Duration::minutes(5),
+            });
+            let pem = i.public_key_pem();
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": i.key_id(),
+                "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[12..]),
+            })
+        })
+        .collect();
+    let mut keys = keys;
+    keys.sort_by(|a, b| a["kid"].as_str().cmp(&b["kid"].as_str()));
+    serde_json::json!({ "keys": keys })
+}
+
+fn marker() -> TenantImportMarker {
+    let jwks = jwks(2);
+    let kids = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap().to_owned())
+        .collect();
+    TenantImportMarker {
+        state: IMPORT_MARKER_DONE.into(),
+        source_head_seq: 12,
+        source_head_hash: "ab".repeat(32),
+        source_digest: "cd".repeat(32),
+        source_kids: kids,
+        source_jwks: jwks,
+        operator: "ops".into(),
+        at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        tenant_record_id: Uuid::new_v4(),
+        platform_record_id: Uuid::new_v4(),
+    }
+}
+
+#[track_caller]
+fn mismatch_of(text: &str, why: &str) {
+    match TenantImportMarker::parse(text) {
+        Err(AuditError::Tenancy { code, detail }) => {
+            assert_eq!(code, TENANT_IMPORT_MISMATCH, "{detail}");
+            assert!(detail.contains(why), "{detail}");
+        }
+        other => panic!("expected a mismatch ({why}), got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn refused_marker(m: &TenantImportMarker, why: &str) {
+    mismatch_of(&m.to_text(), why);
+}
+
+#[test]
+fn a_marker_reads_back_as_written() {
+    let m = marker();
+    let text = m.to_text();
+    assert_eq!(TenantImportMarker::parse(&text).unwrap(), m);
+    let keys = m.source_keys().unwrap();
+    assert_eq!(
+        keys.kids().collect::<Vec<_>>(),
+        m.source_kids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(m.subject(), "urn:attenuo:cli:ops");
+    assert_eq!(
+        marker_key(&TenantId::parse("acme").unwrap()),
+        "tenant_import:acme"
+    );
+}
+
+/// A marker in any form but the canonical one, with a member more, or of another state, is not
+/// the import's.
+#[test]
+fn a_marker_in_another_form_is_refused() {
+    let m = marker();
+    let text = m.to_text();
+    let pretty = serde_json::to_string_pretty(&m).unwrap();
+    mismatch_of(&pretty, "form");
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["extra"] = serde_json::json!(1);
+    mismatch_of(&attenuo_core::jcs::to_string(&v).unwrap(), "readable");
+    mismatch_of("not json", "readable");
+    mismatch_of(&" ".repeat(IMPORT_MARKER_MAX + 1), "larger");
+    refused_marker(
+        &TenantImportMarker {
+            state: "pending".into(),
+            ..m.clone()
+        },
+        "state",
+    );
+}
+
+#[test]
+fn a_marker_holds_its_values_to_their_rules() {
+    let m = marker();
+    refused_marker(
+        &TenantImportMarker {
+            operator: "Bad Name".into(),
+            ..m.clone()
+        },
+        "operator",
+    );
+    refused_marker(
+        &TenantImportMarker {
+            platform_record_id: m.tenant_record_id,
+            ..m.clone()
+        },
+        "one id",
+    );
+    refused_marker(
+        &TenantImportMarker {
+            source_head_hash: "AB".repeat(32),
+            ..m.clone()
+        },
+        "hex",
+    );
+    refused_marker(
+        &TenantImportMarker {
+            source_digest: "cd".repeat(31),
+            ..m.clone()
+        },
+        "hex",
+    );
+}
+
+/// The marker's keys are public, and exactly the kids it lists: a kid more, a kid less, a key
+/// with its private part, or no key, is refused.
+#[test]
+fn a_marker_names_exactly_its_public_keys() {
+    let m = marker();
+    let mut fewer = m.clone();
+    fewer.source_kids.pop();
+    refused_marker(&fewer, "exactly");
+    let mut more = m.clone();
+    more.source_kids.push("zz-other".into());
+    refused_marker(&more, "exactly");
+    let mut none = m.clone();
+    none.source_kids.clear();
+    none.source_jwks = serde_json::json!({ "keys": [] });
+    refused_marker(&none, "no Ed25519 key");
+    let mut private = m.clone();
+    private.source_jwks["keys"][0]["d"] = serde_json::json!("AAAA");
+    refused_marker(&private, "private");
+    let mut swapped = m.clone();
+    swapped.source_kids.reverse();
+    refused_marker(&swapped, "exactly");
+}
+
+/// Each record is the import's admin record, with the id the marker minted for it, and an
+/// arguments digest that changes with every value of the marker it binds.
+#[test]
+fn the_records_bind_the_marker() {
+    let m = marker();
+    let acme = TenantId::parse("acme").unwrap();
+    let at = m.at;
+    let t = import_record(&m, &acme, ImportRecord::Tenant, at);
+    let p = import_record(&m, &acme, ImportRecord::Platform, at);
+    assert_eq!(t.id, m.tenant_record_id);
+    assert_eq!(p.id, m.platform_record_id);
+    assert_eq!(t.tool, IMPORT_TOOL);
+    assert_eq!(t.kind, RecordKind::Admin);
+    assert_eq!(t.decision, Decision::Allow);
+    assert_eq!(t.originating_subject, m.subject());
+    assert_ne!(t.arguments_digest, p.arguments_digest);
+    let digest = |m: &TenantImportMarker, tenant: &TenantId| {
+        import_record(m, tenant, ImportRecord::Tenant, at).arguments_digest
+    };
+    let base = digest(&m, &acme);
+    assert_ne!(base, digest(&m, &TenantId::parse("beta").unwrap()));
+    for changed in [
+        TenantImportMarker {
+            source_head_seq: 13,
+            ..m.clone()
+        },
+        TenantImportMarker {
+            source_head_hash: "ef".repeat(32),
+            ..m.clone()
+        },
+        TenantImportMarker {
+            source_digest: "ef".repeat(32),
+            ..m.clone()
+        },
+        TenantImportMarker {
+            source_kids: vec!["other".into()],
+            ..m.clone()
+        },
+        TenantImportMarker {
+            tenant_record_id: Uuid::new_v4(),
+            ..m.clone()
+        },
+        TenantImportMarker {
+            platform_record_id: Uuid::new_v4(),
+            ..m.clone()
+        },
+    ] {
+        assert_ne!(base, digest(&changed, &acme), "{changed:?}");
+    }
+}
+
+/// A record found is the marker's only when it is the one the server writes, stamped for the
+/// chain it was read from; its time is free.
+#[test]
+fn a_record_found_is_held_to_the_marker() {
+    let m = marker();
+    let acme = TenantId::parse("acme").unwrap();
+    let platform = TenantId::platform();
+    let later = m.at + time::Duration::hours(1);
+    let mut found = import_record(&m, &acme, ImportRecord::Tenant, later);
+    found.tenant = Some("acme".into());
+    assert!(is_the_record(
+        &found,
+        &m,
+        &acme,
+        ImportRecord::Tenant,
+        &acme
+    ));
+    assert!(!is_the_record(
+        &found,
+        &m,
+        &acme,
+        ImportRecord::Platform,
+        &acme
+    ));
+    assert!(!is_the_record(
+        &found,
+        &m,
+        &acme,
+        ImportRecord::Tenant,
+        &platform
+    ));
+    let mut other = found.clone();
+    other.reason = "other".into();
+    assert!(!is_the_record(
+        &other,
+        &m,
+        &acme,
+        ImportRecord::Tenant,
+        &acme
+    ));
+    let mut other = found.clone();
+    other.originating_subject = "urn:attenuo:cli:else".into();
+    assert!(!is_the_record(
+        &other,
+        &m,
+        &acme,
+        ImportRecord::Tenant,
+        &acme
+    ));
+    let mut p = import_record(&m, &acme, ImportRecord::Platform, later);
+    p.tenant = Some(platform.as_str().to_owned());
+    assert!(is_the_record(
+        &p,
+        &m,
+        &acme,
+        ImportRecord::Platform,
+        &platform
+    ));
+}
+
+#[test]
+fn the_marker_of_a_tenant_is_found_by_its_key() {
+    let acme = TenantId::parse("acme").unwrap();
+    let markers = vec![
+        ("tenant_import:acm".to_owned(), "a".to_owned()),
+        ("tenant_import:acme".to_owned(), "b".to_owned()),
+        ("tenant_import:acme2".to_owned(), "c".to_owned()),
+    ];
+    assert_eq!(marker_in(&markers, &acme), Some("b"));
+    assert_eq!(marker_in(&markers, &TenantId::parse("beta").unwrap()), None);
+}

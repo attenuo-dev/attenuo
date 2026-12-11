@@ -204,18 +204,6 @@ fn check_target(
     {
         return p.already(&text).map(Some);
     }
-    for table in super::TENANT_TABLES {
-        let sql = static_sql(format!(
-            "SELECT EXISTS (SELECT 1 FROM {table} WHERE tenant = $1)"
-        ));
-        let used: bool = get(&tx.query_one(sql, &[&t]).map_err(failed)?, 0).map_err(failed)?;
-        if used {
-            return Err(TenantImportError::refused(
-                codes::TENANT_EXISTS,
-                format!("the target holds rows of tenant {t} in table {table}"),
-            ));
-        }
-    }
     let state: Option<String> = tx
         .query_opt("SELECT state FROM tenant_names WHERE tenant = $1", &[&t])
         .map_err(failed)?
@@ -227,6 +215,33 @@ fn check_target(
             codes::TENANT_NAME_RETIRED,
             format!("the name {t} is retired: a retired name is not given to an import"),
         ));
+    }
+    // Every table of the schema with a `tenant` column, read from the catalog, so that a
+    // table a later schema adds (and `used_credentials`, which has no policy) is never missed.
+    let tables: Vec<String> = tx
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relkind = 'r' \
+             AND a.attname = 'tenant' AND NOT a.attisdropped ORDER BY 1",
+            &[],
+        )
+        .map_err(failed)?
+        .iter()
+        .map(|r| get(r, 0))
+        .collect::<Result<_, _>>()
+        .map_err(failed)?;
+    for table in &tables {
+        let sql = static_sql(format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE tenant = $1)"
+        ));
+        let used: bool = get(&tx.query_one(sql, &[&t]).map_err(failed)?, 0).map_err(failed)?;
+        if used {
+            return Err(TenantImportError::refused(
+                codes::TENANT_EXISTS,
+                format!("the target holds rows of tenant {t} in table {table}"),
+            ));
+        }
     }
     let signed = super::trust::every_signing_kid(tx).map_err(failed)?;
     p.refuse_shared(&signed, &facts.import_markers)?;
@@ -288,11 +303,7 @@ fn types(c: &crate::tenant_import::command::Copied) -> Vec<Ty> {
 }
 
 /// The copy, the read back and the marker, in `tx`.
-fn write(
-    tx: &mut Tx<'_>,
-    p: &Prepared,
-    budget: std::time::Duration,
-) -> Result<(), AuditError> {
+fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(), AuditError> {
     let t = p.tenant.as_str();
     // The rows go in at the leader epoch the database holds; no node leads (the lease row is
     // locked and not running).
