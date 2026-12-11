@@ -10,8 +10,9 @@
 //! stays absent when it never loaded) and is named in `refused` with the reason. The answer is
 //! `200` whenever the new snapshot was put in force, with `"complete": false` when anything was
 //! refused. A `4xx` or `5xx` answer from a reload means, here as for every other reload of the
-//! admin API, that nothing changed; a partly refused reload did change what is in force, so it
-//! is not one. A client that must notice a refusal reads `complete`.
+//! admin API, that what is in force did not change (the name guard's rows and records,
+//! written before, stay: `crate::tenancy::names`); a partly refused reload did change what is
+//! in force, so it is not one. A client that must notice a refusal reads `complete`.
 
 use std::sync::Arc;
 

@@ -27,13 +27,17 @@
 //!
 //! **Serving a retired name again** is for the same party only: a name is reused to bring the
 //! same tenant back, never to give it to another party (a new party gets a new name). The
-//! refusal names everything the name would take over ([`NameCounts`]) and a digest of it; an
-//! entry `{name, confirm}` of `[tenancy] reuse_names` is taken only while `confirm` is the
-//! digest of the counts now, so any change in between makes it stale. On top, the tenant's
-//! keys must verify the newest checkpoint (or, with none, the newest anchor) of the name's old
-//! chain (`tenant_name_reuse_keys`), so only a holder of the old tenant's key takes its rows
-//! back. Then `tenant.name_reused` is written to the tenant's chain and to the platform's
-//! records, with the counts and the digest, and the row goes `served`. On Postgres the server
+//! refusal names everything the name would take over ([`NameCounts`]) and a digest of it, which
+//! also binds the retire the row names and the digest of the directory's files; an entry
+//! `{name, confirm}` of `[tenancy] reuse_names` is taken only while `confirm` is that digest
+//! now, so any change in between makes it stale. The operator's confirmation is the control:
+//! on top, the keys found under the name (`<keys_directory>/<name>/` or Vault, by name, not
+//! from the tenant's own files) must still verify the newest checkpoint (or, with none, the
+//! newest anchor) of the name's old chain (`tenant_name_reuse_keys`). That shows the key files
+//! under the name are still the old chain's; it proves nothing about who dropped the
+//! directory in. Then `tenant.name_reused` is written to the tenant's chain and to the
+//! platform's records (the arguments' digest, as every admin record), and the row goes
+//! `served`. On Postgres the server
 //! may not move a row from `retired` (`tenant_names_guard`): it checks the confirmation and
 //! refuses with a message that names the owner's step.
 
@@ -388,7 +392,7 @@ impl Guard<'_> {
             return Ok(Some(format!(
                 "tenant `{}`: {REUSE_KEYS}: the confirmation is current but the tenant's keys do \
                  not verify the newest signed checkpoint or anchor of the name's old chain \
-                 ({why}); only the old tenant's key takes its rows back",
+                 ({why}); the key files under the name must still be the old chain's",
                 dir.name
             )));
         }
@@ -680,8 +684,9 @@ fn names_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "server_error",
-        "the tenant names could not be read or written; nothing changed (the cause is in the \
-         server log)",
+        "the tenant names could not be read or written (the cause is in the server log); a \
+         name row the guard wrote before the failure stays, and a retire whose records were \
+         written is retired at the next start or tenants reload",
     )
     .with_code("tenant_names_unavailable")
 }
@@ -701,12 +706,14 @@ struct RetireBody {
 /// ([module docs](self)). Under the tenants reload's lock, so no reload loads the tenant
 /// between the check and the change.
 ///
-/// Writes `tenant.retired` to the tenant's own chain first (its history ends with why), then
+/// Writes `tenant.retired` to the tenant's own chain first (its history ends with the retire;
+/// the record keeps the digest of the arguments, not the reason's text), then
 /// to the platform's records with the same record id, with the row moved to `retired` and
 /// the tenant's export cursors marked inactive: on Postgres in one change unit of the
-/// platform chain, on SQLite the record and then the rows (a stop in between is put right
-/// at the next start or tenants reload, which reads the record back). The tenant's rows and
-/// chain stay.
+/// platform chain with the digests in force without the tenant, on SQLite the record and then
+/// the rows (a stop in between is put right at the next start or tenants reload, which reads
+/// the record back). The tenant leaves the registry at once, as a reload that refuses its
+/// directory leaves it. The tenant's rows and chain stay.
 ///
 /// Answers `{tenant, state: "retired", audit_id}`.
 ///
@@ -718,7 +725,8 @@ struct RetireBody {
 /// name retired already; `400 invalid_request` for a body that is not `{"reason"}` with a
 /// reason of 1 to 500 characters with no control or invisible formatting character; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
-/// retired); `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
+/// retired, unless the store could not tell whether the record landed: then the name may be
+/// retired, and a `GET` of the tenants or the next reload shows it); `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
 /// after the records (on SQLite the next start or tenants reload retires it then).
 pub(crate) async fn retire(
     State(state): State<Arc<AppState>>,
