@@ -115,10 +115,10 @@ sign 211efba6a73b8705 budget 7 good
 checkpoint 14 synchronous=2
 hook checkpoint 14 at 2026-10-23T12:00:15Z
 commit 15 synchronous=2
-sign dad3896863a02243 budget 8 good
+sign cac9678ee5fdd3bb budget 8 good
 checkpoint 15 synchronous=2
 hook checkpoint 15 at 2026-10-23T12:00:14Z
-back: ok 15 [rows 8a334230f2916269]
+back: ok 15 [rows 1b4e8b13d3cc2f1a]
 === append, memory, every 3
 commit 2 synchronous=2
 two: ok 1, ok 2 [rows d0632ede4ddca301]
@@ -146,10 +146,10 @@ sign 211efba6a73b8705 budget 7 good
 checkpoint 14 synchronous=2
 hook checkpoint 14 at 2026-10-23T12:00:15Z
 commit 15 synchronous=2
-sign dad3896863a02243 budget 8 good
+sign cac9678ee5fdd3bb budget 8 good
 checkpoint 15 synchronous=2
 hook checkpoint 15 at 2026-10-23T12:00:14Z
-back: ok 15 [rows 8a334230f2916269]
+back: ok 15 [rows 1b4e8b13d3cc2f1a]
 === append, every 0
 commit 5 synchronous=1
 a: ok 1, ok 2, ok 3, ok 4, ok 5 [rows 10307c8491349525]
@@ -279,75 +279,75 @@ lease gone: Ok(()) [rows 0b3c94de15f2ee0a]
 sink none: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 4 (delivered through none); try again once it has / PruneRefused [rows 0b3c94de15f2ee0a]
 sink degraded: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 4 (delivered through 100, degraded); try again once it has / PruneRefused [rows 0b3c94de15f2ee0a]
 sink short: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 8 (delivered through 7); try again once it has / PruneRefused [rows 0b3c94de15f2ee0a]
-register: Ok(2) [rows b07a5ba9e34b9519]
-export behind: err prune refused (export_behind): [[audit.export]] `strict` has not delivered the records through seq 4: it lets a prune reach seq 0; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows b07a5ba9e34b9519]
-export behind, sink behind too: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 4 (delivered through 3); try again once it has / PruneRefused [rows b07a5ba9e34b9519]
-export behind, archive mismatch too: err prune refused (export_behind): [[audit.export]] `strict` has not delivered the records through seq 4: it lets a prune reach seq 0; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows b07a5ba9e34b9519]
-strict gone: Ok(()) [rows 94ebb56b0d37aee6]
-lag lets 4: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 6; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 94ebb56b0d37aee6]
-expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the log starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 94ebb56b0d37aee6]
-expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the log (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 94ebb56b0d37aee6]
+register: Ok(2) [rows 94175a83eeaf91fd]
+export behind: err prune refused (export_behind): [[audit.export]] `strict` has not delivered the records through seq 4: it lets a prune reach seq 0; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 94175a83eeaf91fd]
+export behind, sink behind too: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 4 (delivered through 3); try again once it has / PruneRefused [rows 94175a83eeaf91fd]
+export behind, archive mismatch too: err prune refused (export_behind): [[audit.export]] `strict` has not delivered the records through seq 4: it lets a prune reach seq 0; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 94175a83eeaf91fd]
+strict gone: Ok(()) [rows 669ab6f9a23f817d]
+lag lets 4: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 6; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 669ab6f9a23f817d]
+expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the log starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 669ab6f9a23f817d]
+expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the log (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 3 good
 sign 27753824b745a59a budget 4 good
-fails at 1: err audit storage error: prune step 1 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 1: err audit storage error: prune step 1 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 5 good
 sign 27753824b745a59a budget 6 good
-fails at 2: err audit storage error: prune step 2 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 2: err audit storage error: prune step 2 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 7 good
 sign 27753824b745a59a budget 8 good
-fails at 3: err audit storage error: prune step 3 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 3: err audit storage error: prune step 3 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 9 good
 sign 27753824b745a59a budget 10 good
-fails at 4: err audit storage error: prune step 4 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 4: err audit storage error: prune step 4 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 11 good
 sign 27753824b745a59a budget 12 good
-fails at 5: err audit storage error: prune step 5 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 5: err audit storage error: prune step 5 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 13 good
 sign 27753824b745a59a budget 14 good
-fails at 6: err audit storage error: prune step 6 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 6: err audit storage error: prune step 6 failed on purpose / Storage [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 15 good
 sign 27753824b745a59a budget 16 down
-anchor not signed: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 94ebb56b0d37aee6]
-trigger: Ok(()) [rows 94ebb56b0d37aee6]
+anchor not signed: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 669ab6f9a23f817d]
+trigger: Ok(()) [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 17 good
 sign 27753824b745a59a budget 18 good
-anchor insert fails: err sqlite error: no anchor / Database [rows 94ebb56b0d37aee6]
-trigger gone: Ok(()) [rows 94ebb56b0d37aee6]
-bad head checkpoint: Ok(()) [rows b16ca3d5fa6fec01]
-corrupt: err corrupt audit entry at seq 14: a stored checkpoint disagrees with the log at its seq / Corrupt [rows b16ca3d5fa6fec01]
-gone: Ok(()) [rows 94ebb56b0d37aee6]
+anchor insert fails: err sqlite error: no anchor / Database [rows 669ab6f9a23f817d]
+trigger gone: Ok(()) [rows 669ab6f9a23f817d]
+bad head checkpoint: Ok(()) [rows 29d7e0e16d0b23ea]
+corrupt: err corrupt audit entry at seq 14: a stored checkpoint disagrees with the log at its seq / Corrupt [rows 29d7e0e16d0b23ea]
+gone: Ok(()) [rows 669ab6f9a23f817d]
 sign 586439f4de941685 budget 19 good
 sign 27753824b745a59a budget 20 good
 prune 4 synchronous=2
 hook checkpoint 14 at 2026-10-24T00:00:00Z
 hook anchor 4 prune 15
 sign 6f8be012cbc2197f budget 21 down
-first, after not signed: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: false } [rows 04102f50c125ac55]
-repeat, expect ok: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 04102f50c125ac55]
-repeat, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 04102f50c125ac55]
-repeat, expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the stored prune through this seq (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 04102f50c125ac55]
-conflict, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 04102f50c125ac55]
-conflict: err prune refused (prune_conflict): the log was already pruned through seq 4 with another archive_sha256 / PruneRefused [rows 04102f50c125ac55]
-repeat while deleting, sink behind: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 04102f50c125ac55]
-in progress: err prune refused (prune_in_progress): the prune through seq 4 is still deleting its rows; try again once it is done / PruneRefused [rows 04102f50c125ac55]
-in progress, below: err prune refused (audit_pruned): the log is already pruned through seq 4; its first retained seq is 5 / PruneRefused [rows 04102f50c125ac55]
-step: PruneStep { through_seq: Some(4), deleted: 3, done: false } [rows ef1f28e597f2f459]
-step: PruneStep { through_seq: Some(4), deleted: 1, done: true } [rows 7a6ff7b242596129]
-anchor not shipped: err prune refused (sink_behind): [audit.sink] has not delivered the anchor of the prune through seq 4 yet; try again once it has / PruneRefused [rows 7a6ff7b242596129]
-anchor not shipped, no sink: err prune refused (prune_not_at_checkpoint): seq 9 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 7a6ff7b242596129]
-shipped: Ok(()) [rows 6d72ea886c14a47b]
-expect from after a prune: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 6d72ea886c14a47b]
-second: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 6d72ea886c14a47b]
-step: PruneStep { through_seq: None, deleted: 0, done: false } [rows 6d72ea886c14a47b]
+first, after not signed: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: false } [rows 89b04182be77a14d]
+repeat, expect ok: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 89b04182be77a14d]
+repeat, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 89b04182be77a14d]
+repeat, expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the stored prune through this seq (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 89b04182be77a14d]
+conflict, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 89b04182be77a14d]
+conflict: err prune refused (prune_conflict): the log was already pruned through seq 4 with another archive_sha256 / PruneRefused [rows 89b04182be77a14d]
+repeat while deleting, sink behind: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 89b04182be77a14d]
+in progress: err prune refused (prune_in_progress): the prune through seq 4 is still deleting its rows; try again once it is done / PruneRefused [rows 89b04182be77a14d]
+in progress, below: err prune refused (audit_pruned): the log is already pruned through seq 4; its first retained seq is 5 / PruneRefused [rows 89b04182be77a14d]
+step: PruneStep { through_seq: Some(4), deleted: 3, done: false } [rows 078b8cdcf5a76136]
+step: PruneStep { through_seq: Some(4), deleted: 1, done: true } [rows eed2b57d5b7fa373]
+anchor not shipped: err prune refused (sink_behind): [audit.sink] has not delivered the anchor of the prune through seq 4 yet; try again once it has / PruneRefused [rows eed2b57d5b7fa373]
+anchor not shipped, no sink: err prune refused (prune_not_at_checkpoint): seq 9 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows eed2b57d5b7fa373]
+shipped: Ok(()) [rows e543a29b615119d7]
+expect from after a prune: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows e543a29b615119d7]
+second: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows e543a29b615119d7]
+step: PruneStep { through_seq: None, deleted: 0, done: false } [rows e543a29b615119d7]
 commit 18 synchronous=1
 sign 6f8be012cbc2197f budget 22 good
 sign 4b3badaabb6be7df budget 23 good
 checkpoint 15,16 synchronous=2
 hook checkpoint 15 at 2026-10-24T00:00:00Z
 hook checkpoint 16 at 2026-10-23T12:01:40Z
-more: ok 16, ok 17, ok 18 [rows 6258d832f9f87d88]
-already: err prune refused (prune_not_at_checkpoint): seq 6 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 6258d832f9f87d88]
-repeat of the first: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Done, shipped_at: Some("2026-10-24T00:00:00Z") }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: Some(Checkpoint { seq: 15, head_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Fwix4aZst-wHj37tqOA3RKJQ2H9dc8dK-Kh1CcYNc-brO1uZWGaR4a2KgvEGpbH1UgEVSGGJPpWFkqa_FLaECQ" }), already: true } [rows 6258d832f9f87d88]
+more: ok 16, ok 17, ok 18 [rows 6ebbb29cd0ff1f24]
+already: err prune refused (prune_not_at_checkpoint): seq 6 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 6ebbb29cd0ff1f24]
+repeat of the first: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Done, shipped_at: Some("2026-10-24T00:00:00Z") }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: Some(Checkpoint { seq: 15, head_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Fwix4aZst-wHj37tqOA3RKJQ2H9dc8dK-Kh1CcYNc-brO1uZWGaR4a2KgvEGpbH1UgEVSGGJPpWFkqa_FLaECQ" }), already: true } [rows 6ebbb29cd0ff1f24]
 === prune, full file
 commit 1 synchronous=2
 r1: ok 1 [rows ccf0e446c967fb48]

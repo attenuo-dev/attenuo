@@ -23,6 +23,7 @@ What that means in practice:
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
 | 0.3.0 | prepared on `main`, not tagged yet | 20 |
+| Unreleased (`main` after 0.3.0) | not released | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -85,7 +86,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.3.0
 
-None yet.
+- **Database, schema 21** (the schema of customer-held encryption keys): back up first, as for 6 to 20. Encryption cannot be turned on yet and nothing writes the new tables. The step makes record ids unique among the rows each audit chain holds: a store that holds one record id twice in a chain (only a store changed outside attenuo can) is refused, names the chain or the index, and stays at schema 20; restore it from a backup. On Postgres the runtime credential can insert such a row at schema 20, so a holder of that credential can block the step; check for duplicates before you migrate if the credential may have leaked. On Postgres the step builds the two unique indexes under an exclusive lock that holds off audit writes, and the time grows with the size of the audit tables. On SQLite the step builds the two record id indexes again, reading each chain once, and copies the export cursor tables. On the experimental Postgres store it rewrites no table. Stop every node of the older build first, then run `attenuo store migrate` with the new CLI, then start the new servers: nodes of an older build refuse schema 21 when they open the store or take the lead. `attenuo store import` needs a source at schema 21: start the new server on the file once, stop it, then import.
 
 ## Upgrading from 0.2.1 to 0.3.0
 

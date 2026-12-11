@@ -23,7 +23,11 @@
 //! the "after" checkpoint of a prune that the signer does not sign leaves the prune made
 //! without it (the next pass signs it). The prune of `live run at the boundary` keeps the
 //! bytes it had: its "before" and "after" checkpoints and its anchor are those recorded
-//! before the change. Set `ATTENUO_PRINT_GOLDEN` to print the runs.
+//! before the change. Recorded again for schema 21: the `back` batch of the runs at
+//! `every 3` writes a record with an id of its own (a record id is in a chain once), which
+//! changes the signature over it and the digest after it, and the export cursors have a
+//! `blind_key_wrapped` column, which changes the digests of the prune guards' rows; nothing
+//! else changed. Set `ATTENUO_PRINT_GOLDEN` to print the runs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -646,7 +650,11 @@ fn appends_on_a_full_file_in_memory_and_without_checkpoints() {
             ],
         );
         r.set(Mode::Good);
-        r.batch("back", recs(14..15), false, &[false]);
+        // `record(14)` with an id of its own: `revocation(14)` above has its id, and a record
+        // id is in a chain once (schema 21).
+        let mut back = record(14);
+        back.id = uuid::Uuid::from_u128(1_014);
+        r.batch("back", vec![back], false, &[false]);
         runs.push(r.events());
     }
 
