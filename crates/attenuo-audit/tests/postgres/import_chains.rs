@@ -934,7 +934,8 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         &format!(
             "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
              WHERE tenant = 'acme' AND seq = 7; \
-             UPDATE x SET seq = 3, entry_hash = '3' || substr(entry_hash, 2); \
+             UPDATE x SET seq = 3, entry_hash = CASE substr(entry_hash, 1, 1) WHEN '3' \
+             THEN '4' ELSE '3' END || substr(entry_hash, 2); \
              INSERT INTO tenant_audit SELECT * FROM x",
             unconstrained("tenant_audit")
         ),
@@ -954,7 +955,8 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         &format!(
             "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
              WHERE tenant = 'platform' AND seq = 2; \
-             UPDATE x SET seq = 0, entry_hash = '0' || substr(entry_hash, 2); \
+             UPDATE x SET seq = 0, entry_hash = CASE substr(entry_hash, 1, 1) WHEN '0' \
+             THEN '1' ELSE '0' END || substr(entry_hash, 2); \
              INSERT INTO tenant_audit SELECT * FROM x",
             unconstrained("tenant_audit")
         ),
@@ -976,7 +978,8 @@ fn the_chain_rows_are_checked_before_anything_is_written() {
         &format!(
             "{} CREATE TEMP TABLE x AS SELECT * FROM tenant_audit \
              WHERE tenant = 'acme' AND seq = 7; \
-             UPDATE x SET seq = 2.5, entry_hash = '2' || substr(entry_hash, 2); \
+             UPDATE x SET seq = 2.5, entry_hash = CASE substr(entry_hash, 1, 1) WHEN '2' \
+             THEN '3' ELSE '2' END || substr(entry_hash, 2); \
              INSERT INTO tenant_audit SELECT * FROM x",
             unconstrained("tenant_audit")
         ),
