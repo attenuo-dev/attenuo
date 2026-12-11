@@ -99,12 +99,11 @@ impl Fixture {
             &mut config,
             &root.join("store"),
         );
-        let f = Self {
+        Self {
             _tmp: tmp,
             root,
             config,
-        };
-        f
+        }
     }
 
     /// `tenant`'s directory with a `tenant.toml` (enabled or not) and an admin of its own.
@@ -850,8 +849,7 @@ fn a_reuse_names_entry_is_checked_at_load() {
                 .as_ref()
                 .unwrap()
                 .check_reuse_names()
-                .err()
-                .expect("refused")
+                .expect_err("refused")
         );
         assert!(err.contains(needle), "{needle}: {err}");
     }

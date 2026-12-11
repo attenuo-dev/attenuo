@@ -93,7 +93,7 @@ pub fn a_name_is_served_once_and_retired_only_from_served(f: &dyn Factory) {
     for reserved in [TenantId::default_tenant(), TenantId::platform()] {
         assert!(
             matches!(
-                log.tenant_names_serve(&[reserved.clone()], later),
+                log.tenant_names_serve(std::slice::from_ref(&reserved), later),
                 Err(AuditError::ChainNotServed(_))
             ),
             "{name}: {reserved}"
