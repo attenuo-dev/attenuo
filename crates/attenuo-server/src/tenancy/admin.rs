@@ -359,6 +359,7 @@ pub(crate) async fn reload_tenants(
                     arguments,
                     now,
                     taken: None,
+                    chain: crate::routes::RecordChain::Platform,
                 },
             )?;
             s.leadership.change_memory(|c| {

@@ -134,6 +134,27 @@ impl<'a> ClusterChange<'a> {
         }
     }
 
+    /// A unit of the chain of `tenant`, not the default one
+    /// ([`ClusterStore::begin_change_in`](super::ClusterStore::begin_change_in)): its records
+    /// go to that chain, in a transaction of that tenant, and its key ceilings are rows of that
+    /// chain.
+    pub(super) fn new_in(audit: &'a PostgresAudit, node_id: &'a str, tenant: &TenantId) -> Self {
+        audit.ensure_threads();
+        Self {
+            unit: PgUnit {
+                audit,
+                tenant: Some(tenant.clone()),
+                st: RefCell::new(UnitState::default()),
+            },
+            node_id,
+        }
+    }
+
+    /// The tenant whose chain the unit's records go to: `None` for the default chain.
+    pub fn tenant(&self) -> Option<&TenantId> {
+        self.unit.tenant.as_ref().filter(|t| !t.is_default())
+    }
+
     /// Write the digests in force at `epoch` (the next seq of that epoch), signed by `signer`
     /// in the unit's transaction, as [`ClusterStore::record_in_force`](super::ClusterStore::record_in_force)
     /// does in one of its own.
@@ -168,12 +189,17 @@ impl<'a> ClusterChange<'a> {
 
     /// Store the ceiling of the dropped key `kid` in the unit's transaction, as
     /// [`ClusterStore::record_key_ceiling`](super::ClusterStore::record_key_ceiling) does in
-    /// one of its own.
+    /// one of its own. In a unit of another chain than the default
+    /// ([`ClusterStore::begin_change_in`](super::ClusterStore::begin_change_in)) the row is that
+    /// chain's, as
+    /// [`ClusterStore::record_chain_key_ceiling`](super::ClusterStore::record_chain_key_ceiling)
+    /// stores it: `signer` must be a key of that chain.
     ///
     /// # Errors
     ///
     /// A signer that gave no signature; a row of that key and signer there already that the
-    /// signer did not make; the fence's refusals; a store fault.
+    /// signer did not make; the guard's refusal of a chain with no head; the fence's
+    /// refusals; a store fault.
     pub fn record_key_ceiling(
         &self,
         kid: &str,
@@ -181,7 +207,7 @@ impl<'a> ClusterChange<'a> {
         ceiling: u64,
         signer: &attenuo_token::DetachedSigner,
     ) -> Result<super::CeilingWrite, AuditError> {
-        let row = super::nodes::signed_ceiling(None, kid, public_key, ceiling, signer)?;
+        let row = super::nodes::signed_ceiling(self.tenant(), kid, public_key, ceiling, signer)?;
         let signer_key = signer.public_key();
         self.unit
             .step(|tx| super::nodes::insert_ceiling(tx, &row, &signer_key).map(End::Commit))

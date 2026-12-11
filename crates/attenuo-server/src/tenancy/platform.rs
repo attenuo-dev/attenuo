@@ -69,6 +69,96 @@ pub(crate) enum PlatformKey {
     Make,
 }
 
+/// What a running server holds of the platform chain: its key once installed (the signer of
+/// the platform's sets, D16 of the tenancy design, and the keys a standby checks them with),
+/// and whether the store is enabled for tenancy, which sends the platform's records to the
+/// platform chain ([`crate::state::AppState::platform_records`]). Set by a start through the
+/// test seams, by a takeover and by the rollback check's loader; never by a request. Once
+/// enabled a store never goes back (its markers are immutable), so the flag is never cleared.
+#[derive(Default)]
+pub(crate) struct PlatformChain {
+    /// The platform key's signer and checkpoint keys, as last installed on the store.
+    keys: std::sync::RwLock<Option<(attenuo_token::DetachedSigner, attenuo_audit::CheckpointKeys)>>,
+    /// The store is enabled for tenancy (both enable records written).
+    enabled: std::sync::atomic::AtomicBool,
+    /// The record of the digests in force the store's marker names: the last one made before
+    /// the store was enabled, the only one an `[issuer]` signature vouches for once it is
+    /// (D16 of the tenancy design). Set with `enabled`, from the immutable marker.
+    pre_enable_in_force: std::sync::OnceLock<Option<attenuo_audit::InForceMark>>,
+}
+
+impl PlatformChain {
+    /// `keys` were installed on the platform chain.
+    pub(crate) fn installed(&self, keys: &IssuerKeys) {
+        *self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((keys.issuer.detached_signer(), keys.checkpoint_keys.clone()));
+    }
+
+    /// The store is enabled for tenancy: from now on the platform's records go to the
+    /// platform chain. `state` is the store's state as the rules read it; its marker names the
+    /// last record of the digests in force made before the enable.
+    pub(crate) fn mark_enabled(&self, state: &TenancyState) {
+        let mark = state.progress().and_then(|p| p.marker.pre_enable_in_force);
+        let _ = self.pre_enable_in_force.set(mark);
+        self.enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The record of the digests in force the store's marker names, once the store is
+    /// enabled: the only one an `[issuer]` signature vouches for.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn pre_enable_in_force(&self) -> Option<attenuo_audit::InForceMark> {
+        self.pre_enable_in_force.get().copied().flatten()
+    }
+
+    /// Tests: as a node that runs the store's rules before the platform chain is ready (a
+    /// pending store, before the step that finishes it).
+    #[cfg(test)]
+    pub(crate) fn unmark_for_tests(&self) {
+        self.enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the store is enabled for tenancy, as this node last read it.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The signer of the platform key installed, if any.
+    pub(crate) fn signer(&self) -> Option<attenuo_token::DetachedSigner> {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(s, _)| s.clone())
+    }
+
+    /// The checkpoint keys of the platform key installed, if any: what the platform's sets
+    /// are checked with.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn checkpoint_keys(&self) -> Option<attenuo_audit::CheckpointKeys> {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, k)| k.clone())
+    }
+
+    /// Note what the rules found at a start or a takeover: the key installed, and the store
+    /// enabled when its state says so.
+    pub(crate) fn note(&self, state: &TenancyState, keys: Option<&IssuerKeys>) {
+        if let Some(k) = keys {
+            self.installed(k);
+        }
+        if matches!(state, TenancyState::Enabled(_)) {
+            self.mark_enabled(state);
+        }
+    }
+}
+
 /// `code: detail`, the form of every refusal here.
 fn refused(code: &str, detail: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("{code}: {detail}")
@@ -412,12 +502,19 @@ pub(crate) fn before_signer(
 /// As [`install`]: `platform_key_shared` for a key a tenant's chain holds.
 pub(crate) fn install_at_start(
     audit: &dyn AuditStore,
+    state: &TenancyState,
     key: Option<&PlatformKey>,
+    chain: &PlatformChain,
 ) -> anyhow::Result<()> {
-    match key {
-        Some(PlatformKey::Use(keys)) => install(audit, keys),
-        _ => Ok(()),
-    }
+    let installed = match key {
+        Some(PlatformKey::Use(keys)) => {
+            install(audit, keys)?;
+            Some(&**keys)
+        }
+        _ => None,
+    };
+    chain.note(state, installed);
+    Ok(())
 }
 
 /// What a SQLite start does once the signer runs: on a pending store, make the platform key
@@ -436,6 +533,7 @@ pub(crate) fn finish_at_start(
     metrics: &Arc<crate::metrics::Metrics>,
     default_keys: &BTreeSet<String>,
     now: time::OffsetDateTime,
+    chain: &PlatformChain,
 ) -> anyhow::Result<()> {
     let TenancyState::Pending(_) = state else {
         return Ok(());
@@ -457,6 +555,8 @@ pub(crate) fn finish_at_start(
         None => return Ok(()),
     };
     complete(audit, &keys.issuer.key_id(), now, true, &rules.place)?;
+    chain.installed(&keys);
+    chain.mark_enabled(state);
     Ok(())
 }
 
@@ -475,6 +575,22 @@ impl TakeoverKey {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn digest(&self) -> String {
         crate::cluster_status::keys_digest(&self.keys)
+    }
+
+    /// The checkpoint keys of the key read: what the takeover checks the newest record of the
+    /// digests in force with, as a node with the key installed does.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn checkpoint_keys(&self) -> &attenuo_audit::CheckpointKeys {
+        &self.keys.checkpoint_keys
+    }
+
+    /// The record of the digests in force the store's marker names (the last made before the
+    /// enable), as [`PlatformChain::mark_enabled`] takes it.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn pre_enable_in_force(&self) -> Option<attenuo_audit::InForceMark> {
+        self.state
+            .progress()
+            .and_then(|p| p.marker.pre_enable_in_force)
     }
 }
 
@@ -579,6 +695,7 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
         let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
         if let PlatformKey::Use(k) = check_key(&state, read, &others_now(s, &*audit))? {
             install(&*audit, &k)?;
+            s.platform_chain().installed(&k);
             tracing::info!(
                 kid = %k.issuer.key_id(),
                 "the platform chain's key is installed: it was made after this node started"
@@ -638,6 +755,7 @@ fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<
             })?;
     }
     install(&*audit, &key.keys)?;
+    s.platform_chain().installed(&key.keys);
     if matches!(key.state, TenancyState::Pending(_)) {
         complete(
             &audit,
@@ -647,6 +765,8 @@ fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<
             &key.place,
         )?;
     }
+    // Both records are written: the platform's records go to the platform chain from now on.
+    s.platform_chain().mark_enabled(&key.state);
     Ok(())
 }
 

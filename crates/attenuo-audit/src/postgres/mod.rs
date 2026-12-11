@@ -189,8 +189,8 @@ pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::migrate_lock_id_for_tests;
 pub use import::{
-    import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
-    DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
+    import_sqlite, ChainKeys, ChainReport, ImportError, ImportOptions, ImportReport, ImportStep,
+    LeaseLapse, DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
@@ -1759,7 +1759,9 @@ impl PostgresLeaseStore {
     /// [`tenant_slot`](Self::tenant_slot) for a call made on behalf of `tenant` whose rows
     /// are not the tenant's own (its replay markers).
     pub(crate) fn slot_of(&self, tenant: &TenantId) -> Result<Option<ConnSlot<'_>>, AuditError> {
-        if tenant.is_default() {
+        // The platform chain is not a tenant's: it takes no place among the tenants'
+        // connections, as the default chain takes none (`ChainShares::hold`).
+        if tenant.is_default() || tenant.is_platform() {
             return Ok(None);
         }
         match current_job() {

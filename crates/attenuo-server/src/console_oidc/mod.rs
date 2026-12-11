@@ -901,8 +901,10 @@ fn identity_of(s: &ConsoleSession, role: AdminRole) -> AdminIdentity {
     }
 }
 
-/// Write an admin record of a sign-in event (tool `tool`) for `actor` on the default
-/// tenant's chain; a failure is logged, the event stands. The record's id, when written.
+/// Write an admin record of a sign-in event (tool `tool`) for `actor` in the platform's chain
+/// (the platform chain once the store is enabled for tenancy, the default chain with tenancy
+/// off): a console sign-in is the platform's, its tenant roles worked out per request. A
+/// failure is logged, the event stands. The record's id, when written.
 async fn audit_event(
     state: &Arc<AppState>,
     actor: AdminIdentity,
@@ -933,10 +935,8 @@ async fn audit_record(
     let state = state.clone();
     let now = state.now();
     tokio::task::spawn_blocking(move || {
-        let tenant = state.tenants().default_tenant().clone();
-        crate::routes::audit_admin(
+        crate::routes::audit_platform(
             &state,
-            &tenant,
             &actor,
             tool,
             decision,

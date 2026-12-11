@@ -118,8 +118,16 @@ pub(crate) fn platform_kids(state: &AppState) -> BTreeSet<String> {
     kids.extend(audit.checkpoint_signer_kid());
     kids.extend(audit.checkpoint_trust().kids().map(str::to_owned));
     // The platform chain's key, which no tenant may claim either.
+    kids.extend(platform_chain_kids(state));
+    kids
+}
+
+/// The `kid`s of the platform chain's key: the key it signs with and every key it trusts.
+/// No tenant may claim one, and the default tenant's keys reload refuses one too.
+pub(crate) fn platform_chain_kids(state: &AppState) -> BTreeSet<String> {
+    let audit = state.unscoped_audit();
     let platform = TenantId::platform();
-    kids.extend(audit.chain_signer_kid(&platform));
+    let mut kids: BTreeSet<String> = audit.chain_signer_kid(&platform).into_iter().collect();
     kids.extend(audit.chain_trust(&platform).kids().map(str::to_owned));
     kids
 }

@@ -46,13 +46,13 @@ const AFTER: usize = 15;
 /// A schema migrated and never used: no node led it, so an import may fill it. A handle
 /// opened before the import drops it at the end (once an import marked it, no new handle
 /// opens it until the import finishes).
-struct Target {
-    config: PostgresConfig,
+pub(crate) struct Target {
+    pub(crate) config: PostgresConfig,
     dropper: PostgresLeaseStore,
 }
 
 impl Target {
-    fn new(base: &PostgresConfig) -> Self {
+    pub(crate) fn new(base: &PostgresConfig) -> Self {
         let mut config = base.clone();
         config.schema = fresh("pgimport");
         PostgresLeaseStore::migrate(&config).expect("migrate the target");
@@ -60,24 +60,24 @@ impl Target {
         Self { config, dropper }
     }
 
-    fn text(&self, sql: &str) -> String {
+    pub(crate) fn text(&self, sql: &str) -> String {
         self.dropper
             .with_raw_tx(|tx| tx.value_text(sql))
             .expect("read the target")
     }
 
-    fn int(&self, sql: &str) -> i64 {
+    pub(crate) fn int(&self, sql: &str) -> i64 {
         self.dropper
             .with_raw_tx(|tx| tx.value_i64(sql))
             .expect("read the target")
     }
 
-    fn batch(&self, sql: &str) -> Result<(), attenuo_audit::AuditError> {
+    pub(crate) fn batch(&self, sql: &str) -> Result<(), attenuo_audit::AuditError> {
         self.dropper.execute_batch(sql)
     }
 
     /// The marker's state, or `none`.
-    fn marker(&self) -> String {
+    pub(crate) fn marker(&self) -> String {
         self.text(&format!(
             "SELECT coalesce((SELECT value::json ->> 'state' FROM audit_meta \
              WHERE key = '{IMPORT_MARKER_KEY}'), 'none')"
@@ -85,7 +85,7 @@ impl Target {
     }
 
     /// The rows of the tables an import fills, all together.
-    fn rows(&self) -> i64 {
+    pub(crate) fn rows(&self) -> i64 {
         self.int(
             "SELECT (SELECT count(*) FROM audit) + (SELECT count(*) FROM checkpoints) \
              + (SELECT count(*) FROM audit_anchors) + (SELECT count(*) FROM leases) \
@@ -96,7 +96,7 @@ impl Target {
     }
 
     /// The audit triggers that are off (none, unless something left one off).
-    fn triggers_off(&self) -> i64 {
+    pub(crate) fn triggers_off(&self) -> i64 {
         self.int(
             "SELECT count(*) FROM pg_catalog.pg_trigger t \
              WHERE t.tgrelid IN (SELECT c.oid FROM pg_catalog.pg_class c \
@@ -106,7 +106,7 @@ impl Target {
     }
 
     /// The anchor insert trigger is on: an anchor no prune wrote is refused.
-    fn assert_anchor_rule_holds(&self) {
+    pub(crate) fn assert_anchor_rule_holds(&self) {
         assert_eq!(self.triggers_off(), 0, "a trigger is off");
         let err = self
             .batch(
@@ -178,7 +178,7 @@ fn fp(text: &str) -> Fingerprint {
 /// spans; approvals with gaps in their positions; counters, charges and windows; credential
 /// markers; outbox notices; an export cursor; the DPoP marker. Every store is closed on
 /// return.
-fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathBuf {
+pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathBuf {
     let path = dir.join("attenuo.db");
     let log = SqliteAudit::open_with(&path, Durability::Normal)
         .unwrap()
@@ -375,7 +375,7 @@ fn console_rows(path: &Path) {
         .unwrap();
 }
 
-fn file_digest(path: &Path) -> Vec<u8> {
+pub(crate) fn file_digest(path: &Path) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(std::fs::read(path).unwrap());
     let mut wal = path.as_os_str().to_owned();
@@ -387,12 +387,12 @@ fn file_digest(path: &Path) -> Vec<u8> {
 }
 
 /// Change the SQLite file with a plain connection (a test's tampering).
-fn tamper(path: &Path, sql: &str) {
+pub(crate) fn tamper(path: &Path, sql: &str) {
     let c = rusqlite::Connection::open(path).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
-fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
+pub(crate) fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
     match r {
         Err(e @ ImportError::Refused { .. }) => {
             assert_eq!(e.code(), Some(code), "{e}");
@@ -402,7 +402,7 @@ fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
     }
 }
 
-fn setup(test: &str) -> Option<(PostgresConfig, Issuer, tempfile::TempDir)> {
+pub(crate) fn setup(test: &str) -> Option<(PostgresConfig, Issuer, tempfile::TempDir)> {
     let config = base(test)?;
     Some((config, issuer(), tempfile::tempdir().unwrap()))
 }
@@ -909,9 +909,11 @@ fn an_unsigned_entry_timed_far_ahead_is_refused() {
     assert_eq!(report.verify.unsigned_tail, 1);
 }
 
-/// A file that holds a tenant's audit chain (schema 14, ADR-0039 section 6) is refused with
-/// `tenant_chains`, whichever of the chain tables holds the row: this version imports the
-/// default chain only, and never imports a file without the chains it holds.
+/// A file that holds a tenant's audit chain (schema 14, ADR-0039 section 6) but no tenancy
+/// marker is refused, whichever of the chain tables holds the row: a start refuses such a
+/// store (`tenant_rows_without_tenancy`), and rows of a chain `chain_meta` does not list are
+/// refused before that (`bad_value`). A store with tenancy on is copied chain by chain
+/// (`import_chains.rs`).
 #[test]
 fn a_source_with_a_tenant_chain_is_refused() {
     let Some((config, issuer, dir)) = setup("a_source_with_a_tenant_chain_is_refused") else {
@@ -934,7 +936,7 @@ fn a_source_with_a_tenant_chain_is_refused() {
         log.chain_checkpoint_signed(&tenant, now()).unwrap();
     }
     let target = Target::new(&config);
-    let try_copy = |name: &str, keep: Option<&str>| -> String {
+    let try_copy = |name: &str, keep: Option<&str>, code: &str| -> String {
         let copy = dir.path().join(name);
         std::fs::copy(&chained, &copy).unwrap();
         if let Some(keep) = keep {
@@ -983,13 +985,20 @@ fn a_source_with_a_tenant_chain_is_refused() {
                 &keys(&issuer),
                 ImportOptions::default(),
             ),
-            "tenant_chains",
+            code,
         );
         assert_eq!(target.marker(), "none");
         why
     };
+    let try_copy = |name: &str, keep: Option<&str>| -> String {
+        let code = match keep {
+            None | Some("chain_meta") => "tenant_rows_without_tenancy",
+            Some(_) => "bad_value",
+        };
+        try_copy(name, keep, code)
+    };
     let why = try_copy("chain.db", None);
-    assert!(why.contains("chain_meta"), "{why}");
+    assert!(why.contains("tenancy marker"), "{why}");
     for table in [
         "chain_meta",
         "tenant_audit",
@@ -997,7 +1006,9 @@ fn a_source_with_a_tenant_chain_is_refused() {
         "tenant_audit_anchors",
     ] {
         let why = try_copy(&format!("{table}.db"), Some(table));
-        assert!(why.contains(table), "{why}");
+        if table != "chain_meta" {
+            assert!(why.contains(table), "{why}");
+        }
     }
     // The file without its tenant chain imports.
     import_sqlite(
@@ -1157,34 +1168,35 @@ fn a_source_this_build_cannot_read_is_refused() {
         );
         assert!(why.contains(table) && why.contains("tenant"), "{why}");
     }
-    // The tenancy markers: a store that turned tenancy on, or imported a tenant, is not
-    // copied by this build (its chains need the keys of each chain).
+    // The tenancy markers against the file: the marker with the record format gate below
+    // the tenancy records' (the command that writes it raises the gate with it), a tenant's
+    // name or an import marker in a file with no tenancy marker or no imported chain.
     let why = try_copy(
         "tenancy.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}')"),
-        "tenancy_enabled",
+        "tenancy_marker_mismatch",
     );
-    assert!(why.contains("tenancy"), "{why}");
-    // With a tenant's row too, the marker is the reason given.
+    assert!(why.contains("min_reader_version"), "{why}");
     try_copy(
         "tenancy-and-names.db",
         Some(
             "INSERT INTO audit_meta (key, value) VALUES ('tenancy', '{}'); \
              INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)",
         ),
-        "tenancy_enabled",
+        "tenancy_marker_mismatch",
     );
     let why = try_copy(
         "names.db",
         Some("INSERT INTO tenant_names VALUES ('acme', 'served', '2026-01-01T00:00:00Z', NULL)"),
-        "tenant_chains",
+        "tenant_rows_without_tenancy",
     );
     assert!(why.contains("tenant_names"), "{why}");
-    try_copy(
+    let why = try_copy(
         "tenant-import.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{}')"),
-        "tenant_chains",
+        "tenant_import_mismatch",
     );
+    assert!(why.contains("tenant_import:acme"), "{why}");
     // The record format gate of the file: above this build's reader, missing, or not a
     // version (the last two with the file's guards dropped, as only a hand edit can).
     let why = try_copy(

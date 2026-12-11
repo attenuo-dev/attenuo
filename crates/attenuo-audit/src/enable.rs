@@ -123,6 +123,25 @@ pub struct TenancyMarker {
     /// after the mark, so the head it names is never older than this. [`TenancyMarker::new`]
     /// sets 0; the store's write sets what the store held.
     pub default_head: u64,
+    /// The newest record of the cluster's digests in force when the command marked the store
+    /// (Postgres only; `None` on SQLite, and on a store that has none), read in the same
+    /// transaction. It is the last such record made before the store was enabled, so the only
+    /// one an `[issuer]` signature may vouch for on an enabled store (D16 of the tenancy
+    /// design): every later one is signed with the platform key. The enable records hold the
+    /// marker's digest, so the pair is bound to them. [`TenancyMarker::new`] sets `None`; the
+    /// store's write sets what the store held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_enable_in_force: Option<InForceMark>,
+}
+
+/// The place of one record of the cluster's digests in force: its epoch and its seq.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InForceMark {
+    /// The leader epoch it was recorded at.
+    pub epoch: u64,
+    /// Its order among the records of that epoch.
+    pub seq: u64,
 }
 
 impl TenancyMarker {
@@ -142,6 +161,7 @@ impl TenancyMarker {
             at,
             reader_before: crate::log::READER_VERSION,
             default_head: 0,
+            pre_enable_in_force: None,
         })
     }
 
