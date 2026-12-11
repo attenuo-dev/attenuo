@@ -365,6 +365,11 @@ impl ConsoleOidc {
         changed
     }
 
+    /// `tenant_claims`, as read at start (a reload does not change it).
+    pub fn tenant_claims(&self) -> &[String] {
+        &self.section.tenant_claims
+    }
+
     /// `allow_token_login`.
     pub fn allow_token_login(&self) -> bool {
         self.section.allow_token_login

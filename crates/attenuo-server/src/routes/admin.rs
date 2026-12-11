@@ -2554,6 +2554,14 @@ pub(crate) async fn reload_operators_with(
         && !(changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty());
     let new = Arc::new(new);
     let digest = new.fingerprint();
+    // The console's role mappings are a set of the cluster's digests: the reload that puts
+    // new ones in force records their digest in force with its own (none for a file without
+    // the section: the mappings in force stay).
+    let roles_digest = console_roles.as_ref().and_then(|(oidc, roles, _)| {
+        roles
+            .as_ref()
+            .map(|r| crate::cluster_status::console_roles_digest(r, oidc.tenant_claims()))
+    });
     // The record and the swap are one task on the blocking pool that owns the reload lock:
     // once started it runs to its end even when this handler is dropped (the client went
     // away), so a recorded reload is always applied. Under the lock the operators in force
@@ -2566,10 +2574,15 @@ pub(crate) async fn reload_operators_with(
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
             // The record; on a leader on Postgres the digests in force with it.
-            let (in_force, audit_id) = crate::cluster_status::record_reload(
+            let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 state,
                 "operators",
-                digest,
+                move |d| {
+                    d.0.insert("operators".to_owned(), digest);
+                    if let Some(r) = roles_digest {
+                        d.0.insert(crate::cluster_status::CONSOLE_ROLES.to_owned(), r);
+                    }
+                },
                 None,
                 None,
                 crate::cluster_status::ReloadRecord {
