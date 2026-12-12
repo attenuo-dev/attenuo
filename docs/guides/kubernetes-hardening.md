@@ -32,7 +32,7 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
 
 1. **Label the namespace** for Pod Security Admission: `kubectl label ns attenuo pod-security.kubernetes.io/enforce=restricted`.
 2. **Manage the issuer key yourself**: `issuerKey.existingSecret`. The default key on the data volume is lost with the volume, and then every token and every checkpoint signature stops verifying. Back it up apart from the database ([Backup and restore](backup-restore.md)).
-3. **Pin the image by digest** (`image.digest=sha256:...`) after checking its signature with `cosign verify` ([0.3.0 release notes](../release/0.3.0.md#verifying-the-container-image)). A tag can be moved; a digest cannot.
+3. **Pin the image by digest** (`image.digest=sha256:...`) after checking its signature with `cosign verify` ([0.4.0 release notes](../release/0.4.0.md#verifying-the-container-image)). A tag can be moved; a digest cannot.
 4. **Turn on the NetworkPolicy** and name your peers:
 
    ```yaml
