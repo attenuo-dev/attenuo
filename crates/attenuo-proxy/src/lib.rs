@@ -226,6 +226,16 @@ pub mod fuzzing {
     pub fn may_hold_stream_end_code(event: &[u8]) -> bool {
         crate::guard::may_hold_stream_end_code(event)
     }
+    /// A body that sends `first` at once and `rest` once it is ready.
+    pub fn body_then(
+        first: bytes::Bytes,
+        rest: impl std::future::Future<Output = bytes::Bytes> + Send + 'static,
+    ) -> axum::body::Body {
+        use futures_util::StreamExt;
+        let parts = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
+            .chain(futures_util::stream::once(async move { Ok(rest.await) }));
+        axum::body::Body::from_stream(parts)
+    }
 }
 
 pub use auth::{
@@ -244,11 +254,11 @@ pub use proxy::ext_authz::{
     REASON_EXT_AUTHZ_DPOP_URL_UNSET, REASON_EXT_AUTHZ_UNAUTHENTICATED,
 };
 pub use proxy::{
-    router, router_with_clock, serve, DECISION_ID_HEADER, REASON_INVALID_NAME,
-    REASON_REQUEST_TOO_LARGE, REASON_SESSION_MISMATCH, REASON_SESSION_REGISTRY_FULL,
-    REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS,
-    REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE, REASON_UPSTREAM_NOT_EVENT_STREAM,
-    REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
+    router, router_with_clock, serve, DECISION_ID_HEADER, REASON_CHAIN_TOO_LONG,
+    REASON_INVALID_NAME, REASON_REQUEST_TOO_LARGE, REASON_SESSION_MISMATCH,
+    REASON_SESSION_REGISTRY_FULL, REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED,
+    REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE,
+    REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;

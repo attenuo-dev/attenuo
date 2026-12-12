@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_core::media::{media_of, Media};
-use attenuo_core::{chain_id_of, CapabilitySet, Clock, DelegationChain, ToolCall};
+use attenuo_core::{chain_id_of, CapabilitySet, ChainNames, Clock, DelegationChain, ToolCall};
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, OriginalUri, Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -36,9 +36,9 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    json_len, label_stream, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller,
-    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_RESULTS_PER_SESSION,
-    MAX_REQUEST_ID_BYTES,
+    json_len, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused,
+    Labeller, PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
 use crate::records::{Admission, RecordWindow};
@@ -78,11 +78,16 @@ pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
 const UPSTREAM_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reason code (JSON-RPC `data.reason`, HTTP 429) of a request sent with a session id while
-/// its agent, session, run or upstream, or the proxy, awaits as many answers, or bytes of
-/// requests, as it may ([`crate::label::MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds).
+/// its agent, session, run or upstream, or the proxy, awaits as many answers as it may ([`crate::label::MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds).
 /// A request awaited while its `POST` is open is never dropped to make room, so the new one is
 /// refused. A token whose lease is not live gets the lease refusal instead.
 pub const REASON_TOO_MANY_AWAITED: &str = "too_many_awaited";
+
+/// `data.code` of a call sent with a session id whose token's delegation chain names more
+/// than [`crate::label::MAX_AWAITED_CHAIN_BYTES`] (the run, the user, and the agent and lease
+/// of each hop, as JSON): its entry would keep them while its answer is awaited. `400`, and
+/// refused so whenever the call is sent with that token: not a reason to retry.
+pub const REASON_CHAIN_TOO_LONG: &str = "chain_too_long";
 
 /// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
 pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
@@ -302,7 +307,7 @@ async fn buffer_scanned(
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
 /// ([`BodyAnswers::admit`]), the stream-end shape disowned.
 fn answer_free(authorizer: Arc<dyn Authorizer>) -> impl FnMut(&mut Value) + Send + 'static {
-    let none = BodyAnswers::post(Vec::new(), Vec::new());
+    let none = BodyAnswers::post(Vec::new(), Vec::new(), Vec::new());
     move |body: &mut Value| {
         admit_answers(&none, body, authorizer.as_ref(), DroppedResponsesOn::Other);
         disown_stream_end(body);
@@ -1955,7 +1960,7 @@ async fn passthrough_request(
                 // alone: an answer to it here is dropped.
                 let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
                 let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
-                let labeller = Labeller::listen(state.authorizer.clone(), answers.clone());
+                let labeller = Labeller::new(state.authorizer.clone(), answers.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone());
@@ -2091,6 +2096,34 @@ fn filter_lists_by_shape(body: &mut Value, caps: &CapabilitySet, server: &str) {
             tracing::debug!(removed, "filtered a list-shaped result");
         }
     }
+}
+
+/// Filter each list answer in `body` (a message or a batch) admitted by `answers` as the list
+/// request it took ([`BodyAnswers::take_list`]), after recording the tools a `tools/list`
+/// answer names ([`observe_listed`]).
+fn filter_claimed_lists(
+    answers: &BodyAnswers,
+    body: &mut Value,
+    caps: &CapabilitySet,
+    server: &str,
+    listed: &ListedTools,
+    authorizer: &dyn Authorizer,
+) -> usize {
+    let messages: Vec<&mut Value> = match body {
+        Value::Array(items) => items.iter_mut().collect(),
+        other => vec![other],
+    };
+    let mut removed = 0;
+    for msg in messages {
+        let Some(list) = answers.take_list(msg) else {
+            continue;
+        };
+        let taken = [list];
+        let filter = ListFilter::new(&taken, caps, server);
+        observe_listed(&filter, msg, server, listed, authorizer);
+        removed += filter.apply_message(msg);
+    }
+    removed
 }
 
 /// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): log
@@ -2528,15 +2561,25 @@ async fn handle_post_inner(
         .take(MAX_AWAITED_RESULTS_PER_SESSION + 1)
         .collect();
     let asked: Vec<Value> = asking.iter().filter_map(|m| m.get("id").cloned()).collect();
-    // What each entry is charged while held: its request and the chain it keeps, as JSON.
-    let chain_bytes = json_len(chain);
-    let bytes: Vec<usize> = asking
+    // The names of the chain, which the entry of each allowed call keeps while its answer is
+    // awaited, as the record of the answer names them: worked out once, for a request that
+    // may be such a call. In a session they are bounded: a call whose chain names more is
+    // refused here, whenever it is sent with this token.
+    let is_call = |m: &Value| method_of(m).is_some_and(|x| LABELLED_METHODS.contains(&x));
+    let names = asking
         .iter()
-        .map(|m| json_len(*m).saturating_add(chain_bytes))
-        .collect();
+        .any(|m| is_call(m))
+        .then(|| Arc::new(ChainNames::of(chain)));
+    let refused: Vec<Option<IdRefused>> = match &names {
+        Some(n) if scope.shared() && json_len(&**n) > MAX_AWAITED_CHAIN_BYTES => asking
+            .iter()
+            .map(|m| is_call(m).then_some(IdRefused::ChainTooLong))
+            .collect(),
+        _ => Vec::new(),
+    };
     let reservation = state
         .awaited
-        .reserve_sized(&scope, &asked, &bytes, Instant::now());
+        .reserve_with(&scope, &asked, &refused, Instant::now());
     // Until the request is sent, dropping the hold releases the entries; after, it leaves
     // those not answered behind. It goes with the body, so the `POST` ends with its body.
     let mut hold = Hold::new(state.awaited.clone(), scope.clone(), reservation.owner);
@@ -2687,9 +2730,14 @@ async fn handle_post_inner(
         })
         .cloned()
         .collect();
+    let names = names.unwrap_or_else(|| Arc::new(ChainNames::of(chain)));
+    let own_calls: Vec<AwaitedCall> = screened
+        .results
+        .iter()
+        .map(|p| AwaitedCall::new(p, &names))
+        .collect();
     let forwarded = Forwarded {
-        chain,
-        calls: &screened.results,
+        calls: &own_calls,
         lists: &screened.list_requests,
         others: &other_ids,
     };
@@ -2766,20 +2814,11 @@ async fn handle_post_inner(
             add_decision_header(&mut response, &screened.decision_ids);
             return response;
         }
-        let answers =
-            Arc::new(BodyAnswers::post(own_ids, screened.list_requests.clone()).held(hold));
+        let answers = Arc::new(
+            BodyAnswers::post(own_ids, own_calls, screened.list_requests.clone()).held(hold),
+        );
         let lists = answers.clone();
-        let labeller = if !screened.results.is_empty() {
-            Labeller::new(
-                state.authorizer.clone(),
-                chain.clone(),
-                std::mem::take(&mut screened.results),
-                answers.clone(),
-            )
-        } else {
-            Labeller::listen(state.authorizer.clone(), answers.clone())
-        };
-        let labeller = Some(labeller);
+        let labeller = Some(Labeller::new(state.authorizer.clone(), answers.clone()));
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -2820,14 +2859,16 @@ async fn handle_post_inner(
                     if !admit_answers(&lists, msg, authorizer.as_ref(), DroppedResponsesOn::Post) {
                         return;
                     }
-                    let pending = lists.pending();
-                    if !pending.is_empty() {
-                        let filter = ListFilter::new(&pending, &caps, &server);
-                        observe_listed(&filter, msg, &server, &listed, authorizer.as_ref());
-                        let removed = filter.apply(msg);
-                        if removed > 0 {
-                            tracing::debug!(removed, "filtered list result in SSE stream");
-                        }
+                    let removed = filter_claimed_lists(
+                        &lists,
+                        msg,
+                        &caps,
+                        &server,
+                        &listed,
+                        authorizer.as_ref(),
+                    );
+                    if removed > 0 {
+                        tracing::debug!(removed, "filtered list result in SSE stream");
                     }
                     filter_lists_by_shape(msg, &caps, &server);
                 }
@@ -2932,6 +2973,19 @@ fn id_refused(why: IdRefused) -> Value {
         IdRefused::Repeated => "the batch holds this id twice".to_owned(),
         IdRefused::TooLong => format!("the id is longer than {MAX_REQUEST_ID_BYTES} bytes"),
         IdRefused::NotAnId => "the id is not a string or a number".to_owned(),
+        IdRefused::ChainTooLong => {
+            tracing::warn!("call refused before it was sent: its chain names too much to await");
+            return attenuo_error(
+                Value::Null,
+                CODE_INVALID_REQUEST,
+                REASON_CHAIN_TOO_LONG,
+                format!(
+                    "attenuo: the token's delegation chain names more than \
+                     {MAX_AWAITED_CHAIN_BYTES} bytes, more than a call awaited in a session may keep"
+                ),
+                Some(serde_json::json!({ "reason": REASON_CHAIN_TOO_LONG })),
+            );
+        }
         IdRefused::TooMany => {
             format!("more than {MAX_AWAITED_RESULTS_PER_SESSION} requests in one batch")
         }
@@ -3478,15 +3532,17 @@ async fn buffer_and_rewrite(
         }
         Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
     };
-    let withheld = || {
-        // The request's own requests are answered by this body, which nobody gets.
+    // Nobody gets this body: the answers in it, and the request's own requests it may answer,
+    // keep their ids spent; the others are left behind ([`Labeller::withhold`]).
+    let withheld = |body: Option<&Value>| {
         if let Some(l) = labeller {
-            l.strike_own();
+            l.withhold(body);
         }
         secret_echo_response(server, state.authorizer.as_ref())
     };
     if upstream.echoes_secret(&bytes) {
-        return withheld();
+        let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+        return withheld(parsed.as_ref());
     }
     let mut value: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -3537,7 +3593,7 @@ async fn buffer_and_rewrite(
         }
     };
     if upstream.echoes_secret_in_value(&value) {
-        return withheld();
+        return withheld(Some(&value));
     }
     if !admit_answers(
         lists,
@@ -3568,16 +3624,14 @@ async fn buffer_and_rewrite(
     // A chain with no hops has no capabilities: list nothing.
     let no_caps = CapabilitySet::new();
     let caps = chain.effective_capabilities().unwrap_or(&no_caps);
-    let pending = lists.pending();
-    let filter = ListFilter::new(&pending, caps, server);
-    observe_listed(
-        &filter,
-        &value,
+    let removed = filter_claimed_lists(
+        lists,
+        &mut value,
+        caps,
         server,
         &state.listed,
         state.authorizer.as_ref(),
     );
-    let removed = filter.apply(&mut value);
     if removed > 0 {
         tracing::debug!(removed, "filtered list result");
     }

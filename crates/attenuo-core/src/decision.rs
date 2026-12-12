@@ -808,26 +808,123 @@ impl DecisionRecord {
     }
 
     /// The [`RecordKind::ToolResult`] record for the upstream's answer to `call`, which was
-    /// allowed by decision `decision_id`.
+    /// allowed by decision `decision_id`. It names the chain and the call as the decision
+    /// record does.
     pub fn tool_result(
         at: OffsetDateTime,
-        chain: &DelegationChain,
-        call: &ToolCall,
+        call: &ResultCall,
         decision_id: Uuid,
         result: ResultInfo,
     ) -> Self {
-        let mut r = Self::new(
+        let names = &call.chain;
+        Self {
+            id: Uuid::new_v4(),
             at,
-            Decision::Allow,
-            REASON_TOOL_RESULT,
+            kind: RecordKind::ToolResult,
+            chain_id: names.chain_id.clone(),
+            decision: Decision::Allow,
+            reason: REASON_TOOL_RESULT.to_owned(),
+            originating_subject: names.originating_subject.clone(),
+            agents: names.agents.clone(),
+            chain_depth: names.chain_depth,
+            chain_digest: names.chain_digest.clone(),
+            leases: names.leases.clone(),
+            server: call.server.clone(),
+            tool: call.tool.clone(),
+            arguments_digest: call.arguments_digest.clone(),
+            session_id: call.session_id.clone(),
+            policy_ids: Vec::new(),
+            policy_source: None,
+            dpop_bound: call.dpop_bound,
+            cert_bound: call.cert_bound,
+            decision_id: Some(decision_id),
+            result: Some(result),
+            labels: None,
+            approval: None,
+            budget: None,
+            usage: None,
+            search: None,
+            id_jag_ceiling: None,
+            upstream_credential: None,
+            single_writer: None,
+            tenant: None,
+            tenancy: None,
+            access: None,
+        }
+    }
+}
+
+/// What a [`RecordKind::ToolResult`] record says of the chain a call was made under: the run,
+/// the user, the agent and lease of each hop, and the chain's digest. Not the capabilities,
+/// which the digest covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChainNames {
+    /// [`DecisionRecord::chain_id`].
+    pub chain_id: Option<String>,
+    /// [`DecisionRecord::originating_subject`].
+    pub originating_subject: String,
+    /// [`DecisionRecord::agents`].
+    pub agents: Vec<AgentId>,
+    /// [`DecisionRecord::chain_depth`].
+    pub chain_depth: usize,
+    /// [`DecisionRecord::chain_digest`].
+    pub chain_digest: String,
+    /// [`DecisionRecord::leases`].
+    pub leases: Vec<LeaseId>,
+}
+
+impl ChainNames {
+    /// The names of `chain`, as a record of a decision under it holds them.
+    pub fn of(chain: &DelegationChain) -> Self {
+        Self {
+            chain_id: chain_id_of(chain),
+            originating_subject: chain.originating_user.subject.clone(),
+            agents: chain.hops.iter().map(|h| h.agent.clone()).collect(),
+            chain_depth: chain.depth(),
+            chain_digest: chain.digest(),
+            leases: chain.leases().into_iter().cloned().collect(),
+        }
+    }
+}
+
+/// An allowed call as its [`RecordKind::ToolResult`] record names it: the names of its chain
+/// and of the call, and the digest of its arguments, not the arguments. What a proxy keeps of
+/// a call while it waits for the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultCall {
+    /// The chain the call was made under, shared by the calls of one request.
+    pub chain: std::sync::Arc<ChainNames>,
+    /// [`ToolCall::server`].
+    pub server: String,
+    /// [`ToolCall::tool`].
+    pub tool: String,
+    /// [`ToolCall::arguments_digest`].
+    pub arguments_digest: String,
+    /// [`ToolCall::session_id`].
+    pub session_id: Option<String>,
+    /// [`ToolCall::dpop_bound`].
+    pub dpop_bound: bool,
+    /// [`ToolCall::cert_bound`].
+    pub cert_bound: bool,
+}
+
+impl ResultCall {
+    /// `call` made under the chain named `chain`.
+    pub fn new(chain: std::sync::Arc<ChainNames>, call: &ToolCall) -> Self {
+        Self {
             chain,
-            call,
-            Vec::new(),
-        )
-        .with_kind(RecordKind::ToolResult);
-        r.decision_id = Some(decision_id);
-        r.result = Some(result);
-        r
+            server: call.server.clone(),
+            tool: call.tool.clone(),
+            arguments_digest: call.arguments_digest(),
+            session_id: call.session_id.clone(),
+            dpop_bound: call.dpop_bound,
+            cert_bound: call.cert_bound,
+        }
+    }
+
+    /// `call` made under `chain`.
+    pub fn of(chain: &DelegationChain, call: &ToolCall) -> Self {
+        Self::new(std::sync::Arc::new(ChainNames::of(chain)), call)
     }
 }
 
@@ -876,6 +973,44 @@ mod tests {
         }
     }
 
+    /// A result record names the chain and the call as the decision on that call does,
+    /// though the proxy keeps only their names and the digest of the arguments.
+    #[test]
+    fn a_result_record_names_what_the_decision_named() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let mut c = chain();
+        c.hops.push(crate::chain::Hop {
+            agent: AgentId::new("agent:a"),
+            capabilities: crate::capability::CapabilitySet::new(),
+            issued_at: at,
+            expires_at: at,
+            lease: LeaseId::new("lease-a"),
+        });
+        let call = ToolCall::new(
+            "github",
+            "read_file",
+            serde_json::json!({"path": "a", "n": 1.5}),
+        )
+        .with_session("tag")
+        .with_upstream_credential(Some("bearer"));
+        let info: ResultInfo = serde_json::from_value(serde_json::json!({
+            "digest": "ab", "size": 1, "label": "trusted", "fingerprints": 0
+        }))
+        .unwrap();
+        let mut want =
+            DecisionRecord::new(at, Decision::Allow, REASON_TOOL_RESULT, &c, &call, vec![])
+                .with_kind(RecordKind::ToolResult);
+        want.decision_id = Some(Uuid::nil());
+        want.result = Some(info.clone());
+        let mut got =
+            DecisionRecord::tool_result(at, &ResultCall::of(&c, &call), Uuid::nil(), info);
+        got.id = want.id;
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            serde_json::to_value(&want).unwrap()
+        );
+    }
+
     /// ADR-0030: only an allowed decision says the proxy adds a credential; a deny, a result
     /// record and any other kind never do.
     #[test]
@@ -890,8 +1025,7 @@ mod tests {
         assert_eq!(deny.upstream_credential, None);
         let result = DecisionRecord::tool_result(
             at,
-            &chain(),
-            &call,
+            &ResultCall::of(&chain(), &call),
             Uuid::nil(),
             serde_json::from_value(serde_json::json!({
                 "digest": "ab", "size": 1, "label": "trusted", "fingerprints": 0

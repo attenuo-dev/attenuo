@@ -22,6 +22,9 @@ const OTHER_BEARER: &str = "other";
 const CHILD_BEARER: &str = "child";
 /// Another sub-agent of [`BEARER`]'s run.
 const CHILD2_BEARER: &str = "child2";
+/// A run whose chain names more than a call awaited in a session may keep: its user's
+/// subject is 5,000 bytes long.
+const LONG_BEARER: &str = "long";
 const SID: &str = "unawaited-session";
 const JSON: &str = "application/json";
 const SSE: &str = "text/event-stream";
@@ -72,6 +75,8 @@ struct Script {
     /// once [`Script::stream_release`] is notified.
     stream_tool: Mutex<Option<String>>,
     stream_release: Arc<tokio::sync::Notify>,
+    /// After its result, the first such stream stays open and carries what is sent here.
+    stream_more: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     /// The methods of the requests the upstream got, in order (`batch` for a batch).
     seen: Mutex<Vec<String>>,
 }
@@ -107,11 +112,18 @@ async fn upstream(script: Arc<Script>) -> Spawned {
                         format!("event: message\ndata: {}\n\n", result_with(id, "streamed"));
                     Ok::<_, std::io::Error>(axum::body::Bytes::from(event))
                 });
-                let mut resp = (
-                    [(header::CONTENT_TYPE, SSE)],
-                    axum::body::Body::from_stream(events),
-                )
-                    .into_response();
+                let more = script.stream_more.lock().unwrap().take().map(|rx| {
+                    futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv()
+                            .await
+                            .map(|e| (Ok::<_, std::io::Error>(axum::body::Bytes::from(e)), rx))
+                    })
+                });
+                let body = match more {
+                    Some(more) => axum::body::Body::from_stream(events.chain(more)),
+                    None => axum::body::Body::from_stream(events),
+                };
+                let mut resp = ([(header::CONTENT_TYPE, SSE)], body).into_response();
                 resp.headers_mut()
                     .insert("mcp-session-id", SID.parse().unwrap());
                 return resp;
@@ -314,6 +326,14 @@ impl Harness {
                 .with_chain(OTHER_BEARER, other)
                 .with_chain(CHILD_BEARER, child)
                 .with_chain(CHILD2_BEARER, child2)
+                .with_chain(
+                    LONG_BEARER,
+                    test_chain(
+                        &format!("user:{}", "l".repeat(5000)),
+                        "agent:long",
+                        [Capability::new("s", "read_*")],
+                    ),
+                )
                 .with_hidden_tools(&["read_secret"]),
         );
         let config = configure(
@@ -1605,4 +1625,306 @@ async fn a_call_answered_with_label_error_keeps_its_id_and_drops_the_real_result
     assert!(!seen.contains("late-real"), "{seen}");
     assert_eq!(h.authorizer.dropped_responses().1, before + 1);
     assert!(h.authorizer.recorded_results().is_empty());
+}
+
+/// Read the body of `resp` as it comes, into a [`Listen`].
+fn read_along(resp: reqwest::Response) -> Listen {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let into = seen.clone();
+    tokio::spawn(async move {
+        let mut body = resp.bytes_stream();
+        while let Some(Ok(chunk)) = body.next().await {
+            into.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&chunk));
+        }
+    });
+    Listen { seen }
+}
+
+/// An open SSE answer of `POST` A, its own call 5 answered, carries an answer to id 5 that the
+/// upstream wrote there for a later request B of the same agent: the answer took B's entry,
+/// so it is recorded as B's call (or filtered as B's list), never as A's call again.
+async fn an_answer_on_another_posts_open_stream(b_is_a_list: bool) {
+    let (more, rx) = tokio::sync::mpsc::unbounded_channel();
+    let h = Harness::start_with(|s| {
+        *s.stream_tool.lock().unwrap() = Some("read_stream".to_owned());
+        *s.stream_more.lock().unwrap() = Some(rx);
+    })
+    .await;
+    let a = h.post_raw(BEARER, SID, call(json!(5), "read_stream")).await;
+    assert_eq!(a.status(), 200);
+    let a_decision = a.headers()["x-attenuo-decision-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let a = read_along(a);
+    h.script.stream_release.notify_one();
+    a.until("streamed").await;
+    let recorded = h.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].decision_id.to_string(), a_decision);
+    // A's answer was relayed, so its id is free; B, of the same agent, reuses it. The upstream
+    // takes B and answers nothing in B's own body.
+    let b = if b_is_a_list {
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+    } else {
+        call(json!(5), "read_other")
+    };
+    let b = h.post_raw(BEARER, SID, b).await;
+    assert_eq!(b.status(), 202);
+    let b_decision = b
+        .headers()
+        .get("x-attenuo-decision-id")
+        .map(|v| v.to_str().unwrap().to_owned());
+    // The upstream writes B's answer into A's open stream.
+    let b_answer = if b_is_a_list {
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"tools": [
+            {"name": "read_x", "inputSchema": {"type": "object"},
+             "annotations": {"readOnlyHint": true}},
+            {"name": "write_y", "inputSchema": {"type": "object"}}]}})
+    } else {
+        result_with(json!(5), "answer-of-b")
+    };
+    more.send(format!("event: message\ndata: {b_answer}\n\n"))
+        .unwrap();
+    let mark =
+        json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "mark"}});
+    more.send(format!("event: message\ndata: {mark}\n\n"))
+        .unwrap();
+    let seen = a.until("mark").await;
+    let recorded = h.authorizer.recorded_results();
+    let under_a = recorded
+        .iter()
+        .filter(|r| r.decision_id.to_string() == a_decision)
+        .count();
+    assert_eq!(under_a, 1, "recorded once as A's call: {recorded:?}");
+    if b_is_a_list {
+        assert!(seen.contains("read_x"), "{seen}");
+        assert!(!seen.contains("write_y"), "filtered as B's list: {seen}");
+        // Read as the `tools/list` answer B's entry waited for: its tools are observed.
+        let hints = h.authorizer.observed_hints();
+        assert!(
+            hints
+                .iter()
+                .any(|(_, tool, read_only, _)| tool == "read_x" && *read_only == Some(true)),
+            "{hints:?}"
+        );
+        assert_eq!(
+            recorded.len(),
+            1,
+            "a list answer is no call's: {recorded:?}"
+        );
+    } else {
+        assert!(seen.contains("answer-of-b"), "{seen}");
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[1].call.tool, "read_other");
+        assert_eq!(Some(recorded[1].decision_id.to_string()), b_decision);
+    }
+    // Taken once: the same answer sent again in A's stream is dropped.
+    let (_, before) = h.authorizer.dropped_responses();
+    more.send(format!("event: message\ndata: {b_answer}\n\n"))
+        .unwrap();
+    let again =
+        json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "again"}});
+    more.send(format!("event: message\ndata: {again}\n\n"))
+        .unwrap();
+    a.until("again").await;
+    assert_eq!(h.authorizer.dropped_responses().0, before + 1);
+    assert_eq!(h.authorizer.recorded_results().len(), recorded.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_on_another_posts_open_stream_is_recorded_as_the_call_it_took() {
+    an_answer_on_another_posts_open_stream(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_answer_on_another_posts_open_stream_is_filtered_as_the_list_it_took() {
+    an_answer_on_another_posts_open_stream(true).await;
+}
+
+/// A call with `bytes` of arguments.
+fn large_call(id: Value, bytes: usize) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+           "params": {"name": "read_file", "arguments": {"data": "d".repeat(bytes)}}})
+}
+
+/// The entry of an awaited call keeps no arguments, so the size of a request is no bound: one
+/// agent's twenty calls of a MiB each, all in flight at once in its session, are all answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn twenty_large_calls_of_one_agent_in_flight_at_once_all_pass() {
+    let h = Harness::start_with(|s| {
+        s.hold_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    h.answer(
+        "tools/call",
+        answer(
+            200,
+            JSON,
+            result_with(json!("{id}"), "done")
+                .to_string()
+                .replace("\"{id}\"", "{id}"),
+        ),
+    );
+    let posts: Vec<_> = (0..20)
+        .map(|i| h.spawn_post(BEARER, Some(SID), large_call(json!(i), 1 << 20)))
+        .collect();
+    h.until_seen("tools/call", 20).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !posts.iter().all(|p| p.is_finished()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "held answers never ended"
+        );
+        h.script.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for p in posts {
+        let (status, body) = p.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("done"), "{body}");
+    }
+    assert_eq!(h.authorizer.recorded_results().len(), 20);
+}
+
+/// Large calls of one run left behind without an answer hold their ids for the keep time,
+/// counted, never weighed: the run goes on sending, and another run at the same upstream is
+/// not refused for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_calls_left_behind_do_not_refuse_another_run() {
+    let h = Harness::start_timed(
+        |s| {
+            s.hold_calls
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        ListFilterMode::Capabilities,
+        Some(Duration::from_millis(200)),
+    )
+    .await;
+    // 24 calls of 1.5 MiB from three agents of the run: 36 MiB left behind, 12 MiB each.
+    for (i, bearer) in [BEARER, CHILD_BEARER, CHILD2_BEARER]
+        .into_iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+    {
+        let (status, _, body) = h
+            .post_as(bearer, Some(SID), large_call(json!(i), 3 << 19))
+            .await;
+        assert_eq!(status, 504, "call {i}: {body}");
+    }
+    // The run still sends; its calls' ids stay refused.
+    let (status, _, body) = h
+        .post(json!({"jsonrpc": "2.0", "id": "more", "method": "ping"}))
+        .await;
+    assert_eq!(status, 202, "{body}");
+    let (status, _, body) = h
+        .post(json!({"jsonrpc": "2.0", "id": 0, "method": "ping"}))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    // Another run at the same upstream.
+    let other = h.open_session(OTHER_BEARER, "other-run").await;
+    let (status, _, body) = h
+        .post_as(
+            OTHER_BEARER,
+            Some(other),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+}
+
+/// A call in a session keeps the names of its chain while its answer is awaited, so a chain
+/// that names more than 4 KiB is refused for a call with its own code, `400` and no
+/// `Retry-After`, before it is decided; any other request of that token, and a call without
+/// a session id, still pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_chain_names_too_much_to_keep_is_refused_for_good() {
+    let h = Harness::start().await;
+    h.answer(
+        "tools/call",
+        answer(200, JSON, r#"{"jsonrpc":"2.0","id":{id},"result":{}}"#),
+    );
+    let long = h.open_session(LONG_BEARER, "long").await;
+    let decisions = h.authorizer.decisions().len();
+    let resp = h
+        .post_raw(LONG_BEARER, long, call(json!(1), "read_file"))
+        .await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["error"]["data"]["code"],
+        attenuo_proxy::REASON_CHAIN_TOO_LONG,
+        "{v}"
+    );
+    assert_eq!(
+        h.authorizer.decisions().len(),
+        decisions,
+        "refused before a decision"
+    );
+    // In a batch, an entry for the call; the ping passes.
+    let resp = h
+        .post_raw(
+            LONG_BEARER,
+            long,
+            json!([call(json!(2), "read_file"), {"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    let refused: Vec<&Value> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["error"]["data"]["code"] == attenuo_proxy::REASON_CHAIN_TOO_LONG)
+        .collect();
+    assert_eq!(refused.len(), 1, "{v}");
+    // Without a session id nothing is kept: the call passes.
+    let (status, _, body) = h
+        .post_as(LONG_BEARER, None, call(json!(4), "read_file"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A batch from a token whose lease is no longer live, at its bound: status `200`, with the
+/// lease refusal as the entry of every request refused before it is screened and of every
+/// other undecided request, and its own lease denial for each call decided. One request is
+/// recorded once: one lease refusal record for the requests refused or undecided, one
+/// denial record for each call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_agents_batch_at_its_bound_records_each_request_once() {
+    let h = Harness::start_with(|s| {
+        s.hold_batches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    // One place left for the agent in its session.
+    let flood = h.spawn_post(BEARER, Some(SID), pings("f", 127));
+    h.until_seen("batch", 1).await;
+    h.authorizer.revoke(BEARER);
+    let before = h.authorizer.decisions().len();
+    // A call, which takes the last place and is screened, and two pings past the bound.
+    let batch = json!([call(json!("c"), "read_file"), ping("b1"), ping("b2")]);
+    let (status, _, got) = h.post(batch).await;
+    assert_eq!(status, 200, "{got}");
+    let entries: Vec<Value> = serde_json::from_str(&got).unwrap();
+    assert_eq!(entries.len(), 3, "{got}");
+    for e in &entries {
+        assert_eq!(e["error"]["data"]["reason"], "lease_revoked", "{e}");
+    }
+    assert!(!got.contains("too_many_awaited"), "{got}");
+    let records: Vec<_> = h.authorizer.decisions()[before..].to_vec();
+    let tools: Vec<&str> = records.iter().map(|r| r.tool.as_str()).collect();
+    assert_eq!(records.len(), 2, "{tools:?}");
+    assert_eq!(
+        tools.iter().filter(|t| **t == "read_file").count(),
+        1,
+        "{tools:?}"
+    );
+    assert_eq!(h.seen().iter().filter(|m| *m == "batch").count(), 1);
+    h.release_all(vec![flood]).await;
 }

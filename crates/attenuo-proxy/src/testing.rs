@@ -950,8 +950,8 @@ pub type RecordedSession = (attenuo_core::LeaseId, String, String);
 /// A result reported through [`Authorizer::record_result`] to a [`StaticAuthorizer`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedResult {
-    /// The call the result answers.
-    pub call: ToolCall,
+    /// The call the result answers, as its record names it.
+    pub call: attenuo_core::ResultCall,
     /// The id of the call's decision record.
     pub decision_id: uuid::Uuid,
     /// The upstream's `result` member.
@@ -1354,8 +1354,7 @@ impl Authorizer for StaticAuthorizer {
 
     async fn record_result(
         &self,
-        _chain: &DelegationChain,
-        call: &ToolCall,
+        call: &attenuo_core::ResultCall,
         decision_id: uuid::Uuid,
         result: &Value,
         is_error: bool,

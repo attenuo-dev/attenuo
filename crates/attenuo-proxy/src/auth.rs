@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use attenuo_core::{Decision, DelegationChain, ToolCall};
+use attenuo_core::{Decision, DelegationChain, ResultCall, ToolCall};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -655,7 +655,9 @@ pub trait Authorizer: Send + Sync {
     /// Record the upstream's answer to an allowed mediated call (`tools/call`,
     /// `resources/read`, `prompts/get`, `completion/complete`) before the proxy relays it
     /// (output labelling, ADR-0009). `result` is the JSON-RPC `result` member, or the `error`
-    /// member when `is_error`; `decision_id` is the id the call's decision returned.
+    /// member when `is_error`; `decision_id` is the id the call's decision returned. `call`
+    /// names the call and its chain as the call's decision record does, with the digest of
+    /// its arguments and not the arguments: what the proxy keeps of a call while it waits.
     ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
@@ -664,14 +666,13 @@ pub trait Authorizer: Send + Sync {
     /// result through.
     async fn record_result(
         &self,
-        chain: &DelegationChain,
-        call: &ToolCall,
+        call: &ResultCall,
         decision_id: Uuid,
         result: &Value,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
-        let _ = (chain, call, decision_id, result, is_error, now);
+        let _ = (call, decision_id, result, is_error, now);
         Ok(())
     }
 
