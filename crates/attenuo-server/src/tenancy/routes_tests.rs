@@ -1794,6 +1794,9 @@ async fn a_change_of_the_tenant_file_alone_builds_a_new_state() {
 #[tokio::test]
 async fn a_tenants_idp_key_fetch_reaches_only_what_egress_allows() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    if !attenuo_proxy::testing::second_loopback_available([127, 0, 0, 2].into()) {
+        return;
+    }
     let keys_hits = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&keys_hits);
     let keys_listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();

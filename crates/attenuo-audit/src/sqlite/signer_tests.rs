@@ -2273,7 +2273,9 @@ fn a_panicking_prune_hook_skips_nothing_after_it() {
 /// at every=10 while one prunes through a checkpoint (both handles take turns), runs the
 /// other's prune steps and timer checkpoints, and the key is swapped under the first. Each
 /// handle's checks see the other's appends, prunes and checkpoints: none of them latches,
-/// and the log verifies.
+/// and the log verifies. The writers append their 1,500 each at least, and go on until the
+/// pruner has pruned once (up to a limit), so a prune always overlaps the appends however
+/// fast the machine is.
 #[test]
 fn two_handles_pruning_and_appending_under_load_never_latch() {
     let issuer = issuer();
@@ -2291,15 +2293,24 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
     };
     let (a, b) = (open(), open());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Set by the pruner once a prune has gone through; the writers keep appending until then.
+    let pruned_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let give_up = Instant::now() + Duration::from_secs(120);
     let writers: Vec<_> = (0..4_i64)
         .map(|t| {
             let log = if t % 2 == 0 { a.clone() } else { b.clone() };
+            let pruned_once = pruned_once.clone();
             std::thread::spawn(move || {
                 let mut errors = Vec::new();
-                for i in 0..1500 {
-                    if let Err(e) = log.append(record(t * 1500 + i)) {
+                let mut i = 0;
+                while i < 1500
+                    || (!pruned_once.load(std::sync::atomic::Ordering::Relaxed)
+                        && Instant::now() < give_up)
+                {
+                    if let Err(e) = log.append(record(t * 1_000_000 + i)) {
                         errors.push(e.to_string());
                     }
+                    i += 1;
                 }
                 errors
             })
@@ -2307,6 +2318,7 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
         .collect();
     let pruner = {
         let (a, b, stop) = (a.clone(), b.clone(), stop.clone());
+        let pruned_once = pruned_once.clone();
         std::thread::spawn(move || {
             let mut pruned = 0_u32;
             let mut n = 0_u32;
@@ -2324,6 +2336,7 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
                         .is_ok()
                 {
                     pruned += 1;
+                    pruned_once.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 while let Ok(s) = other.prune_step(200) {
                     if s.done || s.through_seq.is_none() {
@@ -2360,7 +2373,10 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
             .all(|e| !e.contains("not the one this process committed")),
         "{errors:?}"
     );
-    assert!(pruned > 0, "no prune ran");
+    assert!(
+        pruned > 0,
+        "no prune ran, though the writers kept appending for up to two minutes"
+    );
     for log in [&a, &b] {
         let stats = log.signer_stats();
         assert_eq!(

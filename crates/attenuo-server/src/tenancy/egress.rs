@@ -2656,6 +2656,9 @@ mod tests {
     /// lookup per connection.
     #[tokio::test]
     async fn a_name_that_resolves_otherwise_the_second_time_is_connected_where_it_was_checked() {
+        if !attenuo_proxy::testing::second_loopback_available([127, 0, 0, 2].into()) {
+            return;
+        }
         // Another listener on 127.0.0.2, and the own one on 127.0.0.1 at the same port: the
         // URL's port is one, and only the address tells them apart.
         let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();

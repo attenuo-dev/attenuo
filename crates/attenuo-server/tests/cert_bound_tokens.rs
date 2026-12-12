@@ -1350,6 +1350,8 @@ async fn a_bound_token_is_useless_without_its_certificate() {
     let c = &h.certs;
     let token = h.bound_to(Via::Fwd(Some(&c.coder)), "coder").await;
     assert_eq!(h.x5t(&token), Some(c.coder.x5t_s256()));
+    // The untrusted-peer step needs a second loopback address; the rest runs everywhere.
+    let second_address = attenuo_proxy::testing::second_loopback_available([127, 0, 0, 2].into());
     for (method, path, body) in [
         (Method::POST, "/mcp/github", Some(read_call())),
         (Method::POST, "/token/renew", None),
@@ -1379,13 +1381,15 @@ async fn a_bound_token_is_useless_without_its_certificate() {
         assert_eq!(a.status, StatusCode::BAD_REQUEST, "{path}: {}", a.body);
         assert_eq!(a.code(), "client_cert_header_not_accepted");
         // The right header from a peer the forwarding listener does not trust.
-        let mut conn = tcp(h.forwarded, "127.0.0.2".parse().unwrap()).await;
-        let mut headers = forwarded_headers(&c.coder);
-        headers.push(("Authorization", format!("Bearer {token}")));
-        headers.push(("X-Forwarded-For", "127.0.0.1".into()));
-        let (status, v) = raw_request(&mut conn, path, &headers).await;
-        assert_eq!(status, 403, "{path}: {v}");
-        assert_eq!(v["code"], "forwarded_peer_not_trusted", "{v}");
+        if second_address {
+            let mut conn = tcp(h.forwarded, "127.0.0.2".parse().unwrap()).await;
+            let mut headers = forwarded_headers(&c.coder);
+            headers.push(("Authorization", format!("Bearer {token}")));
+            headers.push(("X-Forwarded-For", "127.0.0.1".into()));
+            let (status, v) = raw_request(&mut conn, path, &headers).await;
+            assert_eq!(status, 403, "{path}: {v}");
+            assert_eq!(v["code"], "forwarded_peer_not_trusted", "{v}");
+        }
     }
     // The child exchange on the plain listener: refused too.
     h.token(
@@ -2465,10 +2469,12 @@ async fn a_certificate_bound_id_jag_takes_no_header_from_elsewhere() {
         .await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert_eq!(a.code(), "client_cert_header_not_accepted");
-    let mut conn = tcp(h.forwarded, "127.0.0.2".parse().unwrap()).await;
-    let (status, v) = raw_request(&mut conn, "/token", &forwarded_headers(&c.planner)).await;
-    assert_eq!(status, 403, "{v}");
-    assert_eq!(v["code"], "forwarded_peer_not_trusted", "{v}");
+    if attenuo_proxy::testing::second_loopback_available([127, 0, 0, 2].into()) {
+        let mut conn = tcp(h.forwarded, "127.0.0.2".parse().unwrap()).await;
+        let (status, v) = raw_request(&mut conn, "/token", &forwarded_headers(&c.planner)).await;
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["code"], "forwarded_peer_not_trusted", "{v}");
+    }
     // The ID-JAG was not used up.
     let a = h.token(Via::Fwd(Some(&c.planner)), &body, &[]).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);

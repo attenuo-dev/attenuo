@@ -1552,6 +1552,10 @@ async fn a_reload_applies_to_open_connections() {
 /// certificate nobody pinned, gets the `429`.
 #[tokio::test]
 async fn a_full_peer_table_lets_a_certificate_authenticate_sr109() {
+    // Every address below is one of 127.0.1.0 to 127.0.2.x, none of them 127.0.0.1.
+    if !attenuo_proxy::testing::second_loopback_available([127, 0, 1, 0].into()) {
+        return;
+    }
     let h = Harness::start(Opts {
         extra: "[limits]\ntoken_unauthenticated_requests_per_minute = 2\n\
                 rate_limit_max_keys = 100\n"
