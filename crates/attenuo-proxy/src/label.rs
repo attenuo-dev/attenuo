@@ -214,6 +214,11 @@ pub const MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN: usize = MAX_AWAITED_RESULTS_PER_
 /// about half of it.
 pub const MAX_AWAITED_CHAIN_BYTES: usize = 4096;
 
+/// Do `names` take more than [`MAX_AWAITED_CHAIN_BYTES`] as JSON?
+pub(crate) fn chain_names_too_long(names: &ChainNames) -> bool {
+    json_len(names) > MAX_AWAITED_CHAIN_BYTES
+}
+
 /// Most expired entries one id's reservation drops before it is checked against the bounds:
 /// more than the one entry it adds, so expired entries do not pile up while requests come.
 const EXPIRED_DROPPED: usize = 2;
@@ -710,11 +715,12 @@ impl AwaitedInner {
     }
 
     /// Mark the open entries of `owner` in `key` as left behind: their keep time starts now.
+    /// An entry an answer took is not touched: the body that took it commits or spends it.
     fn leave(&mut self, key: &SessionKey, owner: u64, now: Instant) {
         let until = self.until(now);
         for id in self.owned(key, owner) {
             if let Some(mut a) = self.remove(key, &id) {
-                if a.expires.is_none() {
+                if a.expires.is_none() && a.what.kind() != Kind::Spent {
                     a.expires = Some(until);
                 }
                 self.insert(key, id, a);
@@ -2923,6 +2929,48 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
             let fresh = AwaitedInner::new(AWAITED_RESULT_TTL);
             *awaited.lock() = fresh;
         }
+    }
+
+    /// A chain whose names take exactly [`MAX_AWAITED_CHAIN_BYTES`] as JSON may be kept; one
+    /// byte more may not.
+    #[test]
+    fn chain_names_are_kept_up_to_their_bound() {
+        let names = |pad: usize| {
+            let user = format!("user:{}", "u".repeat(pad));
+            ChainNames::of(&test_chain(&user, "agent:a", [Capability::new("s", "*")]))
+        };
+        let base = json_len(&names(0));
+        let at = names(MAX_AWAITED_CHAIN_BYTES - base);
+        assert_eq!(json_len(&at), MAX_AWAITED_CHAIN_BYTES);
+        assert!(!chain_names_too_long(&at));
+        let over = names(MAX_AWAITED_CHAIN_BYTES - base + 1);
+        assert_eq!(json_len(&over), MAX_AWAITED_CHAIN_BYTES + 1);
+        assert!(chain_names_too_long(&over));
+    }
+
+    /// An entry another body took is not left behind with its `POST`: it stays held until
+    /// that body commits or spends it, however long the keep time has run.
+    #[test]
+    fn a_taken_entry_does_not_expire_with_its_post() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let owner = awaited.remember(&scope, &c, &[pending(json!(1))], now);
+        let listen = BodyAnswers::listen(awaited.clone(), scope.clone());
+        assert!(listen.admit(&json!({"jsonrpc": "2.0", "id": 1, "result": {}})));
+        awaited.leave(&scope, owner, now);
+        let later = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], later).ids,
+            vec![Err(IdRefused::InUse)],
+            "held for the body that took it"
+        );
+        listen.commit();
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], later).ids,
+            vec![Ok(())]
+        );
     }
 
     /// The keep time is held within its range, so it is never zero and never overflows.

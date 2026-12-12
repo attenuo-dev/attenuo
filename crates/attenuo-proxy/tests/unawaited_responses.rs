@@ -1888,6 +1888,14 @@ async fn a_call_whose_chain_names_too_much_to_keep_is_refused_for_good() {
         .post_as(LONG_BEARER, None, call(json!(4), "read_file"))
         .await;
     assert_eq!(status, 200, "{body}");
+    // A token whose lease is revoked gets the lease refusal, never `chain_too_long`.
+    h.authorizer.revoke(LONG_BEARER);
+    let resp = h
+        .post_raw(LONG_BEARER, long, call(json!(5), "read_file"))
+        .await;
+    assert_eq!(resp.status(), 401);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
 }
 
 /// A batch from a token whose lease is no longer live, at its bound: status `200`, with the

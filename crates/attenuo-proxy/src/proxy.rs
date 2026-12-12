@@ -36,8 +36,8 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    json_len, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused,
-    Labeller, PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    chain_names_too_long, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold,
+    IdRefused, Labeller, PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
     MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
@@ -2571,7 +2571,7 @@ async fn handle_post_inner(
         .any(|m| is_call(m))
         .then(|| Arc::new(ChainNames::of(chain)));
     let refused: Vec<Option<IdRefused>> = match &names {
-        Some(n) if scope.shared() && json_len(&**n) > MAX_AWAITED_CHAIN_BYTES => asking
+        Some(n) if scope.shared() && chain_names_too_long(n) => asking
             .iter()
             .map(|m| is_call(m).then_some(IdRefused::ChainTooLong))
             .collect(),

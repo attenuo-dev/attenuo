@@ -190,6 +190,8 @@ pub mod traceparent;
 pub mod testing;
 
 /// Crate-private SSE helpers re-exported for the cargo-fuzz targets (`fuzz/`). Not an API.
+/// The `fuzzing` feature also lowers a safety bound ([`label::MIN_AWAITED_KEEP`], to 1 ms):
+/// never enable it outside the fuzz workspace.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {

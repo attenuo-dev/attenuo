@@ -16,6 +16,8 @@ default = []
 # Test doubles (FakeMcpServer, StaticAuthorizer) for downstream crates' tests.
 testing = []
 # Re-exports of crate-private SSE helpers for the cargo-fuzz targets in `fuzz/`. Not an API.
+# It lowers a safety bound (the shortest keep time of an awaited request, to 1 ms): never
+# enable it outside the fuzz workspace.
 fuzzing = []
 
 [dependencies]
