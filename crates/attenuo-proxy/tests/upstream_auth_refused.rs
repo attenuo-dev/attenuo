@@ -275,12 +275,11 @@ async fn a_refusal_keeps_the_session() {
     // The upstream accepts again: the session is still bound to the caller (an unknown one
     // would be `404`).
     refuse.store(0, Ordering::SeqCst);
-    // The refused ping's id stays awaited: the upstream that answered `401` may still answer
-    // it on the listen stream. A new request with that id is refused before it is sent.
+    // The refused ping was left behind: the upstream that answered `401` may still answer it
+    // on the listen stream. It waits for no call, so a new request with its id takes its
+    // place and is sent.
     let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["error"]["data"]["code"], "invalid_request", "{v}");
+    assert_eq!(resp.status(), StatusCode::OK);
     let ping = json!({"jsonrpc": "2.0", "id": 3, "method": "ping"});
     let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
     assert_eq!(resp.status(), StatusCode::OK);

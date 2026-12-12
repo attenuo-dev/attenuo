@@ -14,14 +14,21 @@
 //! - a `tools/list` answer never reaches the client with a tool the chain cannot call;
 //! - a response (a `result` or an `error`, or an `id` and no string `method`) with an id
 //!   reaches the client only when it answers, exactly by id, a request the upstream received
-//!   in the same scope (router, `Mcp-Session-Id`; on the `GET` listen stream also the scope
-//!   without one) and no response passed for before; or when it is the proxy's own error for
-//!   a request of the same body the upstream never received. Never with a string `method`;
-//! - every relayed answer to an allowed call the upstream received is recorded.
+//!   and no response passed for before: one of the same `POST`, or, with a session id, one
+//!   the same agent sent in the same session (router, `Mcp-Session-Id`); or when it is the
+//!   proxy's own error for a request of the same body the upstream never received, which
+//!   takes nothing. Never with a string `method`. Without a session id, no other `POST` and no listen stream takes it;
+//! - every relayed answer to an allowed call the upstream received is recorded for that call
+//!   of that agent, once;
+//! - in a session, the upstream never receives a request whose id a client may read as that
+//!   of a request it received in the same session (from any agent of the run) whose `POST` is
+//!   still open, or that waits for a call whose `POST` ended without its answer.
+//!
+//! Two agents of one run send requests: the root token and a sub-agent's. An input may send a
+//! second `POST` while the upstream holds the first.
 #![no_main]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -45,6 +52,8 @@ use tower::ServiceExt;
 
 const SERVER: &str = "fuzz";
 const TOKEN: &str = "good-token";
+/// A sub-agent of [`TOKEN`]'s run: the same root lease, its own last hop.
+const CHILD_TOKEN: &str = "child-token";
 const MAX_BODY: usize = 64 * 1024;
 
 fn caps() -> CapabilitySet {
@@ -77,8 +86,22 @@ fn chain() -> DelegationChain {
     .unwrap()
 }
 
+fn child_chain() -> DelegationChain {
+    let root = chain();
+    root.extend(
+        AgentId::new("agent:helper"),
+        caps(),
+        OffsetDateTime::now_utc(),
+        time::Duration::days(3650),
+        LeaseId::new("lease-child"),
+        8,
+    )
+    .unwrap()
+}
+
 struct FuzzAuth {
     chain: DelegationChain,
+    child: DelegationChain,
 }
 
 #[async_trait]
@@ -90,6 +113,8 @@ impl Authorizer for FuzzAuth {
     ) -> std::result::Result<DelegationChain, AuthError> {
         if bearer == TOKEN {
             Ok(self.chain.clone())
+        } else if bearer == CHILD_TOKEN {
+            Ok(self.child.clone())
         } else {
             Err(AuthError::InvalidToken("unknown".into()))
         }
@@ -122,20 +147,28 @@ impl Authorizer for FuzzAuth {
     }
     async fn record_result(
         &self,
-        _chain: &DelegationChain,
-        _call: &ToolCall,
+        chain: &DelegationChain,
+        call: &ToolCall,
         _decision_id: uuid::Uuid,
         _result: &Value,
         _is_error: bool,
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
-        RECORDED.fetch_add(1, Ordering::SeqCst);
+        records().lock().unwrap().push((agent_of(chain), call.tool.clone()));
         Ok(())
     }
 }
 
-/// How many results the proxy recorded, over the process.
-static RECORDED: AtomicUsize = AtomicUsize::new(0);
+/// The agent of a chain: the lease of its last hop.
+fn agent_of(chain: &DelegationChain) -> String {
+    chain.hops.last().map(|h| h.lease.0.clone()).unwrap_or_default()
+}
+
+/// The results the proxy recorded for the current input: (agent, tool).
+fn records() -> &'static Mutex<Vec<(String, String)>> {
+    static R: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    R.get_or_init(Mutex::default)
+}
 
 /// What the upstream does with the next request.
 #[derive(Debug, Clone)]
@@ -165,8 +198,23 @@ struct Shared {
     next: Upstream,
     /// Messages the upstream received that the chain does not permit.
     violations: Vec<String>,
-    /// Every message the upstream received for the current input.
-    received: Vec<Value>,
+    /// Every message the upstream received for the current input, with the request (`0` the
+    /// first, `1` the second) that carried it.
+    received: Vec<(usize, Value)>,
+    /// The request the upstream gets now.
+    current: usize,
+    /// Hold the next `POST` until [`release`] is notified, after notifying [`entered`].
+    hold: bool,
+}
+
+fn entered() -> &'static tokio::sync::Notify {
+    static N: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+fn release() -> &'static tokio::sync::Notify {
+    static N: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -180,6 +228,8 @@ fn shared() -> &'static Mutex<Shared> {
             },
             violations: Vec::new(),
             received: Vec::new(),
+            current: 0,
+            hold: false,
         })
     })
 }
@@ -250,20 +300,29 @@ fn listed_tools() -> Value {
 async fn upstream(headers: HeaderMap, body: Bytes) -> Response {
     let _ = headers;
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
-    let mut sh = shared().lock().unwrap();
     let msgs: Vec<Value> = match &parsed {
         Some(Value::Array(a)) => a.clone(),
         Some(v) => vec![v.clone()],
         None => vec![],
     };
-    let mut v = Vec::new();
-    for m in &msgs {
-        check_received(m, &mut v);
+    let hold = {
+        let mut sh = shared().lock().unwrap();
+        let mut v = Vec::new();
+        for m in &msgs {
+            check_received(m, &mut v);
+        }
+        sh.violations.extend(v);
+        let current = sh.current;
+        sh.received.extend(msgs.iter().map(|m| (current, m.clone())));
+        std::mem::take(&mut sh.hold)
+    };
+    if hold {
+        entered().notify_one();
+        release().notified().await;
     }
-    sh.violations.extend(v);
-    sh.received.extend(msgs.iter().cloned());
-    match sh.next.clone() {
-        Upstream::Answers { .. } => answers_response(&sh.next),
+    let next = shared().lock().unwrap().next.clone();
+    match next {
+        Upstream::Answers { .. } => answers_response(&next),
         Upstream::Raw {
             status,
             content_type,
@@ -385,7 +444,10 @@ fn world() -> &'static World {
             });
             addr
         });
-        let auth: Arc<dyn Authorizer> = Arc::new(FuzzAuth { chain: chain() });
+        let auth: Arc<dyn Authorizer> = Arc::new(FuzzAuth {
+            chain: chain(),
+            child: child_chain(),
+        });
         let routers = [false, true]
             .into_iter()
             .map(|require_listed| {
@@ -526,52 +588,73 @@ fn planted(u: &mut Unstructured<'_>) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+/// One request to the proxy.
 #[derive(Debug)]
-struct Input {
+struct Req {
     /// A `GET` (the listen stream) instead of a `POST`.
     listen: bool,
-    router: usize,
     body: Vec<u8>,
     auth: Option<String>,
     sessions: Vec<Vec<u8>>,
     content_length: Option<String>,
+}
+
+fn request(u: &mut Unstructured<'_>, listen: bool) -> Result<Req> {
+    let body = match u.int_in_range(0u8..=5)? {
+        0 => u.arbitrary::<Vec<u8>>()?,
+        1 => {
+            let n = u.int_in_range(0usize..=8)?;
+            let msgs = (0..n).map(|_| message(u)).collect::<Result<Vec<_>>>()?;
+            serde_json::to_vec(&msgs).unwrap()
+        }
+        2 => {
+            // Duplicate member names: only the last `method` counts.
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"},"method":"ping"}"#
+                .to_vec()
+        }
+        3 => vec![b' '; MAX_BODY + u.int_in_range(0usize..=8)?],
+        _ => serde_json::to_vec(&message(u)?).unwrap(),
+    };
+    let auth = match u.int_in_range(0u8..=6)? {
+        0 => None,
+        1 => Some(edge_string(u)?),
+        2 => Some(format!("DPoP {TOKEN}")),
+        3 | 4 => Some(format!("Bearer {CHILD_TOKEN}")),
+        _ => Some(format!("Bearer {TOKEN}")),
+    };
+    let sessions = match u.int_in_range(0u8..=5)? {
+        0 => vec![u.arbitrary()?],
+        1 => vec![b"sess-1".to_vec(), b"sess-1".to_vec()],
+        2 | 3 => vec![b"sess-1".to_vec()],
+        _ => vec![],
+    };
+    let content_length = if u.ratio(1u8, 10u8)? {
+        Some(edge_string(u)?)
+    } else {
+        None
+    };
+    Ok(Req {
+        listen,
+        body,
+        auth,
+        sessions,
+        content_length,
+    })
+}
+
+#[derive(Debug)]
+struct Input {
+    router: usize,
+    first: Req,
+    /// A `POST` sent while the upstream holds the first one (when that is a `POST`).
+    second: Option<Req>,
     upstream: Upstream,
 }
 
 impl<'a> Arbitrary<'a> for Input {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        let body = match u.int_in_range(0u8..=5)? {
-            0 => u.arbitrary::<Vec<u8>>()?,
-            1 => {
-                let n = u.int_in_range(0usize..=8)?;
-                let msgs = (0..n).map(|_| message(u)).collect::<Result<Vec<_>>>()?;
-                serde_json::to_vec(&msgs).unwrap()
-            }
-            2 => {
-                // Duplicate member names: only the last `method` counts.
-                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"},"method":"ping"}"#
-                    .to_vec()
-            }
-            3 => vec![b' '; MAX_BODY + u.int_in_range(0usize..=8)?],
-            _ => serde_json::to_vec(&message(u)?).unwrap(),
-        };
-        let auth = match u.int_in_range(0u8..=5)? {
-            0 => None,
-            1 => Some(edge_string(u)?),
-            2 => Some(format!("DPoP {TOKEN}")),
-            _ => Some(format!("Bearer {TOKEN}")),
-        };
-        let sessions = match u.int_in_range(0u8..=5)? {
-            0 => vec![u.arbitrary()?],
-            1 => vec![b"sess-1".to_vec(), b"sess-1".to_vec()],
-            2 => vec![b"sess-1".to_vec()],
-            _ => vec![],
-        };
-        let content_length = if u.ratio(1u8, 10u8)? {
-            Some(edge_string(u)?)
-        } else {
-            None
-        };
+        let listen = u.ratio(1u8, 6u8)?;
+        let first = request(u, listen)?;
         let upstream = if u.ratio(1u8, 4u8)? {
             let n = u.int_in_range(0usize..=4)?;
             Upstream::Answers {
@@ -603,49 +686,67 @@ impl<'a> Arbitrary<'a> for Input {
                 body: u.arbitrary()?,
             }
         };
+        let second = if !listen && u.ratio(1u8, 4u8)? {
+            Some(request(u, false)?)
+        } else {
+            None
+        };
         Ok(Input {
-            listen: u.ratio(1u8, 6u8)?,
             router: u.int_in_range(0usize..=1)?,
-            body,
-            auth,
-            sessions,
-            content_length,
+            first,
+            second,
             upstream,
         })
     }
 }
 
 /// What a request the upstream received waits for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Kind {
-    /// An allowed call, whose answer is recorded.
-    Call,
+    /// An allowed call, whose answer is recorded: its tool.
+    Call(String),
     Other,
 }
 
-/// A request the upstream received, not answered yet: its id, what it waits for, and when it
-/// was received.
+/// A request the upstream received, not answered yet.
 struct Entry {
     id: Value,
     kind: Kind,
+    /// The agent that sent it.
+    agent: String,
+    /// The `POST` that carried it: the input's number and the request in it.
+    owner: (u64, usize),
+    /// Its `POST` ended without the answer.
+    left: bool,
     seq: u64,
 }
 
-/// A scope of the model: the router and the `Mcp-Session-Id`.
-type Scope = (usize, Option<String>);
+/// A session of the model: the router and the `Mcp-Session-Id`.
+type Group = (usize, String);
 
-/// The model of what the proxy awaits: every request the upstream received, per scope, until
-/// a response to it passes. It may hold more than the proxy (entries the proxy evicted or that
-/// expired), never less, so a response the proxy relays must take one of its entries.
+/// The model of what the proxy awaits in sessions: every request the upstream received with a
+/// session id, until a response to it passes or a new request takes its place. It may hold
+/// more than the proxy (entries the proxy evicted or that expired), never less, so a response
+/// the proxy relays must take one of its entries. Requests sent without a session id are
+/// awaited by their own `POST` only and are kept per input.
 #[derive(Default)]
 struct Model {
-    scopes: HashMap<Scope, Vec<Entry>>,
+    groups: HashMap<Group, Vec<Entry>>,
     len: usize,
     next_seq: u64,
+    inputs: u64,
+    /// Sessions where the proxy may have evicted an entry the model still holds: its reuse
+    /// check is off there.
+    unsure: std::collections::HashSet<Group>,
+    started: Option<std::time::Instant>,
 }
 
 /// How many entries [`Model`] keeps; past it the response check stops.
 const MODEL_CAP: usize = 1 << 16;
+/// The proxy's bounds (`MAX_AWAITED_RESULTS_PER_SESSION`, `MAX_AWAITED_RESULTS`), less the
+/// most entries one input reserves beyond those the upstream receives.
+const PROXY_PER_SESSION: usize = 256 - 16;
+const PROXY_TOTAL: usize = 10_000 - 16;
 
 fn model() -> &'static Mutex<Model> {
     static M: OnceLock<Mutex<Model>> = OnceLock::new();
@@ -660,43 +761,95 @@ const LABELLED: &[&str] = &[
     "completion/complete",
 ];
 
+/// May a client read the ids `a` and `b` as one: the same value, or two numbers equal as
+/// doubles.
+fn loosely_same(a: &Value, b: &Value) -> bool {
+    a == b
+        || matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if a.is_number() && b.is_number() && x == y)
+}
+
+/// A request the upstream received: its id and what it waits for, if it asks for an answer.
+fn awaited_of(msg: &Value) -> Option<(Value, Kind)> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let id = msg.get("id").filter(|i| !i.is_null())?;
+    let kind = if LABELLED.contains(&method) {
+        Kind::Call(call_of(msg, method).tool)
+    } else {
+        Kind::Other
+    };
+    Some((id.clone(), kind))
+}
+
 impl Model {
-    fn add(&mut self, scope: &Scope, msg: &Value) {
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+    /// The proxy's reuse rule at the moment the upstream receives `msg` in `group`: no entry
+    /// a client may read as its id whose `POST` is open, nor a call left behind. A request left
+    /// behind that waits for no call gives its place up.
+    fn receive(&mut self, group: &Group, msg: &Value, agent: &str, owner: (u64, usize)) {
+        let Some((id, kind)) = awaited_of(msg) else {
             return;
         };
-        let Some(id) = msg.get("id").filter(|i| !i.is_null()) else {
-            return;
-        };
-        let kind = if LABELLED.contains(&method) {
-            Kind::Call
-        } else {
-            Kind::Other
-        };
+        let started = *self.started.get_or_insert_with(std::time::Instant::now);
+        let sure = !self.unsure.contains(group)
+            && self.len < PROXY_TOTAL
+            && started.elapsed() < std::time::Duration::from_secs(9 * 60);
+        let entries = self.groups.entry(group.clone()).or_default();
+        let before = entries.len();
+        entries.retain(|e| {
+            if !loosely_same(&e.id, &id) {
+                return true;
+            }
+            if sure {
+                assert!(
+                    e.left,
+                    "in session {group:?}, {agent} sent {msg} while {} awaited {} in a POST \
+                     still open",
+                    e.agent, e.id
+                );
+                assert!(
+                    !matches!(e.kind, Kind::Call(_)),
+                    "in session {group:?}, {agent} sent {msg} while the call {} of {} was \
+                     left behind",
+                    e.id, e.agent
+                );
+            }
+            false
+        });
+        self.len -= before - entries.len();
         self.next_seq += 1;
-        self.len += 1;
-        self.scopes.entry(scope.clone()).or_default().push(Entry {
-            id: id.clone(),
+        entries.push(Entry {
+            id,
             kind,
+            agent: agent.to_owned(),
+            owner,
+            left: false,
             seq: self.next_seq,
         });
+        self.len += 1;
+        if entries.len() >= PROXY_PER_SESSION {
+            self.unsure.insert(group.clone());
+        }
     }
 
-    /// Take the newest entry for exactly `id` in `scopes`.
-    fn take(&mut self, scopes: &[Scope], id: &Value) -> Option<Kind> {
-        let (scope, i, _) = scopes
+    /// Take the newest entry of `group` for exactly `id` that the body of `owner` (sent by
+    /// `agent`) may take: its own, or one its agent awaits in the session.
+    fn take(&mut self, group: &Group, agent: &str, owner: Option<(u64, usize)>, id: &Value) -> Option<Kind> {
+        let entries = self.groups.get_mut(group)?;
+        let (i, _) = entries
             .iter()
-            .filter_map(|s| {
-                let v = self.scopes.get(s)?;
-                v.iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.id == *id)
-                    .map(|(i, e)| (s.clone(), i, e.seq))
-                    .max_by_key(|(_, _, seq)| *seq)
-            })
-            .max_by_key(|(_, _, seq)| *seq)?;
+            .enumerate()
+            .filter(|(_, e)| e.id == *id && (e.agent == agent || Some(e.owner) == owner))
+            .max_by_key(|(_, e)| e.seq)?;
         self.len -= 1;
-        Some(self.scopes.get_mut(&scope)?.remove(i).kind)
+        Some(entries.remove(i).kind)
+    }
+
+    /// The `POST`s of input `n` ended: what they still await is left behind.
+    fn leave(&mut self, n: u64) {
+        for e in self.groups.values_mut().flatten() {
+            if e.owner.0 == n {
+                e.left = true;
+            }
+        }
     }
 }
 
@@ -748,72 +901,74 @@ fn tool_names_in(body: &[u8]) -> Vec<String> {
     names
 }
 
-fuzz_target!(|input: Input| {
-    let w = world();
-    {
-        let mut sh = shared().lock().unwrap();
-        sh.next = input.upstream.clone();
-        sh.received.clear();
-    }
-    let recorded_before = RECORDED.load(Ordering::SeqCst);
+/// What the harness knows of one request before it is sent.
+struct Sent {
+    listen: bool,
+    body_len: usize,
+    authed: bool,
+    /// The agent of the token, when it is one the proxy takes.
+    agent: Option<&'static str>,
+    session_sent: bool,
+    session_valid: bool,
+    /// The one valid `Mcp-Session-Id`.
+    session: Option<String>,
+    /// The ids of the requests in this body: the proxy's own errors may carry one that the
+    /// upstream never received.
+    body_ids: Vec<Value>,
+}
+
+fn build(r: &Req) -> (Request<Body>, Sent) {
     let mut req = Request::builder()
-        .method(if input.listen { "GET" } else { "POST" })
+        .method(if r.listen { "GET" } else { "POST" })
         .uri(format!("/mcp/{SERVER}"))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream");
-    if let Some(a) = &input.auth {
+    if let Some(a) = &r.auth {
         if let Ok(v) = HeaderValue::from_str(a) {
             req = req.header("authorization", v);
         }
     }
     let mut session_valid = true;
     let mut session_sent = false;
-    for s in &input.sessions {
-        match HeaderValue::from_bytes(s) {
-            Ok(v) => {
-                session_valid &= !s.is_empty() && s.iter().all(|b| (0x21..=0x7e).contains(b));
-                session_sent = true;
-                req = req.header("mcp-session-id", v);
-            }
-            Err(_) => {}
+    for s in &r.sessions {
+        if let Ok(v) = HeaderValue::from_bytes(s) {
+            session_valid &= !s.is_empty() && s.iter().all(|b| (0x21..=0x7e).contains(b));
+            session_sent = true;
+            req = req.header("mcp-session-id", v);
         }
     }
-    if input
-        .sessions
-        .iter()
-        .filter(|s| HeaderValue::from_bytes(s).is_ok())
-        .count()
-        > 1
-    {
-        session_valid = false;
-    }
-    if let Some(cl) = &input.content_length {
-        if let Ok(v) = HeaderValue::from_str(cl) {
-            req = req.header("content-length", v);
-        }
-    }
-    let authed = input
-        .auth
-        .as_deref()
-        .and_then(|a| HeaderValue::from_str(a).ok().map(|_| a))
-        .is_some_and(|a| a == format!("Bearer {TOKEN}") || a == format!("DPoP {TOKEN}"));
-    // The scope the proxy keys this request's entries by.
-    let valid_sessions: Vec<&Vec<u8>> = input
+    let valid_sessions: Vec<&Vec<u8>> = r
         .sessions
         .iter()
         .filter(|s| HeaderValue::from_bytes(s).is_ok())
         .collect();
+    if valid_sessions.len() > 1 {
+        session_valid = false;
+    }
+    if let Some(cl) = &r.content_length {
+        if let Ok(v) = HeaderValue::from_str(cl) {
+            req = req.header("content-length", v);
+        }
+    }
+    let auth = r
+        .auth
+        .as_deref()
+        .filter(|a| HeaderValue::from_str(a).is_ok());
+    let agent = match auth {
+        Some(a) if a == format!("Bearer {TOKEN}") || a == format!("DPoP {TOKEN}") => {
+            Some("lease-1")
+        }
+        Some(a) if a == format!("Bearer {CHILD_TOKEN}") => Some("lease-child"),
+        _ => None,
+    };
     let session = match valid_sessions.as_slice() {
         [one] => Some(String::from_utf8_lossy(one).into_owned()),
         _ => None,
     };
-    let scope: Scope = (input.router, session.clone());
-    // The ids of the requests in this body: the proxy's own errors may carry one that the
-    // upstream never received.
-    let body_ids: Vec<Value> = if input.listen {
+    let body_ids: Vec<Value> = if r.listen {
         Vec::new()
     } else {
-        match serde_json::from_slice::<Value>(&input.body) {
+        match serde_json::from_slice::<Value>(&r.body) {
             Ok(Value::Array(a)) => a,
             Ok(v) => vec![v],
             Err(_) => Vec::new(),
@@ -822,20 +977,168 @@ fuzz_target!(|input: Input| {
         .filter_map(|m| m.get("id").cloned())
         .collect()
     };
-    let req = if input.listen {
+    let req = if r.listen {
         req.body(Body::empty()).unwrap()
     } else {
-        req.body(Body::from(input.body.clone())).unwrap()
+        req.body(Body::from(r.body.clone())).unwrap()
     };
+    let sent = Sent {
+        listen: r.listen,
+        body_len: r.body.len(),
+        authed: agent.is_some(),
+        agent,
+        session_sent,
+        session_valid,
+        session,
+        body_ids,
+    };
+    (req, sent)
+}
+
+async fn run(router: Router, req: Request<Body>) -> (StatusCode, Bytes) {
+    let resp = router.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// The statuses every request must get.
+fn check_status(sent: &Sent, status: StatusCode) {
+    if sent.authed {
+        if sent.session_sent && !sent.session_valid {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "bad Mcp-Session-Id not refused"
+            );
+        } else if !sent.listen && sent.body_len > MAX_BODY && status != StatusCode::NOT_FOUND {
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "oversized body not refused"
+            );
+        }
+    } else {
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// Check the responses a client read in `body` against the model: each one with an id takes
+/// an entry its request may take, and each answer to a call takes a record of that call.
+#[allow(clippy::too_many_arguments)]
+fn check_body(
+    model: &mut Model,
+    router: usize,
+    sent: &Sent,
+    owner: (u64, usize),
+    own: &mut Vec<(Value, Kind)>,
+    received_ids: &[&Value],
+    body: &[u8],
+    records: &mut Vec<(String, String)>,
+) {
+    let agent = sent.agent.unwrap_or_default();
+    for m in messages_in(body) {
+        let shaped = m.get("result").is_some()
+            || m.get("error").is_some()
+            || (m.get("id").is_some() && !m.get("method").is_some_and(Value::is_string));
+        let Some(id) = m.get("id").filter(|i| !i.is_null()) else {
+            continue;
+        };
+        if !shaped {
+            continue;
+        }
+        assert!(
+            !m.get("method").is_some_and(Value::is_string),
+            "a message that is both a request and a response was relayed: {m}"
+        );
+        // The proxy's own denial of a call whose answer it could not record answers the
+        // call without a record.
+        let label_error = m.pointer("/error/data/reason") == Some(&json!("label_error"));
+        // The proxy's own answer to a request of this body that never left (a denial, say)
+        // takes no entry: another request with its id may be awaited meanwhile.
+        let own_reply = m
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("attenuo:"))
+            && sent.body_ids.contains(id)
+            && !received_ids.contains(&id);
+        if own_reply {
+            continue;
+        }
+        let taken = match &sent.session {
+            Some(s) => {
+                let own = (!sent.listen).then_some(owner);
+                model.take(&(router, s.clone()), agent, own, id)
+            }
+            None => own
+                .iter()
+                .position(|(i, _)| i == id)
+                .map(|i| own.remove(i).1),
+        };
+        match taken {
+            Some(Kind::Call(tool)) if !label_error => {
+                let i = records
+                    .iter()
+                    .position(|(a, t)| a == agent && *t == tool);
+                assert!(
+                    i.is_some(),
+                    "an answer to {agent}'s call {tool} was relayed unrecorded: {m}\n\
+                     records: {records:?}"
+                );
+                records.remove(i.unwrap());
+            }
+            Some(_) => {}
+            None => panic!(
+                "a response that answers no request it may take was relayed: {m}\n\
+                 ids in the request: {:?}\nids received: {received_ids:?}",
+                sent.body_ids
+            ),
+        }
+    }
+}
+
+fuzz_target!(|input: Input| {
+    let w = world();
+    {
+        let mut sh = shared().lock().unwrap();
+        sh.next = input.upstream.clone();
+        sh.received.clear();
+        sh.current = 0;
+        sh.hold = input.second.is_some();
+    }
+    records().lock().unwrap().clear();
+    let (req1, sent1) = build(&input.first);
+    let second = input.second.as_ref().map(build);
     let router = w.routers[input.router].clone();
-    let (status, body) = w.rt.block_on(async move {
+    let (first, second, first_ended_first) = w.rt.block_on(async move {
         let fut = async {
-            let resp = router.oneshot(req).await.unwrap();
-            let status = resp.status();
-            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
-                .await
-                .unwrap_or_default();
-            (status, body)
+            let Some((req2, sent2)) = second else {
+                return (run(router, req1).await, None, true);
+            };
+            // The first `POST`, held by the upstream if it gets there; the second runs
+            // meanwhile.
+            let mut first = tokio::spawn(run(router.clone(), req1));
+            let done = tokio::select! {
+                _ = entered().notified() => None,
+                r = &mut first => Some(r.unwrap()),
+            };
+            {
+                let mut sh = shared().lock().unwrap();
+                sh.hold = false;
+                sh.current = 1;
+            }
+            let got2 = run(router, req2).await;
+            let ended_first = done.is_some();
+            let got1 = match done {
+                Some(r) => r,
+                None => {
+                    release().notify_one();
+                    first.await.unwrap()
+                }
+            };
+            (got1, Some((got2, sent2)), ended_first)
         };
         tokio::time::timeout(std::time::Duration::from_secs(20), fut)
             .await
@@ -850,86 +1153,69 @@ fuzz_target!(|input: Input| {
         )
     };
     assert!(violations.is_empty(), "{violations:#?}");
-    if authed {
-        if session_sent && !session_valid {
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "bad Mcp-Session-Id not refused"
-            );
-        } else if !input.listen && input.body.len() > MAX_BODY && status != StatusCode::NOT_FOUND {
-            assert_eq!(
-                status,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "oversized body not refused"
-            );
-        }
-    } else {
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
     let mut model = model().lock().unwrap();
-    for m in &received {
-        model.add(&scope, m);
+    model.inputs += 1;
+    let n = model.inputs;
+    let mut reqs = vec![(sent1, first)];
+    if let Some((got, sent)) = second {
+        reqs.push((sent, got));
+    }
+    for (sent, (status, _)) in &reqs {
+        check_status(sent, *status);
+    }
+    // What each `POST` sent the upstream, in the order the upstream got it; the requests
+    // sent without a session id are awaited by their own `POST` only.
+    let mut own: Vec<Vec<(Value, Kind)>> = vec![Vec::new(); reqs.len()];
+    for (r, msg) in &received {
+        let sent = &reqs[*r].0;
+        let agent = sent.agent.unwrap_or_default();
+        match &sent.session {
+            Some(s) => model.receive(&(input.router, s.clone()), msg, agent, (n, *r)),
+            None => own[*r].extend(awaited_of(msg)),
+        }
     }
     if model.len < MODEL_CAP {
-        // The listen stream also takes answers awaited without a session id.
-        let mut scopes = vec![scope.clone()];
-        if input.listen && session.is_some() {
-            scopes.push((input.router, None));
-        }
-        // The ids of the requests the upstream received (a client's response has an id too).
-        let received_ids: Vec<&Value> = received
-            .iter()
-            .filter(|m| m.get("method").is_some_and(Value::is_string))
-            .filter_map(|m| m.get("id"))
-            .collect();
-        let mut calls_answered = 0;
-        for m in messages_in(&body) {
-            let shaped = m.get("result").is_some()
-                || m.get("error").is_some()
-                || (m.get("id").is_some() && !m.get("method").is_some_and(Value::is_string));
-            let Some(id) = m.get("id").filter(|i| !i.is_null()) else {
-                continue;
-            };
-            if !shaped {
-                continue;
-            }
-            assert!(
-                !m.get("method").is_some_and(Value::is_string),
-                "a message that is both a request and a response was relayed: {m}"
+        let mut records = std::mem::take(&mut *records().lock().unwrap());
+        // In the order the `POST`s ended: the second first when the upstream held the first.
+        let order: Vec<usize> = if first_ended_first {
+            (0..reqs.len()).collect()
+        } else {
+            vec![1, 0]
+        };
+        for r in order {
+            let (sent, (_, body)) = &reqs[r];
+            // The ids of the requests the upstream received for this `POST` (a client's
+            // response has an id too).
+            let received_ids: Vec<&Value> = received
+                .iter()
+                .filter(|(from, m)| *from == r && m.get("method").is_some_and(Value::is_string))
+                .filter_map(|(_, m)| m.get("id"))
+                .collect();
+            check_body(
+                &mut model,
+                input.router,
+                sent,
+                (n, r),
+                &mut own[r],
+                &received_ids,
+                body,
+                &mut records,
             );
-            // The proxy's own denial of a call whose answer it could not record answers the
-            // call without a record.
-            let label_error = m.pointer("/error/data/reason") == Some(&json!("label_error"));
-            match model.take(&scopes, id) {
-                Some(Kind::Call) if !label_error => calls_answered += 1,
-                Some(Kind::Call) => {}
-                Some(Kind::Other) => {}
-                None => assert!(
-                    m.get("error").is_some()
-                        && body_ids.contains(id)
-                        && !received_ids.contains(&id),
-                    "a response that answers no request awaited in its scope was relayed: {m}\n\
-                     ids in the request: {body_ids:?}\nids received: {received_ids:?}"
-                ),
-            }
         }
-        let recorded = RECORDED.load(Ordering::SeqCst) - recorded_before;
-        assert!(
-            recorded >= calls_answered,
-            "{calls_answered} answers to calls relayed, {recorded} recorded"
-        );
     }
+    model.leave(n);
     drop(model);
     if matches!(
         input.upstream,
         Upstream::Echo { .. } | Upstream::Answers { .. }
     ) {
-        for name in tool_names_in(&body) {
-            assert_ne!(
-                name, "delete_repo",
-                "a tools/list answer leaked a tool the chain cannot call"
-            );
+        for (_, (_, body)) in &reqs {
+            for name in tool_names_in(body) {
+                assert_ne!(
+                    name, "delete_repo",
+                    "a tools/list answer leaked a tool the chain cannot call"
+                );
+            }
         }
     }
 });

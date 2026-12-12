@@ -18,12 +18,14 @@ use serde_json::{json, Value};
 
 const BEARER: &str = "t";
 const OTHER_BEARER: &str = "other";
+/// A sub-agent of [`BEARER`]'s run: the same root lease, its own last hop.
+const CHILD_BEARER: &str = "child";
 const SID: &str = "unawaited-session";
 const JSON: &str = "application/json";
 const SSE: &str = "text/event-stream";
 
 /// How the upstream answers a method (or `batch`): status, `Content-Type` and body, with
-/// `{id}` replaced by the request's id as JSON.
+/// `{id}` replaced by the request's id as JSON and `{tool}` by the name of the tool it calls.
 #[derive(Clone)]
 struct Answer {
     status: u16,
@@ -59,6 +61,8 @@ struct Script {
     delete_answer: Mutex<Option<Answer>>,
     /// Hold every answer to a `tools/call` until [`Script::release`] is notified.
     hold_calls: std::sync::atomic::AtomicBool,
+    /// Hold every answer to a `ping` the same way.
+    hold_pings: std::sync::atomic::AtomicBool,
     release: tokio::sync::Notify,
     /// The methods of the requests the upstream got, in order (`batch` for a batch).
     seen: Mutex<Vec<String>>,
@@ -85,8 +89,12 @@ async fn upstream(script: Arc<Script>) -> Spawned {
                 req["method"].as_str().unwrap_or("response").to_owned()
             };
             script.seen.lock().unwrap().push(method.clone());
-            if method == "tools/call" && script.hold_calls.load(std::sync::atomic::Ordering::SeqCst)
-            {
+            let holds = match method.as_str() {
+                "tools/call" => Some(&script.hold_calls),
+                "ping" => Some(&script.hold_pings),
+                _ => None,
+            };
+            if holds.is_some_and(|h| h.load(std::sync::atomic::Ordering::SeqCst)) {
                 script.release.notified().await;
             }
             let with_sid = |mut r: axum::response::Response| {
@@ -118,7 +126,11 @@ async fn upstream(script: Arc<Script>) -> Spawned {
             let Some(a) = found else {
                 return StatusCode::ACCEPTED.into_response();
             };
-            let body = a.body.replace("{id}", &req["id"].to_string());
+            let tool = req["params"]["name"].as_str().unwrap_or_default();
+            let body = a
+                .body
+                .replace("{id}", &req["id"].to_string())
+                .replace("{tool}", tool);
             (
                 StatusCode::from_u16(a.status).unwrap(),
                 [(header::CONTENT_TYPE, a.content_type)],
@@ -202,8 +214,17 @@ impl Harness {
     }
 
     /// With `mode` [`ListFilterMode::Policy`], the list screen hides `read_secret`. A second
-    /// bearer, [`OTHER_BEARER`], holds another run.
+    /// bearer, [`OTHER_BEARER`], holds another run; [`CHILD_BEARER`] a sub-agent of the first.
     async fn start_in(tweak: impl FnOnce(&Script), mode: ListFilterMode) -> Self {
+        Self::start_timed(tweak, mode, None).await
+    }
+
+    /// As [`start_in`](Self::start_in), with an upstream response deadline.
+    async fn start_timed(
+        tweak: impl FnOnce(&Script),
+        mode: ListFilterMode,
+        deadline: Option<Duration>,
+    ) -> Self {
         let script = Arc::new(Script::default());
         let (listen_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         *script.listen.lock().unwrap() = Some(rx);
@@ -211,17 +232,31 @@ impl Harness {
         let up = upstream(script.clone()).await;
         let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
         let other = test_chain("user:b", "agent:b", [Capability::new("s", "read_*")]);
+        let child = chain
+            .extend(
+                attenuo_core::AgentId::new("agent:child"),
+                chain.hops[0].capabilities.clone(),
+                time::OffsetDateTime::now_utc(),
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new("lease-child"),
+                8,
+            )
+            .unwrap();
         let authorizer = Arc::new(
             StaticAuthorizer::new()
                 .with_chain(BEARER, chain)
                 .with_chain(OTHER_BEARER, other)
+                .with_chain(CHILD_BEARER, child)
                 .with_hidden_tools(&["read_secret"]),
         );
-        let config = ProxyConfig::new(
+        let mut config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
             vec![UpstreamConfig::new("s", up.url("/mcp"))],
         )
         .with_list_filter(mode);
+        if let Some(deadline) = deadline {
+            config = config.with_upstream_timeouts(Duration::from_secs(5), deadline);
+        }
         let proxy = spawn_router(router(config, authorizer.clone()))
             .await
             .unwrap();
@@ -312,6 +347,41 @@ impl Harness {
     /// The methods the upstream got.
     fn seen(&self) -> Vec<String> {
         self.script.seen.lock().unwrap().clone()
+    }
+
+    /// Wait until the upstream got `n` requests with `method`.
+    async fn until_seen(&self, method: &str, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.seen().iter().filter(|m| *m == method).count() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the upstream never got {n} {method}: {:?}",
+                self.seen()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// `POST` `msg` in the background; its status and body when it ends.
+    fn spawn_post(
+        &self,
+        bearer: &'static str,
+        session: Option<&'static str>,
+        msg: Value,
+    ) -> tokio::task::JoinHandle<(u16, String)> {
+        let url = self.proxy.url("/mcp/s");
+        tokio::spawn(async move {
+            let mut req = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(bearer)
+                .header("accept", "application/json, text/event-stream")
+                .json(&msg);
+            if let Some(s) = session {
+                req = req.header("mcp-session-id", s);
+            }
+            let resp = req.send().await.unwrap();
+            (resp.status().as_u16(), resp.text().await.unwrap())
+        })
     }
 
     /// Send `messages` on the listen stream, then a notification that marks their end.
@@ -613,6 +683,9 @@ async fn answers_replayed_on_the_listen_stream_pass_once() {
     let seen = listen.until("end-ping").await;
     assert_eq!(seen.matches("pong").count(), 1, "{seen}");
 
+    // The answer to an `initialize` sent without a session id belongs to its own `POST`: on
+    // the listen stream it is dropped. A client that did not get it sends `initialize` again
+    // with the same id, and is answered.
     let h = Harness::start_with(|s| {
         s.init_sse_empty
             .store(true, std::sync::atomic::Ordering::SeqCst)
@@ -623,7 +696,21 @@ async fn answers_replayed_on_the_listen_stream_pass_once() {
         "capabilities": {}, "serverInfo": {"name": "replayed", "version": "1"}}});
     h.push(&[init], "end-init");
     let seen = listen.until("end-init").await;
-    assert!(seen.contains("replayed"), "{seen}");
+    assert!(!seen.contains("replayed"), "{seen}");
+    assert_eq!(h.authorizer.dropped_responses().1, 1);
+    h.script
+        .init_sse_empty
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, got) = h
+        .post_with(
+            None,
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "t", "version": "0"}}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("protocolVersion"), "{got}");
 }
 
 /// Every dropped response is counted.
@@ -644,18 +731,15 @@ async fn dropped_responses_are_counted() {
     assert_eq!(h.authorizer.dropped_responses(), (1, 2));
 }
 
-/// A client that reads `1.0` as `1` would route an answer to a `ping` with id `1`, still
-/// awaited, to a `tools/list` with id `1.0`: that request is refused while the ping is
-/// awaited. A list shaped answer to the ping, in the body of a later `POST`, is filtered all
-/// the same.
+/// A list shaped answer to a `ping` left behind (the upstream answered its `POST` `202`), in
+/// the body of a later `POST`, is filtered as a list. A client that reads `1.0` as `1` would
+/// route an answer to that ping to a `tools/list` with id `1.0`: the list request may take the
+/// place of the ping left behind, and an answer with id `1` is then no answer to it: dropped,
+/// never relayed unfiltered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_in_the_answer_to_another_awaited_request_is_filtered() {
     for media in [JSON, SSE] {
         let h = Harness::start().await;
-        let (status, _, _) = h
-            .post(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
-            .await;
-        assert_eq!(status, 202);
         let list = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
             {"name": "read_file", "inputSchema": {"type": "object"}},
             {"name": "delete_repo", "inputSchema": {"type": "object"}}]}});
@@ -665,17 +749,23 @@ async fn a_list_in_the_answer_to_another_awaited_request_is_filtered() {
             sse(std::slice::from_ref(&list))
         };
         h.answer("tools/list", answer(200, media, body));
-        let (status, _, got) = h
-            .post(json!({"jsonrpc": "2.0", "id": 1.0, "method": "tools/list"}))
-            .await;
-        assert_eq!(status, 400, "{media}: {got}");
-        assert!(!got.contains("delete_repo"), "{media}: {got}");
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let (status, _, _) = h.post(ping.clone()).await;
+        assert_eq!(status, 202);
         let (_, _, got) = h
             .post(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await;
         assert!(got.contains("read_file"), "{media}: {got}");
         assert!(!got.contains("delete_repo"), "{media}: {got}");
-        assert_eq!(h.seen().iter().filter(|m| *m == "tools/list").count(), 1);
+        let (status, _, _) = h.post(ping).await;
+        assert_eq!(status, 202);
+        let (status, _, got) = h
+            .post(json!({"jsonrpc": "2.0", "id": 1.0, "method": "tools/list"}))
+            .await;
+        assert_ne!(status, 400, "{media}: {got}");
+        assert!(!got.contains("read_file"), "{media}: {got}");
+        assert!(!got.contains("delete_repo"), "{media}: {got}");
+        assert_eq!(h.seen().iter().filter(|m| *m == "tools/list").count(), 2);
     }
 }
 
@@ -740,73 +830,288 @@ async fn a_request_with_the_id_of_an_awaited_call_is_refused() {
     assert_eq!(recorded[0].call.tool, "read_file");
 }
 
-/// The other order: a `ping` with id 5 is awaited, so a call with id 5 is refused before it
-/// is decided or sent. An answer with id 5 on the listen stream is the ping's, once.
+/// The other order: a `ping` with id 5 is left behind (answered `202`), and a call with id 5
+/// takes its place. The upstream's late `pong` then reaches the client as the call's answer:
+/// recorded and labelled as that call, never relayed unrecorded, and a second answer is
+/// dropped.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_with_the_id_of_an_awaited_request_is_refused() {
+async fn a_call_in_place_of_a_request_left_behind_takes_its_late_answer_as_its_own() {
     let h = Harness::start().await;
     let listen = h.listen().await;
     let (status, _, _) = h
         .post(json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
         .await;
     assert_eq!(status, 202);
-    h.answer(
-        "tools/call",
-        answer(200, JSON, result_with(json!(5), "ran").to_string()),
-    );
     let (status, _, got) = h.post(call(json!(5), "read_file")).await;
-    assert_eq!(status, 400, "{got}");
-    assert!(!got.contains("ran"), "{got}");
-    assert!(!h.seen().contains(&"tools/call".to_owned()));
-    assert!(h.authorizer.recorded_results().is_empty());
+    assert_eq!(status, 202, "{got}");
+    assert!(h.seen().contains(&"tools/call".to_owned()));
     let pong = json!({"jsonrpc": "2.0", "id": 5, "result": {"pong": 1}});
-    h.push(&[pong.clone(), pong], "end-five");
+    h.push(&[pong, result_with(json!(5), "ran")], "end-five");
     let seen = listen.until("end-five").await;
     assert_eq!(seen.matches(r#""pong":1"#).count(), 1, "{seen}");
-    // Answered, the id is free again.
-    let (status, _, got) = h.post(call(json!(5), "read_file")).await;
-    assert_eq!(status, 200, "{got}");
-    assert!(got.contains("ran"), "{got}");
-    assert_eq!(h.authorizer.recorded_results().len(), 1);
+    assert!(!seen.contains("ran"), "{seen}");
+    let recorded = h.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1, "{seen}");
+    assert_eq!(recorded[0].call.tool, "read_file");
 }
 
-/// A batch that holds one id twice: the second request is refused, with a null id, and only
-/// the first is sent.
+/// An entry whose `POST` is still open is never replaced: a request with its id, or one a
+/// client may read as it, is refused, whatever it asks and whichever agent of the run sends
+/// it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_with_one_id_twice_sends_the_first_only() {
-    let h = Harness::start().await;
+async fn a_live_entry_is_not_replaced() {
+    let h = Harness::start_with(|s| {
+        s.hold_pings
+            .store(true, std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let held = h.spawn_post(
+        BEARER,
+        Some(SID),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    );
+    h.until_seen("ping", 1).await;
+    for (bearer, msg) in [
+        (BEARER, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})),
+        (
+            BEARER,
+            json!({"jsonrpc": "2.0", "id": 1.0, "method": "tools/list"}),
+        ),
+        (BEARER, call(json!(1), "read_file")),
+        (
+            CHILD_BEARER,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        ),
+    ] {
+        let (status, _, got) = h.post_as(bearer, Some(SID), msg.clone()).await;
+        assert_eq!(status, 400, "{bearer} {msg}: {got}");
+    }
+    assert_eq!(h.seen().iter().filter(|m| *m == "ping").count(), 1);
+    assert!(h.authorizer.decisions().is_empty(), "nothing was decided");
+    h.script
+        .hold_pings
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    h.script.release.notify_one();
+    assert_eq!(held.await.unwrap().0, 202);
+    // Its `POST` ended without the answer: a new ping with the id takes its place.
+    let (status, _, _) = h
+        .post(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .await;
+    assert_eq!(status, 202);
+}
+
+/// In a session, an id is awaited once over all the agents of the run: the upstream keys
+/// requests by session and id. A sub-agent's request with the id of a call its parent awaits
+/// is refused before it is sent; once the call is answered, the id is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_of_one_run_share_a_sessions_ids() {
+    let h = Harness::start_with(|s| {
+        s.hold_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
     h.answer(
-        "batch",
+        "tools/call",
+        answer(200, JSON, result_with(json!(7), "ran").to_string()),
+    );
+    let held = h.spawn_post(BEARER, Some(SID), call(json!(7), "read_file"));
+    h.until_seen("tools/call", 1).await;
+    let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"});
+    let (status, _, got) = h.post_as(CHILD_BEARER, Some(SID), ping.clone()).await;
+    assert_eq!(status, 400, "{got}");
+    assert!(!h.seen().contains(&"ping".to_owned()));
+    h.script.release.notify_one();
+    let (status, got) = held.await.unwrap();
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("ran"), "{got}");
+    let (status, _, _) = h.post_as(CHILD_BEARER, Some(SID), ping).await;
+    assert_eq!(status, 202);
+}
+
+/// Without a session id the upstream has nothing but the connection to key on: requests with
+/// one id sent at once by several `POST`s of one agent (workers sharing a token, each counting
+/// from 1) are all forwarded, each `POST` gets its own answer, recorded once, and an answer
+/// with that id on a listen stream is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessionless_posts_with_one_id_each_get_their_own_answer() {
+    let h = Harness::start_with(|s| {
+        s.hold_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let listen = h.listen().await;
+    h.answer(
+        "tools/call",
         answer(
             200,
             JSON,
-            r#"[{"jsonrpc":"2.0","id":7,"result":{"pong":1}}]"#,
+            r#"{"jsonrpc":"2.0","id":{id},"result":{"content":[{"type":"text","text":"for-{tool}"}],"isError":false}}"#,
         ),
     );
-    let (status, _, got) = h
-        .post(json!([{"jsonrpc": "2.0", "id": 7, "method": "ping"},
-                     call(json!(7), "read_file")]))
-        .await;
+    let tools = ["read_file", "read_notes"];
+    let posts: Vec<_> = tools
+        .iter()
+        .map(|t| h.spawn_post(BEARER, None, call(json!(7), t)))
+        .collect();
+    h.until_seen("tools/call", 2).await;
+    h.push(&[result_with(json!(7), "on-listen")], "end-seven");
+    let seen = listen.until("end-seven").await;
+    assert!(!seen.contains("on-listen"), "{seen}");
+    for _ in &posts {
+        h.script.release.notify_one();
+    }
+    for (tool, post) in tools.iter().zip(posts) {
+        let (status, got) = post.await.unwrap();
+        assert_eq!(status, 200, "{got}");
+        for other in tools {
+            assert_eq!(
+                got.contains(&format!("for-{other}")),
+                other == *tool,
+                "{got}"
+            );
+        }
+    }
+    let mut recorded: Vec<String> = h
+        .authorizer
+        .recorded_results()
+        .into_iter()
+        .map(|r| r.call.tool)
+        .collect();
+    recorded.sort();
+    assert_eq!(recorded, tools);
+}
+
+/// A call that timed out keeps its id: the upstream may still answer it on the listen
+/// stream, where its late result is recorded and labelled as that call's. Until then a
+/// request with the id is refused, from any agent of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_call_keeps_its_id_and_its_late_result_is_recorded() {
+    let h = Harness::start_timed(
+        |s| {
+            s.hold_calls
+                .store(true, std::sync::atomic::Ordering::SeqCst)
+        },
+        ListFilterMode::Capabilities,
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    let listen = h.listen().await;
+    let (status, _, got) = h.post(call(json!(7), "read_file")).await;
+    assert_eq!(status, 504, "{got}");
+    for (bearer, msg) in [
+        (BEARER, call(json!(7), "read_file")),
+        (BEARER, json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})),
+        (
+            CHILD_BEARER,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+        ),
+    ] {
+        let (status, _, got) = h.post_as(bearer, Some(SID), msg).await;
+        assert_eq!(status, 400, "{got}");
+    }
+    assert_eq!(h.seen().iter().filter(|m| *m == "tools/call").count(), 1);
+    h.push(&[result_with(json!(7), "late-result")], "end-late");
+    let seen = listen.until("end-late").await;
+    assert!(seen.contains("late-result"), "{seen}");
+    let recorded = h.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].call.tool, "read_file");
+    // Answered, the id is free again.
+    h.script
+        .hold_calls
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    h.script.release.notify_one();
+    let (status, _, got) = h.post(call(json!(7), "read_file")).await;
+    assert_eq!(status, 202, "{got}");
+}
+
+/// A `ping` that takes the place of a list request left behind gets the late list answer
+/// under its id: in its own body it is filtered and screened by its shape all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_in_place_of_a_list_left_behind_gets_the_late_list_filtered_and_screened() {
+    for media in [JSON, SSE] {
+        let h = Harness::start_in(|_| {}, ListFilterMode::Policy).await;
+        let (status, _, _) = h
+            .post(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+            .await;
+        assert_eq!(status, 202);
+        let list = r#"{"jsonrpc":"2.0","id":{id},"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}},{"name":"read_secret","inputSchema":{"type":"object"}},{"name":"delete_repo","inputSchema":{"type":"object"}}]}}"#;
+        let body = if media == JSON {
+            list.to_owned()
+        } else {
+            format!("event: message\ndata: {list}\n\n")
+        };
+        h.answer("ping", answer(200, media, body));
+        let (status, _, got) = h
+            .post(json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            .await;
+        assert_eq!(status, 200, "{media}: {got}");
+        assert!(got.contains("read_file"), "{media}: {got}");
+        assert!(!got.contains("read_secret"), "{media}: {got}");
+        assert!(!got.contains("delete_repo"), "{media}: {got}");
+    }
+}
+
+/// A request the proxy answers itself (a denied call) never reached the upstream: its id is
+/// free again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_answered_locally_frees_its_id_at_once() {
+    let h = Harness::start().await;
+    h.answer(
+        "tools/call",
+        answer(200, JSON, result_with(json!(9), "ran").to_string()),
+    );
+    let (status, _, got) = h.post(call(json!(9), "delete_repo")).await;
     assert_eq!(status, 200, "{got}");
-    let replies: Vec<Value> = serde_json::from_str(&got).unwrap();
-    assert_eq!(replies.len(), 2, "{got}");
-    assert!(
-        replies
-            .iter()
-            .any(|r| r["id"] == 7 && r["result"]["pong"] == 1),
-        "{got}"
-    );
-    assert!(
-        replies
-            .iter()
-            .any(|r| r["id"].is_null() && r["error"]["data"]["code"] == "invalid_request"),
-        "{got}"
-    );
-    assert!(h.authorizer.recorded_results().is_empty());
-    assert!(
-        h.authorizer.decisions().is_empty(),
-        "the call was never decided"
-    );
+    assert!(!got.contains("ran"), "{got}");
+    assert!(!h.seen().contains(&"tools/call".to_owned()));
+    let (status, _, got) = h.post(call(json!(9), "read_file")).await;
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("ran"), "{got}");
+}
+
+/// A batch that holds one id twice: the second request is refused, with a null id, and only
+/// the first is sent, with a session id or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_one_id_twice_sends_the_first_only() {
+    for session in [Some(SID), None] {
+        let h = Harness::start().await;
+        h.answer(
+            "batch",
+            answer(
+                200,
+                JSON,
+                r#"[{"jsonrpc":"2.0","id":7,"result":{"pong":1}}]"#,
+            ),
+        );
+        let (status, _, got) = h
+            .post_with(
+                session,
+                json!([{"jsonrpc": "2.0", "id": 7, "method": "ping"},
+                       call(json!(7), "read_file")]),
+            )
+            .await;
+        assert_eq!(status, 200, "{session:?}: {got}");
+        let replies: Vec<Value> = serde_json::from_str(&got).unwrap();
+        assert_eq!(replies.len(), 2, "{session:?}: {got}");
+        assert!(
+            replies
+                .iter()
+                .any(|r| r["id"] == 7 && r["result"]["pong"] == 1),
+            "{session:?}: {got}"
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|r| r["id"].is_null() && r["error"]["data"]["code"] == "invalid_request"),
+            "{session:?}: {got}"
+        );
+        assert!(h.authorizer.recorded_results().is_empty());
+        assert!(
+            h.authorizer.decisions().is_empty(),
+            "the call was never decided"
+        );
+    }
 }
 
 /// An answer the listen stream took is not relayed again from the body of the `POST` that
@@ -881,22 +1186,27 @@ async fn a_request_id_longer_than_the_bound_is_refused() {
     assert_eq!(status, 202);
 }
 
-/// A request another run sent without a session id is not taken from this run's listen
-/// stream, which searches its own session's scope and its own run's scope without one.
+/// A request sent without a session id is awaited by its own `POST` alone: no listen stream
+/// takes its answer, of its own run or another, and its id is never held against a later
+/// request.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_runs_sessionless_entry_is_not_taken() {
+async fn a_sessionless_requests_answer_is_not_taken_on_a_listen_stream() {
     let h = Harness::start().await;
     let listen = h.listen().await;
     let ping = json!({"jsonrpc": "2.0", "id": 50, "method": "ping"});
-    let (status, _, _) = h.post_as(OTHER_BEARER, None, ping.clone()).await;
-    assert_eq!(status, 202);
+    for bearer in [OTHER_BEARER, BEARER] {
+        let (status, _, _) = h.post_as(bearer, None, ping.clone()).await;
+        assert_eq!(status, 202);
+    }
     h.push(
         &[json!({"jsonrpc": "2.0", "id": 50, "result": {"stolen": 1}})],
         "end-other",
     );
     let seen = listen.until("end-other").await;
     assert!(!seen.contains("stolen"), "{seen}");
-    // Still awaited for the other run.
-    let (status, _, _) = h.post_as(OTHER_BEARER, None, ping).await;
-    assert_eq!(status, 400);
+    assert_eq!(h.authorizer.dropped_responses().1, 1);
+    for bearer in [OTHER_BEARER, BEARER] {
+        let (status, _, _) = h.post_as(bearer, None, ping.clone()).await;
+        assert_eq!(status, 202);
+    }
 }

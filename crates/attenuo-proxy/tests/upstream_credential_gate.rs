@@ -585,8 +585,9 @@ async fn a_forwarded_response_header_that_echoes_the_secret_is_withheld() {
     assert!(auth.recorded_results().is_empty());
 }
 
-/// An answer withheld for a header that echoes the secret answers nobody: its call is not
-/// awaited any more, so the client may send a request with the same id again.
+/// An answer withheld for a header that echoes the secret answers nobody. The call was sent
+/// without a session id, so only its own `POST` awaited it: the client may send a request with
+/// the same id again.
 #[tokio::test]
 async fn a_withheld_answer_frees_its_id() {
     let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
@@ -611,6 +612,69 @@ async fn a_withheld_answer_frees_its_id() {
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
     assert_eq!(auth.credential_echoes(), 2, "sent twice, withheld twice");
+}
+
+/// In a session, an answer withheld for a header that echoes the secret leaves its call
+/// behind: the upstream got it and may still answer on the listen stream, so its id stays
+/// refused until then, as after a timeout.
+#[tokio::test]
+async fn a_withheld_answer_in_a_session_leaves_its_call_behind() {
+    let app = Router::new().route(
+        "/mcp",
+        route_post(|req: String| async move {
+            let msg: Value = serde_json::from_str(&req).unwrap();
+            let answer = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).to_string();
+            let mut resp = ([("content-type", "application/json")], answer).into_response();
+            let sid = if msg["method"] == "tools/call" {
+                format!("sess-{SECRET}")
+            } else {
+                "sess-echo".to_owned()
+            };
+            resp.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_str(&sid).unwrap(),
+            );
+            resp
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["mcp-session-id"], "sess-echo");
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-echo"),
+            Some(msg),
+        )
+    };
+    assert_eq!(post(read_call()).await.status(), StatusCode::BAD_GATEWAY);
+    for msg in [
+        read_call(),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    ] {
+        let resp = post(msg).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["code"], "invalid_request", "{v}");
+    }
+    assert_eq!(
+        auth.credential_echoes(),
+        1,
+        "the refused requests were not sent"
+    );
 }
 
 /// L4: a copy written with JSON escapes (`\/` for `/`) is found in the re-encoded body.

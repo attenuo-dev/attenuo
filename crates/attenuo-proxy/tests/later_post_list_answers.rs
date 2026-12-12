@@ -244,34 +244,57 @@ async fn a_list_answer_in_a_later_post_body_is_filtered_sr87() {
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
+/// Open a session on `server` for [`BEARER`].
+async fn initialize(h: &Harness, server: &str) {
+    let (status, _) = h
+        .post(
+            server,
+            BEARER,
+            None,
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{server}");
+}
+
 #[tokio::test]
 async fn a_list_answer_is_claimed_only_in_its_own_run_and_upstream_sr87() {
     for body in [Body::JsonBatch, Body::Sse] {
-        // Another run, on a sessionless upstream (so both runs have the same session scope,
-        // none): its POST body does not take the list request of the first run.
+        // Without a session id a request is awaited by its own `POST` alone: a later `POST`,
+        // of another run or of the same one, does not take the list request.
         let h = Harness::start(body, false, ListFilterMode::Capabilities).await;
         let (status, _) = h.post("s", BEARER, None, tools_list(1)).await;
         assert_eq!(status, 202, "{body:?}");
-        let (status, _) = h.post("s", OTHER_BEARER, None, ping(2)).await;
-        assert_eq!(status, 200, "{body:?}");
-        let (_, read) = h.post("s", BEARER, None, ping(3)).await;
-        assert_eq!(
-            listed_for_1(&read).as_deref(),
-            Some(&["read_file".to_owned(), "read_secret".to_owned()][..]),
-            "{body:?}: another run's POST claimed the list request: {read:?}"
-        );
+        for (bearer, id) in [(OTHER_BEARER, 2), (BEARER, 3)] {
+            let (status, read) = h.post("s", bearer, None, ping(id)).await;
+            assert_eq!(status, 200, "{body:?}");
+            assert_eq!(
+                listed_for_1(&read),
+                None,
+                "{body:?}: a later POST of {bearer} claimed a list request sent without a \
+                 session: {read:?}"
+            );
+        }
 
-        // Another upstream of the same run.
-        let h = Harness::start(body, false, ListFilterMode::Capabilities).await;
-        let (status, _) = h.post("s", BEARER, None, tools_list(1)).await;
+        // In a session: another upstream of the same run does not take it, the run's next
+        // `POST` to its own upstream does.
+        let h = Harness::start(body, true, ListFilterMode::Capabilities).await;
+        initialize(&h, "s").await;
+        initialize(&h, "t").await;
+        let (status, _) = h.post("s", BEARER, Some(SESSION), tools_list(1)).await;
         assert_eq!(status, 202, "{body:?}");
-        let (status, _) = h.post("t", BEARER, None, ping(2)).await;
+        let (status, read) = h.post("t", BEARER, Some(SESSION), ping(2)).await;
         assert_eq!(status, 200, "{body:?}");
-        let (_, read) = h.post("s", BEARER, None, ping(3)).await;
+        assert_eq!(
+            listed_for_1(&read),
+            None,
+            "{body:?}: another upstream's POST claimed the list request: {read:?}"
+        );
+        let (_, read) = h.post("s", BEARER, Some(SESSION), ping(3)).await;
         assert_eq!(
             listed_for_1(&read).as_deref(),
             Some(&["read_file".to_owned(), "read_secret".to_owned()][..]),
-            "{body:?}: another upstream's POST claimed the list request: {read:?}"
+            "{body:?}: {read:?}"
         );
     }
 }
@@ -280,10 +303,11 @@ async fn a_list_answer_is_claimed_only_in_its_own_run_and_upstream_sr87() {
 async fn a_post_with_its_own_list_request_also_claims_an_earlier_one_sr87() {
     // The upstream answers `tools/list` id 1 with 202 (held); the next `tools/list` (id 2)
     // is answered in its own body together with the held answer to id 1.
-    let h = Harness::start(Body::JsonBatch, false, ListFilterMode::Capabilities).await;
-    let (status, _) = h.post("s", BEARER, None, tools_list(1)).await;
+    let h = Harness::start(Body::JsonBatch, true, ListFilterMode::Capabilities).await;
+    initialize(&h, "s").await;
+    let (status, _) = h.post("s", BEARER, Some(SESSION), tools_list(1)).await;
     assert_eq!(status, 202);
-    let (status, read) = h.post("s", BEARER, None, tools_list(2)).await;
+    let (status, read) = h.post("s", BEARER, Some(SESSION), tools_list(2)).await;
     assert_eq!(status, 200);
     assert_eq!(
         listed_for_1(&read).as_deref(),

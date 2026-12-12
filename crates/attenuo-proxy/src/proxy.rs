@@ -36,7 +36,7 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    label_stream, AwaitedResults, BodyAnswers, Forwarded, IdRefused, Labeller, PendingResult,
+    label_stream, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, PendingResult,
     ResultScope, LABELLED_METHODS, MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
@@ -1940,15 +1940,12 @@ async fn passthrough_request(
             // reason. List answers on it (replayed on a resumed stream) are filtered, and
             // responses to allowed calls labelled, like `POST` answers.
             Ok(resp) if is_event_stream(resp.headers()) => {
-                // A response here passes only when it answers a request awaited in the
-                // session's scope, which it takes. The answer to `initialize`, sent before
-                // the session had an id, is awaited in the scope without one, so a client
-                // that resumes that stream still gets it.
-                let mut scopes = vec![ResultScope::new(&server, session_id.as_deref(), &chain)];
-                if session_id.is_some() {
-                    scopes.push(ResultScope::new(&server, None, &chain));
-                }
-                let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scopes));
+                // A response here passes only when it answers a request this agent awaits in
+                // the session, which it takes. A request sent without a session id (the
+                // `initialize` that opened the session, for one) is awaited by its own `POST`
+                // alone: an answer to it here is dropped.
+                let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
+                let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
                 let labeller = Labeller::listen(state.authorizer.clone(), answers.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
@@ -2504,25 +2501,26 @@ async fn handle_post_inner(
         upstream_credential: upstream.credential_kind(),
         ..Screened::default()
     };
-    // Every request is awaited from now until it is answered, in its scope (upstream,
-    // session, run), where its answer may come in this body, on the `GET` listen stream, or
-    // in another `POST` body of the scope. One entry per id: a request whose id is awaited
-    // already, or that this `POST` asked for before, would leave a stream two requests for
-    // one answer, so it is refused here, before it is screened or sent. So is an id longer
-    // than `MAX_REQUEST_ID_BYTES`.
+    // Every request is awaited from now until it is answered. With a session id, in the
+    // session (upstream, session, run), where its answer may come in this body, on the `GET`
+    // listen stream, or in another `POST` body of the same agent: one entry per id over all
+    // the agents of the run, as the upstream keys requests by session and id, so a request
+    // whose id is awaited there already is refused here, before it is screened or sent, unless
+    // it may take the old entry's place (`AwaitedResults::reserve`). Without a session id, by
+    // this `POST` alone. Either way, so is a request whose id this `POST` asked for before, an
+    // id longer than `MAX_REQUEST_ID_BYTES`, and every request past the first
+    // `MAX_AWAITED_RESULTS_PER_SESSION`, whose ids are not even copied.
     let scope = ResultScope::new(server, session_id, chain);
     let asked: Vec<Value> = messages
         .iter()
         .filter(|m| asks(m))
+        .take(MAX_AWAITED_RESULTS_PER_SESSION + 1)
         .filter_map(|m| m.get("id").cloned())
         .collect();
     let reservation = state.awaited.reserve(&scope, &asked, Instant::now());
-    let mut held = Held {
-        awaited: &state.awaited,
-        scope: &scope,
-        owner: reservation.owner,
-        armed: true,
-    };
+    // Until the request is sent, dropping the hold releases the entries; after, it leaves
+    // those not answered behind. It goes with the body, so the `POST` ends with its body.
+    let mut hold = Hold::new(state.awaited.clone(), scope.clone(), reservation.owner);
     let mut verdicts = reservation.ids.into_iter();
     let messages: Vec<Value> = messages
         .into_iter()
@@ -2531,11 +2529,15 @@ async fn handle_post_inner(
                 return true;
             }
             match verdicts.next() {
+                Some(Ok(())) => true,
                 Some(Err(why)) => {
                     screened.replies.push(id_refused(why));
                     false
                 }
-                _ => true,
+                None => {
+                    screened.replies.push(id_refused(IdRefused::TooMany));
+                    false
+                }
             }
         })
         .collect();
@@ -2618,11 +2620,12 @@ async fn handle_post_inner(
     );
     // The reserved entries now say what they wait for: an allowed call, to be labelled
     // wherever its answer comes; a list request (SR-87), to be filtered; any other request
-    // (`ping`, `initialize`, ...), whose answer only needs a request it answers. The entry of
-    // a request the proxy refused or answered itself is dropped. The entries stay when the
-    // request fails after it may have reached the upstream (timed out, `401`/`407`): only an
-    // answer, or the entry's expiry, ends them. They are dropped when the upstream could not
-    // be reached at all, or its answer was withheld for holding the credential.
+    // (`ping`, ...), whose answer only needs a request it answers. The entry of a request the
+    // proxy refused or answered itself is dropped. Once the request may have reached the
+    // upstream, the entries of a `POST` that ends without their answers (timed out, `401`/
+    // `407`, an error, a client that stopped reading) are left behind: in a session the
+    // upstream may still answer on the listen stream. They are dropped when the upstream
+    // could not be reached at all, or a body was withheld for holding the credential.
     let own_ids: Vec<Value> = screened
         .forward
         .iter()
@@ -2645,10 +2648,9 @@ async fn handle_post_inner(
     };
     state
         .awaited
-        .settle(&scope, held.owner, forwarded, Instant::now());
-    let owner = held.owner;
-    // From here the request may reach the upstream: the entries outlive this handler.
-    held.armed = false;
+        .settle(&scope, hold.owner(), forwarded, Instant::now());
+    // From here the request may reach the upstream.
+    hold.sending();
     let up = upstream_span(state, server, &mut req_headers);
     let sent = Instant::now();
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
@@ -2662,11 +2664,11 @@ async fn handle_post_inner(
         Ok(r) => r,
         Err(f) => {
             // The calls were decided and allowed: their ids go with the failure, so the agent
-            // can name them (a refund, say). They stay awaited when the request may have
+            // can name them (a refund, say). They are left behind when the request may have
             // reached the upstream, which may still answer on the listen stream; when no
             // connection was made, nothing can answer them, and the client may send them again.
             if f.never_sent() {
-                state.awaited.release(&scope, owner);
+                hold.release();
             }
             let mut resp = upstream_error(f);
             add_decision_header(&mut resp, &screened.decision_ids);
@@ -2674,15 +2676,15 @@ async fn handle_post_inner(
         }
     };
     if upstream.echoes_secret_in_headers(resp.headers()) {
-        // Withheld: the requests of this `POST` are not awaited any more.
-        state.awaited.release(&scope, owner);
+        // Withheld. The upstream got the requests and may still answer them on the listen
+        // stream, so their entries are left behind, as after any other failure.
         return secret_echo_response(server, state.authorizer.as_ref());
     }
     if refuses_proxy_auth(resp.status()) {
-        // Refused for attenuo's own credentials. The allowed calls and list requests stay
-        // awaited, as on a transport failure: an upstream that answered `401` here could still
+        // Refused for attenuo's own credentials. The allowed calls and list requests are left
+        // behind, as on a transport failure: an upstream that answered `401` here could still
         // send their answers on the listen stream, and there they must be labelled and
-        // filtered like any late answer (fail safe). The entries expire on their own.
+        // filtered like any late answer (fail safe).
         return upstream_auth_refused(
             upstream,
             server,
@@ -2692,8 +2694,8 @@ async fn handle_post_inner(
         );
     }
     if has_two_content_types(resp.headers()) {
-        // The calls stay awaited, as on a transport failure: their answers may still come on
-        // the listen stream, where they are labelled like any late answer.
+        // The calls are left behind, as on a transport failure: their answers may still come
+        // on the listen stream, where they are labelled like any late answer.
         let mut resp = two_content_types_response(server);
         add_decision_header(&mut resp, &screened.decision_ids);
         return resp;
@@ -2719,11 +2721,8 @@ async fn handle_post_inner(
             add_decision_header(&mut response, &screened.decision_ids);
             return response;
         }
-        let answers = Arc::new(
-            BodyAnswers::post(own_ids, screened.list_requests.clone())
-                .claiming(state.awaited.clone(), scope.clone())
-                .owned_by(owner),
-        );
+        let answers =
+            Arc::new(BodyAnswers::post(own_ids, screened.list_requests.clone()).held(hold));
         let lists = answers.clone();
         let labeller = if !screened.results.is_empty() {
             Labeller::new(
@@ -2877,23 +2876,6 @@ async fn handle_post_inner(
     }
     .instrument(response_span)
     .await
-}
-
-/// The entries a `POST` reserved in [`AwaitedResults`] while it is screened: released when
-/// the handler returns before the request could reach the upstream.
-struct Held<'a> {
-    awaited: &'a AwaitedResults,
-    scope: &'a ResultScope,
-    owner: u64,
-    armed: bool,
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.awaited.release(self.scope, self.owner);
-        }
-    }
 }
 
 /// The refusal of a request whose id cannot be awaited ([`AwaitedResults::reserve`]). Its
