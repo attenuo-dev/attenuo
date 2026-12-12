@@ -11,12 +11,18 @@
 //! matches the id of an allowed call of the same HTTP request, in a JSON body (single or
 //! batch) or in the events of an SSE body, event by event. Every matching response is
 //! recorded, so an upstream that answers one id twice gets two records, not one unlabelled
-//! answer. A body whose media type is neither `application/json` nor `text/event-stream` is
-//! not searched. The proxy decides when the answer's headers arrive: if the request has a call
-//! or list request of its own, or an earlier one of its session and run is awaited then, such
-//! a body is not relayed, whatever the status. An empty one keeps its status, a `404` to a
-//! request with a session id becomes the proxy's own `session_unknown`, and any other fails
-//! closed.
+//! answer.
+//!
+//! Every `POST` that forwards a request is read for answers for as long as its body is
+//! relayed: each message (a JSON body once it is whole, each SSE event as it passes) is checked
+//! against the calls and list requests awaited in its scope when that message is read, not
+//! against what was awaited when the body's headers arrived, so a call remembered while an
+//! earlier body is still open is labelled in it. A `POST` that forwards only notifications or
+//! responses is not read: clients do not read its body. A body whose media type is neither
+//! `application/json` nor `text/event-stream` cannot be searched, so such a body to a request
+//! is never relayed: an empty one keeps its status, a `404` to a request with a session id
+//! becomes the proxy's own `session_unknown`, an error status with nothing of the request's own
+//! pending keeps its status without the body, and any other fails closed.
 //!
 //! An upstream may also answer on the `GET` listen stream: after answering the `POST` with
 //! `202`, or when the client resumes a `POST` stream that broke off (`Last-Event-ID`). So the
@@ -26,8 +32,8 @@
 //! claims it and is recorded (and withheld on failure) exactly like a `POST` answer, with the
 //! chain and `decision_id` of the call. When the map is full, the run holding the most calls
 //! gives up its oldest (SR-86), so one run cannot push out the calls of the others. So does a response in the body of a *later* `POST` of
-//! the same upstream, session and run, when the call was remembered before that `POST`'s
-//! answer headers arrived (SR-85): clients route a response by its id whatever
+//! the same upstream, session and run, or of an earlier one whose body is still open (SR-85):
+//! clients route a response by its id whatever
 //! stream or body it arrives in, so an upstream could otherwise answer call 1 inside its
 //! answer to a `ping`, or to call 2, and get it to the agent unrecorded. The map is bounded ([`MAX_AWAITED_RESULTS`],
 //! [`MAX_AWAITED_RESULTS_PER_SESSION`]) and entries expire after [`AWAITED_RESULT_TTL`]. A
@@ -439,6 +445,11 @@ impl ListAnswers {
         all
     }
 
+    /// Is any list request [`pending`](Self::pending)? Cheaper than taking the list.
+    pub(crate) fn any_pending(&self) -> bool {
+        !self.own.is_empty() || !self.lock_claimed().is_empty()
+    }
+
     /// Does a response with `id` answer a `tools/list` of [`pending`](Self::pending)?
     pub(crate) fn answers_tools(&self, id: &Value) -> bool {
         let is = |(pid, k): &(Value, ListKind)| *k == ListKind::Tools && same_id(pid, id);
@@ -513,7 +524,8 @@ impl Labeller {
     }
 
     /// A labeller for a `GET` listen stream in `scope`, or for the body of a `POST` in
-    /// `scope` that has no allowed call of its own while earlier calls are awaited (SR-85).
+    /// `scope` that forwarded a request but no allowed call (SR-85): it claims the calls
+    /// awaited when each message is read.
     pub(crate) fn listen(
         authorizer: Arc<dyn Authorizer>,
         awaited: Arc<AwaitedResults>,
@@ -991,6 +1003,15 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         assert!(lists.answers_tools(&json!(3)) && lists.answers_tools(&json!(4)));
         assert_eq!(lists.pending().len(), 2);
         assert!(!awaited.any_list_in(&scope));
+
+        // A body read for answers while nothing is awaited: a list request remembered after
+        // its headers is claimed by a message read later.
+        let late = ListAnswers::new(Vec::new()).claiming(awaited.clone(), scope.clone());
+        assert!(!late.may_answer() && !late.any_pending());
+        awaited.remember_lists(&scope, &[(json!(5), ListKind::Tools)], now);
+        assert!(late.may_answer() && !late.any_pending());
+        late.claim(&json!({"jsonrpc": "2.0", "id": 5, "result": {"tools": []}}));
+        assert!(late.any_pending() && late.answers_tools(&json!(5)));
     }
 
     #[tokio::test]

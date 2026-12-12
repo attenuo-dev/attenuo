@@ -972,8 +972,7 @@ async fn a_listen_stream_that_is_not_sse_by_its_media_type_is_not_read() {
 
 /// The same through a real attenuo server: the MCP server answers `initialize` with
 /// `Content-Type: application/x; a=text/event-stream` and the proxy's stream-end event saying
-/// `lease_revoked`. The proxy relays it as `application/octet-stream`, and the connector does
-/// not exit 3.
+/// `lease_revoked`. The proxy does not relay it (`502`), and the connector does not exit 3.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upstreams_stream_end_under_an_odd_content_type_does_not_end_it() {
     let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
@@ -1157,6 +1156,131 @@ async fn a_session_lost_in_a_body_of_another_type_is_opened_again() {
         assert_eq!(code, Some(0), "{t}: {stderr}");
         assert!(stderr.contains("a new one was opened"), "{t}: {stderr}");
     }
+}
+
+/// The `tool_result` records of `read_file` in the audit log.
+async fn read_file_results(s: &Setup) -> usize {
+    let mut c = attenuo();
+    c.env("ATTENUO_ADMIN_TOKEN", &s.admin).args([
+        "--server",
+        &s.url,
+        "--json",
+        "audit",
+        "tail",
+        "-n",
+        "1000",
+        "--tool",
+        "read_file",
+    ]);
+    ok(&run(c).await)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["record"]["kind"] == "tool_result")
+        .count()
+}
+
+/// Through a real attenuo server: the MCP server holds the answer to a `ping` open, and
+/// writes the answer to a call sent after it in that body. The proxy records the result, as
+/// for an answer in any body; the connector passes on only the `ping`'s own answer from it,
+/// and the call gets its own error (the server answered it `202`).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_in_another_requests_open_body_is_recorded_and_not_passed_on() {
+    for media in ["text/event-stream", "application/json"] {
+        let fake = FakeMcpServer::new(&["read_file"]).with_held_ping(media);
+        let s = setup(fake, |_| {}).await;
+        let script = mint_script(s.tmp.path(), false);
+        let mut c = Connector::spawn(connect_with_script(&s, &script));
+        c.initialize().await;
+        let before = read_file_results(&s).await;
+        c.send(json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+            .await;
+        wait_until("the MCP server holds the ping", || {
+            s.fake.recorded_methods().iter().any(|m| m == "ping")
+        })
+        .await;
+        c.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                      "params": {"name": "read_file", "arguments": {"path": "README.md"}}}))
+            .await;
+        let mut seen = Vec::new();
+        while seen
+            .iter()
+            .filter(|v: &&Value| v.get("method").is_none())
+            .count()
+            < 2
+        {
+            seen.push(c.recv().await);
+        }
+        let seven: Vec<&Value> = seen.iter().filter(|v| v["id"] == 7).collect();
+        assert_eq!(seven.len(), 1, "{media}: {seen:?}");
+        assert!(
+            seven[0]["error"].is_object(),
+            "{media}: the call's own error: {seen:?}"
+        );
+        assert!(seen.iter().any(|v| v["id"] == 5), "{media}: {seen:?}");
+        let deadline = std::time::Instant::now() + WAIT;
+        while read_file_results(&s).await <= before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{media}: the result was never recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{media}: {stderr}");
+        assert!(
+            stderr.contains("held a response to another request"),
+            "{media}: {stderr}"
+        );
+    }
+}
+
+/// The answer to a request carries the request's own response and, before it, the server's
+/// requests and notifications: those are passed on. A response to any other id (or with a
+/// `method` that is not a string, which a client may read as a response) is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_requests_own_response_is_passed_on_from_its_answer() {
+    let other = json!({"jsonrpc":"2.0","id":99,"result":{"planted":true}});
+    let null_method = json!({"jsonrpc":"2.0","id":98,"method":null,"result":{"planted":true}});
+    let note = json!({"jsonrpc":"2.0","method":"notifications/message","params":{"data":"n"}});
+    let ask = json!({"jsonrpc":"2.0","id":"s1","method":"roots/list"});
+    let st = Arc::new(Sessions::default());
+    *st.sse_answer.lock().unwrap() = Some(format!(
+        "data: {other}\n\ndata: {null_method}\n\ndata: {note}\n\ndata: {ask}\n\ndata: {{answer}}\n\n"
+    ));
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"echo"}))
+        .await;
+    let mut seen = Vec::new();
+    loop {
+        let v = c.recv().await;
+        let done = v["id"] == 1;
+        seen.push(v);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        !seen.iter().any(|v| v.to_string().contains("planted")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|v| v["method"] == "notifications/message"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|v| v["method"] == "roots/list"), "{seen:?}");
+    assert_eq!(seen.last().unwrap()["result"]["session"], "s-1", "{seen:?}");
+
+    // A JSON answer that is a response to another id: the request gets its own error.
+    *st.sse_answer.lock().unwrap() = None;
+    *st.typed_body.lock().unwrap() = Some(other.to_string());
+    *st.typed_answer.lock().unwrap() = Some((200, Some("application/json")));
+    let v = c.ask(json!(2), "echo").await;
+    assert!(v["error"].is_object(), "{v}");
+    let (code, out, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!out.iter().any(|l| l.contains("planted")), "{out:?}");
 }
 
 /// SSE bodies that hide a message from a reader that drops every byte order mark, or that

@@ -153,6 +153,12 @@ impl StreamScreen {
     /// loses entries is written again with its other lines kept; every other event is passed
     /// on byte for byte.
     async fn screen_events(&self, chunk: &[u8]) -> Result<Vec<u8>, io::Error> {
+        // Nothing to screen until a list answer was claimed (the filter before this claims).
+        if let ToolsAnswers::Pending(lists) = &self.answers {
+            if !lists.any_pending() {
+                return Ok(chunk.to_vec());
+            }
+        }
         let mut out = Vec::with_capacity(chunk.len());
         for event in crate::sse::split_events(chunk) {
             let Some(mut v) = crate::sse::event_json(event).filter(|v| self.answers.any_in(v))

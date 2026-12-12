@@ -15,7 +15,18 @@ use serde_json::json;
 /// `initialize` answered with `content_type` and `body`: the `Content-Type` and body the
 /// agent gets.
 async fn answer_with(content_type: &str, body: &str) -> (Option<String>, String) {
-    let fake = FakeMcpServer::new(&["read_file"]).with_initialize_answer(content_type, body);
+    answer_to("initialize", content_type, body).await.1
+}
+
+/// `method` (with id 1, or as a notification when it is one) answered `200` with
+/// `content_type` and `body`: the status, `Content-Type` and body the agent gets.
+async fn answer_to(
+    method: &str,
+    content_type: &str,
+    body: &str,
+) -> (u16, (Option<String>, String)) {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    fake.set_answer(method, Some((content_type, body)));
     let up = fake.spawn().await.unwrap();
     let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
         "t",
@@ -30,32 +41,59 @@ async fn answer_with(content_type: &str, body: &str) -> (Option<String>, String)
         .post(proxy.url("/mcp/s"))
         .bearer_auth("t")
         .header("accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .json(&if method.starts_with("notifications/") {
+            json!({"jsonrpc": "2.0", "method": method})
+        } else {
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}})
+        })
         .send()
         .await
         .unwrap();
+    let status = resp.status().as_u16();
     let ct = resp
         .headers()
         .get("content-type")
         .map(|v| v.to_str().unwrap().to_owned());
-    (ct, resp.text().await.unwrap())
+    (status, (ct, resp.text().await.unwrap()))
 }
 
+const ODD: [&str; 4] = [
+    "application/x; a=text/event-stream",
+    "text/event-streams",
+    "application/jsonx",
+    "text/plain; charset=utf-8",
+];
+
 /// An upstream's odd type that names `text/event-stream` in a parameter, with a body in the
-/// shape of the proxy's stream-end event: the proxy did not read it as SSE, so the agent gets
-/// it as `application/octet-stream`, never under the upstream's own type.
+/// shape of the proxy's stream-end event, to a `POST` that carried only a notification (a
+/// body no client reads as an answer): the proxy did not read it as SSE, so the agent gets it
+/// as `application/octet-stream`, never under the upstream's own type.
 #[tokio::test]
 async fn an_odd_content_type_reaches_the_agent_as_octet_stream() {
     let body = format!("data: {}\n\n", stream_end_lookalike());
-    for odd in [
-        "application/x; a=text/event-stream",
-        "text/event-streams",
-        "application/jsonx",
-        "text/plain; charset=utf-8",
-    ] {
-        let (ct, got) = answer_with(odd, &body).await;
+    for odd in ODD {
+        let (_, (ct, got)) = answer_to("notifications/initialized", odd, &body).await;
         assert_eq!(ct.as_deref(), Some("application/octet-stream"), "{odd}");
         assert_eq!(got, body, "{odd}: the body is relayed as it came");
+    }
+}
+
+/// The same body as the answer to a request: the proxy cannot read it for answers, so it is
+/// not relayed at all, and the agent gets the proxy's own `502`.
+#[tokio::test]
+async fn an_odd_content_type_to_a_request_is_not_relayed() {
+    let body = format!("data: {}\n\n", stream_end_lookalike());
+    for method in ["initialize", "ping"] {
+        for odd in ODD {
+            let (status, (ct, got)) = answer_to(method, odd, &body).await;
+            assert_eq!(status, 502, "{method} {odd}: {got}");
+            assert_eq!(ct.as_deref(), Some("application/json"), "{method} {odd}");
+            assert!(
+                got.contains("upstream_invalid_response"),
+                "{method} {odd}: {got}"
+            );
+            assert!(!got.contains("lease_revoked"), "{method} {odd}: {got}");
+        }
     }
 }
 

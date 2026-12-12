@@ -1370,21 +1370,23 @@ async fn bound(proxy: &Spawned, sid: &str) -> anyhow::Result<bool> {
 
 /// Which `2xx` answers to `initialize` bind the session id they name: an `application/json`
 /// one that is a result, and an SSE one (relayed as it streams, not looked at). None of the
-/// others can answer `initialize`: no `Content-Type`, an empty body, another media type.
+/// others can answer `initialize`: no `Content-Type`, an empty body, another media type. A
+/// body of another type is not relayed either (`502`): the proxy cannot read it for answers.
 #[tokio::test]
 async fn only_a_json_result_or_an_sse_answer_to_initialize_binds() -> anyhow::Result<()> {
     let result = json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string();
     let sse = format!("event: message\ndata: {result}\n\n");
-    for (ct, body, binds) in [
-        (Some("application/json"), result.clone(), true),
-        (Some("text/event-stream"), sse.clone(), true),
-        (None, String::new(), false),
-        (None, result.clone(), false),
-        (Some("text/plain"), result.clone(), false),
+    for (ct, body, binds, status) in [
+        (Some("application/json"), result.clone(), true, 200),
+        (Some("text/event-stream"), sse.clone(), true, 200),
+        (None, String::new(), false, 200),
+        (None, result.clone(), false, 502),
+        (Some("text/plain"), result.clone(), false, 502),
         (
             Some("application/x; a=text/event-stream"),
             sse.clone(),
             false,
+            502,
         ),
     ] {
         let addr = raw_upstream(head_with(ct, body.len(), "odd"), body.into_bytes(), false).await;
@@ -1398,7 +1400,7 @@ async fn only_a_json_result_or_an_sse_answer_to_initialize_binds() -> anyhow::Re
             &initialize_msg(),
         )
         .await?;
-        assert_eq!(resp.status(), 200, "{ct:?}");
+        assert_eq!(resp.status(), status, "{ct:?}");
         assert_eq!(sid_of(&resp).is_some(), binds, "{ct:?}");
         assert_eq!(bound(&proxy, "odd").await?, binds, "{ct:?}");
     }
@@ -1443,9 +1445,11 @@ async fn a_session_id_over_256_bytes_is_not_bound() -> anyhow::Result<()> {
 }
 
 /// An SSE answer framed with bare `\r` line ends goes out with `\n` line ends only, on a
-/// `POST` and on a `DELETE`: a client that knows only `\n` reads what the proxy screened,
-/// not one event that holds the stream-end shape. The second event's only line has a field
-/// name the proxy does not know, so it is not relayed at all.
+/// `DELETE`: a client that knows only `\n` reads what the proxy screened, not one event that
+/// holds the stream-end shape. The second event's only line has a field name the proxy does
+/// not know, so it is not relayed at all. On a `POST` that carried a request the first event
+/// is not relayed either: its data does not parse, and every event of such an answer is read
+/// for answers.
 #[tokio::test]
 async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<()> {
     let raw = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\
@@ -1468,7 +1472,7 @@ async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<
     )
     .await?;
     assert_eq!(sid_of(&resp).as_deref(), Some("odd"));
-    assert_eq!(resp.text().await?, lf);
+    assert_eq!(resp.text().await?, "");
     let resp = send_to(
         &proxy,
         reqwest::Method::DELETE,

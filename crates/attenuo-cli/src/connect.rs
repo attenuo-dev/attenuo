@@ -1665,6 +1665,16 @@ impl Conn {
         match (req.mode, req.id) {
             (Mode::Replay, _) => {}
             (_, Some(id)) if answered => self.emit_answer(id, &v, req.tracked).await,
+            // Anything but a request or a notification of the server (a string `method`) is a
+            // response to another request here: MCP puts only the request's own response in
+            // its answer, and the client would take it for the answer to that other request.
+            // Not passed on.
+            (_, Some(_)) if !v.get("method").is_some_and(Value::is_string) => {
+                errln!(
+                    "attenuo connect: the answer to a request held a response to another \
+                     request; it is not passed on"
+                );
+            }
             (_, Some(_)) => self.emit(&v).await,
             // The client sent a notification or a response: an answer to it is not one the
             // client can take, so it is only logged. What the server sends of its own goes on.
