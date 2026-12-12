@@ -8,6 +8,10 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+### Changed
+
+- CI: `@attenuo/sdk` is published to npm through trusted publishing, with no stored token. The publish job of `release-packages.yml` no longer reads the `NPM_TOKEN` secret: npm takes the job's OIDC token, which only this repository's `release-packages.yml` in the `npm` environment can present. The job runs Node 24 and stops with a clear error when its npm is older than 11.5.1, the first version that supports this. Not yet exercised: 0.4.0 was published with a token, so the next release is the first to use it.
+
 ## [0.4.0] - 2026-12-12
 
 Upgrading from 0.3.0 migrates the database from schema version 20 to 21, and that cannot be undone: back up the database first. Many entries below are marked BREAKING; read them and the [upgrade notes](docs/release/0.4.0.md#upgrade-from-030) before you upgrade. Most of this release hardens the MCP proxy and `attenuo connect` against an MCP server that is hostile or broken, and the Security section has fixes that change what some clients and MCP servers see. Multi-tenancy and customer-held encryption keys are still partly built and cannot be turned on in this release. Postgres with high availability, and console sign-in through an identity provider, are experimental. attenuo is still pre-alpha and has not been used in production.
