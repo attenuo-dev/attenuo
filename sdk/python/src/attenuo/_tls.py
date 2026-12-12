@@ -31,6 +31,7 @@ import os
 import re
 import ssl
 import stat
+import sys
 import warnings
 from typing import Any, Union
 
@@ -251,6 +252,10 @@ def _load_cert_chain(
     fds: list[int] = []
     try:
         try:
+            # The platform test stands alone so that a type check on another platform does
+            # not read the Linux-only names below.
+            if sys.platform != "linux":
+                raise OSError
             if not hasattr(os, "memfd_create") or not os.path.isdir("/proc/self/fd"):
                 raise OSError
             for data in (chain.encode("ascii"), key):
