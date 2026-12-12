@@ -23,7 +23,7 @@ What that means in practice:
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
 | 0.3.0 | 2026-12-11 | 20 |
-| Unreleased (`main` after 0.3.0) | not released | 21 |
+| 0.4.0 | prepared on `main`, not tagged yet | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -80,11 +80,21 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 | **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
 | **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
 
-## Upgrading from 0.3.0 to the next release
+## Upgrading from 0.4.0 to the next release
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
-### Every BREAKING change since 0.3.0
+### Every BREAKING change since 0.4.0
+
+None yet.
+
+## Upgrading from 0.3.0 to 0.4.0
+
+The CHANGELOG's 0.4.0 section is the full record, and the [0.4.0 release notes](../release/0.4.0.md#upgrade-from-030) have the steps. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` checks this list against that section too.
+
+**The database goes from schema 20 to schema 21.** 0.3.0 wrote schema 20. The first start of 0.4.0 on the file migrates it to 21 in one transaction, before the server listens ([How the database is upgraded](#how-the-database-is-upgraded)). The step rewrites no audit row. **Back up the database and the issuer key first**, with the server stopped: once 0.4.0 has migrated the file, 0.3.0 refuses it, and the backup is the only way back ([Downgrade](#downgrade)). On the experimental Postgres store, stop every node of 0.3.0 first, then run `attenuo store migrate` with the 0.4.0 CLI, then start the new servers.
+
+### Every BREAKING change in 0.4.0
 
 - **Database, schema 21** (the schema of customer-held encryption keys): back up first, as for 6 to 20. Encryption cannot be turned on yet and nothing writes the new tables. The step makes record ids unique among the rows each audit chain holds: a store that holds one record id twice in a chain (only a store changed outside attenuo can) is refused, names the chain or the index, and stays at schema 20; restore it from a backup. On Postgres the runtime credential can insert such a row at schema 20, so a holder of that credential can block the step; check for duplicates before you migrate if the credential may have leaked. On Postgres the step builds the two unique indexes under an exclusive lock that holds off audit writes, and the time grows with the size of the audit tables. On SQLite the step builds the two record id indexes again, reading each chain once, and copies the export cursor tables. On the experimental Postgres store it rewrites no table. Stop every node of the older build first, then run `attenuo store migrate` with the new CLI, then start the new servers: nodes of an older build refuse schema 21 when they open the store or take the lead. `attenuo store import` needs a source at schema 21: start the new server on the file once, stop it, then import.
 - `attenuo_server::tenancy::keys::KeyLoadError` has the new variant `NotInForce` (add the arm to a `match` without a wildcard; its code is `tenant_keys_not_in_force`), and `KeyLoadError::Unjudged` holds an `Unjudged` in place of a `String`: build it with `.into()` from the text, and read the reason with `to_string()`.
@@ -112,7 +122,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - **Cluster digests with console sign-in (experimental Postgres store and `[admin_ui.oidc]`)**: the console's role mappings, with `issuer`, `client_id`, `scopes`, `tenant_claims`, `step_up_acr`, `step_up_max_age_seconds`, `allow_token_login`, `session_idle_minutes`, `session_max_hours` and `[admin_ui] allow_write`, are a new digest set, `console_roles`. The record of the digests in force that the older build wrote does not name it, so the first takeover by a node of the new build is refused (`cluster_digest_mismatch`, `differing` names `console_roles`) and no node of the new build serves (a node still on the older build does not know the set and takes over as before). Check that the node's `[[admin_ui.oidc.roles]]` are the mappings you mean to enforce, then start it once with `--accept-cluster-digests <value>`, the value from the refusal's log line or `in_force.accept_value` of its `GET /admin/cluster`. From now on, turning `[admin_ui.oidc]` on or off, or changing one of those settings, by a rolling restart needs the same flag at the next takeover ([changing console sign-in](high-availability.md#changing-console-sign-in)). A cluster that keeps sign-in off, or SQLite, sees no change.
 - **Audit export with `omit_arguments`**: lines now carry HMAC-SHA256 values under the sink's key, not plain hashes, in `single_writer.expected_hash`, `found_hash`, `head_hash` and `unreadable_marker_sha256`, in `tenancy.platform_genesis`, `default_head_hash`, `platform_first_hash` and `marker`, in `result.digest`, in `id_jag_ceiling.claims_digest` and in `chain_digest`, and a new `stream.blinded` lists them. A receiver that compared one of these with a plain hash must compare it with the `blinded_entry_hash` of the line it names instead (this works within one chain only: the tenancy hashes that name the other chain do not match it); a receiver that grouped lines by `chain_digest` can still do so, since the same chain gives the same blinded value on one sink; a receiver that kept `result.digest` values from before sees other values from now on for the same answers.
 
-### Other changes since 0.3.0
+### Other changes in 0.4.0
 
 - **Moving a store with tenancy on from SQLite to Postgres** (once tenancy can be turned on): `attenuo store import` copies every chain, the tenants' export cursors and names, and the tenancy markers, with the build that turned tenancy on. Give it, besides `--jwks`, a directory of each other chain's public keys with `--jwks-dir` (`<tenant>.json`, `platform.json`, and `<tenant>.source.json` for a tenant whose chain was imported from another store). Each chain's signed verify must pass under its own keys before anything is written, and again on Postgres before the commit; a chain without its keys is refused (`keys_missing`). A chain that keeps rows and no signed checkpoint is refused (`chain_unsigned`), and so is a record that turned tenancy on that nothing signs: past its chain's newest checkpoint and, for the default chain's record, past its newest anchor's boundary too (`tenancy_records_unsigned`). Run the server on the file until it signs a checkpoint, stop it, then import. A build that reads only the first record format refuses such a file (`unknown_schema`).
 
