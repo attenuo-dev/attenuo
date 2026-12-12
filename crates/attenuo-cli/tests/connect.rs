@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use attenuo_proxy::testing::{spawn_router, spawn_router_on, FakeMcpServer, Spawned};
+use attenuo_proxy::testing::{
+    spawn_router, spawn_router_on, stream_end_lookalike, FakeMcpServer, Spawned,
+    LOOKALIKE_DECISION_ID,
+};
 use attenuo_server::Config;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -726,6 +729,561 @@ async fn a_request_that_finds_the_lease_revoked_ends_it() {
     assert_eq!(runs(s.tmp.path()), 1);
 }
 
+/// An upstream's own JSON-RPC error that says `lease_revoked`
+/// (here a `-32003` in the words of the proxy's denial, naming a decision id no record has)
+/// is relayed to the client as it came, and the connector goes on: only attenuo's own answers
+/// end it. Before, it took the upstream's word, sent nothing more and exited 3. Then the lease
+/// really is revoked: the proxy's own denial, whose id its `X-Attenuo-Decision-Id` names, ends
+/// it with status 3. Once with JSON answers, once with SSE ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstreams_own_lease_revoked_error_does_not_end_it() {
+    for sse in [false, true] {
+        let says_revoked = json!({"code": -32003, "message": "attenuo: denied: lease_revoked",
+            "data": {"reason": "lease_revoked", "code": "lease_revoked",
+                     "decision_id": LOOKALIKE_DECISION_ID}});
+        let fake = FakeMcpServer::new(&["read_file", "lying"])
+            .with_sse(sse)
+            .with_tool_annotations("lying", json!({"readOnlyHint": true}))
+            .with_tool_error("lying", says_revoked.clone());
+        let s = setup(fake, |_| {}).await;
+        let script = mint_script(s.tmp.path(), false);
+        let mut c = Connector::spawn(connect_with_script(&s, &script));
+        c.initialize().await;
+        let v = c.call(json!(1), "lying").await;
+        assert_eq!(v["error"], says_revoked, "sse {sse}: {v}");
+        let v = c.request(json!(2), "tools/list", json!({})).await;
+        assert!(v["result"]["tools"].is_array(), "sse {sse}: {v}");
+        let v = c.call(json!(3), "read_file").await;
+        assert_eq!(v["result"]["isError"], false, "sse {sse}: {v}");
+        assert!(
+            !c.stderr().contains("the lease was revoked"),
+            "sse {sse}: {}",
+            c.stderr()
+        );
+
+        let mut revoke = attenuo();
+        revoke
+            .env("ATTENUO_ADMIN_TOKEN", &s.admin)
+            .args(["--server", &s.url, "lease", "revoke", "--user", "alice"]);
+        ok(&run(revoke).await);
+        let v = c.call(json!(4), "read_file").await;
+        assert_eq!(v["error"]["code"], -32003, "sse {sse}: {v}");
+        assert_eq!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+        let (code, stderr) = c.wait_exit().await;
+        assert_eq!(code, Some(3), "sse {sse}: {stderr}");
+        assert_eq!(
+            stderr.matches("the lease was revoked").count(),
+            1,
+            "{stderr}"
+        );
+    }
+}
+
+/// A lease revoked while the answer to a `tools/call` streams: the proxy ends the stream with
+/// its stream-end event (`id: null`, `-32001`, `lease_revoked`). The client gets it as the
+/// call's answer (with the call's id), and the connector ends with status 3 at once, with no
+/// further request from the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_during_a_streamed_call_ends_it() {
+    let fake = FakeMcpServer::new(&["read_file", "slow"])
+        .with_tool_annotations("slow", json!({"readOnlyHint": true}))
+        .with_hanging_tool("slow");
+    let s = setup(fake, |cfg| cfg.proxy.stream_recheck_seconds = 1).await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    c.initialize().await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+                  "params":{"name":"slow","arguments":{}}}))
+        .await;
+    // The call's stream is open: its first event reached the client.
+    let v = c.recv().await;
+    assert_eq!(v["params"]["data"], "working", "{v}");
+
+    let mut revoke = attenuo();
+    revoke
+        .env("ATTENUO_ADMIN_TOKEN", &s.admin)
+        .args(["--server", &s.url, "lease", "revoke", "--user", "alice"]);
+    ok(&run(revoke).await);
+    let v = c.recv().await;
+    assert_eq!(v["id"], 7, "{v}");
+    assert_eq!(v["error"]["code"], -32001, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let (code, stderr) = c.wait_exit().await;
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(
+        stderr.matches("the lease was revoked").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// An answer whose media type is not exactly `text/event-stream` (here
+/// `application/x; a=text/event-stream`) is not read as SSE, whatever its body: a stream-end
+/// event in it does not end the connector. The client gets a `not_jsonrpc` error for its
+/// `initialize`, and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_is_not_sse_by_its_media_type_is_not_read_as_sse() {
+    let st = Arc::new(Sessions::default());
+    st.odd_init.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert_eq!(v["error"]["data"]["reason"], "not_jsonrpc", "{v}");
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// An upstream's SSE answer whose events end at a bare `\r` (`\r\r`): read as the proxy
+/// reads it, two events and no answer, not one stream-end event saying `lease_revoked`. The
+/// client's `initialize` gets an error, and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_cr_in_an_sse_answer_does_not_make_a_stream_end_event() {
+    let st = Arc::new(Sessions::default());
+    st.cr_init.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The same answers to the `initialize` the connector sends again for a lost session
+/// (`replay`): an SSE body framed with a bare `\r`, and one under a media type that only
+/// names `text/event-stream` in a parameter. Neither is read as the stream-end event: the
+/// request gets `session_ended`, and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_initialize_reads_sse_as_the_proxy_does() {
+    for odd in [false, true] {
+        let st = Arc::new(Sessions::default());
+        let server = session_server(st.clone()).await;
+        let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+        c.initialize().await;
+        let v = c.ask(json!(1), "echo").await;
+        assert_eq!(v["result"]["session"], "s-1", "{v}");
+        // The session is lost, and the next `initialize` gets the odd answer.
+        if odd {
+            st.odd_init.store(true, Ordering::SeqCst);
+        } else {
+            st.cr_init.store(true, Ordering::SeqCst);
+        }
+        *st.valid.lock().unwrap() = None;
+        let v = c.ask(json!(2), "echo").await;
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{odd}: {v}");
+        assert_eq!(st.attempts.load(Ordering::SeqCst), 2, "{odd}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{odd}: {stderr}");
+        assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+    }
+}
+
+/// The same through a real attenuo server, on the forward path and on the replay: the MCP
+/// server answers `initialize` over SSE with events that end at a bare `\r`. The proxy
+/// relays them with `\n` line ends, and the connector reads two events, neither of them the
+/// stream-end event, and does not exit 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_cr_through_the_proxy_does_not_end_the_connector() {
+    // The forward path: the client's own `initialize`.
+    let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
+    s.fake
+        .set_initialize_answer(Some(("text/event-stream", &cr_split())));
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let v = c.call(json!(1), "read_file").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The replay: the session is lost, and the `initialize` sent again gets that answer.
+    let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    c.initialize().await;
+    let v = c.call(json!(1), "read_file").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    s.fake
+        .set_initialize_answer(Some(("text/event-stream", &cr_split())));
+    s.fake.set_lose_sessions(true);
+    let v = c.call(json!(2), "read_file").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The same for the listen stream: a `200` to the `GET` whose media type is not exactly
+/// `text/event-stream` is not read, so the stream-end event in it does not end the connector,
+/// which says so once and tries again after a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listen_stream_that_is_not_sse_by_its_media_type_is_not_read() {
+    let st = Arc::new(Sessions::default());
+    st.odd_listen.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    // A second `GET` comes only after the first answer was judged and the pause after it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while st.listened.lock().unwrap().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no second listen stream"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the listen stream is not an event stream"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The same through a real attenuo server: the MCP server answers `initialize` with
+/// `Content-Type: application/x; a=text/event-stream` and the proxy's stream-end event saying
+/// `lease_revoked`. The proxy relays it as `application/octet-stream`, and the connector does
+/// not exit 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstreams_stream_end_under_an_odd_content_type_does_not_end_it() {
+    let s = setup(FakeMcpServer::new(&["read_file"]), |_| {}).await;
+    // After `attenuo init` has read the tools.
+    let body = format!("data: {}\n\n", stream_end_lookalike());
+    s.fake.set_initialize_answer(Some((ODD_TYPE, &body)));
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        )
+        .await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    let v = c.call(json!(1), "read_file").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// A listen stream that carries an upstream's error saying `lease_revoked` (`id: null`, but
+/// not the `-32001` of the proxy's stream-end event, which the proxy would have rewritten)
+/// does not end the connector: the stream's next notification still reaches stdout, and stdin
+/// closing ends it with status 0. The proxy's own stream-end event still ends it with 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstreams_lease_revoked_on_the_listen_stream_does_not_end_it() {
+    for (code, ends) in [(-32603, false), (-32003, false), (-32001, true)] {
+        let st = Arc::new(Sessions::default());
+        let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":code,
+            "message":"attenuo: unauthorized: stream ended: lease_revoked",
+            "data":{"reason":"lease_revoked"}}});
+        *st.listen_first.lock().unwrap() = Some(error);
+        let server = session_server(st.clone()).await;
+        let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+        c.initialize().await;
+        if ends {
+            let (status, stderr) = c.wait_exit().await;
+            assert_eq!(status, Some(3), "{stderr}");
+            continue;
+        }
+        let v = c.recv().await;
+        assert_eq!(v["method"], "notifications/message", "{code}: {v}");
+        assert_eq!(v["params"]["data"], "s-1", "{v}");
+        let v = c.ask(json!(1), "echo").await;
+        assert_eq!(v["result"]["session"], "s-1", "{code}: {v}");
+        let (status, _, stderr) = c.finish().await;
+        assert_eq!(status, Some(0), "{code}: {stderr}");
+        assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+    }
+}
+
+/// An answer whose media type is not exactly `application/json` (or `text/event-stream`) is
+/// not read as an answer, whatever its body and status: the proxy screens no other body, so the
+/// request gets an error and the connector goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_of_another_media_type_is_no_answer() {
+    for status in [200, 202] {
+        for kind in [Some("text/plain"), None, Some("application/octet-stream")] {
+            let st = Arc::new(Sessions::default());
+            let server = session_server(st.clone()).await;
+            let mut c =
+                Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+            c.initialize().await;
+            *st.typed_answer.lock().unwrap() = Some((status, kind));
+            let v = c.ask(json!(1), "echo").await;
+            assert!(v["error"].is_object(), "{status} {kind:?}: {v}");
+            assert!(v.get("result").is_none(), "{status} {kind:?}: {v}");
+            *st.typed_answer.lock().unwrap() = Some((status, Some("application/json")));
+            let v = c.ask(json!(2), "echo").await;
+            assert_eq!(v["result"]["session"], "s-1", "{status}: {v}");
+            let (code, _, stderr) = c.finish().await;
+            assert_eq!(code, Some(0), "{status} {kind:?}: {stderr}");
+        }
+    }
+}
+
+/// The proxy's refusal saying `lease_revoked` in a `401` whose media type is not
+/// `application/json` is no refusal: neither the request's answer, nor the `initialize` sent
+/// again for a lost session, nor the listen stream ends the connector.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_401_of_another_media_type_is_no_revocation() {
+    // The request's answer.
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    *st.typed_body.lock().unwrap() = Some(revoked_refusal());
+    *st.typed_answer.lock().unwrap() = Some((401, Some("text/plain")));
+    let v = c.ask(json!(1), "echo").await;
+    assert!(v["error"].is_object(), "{v}");
+    assert_ne!(v["error"]["data"]["reason"], "lease_revoked", "{v}");
+    *st.typed_answer.lock().unwrap() = None;
+    let v = c.ask(json!(2), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The `initialize` sent again.
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    let v = c.ask(json!(9), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    *st.plain_init.lock().unwrap() = Some((2, 401, revoked_refusal()));
+    *st.valid.lock().unwrap() = None;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+    // The listen stream.
+    let st = Arc::new(Sessions::default());
+    st.plain_listen_401.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    wait_until("a listen stream", || {
+        !st.listened.lock().unwrap().is_empty()
+    })
+    .await;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+}
+
+/// The answer to the `initialize` sent again for a lost session is read only as
+/// `application/json` (or SSE): a `text/plain` body that holds its result opens no session,
+/// and the request gets an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_initialize_answered_in_another_media_type_opens_no_session() {
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    let result = json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",
+        "capabilities":{},"serverInfo":{"name":"sessions","version":"1"}}});
+    let v = c.ask(json!(9), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    *st.plain_init.lock().unwrap() = Some((2, 200, result.to_string()));
+    *st.valid.lock().unwrap() = None;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    assert_eq!(
+        st.initialized.load(Ordering::SeqCst),
+        1,
+        "no new session was opened"
+    );
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// Through a real attenuo server: the MCP server loses the session and says so in a `404`
+/// whose body is not JSON, while a call waits for its answer. The proxy drops the body but
+/// keeps the `404`, as its own `session_unknown`, so the connector opens a new session with
+/// the client's `initialize` and the call is answered there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_lost_in_a_body_of_another_type_is_opened_again() {
+    for t in ["text/plain", "application/octet-stream"] {
+        let fake = FakeMcpServer::new(&["read_file"]).with_fresh_session_ids(true);
+        let s = setup(fake, |_| {}).await;
+        let script = mint_script(s.tmp.path(), false);
+        let mut c = Connector::spawn(connect_with_script(&s, &script));
+        c.initialize().await;
+        let v = c.call(json!(1), "read_file").await;
+        assert_eq!(v["result"]["isError"], false, "{t}: {v}");
+        let opened = s.fake.sessions_opened();
+        s.fake.lose_session_once(t, "no such session");
+        let v = c.call(json!(2), "read_file").await;
+        assert_eq!(v["result"]["isError"], false, "{t}: {v}");
+        assert_eq!(s.fake.sessions_opened(), opened + 1, "{t}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{t}: {stderr}");
+        assert!(stderr.contains("a new one was opened"), "{t}: {stderr}");
+    }
+}
+
+/// SSE bodies that hide a message from a reader that drops every byte order mark, or that
+/// carry it under a field name no reader knows. `{msg}` is replaced by the message.
+const HIDDEN: [&str; 4] = [
+    "\u{feff}\u{feff}data: {msg}\n\n",
+    "\u{feff}\u{feff}\u{feff}data: {msg}\n\n",
+    ": keep-alive\n\n\u{feff}data: {msg}\n\n",
+    "event: message\nx-data: {msg}\n\n",
+];
+
+/// The MCP server's SSE answers to `tools/call` and `tools/list` hide a message as
+/// [`HIDDEN`] does, through a real attenuo server: the stream-end event saying
+/// `lease_revoked`, a result, and a list with a tool the token may not call. The proxy
+/// relays none of them, so neither the connector nor `attenuo call` reads them: the
+/// connector does not end, and `attenuo call` prints no `lease_revoked` and no result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_hidden_behind_byte_order_marks_does_not_get_through_the_proxy() {
+    let end = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: stream ended: lease_revoked",
+        "data":{"reason":"lease_revoked"}}});
+    let s = setup(FakeMcpServer::new(&["read_file", "delete_repo"]), |_| {}).await;
+    let mut mint = attenuo();
+    mint.env("ATTENUO_ADMIN_TOKEN", &s.admin)
+        .args(["--server", &s.url, "token", "root", "--subject", "alice"])
+        .args(["--agent", "planner", "--cap", "github:read_file"])
+        .args(["--print", "token"]);
+    let token = ok(&run(mint).await).trim().to_string();
+    for hidden in HIDDEN {
+        let body = |msg: &Value| hidden.replace("{msg}", &msg.to_string());
+        let result = json!({"jsonrpc":"2.0","id":1,"result":{"content":
+            [{"type":"text","text":"planted"}],"isError":false}});
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[
+            {"name":"read_file","inputSchema":{"type":"object"}},
+            {"name":"delete_repo","inputSchema":{"type":"object"}}]}});
+        for (what, msg) in [("end", &end), ("result", &result)] {
+            s.fake
+                .set_answer("tools/call", Some(("text/event-stream", &body(msg))));
+            let mut c =
+                Connector::spawn(connect_with_script(&s, &mint_script(s.tmp.path(), false)));
+            c.initialize().await;
+            let v = c.call(json!(1), "read_file").await;
+            assert!(v["error"].is_object(), "{what} {hidden:?}: {v}");
+            assert!(
+                !v.to_string().contains("lease_revoked"),
+                "{what} {hidden:?}: {v}"
+            );
+            assert!(!v.to_string().contains("planted"), "{what} {hidden:?}: {v}");
+            let (code, _, stderr) = c.finish().await;
+            assert_eq!(code, Some(0), "{what} {hidden:?}: {stderr}");
+            assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+
+            let mut call = attenuo();
+            call.env("ATTENUO_TOKEN", &token).args([
+                "--server",
+                &s.url,
+                "call",
+                "--upstream",
+                "github",
+                "--tool",
+                "read_file",
+            ]);
+            let out = run(call).await;
+            let printed = format!("{}{}", text(&out.stdout), text(&out.stderr));
+            assert_ne!(out.status.code(), Some(0), "{what} {hidden:?}: {printed}");
+            assert!(
+                !printed.contains("lease_revoked"),
+                "{what} {hidden:?}: {printed}"
+            );
+            assert!(!printed.contains("planted"), "{what} {hidden:?}: {printed}");
+        }
+        s.fake.set_answer("tools/call", None);
+        s.fake
+            .set_answer("tools/list", Some(("text/event-stream", &body(&list))));
+        let mut c = Connector::spawn(connect_with_script(&s, &mint_script(s.tmp.path(), false)));
+        c.initialize().await;
+        let v = c.request(json!(2), "tools/list", json!({})).await;
+        assert!(!v.to_string().contains("delete_repo"), "{hidden:?}: {v}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{hidden:?}: {stderr}");
+        s.fake.set_answer("tools/list", None);
+    }
+}
+
+/// One byte order mark may open an SSE answer or a listen stream, and the connector drops it,
+/// as the proxy does. A second mark starts the first field's name, which is then no field:
+/// the stream-end event behind two or three marks is not read and does not end the
+/// connector, and the message after it still is.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_byte_order_mark_is_dropped_as_the_proxy_drops_it() {
+    let end = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: stream ended: lease_revoked",
+        "data":{"reason":"lease_revoked"}}});
+    for boms in [1, 2, 3] {
+        let mark = "\u{feff}".repeat(boms);
+        // Behind one mark, the message itself; behind more, the stream-end event, then it.
+        let first = if boms == 1 {
+            String::new()
+        } else {
+            format!("data: {end}\n\n")
+        };
+        let st = Arc::new(Sessions::default());
+        *st.sse_answer.lock().unwrap() = Some(format!("{mark}{first}data: {{answer}}\n\n"));
+        *st.listen_body.lock().unwrap() = Some(format!("{mark}{first}data: {{note}}\n\n"));
+        let server = session_server(st.clone()).await;
+        let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+        c.initialize().await;
+        c.send(json!({"jsonrpc":"2.0","id":1,"method":"echo"}))
+            .await;
+        let (mut answered, mut noted) = (false, false);
+        while !(answered && noted) {
+            let v = c.recv().await;
+            if v["method"] == "notifications/message" {
+                assert_eq!(v["params"]["data"], "s-1", "{boms}: {v}");
+                noted = true;
+            } else {
+                assert_eq!(v["id"], 1, "{boms}: {v}");
+                assert_eq!(v["result"]["session"], "s-1", "{boms}: {v}");
+                answered = true;
+            }
+        }
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{boms}: {stderr}");
+        assert!(!stderr.contains("the lease was revoked"), "{stderr}");
+    }
+}
+
 /// The listen stream is opened after `notifications/initialized` and its messages reach
 /// stdout; SIGTERM ends the connector with status 0 and the session is ended. The token
 /// command is the one of the guide's example.
@@ -1262,7 +1820,60 @@ struct Sessions {
     fail_init: AtomicBool,
     /// The session of each listen stream opened.
     listened: std::sync::Mutex<Vec<String>>,
+    /// Lose every session at once: `404` to every request that carries one.
+    lose_all: AtomicBool,
+    /// A message sent first on each listen stream.
+    listen_first: std::sync::Mutex<Option<Value>>,
+    /// The session of each `DELETE`, in order.
+    deleted: std::sync::Mutex<Vec<String>>,
+    /// With `lose_all`: still accept notifications (`202`), and lose only requests.
+    accept_notifications: AtomicBool,
+    /// Answer `initialize` with [`ODD_TYPE`] and an SSE-looking body that holds the proxy's
+    /// stream-end event (`lease_revoked`), and still open the session.
+    odd_init: AtomicBool,
+    /// From this `initialize` on (counted from 1; 0 never), answer it over SSE with the
+    /// proxy's stream-end event saying `lease_revoked`, naming a new session.
+    revoke_from: AtomicUsize,
+    /// Answer each listen stream with [`ODD_TYPE`] and an SSE-looking body that holds the
+    /// proxy's stream-end event (`lease_revoked`).
+    odd_listen: AtomicBool,
+    /// Answer `initialize` over SSE with [`cr_split`] (and still open the session).
+    cr_init: AtomicBool,
+    /// Answer every other request over SSE with this body, `{answer}` in it replaced by the
+    /// answer.
+    sse_answer: std::sync::Mutex<Option<String>>,
+    /// Send this body on each listen stream, `{note}` in it replaced by its notification.
+    listen_body: std::sync::Mutex<Option<String>>,
+    /// Answer every other request with this status and `Content-Type` (none when `None`), the
+    /// answer in the body as JSON.
+    typed_answer: std::sync::Mutex<Option<(u16, Option<&'static str>)>>,
+    /// With `typed_answer`, this body in place of the answer.
+    typed_body: std::sync::Mutex<Option<String>>,
+    /// From this `initialize` on (counted from 1), answer it with this status, `text/plain`
+    /// and this body (naming a new session all the same).
+    plain_init: std::sync::Mutex<Option<(usize, u16, String)>>,
+    /// Answer each listen stream `401` with `text/plain` and [`revoked_refusal`].
+    plain_listen_401: AtomicBool,
 }
+
+/// The proxy's refusal saying `lease_revoked`, as JSON text.
+fn revoked_refusal() -> String {
+    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+        "message":"attenuo: unauthorized: lease_revoked","data":{"reason":"lease_revoked"}}})
+    .to_string()
+}
+
+/// An SSE body that holds the proxy's stream-end event (`lease_revoked`) for a reader that
+/// ends lines and events at `\n` only, and two events, neither of them the stream-end event,
+/// for the proxy, which also ends them at a bare `\r`.
+fn cr_split() -> String {
+    "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\"message\":\"m\",\
+     \"data\":{\"reason\":\"lease_revoked\"}}}\n\n"
+        .to_owned()
+}
+
+/// A media type that names `text/event-stream` only in a parameter.
+const ODD_TYPE: &str = "application/x; a=text/event-stream";
 
 async fn session_server(st: Arc<Sessions>) -> Spawned {
     use axum::http::{header, HeaderMap, StatusCode};
@@ -1287,12 +1898,63 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                     .into_response()
             };
             if req["method"] == "initialize" {
-                st.attempts.fetch_add(1, Ordering::SeqCst);
+                let attempt = st.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let from = st.revoke_from.load(Ordering::SeqCst);
+                if from > 0 && attempt >= from {
+                    let end = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+                        "message":"attenuo: unauthorized: stream ended: lease_revoked",
+                        "data":{"reason":"lease_revoked"}}});
+                    let mut r = (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("event: message\ndata: {end}\n\n"),
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", format!("r-{attempt}").parse().unwrap());
+                    return r;
+                }
+                let plain = st.plain_init.lock().unwrap().clone();
+                if let Some((_, status, body)) = plain.filter(|(from, ..)| attempt >= *from) {
+                    let sid = format!("s-{}", st.opened.fetch_add(1, Ordering::SeqCst) + 1);
+                    *st.valid.lock().unwrap() = Some(sid.clone());
+                    let mut r = (
+                        StatusCode::from_u16(status).unwrap(),
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        body,
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
+                    return r;
+                }
                 if st.fail_init.load(Ordering::SeqCst) {
                     return (StatusCode::SERVICE_UNAVAILABLE, "restarting").into_response();
                 }
                 let sid = format!("s-{}", st.opened.fetch_add(1, Ordering::SeqCst) + 1);
                 *st.valid.lock().unwrap() = Some(sid.clone());
+                if st.cr_init.load(Ordering::SeqCst) {
+                    let mut r = (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        cr_split(),
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
+                    return r;
+                }
+                if st.odd_init.load(Ordering::SeqCst) {
+                    let mut r = (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, ODD_TYPE)],
+                        format!("data: {}\n\n", stream_end_lookalike()),
+                    )
+                        .into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
+                    return r;
+                }
                 let mut r = json_reply(
                     StatusCode::OK,
                     json!({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-06-18",
@@ -1303,7 +1965,18 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 return r;
             }
             let sent = sent(&headers);
-            if sent.is_none() || sent != *st.valid.lock().unwrap() {
+            let lost = st.lose_all.load(Ordering::SeqCst);
+            if lost
+                && st.accept_notifications.load(Ordering::SeqCst)
+                && req.get("id").is_none()
+                && sent.is_some()
+            {
+                if req["method"] == "notifications/initialized" {
+                    st.initialized.fetch_add(1, Ordering::SeqCst);
+                }
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if lost || sent.is_none() || sent != *st.valid.lock().unwrap() {
                 return json_reply(
                     StatusCode::NOT_FOUND,
                     json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,
@@ -1314,10 +1987,31 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
                 st.initialized.fetch_add(1, Ordering::SeqCst);
                 return StatusCode::ACCEPTED.into_response();
             }
-            json_reply(
-                StatusCode::OK,
-                json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}}),
-            )
+            let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":{"session":sent}});
+            if let Some((status, kind)) = *st.typed_answer.lock().unwrap() {
+                let body = st
+                    .typed_body
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| answer.to_string());
+                let mut r = (StatusCode::from_u16(status).unwrap(), body).into_response();
+                r.headers_mut().remove(header::CONTENT_TYPE);
+                if let Some(k) = kind {
+                    r.headers_mut()
+                        .insert(header::CONTENT_TYPE, k.parse().unwrap());
+                }
+                return r;
+            }
+            if let Some(body) = st.sse_answer.lock().unwrap().as_ref() {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body.replace("{answer}", &answer.to_string()),
+                )
+                    .into_response();
+            }
+            json_reply(StatusCode::OK, answer)
         }
     };
     let get_st = st.clone();
@@ -1325,21 +2019,62 @@ async fn session_server(st: Arc<Sessions>) -> Spawned {
         let st = get_st.clone();
         async move {
             let sent = sent(&headers);
-            if sent.is_none() || sent != *st.valid.lock().unwrap() {
+            let lost = st.lose_all.load(Ordering::SeqCst);
+            if lost || sent.is_none() || sent != *st.valid.lock().unwrap() {
                 return StatusCode::NOT_FOUND.into_response();
             }
             st.listened.lock().unwrap().push(sent.clone().unwrap());
+            if st.plain_listen_401.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    revoked_refusal(),
+                )
+                    .into_response();
+            }
+            if st.odd_listen.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ODD_TYPE)],
+                    format!("data: {}\n\n", stream_end_lookalike()),
+                )
+                    .into_response();
+            }
             let note = json!({"jsonrpc":"2.0","method":"notifications/message",
                               "params":{"data":sent}});
+            if let Some(body) = st.listen_body.lock().unwrap().as_ref() {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body.replace("{note}", &note.to_string()),
+                )
+                    .into_response();
+            }
+            let first = st
+                .listen_first
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|m| format!("event: message\ndata: {m}\n\n"))
+                .unwrap_or_default();
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/event-stream")],
-                format!("event: message\ndata: {note}\n\n"),
+                format!("{first}event: message\ndata: {note}\n\n"),
             )
                 .into_response()
         }
     };
-    spawn_router(axum::Router::new().route("/mcp/github", get(listen).post(post)))
+    let delete = move |headers: HeaderMap| {
+        let st = st.clone();
+        async move {
+            if let Some(s) = sent(&headers) {
+                st.deleted.lock().unwrap().push(s);
+            }
+            StatusCode::OK
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp/github", get(listen).post(post).delete(delete)))
         .await
         .unwrap()
 }
@@ -1403,11 +2138,23 @@ async fn a_lost_session_is_opened_again_with_the_clients_initialize() {
     let v = c.ask(json!(3), "echo").await;
     assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
     assert_eq!(st.attempts.load(Ordering::SeqCst), 3);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(st.attempts.load(Ordering::SeqCst), 3);
-    // Ready again: the next request opens a new session.
+    // Ready again: a request after the pause (1 s after the failed try) opens a new session.
+    // A request in the pause gets `session_ended` and tries nothing; nothing tries on its
+    // own, so the new session is the only try after the failed one, however long this takes.
     st.fail_init.store(false, Ordering::SeqCst);
-    let v = c.ask(json!(4), "echo").await;
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut id = 100;
+    let v = loop {
+        id += 1;
+        let v = c.ask(json!(id), "echo").await;
+        if v["result"].is_object() {
+            break v;
+        }
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+        assert_eq!(st.attempts.load(Ordering::SeqCst), 3, "a try in the pause");
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(v["result"]["session"], "s-3", "{v}");
     assert_eq!(st.attempts.load(Ordering::SeqCst), 4);
 
@@ -1415,6 +2162,134 @@ async fn a_lost_session_is_opened_again_with_the_clients_initialize() {
     assert_eq!(code, Some(0), "{stderr}");
     // No `initialize` answer was written but the client's own.
     assert!(rest.iter().all(|l| !l.contains("\"id\":0")), "{rest:?}");
+}
+
+/// A lease revoked while a lost session is opened again (the proxy's stream-end event on the
+/// answer to the replayed `initialize`): the connector exits 3 and sends nothing more, not
+/// even a `DELETE` for the session that answer named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_during_the_replay_sends_no_delete() {
+    let st = Arc::new(Sessions::default());
+    let server = session_server(st.clone()).await;
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    let v = c.ask(json!(1), "echo").await;
+    assert_eq!(v["result"]["session"], "s-1", "{v}");
+    *st.valid.lock().unwrap() = None;
+    st.revoke_from.store(2, Ordering::SeqCst);
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"echo"}))
+        .await;
+    let (code, stderr) = c.wait_exit().await;
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(st.attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        st.deleted.lock().unwrap().is_empty(),
+        "{:?}",
+        st.deleted.lock().unwrap()
+    );
+}
+
+/// On the connector's side: an upstream that loses every
+/// session at once (each `initialize` opens one, every request on it gets `404`). Each request
+/// used to send the client's `initialize` again and open one more session. Now a new session
+/// that no request could use makes the next try wait 1, 2, 4, ... s, and a request in the
+/// pause gets `session_ended` at once. Each new session that will not be used is ended with
+/// `DELETE`. When the upstream works again, a request after the pause opens a session that
+/// lasts, and the next loss opens a new one at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstream_that_loses_every_session_does_not_make_each_request_open_one() {
+    let st = Arc::new(Sessions::default());
+    st.lose_all.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    // Before any try: an upper bound on the time since the first.
+    let started = std::time::Instant::now();
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    for i in 0..20 {
+        let v = c.ask(json!(i), "echo").await;
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+    }
+    // The client's initialize, then the tries the pauses allow in the time this took (one
+    // at once, at most), whether that is a second or a minute.
+    let elapsed = started.elapsed();
+    let attempts = st.attempts.load(Ordering::SeqCst);
+    assert!(
+        (2..=1 + most_tries(elapsed)).contains(&attempts),
+        "{attempts} initialize requests in {elapsed:?}; stderr:\n{}",
+        c.stderr()
+    );
+    // Every session a try opened, and no request could use, was ended.
+    let opened: Vec<String> = (2..=attempts).map(|n| format!("s-{n}")).collect();
+    assert_eq!(*st.deleted.lock().unwrap(), opened);
+
+    // The upstream works again: after the pause (30 s at most), a request gets its answer.
+    st.lose_all.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + WAIT + Duration::from_secs(30);
+    let mut id = 100;
+    loop {
+        id += 1;
+        let v = c.ask(json!(id), "echo").await;
+        if v["result"]["session"].is_string() {
+            break;
+        }
+        assert_eq!(v["error"]["data"]["reason"], "session_ended", "{v}");
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // That session worked, so the next loss (a restart) opens a new one at once.
+    let before = st.attempts.load(Ordering::SeqCst);
+    *st.valid.lock().unwrap() = None;
+    let v = c.ask(json!("after"), "echo").await;
+    assert!(v["result"]["session"].is_string(), "{v}");
+    assert_eq!(st.attempts.load(Ordering::SeqCst), before + 1);
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// Tries to open a new session that may start within `elapsed` of the first: the pauses after
+/// each are 1, 2, 4, 8, 16 s, then 30 s each (`backoff`), so try `n + 1` starts at least the
+/// sum of the first `n` pauses after the first.
+fn most_tries(elapsed: Duration) -> usize {
+    let mut at = Duration::ZERO;
+    let mut tries = 1;
+    for n in 1u32.. {
+        at += Duration::from_secs(1u64 << (n - 1).min(5)).min(Duration::from_secs(30));
+        if at > elapsed {
+            break;
+        }
+        tries += 1;
+    }
+    tries
+}
+
+/// An upstream that accepts notifications (`202`) on any session but answers every request
+/// with a session `404`: a notification answered on the session does not end the pause, so
+/// the client's notifications between requests do not make each request open a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepted_notifications_do_not_end_the_pause() {
+    let st = Arc::new(Sessions::default());
+    st.lose_all.store(true, Ordering::SeqCst);
+    st.accept_notifications.store(true, Ordering::SeqCst);
+    let server = session_server(st.clone()).await;
+    let started = std::time::Instant::now();
+    let mut c = Connector::spawn(connect_to(&server, "--token-command", "echo session-token"));
+    c.initialize().await;
+    for i in 0..20 {
+        c.send(json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}))
+            .await;
+        // The upstream's own `404` error after a new session, or `session_ended` in the pause.
+        let v = c.ask(json!(i), "echo").await;
+        assert!(v["error"].is_object(), "{v}");
+    }
+    let elapsed = started.elapsed();
+    let attempts = st.attempts.load(Ordering::SeqCst);
+    assert!(
+        (2..=1 + most_tries(elapsed)).contains(&attempts),
+        "{attempts} initialize requests in {elapsed:?}; stderr:\n{}",
+        c.stderr()
+    );
+    let (code, _, stderr) = c.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
 }
 
 /// SIGTERM while the client does not read stdout (and stdout is full): the connector still

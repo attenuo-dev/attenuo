@@ -285,8 +285,8 @@ export class UnavailableError extends ApiError {
  *   did the work (no token issued, no decision, no audit record, nothing sent upstream), so it
  *   is safe to retry after `retryAfter`. The client's `maxRetries` retries it.
  * - `too_many_sessions` (proxy): the principal holds `[proxy] max_sessions_per_principal` live
- *   sessions; the upstream answered `initialize` and the proxy then closed that session. Close a
- *   session first; not retried for you.
+ *   sessions at that upstream; the upstream answered `initialize` and the proxy then closed that
+ *   session. Close a session first; not retried for you.
  *
  * On `/mcp/{server}` a `-32007` counts as the proxy's own only with a `Retry-After` header (see
  * `UnavailableError`).

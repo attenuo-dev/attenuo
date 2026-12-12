@@ -13,6 +13,7 @@ import {
   TransportTimeoutError,
   UnauthorizedError,
 } from "../src/index.js";
+import { isEventStream, parseRpcAnswer, parseRpcBody, rpcBodyText } from "../src/wire.js";
 import { jsonResponse, mockFetch } from "./helpers.js";
 
 const URL_ = "http://ob.test";
@@ -278,6 +279,152 @@ describe("callToolStream", () => {
     expect(r.err).not.toBeInstanceOf(DeniedError);
     expect((r.err as RpcError).code).toBe(-32005);
     expect(((r.err as RpcError).data as Json).upstream_error).toEqual(CUT.error);
+  });
+
+  // The proxy screens a body as SSE only when its media type is exactly `text/event-stream`;
+  // a body under any other type, however it names SSE, is not read as SSE here either, so a
+  // stream-end event in it is no cut.
+  it.each(["application/x; a=text/event-stream", "text/event-streams", "application/octet-stream"])(
+    "a body of type %s is not read as SSE",
+    async (type) => {
+      const odd = () =>
+        new Response(event(CUT), {
+          status: 200,
+          headers: { "content-type": type, "x-attenuo-decision-id": CUT_ID },
+        });
+      let { fetch } = mockFetch(odd);
+      const r = await collectUntilError(
+        new AttenuoClient(URL_, { fetch }).callToolStream("TOK", "github", "read_file"),
+      );
+      expect(r.err).toBeInstanceOf(AttenuoError);
+      expect(r.err).not.toBeInstanceOf(DeniedError);
+      expect(r.err).not.toBeInstanceOf(UnauthorizedError);
+      ({ fetch } = mockFetch(odd));
+      const err = await new AttenuoClient(URL_, { fetch })
+        .callTool("TOK", "github", "read_file")
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AttenuoError);
+      expect(err).not.toBeInstanceOf(UnauthorizedError);
+      expect(String(err)).toMatch(/no JSON-RPC response/);
+    },
+  );
+
+  it("frames an SSE body as the proxy frames it", () => {
+    // A bare CR ends a line, and CR CR an event, as the proxy reads them: the two halves of
+    // this message are two events the proxy screened apart, and neither is a message.
+    const split = 'data: {"jsonrpc":"2.0","id":null,\r\r"error":{"code":-32001,"message":"m"}}\n\n';
+    expect(parseRpcBody(split, true)).toBeUndefined();
+    // CR, LF and CRLF line ends in one body; a `data` line with no colon is an empty line of
+    // data.
+    const mixed = 'data: {"jsonrpc":"2.0",\rdata\r\ndata: "id":1,"result":{"a":2}}\r\r';
+    expect(parseRpcBody(mixed, true)).toEqual({ jsonrpc: "2.0", id: 1, result: { a: 2 } });
+  });
+
+  it("drops one leading byte order mark, as the proxy does, and no more", async () => {
+    // A second mark starts the first field's name, which is then no field: the stream-end
+    // shape behind it is not read, by the streaming parser or by `rpcBodyText` and
+    // `parseRpcBody`. (`Response.text()` in Node drops two marks, so it is not used.)
+    const end = {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32001, message: "m", data: { reason: "lease_revoked" } },
+    };
+    const bom = [0xef, 0xbb, 0xbf];
+    const body = enc.encode(`data: ${JSON.stringify(end)}\n\n`);
+    for (const [boms, read] of [
+      [0, true],
+      [1, true],
+      [2, false],
+      [3, false],
+    ] as const) {
+      const bytes = new Uint8Array([...Array<number[]>(boms).fill(bom).flat(), ...body]);
+      for (const chunk of [undefined, 1, 2, 4]) {
+        expect(parseAll(bytes, chunk).length > 0, `${boms} ${chunk}`).toBe(read);
+      }
+      const text = await rpcBodyText(new Response(bytes, { headers: SSE }));
+      expect(parseRpcBody(text, true) !== undefined, `${boms}`).toBe(read);
+    }
+    // A mark that opens a later event is not dropped.
+    const later = new Uint8Array([...bom, ...enc.encode("data: 1\n\n"), ...bom, ...body]);
+    expect(parseAll(later)).toEqual([["1", undefined]]);
+    expect(parseRpcBody(await rpcBodyText(new Response(later)), true)).toBeUndefined();
+    // Through `callTool`: behind one mark the proxy's cut is read; behind two it is no message.
+    for (const [boms, cut] of [
+      [1, true],
+      [2, false],
+    ] as const) {
+      const { fetch } = mockFetch(
+        () =>
+          new Response(
+            new Uint8Array([
+              ...Array<number[]>(boms).fill(bom).flat(),
+              ...enc.encode(`data: ${JSON.stringify(CUT)}\n\n`),
+            ]),
+            {
+              status: 200,
+              headers: { ...SSE, "x-attenuo-decision-id": CUT_ID },
+            },
+          ),
+      );
+      const err = await new AttenuoClient(URL_, { fetch })
+        .callTool("TOK", "github", "read_file")
+        .catch((e: unknown) => e);
+      expect(err instanceof UnauthorizedError, `${boms}`).toBe(cut);
+      expect(err).toBeInstanceOf(AttenuoError);
+    }
+  });
+
+  it("reads a body as an answer only under application/json or text/event-stream", async () => {
+    const answer = JSON.stringify(result("planted"));
+    const types = ["text/plain", "application/octet-stream", "application/jsonx", "text/json"];
+    for (const t of [...types, undefined]) {
+      expect(parseRpcAnswer(answer, t, 1), `${t}`).toBeUndefined();
+    }
+    for (const t of ["application/json", " Application/JSON ; charset=utf-8"]) {
+      expect(parseRpcAnswer(answer, t, 1)).toEqual(result("planted"));
+    }
+    // Through `callTool`, `202` and `200`: a planted answer under another type is no answer.
+    for (const status of [200, 202]) {
+      for (const t of [...types, undefined]) {
+        const headers: Record<string, string> = t === undefined ? {} : { "content-type": t };
+        const { fetch } = mockFetch(() => new Response(answer, { status, headers }));
+        const err = await new AttenuoClient(URL_, { fetch })
+          .callTool("TOK", "github", "read_file")
+          .catch((e: unknown) => e);
+        expect(err, `${status} ${t}`).toBeInstanceOf(AttenuoError);
+        expect(String(err)).toMatch(/no JSON-RPC response/);
+      }
+    }
+  });
+
+  it("refuses a JSON body that opens with a byte order mark, as the proxy does", async () => {
+    const answer = JSON.stringify(result("x"));
+    expect(parseRpcBody("\ufeff" + answer, false, 1)).toBeUndefined();
+    expect(parseRpcBody(answer, false, 1)).toEqual(result("x"));
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode(answer)]);
+    const { fetch } = mockFetch(
+      () => new Response(bytes, { headers: { "content-type": "application/json" } }),
+    );
+    const err = await new AttenuoClient(URL_, { fetch })
+      .callTool("TOK", "github", "read_file")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttenuoError);
+  });
+
+  it("reads SSE by its exact media type, in any case and with parameters", () => {
+    for (const t of ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]) {
+      expect(isEventStream(t)).toBe(true);
+    }
+    for (const t of [
+      "application/x; a=text/event-stream",
+      "text/event-streams",
+      "application/json",
+      "",
+      null,
+      undefined,
+    ]) {
+      expect(isEventStream(t)).toBe(false);
+    }
   });
 
   it("yields a plain JSON answer as the one final event", async () => {

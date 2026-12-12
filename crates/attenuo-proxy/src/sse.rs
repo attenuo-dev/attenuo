@@ -4,17 +4,26 @@
 //! response to a `tools/list` (or any list request) is then the `data:` of one of the stream's
 //! events, possibly after notifications and server requests, possibly inside a JSON-RPC batch.
 //! [`rewrite_stream`] parses the stream incrementally, runs a callback over the JSON-RPC
-//! message(s) of each event, and emits the event again. Events with no `data`, and comments, are
-//! passed through; an event whose `data` does not parse is dropped (SR-80); the stream is never
-//! buffered beyond one event.
+//! message(s) of each event, and emits the event again. Events with no `data` are passed on,
+//! and comments keep their place; an event whose `data` does not parse is dropped (SR-80); the
+//! stream is never buffered beyond one event.
 //!
-//! The framing rules are those of the WHATWG SSE specification: lines end in `\n`, `\r\n` or
-//! `\r`; an empty line ends an event; several `data:` lines of one event are joined with `\n`;
-//! one space after the colon is dropped; a final event that is not terminated by an empty line
+//! The framing rules are those of the WHATWG SSE specification ([`attenuo_core::sse`], which
+//! `attenuo connect` reads with too): lines end in `\n`, `\r\n` or `\r`; an empty line ends
+//! an event; several `data:` lines of one event are joined with `\n`; one space after the
+//! colon is dropped; a final event that is not terminated by an empty line
 //! is discarded (a client would discard it too). A UTF-8 byte order mark that opens the stream
 //! is dropped, as clients drop it, and an event that is not UTF-8 ends the stream with an
 //! error: a client that decodes leniently would read it, so the proxy must not relay what it
 //! could not read (SR-77).
+//!
+//! Nothing goes out that the proxy did not read as a field it knows: every event, on every
+//! path, is written again from its `data`, `event`, `id` and `retry` fields, a comment as a bare
+//! `:`, with `\n` line ends ([`attenuo_core::sse::canonical`]). A line whose name the proxy
+//! does not know is dropped: one that a second byte order mark starts (a client that drops a
+//! mark at the start of what it reads would read `data` there), one that a NUL or a space
+//! starts, an unknown field. So a client reads exactly the events, and the fields, the proxy
+//! screened, whatever line ends it knows and however many marks it drops.
 
 use std::io;
 
@@ -26,31 +35,107 @@ use serde_json::Value;
 /// `[proxy] max_upstream_body_bytes`).
 pub const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
-/// The UTF-8 byte order mark, which a client drops when it opens an event stream.
-const BOM: &[u8] = b"\xef\xbb\xbf";
+pub(crate) use attenuo_core::sse::strip_leading_bom;
 
-/// Drop a byte order mark that opens the stream from `buf`. Returns `false` while `buf` is
-/// still too short to tell (a strict prefix of the mark): wait for more bytes. `start` is
-/// cleared once decided.
-pub(crate) fn strip_leading_bom(buf: &mut Vec<u8>, start: &mut bool) -> bool {
-    if !*start {
-        return true;
+/// Cuts the whole events off the front of a stream as it arrives. The scan for an event's end
+/// goes on from where the last one stopped, so a long line sent in small pieces is read once.
+struct Cutter {
+    buf: Vec<u8>,
+    /// Where the scan for the next event's end goes on ([`attenuo_core::sse::event_end`]).
+    scan: usize,
+    limit: usize,
+    start: bool,
+    /// Bytes the scans read, counted for the tests that hold them to linear time.
+    #[cfg(test)]
+    read: usize,
+}
+
+impl Cutter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            scan: 0,
+            limit,
+            start: true,
+            #[cfg(test)]
+            read: 0,
+        }
     }
-    if buf.len() < BOM.len() && BOM.starts_with(buf) {
-        return false;
+
+    /// The whole events `chunk` completes, as they came, but for the one byte order mark that
+    /// may open the stream, which is dropped.
+    ///
+    /// # Errors
+    ///
+    /// An [`io::ErrorKind::Other`] error when the incomplete event left in the buffer exceeds
+    /// the limit, and [`io::ErrorKind::InvalidData`] when the completed events are not UTF-8
+    /// (SR-77: what the proxy relays, it must have been able to read).
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, io::Error> {
+        self.buf.extend_from_slice(chunk);
+        if !strip_leading_bom(&mut self.buf, &mut self.start) {
+            return Ok(Vec::new());
+        }
+        let mut end = 0;
+        loop {
+            let from = self.scan;
+            let found = attenuo_core::sse::event_end(&self.buf, from);
+            #[cfg(test)]
+            {
+                self.read += found.unwrap_or(self.buf.len()) - from;
+            }
+            match found {
+                Ok(e) => {
+                    end = e;
+                    self.scan = e;
+                }
+                Err(resume) => {
+                    self.scan = resume;
+                    break;
+                }
+            }
+        }
+        if self.buf.len() - end > self.limit {
+            return Err(too_large());
+        }
+        // Whole events end in a line break, so no character is split at `end`.
+        if std::str::from_utf8(&self.buf[..end]).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSE event is not UTF-8",
+            ));
+        }
+        self.scan -= end;
+        Ok(self.buf.drain(..end).collect())
     }
-    if buf.starts_with(BOM) {
-        buf.drain(..BOM.len());
+}
+
+/// One whole event as the proxy relays it: written again from the fields it read
+/// ([`attenuo_core::sse::canonical`]), so nothing it did not read as a field it knows goes
+/// out. Empty for an event with nothing left. `event` is UTF-8 (as [`Cutter::push`] gives it).
+fn relayed(event: &[u8]) -> Result<String, io::Error> {
+    let text = std::str::from_utf8(event)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSE event is not UTF-8"))?;
+    Ok(attenuo_core::sse::canonical(text))
+}
+
+/// An SSE event over the proxy's limit, as it came or as the proxy wrote it.
+fn too_large() -> io::Error {
+    io::Error::other("SSE event larger than the proxy's limit")
+}
+
+/// `written`, the bytes of one event as the proxy writes it, is within `limit`: writing an
+/// event again can make it longer (a bare `data` line gains `: `, a number may be printed
+/// longer), and a client that holds events to the same limit must be able to read it.
+fn within(written: usize, limit: usize) -> Result<(), io::Error> {
+    if written > limit {
+        return Err(too_large());
     }
-    *start = false;
-    true
+    Ok(())
 }
 
 /// Incremental SSE event splitter and rewriter.
 pub struct SseRewriter {
-    buf: Vec<u8>,
-    limit: usize,
-    start: bool,
+    cut: Cutter,
 }
 
 impl Default for SseRewriter {
@@ -68,99 +153,47 @@ impl SseRewriter {
     /// Buffer at most `limit` bytes of an incomplete event.
     pub fn with_limit(limit: usize) -> Self {
         Self {
-            buf: Vec::new(),
-            limit,
-            start: true,
+            cut: Cutter::new(limit),
         }
     }
 
     /// Feed a chunk of the stream; returns the bytes of every event completed by it, rewritten.
     /// `f` is called with the parsed JSON of each event that carries valid JSON `data`, and may
     /// modify it. Such an event is re-serialized (so duplicate object keys cannot survive);
-    /// an event with no data is emitted byte for byte, one whose data does not parse is dropped.
+    /// an event with no data is written again from its known fields
+    /// ([`attenuo_core::sse::canonical`]), one
+    /// whose data does not parse is dropped.
     ///
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidData`] when a completed event is not UTF-8 or a rewritten value
     /// cannot be re-encoded, and an [`io::ErrorKind::Other`] error when the incomplete event left
-    /// in the buffer exceeds the limit. The stream should end at the first error.
+    /// in the buffer, or an event as it is written, exceeds the limit. The stream should end at
+    /// the first error.
     pub fn push(
         &mut self,
         chunk: &[u8],
         f: &mut impl FnMut(&mut Value),
     ) -> Result<Vec<u8>, io::Error> {
-        self.buf.extend_from_slice(chunk);
+        let events = self.cut.push(chunk)?;
         let mut out = Vec::new();
-        if !strip_leading_bom(&mut self.buf, &mut self.start) {
-            return Ok(out);
-        }
-        while let Some(end) = find_event_end(&self.buf) {
-            let event: Vec<u8> = self.buf.drain(..end).collect();
-            rewrite_event(&event, f, &mut out)?;
-        }
-        if self.buf.len() > self.limit {
-            return Err(io::Error::other("SSE event larger than the proxy's limit"));
+        for event in split_events(&events) {
+            let before = out.len();
+            rewrite_event(event, f, &mut out)?;
+            within(out.len() - before, self.cut.limit)?;
         }
         Ok(out)
     }
 }
 
 /// Byte offset just past the first complete event in `buf` (past its terminating empty line).
+/// The rules are those `attenuo connect` reads with ([`attenuo_core::sse`]).
 fn find_event_end(buf: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    let mut line_start = 0;
-    while i < buf.len() {
-        let term = match buf[i] {
-            b'\n' => 1,
-            b'\r' => match buf.get(i + 1) {
-                Some(b'\n') => 2,
-                Some(_) => 1,
-                // `\r` last in the buffer: it may be the first half of `\r\n`.
-                None => return None,
-            },
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let empty_line = i == line_start;
-        i += term;
-        if empty_line {
-            return Some(i);
-        }
-        line_start = i;
-    }
-    None
+    attenuo_core::sse::event_end(buf, 0).ok()
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                lines.push(&text[start..i]);
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                lines.push(&text[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    if start < bytes.len() {
-        lines.push(&text[start..]);
-    }
-    lines
+    attenuo_core::sse::lines(text)
 }
 
 /// Split `buf`, which holds whole events (as [`frame_stream`] and [`rewrite_stream`] emit
@@ -261,39 +294,26 @@ pub(crate) fn message_event(message: &Value) -> Vec<u8> {
 
 /// The values of an event's `data` lines.
 fn data_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("data"))
-        .filter_map(|rest| {
-            // `data:value` or `data: value`; a bare `data` line is an empty data line.
-            if rest.is_empty() {
-                Some("")
-            } else {
-                rest.strip_prefix(':')
-                    .map(|v| v.strip_prefix(' ').unwrap_or(v))
-            }
-        })
-        .collect()
+    attenuo_core::sse::data_values(lines)
 }
 
 /// Run `f` over the JSON `data` of one whole `event` and write the event to `out`: re-encoded
-/// (other fields kept) when the data is JSON, byte for byte when it has no data, and not at
-/// all when its data does not parse (SR-80).
+/// (other fields kept) when the data is JSON, as it came (line ends written `\n`) when it has
+/// no data, and not at all when its data does not parse (SR-80).
 pub(crate) fn rewrite_event(
     event: &[u8],
     f: &mut impl FnMut(&mut Value),
     out: &mut Vec<u8>,
 ) -> Result<(), io::Error> {
-    let text = std::str::from_utf8(event)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSE event is not UTF-8"))?;
-    let lines = split_lines(text);
+    let text = relayed(event)?;
+    let lines = split_lines(&text);
     let data = data_lines(&lines);
     let parsed = (!data.is_empty())
         .then(|| parse_data(&data.join("\n")))
         .flatten();
     let Some(mut message) = parsed else {
         if data.is_empty() {
-            out.extend_from_slice(event);
+            out.extend_from_slice(text.as_bytes());
         } else {
             // Data the proxy cannot parse, which a client with another JSON parser may still
             // read: `f` never saw it, so it is not relayed (SR-80).
@@ -326,13 +346,12 @@ pub(crate) fn rewrite_event(
     Ok(())
 }
 
-/// Incremental SSE event splitter that emits complete events byte for byte, holding back a
-/// partial one. Used where the proxy relays a stream unchanged but must be able to append an
-/// event of its own at any point (see [`crate::guard`]).
+/// Incremental SSE event splitter that emits complete events, each written again from the
+/// fields the proxy read in it, holding back a partial one. Used where the proxy relays a
+/// stream without rewriting messages but must be able to append an event of its own at any
+/// point (see [`crate::guard`]).
 pub struct SseFramer {
-    buf: Vec<u8>,
-    limit: usize,
-    start: bool,
+    cut: Cutter,
 }
 
 impl Default for SseFramer {
@@ -350,40 +369,29 @@ impl SseFramer {
     /// Buffer at most `limit` bytes of an incomplete event.
     pub fn with_limit(limit: usize) -> Self {
         Self {
-            buf: Vec::new(),
-            limit,
-            start: true,
+            cut: Cutter::new(limit),
         }
     }
 
-    /// Feed a chunk; returns the bytes of every event it completes, unchanged, but for a byte
-    /// order mark that opens the stream, which is dropped.
+    /// Feed a chunk; returns every event it completes, each written again from the fields
+    /// the proxy read in it ([`attenuo_core::sse::canonical`]): a byte order mark that opens
+    /// the stream is dropped, as a client drops it, and so is every line that is not a field
+    /// the proxy knows (a second byte order mark, an unknown name), and line ends are `\n`.
     ///
     /// # Errors
     ///
-    /// An [`io::ErrorKind::Other`] error when the incomplete event left in the buffer exceeds the
-    /// limit, and [`io::ErrorKind::InvalidData`] when the completed events are not UTF-8 (SR-77:
-    /// what the proxy relays, it must have been able to read).
+    /// An [`io::ErrorKind::Other`] error when the incomplete event left in the buffer, or an
+    /// event as it is written, exceeds the limit, and [`io::ErrorKind::InvalidData`] when a
+    /// completed event is not UTF-8.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, io::Error> {
-        self.buf.extend_from_slice(chunk);
-        if !strip_leading_bom(&mut self.buf, &mut self.start) {
-            return Ok(Vec::new());
+        let events = self.cut.push(chunk)?;
+        let mut out = Vec::with_capacity(events.len());
+        for event in split_events(&events) {
+            let text = relayed(event)?;
+            within(text.len(), self.cut.limit)?;
+            out.extend_from_slice(text.as_bytes());
         }
-        let mut end = 0;
-        while let Some(n) = find_event_end(&self.buf[end..]) {
-            end += n;
-        }
-        if self.buf.len() - end > self.limit {
-            return Err(io::Error::other("SSE event larger than the proxy's limit"));
-        }
-        // Whole events end in a line break, so no character is split at `end`.
-        if std::str::from_utf8(&self.buf[..end]).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SSE event is not UTF-8",
-            ));
-        }
-        Ok(self.buf.drain(..end).collect())
+        Ok(out)
     }
 }
 
@@ -452,6 +460,32 @@ where
     process_stream(upstream, move |chunk| framer.push(chunk))
 }
 
+/// `inner` (whole events, as [`frame_stream`] yields them, after any later rewrite) with every
+/// event held to `limit` as it is finally written: the first event over it ends the stream
+/// with an error instead.
+pub(crate) fn held_to<S>(
+    inner: S,
+    limit: usize,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send,
+{
+    let mut failed = false;
+    inner
+        .map(move |chunk| {
+            let chunk = chunk?;
+            for event in split_events(&chunk) {
+                within(event.len(), limit)?;
+            }
+            Ok(chunk)
+        })
+        .take_while(move |item| {
+            let go = !failed;
+            failed |= item.is_err();
+            futures_util::future::ready(go)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,7 +523,10 @@ mod tests {
             assert_eq!(run(&[a, b]), expected, "cut at {cut}");
         }
         assert!(expected.contains("\"marked\":true"));
-        assert!(expected.contains(": ping\n\n"));
+        assert!(
+            expected.contains("\n\n:\n\n"),
+            "the comment keeps its place"
+        );
     }
 
     #[test]
@@ -508,11 +545,11 @@ mod tests {
     #[test]
     fn data_less_events_pass_through_and_unparsed_data_is_dropped_sr80() {
         let input = ": comment\n\nretry: 5\n\n";
-        assert_eq!(run(&[input.as_bytes()]), input);
+        assert_eq!(run(&[input.as_bytes()]), ":\n\nretry: 5\n\n");
         // Not JSON, or nested deeper than `serde_json` allows: dropped, the rest kept.
         let deep = format!("data: {}{}\n\n", "[".repeat(200), "]".repeat(200));
         let mixed = format!("data: not json\n\n{deep}: comment\n\ndata: {{\"a\":1}}\n\n");
-        assert_eq!(run(&[mixed.as_bytes()]), ": comment\n\ndata: {\"a\":1}\n\n");
+        assert_eq!(run(&[mixed.as_bytes()]), ":\n\ndata: {\"a\":1}\n\n");
     }
 
     #[test]
@@ -538,11 +575,40 @@ mod tests {
 
     #[test]
     fn the_event_limit_is_configurable_sr36() {
-        let mut r = SseRewriter::with_limit(8);
+        let mut r = SseRewriter::with_limit(9);
         assert!(r.push(b"data: 1\n\n", &mut |_| {}).is_ok());
         assert!(r.push(b"data: 123456789", &mut |_| {}).is_err());
-        let mut f = SseFramer::with_limit(8);
+        let mut f = SseFramer::with_limit(9);
         assert!(f.push(b"data: 123456789").is_err());
+    }
+
+    /// An event is held to the limit as the proxy writes it, not only as it came: writing it
+    /// again can make it longer, and a client that holds events to the same limit must be able
+    /// to read what the proxy relays. A whole event over the limit in one chunk is refused too.
+    #[test]
+    fn an_event_is_held_to_the_limit_as_it_is_written() {
+        // `data\n\n` (6 bytes) is written `data: \n\n` (8).
+        for limit in [6, 7] {
+            assert!(
+                SseFramer::with_limit(limit).push(b"data\n\n").is_err(),
+                "{limit}"
+            );
+        }
+        assert_eq!(
+            SseFramer::with_limit(8).push(b"data\n\n").unwrap(),
+            b"data: \n\n"
+        );
+        // `1e5` is re-encoded `100000.0`: 13 bytes in, 18 out.
+        let grows = b"data: [1e5]\n\n";
+        let mut r = SseRewriter::with_limit(17);
+        assert!(r.push(grows, &mut |_| {}).is_err());
+        let mut r = SseRewriter::with_limit(18);
+        assert_eq!(r.push(grows, &mut |_| {}).unwrap(), b"data: [100000.0]\n\n");
+        // A whole event over the limit, in one chunk.
+        assert!(SseFramer::with_limit(8).push(b"data: 1234\n\n").is_err());
+        assert!(SseRewriter::with_limit(8)
+            .push(b"data: 1234\n\n", &mut |_| {})
+            .is_err());
     }
 
     #[test]
@@ -567,11 +633,15 @@ mod tests {
             assert_eq!(seen, 1, "rewriter, cut at {cut}");
             assert_eq!(out, b"data: {\"a\":1}\n\n", "rewriter, cut at {cut}");
         }
-        // Only the stream's first bytes: a later mark is an ordinary (unknown) field name.
+        // Only the stream's first mark: a later one starts an unknown field name, and that
+        // line is not relayed, so a client that drops a mark there reads no `data` either.
         let mut f = SseFramer::new();
         assert_eq!(f.push(b"data: 1\n\n").unwrap(), b"data: 1\n\n");
-        let later = b"\xef\xbb\xbfdata: 2\n\n";
-        assert_eq!(f.push(later).unwrap(), later);
+        assert_eq!(f.push(b"\xef\xbb\xbfdata: 2\n\n").unwrap(), b"");
+        assert_eq!(
+            f.push(b"id: 3\n\xef\xbb\xbfdata: 2\n\n").unwrap(),
+            b"id: 3\n\n"
+        );
         // Not UTF-8, in a comment or in the data: the stream ends with an error.
         for event in [&b": \xff\ndata: {}\n\n"[..], &b"data: \"\xc3\"\n\n"[..]] {
             let mut f = SseFramer::new();
@@ -608,22 +678,148 @@ mod tests {
     }
 
     #[test]
-    fn framer_emits_whole_events_unchanged() {
+    fn framer_emits_whole_events_with_lf_line_ends() {
         let whole = "event: message\r\ndata: {\"a\":1}\r\n\r\n: ping\n\ndata: x\rdata: y\r\r\n";
+        // The same events, every line end (`\r\n`, `\r`, `\n`) written `\n`, the comment's
+        // text dropped.
+        let lf = "event: message\ndata: {\"a\":1}\n\n:\n\ndata: x\ndata: y\n\n";
         for cut in 0..whole.len() {
             let (a, b) = whole.as_bytes().split_at(cut);
             let mut f = SseFramer::new();
             let mut out = f.push(a).unwrap();
             out.extend(f.push(b).unwrap());
             out.extend(f.push(b"\n").unwrap());
-            assert_eq!(out, format!("{whole}\n").as_bytes(), "cut at {cut}");
+            assert_eq!(out, lf.as_bytes(), "cut at {cut}");
         }
+        // A bare `\r\r` ends an event for the proxy: a client that knows only `\n` sees the
+        // same events, and the second one's line, which is no field, does not go out at all.
+        let mut f = SseFramer::new();
+        assert_eq!(
+            f.push(b"data: {\"id\":null,\r\r\"error\":{\"code\":-32001}}\n\n")
+                .unwrap(),
+            b"data: {\"id\":null,\n\n"
+        );
+        // The rewriter too, for an event it passes on without data.
+        let mut r = SseRewriter::new();
+        assert_eq!(
+            r.push(b": c\r\rid: 1\r\n\r\n", &mut |_| {}).unwrap(),
+            b":\n\nid: 1\n\n"
+        );
         let mut f = SseFramer::new();
         assert_eq!(f.push(b"data: 1\n\ndata: 2\n").unwrap(), b"data: 1\n\n");
         assert_eq!(f.push(b"\n").unwrap(), b"data: 2\n\n");
         assert!(SseFramer::new()
             .push(&vec![b'a'; MAX_EVENT_BYTES + 1])
             .is_err());
+    }
+
+    /// Nothing the proxy did not read as a field it knows goes out, from the framer or the
+    /// rewriter, with data or without: a line that a second byte order mark (or a third)
+    /// starts, at the stream's start or in a later event, a NUL in a name, an unknown name.
+    #[test]
+    fn only_the_fields_the_proxy_read_go_out() {
+        let end = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"m\",\
+                   \"data\":{\"reason\":\"lease_revoked\"}}}";
+        let bom = "\u{feff}";
+        for (input, want) in [
+            (format!("{bom}{bom}data: {end}\n\n"), String::new()),
+            (format!("{bom}{bom}{bom}data: {end}\n\n"), String::new()),
+            (
+                format!("data: 1\n\n{bom}data: {end}\nid: 2\n\n"),
+                "data: 1\n\nid: 2\n\n".to_owned(),
+            ),
+            (format!("data\0: {end}\n\n"), String::new()),
+            (
+                format!("x-data: {end}\nevent: m\n\n"),
+                "event: m\n\n".to_owned(),
+            ),
+        ] {
+            let mut f = SseFramer::new();
+            let framed = String::from_utf8(f.push(input.as_bytes()).unwrap()).unwrap();
+            assert_eq!(framed, want, "framer: {input:?}");
+            let mut seen = 0;
+            let mut r = SseRewriter::new();
+            let out = r.push(input.as_bytes(), &mut |_| seen += 1).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), want, "rewriter: {input:?}");
+            assert_eq!(seen, usize::from(want.contains("data: 1")), "{input:?}");
+        }
+        // With data the proxy reads, the other lines are written from their fields too.
+        let mut r = SseRewriter::new();
+        let out = r
+            .push(
+                format!("data: {{\"a\":1}}\n{bom}data: {end}\nretry: 9\n\n").as_bytes(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(out, b"data: {\"a\":1}\nretry: 9\n\n");
+    }
+
+    /// The framer and the rewriter give the same output however the stream is cut: in two at
+    /// every point, and one byte at a time (the scan for an event's end goes on where it
+    /// stopped).
+    #[test]
+    fn the_output_is_the_same_at_every_cut() {
+        let whole = b"id: 1\r\ndata: {\"mark\":\r\ndata: 1}\r\n\r\n: c\rdata: 2\r\r\
+                      \xef\xbb\xbfdata: 3\n\ndata: \"\xc3\xa9\"\n\n";
+        let framed = SseFramer::new().push(whole).unwrap();
+        let rewritten = run(&[whole]);
+        let pieces = |parts: &[&[u8]]| {
+            let mut f = SseFramer::new();
+            let mut r = SseRewriter::new();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for p in parts {
+                a.extend(f.push(p).unwrap());
+                b.extend(r.push(p, &mut |_| {}).unwrap());
+            }
+            (a, b)
+        };
+        for cut in 0..whole.len() {
+            let (x, y) = whole.split_at(cut);
+            assert_eq!(pieces(&[x, y]).0, framed, "framer, cut at {cut}");
+            assert_eq!(run(&[x, y]), rewritten, "rewriter, cut at {cut}");
+        }
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(pieces(&bytes).0, framed);
+        assert_eq!(run(&bytes), rewritten);
+        // What the proxy writes, it reads back unchanged.
+        assert_eq!(SseFramer::new().push(&framed).unwrap(), framed);
+        assert_eq!(run(&[rewritten.as_bytes()]), rewritten);
+        assert_eq!(
+            String::from_utf8(framed).unwrap(),
+            "id: 1\ndata: {\"mark\":\ndata: 1}\n\n:\ndata: 2\n\ndata: \"\u{e9}\"\n\n"
+        );
+    }
+
+    /// The scans read each byte a bounded number of times, however the stream is cut: a long
+    /// line byte by byte, and many events in one piece.
+    #[test]
+    fn the_scan_reads_in_linear_time() {
+        let mut long = b"data: \"".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 20_000));
+        long.extend_from_slice(b"\"\r\n\r\n");
+        let mut f = SseFramer::new();
+        let mut out = Vec::new();
+        for b in long.chunks(1) {
+            out.extend(f.push(b).unwrap());
+        }
+        assert_eq!(out.len(), long.len() - 2);
+        assert!(
+            f.cut.read <= 2 * long.len(),
+            "{} for {}",
+            f.cut.read,
+            long.len()
+        );
+        let many = b"data: 1\n\n".repeat(5_000);
+        let mut r = SseRewriter::new();
+        for piece in many.chunks(7) {
+            r.push(piece, &mut |_| {}).unwrap();
+        }
+        assert!(
+            r.cut.read <= 2 * many.len(),
+            "{} for {}",
+            r.cut.read,
+            many.len()
+        );
     }
 
     #[tokio::test]

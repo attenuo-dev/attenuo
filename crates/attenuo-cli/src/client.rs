@@ -1,6 +1,7 @@
 //! A thin HTTP client for the attenuo server.
 
 use anyhow::{anyhow, bail, Context, Result};
+use attenuo_core::media::{media_of, Media};
 use attenuo_token::dpop::{DPOP_NONCE_HEADER, USE_DPOP_NONCE};
 use attenuo_token::DpopKey;
 use reqwest::header::HeaderMap;
@@ -443,12 +444,11 @@ impl Client {
                 )
             })
             .await?;
-        let is_sse = headers
+        let media = headers
             .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("event-stream"));
+            .map_or(Media::Other, |v| media_of(v.as_bytes()));
         // A refusal before the proxy (`{"error": code}`, not JSON-RPC) is an API error.
-        match parse_rpc_body(&text, is_sse)
+        match rpc_answer(&text, media)
             .filter(|v| answers(v, MCP_REQUEST_ID))
             .filter(|v| status.is_success() || v.get("jsonrpc").is_some())
         {
@@ -695,6 +695,17 @@ fn is_response(v: &Value) -> bool {
     })
 }
 
+/// The JSON-RPC response in an answer of this media type: a body is read only when its media
+/// type is exactly `application/json` or `text/event-stream`, the two the proxy screens; any
+/// other body holds no answer, whatever it looks like.
+pub(crate) fn rpc_answer(text: &str, media: Media) -> Option<Value> {
+    match media {
+        Media::Json => parse_rpc_body(text, false),
+        Media::EventStream => parse_rpc_body(text, true),
+        Media::Other => None,
+    }
+}
+
 /// The JSON-RPC response in a plain JSON or `text/event-stream` body: a plain body only when
 /// it is a response ([`is_response`]), and in a stream the first response to request
 /// [`MCP_REQUEST_ID`] (see [`answers`]). [`Client::mcp`] then checks a plain body's id too;
@@ -703,9 +714,21 @@ pub(crate) fn parse_rpc_body(text: &str, sse: bool) -> Option<Value> {
     if !sse {
         return serde_json::from_str(text).ok().filter(is_response);
     }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data:"))
-        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+    // Events as the proxy frames them ([`attenuo_core::sse`]), each one's `data:` lines
+    // joined; a last event that no empty line ended is read too. One byte order mark may open
+    // the stream, and only one is dropped, as the proxy drops it (`reqwest` keeps it).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut start = 0;
+    let mut events = Vec::new();
+    while let Ok(end) = crate::sse::event_end(text.as_bytes(), start) {
+        events.push(&text[start..end]);
+        start = end;
+    }
+    events.push(&text[start..]);
+    events
+        .into_iter()
+        .filter_map(|e| crate::sse::parse_event(e).data)
+        .filter_map(|d| serde_json::from_str::<Value>(&d).ok())
         .find(|v| answers(v, MCP_REQUEST_ID))
 }
 
@@ -734,6 +757,47 @@ mod tests {
         assert_eq!(parse_rpc_body(sse, true).unwrap()["result"]["a"], 1);
         assert!(parse_rpc_body("event: ping\n\n", true).is_none());
         assert!(parse_rpc_body("<html>", false).is_none());
+        // Lines and events end in `\r`, `\n` or `\r\n`, as the proxy reads them: a bare
+        // `\r\r` ends an event, so the two halves are not read as one message.
+        let split = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\r\rdata: \"result\":{}}\n\n";
+        assert!(parse_rpc_body(split, true).is_none());
+        let cr = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\rdata: \"result\":{\"a\":2}}\r\r";
+        assert_eq!(parse_rpc_body(cr, true).unwrap()["result"]["a"], 2);
+    }
+
+    /// A body is read as an answer only under `application/json` or `text/event-stream`, the
+    /// two media types the proxy screens; under any other it holds no answer.
+    #[test]
+    fn only_json_and_sse_bodies_hold_an_answer() {
+        let json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}";
+        let sse = format!("data: {json}\n\n");
+        for t in [
+            "text/plain",
+            "application/octet-stream",
+            "application/jsonx",
+            "",
+        ] {
+            assert!(rpc_answer(json, media_of(t.as_bytes())).is_none(), "{t}");
+        }
+        assert!(rpc_answer(json, Media::Other).is_none());
+        assert!(rpc_answer(json, media_of(b"Application/JSON; charset=utf-8")).is_some());
+        assert!(rpc_answer(&sse, media_of(b"text/event-stream")).is_some());
+        assert!(rpc_answer(&sse, media_of(b"application/json")).is_none());
+        // A JSON body that opens with a byte order mark is refused, as the proxy refuses it.
+        assert!(rpc_answer(&format!("\u{feff}{json}"), Media::Json).is_none());
+    }
+
+    /// One leading byte order mark is dropped from an SSE answer's text, as the proxy drops
+    /// it, and no more: the answer behind a second mark is not read.
+    #[tokio::test]
+    async fn only_one_byte_order_mark_is_dropped_as_the_proxy_drops_it() {
+        let answer = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}\n\n";
+        for (boms, read) in [(0, true), (1, true), (2, false), (3, false)] {
+            let body = format!("{}{answer}", "\u{feff}".repeat(boms));
+            let resp = reqwest::Response::from(axum::http::Response::new(body));
+            let text = resp.text().await.unwrap();
+            assert_eq!(parse_rpc_body(&text, true).is_some(), read, "{boms}");
+        }
     }
 
     /// Only the answer under the request's own id counts, as the proxy matches it: a response

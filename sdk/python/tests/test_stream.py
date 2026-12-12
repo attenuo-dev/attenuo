@@ -26,9 +26,10 @@ from attenuo import (
     Unauthorized,
 )
 from attenuo._sse import SseParser
+from attenuo._wire import parse_rpc_answer, parse_rpc_body
 
 from .helpers import Signer
-from .test_client import Recorder, make  # noqa: F401  (pytest fixture)
+from .test_client import Recorder, call, make  # noqa: F401  (pytest fixture)
 from .test_dpop import NonceServer, bound, verify
 
 BASE = "http://ob.test"
@@ -114,6 +115,31 @@ def test_parser_line_ends_comments_fields_and_split_reads(chunk: int | None) -> 
         ("two\nthree", "1"),  # the last event id carries over
         (" four\n", "7"),
     ]
+
+
+_BOM = b"\xef\xbb\xbf"
+_END = {
+    "jsonrpc": "2.0",
+    "id": None,
+    "error": {"code": -32001, "message": "m", "data": {"reason": "lease_revoked"}},
+}
+
+
+@pytest.mark.parametrize(("boms", "read"), [(0, True), (1, True), (2, False), (3, False)])
+def test_only_one_leading_byte_order_mark_is_dropped(boms: int, read: bool) -> None:
+    # As the proxy reads a stream: a second mark starts the first field's name, which is then
+    # no field, so the stream-end shape behind it is not read.
+    body = _BOM * boms + f"data: {json.dumps(_END)}\n\n".encode()
+    for chunk in (None, 1, 2, 4):
+        assert (parse_all(body, chunk) != []) == read, chunk
+    text = httpx.Response(200, headers=SSE, content=body).text
+    assert (parse_rpc_body(text, True) is not None) == read
+
+
+def test_a_byte_order_mark_that_opens_a_later_event_is_not_dropped() -> None:
+    body = _BOM + b"data: 1\n\n" + _BOM + f"data: {json.dumps(_END)}\n\n".encode()
+    assert parse_all(body) == [("1", None)]
+    assert parse_rpc_body(httpx.Response(200, headers=SSE, content=body).text, True) is None
 
 
 def test_parser_last_line_ended_by_a_lone_cr_counts() -> None:
@@ -308,6 +334,65 @@ async def test_stream_upstream_lookalike_rewritten_by_the_proxy_is_not_a_cut(
     assert err.code == -32005 and err.data["upstream_error"] == CUT_ERROR
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/x; a=text/event-stream", "text/event-streams", "application/octet-stream"],
+)
+async def test_a_body_not_sse_by_its_media_type_is_not_read_as_sse(
+    make: Any,  # noqa: F811
+    content_type: str,
+) -> None:
+    # The proxy screens a body as SSE only when its media type is exactly
+    # `text/event-stream`; a body under any other type, however it names SSE, is not read as
+    # SSE here either, so a stream-end event in it is no cut.
+    def odd(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=event(CUT),
+            headers={"content-type": content_type, "X-Attenuo-Decision-Id": CUT_ID},
+        )
+
+    client, _ = make(odd)
+    _, err = await collect_until_error(client.call_tool_stream("TOK", "github", "read_file"))
+    assert isinstance(err, AttenuoError)
+    assert not isinstance(err, (Denied, Unauthorized))
+    client, _ = make(odd)
+    with pytest.raises(AttenuoError) as e:
+        await call(client, "call_tool", "TOK", "github", "read_file")
+    assert not isinstance(e.value, (Denied, Unauthorized))
+    assert "no JSON-RPC response" in str(e.value)
+
+
+def test_sse_is_read_by_its_exact_media_type() -> None:
+    from attenuo._wire import is_event_stream
+
+    for t in ["text/event-stream", " TEXT/Event-Stream ; charset=utf-8"]:
+        assert is_event_stream(t), t
+    others: list[str | None] = [
+        "application/x; a=text/event-stream",
+        "text/event-streams",
+        "application/json",
+        "",
+        None,
+        "text/event-\u017ftream",
+    ]
+    for other in others:
+        assert not is_event_stream(other), other
+
+
+def test_an_sse_body_is_framed_as_the_proxy_frames_it() -> None:
+    from attenuo._wire import parse_rpc_body
+
+    # A bare CR ends a line, and CR CR an event, as the proxy reads them: the two halves of
+    # this message are two events the proxy screened apart, and neither is a message.
+    split = 'data: {"jsonrpc":"2.0","id":null,\r\r"error":{"code":-32001,"message":"m"}}\n\n'
+    assert parse_rpc_body(split, True) is None
+    # CR, LF and CRLF line ends in one body; a `data` line with no colon is an empty line of
+    # data.
+    mixed = 'data: {"jsonrpc":"2.0",\rdata\r\ndata: "id":1,"result":{"a":2}}\r\r'
+    assert parse_rpc_body(mixed, True) == {"jsonrpc": "2.0", "id": 1, "result": {"a": 2}}
+
+
 async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> None:  # noqa: F811
     client, _ = make(
         lambda r: httpx.Response(200, json=result("plain"), headers={"X-Attenuo-Decision-Id": "d"})
@@ -317,6 +402,36 @@ async def test_stream_plain_json_answer_is_the_one_final_event(make: Any) -> Non
     assert events[0].is_final and events[0].last_event_id is None
     assert events[0].message == result("plain")
     assert events[0].result is not None and events[0].result.text == "plain"
+
+
+_OTHER_TYPES = ["text/plain", "application/octet-stream", "application/jsonx", "text/json", None]
+
+
+@pytest.mark.parametrize("status", [200, 202])
+@pytest.mark.parametrize("content_type", _OTHER_TYPES)
+async def test_a_body_not_of_json_or_sse_type_is_no_answer(
+    make: Any,  # noqa: F811
+    status: int,
+    content_type: str | None,
+) -> None:
+    # The proxy screens only JSON and SSE bodies: a planted answer under another type is none.
+    headers = {} if content_type is None else {"content-type": content_type}
+    body = json.dumps(result("planted")).encode()
+    client, _ = make(lambda r: httpx.Response(status, content=body, headers=headers))
+    with pytest.raises(AttenuoError, match="no JSON-RPC response"):
+        await call(client, "call_tool", "TOK", "github", "read_file")
+    with pytest.raises(AttenuoError, match="no JSON-RPC response"):
+        await collect(client.call_tool_stream("TOK", "github", "read_file"))
+    assert parse_rpc_answer(body.decode(), content_type, 1) is None
+    assert parse_rpc_answer(body.decode(), "Application/JSON; charset=utf-8", 1) == result(
+        "planted"
+    )
+
+
+def test_a_json_body_that_opens_with_a_byte_order_mark_is_refused() -> None:
+    body = json.dumps(result("x"))
+    assert parse_rpc_body("\ufeff" + body, False, 1) is None
+    assert parse_rpc_body(body, False, 1) == result("x")
 
 
 async def test_stream_denial_raises_before_anything_is_yielded(make: Any) -> None:  # noqa: F811

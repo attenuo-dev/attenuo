@@ -248,7 +248,7 @@ export async function* callStream(
   onChunk: () => void = () => {},
 ): AsyncGenerator<StreamEvent> {
   const headerId = res.headers.get(w.DECISION_ID_HEADER) ?? undefined;
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
+  const sse = w.isEventStream(res.headers.get("content-type"));
   const reader = res.body?.getReader();
   let finished = false;
   try {
@@ -267,8 +267,9 @@ export async function* callStream(
         }
       }
       finished = true;
-      const text = new TextDecoder().decode(concat(parts, total));
-      const msg = w.parseRpcBody(text, sse, requestId);
+      // Every byte order mark kept: `parseRpcBody` drops the one that may open the body.
+      const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(concat(parts, total));
+      const msg = w.parseRpcAnswer(text, res.headers.get("content-type"), requestId);
       const { result, decisionId } = w.rpcMessageResult(res, msg, text);
       yield streamEvent(msg ?? {}, undefined, decisionId, w.toolResult(result, decisionId));
       return;

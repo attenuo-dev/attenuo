@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use attenuo_core::media::{media_of, Media};
 use attenuo_core::{chain_id_of, CapabilitySet, Clock, DelegationChain, ToolCall};
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, OriginalUri, Path, State};
@@ -68,7 +69,7 @@ pub const REASON_SESSION_REGISTRY_FULL: &str = "session_registry_full";
 
 /// Reason code (JSON-RPC `data.reason`, HTTP 429) when a response would bind a new session but
 /// the caller's principal (root lease) already holds `max_sessions_per_principal` live
-/// bindings (SR-49).
+/// bindings at that upstream (SR-49).
 pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
 
 /// How long the proxy waits for the upstream to acknowledge the `DELETE` of a session it
@@ -259,6 +260,16 @@ async fn buffer_scanned(
             l.strike_own();
         }
         return secret_echo_response(server, state.authorizer.as_ref());
+    }
+    if is_event_stream(&headers) {
+        // Read whole, then relayed as every SSE body is ([`sse_events`]).
+        let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
+        let events = sse_events(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
+            state.max_upstream_body,
+            None::<fn(&mut Value)>,
+        );
+        return build_response(status, &headers, Body::from_stream(prelude.chain(events)));
     }
     let body = match prelude {
         Some(p) => {
@@ -1101,7 +1112,8 @@ async fn send_upstream(
 /// [`SessionOwner`], to bind a session id the upstream assigns in its response. A session id
 /// bound to someone else is refused with `403` (`session_mismatch`, recorded through
 /// [`Authorizer::record_rejection`]); one the proxy does not know gets `404`, the MCP signal
-/// to start a new session.
+/// to start a new session. Bindings are per upstream: a session id bound at another upstream
+/// only is unknown here.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
 async fn session_gate(
@@ -1118,21 +1130,14 @@ async fn session_gate(
         return Ok(owner);
     };
     let check = match &owner {
-        Some(o) => state.sessions.check(sid, o, state.clock.now()),
+        Some(o) => state.sessions.check(server, sid, o, state.clock.now()),
         None => SessionCheck::Mismatch,
     };
     match check {
         SessionCheck::Owned => Ok(owner),
         SessionCheck::Unknown => {
             tracing::warn!(session = %session_tag(sid), "request rejected: unknown session");
-            let body = attenuo_error(
-                Value::Null,
-                CODE_INVALID_REQUEST,
-                REASON_SESSION_UNKNOWN,
-                "attenuo: session not found; start a new session",
-                None,
-            );
-            Err(json_response(StatusCode::NOT_FOUND, &body))
+            Err(session_unknown())
         }
         SessionCheck::Mismatch => {
             let tag = session_tag(sid);
@@ -1216,7 +1221,19 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
             .all(|h| h.capabilities.names_server(server))
 }
 
-/// Bind the session id a successful upstream response assigns to the caller. A session id
+/// Bind the session id a successful upstream response assigns to the caller, at upstream
+/// `server`. In MCP a server
+/// assigns the session id on its answer to `initialize`, so only that answer binds one:
+/// `opens_session` is set for a `POST` of one `initialize` request that carried no session id.
+/// A JSON answer is read whole first ([`initialize_failed`]): one that holds no `result` (a
+/// JSON-RPC error) opened no session the client can use, so its id is removed and bound to no
+/// one, and an upstream that fails every `initialize` cannot use up the principal's share.
+/// On any other answer, a session id other than the one the request carried (`requested`) is
+/// removed from the response and bound to no one, as an invalid one is
+/// ([`sanitize_session_header`]): otherwise an upstream that names a fresh id on every answer
+/// would use up the caller's principal's share (SR-49) with no new session asked for, and the
+/// agent would see a session id the proxy does not know. The request's own id sent back
+/// passes; the session gate already checked it. A session id
 /// already bound to another principal is removed from the response. When the registry has no
 /// free slot, the whole response is replaced by `503` `session_registry_full` (SR-36); when the
 /// caller's principal already holds its share, by `429` `too_many_sessions` (SR-49). The
@@ -1224,21 +1241,43 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// binding is given up for it. In both refusals the session the upstream just created is
 /// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
 /// refused attempts leave nothing open.
+#[allow(clippy::too_many_arguments)]
 async fn adopt_session(
     state: &AppState,
     upstream: &Upstream,
+    server: &str,
     owner: Option<&SessionOwner>,
+    requested: Option<&str>,
+    opens_session: bool,
+    deadline: Option<tokio::time::Instant>,
     protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
-    if !response.status().is_success() {
-        return;
-    }
     let Some(sid) = header_str(response.headers(), HEADER_MCP_SESSION_ID).map(str::to_owned) else {
         return;
     };
+    if requested == Some(sid.as_str()) {
+        return;
+    }
+    if !opens_session || requested.is_some() || !response.status().is_success() {
+        tracing::warn!(
+            session = %session_tag(&sid),
+            "upstream named a new session id on an answer that opens no session; header removed"
+        );
+        response.headers_mut().remove(HEADER_MCP_SESSION_ID);
+        return;
+    }
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + state.response_timeout);
+    if initialize_failed(state, deadline, response).await {
+        tracing::warn!(
+            session = %session_tag(&sid),
+            "upstream named a session id on a failed answer to initialize; header removed"
+        );
+        response.headers_mut().remove(HEADER_MCP_SESSION_ID);
+        return;
+    }
     let outcome = match owner {
-        Some(o) => state.sessions.bind_at(&sid, o, state.clock.now()),
+        Some(o) => state.sessions.bind_at(server, &sid, o, state.clock.now()),
         None => (BindOutcome::Taken, None),
     };
     let (outcome, full_at) = outcome;
@@ -1281,7 +1320,7 @@ async fn adopt_session(
                 Value::Null,
                 CODE_TOO_MANY,
                 REASON_TOO_MANY_SESSIONS,
-                "attenuo: too many open sessions for this principal; close one or try again later",
+                "attenuo: too many open sessions for this principal at this upstream; close one or try again later",
                 Some(serde_json::json!({ "reason": REASON_TOO_MANY_SESSIONS })),
             );
             let mut resp = json_response(StatusCode::TOO_MANY_REQUESTS, &body);
@@ -1290,6 +1329,118 @@ async fn adopt_session(
             *response = resp;
             delete_upstream_session(upstream, &sid, protocol_version).await;
         }
+    }
+}
+
+/// Does the successful answer to `initialize` in `response` hold no usable session? Only an
+/// `application/json` body is looked at: it is read whole (bounded by
+/// `max_upstream_body_bytes`, and by the request's response `deadline`, shared with the wait
+/// for the headers) and put back, and it failed when it is not one JSON-RPC response with a
+/// `result` and no `error`. A body that cannot be read replaces the response, as a buffered
+/// body that cannot be read does elsewhere: `502` `upstream_body_too_large` over the bound,
+/// `504` `upstream_timeout` past the deadline, `502` `upstream_unreachable` when the
+/// connection fails; it counts as failed. An SSE answer is relayed as it streams and not looked
+/// at here: it does not fail. Any other answer (no body, no `Content-Type`, another media type)
+/// fails: it holds no answer to `initialize`.
+async fn initialize_failed(
+    state: &AppState,
+    deadline: tokio::time::Instant,
+    response: &mut Response,
+) -> bool {
+    match media_of_headers(response.headers()) {
+        Media::Json => {}
+        // Relayed as it streams, and not looked at: binds.
+        Media::EventStream => return false,
+        // No body that can answer `initialize` (none, no `Content-Type`, another type, which
+        // the client gets as `application/octet-stream`): no session the client can use.
+        Media::Other => return true,
+    }
+    let limit = state.max_upstream_body;
+    let mut stream = std::mem::take(response.body_mut()).into_data_stream();
+    let mut out = Vec::new();
+    /// Why the body could not be read.
+    enum Unread {
+        TooLarge,
+        Timeout,
+        Failed,
+    }
+    let read = loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Err(_) => break Err(Unread::Timeout),
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(_))) => break Err(Unread::Failed),
+            Ok(Some(Ok(chunk))) if out.len() + chunk.len() > limit => break Err(Unread::TooLarge),
+            Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+        }
+    };
+    let (status, reason, message) = match read {
+        Ok(()) => {
+            let ok = serde_json::from_slice::<Value>(&out)
+                .ok()
+                .is_some_and(|v| v.get("result").is_some() && v.get("error").is_none());
+            *response.body_mut() = Body::from(out);
+            return !ok;
+        }
+        Err(Unread::TooLarge) => {
+            *response = upstream_body_too_large(limit);
+            return true;
+        }
+        Err(Unread::Timeout) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            REASON_UPSTREAM_TIMEOUT,
+            "attenuo: upstream timed out",
+        ),
+        Err(Unread::Failed) => (
+            StatusCode::BAD_GATEWAY,
+            REASON_UPSTREAM_UNREACHABLE,
+            "attenuo: upstream unreachable",
+        ),
+    };
+    tracing::error!(reason, "upstream answer to initialize could not be read");
+    let body = attenuo_error(
+        Value::Null,
+        CODE_UPSTREAM,
+        reason,
+        message,
+        Some(serde_json::json!({ "reason": reason })),
+    );
+    *response = json_response(status, &body);
+    true
+}
+
+/// The upstream answered `404` to a `POST` or `DELETE` that carried session id `sid` (which
+/// the session gate found bound to the caller, `owner`): in MCP that says the session is gone,
+/// so its binding at `server` ends here too and stops counting against the principal's share
+/// (SR-49). Otherwise an upstream that answers `404` to every session (hostile, or broken)
+/// would make a client that opens a new session on `404` use up the principal's bindings
+/// there until they expired. Past the session gate the proxy answers `404` itself only in
+/// place of an upstream `404` whose body it would not relay, so `404` here is the upstream's.
+///
+/// The binding is removed only if it is still `owner`'s when the answer comes
+/// ([`SessionRegistry::remove_if_owned`]): it may have expired and been bound to someone else
+/// while the request was out. A `404` to a `GET` ends nothing: an upstream that serves no
+/// listen stream may answer `GET` that way, and the session goes on.
+fn forget_lost_session(
+    state: &AppState,
+    server: &str,
+    method: &Method,
+    owner: Option<&SessionOwner>,
+    sid: Option<&str>,
+    response: &Response,
+) {
+    if response.status() != StatusCode::NOT_FOUND
+        || !(method == Method::POST || method == Method::DELETE)
+    {
+        return;
+    }
+    let (Some(sid), Some(owner)) = (sid, owner) else {
+        return;
+    };
+    if state.sessions.remove_if_owned(server, sid, owner) {
+        tracing::info!(
+            session = %session_tag(sid),
+            "upstream answered 404 for the session; binding ended"
+        );
     }
 }
 
@@ -1304,6 +1455,19 @@ fn new_session_digest(requested: Option<&str>, response: &Response) -> Option<St
     }
     let sid = header_str(response.headers(), HEADER_MCP_SESSION_ID)?;
     (requested != Some(sid)).then(|| session_digest(sid))
+}
+
+/// The proxy's own `404` for a session it does not know (`session_unknown`), which MCP clients
+/// answer by opening a new session.
+fn session_unknown() -> Response {
+    let body = attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        REASON_SESSION_UNKNOWN,
+        "attenuo: session not found; start a new session",
+        None,
+    );
+    json_response(StatusCode::NOT_FOUND, &body)
 }
 
 /// End, at the upstream, a session the proxy refused to bind (SR-49): the MCP `DELETE` with
@@ -1458,10 +1622,12 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Is `value` a session id the MCP specification allows: non-empty, visible ASCII only
-/// (`0x21..=0x7E`)?
+/// Is `value` a session id the proxy takes: non-empty, visible ASCII only (`0x21..=0x7E`), as
+/// the MCP specification allows, and at most
+/// [`attenuo_core::session_id::MAX_SESSION_ID_BYTES`] long, the bound `attenuo connect`
+/// holds to as well ([`attenuo_core::session_id::is_valid_session_id`]).
 fn is_valid_session_id(value: &[u8]) -> bool {
-    !value.is_empty() && value.iter().all(|b| (0x21..=0x7E).contains(b))
+    attenuo_core::session_id::is_valid_session_id(value)
 }
 
 /// The request's `Mcp-Session-Id`, checked (SR-27). More than one such header, or a value
@@ -1502,8 +1668,8 @@ fn with_session_header(mut headers: HeaderMap, session_id: Option<&str>) -> Head
 }
 
 /// Drop every `Mcp-Session-Id` of an upstream response unless there is exactly one and it is
-/// visible ASCII, so a client never sees two session ids, or one the proxy could not bind
-/// (SR-27).
+/// one the proxy takes ([`is_valid_session_id`]: visible ASCII, at most 256 bytes), so a
+/// client never sees two session ids, or one the proxy could not bind (SR-27).
 fn sanitize_session_header(headers: &mut HeaderMap) {
     let mut values = headers.get_all(HEADER_MCP_SESSION_ID).iter();
     let Some(first) = values.next() else {
@@ -1713,7 +1879,17 @@ async fn passthrough_request(
         let req = upstream.request(method, req_headers);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
-        let mut response = match send_upstream(up, req, deadline).await {
+        let sent = send_upstream(up, req, deadline).await;
+        // The client is done with the session: once the `DELETE` went to the upstream and its
+        // answer came, or the send failed, the binding is released whatever the upstream
+        // answered (`405`, which MCP allows, a `5xx`, a refusal), so a session the upstream
+        // will not end does not hold one of the principal's places until its TTL. Only the
+        // owner's `DELETE` releases it. The binding is the proxy's own record: an upstream that
+        // keeps the session (a `405`, say) still has it open.
+        if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
+            state.sessions.remove_if_owned(&server, sid, o);
+        }
+        let mut response = match sent {
             Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
             }
@@ -1721,7 +1897,8 @@ async fn passthrough_request(
                 return two_content_types_response(&server);
             }
             // Refused for attenuo's own credentials, not the agent's token: `502`, the body
-            // unread, and the session left as it is (a `DELETE` did not end it).
+            // unread, and the upstream's session left as it is (a `DELETE` did not end it,
+            // though the proxy's binding of it is released).
             Ok(resp) if refuses_proxy_auth(resp.status()) => {
                 return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
@@ -1781,20 +1958,32 @@ async fn passthrough_request(
             ),
             Err(f) => return upstream_error(f),
         };
-        match (is_delete, session_id.as_deref()) {
-            (true, Some(sid)) if response.status().is_success() => state.sessions.remove(sid),
-            (true, _) => {}
-            (false, _) => {
-                adopt_session(
-                    &state,
-                    &upstream,
-                    owner.as_ref(),
-                    version.as_ref(),
-                    &mut response,
-                )
-                .await;
-            }
-        }
+        let method = if is_delete {
+            Method::DELETE
+        } else {
+            Method::GET
+        };
+        forget_lost_session(
+            &state,
+            &server,
+            &method,
+            owner.as_ref(),
+            session_id.as_deref(),
+            &response,
+        );
+        // A `GET` or `DELETE` never opens a session: a new id on its answer is removed.
+        adopt_session(
+            &state,
+            &upstream,
+            &server,
+            owner.as_ref(),
+            session_id.as_deref(),
+            false,
+            None,
+            version.as_ref(),
+            &mut response,
+        )
+        .await;
         response
     }
     .instrument(span)
@@ -2015,10 +2204,16 @@ struct AllowedCall {
 struct PostTiming {
     /// At least one message got a per-call decision.
     decided: bool,
+    /// The body is one `initialize` request: its answer may assign a session
+    /// ([`adopt_session`]).
+    initialize: bool,
     /// The upstream round trip, up to its response headers.
     upstream: Option<Duration>,
     /// When the upstream's response headers arrived.
     upstream_done: Option<Instant>,
+    /// The request's response deadline: its headers, and a body the proxy buffers, must be in
+    /// by then (`upstream_response_timeout_seconds`, counted from the send).
+    deadline: Option<tokio::time::Instant>,
 }
 
 async fn handle_post(
@@ -2137,10 +2332,22 @@ async fn post_request(
             &mut timing,
         )
         .await;
+        forget_lost_session(
+            state,
+            server,
+            &Method::POST,
+            owner.as_ref(),
+            session_id.as_deref(),
+            &response,
+        );
         adopt_session(
             state,
             upstream,
+            server,
             owner.as_ref(),
+            session_id.as_deref(),
+            timing.initialize,
+            timing.deadline,
             version.as_ref(),
             &mut response,
         )
@@ -2202,6 +2409,10 @@ async fn handle_post_inner(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
+    timing.initialize = !is_batch
+        && messages
+            .first()
+            .is_some_and(|m| is_request(m) && method_of(m) == Some("initialize"));
     if is_batch && messages.is_empty() {
         let body = attenuo_error(
             Value::Null,
@@ -2310,6 +2521,7 @@ async fn handle_post_inner(
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
     // cut by it.
     let deadline = tokio::time::Instant::now() + state.response_timeout;
+    timing.deadline = Some(deadline);
     let req = upstream
         .request(Method::POST, req_headers)
         .body(upstream_body);
@@ -2369,9 +2581,10 @@ async fn handle_post_inner(
         }
         let lists = Arc::new(lists);
         let has_lists = lists.may_answer();
-        // Clients route a response by its id, whatever body it comes in: an answer to an earlier
-        // call of this session and run in this body is labelled too (SR-85), so a `POST` with no
-        // allowed call of its own is still read while such calls are awaited. Clients do not read
+        // Clients route a response by its id, whatever body it comes in: an answer in this body
+        // to an earlier call of this session and run, awaited now, as the headers arrive, is
+        // labelled too (SR-85), so a `POST` with no allowed call of its own is still read while
+        // such calls are awaited. Clients do not read
         // the body of a `POST` that carried no request, so that one is left alone.
         let labeller = if !screened.results.is_empty() {
             Some(
@@ -2398,8 +2611,9 @@ async fn handle_post_inner(
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.trim_start().to_ascii_lowercase())
             .unwrap_or_default();
-        let is_json = content_type.starts_with("application/json");
-        let is_sse = content_type.starts_with("text/event-stream");
+        let media = media_of_headers(resp.headers());
+        let is_json = media == Media::Json;
+        let is_sse = media == Media::EventStream;
 
         let mut response = if needs_buffer && is_json {
             buffer_and_rewrite(
@@ -2457,43 +2671,61 @@ async fn handle_post_inner(
                 labeller,
                 state.echo_check(upstream, server),
             )
-        } else if let Some(labeller) = labeller
-            .as_ref()
-            .filter(|_| !has_lists && !matches!(resp.status().as_u16(), 202 | 204))
-        {
-            // Neither JSON nor SSE: the proxy cannot find the results in it, so it cannot record
-            // them, and an unrecorded result must not reach the agent (ADR-0009). An empty body
-            // (a redirect, say) carries nothing and keeps its status; anything else fails closed.
+        } else if has_lists || labeller.is_some() {
+            // Neither JSON nor SSE, whatever the status (a `202` or `204` too): the proxy cannot
+            // find the results or the lists in it, so it can neither record nor filter them, and
+            // an unrecorded result or an unfiltered list must not reach the agent (ADR-0009). An
+            // empty body (a redirect, a `202`, say) carries nothing and keeps its status; any
+            // other body fails closed, as a client may still read it as an answer.
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
             match read_upstream_body(resp, state.max_upstream_body, deadline).await {
-                Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
-                Ok(_) | Err(UpstreamBodyError::TooLarge) => {
-                    tracing::error!(
-                        content_type = ?content_type,
-                        status = %status,
-                        "upstream answered a mediated call with a body the proxy cannot label"
-                    );
-                    label_failure(&screened, labeller, is_batch)
+                Ok(b) if b.is_empty() && status.is_success() && !screened.replies.is_empty() => {
+                    own_replies(&screened, is_batch)
                 }
+                Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
+                // The upstream lost the session: its body is dropped, but the `404` stays, so
+                // the binding is ended ([`forget_lost_session`]) and the client opens a new
+                // session. The request's own calls stay awaited until they expire, as after any
+                // other `404`: the upstream's word that they never ran is not taken, so a result
+                // it sends later for one of them is still recorded and labelled.
+                Ok(_) | Err(UpstreamBodyError::TooLarge)
+                    if status == StatusCode::NOT_FOUND && session_id.is_some() =>
+                {
+                    session_unknown()
+                }
+                Ok(_) | Err(UpstreamBodyError::TooLarge) => match labeller.as_ref() {
+                    Some(labeller) if !has_lists => {
+                        tracing::error!(
+                            content_type = ?content_type,
+                            status = %status,
+                            "upstream answered a mediated call with a body the proxy cannot label"
+                        );
+                        label_failure(&screened, labeller, is_batch)
+                    }
+                    _ => {
+                        tracing::error!(
+                            content_type = ?content_type,
+                            status = %status,
+                            "upstream answered a list request with a body the proxy cannot filter"
+                        );
+                        let body = attenuo_error(
+                            Value::Null,
+                            CODE_UPSTREAM,
+                            REASON_UPSTREAM_INVALID_RESPONSE,
+                            "attenuo: upstream answered a list request with an unsupported \
+                             content type",
+                            None,
+                        );
+                        json_response(StatusCode::BAD_GATEWAY, &body)
+                    }
+                },
                 Err(UpstreamBodyError::Failed(f)) => upstream_error(f),
             }
-        } else if has_lists && !matches!(resp.status().as_u16(), 202 | 204) {
-            // Neither JSON nor SSE: the proxy cannot tell what is in it, and a list result must
-            // not reach the client unfiltered. Fail closed.
-            tracing::error!(
-                content_type = ?content_type,
-                status = %resp.status(),
-                "upstream answered a list request with a body the proxy cannot filter"
-            );
-            let body = attenuo_error(
-                Value::Null,
-                CODE_UPSTREAM,
-                REASON_UPSTREAM_INVALID_RESPONSE,
-                "attenuo: upstream answered a list request with an unsupported content type",
-                None,
-            );
-            json_response(StatusCode::BAD_GATEWAY, &body)
+        } else if !screened.replies.is_empty() && !is_sse && resp.status().is_success() {
+            // A body of another type, to a batch the proxy answered in part: a client reads
+            // neither the body nor replies put in front of it, so the replies are the answer.
+            own_replies(&screened, is_batch)
         } else if upstream.credential.is_some() && !is_sse {
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             let prelude = sse_prelude(&screened.replies);
@@ -2902,6 +3134,11 @@ async fn recheck_before_forward(
         out.decision_ids.remove(at);
     }
     out.lease_refusal = refusal;
+    // A single message stopped here with no record that names it is answered as a lease
+    // refused before the forward is: `401` ([`unauthorized_with`]), which only the proxy
+    // sends, so a client can trust that the lease is gone. A call named by a record keeps its
+    // denial, whose id the `X-Attenuo-Decision-Id` header carries.
+    out.lease_check = Some(Err(err));
     out.results.clear();
     out.list_requests.clear();
 }
@@ -3055,6 +3292,10 @@ async fn buffer_and_rewrite(
                 && screened.list_requests.is_empty()
                 && labeller.is_none_or(|l| l.failure_replies().is_empty()) =>
         {
+            if status.is_success() && !screened.replies.is_empty() {
+                // The proxy's own replies are then the whole answer.
+                return own_replies(screened, is_batch);
+            }
             return build_response(status, &headers, Body::from(bytes));
         }
         Err(e) => {
@@ -3192,6 +3433,18 @@ fn label_failure(screened: &Screened, labeller: &Labeller, is_batch: bool) -> Re
     json_response(StatusCode::OK, &body)
 }
 
+/// The proxy's own replies to a request, as one JSON body (an array for a batch), when the
+/// upstream's answer holds nothing a client reads: it is empty, or neither JSON nor SSE.
+fn own_replies(screened: &Screened, is_batch: bool) -> Response {
+    let mut items = screened.replies.clone();
+    let body = if is_batch || items.len() > 1 {
+        Value::Array(items)
+    } else {
+        items.pop().unwrap_or(Value::Null)
+    };
+    json_response(StatusCode::OK, &body)
+}
+
 /// SSE events for locally generated replies, to prepend to an upstream event stream.
 fn sse_prelude(replies: &[Value]) -> Option<Bytes> {
     if replies.is_empty() {
@@ -3208,14 +3461,15 @@ fn sse_prelude(replies: &[Value]) -> Option<Bytes> {
 
 /// Is this an SSE body?
 fn is_event_stream(headers: &HeaderMap) -> bool {
+    media_of_headers(headers) == Media::EventStream
+}
+
+/// The [`Media`] of an answer's `Content-Type` ([`attenuo_core::media::media_of`]); none is
+/// [`Media::Other`].
+fn media_of_headers(headers: &HeaderMap) -> Media {
     headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("text/event-stream")
-        })
+        .map_or(Media::Other, |v| media_of(v.as_bytes()))
 }
 
 /// Stream an upstream response back without buffering (SSE passthrough). With a `guard`, the
@@ -3235,6 +3489,13 @@ fn stream_response(
     let headers = resp.headers().clone();
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
     let body = match guard {
+        // Unguarded (the answer to a `DELETE`): an SSE body is still relayed as every other
+        // is ([`sse_events`]), so no client reads an event the proxy did not.
+        None if is_event_stream(&headers) => Body::from_stream(prelude.chain(sse_events(
+            resp.bytes_stream(),
+            limit,
+            None::<fn(&mut Value)>,
+        ))),
         None => {
             let raw = resp
                 .bytes_stream()
@@ -3242,10 +3503,7 @@ fn stream_response(
             Body::from_stream(prelude.chain(raw))
         }
         Some(guard) if is_event_stream(&headers) => {
-            let framed: Events = Box::pin(disown_stream(crate::sse::frame_stream(
-                resp.bytes_stream(),
-                limit,
-            )));
+            let framed = sse_events(resp.bytes_stream(), limit, None::<fn(&mut Value)>);
             let framed = scan_events(framed, echo);
             Body::from_stream(guard_stream(prelude.chain(framed), guard, true))
         }
@@ -3280,22 +3538,7 @@ where
 {
     let status = resp.status();
     let headers = resp.headers().clone();
-    // No upstream event may read as the proxy's own stream end (the guard appends that). With
-    // a filter, in the same pass that parses each event; without, on the framed events.
-    let events: Events = match filter {
-        Some(mut f) => Box::pin(crate::sse::rewrite_stream(
-            resp.bytes_stream(),
-            limit,
-            move |msg: &mut Value| {
-                f(msg);
-                disown_stream_end(msg);
-            },
-        )),
-        None => Box::pin(disown_stream(crate::sse::frame_stream(
-            resp.bytes_stream(),
-            limit,
-        ))),
-    };
+    let events = sse_events(resp.bytes_stream(), limit, filter);
     // Before the screen and the labeller: an event that holds the secret is never relayed.
     let echo = echo.map(|e| EchoCheck {
         strike: labeller.clone(),
@@ -3315,8 +3558,38 @@ where
     build_response(status, &headers, body)
 }
 
-/// Whole SSE events, as [`crate::sse::frame_stream`] and [`crate::sse::rewrite_stream`] yield
-/// them.
+/// Every SSE body the proxy relays, on every path (a `POST` answer with or without a filter or
+/// a labeller, the listen stream, an error answer to a `GET`, the answer to a `DELETE`, a body
+/// read whole from an upstream with a credential), goes through here first: cut into whole
+/// events, each written again from the fields the proxy read in it ([`crate::sse`]), and no
+/// upstream event left in the shape of the proxy's own stream-end event
+/// ([`crate::guard::disown_stream_end`]; the guard appends that one). With a `filter`, it runs
+/// over every JSON-RPC message, in the same pass that parses each event.
+fn sse_events<S, E, F>(upstream: S, limit: usize, filter: Option<F>) -> Events
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+    F: FnMut(&mut Value) + Send + 'static,
+{
+    match filter {
+        Some(mut f) => Box::pin(crate::sse::rewrite_stream(
+            upstream,
+            limit,
+            move |msg: &mut Value| {
+                f(msg);
+                disown_stream_end(msg);
+            },
+        )),
+        // A look-alike stream-end event is written again after framing, so the limit is
+        // checked once more on what goes out.
+        None => Box::pin(crate::sse::held_to(
+            disown_stream(crate::sse::frame_stream(upstream, limit)),
+            limit,
+        )),
+    }
+}
+
+/// Whole SSE events, as [`sse_events`] yields them.
 type Events =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
@@ -3416,22 +3689,22 @@ fn two_content_types_response(server: &str) -> Response {
     json_response(StatusCode::BAD_GATEWAY, &body)
 }
 
-/// Replace a JSON or SSE `Content-Type` with the bare media type. The proxy reads both as
-/// UTF-8, so an upstream's `charset` (or any other parameter) must not reach a client that
-/// would decode the body by it and read an answer the proxy never read.
+/// Replace the upstream's `Content-Type` with one the proxy chose: the bare media type of a
+/// JSON or SSE answer ([`attenuo_core::media::media_of`]), and `application/octet-stream` for
+/// any other. The proxy reads JSON and SSE as UTF-8, so an upstream's `charset` (or any other
+/// parameter) must not reach a client that would decode the body by it and read an answer the
+/// proxy never read. And a body the proxy did not screen as SSE must not reach a client under
+/// a type that client could read as SSE (`application/x; a=text/event-stream`, say), where an
+/// upstream's look-alike of the proxy's stream-end event would pass unchanged. An answer with
+/// no `Content-Type` (a `202`) keeps none.
 fn plain_content_type(headers: &mut HeaderMap) {
     let Some(value) = headers.get(header::CONTENT_TYPE) else {
         return;
     };
-    let media_type = String::from_utf8_lossy(value.as_bytes())
-        .trim_start()
-        .to_ascii_lowercase();
-    let plain = if media_type.starts_with("application/json") {
-        "application/json"
-    } else if media_type.starts_with("text/event-stream") {
-        "text/event-stream"
-    } else {
-        return;
+    let plain = match media_of(value.as_bytes()) {
+        Media::Json => "application/json",
+        Media::EventStream => "text/event-stream",
+        Media::Other => "application/octet-stream",
     };
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(plain));
 }
@@ -3456,6 +3729,44 @@ fn add_decision_header(response: &mut Response, ids: &[Uuid]) {
 mod tests {
     use super::*;
     use crate::credential::CredentialKind;
+
+    /// A relayed event stream with no filter is held to its limit after the look-alike of
+    /// the stream end is written again: an event that fits as it came, and is longer once
+    /// rewritten, ends the stream with an error.
+    #[tokio::test]
+    async fn an_event_rewritten_after_framing_is_held_to_the_limit() {
+        use futures_util::StreamExt;
+        let event = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"x\"}}\n\n";
+        let run = |limit: usize| async move {
+            let upstream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                Bytes::from_static(event.as_bytes()),
+            )]);
+            sse_events(upstream, limit, None::<fn(&mut Value)>)
+                .collect::<Vec<_>>()
+                .await
+        };
+        let wide = run(64 * 1024).await;
+        assert_eq!(wide.len(), 1);
+        let written = wide[0].as_ref().unwrap();
+        assert!(
+            written.len() > event.len(),
+            "the look-alike is written again"
+        );
+        assert!(String::from_utf8_lossy(written).contains("-32005"));
+
+        let tight = run(event.len()).await;
+        assert_eq!(tight.len(), 1, "the stream ends at the first error");
+        assert!(
+            tight[0].is_err(),
+            "an event over the limit as written is not relayed"
+        );
+
+        let exact = run(written.len()).await;
+        assert!(
+            exact[0].is_ok(),
+            "an event at the limit as written is relayed"
+        );
+    }
 
     /// ADR-0030: the credential is inserted last, replacing every value of its header that
     /// is already there, whatever its case; the other headers stay.

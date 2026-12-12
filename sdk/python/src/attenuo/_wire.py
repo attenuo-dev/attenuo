@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +44,26 @@ RETRY_AFTER_HEADER = "retry-after"
 DECISION_ID_HEADER = "x-attenuo-decision-id"
 SESSION_HEADER = "mcp-session-id"
 MCP_ACCEPT = "application/json, text/event-stream"
+
+
+def is_event_stream(content_type: str | None) -> bool:
+    """Is a ``Content-Type`` that of an SSE body? Only when its media type (before any ``;``,
+    stripped, in any case) is exactly ``text/event-stream``, as the proxy reads it: the proxy
+    screens a body as SSE only then, so a body under any other type
+    (``application/x; a=text/event-stream``, say) was not screened as SSE, and a message in
+    the shape of the proxy's stream-end event in it may be an upstream's.
+    """
+    media_type = (content_type or "").split(";", 1)[0].strip()
+    return media_type.isascii() and media_type.lower() == "text/event-stream"
+
+
+def is_json(content_type: str | None) -> bool:
+    """Is a ``Content-Type`` that of a JSON body? Only when its media type (before any ``;``,
+    stripped, in any case) is exactly ``application/json``, as the proxy reads it: the proxy
+    screens no other body, so a message in a body of any other type was never labelled or
+    filtered and is not an answer."""
+    media_type = (content_type or "").split(";", 1)[0].strip()
+    return media_type.isascii() and media_type.lower() == "application/json"
 
 
 def normalize_base(url: str) -> str:
@@ -726,6 +747,22 @@ def answers(msg: dict[str, Any], request_id: int | None, null_error: bool = True
     return msg_id == request_id
 
 
+_SSE_LINE_END = re.compile(r"\r\n|\r")
+
+
+def parse_rpc_answer(
+    text: str, content_type: str | None, request_id: int | None = None
+) -> dict[str, Any] | None:
+    """:func:`parse_rpc_body` for a body of this ``Content-Type``: read only when its media type
+    is exactly ``application/json`` or ``text/event-stream``, the two the proxy screens; any
+    other body holds no answer, whatever it looks like."""
+    if is_event_stream(content_type):
+        return parse_rpc_body(text, True, request_id)
+    if is_json(content_type):
+        return parse_rpc_body(text, False, request_id)
+    return None
+
+
 def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[str, Any] | None:
     """The JSON-RPC response in a plain JSON or ``text/event-stream`` body: with
     ``request_id``, only a response to that request."""
@@ -736,9 +773,15 @@ def parse_rpc_body(text: str, sse: bool, request_id: int | None = None) -> dict[
             return None
         return v if isinstance(v, dict) and answers(v, request_id) else None
     # An SSE event's data may span several `data:` lines; events are separated by blank lines.
-    for block in text.replace("\r\n", "\n").split("\n\n"):
+    # A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of
+    # the events it screened into one. One byte order mark may open the stream, and only one
+    # is dropped, as the proxy drops it (``httpx`` keeps it in ``.text``).
+    text = text.removeprefix("\ufeff")
+    for block in _SSE_LINE_END.sub("\n", text).split("\n\n"):
         data = "\n".join(
-            line[5:].removeprefix(" ") for line in block.split("\n") if line.startswith("data:")
+            line[5:].removeprefix(" ") if line != "data" else ""
+            for line in block.split("\n")
+            if line == "data" or line.startswith("data:")
         )
         if not data.strip():
             continue
@@ -879,8 +922,7 @@ def rpc_result(
     """
     decision_id = resp.headers.get(DECISION_ID_HEADER)
     if msg is _UNPARSED:
-        sse = "event-stream" in resp.headers.get("content-type", "")
-        msg = parse_rpc_body(resp.text, sse, request_id)
+        msg = parse_rpc_answer(resp.text, resp.headers.get("content-type"), request_id)
     if msg is None:
         if resp.is_success:
             raise AttenuoError(f"no JSON-RPC response in body: {resp.text[:200]}")

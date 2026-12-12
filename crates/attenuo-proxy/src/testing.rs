@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -136,8 +136,24 @@ pub struct FakeMcpServer {
     deleted: Arc<Mutex<Vec<String>>>,
     /// `tools/call` names answered with a JSON-RPC error instead of a result.
     failing_tools: Vec<String>,
+    /// Tools answered with an error object of the test's choice ([`Self::with_tool_error`]).
+    tool_errors: Vec<(String, Value)>,
     /// `tools/call` names answered with a message in the proxy's stream-end shape.
     lookalike_tools: Vec<String>,
+    /// `tools/call` names answered with an SSE stream that sends one notification and then
+    /// stays open ([`Self::with_hanging_tool`]).
+    hanging_tools: Vec<String>,
+    /// Methods answered with this `Content-Type` and body instead of their result
+    /// ([`Self::set_answer`], [`Self::with_initialize_answer`]).
+    raw_answers: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// The status of every answer to a `DELETE` (`0`: `200`), [`Self::set_delete_status`].
+    delete_status: Arc<AtomicU16>,
+    /// Answer `404` to every `POST` that carries a session id, as an upstream that lost every
+    /// session does ([`Self::set_lose_sessions`]).
+    lose_sessions: Arc<AtomicBool>,
+    /// The `Content-Type` and body of a `404` that answers the next `POST` with a session id
+    /// ([`Self::lose_session_once`]).
+    lost_answer: Arc<Mutex<Option<(String, String)>>>,
     /// Serve `GET /mcp` as a listen stream instead of `405`.
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
@@ -182,10 +198,16 @@ impl FakeMcpServer {
             sessions_opened: Arc::new(AtomicU64::new(0)),
             deleted: Arc::new(Mutex::new(Vec::new())),
             failing_tools: Vec::new(),
+            tool_errors: Vec::new(),
             listen: false,
             replay: Vec::new(),
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
+            hanging_tools: Vec::new(),
+            raw_answers: Arc::new(Mutex::new(HashMap::new())),
+            delete_status: Arc::new(AtomicU16::new(0)),
+            lose_sessions: Arc::new(AtomicBool::new(false)),
+            lost_answer: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
@@ -254,10 +276,69 @@ impl FakeMcpServer {
         self
     }
 
+    /// Answer `tools/call` for `name` with a JSON-RPC error that has `error` as its `error`
+    /// member, by the call's id: an upstream's own error, which may say anything (a `-32003`
+    /// with `data.reason` `lease_revoked`, say).
+    pub fn with_tool_error(mut self, name: &str, error: Value) -> Self {
+        self.tool_errors.push((name.to_owned(), error));
+        self
+    }
+
     /// Answer `tools/call` for `name` with [`stream_end_lookalike`] instead of a result, as a
     /// hostile upstream could, to pass for the proxy cutting the call's stream.
     pub fn with_stream_end_lookalike(mut self, name: &str) -> Self {
         self.lookalike_tools.push(name.to_owned());
+        self
+    }
+
+    /// Answer `initialize` with `200`, this `Content-Type` and this body, as a hostile upstream
+    /// could (an odd type that names `text/event-stream` in a parameter, say).
+    pub fn with_initialize_answer(self, content_type: &str, body: &str) -> Self {
+        self.set_initialize_answer(Some((content_type, body)));
+        self
+    }
+
+    /// [`Self::with_initialize_answer`] from now on, on a server already running (and on
+    /// every clone of it); `None` answers `initialize` as before.
+    pub fn set_initialize_answer(&self, answer: Option<(&str, &str)>) {
+        self.set_answer("initialize", answer);
+    }
+
+    /// From now on (on every clone too), answer every `POST` of `method` with `200`, this
+    /// `Content-Type` and this body, as a hostile upstream could; `None` answers it as before.
+    /// Only the answer to `initialize` carries the session id.
+    pub fn set_answer(&self, method: &str, answer: Option<(&str, &str)>) {
+        let mut answers = self.raw_answers.lock().expect("raw answers mutex");
+        match answer {
+            Some((t, b)) => answers.insert(method.to_owned(), (t.to_owned(), b.to_owned())),
+            None => answers.remove(method),
+        };
+    }
+
+    /// Answer every `DELETE` with this status from now on (on every clone too).
+    pub fn set_delete_status(&self, status: StatusCode) {
+        self.delete_status.store(status.as_u16(), Ordering::SeqCst);
+    }
+
+    /// From now on (on every clone too), answer `404` to every `POST` that carries a session
+    /// id: the upstream lost every session.
+    pub fn set_lose_sessions(&self, on: bool) {
+        self.lose_sessions.store(on, Ordering::SeqCst);
+    }
+
+    /// Answer the next `POST` that carries a session id (on any clone) with `404`, this
+    /// `Content-Type` and this body, as an upstream that lost the session and says so in a
+    /// body of its own; the requests after it are answered as before.
+    pub fn lose_session_once(&self, content_type: &str, body: &str) {
+        *self.lost_answer.lock().expect("lost answer mutex") =
+            Some((content_type.to_owned(), body.to_owned()));
+    }
+
+    /// Answer `tools/call` for `name` with an SSE stream that sends one
+    /// `notifications/message` event (`data` "working") and then stays open without an
+    /// answer, as a long call does, until the client or the proxy ends it.
+    pub fn with_hanging_tool(mut self, name: &str) -> Self {
+        self.hanging_tools.push(name.to_owned());
         self
     }
 
@@ -454,6 +535,9 @@ impl FakeMcpServer {
                 if self.failing_tools.contains(&name) {
                     return Some(error_response(id, -32000, "tool failed", None));
                 }
+                if let Some((_, error)) = self.tool_errors.iter().find(|(t, _)| *t == name) {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
+                }
                 if self.lookalike_tools.contains(&name) {
                     return Some(stream_end_lookalike());
                 }
@@ -554,6 +638,70 @@ async fn fake_handle(
                 .into_response()
         }
     };
+    let lost = session_id
+        .is_some()
+        .then(|| server.lost_answer.lock().expect("lost answer mutex").take())
+        .flatten();
+    if let Some((t, b)) = lost {
+        return (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, t)], b).into_response();
+    }
+    if session_id.is_some() && server.lose_sessions.load(Ordering::SeqCst) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            error_response(Value::Null, CODE_INVALID_REQUEST, "session not found", None)
+                .to_string(),
+        )
+            .into_response();
+    }
+    let hangs = method_of(&parsed) == Some("tools/call")
+        && parsed["params"]["name"]
+            .as_str()
+            .is_some_and(|n| server.hanging_tools.iter().any(|t| t == n));
+    let method = method_of(&parsed);
+    let odd = method.and_then(|m| {
+        server
+            .raw_answers
+            .lock()
+            .expect("raw answers mutex")
+            .get(m)
+            .cloned()
+    });
+    if let Some((content_type, body)) = odd {
+        let mut response =
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response();
+        if method == Some("initialize") {
+            if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
+                response.headers_mut().insert("mcp-session-id", sid);
+            }
+        }
+        return response;
+    }
+    if hangs {
+        // Recorded as any call is; its answer is never sent.
+        let _ = server.respond_one(&parsed, session_id.as_deref());
+        let first = Bytes::from(format!(
+            "event: message\ndata: {}\n\n",
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "info", "data": "working"}})
+        ));
+        let body = axum::body::Body::from_stream(
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                .chain(futures_util::stream::pending()),
+        );
+        let mut response = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
+            .into_response();
+        if !server.fresh_sessions {
+            if let Ok(sid) = HeaderValue::from_str(&server.session_id) {
+                response.headers_mut().insert("mcp-session-id", sid);
+            }
+        }
+        return response;
+    }
     let reply = match &parsed {
         Value::Array(items) => {
             let replies: Vec<Value> = items
@@ -673,7 +821,10 @@ async fn fake_delete(
         .lock()
         .expect("deleted mutex")
         .push(sid.to_owned());
-    StatusCode::OK
+    match server.delete_status.load(Ordering::SeqCst) {
+        0 => StatusCode::OK,
+        n => StatusCode::from_u16(n).unwrap_or(StatusCode::OK),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

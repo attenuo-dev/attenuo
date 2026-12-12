@@ -187,7 +187,8 @@ fn ping() -> String {
     json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string()
 }
 
-/// POST a ping as `bearer` with the given raw `Mcp-Session-Id` values (one header each).
+/// POST a ping as `bearer` with the given raw `Mcp-Session-Id` values (one header each); with
+/// none, an `initialize`, whose answer is the one that assigns a session.
 async fn post_with_sessions(proxy: &Spawned, bearer: &str, sids: &[&[u8]]) -> reqwest::Response {
     let mut headers = reqwest::header::HeaderMap::new();
     for sid in sids {
@@ -202,7 +203,11 @@ async fn post_with_sessions(proxy: &Spawned, bearer: &str, sids: &[&[u8]]) -> re
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .headers(headers)
-        .body(ping())
+        .body(if sids.is_empty() {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string()
+        } else {
+            ping()
+        })
         .send()
         .await
         .unwrap()

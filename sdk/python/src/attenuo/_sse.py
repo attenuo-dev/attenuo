@@ -287,7 +287,7 @@ class CallStream:
 
     @property
     def sse(self) -> bool:
-        return "event-stream" in self.resp.headers.get("content-type", "")
+        return w.is_event_stream(self.resp.headers.get("content-type"))
 
     def feed(self, chunk: bytes) -> Iterator[StreamEvent]:
         return self._events(self.parser.feed(chunk))
@@ -305,7 +305,8 @@ class CallStream:
         whole = httpx.Response(self.resp.status_code, headers=self.resp.headers, content=body)
         result, decision_id = w.rpc_result(whole, request_id=self.request_id)
         self.done = True
-        msg = w.parse_rpc_body(whole.text, self.sse, self.request_id) or {}
+        content_type = whole.headers.get("content-type")
+        msg = w.parse_rpc_answer(whole.text, content_type, self.request_id) or {}
         return [StreamEvent(msg, None, decision_id, w.tool_result(result, decision_id))]
 
     def _events(self, sse: Iterable[SseEvent]) -> Iterator[StreamEvent]:

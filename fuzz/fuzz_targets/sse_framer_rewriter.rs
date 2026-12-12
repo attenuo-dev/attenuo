@@ -3,15 +3,17 @@
 //! `disown_events` / `may_hold_stream_end_code`, on arbitrary bytes split at arbitrary points.
 //!
 //! Invariants: no panic; `strip_leading_bom` leaves the same bytes whatever the chunking; the
-//! framer's output is the input less a leading BOM, cut at event ends, and is a run of whole
-//! UTF-8 events; the rewriter's output does not depend on the chunking and is at most a
-//! bounded multiple of its input; `rewrite_event` relays a data-less event byte for byte and
-//! drops one whose data does not parse; `may_hold_stream_end_code` never misses a JSON number
+//! framer's output is a run of whole UTF-8 events, each written again from its known fields
+//! only (every line a bare `:` or `data`, `event`, `id` or `retry`), and framing it again
+//! changes nothing; the rewriter's output has only known fields too, does not depend on the
+//! chunking, and is at most a bounded multiple of its input; `rewrite_event` relays a
+//! data-less event as `canonical` writes it and drops one whose data does not parse; `may_hold_stream_end_code` never misses a JSON number
 //! equal to -32001; and after `disown_events` no whole event a client can parse has the
 //! stream-end shape.
 #![no_main]
 
 use arbitrary::{Arbitrary, Result, Unstructured};
+use attenuo_core::sse::canonical;
 use attenuo_proxy::fuzzing::{
     disown_events, event_json, has_data, may_hold_stream_end_code, rewrite_event, split_events,
     strip_leading_bom,
@@ -145,6 +147,20 @@ fn holds_code(event: &[u8]) -> bool {
     })
 }
 
+/// Is every line of `out` one the proxy writes: a bare `:`, or a known field as `name: value`?
+fn known_fields_only(out: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(out) else {
+        return false;
+    };
+    text.split('\n').all(|line| {
+        line.is_empty()
+            || line == ":"
+            || ["data: ", "event: ", "id: ", "retry: "]
+                .iter()
+                .any(|p| line.starts_with(p))
+    }) && !text.contains('\r')
+}
+
 /// Does `e` end with the empty line that closes an event?
 fn ends_event(e: &[u8]) -> bool {
     // A line end (`\n`, `\r` or `\r\n`) followed by an empty line.
@@ -183,7 +199,12 @@ fuzz_target!(|input: Input| {
             }
         }
     }
-    assert!(unbom.starts_with(&framed), "framer altered the stream");
+    assert!(
+        known_fields_only(&framed),
+        "framer relayed a line it did not read as a known field: {framed:?}"
+    );
+    let mut again = SseFramer::with_limit(usize::MAX);
+    assert_eq!(again.push(&framed).unwrap(), framed, "framing is not stable");
     assert!(
         std::str::from_utf8(&framed).is_ok(),
         "framer relayed non-UTF-8"
@@ -214,6 +235,10 @@ fuzz_target!(|input: Input| {
     if a_ok {
         assert_eq!(a, b, "SSE rewrite depends on chunking");
     }
+    assert!(
+        known_fields_only(&a),
+        "rewriter relayed a line it did not read as a known field: {a:?}"
+    );
     // A number re-printed grows at most from `1e15` (4 bytes) to `1000000000000000.0` (18),
     // and a bare `data` line gains `: `, so 5x plus a little bounds it.
     assert!(
@@ -242,7 +267,8 @@ fuzz_target!(|input: Input| {
             Ok(()) => {
                 assert_eq!(saw, parsed.is_some());
                 if !has_data(e) {
-                    assert_eq!(out, e, "a data-less event was changed");
+                    let text = std::str::from_utf8(e).unwrap();
+                    assert_eq!(out, canonical(text).as_bytes(), "a data-less event: {e:?}");
                 } else if parsed.is_none() {
                     assert!(out.is_empty(), "unparsed data was relayed");
                 }

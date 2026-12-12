@@ -427,9 +427,13 @@ async fn a_node_that_stops_leading_ends_its_streams() {
     }
     let records = h.state.unscoped_audit().len().unwrap();
     h.state.leadership.set_serving(None);
-    // The re-check is a tokio interval of `stream_recheck_seconds`: on paused time the
-    // runtime jumps to its next tick once every task waits.
+    // The re-check is a tokio interval of `stream_recheck_seconds` (1 here): tokio time is
+    // moved past its next tick, and runs again before the wait for the stream's end. Paused
+    // for that wait, the runtime could jump to the wait's own deadline while the end is still
+    // on the socket, when no other timer is pending.
     tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::time::resume();
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while let Some(Ok(chunk)) = stream.next().await {
             text.push_str(std::str::from_utf8(&chunk).unwrap());
@@ -437,7 +441,6 @@ async fn a_node_that_stops_leading_ends_its_streams() {
     })
     .await
     .expect("the stream ends once the node no longer leads");
-    tokio::time::resume();
     let last: Value = serde_json::from_str(
         text.split("\n\n")
             .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")))

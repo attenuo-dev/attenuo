@@ -129,11 +129,9 @@ async fn allowed_tools_call_is_forwarded_upstream() -> anyhow::Result<()> {
         .await?;
     assert_eq!(resp.status(), 200);
     assert!(resp.headers().contains_key(DECISION_ID_HEADER));
-    // session id from the upstream is preserved
-    assert_eq!(
-        resp.headers()["mcp-session-id"].to_str()?,
-        h.upstream.session_id()
-    );
+    // A session id the upstream names on an answer to anything but `initialize` is removed:
+    // only the answer to `initialize` assigns a session.
+    assert!(resp.headers().get("mcp-session-id").is_none());
     let body: Value = resp.json().await?;
     assert_eq!(body["id"], 1);
     assert!(body.get("error").is_none(), "{body}");
@@ -148,7 +146,14 @@ async fn allowed_tools_call_is_forwarded_upstream() -> anyhow::Result<()> {
     assert_eq!(calls[0].arguments, json!({"path": "README.md"}));
     assert_eq!(calls[0].session_id, None);
 
-    // The client sends the session id back; it reaches the upstream unchanged.
+    // `initialize` assigns the session, and the answer keeps its id. The client sends it
+    // back; it reaches the upstream unchanged.
+    let init = json!({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}});
+    let resp = h.rpc(Some("tok"), &init).await?;
+    assert_eq!(
+        resp.headers()["mcp-session-id"].to_str()?,
+        h.upstream.session_id()
+    );
     let resp = h
         .rpc(Some("tok"), &tools_call(2, "read_file", json!({})))
         .await?;
@@ -432,6 +437,9 @@ async fn decision_ids_are_returned_in_header_and_recorded() -> anyhow::Result<()
         .rpc(Some("tok"), &tools_call(1, "read_file", json!({})))
         .await?;
     let allowed_id = allowed.headers()[DECISION_ID_HEADER].to_str()?.to_owned();
+    // `initialize` opens the session the next call carries.
+    let init = json!({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}});
+    assert_eq!(h.rpc(Some("tok"), &init).await?.status(), 200);
     let denied = h
         .rpc(Some("tok"), &tools_call(2, "delete_repo", json!({})))
         .await?;

@@ -2979,9 +2979,9 @@ pub struct ProxySection {
     /// `session_registry_full`; live bindings are never evicted (SR-36). Default 100000.
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
-    /// Most live session bindings one principal (root lease) holds. One more gets `429`
-    /// `too_many_sessions`, other principals are unaffected, and the upstream session is
-    /// deleted (SR-49). Default 64.
+    /// Most live session bindings one principal (root lease) holds at each upstream. One more
+    /// there gets `429` `too_many_sessions`, other principals and upstreams are unaffected,
+    /// and the upstream session is deleted (SR-49). Default 64.
     #[serde(default = "default_max_sessions_per_principal")]
     pub max_sessions_per_principal: usize,
     /// How long, in seconds, after an audit record of a repeated condition further

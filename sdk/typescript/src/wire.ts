@@ -40,6 +40,29 @@ export const DECISION_ID_HEADER = "x-attenuo-decision-id";
 export const SESSION_HEADER = "mcp-session-id";
 export const MCP_ACCEPT = "application/json, text/event-stream";
 
+/**
+ * Is a `Content-Type` that of an SSE body? Only when its media type (before any `;`, trimmed,
+ * in any case) is exactly `text/event-stream`, as the proxy reads it: the proxy screens a body
+ * as SSE only then, so a body under any other type (`application/x; a=text/event-stream`, say)
+ * was not screened as SSE, and a message in the shape of the proxy's stream-end event in it
+ * may be an upstream's.
+ */
+export function isEventStream(contentType: string | null | undefined): boolean {
+  const mediaType = (contentType ?? "").split(";")[0] ?? "";
+  return mediaType.trim().toLowerCase() === "text/event-stream";
+}
+
+/**
+ * Is a `Content-Type` that of a JSON body? Only when its media type (before any `;`, trimmed, in
+ * any case) is exactly `application/json`, as the proxy reads it: the proxy screens no other
+ * body, so a message in a body of any other type was never labelled or filtered and is not an
+ * answer.
+ */
+export function isJson(contentType: string | null | undefined): boolean {
+  const mediaType = (contentType ?? "").split(";")[0] ?? "";
+  return mediaType.trim().toLowerCase() === "application/json";
+}
+
 type Json = Record<string, unknown>;
 
 export function normalizeBase(url: string): string {
@@ -837,9 +860,8 @@ export async function sessionClosed(res: Response): Promise<boolean> {
     await res.body?.cancel();
     return false;
   }
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
-  const text = await res.text();
-  rpcMessageResult(res, parseRpcBody(text, sse), text);
+  const text = await rpcBodyText(res);
+  rpcMessageResult(res, parseRpcAnswer(text, res.headers.get("content-type")), text);
   throw errorFromResponse(res.status, text, res.headers);
 }
 
@@ -862,6 +884,30 @@ export function answersRequest(msg: Json, requestId?: number, nullError = true):
 }
 
 /**
+ * The text of an MCP answer's body with every byte order mark kept: `parseRpcBody` drops the
+ * one that may open it. `Response.text()` is not used for this, as in Node it drops two, and a
+ * second mark is how an upstream would hide a field from the proxy.
+ */
+export async function rpcBodyText(res: Response): Promise<string> {
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(await res.arrayBuffer());
+}
+
+/**
+ * `parseRpcBody` for a body of this `Content-Type`: read only when its media type is exactly
+ * `application/json` or `text/event-stream`, the two the proxy screens; any other body holds no
+ * answer, whatever it looks like.
+ */
+export function parseRpcAnswer(
+  text: string,
+  contentType: string | null | undefined,
+  requestId?: number,
+): Json | undefined {
+  if (isEventStream(contentType)) return parseRpcBody(text, true, requestId);
+  if (isJson(contentType)) return parseRpcBody(text, false, requestId);
+  return undefined;
+}
+
+/**
  * The JSON-RPC response in a plain JSON or `text/event-stream` body: with `requestId`, only a
  * response to that request (an error may also carry a null id). An upstream can answer under
  * another id; the proxy records no tool result for such a message, so taking it as the call's
@@ -879,11 +925,17 @@ export function parseRpcBody(text: string, sse: boolean, requestId?: number): Js
     }
   };
   if (!sse) return asMessage(text);
+  // One byte order mark may open an SSE body, and only one is dropped, as the proxy drops it;
+  // a JSON body that opens with one is refused, as the proxy refuses it. `text` must keep every
+  // mark (`rpcBodyText`): `Response.text()` in Node drops two.
+  if (text.startsWith("\ufeff")) text = text.slice(1);
   // An SSE event's data may span several `data:` lines; events are separated by blank lines.
-  for (const block of text.replace(/\r\n/g, "\n").split("\n\n")) {
+  // A line ends in CRLF, CR or LF, as the proxy reads it, so a bare CR cannot join two of the
+  // events it screened into one.
+  for (const block of text.replace(/\r\n?/g, "\n").split("\n\n")) {
     const data = block
       .split("\n")
-      .filter((l) => l.startsWith("data:"))
+      .filter((l) => l === "data" || l.startsWith("data:"))
       .map((l) => l.slice(5).replace(/^ /, ""))
       .join("\n");
     if (!data.trim()) continue;
@@ -924,9 +976,12 @@ export async function rpcResult(
   res: Response,
   requestId?: number,
 ): Promise<{ result: Json; decisionId?: string }> {
-  const sse = (res.headers.get("content-type") ?? "").includes("event-stream");
-  const text = await res.text();
-  return rpcMessageResult(res, parseRpcBody(text, sse, requestId), text);
+  const text = await rpcBodyText(res);
+  return rpcMessageResult(
+    res,
+    parseRpcAnswer(text, res.headers.get("content-type"), requestId),
+    text,
+  );
 }
 
 /**
