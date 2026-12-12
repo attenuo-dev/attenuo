@@ -2,12 +2,14 @@
 
 Python client for the [attenuo](https://github.com/attenuo-dev/attenuo/blob/main/README.md) authorization server: exchange delegation tokens, attenuate capabilities, call MCP tools through the enforcing proxy, handle denials, renew leases, and read the audit log.
 
-**Status: pre-alpha**, like the server. Version 0.4.0, released together with attenuo 0.4.0: the SDK carries the server's version number, follows that release's wire format and will change with it. Once it is on PyPI, `pip install attenuo` installs it; until the maintainer publishes it, install from a checkout.
+**Status: pre-alpha**, like the server. Version 0.4.0, released together with attenuo 0.4.0: the SDK carries the server's version number, follows that release's wire format and will change with it. It is on PyPI.
 
 ```sh
-pip install -e sdk/python            # runtime dependency: httpx
-pip install -e 'sdk/python[verify]'  # adds cryptography, for Client.inspect(..., verify=True)
+pip install attenuo             # runtime dependency: httpx
+pip install 'attenuo[verify]'   # adds cryptography, for Client.inspect(..., verify=True)
 ```
+
+To work on the SDK itself, install it from a checkout with `pip install -e sdk/python`.
 
 Python 3.10 or newer.
 
@@ -323,7 +325,7 @@ root = admin.mint_root_dev(
 
 ### Binding tokens to keys (DPoP)
 
-A token can be bound to a key the agent holds (RFC 9449), so a leaked copy is useless without the key. Give the client a `dpop_key`: a `DpopKey` or a private JWK dict, such as the file `attenuo key gen --dpop` writes. Signing needs `cryptography` (`pip install -e 'sdk/python[dpop]'` from a checkout).
+A token can be bound to a key the agent holds (RFC 9449), so a leaked copy is useless without the key. Give the client a `dpop_key`: a `DpopKey` or a private JWK dict, such as the file `attenuo key gen --dpop` writes. Signing needs `cryptography` (`pip install 'attenuo[dpop]'`).
 
 ```python
 from attenuo import Client, DpopKey

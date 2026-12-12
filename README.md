@@ -27,7 +27,7 @@ With Docker, one command runs it. Nothing is cloned, compiled or installed:
 curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/try.sh | sh
 ```
 
-It fetches five small demo files from a fixed commit into a temporary directory, pulls `ghcr.io/attenuo-dev/attenuo:0.3.0` and the stock Python image (which runs a small fake GitHub server), plays the scenario, and removes its containers and the directory again. [Read the script](scripts/try.sh) first if you prefer, or clone and run `examples/github-leak-demo/run-docker.sh`, which is the same demo ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
+It fetches five small demo files from a fixed commit into a temporary directory, pulls `ghcr.io/attenuo-dev/attenuo:0.4.0` and the stock Python image (which runs a small fake GitHub server), plays the scenario, and removes its containers and the directory again. [Read the script](scripts/try.sh) first if you prefer, or clone and run `examples/github-leak-demo/run-docker.sh`, which is the same demo ([details](examples/github-leak-demo/README.md#run-it-without-rust)).
 
 To build it from source instead, you need a Rust toolchain, `curl` and `python3`:
 
@@ -58,7 +58,7 @@ Prebuilt binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple silicon):
 curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/install.sh | sh
 ```
 
-The script downloads the latest release's archive for your machine, checks its SHA-256 against the release's `SHA256SUMS`, and puts `attenuo` (the CLI) and `attenuo-server` in `~/.local/bin`. It does not use `sudo`. Set `ATTENUO_VERSION=v0.3.0` to pin a release and `ATTENUO_INSTALL_DIR` to choose the directory; [read the script](scripts/install.sh) first if you prefer. There is also a container image, `ghcr.io/attenuo-dev/attenuo`, and you can [build from source](CONTRIBUTING.md).
+The script downloads the latest release's archive for your machine, checks its SHA-256 against the release's `SHA256SUMS`, and puts `attenuo` (the CLI) and `attenuo-server` in `~/.local/bin`. It does not use `sudo`. Set `ATTENUO_VERSION=v0.4.0` to pin a release and `ATTENUO_INSTALL_DIR` to choose the directory; [read the script](scripts/install.sh) first if you prefer. There is also a container image, `ghcr.io/attenuo-dev/attenuo`, and you can [build from source](CONTRIBUTING.md).
 
 ## Try it
 
@@ -68,7 +68,7 @@ The script downloads the latest release's archive for your machine, checks its S
 - **Your own MCP client:** [Integrating MCP clients](docs/guides/integrating-mcp-clients.md).
 - **A real deployment:** [Deploying](docs/guides/deploying.md) and [Identity providers](docs/guides/identity-providers.md).
 
-The `attenuo` command line is documented in the [CLI reference](docs/reference/cli.md). The SDKs have their own pages: [Python](sdk/python/README.md) and [TypeScript](sdk/typescript/README.md). Neither is published to a package registry yet.
+The `attenuo` command line is documented in the [CLI reference](docs/reference/cli.md). The SDKs have their own pages: [Python](sdk/python/README.md) and [TypeScript](sdk/typescript/README.md). Install them with `pip install attenuo` and `npm install @attenuo/sdk`.
 
 ## How it works
 
@@ -125,13 +125,13 @@ All measured on a shared 4-core development container, so read them as indicativ
 
 ## Status
 
-attenuo is pre-alpha and has not been used in production. Release 0.3.0 was tagged and published on 2026-12-11 ([release notes](docs/release/0.3.0.md)). The full account is in [docs/status.md](docs/status.md).
+attenuo is pre-alpha and has not been used in production. Release 0.4.0 was tagged and published on 2026-12-12 ([release notes](docs/release/0.4.0.md)). The full account is in [docs/status.md](docs/status.md).
 
 - **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 28 fuzz targets with no open crash.
 - **Proof.** A Lean model of the covering rule proves that delegation never widens authority in the model. The Rust code is not verified against it; a differential test finds the two in agreement on 31,500 generated cases.
 - **Security review.** Thirty-four review passes recorded 403 findings. Each is fixed or accepted with reasons, except two Info items that state rules for later changes, six items (two Medium) open before the tenant import is turned on, and four (one Medium) open before tenancy is turned on; twenty of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. There has been no outside audit.
 - **Experimental: Postgres and high availability.** Since 0.3.0, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
-- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and a real Vault. The release workflow has finished two full runs, for 0.2.1 and 0.3.0. No load test on reference hardware.
+- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, and a real Vault. The release workflow has finished three full runs, for 0.2.1, 0.3.0 and 0.4.0. No load test on reference hardware.
 
 ## Where to look
 

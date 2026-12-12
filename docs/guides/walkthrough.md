@@ -251,7 +251,7 @@ A `Dockerfile` and `docker-compose.yml` run the same pair of servers in containe
 
 ## Python SDK
 
-[`sdk/python`](https://github.com/attenuo-dev/attenuo/blob/main/sdk/python/README.md) is a Python client (`pip install -e sdk/python`, Python 3.10 or newer, depends on `httpx`) for agents written in Python: token exchange with typed capabilities, constraints and run limits, calls through the proxy that raise `Denied(reason, decision_id)` on a denial and `ApprovalRequired` when a policy asks for an approval (`call_tool_with_approval` waits for it and retries once), lease renewal, a token refresher that renews leases and re-exchanges before `exp`, AuthZEN evaluation (single and batch), action search and discovery, granting or declining an approval as the run's user, closing a proxy session, token inspection, and an admin client for revocation, budget refunds and the audit log. A timeout raises `TransportTimeout`; a server refusing for its load raises `Unavailable` (503) or `RateLimited` (429), retried only with `max_retries`. There is an async variant of each client. [`examples/python-agent`](https://github.com/attenuo-dev/attenuo/blob/main/examples/python-agent/agent.py) shows a planner delegating to a coder, with a run limit and an approval, and a second script wires the official `mcp` client to the proxy.
+[`sdk/python`](https://github.com/attenuo-dev/attenuo/blob/main/sdk/python/README.md) is a Python client (`pip install attenuo`, Python 3.10 or newer, depends on `httpx`) for agents written in Python: token exchange with typed capabilities, constraints and run limits, calls through the proxy that raise `Denied(reason, decision_id)` on a denial and `ApprovalRequired` when a policy asks for an approval (`call_tool_with_approval` waits for it and retries once), lease renewal, a token refresher that renews leases and re-exchanges before `exp`, AuthZEN evaluation (single and batch), action search and discovery, granting or declining an approval as the run's user, closing a proxy session, token inspection, and an admin client for revocation, budget refunds and the audit log. A timeout raises `TransportTimeout`; a server refusing for its load raises `Unavailable` (503) or `RateLimited` (429), retried only with `max_retries`. There is an async variant of each client. [`examples/python-agent`](https://github.com/attenuo-dev/attenuo/blob/main/examples/python-agent/agent.py) shows a planner delegating to a coder, with a run limit and an approval, and a second script wires the official `mcp` client to the proxy.
 
 ```python
 import os
@@ -271,7 +271,7 @@ with Client("http://127.0.0.1:8080") as ob:
         print(d.reason, d.decision_id)   # capability_denied <audit record id>
 ```
 
-It is pre-alpha like the rest and is not published to PyPI.
+It is pre-alpha like the rest. It is on PyPI as `attenuo`.
 
 ## TypeScript SDK
 
@@ -298,4 +298,4 @@ try {
 }
 ```
 
-It is pre-alpha like the rest and is not published to npm.
+It is pre-alpha like the rest. Install it with `npm install @attenuo/sdk`.
