@@ -151,6 +151,10 @@ pub struct FakeMcpServer {
     /// Answer `404` to every `POST` that carries a session id, as an upstream that lost every
     /// session does ([`Self::set_lose_sessions`]).
     lose_sessions: Arc<AtomicBool>,
+    /// The media type of the held answer to `ping` ([`Self::with_held_ping`]).
+    held_media: Option<String>,
+    /// The body of the held answer to `ping` that is still open, and the `ping`'s id.
+    held: Arc<Mutex<Option<HeldBody>>>,
     /// The `Content-Type` and body of a `404` that answers the next `POST` with a session id
     /// ([`Self::lose_session_once`]).
     lost_answer: Arc<Mutex<Option<(String, String)>>>,
@@ -169,6 +173,9 @@ pub struct FakeMcpServer {
     /// default; a long-running process turns it off so its memory does not grow per request.
     record: bool,
 }
+
+/// The open body of a held answer to `ping`, and the `ping`'s id.
+type HeldBody = (tokio::sync::mpsc::UnboundedSender<Bytes>, Value);
 
 impl FakeMcpServer {
     /// A server exposing tools with these names (each with an open object schema).
@@ -207,6 +214,8 @@ impl FakeMcpServer {
             raw_answers: Arc::new(Mutex::new(HashMap::new())),
             delete_status: Arc::new(AtomicU16::new(0)),
             lose_sessions: Arc::new(AtomicBool::new(false)),
+            held_media: None,
+            held: Arc::new(Mutex::new(None)),
             lost_answer: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
@@ -332,6 +341,15 @@ impl FakeMcpServer {
     pub fn lose_session_once(&self, content_type: &str, body: &str) {
         *self.lost_answer.lock().expect("lost answer mutex") =
             Some((content_type.to_owned(), body.to_owned()));
+    }
+
+    /// Answer a `ping` with `200` and a body of this media type (`text/event-stream` or
+    /// `application/json`) that stays open. The next request after it is answered `202`, and
+    /// its answer is written in that held body instead: for SSE as an event, followed by the
+    /// `ping`'s own answer, for JSON as the whole body. Then the held body ends.
+    pub fn with_held_ping(mut self, media: &str) -> Self {
+        self.held_media = Some(media.to_owned());
+        self
     }
 
     /// Answer `tools/call` for `name` with an SSE stream that sends one
@@ -478,6 +496,49 @@ impl FakeMcpServer {
             result["nextCursor"] = json!(end.to_string());
         }
         result
+    }
+
+    /// [`Self::with_held_ping`]: the answer to `msg`, when the held body takes part in it.
+    fn held_answer(&self, media: &str, msg: &Value, session_id: Option<&str>) -> Option<Response> {
+        let method = method_of(msg)?;
+        if !is_request(msg) || method == "initialize" {
+            return None;
+        }
+        let with_session = |mut response: Response| {
+            if let Ok(sid) = HeaderValue::from_str(&self.session_id) {
+                response.headers_mut().insert("mcp-session-id", sid);
+            }
+            response
+        };
+        let mut held = self.held.lock().expect("held mutex");
+        if method == "ping" && held.is_none() {
+            // Recorded as any request is; its answer comes in the held body.
+            let _ = self.respond_one(msg, session_id);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            *held = Some((tx, id_of(msg)));
+            let body = axum::body::Body::from_stream(futures_util::stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, std::io::Error>(b), rx)) },
+            ));
+            let response = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, media.to_owned())],
+                body,
+            );
+            return Some(with_session(response.into_response()));
+        }
+        let (tx, ping) = held.take()?;
+        drop(held);
+        if let Some(reply) = self.respond_one(msg, session_id) {
+            let body = if media == "text/event-stream" {
+                let own = json!({"jsonrpc": "2.0", "id": ping, "result": {}});
+                format!("event: message\ndata: {reply}\n\nevent: message\ndata: {own}\n\n")
+            } else {
+                reply.to_string()
+            };
+            let _ = tx.send(Bytes::from(body));
+        }
+        Some(with_session(StatusCode::ACCEPTED.into_response()))
     }
 
     fn respond_one(&self, msg: &Value, session_id: Option<&str>) -> Option<Value> {
@@ -676,6 +737,11 @@ async fn fake_handle(
             }
         }
         return response;
+    }
+    if let Some(media) = server.held_media.clone() {
+        if let Some(response) = server.held_answer(&media, &parsed, session_id.as_deref()) {
+            return response;
+        }
     }
     if hangs {
         // Recorded as any call is; its answer is never sent.

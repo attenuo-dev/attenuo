@@ -2580,12 +2580,12 @@ async fn handle_post_inner(
             lists = lists.claiming(state.awaited.clone(), scope.clone());
         }
         let lists = Arc::new(lists);
-        let has_lists = lists.may_answer();
         // Clients route a response by its id, whatever body it comes in: an answer in this body
-        // to an earlier call of this session and run, awaited now, as the headers arrive, is
-        // labelled too (SR-85), so a `POST` with no allowed call of its own is still read while
-        // such calls are awaited. Clients do not read
-        // the body of a `POST` that carried no request, so that one is left alone.
+        // to another call of this session and run is labelled too (SR-85). That call may be
+        // remembered only while this body is relayed, so every `POST` that forwarded a request
+        // is read for such answers, whatever is awaited as its headers arrive: each message is
+        // checked against the calls awaited when it is read. Clients do not read the body of a
+        // `POST` that carried no request, so that one is left alone.
         let labeller = if !screened.results.is_empty() {
             Some(
                 Labeller::new(
@@ -2595,7 +2595,7 @@ async fn handle_post_inner(
                 )
                 .striking(state.awaited.clone(), scope),
             )
-        } else if forwards_request && state.awaited.any_call_in(&scope) {
+        } else if forwards_request {
             Some(Labeller::listen(
                 state.authorizer.clone(),
                 state.awaited.clone(),
@@ -2604,7 +2604,11 @@ async fn handle_post_inner(
         } else {
             None
         };
-        let needs_buffer = has_lists || !screened.replies.is_empty() || labeller.is_some();
+        // The list answers likewise: with `forwards_request`, `lists` claims the list requests
+        // awaited when each message is read. Every allowed call and list request is a request,
+        // so this covers the `POST`'s own too.
+        let reads_answers = forwards_request;
+        let needs_buffer = reads_answers || !screened.replies.is_empty();
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -2629,13 +2633,13 @@ async fn handle_post_inner(
                 deadline,
             )
             .await
-        } else if (has_lists || labeller.is_some()) && is_sse {
+        } else if reads_answers && is_sse {
             // The list response is an event of the stream, alone or inside a batch: filter each
             // event as it passes; label every response to an allowed call the same way. Replies
             // the proxy generated itself lead the stream.
             let prelude = sse_prelude(&screened.replies);
             let guard = state.stream_guard(who, server, session_id);
-            let filter = has_lists.then(|| {
+            let filter = reads_answers.then(|| {
                 let lists = lists.clone();
                 let caps = chain.effective_capabilities().cloned().unwrap_or_default();
                 let server = server.to_owned();
@@ -2655,7 +2659,7 @@ async fn handle_post_inner(
                     }
                 }
             });
-            let screen = (has_lists && state.screen_lists).then(|| StreamScreen {
+            let screen = state.screen_lists.then(|| StreamScreen {
                 authorizer: state.authorizer.clone(),
                 chain: chain.clone(),
                 server: server.to_owned(),
@@ -2671,15 +2675,22 @@ async fn handle_post_inner(
                 labeller,
                 state.echo_check(upstream, server),
             )
-        } else if has_lists || labeller.is_some() {
-            // Neither JSON nor SSE, whatever the status (a `202` or `204` too): the proxy cannot
-            // find the results or the lists in it, so it can neither record nor filter them, and
-            // an unrecorded result or an unfiltered list must not reach the agent (ADR-0009). An
-            // empty body (a redirect, a `202`, say) carries nothing and keeps its status; any
-            // other body fails closed, as a client may still read it as an answer.
+        } else if reads_answers {
+            // Neither JSON nor SSE, whatever the status (a `202` too): the proxy cannot find
+            // the results or the lists in it, so it can neither record nor filter them, and an
+            // unrecorded result or an unfiltered list must not reach the agent (ADR-0009). Such
+            // a body is never relayed: an empty one (a redirect, a `202`, say) carries nothing
+            // and keeps its status; any other fails closed, as a client may still read it as an
+            // answer, to this request or to a call remembered while it was read.
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
-            match read_upstream_body(resp, state.max_upstream_body, deadline).await {
+            let read = read_upstream_body(resp, state.max_upstream_body, deadline).await;
+            // What is pending once the body is in, not as the headers arrived.
+            let lists_now = lists.may_answer();
+            let own_calls = labeller
+                .as_ref()
+                .is_some_and(|l| !l.failure_replies().is_empty());
+            match read {
                 Ok(b) if b.is_empty() && status.is_success() && !screened.replies.is_empty() => {
                     own_replies(&screened, is_batch)
                 }
@@ -2694,8 +2705,20 @@ async fn handle_post_inner(
                 {
                     session_unknown()
                 }
+                // An error with nothing of the request's own pending, and no list awaited:
+                // the status stays, the body is dropped.
+                Ok(_) | Err(UpstreamBodyError::TooLarge)
+                    if !status.is_success() && !lists_now && !own_calls =>
+                {
+                    tracing::warn!(
+                        content_type = ?content_type,
+                        status = %status,
+                        "upstream error body of another media type dropped"
+                    );
+                    build_response(status, &upstream_headers, Body::empty())
+                }
                 Ok(_) | Err(UpstreamBodyError::TooLarge) => match labeller.as_ref() {
-                    Some(labeller) if !has_lists => {
+                    Some(labeller) if !lists_now => {
                         tracing::error!(
                             content_type = ?content_type,
                             status = %status,

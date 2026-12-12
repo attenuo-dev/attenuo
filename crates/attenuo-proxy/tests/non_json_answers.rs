@@ -540,3 +540,24 @@ async fn the_proxys_own_replies_are_not_sent_after_an_error_status() {
         assert_eq!(got.0, 500, "{what}: {}", got.2);
     }
 }
+
+/// A request with nothing of its own pending (a `ping`), answered with an error status and a
+/// body of another type: the status stays, the body is dropped, as it may answer a call
+/// remembered while it was read. A success status with such a body fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_body_of_another_type_keeps_its_status_and_is_dropped() {
+    for t in TYPES {
+        let s = setup().await;
+        s.answer("ping", plain(503, t));
+        let (status, _, body) = s
+            .post(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+            .await;
+        assert_eq!((status, body.as_str()), (503, ""), "{t:?}");
+        s.answer("ping", plain(200, t));
+        let got = s
+            .post(json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            .await;
+        assert_withheld(&format!("{t:?}"), &got);
+        assert_eq!(got.0, 502, "{t:?}: {}", got.2);
+    }
+}
