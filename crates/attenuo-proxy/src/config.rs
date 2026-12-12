@@ -193,7 +193,10 @@ pub struct ProxyConfig {
     /// The keep time of a request awaited in a session whose `POST` ended without its answer:
     /// the upstream may still answer it on the listen stream or in another body of the session
     /// for this long ([`crate::label`]). A request whose `POST` is open stays awaited however
-    /// long it is open. Default [`crate::label::AWAITED_RESULT_TTL`] (10 minutes); not a
+    /// long it is open. Default [`crate::label::AWAITED_RESULT_TTL`] (10 minutes). Held
+    /// between [`crate::label::MIN_AWAITED_KEEP`] (1 second) and
+    /// [`crate::label::MAX_AWAITED_KEEP`] (1 hour): a value outside is raised or lowered to the
+    /// nearest, by [`ProxyConfig::with_awaited_keep`] and again when the proxy is built. Not a
     /// setting of the server's configuration, and never serialized.
     #[serde(skip, default = "default_awaited_keep")]
     pub awaited_keep: Duration,
@@ -376,9 +379,10 @@ impl ProxyConfig {
         self
     }
 
-    /// Set [`ProxyConfig::awaited_keep`].
+    /// Set [`ProxyConfig::awaited_keep`], held between [`crate::label::MIN_AWAITED_KEEP`] and
+    /// [`crate::label::MAX_AWAITED_KEEP`].
     pub fn with_awaited_keep(mut self, keep: Duration) -> Self {
-        self.awaited_keep = keep;
+        self.awaited_keep = crate::label::clamp_keep(keep);
         self
     }
 

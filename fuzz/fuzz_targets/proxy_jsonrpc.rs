@@ -438,6 +438,9 @@ fn world() -> &'static World {
         // libFuzzer's own `main` does not ignore SIGPIPE as a Rust program's does, so a write
         // to a connection the other side closed (the proxy and the upstream run here) would
         // end the process with no report of what failed. Ignore it, as a Rust `main` would.
+        // Declared here rather than taken from a crate the fuzz targets do not depend on. Sound
+        // on Linux and macOS, the platforms cargo-fuzz runs on: both have C `signal` with this
+        // shape, SIGPIPE 13 and SIG_IGN 1. Not for any other platform.
         extern "C" {
             fn signal(signum: i32, handler: usize) -> usize;
         }

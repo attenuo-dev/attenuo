@@ -20,6 +20,8 @@ const BEARER: &str = "t";
 const OTHER_BEARER: &str = "other";
 /// A sub-agent of [`BEARER`]'s run: the same root lease, its own last hop.
 const CHILD_BEARER: &str = "child";
+/// Another sub-agent of [`BEARER`]'s run.
+const CHILD2_BEARER: &str = "child2";
 const SID: &str = "unawaited-session";
 const JSON: &str = "application/json";
 const SSE: &str = "text/event-stream";
@@ -129,6 +131,21 @@ async fn upstream(script: Arc<Script>) -> Spawned {
                 r
             };
             if method == "initialize" {
+                // A client named `sess-...` is given that session id.
+                let named = req["params"]["clientInfo"]["name"]
+                    .as_str()
+                    .filter(|n| n.starts_with("sess-"))
+                    .map(str::to_owned);
+                if let Some(sid) = named {
+                    let result = json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": {},
+                        "serverInfo": {"name": "u", "version": "1"}}});
+                    let mut r =
+                        ([(header::CONTENT_TYPE, JSON)], result.to_string()).into_response();
+                    r.headers_mut()
+                        .insert("mcp-session-id", sid.parse().unwrap());
+                    return r;
+                }
                 if script
                     .init_sse_empty
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -281,11 +298,22 @@ impl Harness {
                 8,
             )
             .unwrap();
+        let child2 = chain
+            .extend(
+                attenuo_core::AgentId::new("agent:child2"),
+                chain.hops[0].capabilities.clone(),
+                time::OffsetDateTime::now_utc(),
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new("lease-child2"),
+                8,
+            )
+            .unwrap();
         let authorizer = Arc::new(
             StaticAuthorizer::new()
                 .with_chain(BEARER, chain)
                 .with_chain(OTHER_BEARER, other)
                 .with_chain(CHILD_BEARER, child)
+                .with_chain(CHILD2_BEARER, child2)
                 .with_hidden_tools(&["read_secret"]),
         );
         let config = configure(
@@ -356,6 +384,53 @@ impl Harness {
             .map(|v| v.to_str().unwrap().to_owned())
             .unwrap_or_default();
         (status, ct, resp.text().await.unwrap())
+    }
+
+    /// `POST` `msg` as `bearer` in `session`; the whole response.
+    async fn post_raw(&self, bearer: &str, session: &str, msg: Value) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(self.proxy.url("/mcp/s"))
+            .bearer_auth(bearer)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session)
+            .json(&msg)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Open the session `sess-{name}` as `bearer`; its id.
+    async fn open_session(&self, bearer: &str, name: &str) -> &'static str {
+        let sid: &'static str = Box::leak(format!("sess-{name}").into_boxed_str());
+        let (status, _, body) = self
+            .post_as(
+                bearer,
+                None,
+                json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": sid, "version": "0"}}}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        sid
+    }
+
+    /// Release the held answers until every one of `posts` ended; their bodies.
+    async fn release_all(&self, posts: Vec<tokio::task::JoinHandle<(u16, String)>>) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !posts.iter().all(|p| p.is_finished()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "held answers never ended"
+            );
+            self.script.release.notify_one();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut out = Vec::new();
+        for p in posts {
+            out.push(p.await.unwrap().1);
+        }
+        out
     }
 
     /// Open the listen stream; what the client reads on it is collected.
@@ -1379,7 +1454,7 @@ async fn a_sibling_cannot_push_out_or_lock_out_another_agent() {
 /// keep time ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_answered_on_its_own_open_stream_after_the_keep_time_is_recorded() {
-    let keep = Duration::from_millis(600);
+    let keep = attenuo_proxy::label::MIN_AWAITED_KEEP;
     let h = Harness::start_configured(
         |s| {
             s.hold_calls
@@ -1423,4 +1498,111 @@ async fn a_call_answered_on_its_own_open_stream_after_the_keep_time_is_recorded(
     let recorded = h.authorizer.recorded_results();
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0].call.tool, "read_stream");
+}
+
+fn ping(id: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "ping"})
+}
+
+/// A batch of `n` pings with ids `{tag}-0`, `{tag}-1`, ...
+fn pings(tag: &str, n: usize) -> Value {
+    Value::Array((0..n).map(|i| ping(&format!("{tag}-{i}"))).collect())
+}
+
+/// A run awaits at most 1,024 requests over all its sessions, and one agent of it at most half
+/// of that: a request past a bound gets `429` `too_many_awaited` with `Retry-After: 1`. An
+/// agent at its bound leaves its siblings the rest of the run, and a full run leaves other
+/// runs untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_bounded_over_its_sessions_and_told_when_to_retry() {
+    let h = Harness::start_with(|s| {
+        s.hold_batches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    let mut sessions = Vec::new();
+    for k in 0..5 {
+        sessions.push(h.open_session(BEARER, &k.to_string()).await);
+    }
+    let too_many = |resp: reqwest::Response| async move {
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["code"], "too_many_awaited", "{v}");
+        assert!(v["id"].is_null(), "{v}");
+    };
+    // The parent fills its half of the run, a session's share in each of four sessions.
+    let mut held = Vec::new();
+    for (k, sid) in sessions[..4].iter().enumerate() {
+        held.push(h.spawn_post(BEARER, Some(sid), pings(&format!("p{k}"), 128)));
+    }
+    h.until_seen("batch", 4).await;
+    too_many(h.post_raw(BEARER, sessions[4], ping("p-more")).await).await;
+    // A sub-agent still has the other half.
+    let resp = h.post_raw(CHILD_BEARER, sessions[4], ping("c-first")).await;
+    assert_eq!(resp.status(), 202);
+    for (k, sid) in sessions[..4].iter().enumerate() {
+        held.push(h.spawn_post(CHILD_BEARER, Some(sid), pings(&format!("c{k}"), 128)));
+    }
+    h.until_seen("batch", 8).await;
+    // The run is full: a third agent of it is told to retry, another run is not.
+    too_many(h.post_raw(CHILD2_BEARER, sessions[4], ping("c2")).await).await;
+    let theirs = h.open_session(OTHER_BEARER, "other").await;
+    let resp = h.post_raw(OTHER_BEARER, theirs, ping("o")).await;
+    assert_eq!(resp.status(), 202);
+    for got in h.release_all(held).await {
+        assert!(!got.contains("too_many_awaited"), "{got}");
+    }
+    // Answered, the run has room again.
+    let resp = h
+        .post_raw(CHILD2_BEARER, sessions[4], ping("c2-again"))
+        .await;
+    assert_eq!(resp.status(), 202);
+}
+
+/// A token whose lease is no longer live gets the lease refusal (`401`), not `429`, even at
+/// its bound: the lease is checked before a request is refused as one too many. In a batch,
+/// every refused request carries the lease refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_agent_at_its_bound_gets_the_lease_refusal() {
+    let h = Harness::start_with(|s| {
+        s.hold_batches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    let flood = h.spawn_post(BEARER, Some(SID), pings("f", 128));
+    h.until_seen("batch", 1).await;
+    assert_eq!(fresh_ping(&h, BEARER, "live").await.0, 429);
+    h.authorizer.revoke(BEARER);
+    let (status, got) = fresh_ping(&h, BEARER, "revoked").await;
+    assert_eq!(status, 401, "{got}");
+    let (status, _, got) = h.post(Value::Array(vec![ping("b1"), ping("b2")])).await;
+    assert_eq!(status, 200, "{got}");
+    assert!(!got.contains("too_many_awaited"), "{got}");
+    assert_eq!(got.matches(r#""code":"lease_revoked""#).count(), 2, "{got}");
+    assert_eq!(h.seen().iter().filter(|m| *m == "batch").count(), 1);
+    h.release_all(vec![flood]).await;
+}
+
+/// The proxy answers a call itself with `label_error` when the upstream's body cannot be
+/// read, while the upstream may still send the real result: the call's id stays refused, and
+/// that result, sent on the listen stream, is dropped and counted, never relayed or recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_answered_with_label_error_keeps_its_id_and_drops_the_real_result() {
+    let h = Harness::start().await;
+    h.answer("tools/call", answer(200, JSON, "not json {"));
+    let listen = h.listen().await;
+    let (status, _, got) = h.post(call(json!(5), "read_file")).await;
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("label_error"), "{got}");
+    let (status, _, got) = h
+        .post(json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+        .await;
+    assert_eq!(status, 400, "{got}");
+    let (_, before) = h.authorizer.dropped_responses();
+    h.push(&[result_with(json!(5), "late-real")], "after-late");
+    let seen = listen.until("after-late").await;
+    assert!(!seen.contains("late-real"), "{seen}");
+    assert_eq!(h.authorizer.dropped_responses().1, before + 1);
+    assert!(h.authorizer.recorded_results().is_empty());
 }

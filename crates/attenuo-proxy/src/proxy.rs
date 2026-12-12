@@ -36,8 +36,9 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    label_stream, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, PendingResult,
-    ResultScope, LABELLED_METHODS, MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
+    json_len, label_stream, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller,
+    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_RESULTS_PER_SESSION,
+    MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
 use crate::records::{Admission, RecordWindow};
@@ -77,9 +78,10 @@ pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
 const UPSTREAM_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reason code (JSON-RPC `data.reason`, HTTP 429) of a request sent with a session id while
-/// its agent, session or run, or the proxy, awaits as many answers as it may
-/// ([`crate::label::MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds). A request awaited
-/// while its `POST` is open is never dropped to make room, so the new one is refused.
+/// its agent, session, run or upstream, or the proxy, awaits as many answers, or bytes of
+/// requests, as it may ([`crate::label::MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds).
+/// A request awaited while its `POST` is open is never dropped to make room, so the new one is
+/// refused. A token whose lease is not live gets the lease refusal instead.
 pub const REASON_TOO_MANY_AWAITED: &str = "too_many_awaited";
 
 /// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
@@ -2520,16 +2522,46 @@ async fn handle_post_inner(
     // id longer than `MAX_REQUEST_ID_BYTES`, and every request past the first
     // `MAX_AWAITED_RESULTS_PER_SESSION`, whose ids are not even copied.
     let scope = ResultScope::new(server, session_id, chain);
-    let asked: Vec<Value> = messages
+    let asking: Vec<&Value> = messages
         .iter()
         .filter(|m| asks(m))
         .take(MAX_AWAITED_RESULTS_PER_SESSION + 1)
-        .filter_map(|m| m.get("id").cloned())
         .collect();
-    let reservation = state.awaited.reserve(&scope, &asked, Instant::now());
+    let asked: Vec<Value> = asking.iter().filter_map(|m| m.get("id").cloned()).collect();
+    // What each entry is charged while held: its request and the chain it keeps, as JSON.
+    let chain_bytes = json_len(chain);
+    let bytes: Vec<usize> = asking
+        .iter()
+        .map(|m| json_len(*m).saturating_add(chain_bytes))
+        .collect();
+    let reservation = state
+        .awaited
+        .reserve_sized(&scope, &asked, &bytes, Instant::now());
     // Until the request is sent, dropping the hold releases the entries; after, it leaves
     // those not answered behind. It goes with the body, so the `POST` ends with its body.
     let mut hold = Hold::new(state.awaited.clone(), scope.clone(), reservation.owner);
+    // A request refused here is refused for a token whose lease is live only: a revoked or
+    // expired one gets the lease refusal (`401` for a single message), as it would have once
+    // screened, and never `429` or `400`. The check is cached for the screening below.
+    let refused_first = messages
+        .iter()
+        .filter(|m| asks(m))
+        .enumerate()
+        .find(|(i, _)| !matches!(reservation.ids.get(*i), Some(Ok(()))))
+        .map(|(_, m)| refused_tool_name(method_of(m)));
+    if let Some(tool) = refused_first {
+        let now = state.clock.now_utc();
+        let check = state.authorizer.check_active(chain, now).await;
+        if let Err(e) = &check {
+            screened.lease_refusal =
+                record_lease_refusal(state, who, server, session_id, tool, e, now).await;
+        }
+        screened.lease_check = Some(check);
+    }
+    let lease_refused = match &screened.lease_check {
+        Some(Err(e)) => Some(unauthorized_body(Value::Null, e, screened.lease_refusal)),
+        _ => None,
+    };
     let mut verdicts = reservation.ids.into_iter();
     let messages: Vec<Value> = messages
         .into_iter()
@@ -2537,22 +2569,21 @@ async fn handle_post_inner(
             if !asks(m) {
                 return true;
             }
-            match verdicts.next() {
-                Some(Ok(())) => true,
-                Some(Err(why)) => {
-                    screened.replies.push(id_refused(why));
-                    false
-                }
-                None => {
-                    screened.replies.push(id_refused(IdRefused::TooMany));
-                    false
-                }
-            }
+            let why = match verdicts.next() {
+                Some(Ok(())) => return true,
+                Some(Err(why)) => why,
+                None => IdRefused::TooMany,
+            };
+            screened
+                .replies
+                .push(lease_refused.clone().unwrap_or_else(|| id_refused(why)));
+            false
         })
         .collect();
     // A single request refused for its id: `400`, as a request the proxy cannot take; `429`
-    // when it was refused because too many requests are awaited, so the client backs off.
-    if !is_batch && messages.is_empty() {
+    // when it was refused because too many requests are awaited, so the client backs off. A
+    // token whose lease is not live gets `401` below instead.
+    if !is_batch && messages.is_empty() && lease_refused.is_none() {
         if let Some(reply) = screened.replies.pop() {
             if reply["error"]["data"]["code"] == REASON_TOO_MANY_AWAITED {
                 let mut resp = json_response(StatusCode::TOO_MANY_REQUESTS, &reply);
@@ -2900,6 +2931,7 @@ fn id_refused(why: IdRefused) -> Value {
         IdRefused::InUse => "a request with this id is still awaited".to_owned(),
         IdRefused::Repeated => "the batch holds this id twice".to_owned(),
         IdRefused::TooLong => format!("the id is longer than {MAX_REQUEST_ID_BYTES} bytes"),
+        IdRefused::NotAnId => "the id is not a string or a number".to_owned(),
         IdRefused::TooMany => {
             format!("more than {MAX_AWAITED_RESULTS_PER_SESSION} requests in one batch")
         }
@@ -3566,6 +3598,8 @@ async fn buffer_and_rewrite(
             tracing::warn!(withheld, "results withheld: they could not be labelled");
         }
     }
+    // The answers admitted are relayed now (those the proxy replaced are spent already).
+    lists.commit();
 
     if !screened.replies.is_empty() || (is_batch && !value.is_array()) {
         let mut items = match value {
@@ -3785,8 +3819,8 @@ struct EchoCheck {
     credential: UpstreamCredential,
     server: String,
     authorizer: Arc<dyn Authorizer>,
-    /// The labeller of the stream, whose own requests not answered yet are left behind when
-    /// the stream is cut.
+    /// The labeller of the stream: when the stream is cut, the answers the cut chunk took are
+    /// spent, and its own requests not answered yet are left behind ([`Labeller::cut`]).
     strike: Option<Labeller>,
 }
 
@@ -3805,7 +3839,7 @@ fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
             Ok(chunk) if echo.credential.appears_in(&chunk) => {
                 *cut = true;
                 if let Some(l) = &echo.strike {
-                    l.leave_own();
+                    l.cut();
                 }
                 report_secret_echo(&echo.server, echo.authorizer.as_ref());
                 Ok(Bytes::from(crate::sse::message_event(&secret_echo_error())))
