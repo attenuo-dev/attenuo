@@ -97,7 +97,8 @@ sdk_typescript() {
 crates_dry_run() {
   local dirty=()
   if [[ "${ALLOW_DIRTY:-}" == 1 ]]; then dirty=(--allow-dirty); fi
-  cargo publish --dry-run --workspace --locked "${dirty[@]}"
+  # "${dirty[@]+...}": an empty array is "unbound" under `set -u` in bash before 4.4 (macOS).
+  cargo publish --dry-run --workspace --locked ${dirty[@]+"${dirty[@]}"}
   # The .crate files and unpacked copies are not needed afterwards.
   rm -rf "${CARGO_TARGET_DIR:-$ROOT/target}/package"
 }

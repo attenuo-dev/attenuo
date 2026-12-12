@@ -2416,12 +2416,8 @@ fn a_platform_key_file_or_retired_keys_directory_others_may_change_is_refused() 
     let e = platform_read(&dir).unwrap_err();
     assert!(e.contains("is not a regular file"), "{e}");
     std::fs::remove_dir(dir.join(SIGNING_FILE)).unwrap();
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        dir.join(SIGNING_FILE),
-        rustix::fs::Mode::from_raw_mode(0o600),
-    )
-    .unwrap();
+    // The `mkfifo` command, not `rustix::fs::mkfifoat`, which rustix lacks on Apple targets.
+    crate::test_mkfifo(&dir.join(SIGNING_FILE));
     let e = platform_read(&dir).unwrap_err();
     assert!(
         e.contains("is not a regular file"),
