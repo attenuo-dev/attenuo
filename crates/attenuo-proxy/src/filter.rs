@@ -184,9 +184,9 @@ pub fn filter_list_response(
 /// Does a response `id` answer the request `id`? Only when the two are the same JSON value:
 /// `"5"` does not answer `5`, nor `5.0` answer `5`. Some clients match ids more loosely (a
 /// JavaScript client reads `1.0` as `1`), so the proxy drops every response whose id is not
-/// exactly the id of a request it forwarded and still awaits (see `label.rs`); what is left can
-/// only reach the request whose id it carries, and the list filter and the labeller compare
-/// the same way.
+/// exactly the id of a request it forwarded and still awaits, and never awaits two ids a
+/// client may read as one (see `label.rs`); what is left can only reach the request whose id
+/// it carries, and the list filter and the labeller compare the same way.
 pub(crate) fn same_id(request: &Value, response: &Value) -> bool {
     request == response
 }

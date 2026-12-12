@@ -27,7 +27,7 @@ use crate::auth::{
 };
 use crate::config::ProxyConfig;
 use crate::credential::UpstreamCredential;
-use crate::filter::{list_kinds_by_shape, ListFilter, ListKind};
+use crate::filter::{list_kinds_by_shape, same_id, ListFilter, ListKind};
 use crate::guard::{disown_stream, disown_stream_end, guard_stream, StreamEndCause, StreamGuard};
 use crate::jsonrpc::{
     self, approval_required_response, attenuo_error, denied_response, denied_response_with, id_of,
@@ -36,12 +36,12 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    label_stream, AwaitedResults, BodyAnswers, Labeller, PendingResult, ResultScope,
-    LABELLED_METHODS,
+    label_stream, AwaitedResults, BodyAnswers, Forwarded, IdRefused, Labeller, PendingResult,
+    ResultScope, LABELLED_METHODS, MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
 use crate::records::{Admission, RecordWindow};
-use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen, ToolsAnswers};
+use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
     session_digest, session_tag, BindOutcome, SessionCheck, SessionOwner, SessionRegistry,
 };
@@ -1095,6 +1095,11 @@ enum UpstreamFailure {
 }
 
 impl UpstreamFailure {
+    /// Did the request surely not reach the upstream: no connection was made?
+    fn never_sent(&self) -> bool {
+        matches!(self, UpstreamFailure::Transport(e) if e.is_connect())
+    }
+
     fn reason(&self) -> &'static str {
         match self {
             UpstreamFailure::Transport(_) => REASON_UPSTREAM_UNREACHABLE,
@@ -1953,7 +1958,6 @@ async fn passthrough_request(
                     authorizer: state.authorizer.clone(),
                     chain: chain.clone(),
                     server: server.clone(),
-                    answers: ToolsAnswers::ByShape,
                 });
                 stream_response_sse(
                     resp,
@@ -2500,6 +2504,47 @@ async fn handle_post_inner(
         upstream_credential: upstream.credential_kind(),
         ..Screened::default()
     };
+    // Every request is awaited from now until it is answered, in its scope (upstream,
+    // session, run), where its answer may come in this body, on the `GET` listen stream, or
+    // in another `POST` body of the scope. One entry per id: a request whose id is awaited
+    // already, or that this `POST` asked for before, would leave a stream two requests for
+    // one answer, so it is refused here, before it is screened or sent. So is an id longer
+    // than `MAX_REQUEST_ID_BYTES`.
+    let scope = ResultScope::new(server, session_id, chain);
+    let asked: Vec<Value> = messages
+        .iter()
+        .filter(|m| asks(m))
+        .filter_map(|m| m.get("id").cloned())
+        .collect();
+    let reservation = state.awaited.reserve(&scope, &asked, Instant::now());
+    let mut held = Held {
+        awaited: &state.awaited,
+        scope: &scope,
+        owner: reservation.owner,
+        armed: true,
+    };
+    let mut verdicts = reservation.ids.into_iter();
+    let messages: Vec<Value> = messages
+        .into_iter()
+        .filter(|m| {
+            if !asks(m) {
+                return true;
+            }
+            match verdicts.next() {
+                Some(Err(why)) => {
+                    screened.replies.push(id_refused(why));
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    // A single request refused for its id: `400`, as a request the proxy cannot take.
+    if !is_batch && messages.is_empty() {
+        if let Some(reply) = screened.replies.pop() {
+            return json_response(StatusCode::BAD_REQUEST, &reply);
+        }
+    }
     for msg in messages {
         // An allowed call before this message was re-checked before it was screened.
         screened.recheck |= !screened.allowed.is_empty();
@@ -2571,25 +2616,13 @@ async fn handle_post_inner(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    // The upstream may answer an allowed call on the `GET` listen stream instead (after a
-    // `202`, or on a resumed stream), or in the body of a later `POST` of the session:
-    // remember it before the upstream can see it. List requests likewise (SR-87), so their
-    // answer is filtered in a later `POST`'s body too. Both stay remembered when the request
-    // fails (unreachable, timed out, `401`/`407`): only an answer, or the entry's expiry,
-    // ends them, except for an answer withheld for holding the credential.
-    let scope = ResultScope::new(server, session_id, chain);
-    if !screened.results.is_empty() {
-        state
-            .awaited
-            .remember(&scope, chain, &screened.results, Instant::now());
-    }
-    if !screened.list_requests.is_empty() {
-        state
-            .awaited
-            .remember_lists(&scope, &screened.list_requests, Instant::now());
-    }
-    // Every other request too (`ping`, `initialize`, ...): a response is relayed only when it
-    // answers a request the proxy forwarded and still awaits.
+    // The reserved entries now say what they wait for: an allowed call, to be labelled
+    // wherever its answer comes; a list request (SR-87), to be filtered; any other request
+    // (`ping`, `initialize`, ...), whose answer only needs a request it answers. The entry of
+    // a request the proxy refused or answered itself is dropped. The entries stay when the
+    // request fails after it may have reached the upstream (timed out, `401`/`407`): only an
+    // answer, or the entry's expiry, ends them. They are dropped when the upstream could not
+    // be reached at all, or its answer was withheld for holding the credential.
     let own_ids: Vec<Value> = screened
         .forward
         .iter()
@@ -2599,16 +2632,23 @@ async fn handle_post_inner(
     let other_ids: Vec<Value> = own_ids
         .iter()
         .filter(|id| {
-            !screened.results.iter().any(|p| p.id == **id)
-                && !screened.list_requests.iter().any(|(l, _)| l == *id)
+            !screened.results.iter().any(|p| same_id(&p.id, id))
+                && !screened.list_requests.iter().any(|(l, _)| same_id(l, id))
         })
         .cloned()
         .collect();
-    if !other_ids.is_empty() {
-        state
-            .awaited
-            .remember_requests(&scope, &other_ids, Instant::now());
-    }
+    let forwarded = Forwarded {
+        chain,
+        calls: &screened.results,
+        lists: &screened.list_requests,
+        others: &other_ids,
+    };
+    state
+        .awaited
+        .settle(&scope, held.owner, forwarded, Instant::now());
+    let owner = held.owner;
+    // From here the request may reach the upstream: the entries outlive this handler.
+    held.armed = false;
     let up = upstream_span(state, server, &mut req_headers);
     let sent = Instant::now();
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
@@ -2622,19 +2662,20 @@ async fn handle_post_inner(
         Ok(r) => r,
         Err(f) => {
             // The calls were decided and allowed: their ids go with the failure, so the agent
-            // can name them (a refund, say). They stay awaited: the request may have reached
-            // the upstream, which may still answer on the listen stream.
+            // can name them (a refund, say). They stay awaited when the request may have
+            // reached the upstream, which may still answer on the listen stream; when no
+            // connection was made, nothing can answer them, and the client may send them again.
+            if f.never_sent() {
+                state.awaited.release(&scope, owner);
+            }
             let mut resp = upstream_error(f);
             add_decision_header(&mut resp, &screened.decision_ids);
             return resp;
         }
     };
     if upstream.echoes_secret_in_headers(resp.headers()) {
-        // Withheld: the allowed calls of this request are not awaited any more.
-        let now = Instant::now();
-        for p in &screened.results {
-            let _ = state.awaited.take(&scope, &p.id, now);
-        }
+        // Withheld: the requests of this `POST` are not awaited any more.
+        state.awaited.release(&scope, owner);
         return secret_echo_response(server, state.authorizer.as_ref());
     }
     if refuses_proxy_auth(resp.status()) {
@@ -2680,7 +2721,8 @@ async fn handle_post_inner(
         }
         let answers = Arc::new(
             BodyAnswers::post(own_ids, screened.list_requests.clone())
-                .claiming(state.awaited.clone(), scope),
+                .claiming(state.awaited.clone(), scope.clone())
+                .owned_by(owner),
         );
         let lists = answers.clone();
         let labeller = if !screened.results.is_empty() {
@@ -2750,7 +2792,6 @@ async fn handle_post_inner(
                 authorizer: state.authorizer.clone(),
                 chain: chain.clone(),
                 server: server.to_owned(),
-                answers: ToolsAnswers::Pending(lists.clone()),
             });
             stream_response_sse(
                 resp,
@@ -2774,9 +2815,7 @@ async fn handle_post_inner(
             let read = read_upstream_body(resp, state.max_upstream_body, deadline).await;
             // What is pending once the body is in, not as the headers arrived.
             let lists_now = lists.may_answer();
-            let own_calls = labeller
-                .as_ref()
-                .is_some_and(|l| !l.failure_replies().is_empty());
+            let own_calls = labeller.as_ref().is_some_and(Labeller::has_own_calls);
             match read {
                 Ok(b) if b.is_empty() && status.is_success() && !screened.replies.is_empty() => {
                     own_replies(&screened, is_batch)
@@ -2838,6 +2877,45 @@ async fn handle_post_inner(
     }
     .instrument(response_span)
     .await
+}
+
+/// The entries a `POST` reserved in [`AwaitedResults`] while it is screened: released when
+/// the handler returns before the request could reach the upstream.
+struct Held<'a> {
+    awaited: &'a AwaitedResults,
+    scope: &'a ResultScope,
+    owner: u64,
+    armed: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.awaited.release(self.scope, self.owner);
+        }
+    }
+}
+
+/// The refusal of a request whose id cannot be awaited ([`AwaitedResults::reserve`]). Its
+/// id is null: the id it carries may be that of a request still awaited, and the client must
+/// not take the refusal for that request's answer.
+fn id_refused(why: IdRefused) -> Value {
+    let detail = match why {
+        IdRefused::InUse => "a request with this id is still awaited".to_owned(),
+        IdRefused::Repeated => "the batch holds this id twice".to_owned(),
+        IdRefused::TooLong => format!("the id is longer than {MAX_REQUEST_ID_BYTES} bytes"),
+        IdRefused::TooMany => {
+            format!("more than {MAX_AWAITED_RESULTS_PER_SESSION} requests in one batch")
+        }
+    };
+    tracing::warn!(detail, "request refused before it was sent");
+    attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        "invalid_request",
+        format!("attenuo: invalid request: {detail}"),
+        None,
+    )
 }
 
 /// Is `msg` a request a client expects an answer to: a string `method` and a non-null `id`?
@@ -3363,7 +3441,7 @@ async fn buffer_and_rewrite(
         Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
     };
     let withheld = || {
-        // The request's own calls are answered by this body, which nobody gets.
+        // The request's own requests are answered by this body, which nobody gets.
         if let Some(l) = labeller {
             l.strike_own();
         }
@@ -3380,7 +3458,7 @@ async fn buffer_and_rewrite(
         Err(_)
             if bytes.is_empty()
                 && screened.list_requests.is_empty()
-                && labeller.is_none_or(|l| l.failure_replies().is_empty()) =>
+                && labeller.is_none_or(|l| !l.has_own_calls()) =>
         {
             if status.is_success() && !screened.replies.is_empty() {
                 // The proxy's own replies are then the whole answer.
@@ -3433,7 +3511,7 @@ async fn buffer_and_rewrite(
         // request's own calls fail closed, the proxy's own replies are the answer, and an
         // error status stays without the body.
         return match labeller {
-            Some(l) if !l.failure_replies().is_empty() => label_failure(screened, l, is_batch),
+            Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
             _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
             _ if !status.is_success() => build_response(status, &headers, Body::empty()),
             _ => {
@@ -3466,16 +3544,10 @@ async fn buffer_and_rewrite(
         tracing::debug!(removed, "filtered list result");
     }
     filter_lists_by_shape(&mut value, caps, server);
-    if state.screen_lists && !pending.is_empty() {
-        let answers = ToolsAnswers::Pending(lists.clone());
-        let hidden = screen_body(
-            state.authorizer.as_ref(),
-            chain,
-            server,
-            &answers,
-            &mut value,
-        )
-        .await;
+    // Screened by shape, as the capability filter above: an admitted list answer is screened
+    // whatever request it answers.
+    if state.screen_lists {
+        let hidden = screen_body(state.authorizer.as_ref(), chain, server, &mut value).await;
         if hidden > 0 {
             tracing::debug!(hidden, "list screen hid tools");
         }

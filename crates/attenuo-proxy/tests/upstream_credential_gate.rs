@@ -585,6 +585,34 @@ async fn a_forwarded_response_header_that_echoes_the_secret_is_withheld() {
     assert!(auth.recorded_results().is_empty());
 }
 
+/// An answer withheld for a header that echoes the secret answers nobody: its call is not
+/// awaited any more, so the client may send a request with the same id again.
+#[tokio::test]
+async fn a_withheld_answer_frees_its_id() {
+    let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
+    let up = scripted_upstream(
+        "application/json",
+        ok,
+        Some(("mcp-session-id", format!("sess-{SECRET}"))),
+        None,
+    )
+    .await;
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    for _ in 0..2 {
+        let resp = send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            None,
+            Some(read_call()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(auth.credential_echoes(), 2, "sent twice, withheld twice");
+}
+
 /// L4: a copy written with JSON escapes (`\/` for `/`) is found in the re-encoded body.
 #[tokio::test]
 async fn an_escaped_copy_in_a_json_answer_is_found() {

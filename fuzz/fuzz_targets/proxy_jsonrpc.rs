@@ -13,11 +13,15 @@
 //! - an oversized body is refused with 413, a malformed `Mcp-Session-Id` with 400;
 //! - a `tools/list` answer never reaches the client with a tool the chain cannot call;
 //! - a response (a `result` or an `error`, or an `id` and no string `method`) with an id
-//!   reaches the client only when that id is exactly one a client sent with a request, and
-//!   never with a string `method` beside it.
+//!   reaches the client only when it answers, exactly by id, a request the upstream received
+//!   in the same scope (router, `Mcp-Session-Id`; on the `GET` listen stream also the scope
+//!   without one) and no response passed for before; or when it is the proxy's own error for
+//!   a request of the same body the upstream never received. Never with a string `method`;
+//! - every relayed answer to an allowed call the upstream received is recorded.
 #![no_main]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -116,7 +120,22 @@ impl Authorizer for FuzzAuth {
     fn knows_tool(&self, server: &str, tool: &str) -> bool {
         server == SERVER && tool == "read_catalogued"
     }
+    async fn record_result(
+        &self,
+        _chain: &DelegationChain,
+        _call: &ToolCall,
+        _decision_id: uuid::Uuid,
+        _result: &Value,
+        _is_error: bool,
+        _now: OffsetDateTime,
+    ) -> std::result::Result<(), String> {
+        RECORDED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
+
+/// How many results the proxy recorded, over the process.
+static RECORDED: AtomicUsize = AtomicUsize::new(0);
 
 /// What the upstream does with the next request.
 #[derive(Debug, Clone)]
@@ -134,12 +153,20 @@ enum Upstream {
         content_type: String,
         body: Vec<u8>,
     },
+    /// Answer with these messages, whatever was asked (on a `GET` too), as JSON or SSE.
+    Answers {
+        status: u16,
+        sse: bool,
+        messages: Vec<Value>,
+    },
 }
 
 struct Shared {
     next: Upstream,
     /// Messages the upstream received that the chain does not permit.
     violations: Vec<String>,
+    /// Every message the upstream received for the current input.
+    received: Vec<Value>,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -152,6 +179,7 @@ fn shared() -> &'static Mutex<Shared> {
                 body: b"{}".to_vec(),
             },
             violations: Vec::new(),
+            received: Vec::new(),
         })
     })
 }
@@ -233,7 +261,9 @@ async fn upstream(headers: HeaderMap, body: Bytes) -> Response {
         check_received(m, &mut v);
     }
     sh.violations.extend(v);
+    sh.received.extend(msgs.iter().cloned());
     match sh.next.clone() {
+        Upstream::Answers { .. } => answers_response(&sh.next),
         Upstream::Raw {
             status,
             content_type,
@@ -304,6 +334,35 @@ async fn upstream(headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
+/// The response of an [`Upstream::Answers`] upstream.
+fn answers_response(next: &Upstream) -> Response {
+    let Upstream::Answers {
+        status,
+        sse,
+        messages,
+    } = next
+    else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::OK);
+    if *sse {
+        let text: String = messages.iter().map(|m| format!("data: {m}\n\n")).collect();
+        let mut r = (status, text).into_response();
+        r.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        r
+    } else {
+        (status, axum::Json(Value::Array(messages.clone()))).into_response()
+    }
+}
+
+async fn upstream_get() -> Response {
+    let next = shared().lock().unwrap().next.clone();
+    answers_response(&next)
+}
+
 struct World {
     rt: tokio::runtime::Runtime,
     routers: Vec<Router>,
@@ -320,7 +379,7 @@ fn world() -> &'static World {
         let addr: SocketAddr = rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let app = Router::new().route("/mcp", axum::routing::post(upstream));
+            let app = Router::new().route("/mcp", axum::routing::post(upstream).get(upstream_get));
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
@@ -450,8 +509,27 @@ fn message(u: &mut Unstructured<'_>) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+/// An answer for [`Upstream::Answers`]: a response with one of the ids requests use, a list
+/// or an empty result or an error, sometimes with a `method` beside it.
+fn planted(u: &mut Unstructured<'_>) -> Result<Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("jsonrpc".into(), json!("2.0"));
+    m.insert("id".into(), id(u)?);
+    match u.int_in_range(0u8..=2)? {
+        0 => m.insert("result".into(), listed_tools()),
+        1 => m.insert("result".into(), json!({})),
+        _ => m.insert("error".into(), json!({"code": -1, "message": "x"})),
+    };
+    if u.ratio(1u8, 8u8)? {
+        m.insert("method".into(), json!("ping"));
+    }
+    Ok(Value::Object(m))
+}
+
 #[derive(Debug)]
 struct Input {
+    /// A `GET` (the listen stream) instead of a `POST`.
+    listen: bool,
     router: usize,
     body: Vec<u8>,
     auth: Option<String>,
@@ -494,7 +572,14 @@ impl<'a> Arbitrary<'a> for Input {
         } else {
             None
         };
-        let upstream = if u.ratio(3u8, 4u8)? {
+        let upstream = if u.ratio(1u8, 4u8)? {
+            let n = u.int_in_range(0usize..=4)?;
+            Upstream::Answers {
+                status: *u.choose(&[200u16, 202, 400])?,
+                sse: u.arbitrary()?,
+                messages: (0..n).map(|_| planted(u)).collect::<Result<Vec<_>>>()?,
+            }
+        } else if u.ratio(2u8, 3u8)? {
             Upstream::Echo {
                 js_ids: u.arbitrary()?,
                 sse: u.arbitrary()?,
@@ -519,6 +604,7 @@ impl<'a> Arbitrary<'a> for Input {
             }
         };
         Ok(Input {
+            listen: u.ratio(1u8, 6u8)?,
             router: u.int_in_range(0usize..=1)?,
             body,
             auth,
@@ -529,24 +615,88 @@ impl<'a> Arbitrary<'a> for Input {
     }
 }
 
-/// How many request ids [`sent_ids`] keeps; past it the response check stops, since an id
-/// left out could still be awaited from an earlier run.
-const SENT_IDS_CAP: usize = 1 << 16;
-
-/// The ids (string or number, keyed by [`id_key`]) of every request a client sent in this
-/// process: responses may answer one sent earlier, which the proxy still awaits.
-fn sent_ids() -> &'static Mutex<HashSet<String>> {
-    static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashSet::new()))
+/// What a request the upstream received waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// An allowed call, whose answer is recorded.
+    Call,
+    Other,
 }
 
-/// The key of a string or number id: its JSON text, with `-0.0` and `0.0` one key, as they
-/// are one JSON value to `serde_json`. Other ids have none.
-fn id_key(id: &Value) -> Option<String> {
-    match id {
-        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => Some("0.0".into()),
-        Value::Number(_) | Value::String(_) => Some(id.to_string()),
-        _ => None,
+/// A request the upstream received, not answered yet: its id, what it waits for, and when it
+/// was received.
+struct Entry {
+    id: Value,
+    kind: Kind,
+    seq: u64,
+}
+
+/// A scope of the model: the router and the `Mcp-Session-Id`.
+type Scope = (usize, Option<String>);
+
+/// The model of what the proxy awaits: every request the upstream received, per scope, until
+/// a response to it passes. It may hold more than the proxy (entries the proxy evicted or that
+/// expired), never less, so a response the proxy relays must take one of its entries.
+#[derive(Default)]
+struct Model {
+    scopes: HashMap<Scope, Vec<Entry>>,
+    len: usize,
+    next_seq: u64,
+}
+
+/// How many entries [`Model`] keeps; past it the response check stops.
+const MODEL_CAP: usize = 1 << 16;
+
+fn model() -> &'static Mutex<Model> {
+    static M: OnceLock<Mutex<Model>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Model::default()))
+}
+
+/// The methods whose answers the proxy records (`LABELLED_METHODS`).
+const LABELLED: &[&str] = &[
+    "tools/call",
+    "resources/read",
+    "prompts/get",
+    "completion/complete",
+];
+
+impl Model {
+    fn add(&mut self, scope: &Scope, msg: &Value) {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(id) = msg.get("id").filter(|i| !i.is_null()) else {
+            return;
+        };
+        let kind = if LABELLED.contains(&method) {
+            Kind::Call
+        } else {
+            Kind::Other
+        };
+        self.next_seq += 1;
+        self.len += 1;
+        self.scopes.entry(scope.clone()).or_default().push(Entry {
+            id: id.clone(),
+            kind,
+            seq: self.next_seq,
+        });
+    }
+
+    /// Take the newest entry for exactly `id` in `scopes`.
+    fn take(&mut self, scopes: &[Scope], id: &Value) -> Option<Kind> {
+        let (scope, i, _) = scopes
+            .iter()
+            .filter_map(|s| {
+                let v = self.scopes.get(s)?;
+                v.iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.id == *id)
+                    .map(|(i, e)| (s.clone(), i, e.seq))
+                    .max_by_key(|(_, _, seq)| *seq)
+            })
+            .max_by_key(|(_, _, seq)| *seq)?;
+        self.len -= 1;
+        Some(self.scopes.get_mut(&scope)?.remove(i).kind)
     }
 }
 
@@ -600,9 +750,14 @@ fn tool_names_in(body: &[u8]) -> Vec<String> {
 
 fuzz_target!(|input: Input| {
     let w = world();
-    shared().lock().unwrap().next = input.upstream.clone();
+    {
+        let mut sh = shared().lock().unwrap();
+        sh.next = input.upstream.clone();
+        sh.received.clear();
+    }
+    let recorded_before = RECORDED.load(Ordering::SeqCst);
     let mut req = Request::builder()
-        .method("POST")
+        .method(if input.listen { "GET" } else { "POST" })
         .uri(format!("/mcp/{SERVER}"))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream");
@@ -642,27 +797,36 @@ fuzz_target!(|input: Input| {
         .as_deref()
         .and_then(|a| HeaderValue::from_str(a).ok().map(|_| a))
         .is_some_and(|a| a == format!("Bearer {TOKEN}") || a == format!("DPoP {TOKEN}"));
-    // The ids of the requests in this body, as the proxy reads them.
-    let checks_ids = {
-        let mut sent = sent_ids().lock().unwrap();
-        if let Ok(v) = serde_json::from_slice::<Value>(&input.body) {
-            let msgs = match v {
-                Value::Array(a) => a,
-                v => vec![v],
-            };
-            for m in &msgs {
-                if m.get("method").is_some_and(Value::is_string) {
-                    if let Some(k) = m.get("id").and_then(id_key) {
-                        if sent.len() < SENT_IDS_CAP {
-                            sent.insert(k);
-                        }
-                    }
-                }
-            }
-        }
-        sent.len() < SENT_IDS_CAP
+    // The scope the proxy keys this request's entries by.
+    let valid_sessions: Vec<&Vec<u8>> = input
+        .sessions
+        .iter()
+        .filter(|s| HeaderValue::from_bytes(s).is_ok())
+        .collect();
+    let session = match valid_sessions.as_slice() {
+        [one] => Some(String::from_utf8_lossy(one).into_owned()),
+        _ => None,
     };
-    let req = req.body(Body::from(input.body.clone())).unwrap();
+    let scope: Scope = (input.router, session.clone());
+    // The ids of the requests in this body: the proxy's own errors may carry one that the
+    // upstream never received.
+    let body_ids: Vec<Value> = if input.listen {
+        Vec::new()
+    } else {
+        match serde_json::from_slice::<Value>(&input.body) {
+            Ok(Value::Array(a)) => a,
+            Ok(v) => vec![v],
+            Err(_) => Vec::new(),
+        }
+        .iter()
+        .filter_map(|m| m.get("id").cloned())
+        .collect()
+    };
+    let req = if input.listen {
+        req.body(Body::empty()).unwrap()
+    } else {
+        req.body(Body::from(input.body.clone())).unwrap()
+    };
     let router = w.routers[input.router].clone();
     let (status, body) = w.rt.block_on(async move {
         let fut = async {
@@ -678,7 +842,13 @@ fuzz_target!(|input: Input| {
             .expect("proxy request hung")
     });
 
-    let violations = std::mem::take(&mut shared().lock().unwrap().violations);
+    let (violations, received) = {
+        let mut sh = shared().lock().unwrap();
+        (
+            std::mem::take(&mut sh.violations),
+            std::mem::take(&mut sh.received),
+        )
+    };
     assert!(violations.is_empty(), "{violations:#?}");
     if authed {
         if session_sent && !session_valid {
@@ -687,7 +857,7 @@ fuzz_target!(|input: Input| {
                 StatusCode::BAD_REQUEST,
                 "bad Mcp-Session-Id not refused"
             );
-        } else if input.body.len() > MAX_BODY && status != StatusCode::NOT_FOUND {
+        } else if !input.listen && input.body.len() > MAX_BODY && status != StatusCode::NOT_FOUND {
             assert_eq!(
                 status,
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -697,8 +867,23 @@ fuzz_target!(|input: Input| {
     } else {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    if checks_ids {
-        let sent = sent_ids().lock().unwrap();
+    let mut model = model().lock().unwrap();
+    for m in &received {
+        model.add(&scope, m);
+    }
+    if model.len < MODEL_CAP {
+        // The listen stream also takes answers awaited without a session id.
+        let mut scopes = vec![scope.clone()];
+        if input.listen && session.is_some() {
+            scopes.push((input.router, None));
+        }
+        // The ids of the requests the upstream received (a client's response has an id too).
+        let received_ids: Vec<&Value> = received
+            .iter()
+            .filter(|m| m.get("method").is_some_and(Value::is_string))
+            .filter_map(|m| m.get("id"))
+            .collect();
+        let mut calls_answered = 0;
         for m in messages_in(&body) {
             let shaped = m.get("result").is_some()
                 || m.get("error").is_some()
@@ -713,15 +898,33 @@ fuzz_target!(|input: Input| {
                 !m.get("method").is_some_and(Value::is_string),
                 "a message that is both a request and a response was relayed: {m}"
             );
-            if let Some(k) = id_key(id) {
-                assert!(
-                    sent.contains(&k),
-                    "a response to an id no client sent was relayed: {m}"
-                );
+            // The proxy's own denial of a call whose answer it could not record answers the
+            // call without a record.
+            let label_error = m.pointer("/error/data/reason") == Some(&json!("label_error"));
+            match model.take(&scopes, id) {
+                Some(Kind::Call) if !label_error => calls_answered += 1,
+                Some(Kind::Call) => {}
+                Some(Kind::Other) => {}
+                None => assert!(
+                    m.get("error").is_some()
+                        && body_ids.contains(id)
+                        && !received_ids.contains(&id),
+                    "a response that answers no request awaited in its scope was relayed: {m}\n\
+                     ids in the request: {body_ids:?}\nids received: {received_ids:?}"
+                ),
             }
         }
+        let recorded = RECORDED.load(Ordering::SeqCst) - recorded_before;
+        assert!(
+            recorded >= calls_answered,
+            "{calls_answered} answers to calls relayed, {recorded} recorded"
+        );
     }
-    if matches!(input.upstream, Upstream::Echo { .. }) {
+    drop(model);
+    if matches!(
+        input.upstream,
+        Upstream::Echo { .. } | Upstream::Answers { .. }
+    ) {
         for name in tool_names_in(&body) {
             assert_ne!(
                 name, "delete_repo",

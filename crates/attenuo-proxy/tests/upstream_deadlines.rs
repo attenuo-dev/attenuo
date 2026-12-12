@@ -53,12 +53,16 @@ fn client() -> reqwest::Client {
 }
 
 async fn post_list(proxy: &Spawned) -> reqwest::Response {
+    post_list_with_id(proxy, 1).await
+}
+
+async fn post_list_with_id(proxy: &Spawned, id: u64) -> reqwest::Response {
     client()
         .post(proxy.url(&format!("/mcp/{SERVER}")))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .bearer_auth("tok")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+        .body(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}).to_string())
         .send()
         .await
         .unwrap()
@@ -83,7 +87,11 @@ async fn reason_of(resp: reqwest::Response) -> String {
 }
 
 fn tools_list_result() -> String {
-    json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read_file"}]}}).to_string()
+    tools_list_result_for(&json!(1))
+}
+
+fn tools_list_result_for(id: &Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "read_file"}]}}).to_string()
 }
 
 /// An upstream that accepts connections and never sends a byte: `504 upstream_timeout` at
@@ -127,23 +135,30 @@ async fn a_refused_connection_is_still_unreachable() {
     let resp = post_list(&proxy).await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
+    // Nothing was sent, so nothing awaits an answer: the client may send the same id again.
+    let resp = post_list(&proxy).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
 }
 
 /// An upstream that accepts the request but sends its headers after the deadline: `504`.
-/// The same upstream answering in time is relayed as usual.
+/// The same upstream answering in time is relayed as usual. The request timed out after it
+/// was sent, so the upstream may still answer it on the listen stream: its id stays awaited,
+/// and a new request with that id is refused until then.
 #[tokio::test]
 async fn headers_after_the_deadline_time_out() {
     let delay = Arc::new(std::sync::Mutex::new(LATE));
     let d = delay.clone();
     let up = spawn_router(Router::new().route(
         "/mcp",
-        post(move || {
+        post(move |body: Bytes| {
             let wait = *d.lock().unwrap();
             async move {
+                let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
                 tokio::time::sleep(wait).await;
                 Response::builder()
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(tools_list_result()))
+                    .body(Body::from(tools_list_result_for(&id)))
                     .unwrap()
             }
         }),
@@ -158,6 +173,12 @@ async fn headers_after_the_deadline_time_out() {
 
     *delay.lock().unwrap() = Duration::ZERO;
     let resp = post_list(&proxy).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["data"]["code"], "invalid_request");
+    assert_eq!(body["id"], Value::Null);
+
+    let resp = post_list_with_id(&proxy, 2).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["result"]["tools"][0]["name"], "read_file");
