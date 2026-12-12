@@ -1413,8 +1413,8 @@ async fn initialize_failed(
 /// so its binding at `server` ends here too and stops counting against the principal's share
 /// (SR-49). Otherwise an upstream that answers `404` to every session (hostile, or broken)
 /// would make a client that opens a new session on `404` use up the principal's bindings
-/// there until they expired. The proxy never answers `404` itself past the session gate, so
-/// `404` here is the upstream's.
+/// there until they expired. Past the session gate the proxy answers `404` itself only in
+/// place of an upstream `404` whose body it would not relay, so `404` here is the upstream's.
 ///
 /// The binding is removed only if it is still `owner`'s when the answer comes
 /// ([`SessionRegistry::remove_if_owned`]): it may have expired and been bound to someone else
@@ -2686,13 +2686,12 @@ async fn handle_post_inner(
                 Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
                 // The upstream lost the session: its body is dropped, but the `404` stays, so
                 // the binding is ended ([`forget_lost_session`]) and the client opens a new
-                // session. The request's own calls never ran there: nothing will answer them.
+                // session. The request's own calls stay awaited until they expire, as after any
+                // other `404`: the upstream's word that they never ran is not taken, so a result
+                // it sends later for one of them is still recorded and labelled.
                 Ok(_) | Err(UpstreamBodyError::TooLarge)
                     if status == StatusCode::NOT_FOUND && session_id.is_some() =>
                 {
-                    if let Some(l) = labeller.as_ref() {
-                        l.strike_own();
-                    }
                     session_unknown()
                 }
                 Ok(_) | Err(UpstreamBodyError::TooLarge) => match labeller.as_ref() {

@@ -33,7 +33,10 @@ struct Answer {
 
 type Answers = Arc<Mutex<Vec<(&'static str, Answer)>>>;
 
-async fn upstream(answers: Answers) -> Spawned {
+/// The events a test sends on the upstream's listen stream (the first `GET` takes them).
+type Listen = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>>;
+
+async fn upstream(answers: Answers, listen: Listen) -> Spawned {
     let handler = move |axum::Json(req): axum::Json<Value>| {
         let answers = answers.clone();
         async move {
@@ -83,7 +86,25 @@ async fn upstream(answers: Answers) -> Spawned {
             resp
         }
     };
-    spawn_router(axum::Router::new().route("/mcp", post(handler)))
+    let listen = move || {
+        let rx = listen.lock().unwrap().take();
+        async move {
+            let Some(rx) = rx else {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            };
+            let events = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv()
+                    .await
+                    .map(|e| (Ok::<_, std::io::Error>(axum::body::Bytes::from(e)), rx))
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(events),
+            )
+                .into_response()
+        }
+    };
+    spawn_router(axum::Router::new().route("/mcp", post(handler).get(listen)))
         .await
         .unwrap()
 }
@@ -92,11 +113,14 @@ struct Setup {
     proxy: Spawned,
     _up: Spawned,
     answers: Answers,
+    authorizer: Arc<StaticAuthorizer>,
+    listen: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 async fn setup() -> Setup {
     let answers: Answers = Arc::new(Mutex::new(Vec::new()));
-    let up = upstream(answers.clone()).await;
+    let (listen, rx) = tokio::sync::mpsc::unbounded_channel();
+    let up = upstream(answers.clone(), Arc::new(Mutex::new(Some(rx)))).await;
     let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
         "alice",
         test_chain("user:alice", "agent:a", [Capability::new(SERVER, "read_*")]),
@@ -105,13 +129,19 @@ async fn setup() -> Setup {
         "127.0.0.1:0".parse().unwrap(),
         vec![UpstreamConfig::new(SERVER, up.url("/mcp"))],
     );
-    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new()))
-        .await
-        .unwrap();
+    let proxy = spawn_router(router_with_clock(
+        cfg,
+        authorizer.clone(),
+        ManualClock::new(),
+    ))
+    .await
+    .unwrap();
     let s = Setup {
         proxy,
         _up: up,
         answers,
+        authorizer,
+        listen,
     };
     s.post(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -439,5 +469,74 @@ async fn the_proxys_own_replies_are_answered_while_a_call_waits() {
                 later.2
             );
         }
+    }
+}
+
+/// A call answered `404` with a body of another type stays awaited: the upstream may still
+/// have run it, so its result, sent later on the listen stream opened before, is recorded
+/// and labelled like any late answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_answered_404_of_another_type_stays_awaited() {
+    use futures_util::StreamExt;
+    let s = setup().await;
+    let resp = reqwest::Client::new()
+        .get(s.proxy.url(&format!("/mcp/{SERVER}")))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", SID)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut events = resp.bytes_stream();
+    s.answer("tools/call", plain(404, Some("text/plain")));
+    let (status, _, body) = s.post(call(1)).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(s.authorizer.recorded_results().is_empty());
+
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": "late"}], "isError": false}});
+    s.listen.send(format!("data: {result}\n\n")).unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut seen = String::new();
+    while !seen.contains("late") {
+        let chunk = tokio::time::timeout_at(deadline, events.next())
+            .await
+            .expect("the late result on the listen stream")
+            .expect("the listen stream is open")
+            .unwrap();
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let recorded = s.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1, "the late result is recorded: {seen}");
+    assert_eq!(recorded[0].result["content"][0]["text"], "late");
+}
+
+/// After an error status the proxy's own replies are not sent as a `200`, at each place they
+/// would be after a success: an empty JSON body, an empty body while a call waits, and a body
+/// that is empty or of another type with nothing pending. (A body that fails closed for a
+/// pending call is answered with the call's own error, as before.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxys_own_replies_are_not_sent_after_an_error_status() {
+    let cases = [
+        (empty(500, Some("application/json")), false),
+        (empty(500, None), true),
+        (empty(500, None), false),
+        (plain(500, Some("text/plain")), false),
+    ];
+    for (answer, with_call) in cases {
+        let s = setup().await;
+        s.answer("batch", answer);
+        let second = if with_call {
+            call(6)
+        } else {
+            json!({"jsonrpc": "2.0", "method": "notifications/progress"})
+        };
+        let got = s.post(json!([denied(5), second])).await;
+        let what = format!(
+            "{:?} empty={} call={with_call}",
+            answer.content_type, answer.empty
+        );
+        assert_eq!(got.0, 500, "{what}: {}", got.2);
     }
 }
