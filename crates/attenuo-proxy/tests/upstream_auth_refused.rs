@@ -39,10 +39,10 @@ fn refusal(status: StatusCode, content_type: &str) -> Response {
     let body = match content_type {
         "text/event-stream" => format!(
             "event: message\ndata: {}\n\n",
-            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": MARKER}})
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": MARKER}})
         ),
         "application/json" => {
-            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": MARKER}})
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": MARKER}})
                 .to_string()
         }
         _ => format!("{MARKER}: the token you sent has expired"),
@@ -275,6 +275,12 @@ async fn a_refusal_keeps_the_session() {
     // The upstream accepts again: the session is still bound to the caller (an unknown one
     // would be `404`).
     refuse.store(0, Ordering::SeqCst);
+    // The refused ping was left behind: the upstream that answered `401` may still answer it
+    // on the listen stream. It waits for no call, so a new request with its id takes its
+    // place and is sent.
+    let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ping = json!({"jsonrpc": "2.0", "id": 3, "method": "ping"});
     let resp = send(&proxy, Method::POST, Some("sess-1"), Some(&ping)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     // A `DELETE` the upstream refuses: refused, and the binding is gone all the same.

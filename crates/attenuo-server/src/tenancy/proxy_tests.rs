@@ -1931,8 +1931,7 @@ async fn a_request_past_the_in_force_check_is_not_decided_on_the_old_state() {
     assert!(!stops[0].decision.is_allow());
     assert_eq!(stops[0].reason, "tenant_changed");
     gone.record_result(
-        &chain,
-        &call,
+        &attenuo_core::ResultCall::of(&chain, &call),
         allowed.decision_id,
         &json!({"content": [{"type": "text", "text": "ok"}]}),
         false,

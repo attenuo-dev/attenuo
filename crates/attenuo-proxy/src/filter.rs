@@ -181,37 +181,14 @@ pub fn filter_list_response(
     }
 }
 
-/// Does a response `id` answer the request `id`? Numbers compare by value, not by spelling:
-/// an upstream in JavaScript (or anything that parses ids into a double) answers a request
-/// with `"id": 1.0` as `"id": 1`, and `9007199254740993` as `9007199254740992`. Comparing
-/// the JSON values exactly let such an answer to a `tools/list` reach the client unfiltered
-/// (found by the `proxy_jsonrpc` fuzz target). A fractional or huge id can also come back
-/// spelled differently, and `serde_json` may parse the two spellings a unit in the last place
-/// apart, so doubles match within a few ULPs. Ids that collide this way are both filtered,
-/// which can only remove entries.
+/// Does a response `id` answer the request `id`? Only when the two are the same JSON value:
+/// `"5"` does not answer `5`, nor `5.0` answer `5`. Some clients match ids more loosely (a
+/// JavaScript client reads `1.0` as `1`), so the proxy drops every response whose id is not
+/// exactly the id of a request it forwarded and still awaits, and never awaits two ids a
+/// client may read as one (see `label.rs`); what is left can only reach the request whose id
+/// it carries, and the list filter and the labeller compare the same way.
 pub(crate) fn same_id(request: &Value, response: &Value) -> bool {
-    match (request, response) {
-        (Value::Number(a), Value::Number(b)) => {
-            a == b
-                || match (a.as_f64(), b.as_f64()) {
-                    (Some(x), Some(y)) => {
-                        x == y || (x - y).abs() <= 4.0 * f64::EPSILON * x.abs().max(y.abs())
-                    }
-                    _ => false,
-                }
-        }
-        // JSON-RPC ids are strings, numbers or null, but nothing stops a client from sending
-        // an array or object; their numbers drift the same way.
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_id(x, y))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, x)| b.get(k).is_some_and(|y| same_id(x, y)))
-        }
-        _ => request == response,
-    }
+    request == response
 }
 
 /// The list kinds a message answers by its shape, each paired with the message's `id`: for a
@@ -566,33 +543,30 @@ mod tests {
         assert_eq!(f.apply(&mut b), 1);
     }
 
-    /// Found by the `proxy_jsonrpc` fuzz target: a `tools/list` sent with `"id": 1.0` and
-    /// answered by a JavaScript upstream with `"id": 1` passed through unfiltered.
+    /// Ids compare as JSON values, exactly: a number spelled differently, or a string that
+    /// reads as the number, answers nothing. The proxy drops such an answer before the filter
+    /// sees it (`tests/unawaited_responses.rs`).
     #[test]
-    fn list_filter_matches_numeric_ids_by_value() {
-        let c = caps();
-        let tools = json!([{"name": "read_file"}, {"name": "delete_repo"}]);
-        for (sent, answered) in [
+    fn ids_match_exactly() {
+        for (a, b) in [
             (json!(1.0), json!(1)),
-            (json!(1), json!(1.0)),
             (json!(-0.0), json!(0)),
-            (
-                json!(1.866_909_276_318_353e230),
-                json!(1.866_909_276_318_354e230),
-            ),
+            (json!("1"), json!(1)),
+            (json!(" 1"), json!("1")),
             (
                 json!(9_007_199_254_740_993u64),
                 json!(9_007_199_254_740_992u64),
             ),
+            (json!([1]), json!([1.0])),
         ] {
-            let pending = vec![(sent.clone(), ListKind::Tools)];
-            let f = ListFilter::new(&pending, &c, "github");
-            let mut m = json!({"jsonrpc":"2.0","id":answered,"result":{"tools": tools}});
-            assert_eq!(f.listed_tool_names(&m).len(), 2, "{sent} / {answered}");
-            assert_eq!(f.apply_message(&mut m), 1, "{sent} / {answered}");
-            assert_eq!(m["result"]["tools"], json!([{"name": "read_file"}]));
+            assert!(!same_id(&a, &b), "{a} / {b}");
+            assert!(!same_id(&b, &a), "{b} / {a}");
         }
-        // A string id is still not a number.
+        for id in [json!(1), json!(1.5), json!("a"), json!([1, "x"])] {
+            assert!(same_id(&id, &id.clone()), "{id}");
+        }
+        let c = caps();
+        let tools = json!([{"name": "read_file"}, {"name": "delete_repo"}]);
         let pending = vec![(json!("1"), ListKind::Tools)];
         let f = ListFilter::new(&pending, &c, "github");
         let mut m = json!({"jsonrpc":"2.0","id":1,"result":{"tools": tools}});

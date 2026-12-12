@@ -502,8 +502,7 @@ fn bench_decide(c: &mut Criterion) {
                     |d| {
                         pipeline
                             .record_result(
-                                &chain,
-                                &call,
+                                &attenuo_core::ResultCall::of(&chain, &call),
                                 uuid::Uuid::new_v4(),
                                 d,
                                 &spans,
@@ -691,8 +690,7 @@ fn bench_decide(c: &mut Criterion) {
         );
         tainting
             .record_result(
-                &chain,
-                &call,
+                &attenuo_core::ResultCall::of(&chain, &call),
                 uuid::Uuid::new_v4(),
                 result_digest(&page).unwrap(),
                 &page_spans,

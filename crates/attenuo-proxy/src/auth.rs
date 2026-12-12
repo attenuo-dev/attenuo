@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use attenuo_core::{Decision, DelegationChain, ToolCall};
+use attenuo_core::{Decision, DelegationChain, ResultCall, ToolCall};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -655,7 +655,9 @@ pub trait Authorizer: Send + Sync {
     /// Record the upstream's answer to an allowed mediated call (`tools/call`,
     /// `resources/read`, `prompts/get`, `completion/complete`) before the proxy relays it
     /// (output labelling, ADR-0009). `result` is the JSON-RPC `result` member, or the `error`
-    /// member when `is_error`; `decision_id` is the id the call's decision returned.
+    /// member when `is_error`; `decision_id` is the id the call's decision returned. `call`
+    /// names the call and its chain as the call's decision record does, with the digest of
+    /// its arguments and not the arguments: what the proxy keeps of a call while it waits.
     ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
@@ -664,14 +666,13 @@ pub trait Authorizer: Send + Sync {
     /// result through.
     async fn record_result(
         &self,
-        chain: &DelegationChain,
-        call: &ToolCall,
+        call: &ResultCall,
         decision_id: Uuid,
         result: &Value,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
-        let _ = (chain, call, decision_id, result, is_error, now);
+        let _ = (call, decision_id, result, is_error, now);
         Ok(())
     }
 
@@ -726,11 +727,44 @@ pub trait Authorizer: Send + Sync {
         let _ = (tool, reason);
     }
 
+    /// Count `n` upstream responses the proxy dropped because they answer no request it knows
+    /// of ([`crate::label`]; the server's `proxy_responses_dropped_total{stream}`). Called on
+    /// the response path, so it must be cheap. The default discards it.
+    fn observe_dropped_responses(&self, on: DroppedResponsesOn, n: usize) {
+        let _ = (on, n);
+    }
+
     /// Count one upstream answer the proxy withheld because it held the secret the proxy
     /// sends to that upstream (ADR-0030; the server's
     /// `proxy_upstream_credential_echoes_total`). Called on the response path, so it must be
     /// cheap. The default discards it.
     fn observe_upstream_credential_echo(&self) {}
+}
+
+/// Where the proxy dropped upstream responses that answer no request it knows of
+/// ([`Authorizer::observe_dropped_responses`]). The label values are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DroppedResponsesOn {
+    /// The answer to a `POST`.
+    Post,
+    /// The `GET` listen stream.
+    Listen,
+    /// Another body the proxy relays: an error answer to a `GET`, the answer to a `DELETE`.
+    Other,
+}
+
+impl DroppedResponsesOn {
+    /// Every value, in label order.
+    pub const ALL: [Self; 3] = [Self::Post, Self::Listen, Self::Other];
+
+    /// The metric label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "post",
+            Self::Listen => "listen",
+            Self::Other => "other",
+        }
+    }
 }
 
 #[cfg(test)]

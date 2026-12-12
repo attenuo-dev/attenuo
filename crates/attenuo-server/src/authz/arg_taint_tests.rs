@@ -93,8 +93,7 @@ fn read(p: &Pipeline, c: &DelegationChain, tool: &str, text: &str, now: OffsetDa
     let result = json!({"content": [{"type": "text", "text": text}]});
     let spans = fingerprints(&result);
     p.record_result(
-        c,
-        &call,
+        &attenuo_core::ResultCall::of(c, &call),
         d.decision_id,
         result_digest(&result).unwrap(),
         &spans,
@@ -356,8 +355,7 @@ fn an_unreadable_index_makes_unpinned_arguments_untrusted() {
     let result = json!({"content": [{"type": "text", "text": INBOX}]});
     let err = p
         .record_result(
-            &c,
-            &call,
+            &attenuo_core::ResultCall::of(&c, &call),
             allowed.decision_id,
             result_digest(&result).unwrap(),
             &fingerprints(&result),

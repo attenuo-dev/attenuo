@@ -433,12 +433,15 @@ async fn an_answer_on_the_listen_stream_is_recorded_before_relay() {
     let decision = &l.authorizer.decisions()[0];
     assert_eq!(recorded[0].decision_id, decision.id);
 
-    // The call was claimed: the same id again is a response to nothing the proxy allowed.
+    // The call was claimed: the same id again answers nothing awaited, and is dropped.
     l.upstream
         .inject
         .send(json!({"jsonrpc": "2.0", "id": 7, "result": {"again": true}}))
         .unwrap();
-    assert_eq!(l.next_message().await["result"]["again"], true);
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                      "params": {"progress": 2}});
+    l.upstream.inject.send(note.clone()).unwrap();
+    assert_eq!(l.next_message().await, note);
     assert_eq!(l.authorizer.recorded_results().len(), 1);
 }
 
@@ -496,16 +499,15 @@ async fn an_answer_on_the_listen_stream_that_cannot_be_recorded_is_withheld() {
 }
 
 #[tokio::test]
-async fn unmatched_responses_and_notifications_on_the_listen_stream_pass_through() {
+async fn unmatched_responses_on_the_listen_stream_are_dropped_and_notifications_pass() {
     let mut l = Listening::start(StaticAuthorizer::new()).await;
     l.call(1).await;
     assert_eq!(l.next_message().await["id"], 1);
     let unmatched = json!({"jsonrpc": "2.0", "id": 99, "result": {"content": []}});
     let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
                       "params": {"progress": 1}});
-    l.upstream.inject.send(unmatched.clone()).unwrap();
+    l.upstream.inject.send(unmatched).unwrap();
     l.upstream.inject.send(note.clone()).unwrap();
-    assert_eq!(l.next_message().await, unmatched);
     assert_eq!(l.next_message().await, note);
     assert_eq!(
         l.authorizer.recorded_results().len(),

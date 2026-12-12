@@ -63,12 +63,13 @@ pub use capability::{
 pub use chain::{AgentId, DelegationChain, Hop, LeaseId, OriginatingUser};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use decision::{
-    chain_id_of, AccessInfo, ApprovalInfo, BudgetCharge, BudgetRefused, CeilingInfo, Decision,
-    DecisionRecord, OutputLabel, RecordBudget, RecordKind, RecordLabels, RecordUsage,
-    RecordUserWindow, RecordWindow, ResultInfo, SearchInfo, SingleWriterInfo, TenancyInfo,
-    TenancyStep, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED, REASON_APPROVAL_GRANTED,
-    REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
-    REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT, RECORD_FORMAT_FIRST, RECORD_FORMAT_TENANCY,
+    chain_id_of, AccessInfo, ApprovalInfo, BudgetCharge, BudgetRefused, CeilingInfo, ChainNames,
+    Decision, DecisionRecord, OutputLabel, RecordBudget, RecordKind, RecordLabels, RecordUsage,
+    RecordUserWindow, RecordWindow, ResultCall, ResultInfo, SearchInfo, SingleWriterInfo,
+    TenancyInfo, TenancyStep, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
+    REASON_APPROVAL_GRANTED, REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID,
+    REASON_APPROVAL_REQUESTED, REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT, RECORD_FORMAT_FIRST,
+    RECORD_FORMAT_TENANCY,
 };
 pub use error::{AttenuationError, ChainError, SizeError};
 pub use limits::{ArgLimit, Charge, Derive, LimitKind, Limits};

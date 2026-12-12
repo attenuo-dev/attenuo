@@ -190,6 +190,16 @@ pub struct ProxyConfig {
     /// serialized.
     #[serde(skip)]
     pub session_pool: Option<std::sync::Arc<crate::session::SessionPool>>,
+    /// The keep time of a request awaited in a session whose `POST` ended without its answer:
+    /// the upstream may still answer it on the listen stream or in another body of the session
+    /// for this long ([`crate::label`]). A request whose `POST` is open stays awaited however
+    /// long it is open. Default [`crate::label::AWAITED_RESULT_TTL`] (10 minutes). Held
+    /// between [`crate::label::MIN_AWAITED_KEEP`] (1 second) and
+    /// [`crate::label::MAX_AWAITED_KEEP`] (1 hour): a value outside is raised or lowered to the
+    /// nearest, by [`ProxyConfig::with_awaited_keep`] and again when the proxy is built. Not a
+    /// setting of the server's configuration, and never serialized.
+    #[serde(skip, default = "default_awaited_keep")]
+    pub awaited_keep: Duration,
 }
 
 /// A client for [`ProxyConfig::upstream_client`]. Two are equal only when they are the same
@@ -231,6 +241,10 @@ pub struct InvalidChallengeUrl {
 
 fn default_upstream_connect_timeout() -> Duration {
     DEFAULT_UPSTREAM_CONNECT_TIMEOUT
+}
+
+fn default_awaited_keep() -> Duration {
+    crate::label::AWAITED_RESULT_TTL
 }
 
 fn default_upstream_response_timeout() -> Duration {
@@ -298,6 +312,7 @@ impl ProxyConfig {
             resource_binding: ResourceBinding::default(),
             upstream_client: None,
             session_pool: None,
+            awaited_keep: crate::label::AWAITED_RESULT_TTL,
         }
     }
 
@@ -361,6 +376,13 @@ impl ProxyConfig {
     pub fn with_upstream_timeouts(mut self, connect: Duration, response: Duration) -> Self {
         self.upstream_connect_timeout = connect;
         self.upstream_response_timeout = response;
+        self
+    }
+
+    /// Set [`ProxyConfig::awaited_keep`], held between [`crate::label::MIN_AWAITED_KEEP`] and
+    /// [`crate::label::MAX_AWAITED_KEEP`].
+    pub fn with_awaited_keep(mut self, keep: Duration) -> Self {
+        self.awaited_keep = crate::label::clamp_keep(keep);
         self
     }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use attenuo_core::fingerprint::fingerprints;
-use attenuo_core::{DelegationChain, OutputLabel, ToolCall};
+use attenuo_core::{DelegationChain, OutputLabel, ResultCall, ToolCall};
 use attenuo_proxy::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, RequestAuth, Stage,
 };
@@ -613,8 +613,7 @@ impl Authorizer for ServerAuthorizer {
 
     async fn record_result(
         &self,
-        chain: &DelegationChain,
-        call: &ToolCall,
+        call: &ResultCall,
         decision_id: Uuid,
         result: &Value,
         is_error: bool,
@@ -626,13 +625,13 @@ impl Authorizer for ServerAuthorizer {
             tracing::error!(error = %e, "result has no canonical form; withholding it");
             REASON_LABEL_ERROR.to_string()
         })?;
-        let spans = match self.pipeline.output_label(call) {
+        let spans = match self.pipeline.output_label_of(&call.server, &call.tool) {
             OutputLabel::Untrusted => fingerprints(result),
             OutputLabel::Trusted => Vec::new(),
         };
-        let (chain, call) = (chain.clone(), call.clone());
+        let call = call.clone();
         on_blocking_pool(&self.pipeline, move |p| {
-            p.record_result(&chain, &call, decision_id, digest, &spans, is_error, now)
+            p.record_result(&call, decision_id, digest, &spans, is_error, now)
         })
         .await
         .map(|_| ())
@@ -751,6 +750,10 @@ impl Authorizer for ServerAuthorizer {
 
     fn observe_upstream_credential_echo(&self) {
         self.pipeline.metrics().upstream_credential_echo();
+    }
+
+    fn observe_dropped_responses(&self, on: attenuo_proxy::DroppedResponsesOn, n: usize) {
+        self.pipeline.metrics().responses_dropped(on, n);
     }
 }
 

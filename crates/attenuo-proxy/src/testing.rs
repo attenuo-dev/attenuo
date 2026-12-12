@@ -935,6 +935,8 @@ pub struct StaticAuthorizer {
     hidden: std::collections::HashSet<String>,
     screens: Arc<Mutex<Vec<Vec<String>>>>,
     credential_echoes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Responses dropped on a `POST` answer and on the listen stream.
+    dropped_responses: Arc<Mutex<(usize, usize)>>,
     /// A bearer whose lease is revoked right after the next call of its chain is allowed.
     revoke_after_allow: Arc<Mutex<Option<String>>>,
     /// `recheck_allowed` answers no denial at all for a dead chain.
@@ -948,8 +950,8 @@ pub type RecordedSession = (attenuo_core::LeaseId, String, String);
 /// A result reported through [`Authorizer::record_result`] to a [`StaticAuthorizer`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedResult {
-    /// The call the result answers.
-    pub call: ToolCall,
+    /// The call the result answers, as its record names it.
+    pub call: attenuo_core::ResultCall,
     /// The id of the call's decision record.
     pub decision_id: uuid::Uuid,
     /// The upstream's `result` member.
@@ -1054,6 +1056,12 @@ impl StaticAuthorizer {
     pub fn credential_echoes(&self) -> usize {
         self.credential_echoes
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many responses the proxy dropped for answering no request it knows of, on `POST`
+    /// answers and on the listen stream ([`Authorizer::observe_dropped_responses`]).
+    pub fn dropped_responses(&self) -> (usize, usize) {
+        *self.dropped_responses.lock().expect("dropped mutex")
     }
 
     /// Every decision recorded so far, in order.
@@ -1346,8 +1354,7 @@ impl Authorizer for StaticAuthorizer {
 
     async fn record_result(
         &self,
-        _chain: &DelegationChain,
-        call: &ToolCall,
+        call: &attenuo_core::ResultCall,
         decision_id: uuid::Uuid,
         result: &Value,
         is_error: bool,
@@ -1396,6 +1403,15 @@ impl Authorizer for StaticAuthorizer {
             .lock()
             .expect("suppressed mutex")
             .push((tool.to_owned(), reason));
+    }
+
+    fn observe_dropped_responses(&self, on: crate::auth::DroppedResponsesOn, n: usize) {
+        let mut d = self.dropped_responses.lock().expect("dropped mutex");
+        match on {
+            crate::auth::DroppedResponsesOn::Post => d.0 += n,
+            crate::auth::DroppedResponsesOn::Listen => d.1 += n,
+            crate::auth::DroppedResponsesOn::Other => {}
+        }
     }
 
     fn observe_upstream_credential_echo(&self) {

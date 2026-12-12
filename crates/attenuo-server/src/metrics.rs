@@ -15,7 +15,7 @@ use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
 use attenuo_proxy::records::is_lease_refusal_tool;
-use attenuo_proxy::{Stage, StreamEndCause};
+use attenuo_proxy::{DroppedResponsesOn, Stage, StreamEndCause};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
@@ -366,6 +366,9 @@ pub struct Metrics {
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
     upstream_credential_echoes: AtomicU64,
+    /// Upstream responses dropped because they answer no awaited request, by
+    /// [`DroppedResponsesOn::ALL`] index.
+    responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
@@ -514,6 +517,7 @@ impl Default for Metrics {
             job_connections: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
+            responses_dropped: Default::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
@@ -2063,6 +2067,7 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
+        self.render_responses_dropped(&mut out);
         if self.console_sso.load(Ordering::Relaxed) {
             header_lines(
                 &mut out,
@@ -3026,6 +3031,36 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count `n` upstream responses dropped on `on` because they answer no request the proxy
+    /// forwarded and still awaits.
+    pub fn responses_dropped(&self, on: DroppedResponsesOn, n: usize) {
+        if let Some(i) = DroppedResponsesOn::ALL.iter().position(|o| *o == on) {
+            self.responses_dropped[i].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn render_responses_dropped(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_responses_dropped_total",
+            "Upstream responses the proxy dropped because their id is not exactly that of a \
+             request it forwarded and still awaits in the scope (upstream, session, run): a \
+             look-alike id, a second answer, an answer before its request, after its entry \
+             expired or was evicted, or a message that is both a request and a response. By \
+             stream: post (a POST answer), listen (the GET listen stream), other (the answer \
+             to a DELETE, or an error answer to a GET).",
+            "counter",
+        );
+        for (i, on) in DroppedResponsesOn::ALL.iter().enumerate() {
+            let n = self.responses_dropped[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_proxy_responses_dropped_total{{stream=\"{}\"}} {n}",
+                on.as_str()
+            );
+        }
+    }
+
     fn render_upstream_credentials(&self, out: &mut String) {
         header_lines(
             out,
@@ -3144,6 +3179,22 @@ mod tests {
         assert!(text
             .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.agents.reload\"} 0\n"));
         assert!(!text.contains("admin.policies.reload"));
+    }
+
+    /// Responses the proxy dropped are counted by stream, every stream shown.
+    #[test]
+    fn dropped_responses_are_counted_by_stream() {
+        let m = Metrics::new();
+        m.responses_dropped(DroppedResponsesOn::Post, 2);
+        m.responses_dropped(DroppedResponsesOn::Listen, 1);
+        m.responses_dropped(DroppedResponsesOn::Post, 1);
+        let text = m.render();
+        for (stream, n) in [("post", 3), ("listen", 1), ("other", 0)] {
+            let line =
+                format!("attenuo_proxy_responses_dropped_total{{stream=\"{stream}\"}} {n}\n");
+            assert!(text.contains(&line), "{line}");
+        }
+        assert!(text.contains("# TYPE attenuo_proxy_responses_dropped_total counter\n"));
     }
 
     #[test]

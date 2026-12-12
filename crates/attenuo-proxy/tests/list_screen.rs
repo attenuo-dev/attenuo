@@ -197,22 +197,32 @@ async fn policy_mode_screens_replayed_answers_on_the_listen_stream() -> anyhow::
     use futures_util::StreamExt;
     let replay = vec![json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
             {"name": "read_file"}, {"name": "delete_repo"}], "nextCursor": "c1"}})];
-    let h = Harness::start(
-        FakeMcpServer::new(TOOLS).with_replay(replay),
-        wide(),
-        ListFilterMode::Policy,
+    // The `POST` stream of the `tools/list` breaks off before its answer: it stays awaited.
+    let fake = FakeMcpServer::new(TOOLS).with_replay(replay);
+    fake.set_answer("tools/list", Some(("text/event-stream", "")));
+    let h = Harness::start(fake, wide(), ListFilterMode::Policy).await?;
+    let post = |body: Value, sid: Option<&str>| {
+        let mut r = h
+            .client
+            .post(h.proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .bearer_auth(TOKEN)
+            .body(body.to_string());
+        if let Some(sid) = sid {
+            r = r.header("mcp-session-id", sid);
+        }
+        r.send()
+    };
+    let init = post(
+        req(0, "initialize", json!({"protocolVersion": "2025-06-18"})),
+        None,
     )
     .await?;
-    let init = h
-        .client
-        .post(h.proxy.url(&format!("/mcp/{SERVER}")))
-        .header("accept", "application/json, text/event-stream")
-        .header("content-type", "application/json")
-        .bearer_auth(TOKEN)
-        .body(req(0, "initialize", json!({"protocolVersion": "2025-06-18"})).to_string())
-        .send()
-        .await?;
     let sid = init.headers()["mcp-session-id"].to_str()?.to_owned();
+    let listed = post(req(1, "tools/list", json!({})), Some(&sid)).await?;
+    assert_eq!(listed.status(), 200);
+    assert_eq!(listed.text().await?, "");
     let resp = h
         .client
         .get(h.proxy.url(&format!("/mcp/{SERVER}")))

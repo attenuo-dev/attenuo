@@ -53,12 +53,16 @@ fn client() -> reqwest::Client {
 }
 
 async fn post_list(proxy: &Spawned) -> reqwest::Response {
+    post_list_with_id(proxy, 1).await
+}
+
+async fn post_list_with_id(proxy: &Spawned, id: u64) -> reqwest::Response {
     client()
         .post(proxy.url(&format!("/mcp/{SERVER}")))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .bearer_auth("tok")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+        .body(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}).to_string())
         .send()
         .await
         .unwrap()
@@ -83,7 +87,11 @@ async fn reason_of(resp: reqwest::Response) -> String {
 }
 
 fn tools_list_result() -> String {
-    json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read_file"}]}}).to_string()
+    tools_list_result_for(&json!(1))
+}
+
+fn tools_list_result_for(id: &Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "read_file"}]}}).to_string()
 }
 
 /// An upstream that accepts connections and never sends a byte: `504 upstream_timeout` at
@@ -127,23 +135,91 @@ async fn a_refused_connection_is_still_unreachable() {
     let resp = post_list(&proxy).await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
+    // Nothing was sent, so nothing awaits an answer: the client may send the same id again.
+    let resp = post_list(&proxy).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
+}
+
+/// In a session too, a request that could not reach the upstream never left: its id is free
+/// at once, and the same call sent again gets the same answer.
+#[tokio::test]
+async fn an_unreachable_upstream_frees_the_id_in_a_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/mcp",
+        post(|body: Bytes| async move {
+            let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
+            let result = json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "u", "version": "1"}}});
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("mcp-session-id", "sess-gone")
+                .body(Body::from(result.to_string()))
+                .unwrap()
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let proxy = proxy_for(format!("http://{addr}/mcp")).await;
+    let send = |session: Option<&'static str>, msg: Value| {
+        let mut req = client()
+            .post(proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth("tok")
+            .json(&msg);
+        if let Some(s) = session {
+            req = req.header("mcp-session-id", s);
+        }
+        req.send()
+    };
+    let resp = send(
+        None,
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["mcp-session-id"], "sess-gone");
+    // The upstream stops: its connections close and its port refuses new ones.
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                      "params": {"name": "read_file", "arguments": {}}});
+    for _ in 0..2 {
+        let resp = send(Some("sess-gone"), call.clone()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
+    }
 }
 
 /// An upstream that accepts the request but sends its headers after the deadline: `504`.
-/// The same upstream answering in time is relayed as usual.
+/// The same upstream answering in time is relayed as usual. The request was sent without a
+/// session id, so only its own `POST` awaited its answer: once that `POST` ended, a new
+/// request with the same id is sent and answered.
 #[tokio::test]
 async fn headers_after_the_deadline_time_out() {
     let delay = Arc::new(std::sync::Mutex::new(LATE));
     let d = delay.clone();
     let up = spawn_router(Router::new().route(
         "/mcp",
-        post(move || {
+        post(move |body: Bytes| {
             let wait = *d.lock().unwrap();
             async move {
+                let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
                 tokio::time::sleep(wait).await;
                 Response::builder()
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(tools_list_result()))
+                    .body(Body::from(tools_list_result_for(&id)))
                     .unwrap()
             }
         }),
@@ -161,6 +237,64 @@ async fn headers_after_the_deadline_time_out() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["result"]["tools"][0]["name"], "read_file");
+
+    let resp = post_list_with_id(&proxy, 2).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["result"]["tools"][0]["name"], "read_file");
+}
+
+/// An `initialize` that times out does not hold its id: both MCP SDKs send it with id 0, and
+/// every new client starts again at 0. It was sent without a session id, so only its own
+/// `POST` awaited the answer, and the `initialize` sent again with id 0 is answered.
+#[tokio::test]
+async fn an_initialize_sent_again_after_a_timeout_is_answered() {
+    let delay = Arc::new(std::sync::Mutex::new(LATE));
+    let d = delay.clone();
+    let up = spawn_router(Router::new().route(
+        "/mcp",
+        post(move |body: Bytes| {
+            let wait = *d.lock().unwrap();
+            async move {
+                let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
+                tokio::time::sleep(wait).await;
+                let result = json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "answered", "version": "1"}}});
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("mcp-session-id", "sess-init")
+                    .body(Body::from(result.to_string()))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let proxy = proxy_for(up.url("/mcp")).await;
+    let initialize = || async {
+        client()
+            .post(proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth("tok")
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "c", "version": "0"}}}),
+            )
+            .send()
+            .await
+            .unwrap()
+    };
+    let resp = initialize().await;
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(reason_of(resp).await, REASON_UPSTREAM_TIMEOUT);
+
+    *delay.lock().unwrap() = Duration::ZERO;
+    let resp = initialize().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["result"]["serverInfo"]["name"], "answered", "{body}");
 }
 
 /// Headers in time, but a JSON body the proxy must buffer (to filter the list) that is not

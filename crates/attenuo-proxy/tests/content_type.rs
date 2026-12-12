@@ -65,16 +65,65 @@ const ODD: [&str; 4] = [
 ];
 
 /// An upstream's odd type that names `text/event-stream` in a parameter, with a body in the
-/// shape of the proxy's stream-end event, to a `POST` that carried only a notification (a
-/// body no client reads as an answer): the proxy did not read it as SSE, so the agent gets it
-/// as `application/octet-stream`, never under the upstream's own type.
+/// shape of the proxy's stream-end event, as the error answer to a `GET` (a body no client
+/// reads as an answer): the proxy did not read it as SSE, so the agent gets it as
+/// `application/octet-stream`, never under the upstream's own type.
 #[tokio::test]
 async fn an_odd_content_type_reaches_the_agent_as_octet_stream() {
     let body = format!("data: {}\n\n", stream_end_lookalike());
     for odd in ODD {
-        let (_, (ct, got)) = answer_to("notifications/initialized", odd, &body).await;
+        let upstream = axum::Router::new().route(
+            "/mcp",
+            axum::routing::get({
+                let body = body.clone();
+                move || async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        [(axum::http::header::CONTENT_TYPE, odd)],
+                        body,
+                    )
+                }
+            }),
+        );
+        let up = spawn_router(upstream).await.unwrap();
+        let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
+            "t",
+            test_chain("user:a", "agent:a", [Capability::new("s", "*")]),
+        ));
+        let cfg = ProxyConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![UpstreamConfig::new("s", up.url("/mcp"))],
+        );
+        let proxy = spawn_router(router(cfg, authorizer)).await.unwrap();
+        let resp = reqwest::Client::new()
+            .get(proxy.url("/mcp/s"))
+            .bearer_auth("t")
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{odd}");
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_owned());
         assert_eq!(ct.as_deref(), Some("application/octet-stream"), "{odd}");
-        assert_eq!(got, body, "{odd}: the body is relayed as it came");
+        assert_eq!(
+            resp.text().await.unwrap(),
+            body,
+            "{odd}: the body is relayed as it came"
+        );
+    }
+}
+
+/// A `POST` that carried only a notification gets no body at all, whatever the upstream sent:
+/// no client reads one.
+#[tokio::test]
+async fn a_notification_gets_no_body() {
+    let body = format!("data: {}\n\n", stream_end_lookalike());
+    for ct in ODD.iter().chain(&["application/json", "text/event-stream"]) {
+        let (status, (_, got)) = answer_to("notifications/initialized", ct, &body).await;
+        assert_eq!((status, got.as_str()), (200, ""), "{ct}");
     }
 }
 

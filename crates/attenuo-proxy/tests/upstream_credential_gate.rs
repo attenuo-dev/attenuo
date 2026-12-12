@@ -585,6 +585,98 @@ async fn a_forwarded_response_header_that_echoes_the_secret_is_withheld() {
     assert!(auth.recorded_results().is_empty());
 }
 
+/// An answer withheld for a header that echoes the secret answers nobody. The call was sent
+/// without a session id, so only its own `POST` awaited it: the client may send a request with
+/// the same id again.
+#[tokio::test]
+async fn a_withheld_answer_frees_its_id() {
+    let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
+    let up = scripted_upstream(
+        "application/json",
+        ok,
+        Some(("mcp-session-id", format!("sess-{SECRET}"))),
+        None,
+    )
+    .await;
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    for _ in 0..2 {
+        let resp = send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            None,
+            Some(read_call()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(auth.credential_echoes(), 2, "sent twice, withheld twice");
+}
+
+/// In a session, an answer withheld for a header that echoes the secret leaves its call
+/// behind: the upstream got it and may still answer on the listen stream, so its id stays
+/// refused until then, as after a timeout.
+#[tokio::test]
+async fn a_withheld_answer_in_a_session_leaves_its_call_behind() {
+    let app = Router::new().route(
+        "/mcp",
+        route_post(|req: String| async move {
+            let msg: Value = serde_json::from_str(&req).unwrap();
+            let answer = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).to_string();
+            let mut resp = ([("content-type", "application/json")], answer).into_response();
+            let sid = if msg["method"] == "tools/call" {
+                format!("sess-{SECRET}")
+            } else {
+                "sess-echo".to_owned()
+            };
+            resp.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_str(&sid).unwrap(),
+            );
+            resp
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["mcp-session-id"], "sess-echo");
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-echo"),
+            Some(msg),
+        )
+    };
+    assert_eq!(post(read_call()).await.status(), StatusCode::BAD_GATEWAY);
+    for msg in [
+        read_call(),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    ] {
+        let resp = post(msg).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["code"], "invalid_request", "{v}");
+    }
+    assert_eq!(
+        auth.credential_echoes(),
+        1,
+        "the refused requests were not sent"
+    );
+}
+
 /// L4: a copy written with JSON escapes (`\/` for `/`) is found in the re-encoded body.
 #[tokio::test]
 async fn an_escaped_copy_in_a_json_answer_is_found() {
@@ -641,4 +733,280 @@ async fn a_withheld_answer_strikes_its_call() {
         "{:?}",
         auth.recorded_results()
     );
+}
+
+/// In a session, an SSE answer cut where an event echoes the secret leaves the `POST`'s calls
+/// not answered yet behind: they may still run upstream and be answered later in the
+/// session, so their ids stay refused until their keep time ends.
+#[tokio::test]
+async fn a_stream_cut_for_an_echo_in_a_session_leaves_its_calls_behind() {
+    let app = Router::new().route(
+        "/mcp",
+        route_post(|req: String| async move {
+            let msg: Value = serde_json::from_str(&req).unwrap();
+            let mut resp = if msg["method"] == "tools/call" {
+                // A progress note that echoes the secret, before the call's answer.
+                let event = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                                   "params": {"data": SECRET}});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("event: message\ndata: {event}\n\n"),
+                )
+                    .into_response()
+            } else {
+                let answer = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}});
+                ([("content-type", "application/json")], answer.to_string()).into_response()
+            };
+            resp.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_static("sess-cut"),
+            );
+            resp
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["mcp-session-id"], "sess-cut");
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-cut"),
+            Some(msg),
+        )
+    };
+    let resp = post(read_call()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    assert_eq!(auth.credential_echoes(), 1);
+    for msg in [
+        read_call(),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    ] {
+        let resp = post(msg).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["code"], "invalid_request", "{v}");
+    }
+    assert_eq!(
+        auth.credential_echoes(),
+        1,
+        "the refused requests were not sent"
+    );
+}
+
+/// An SSE answer whose call's result and an event that echoes the secret come in one chunk
+/// is cut there: the result is withheld with the rest of the chunk, never recorded, and the
+/// call's entry is spent. Its id stays refused, and the result, replayed on the listen stream
+/// (as for a client that resumes the stream), is dropped and counted.
+#[tokio::test]
+async fn an_answer_cut_with_an_echo_in_its_chunk_is_spent() {
+    let answer = json!({"jsonrpc": "2.0", "id": 7, "result": {
+        "content": [{"type": "text", "text": "the-result"}], "isError": false}});
+    let echo = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                      "params": {"data": SECRET}});
+    let mark = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                      "params": {"data": "replayed"}});
+    let cut = format!("event: message\ndata: {answer}\n\nevent: message\ndata: {echo}\n\n");
+    let replay =
+        format!("id: 1\nevent: message\ndata: {answer}\n\nevent: message\ndata: {mark}\n\n");
+    let with_sid = |mut resp: axum::response::Response| {
+        resp.headers_mut().insert(
+            "mcp-session-id",
+            axum::http::HeaderValue::from_static("sess-spent"),
+        );
+        resp
+    };
+    let app = Router::new().route(
+        "/mcp",
+        route_post(move |req: String| {
+            let cut = cut.clone();
+            async move {
+                let msg: Value = serde_json::from_str(&req).unwrap();
+                let resp = if msg["method"] == "tools/call" {
+                    // The call's answer, then the echo, written at once.
+                    ([("content-type", "text/event-stream")], cut).into_response()
+                } else {
+                    let answer = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}});
+                    ([("content-type", "application/json")], answer.to_string()).into_response()
+                };
+                with_sid(resp)
+            }
+        })
+        .get(move || {
+            let replay = replay.clone();
+            async move { ([("content-type", "text/event-stream")], replay).into_response() }
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-spent"),
+            Some(msg),
+        )
+    };
+    let text = post(read_call()).await.text().await.unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!text.contains("the-result"), "{text}");
+    assert_eq!(auth.credential_echoes(), 1);
+    assert!(
+        auth.recorded_results().is_empty(),
+        "a withheld result is not recorded"
+    );
+    // The id is refused: the upstream may replay its answer.
+    let resp = post(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // The replay on the listen stream is dropped and counted.
+    let (_, before) = auth.dropped_responses();
+    let listen = send(
+        &proxy,
+        reqwest::Method::GET,
+        Some(GITHUB),
+        Some("sess-spent"),
+        None,
+    )
+    .await;
+    assert_eq!(listen.status(), StatusCode::OK);
+    let text = listen.text().await.unwrap();
+    assert!(text.contains("replayed"), "{text}");
+    assert!(!text.contains("the-result"), "{text}");
+    assert_eq!(auth.dropped_responses().1, before + 1);
+    assert!(auth.recorded_results().is_empty());
+}
+
+/// A JSON answer withheld because it echoes the secret, in a session: the request it answers
+/// keeps its id spent, so a replay of that answer is dropped; the `POST`'s other requests are
+/// left behind as after a timeout, so a late answer to its other call is still taken and
+/// recorded, and the id of its ping may be used again.
+#[tokio::test]
+async fn a_json_answer_withheld_for_an_echo_spends_what_it_answers_only() {
+    let echo = json!({"jsonrpc": "2.0", "id": 7,
+                      "result": {"content": [{"type": "text", "text": SECRET}]}});
+    let replay = [
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "seven"}]}}),
+        json!({"jsonrpc": "2.0", "id": 9, "result": {"content": [{"type": "text", "text": "nine"}]}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "end"}}),
+    ]
+    .iter()
+    .map(|m| format!("event: message\ndata: {m}\n\n"))
+    .collect::<String>();
+    let with_sid = |mut resp: axum::response::Response| {
+        resp.headers_mut().insert(
+            "mcp-session-id",
+            axum::http::HeaderValue::from_static("sess-withheld"),
+        );
+        resp
+    };
+    let app = Router::new().route(
+        "/mcp",
+        route_post(move |req: String| {
+            let echo = echo.clone();
+            async move {
+                let msg: Value = serde_json::from_str(&req).unwrap();
+                let body = if msg.is_array() {
+                    // The batch: only the first call is answered, with the echo.
+                    echo.to_string()
+                } else {
+                    json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).to_string()
+                };
+                with_sid(([("content-type", "application/json")], body).into_response())
+            }
+        })
+        .get(move || {
+            let replay = replay.clone();
+            async move { ([("content-type", "text/event-stream")], replay).into_response() }
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-withheld"),
+            Some(msg),
+        )
+    };
+    let call = |id: u32, tool: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": tool, "arguments": {}}})
+    };
+    let batch = json!([
+        call(7, "read_file"),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
+        call(9, "read_other"),
+    ]);
+    let resp = post(batch).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    assert_eq!(auth.credential_echoes(), 1);
+    assert!(auth.recorded_results().is_empty());
+    // The answered call's id and the other call's id stay refused; the ping's is free.
+    for id in [7, 9] {
+        let resp = post(json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{id}");
+    }
+    let resp = post(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // On the listen stream the withheld answer, sent again, is dropped; the other call's late
+    // answer is taken and recorded as that call's.
+    let (_, before) = auth.dropped_responses();
+    let listen = send(
+        &proxy,
+        reqwest::Method::GET,
+        Some(GITHUB),
+        Some("sess-withheld"),
+        None,
+    )
+    .await;
+    assert_eq!(listen.status(), StatusCode::OK);
+    let text = listen.text().await.unwrap();
+    assert!(text.contains("end"), "{text}");
+    assert!(!text.contains("seven"), "{text}");
+    assert!(text.contains("nine"), "{text}");
+    assert_eq!(auth.dropped_responses().1, before + 1);
+    let recorded = auth.recorded_results();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].call.tool, "read_other");
 }

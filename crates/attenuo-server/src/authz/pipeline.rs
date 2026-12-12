@@ -14,8 +14,8 @@ use attenuo_core::limits::{
 };
 use attenuo_core::{
     chain_id_of, ApprovalInfo, BudgetCharge, Charge, Decision, DecisionRecord, DelegationChain,
-    LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultInfo, TenantId,
-    ToolCall, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
+    LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultCall,
+    ResultInfo, TenantId, ToolCall, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
     REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
 };
 use attenuo_policy::{
@@ -1746,9 +1746,16 @@ impl Pipeline {
     /// How the catalog labels the results of `call`'s tool (`output`): untrusted unless the
     /// entry says `trusted`.
     pub fn output_label(&self, call: &ToolCall) -> OutputLabel {
+        self.output_label_of(&call.server, &call.tool)
+    }
+
+    /// How the catalog labels the results of `tool` on `server` ([`output_label`]).
+    ///
+    /// [`output_label`]: Self::output_label
+    pub fn output_label_of(&self, server: &str, tool: &str) -> OutputLabel {
         self.policy
             .snapshot()
-            .effective_attrs(&call.server, &call.tool)
+            .effective_attrs(server, tool)
             .map(|a| a.output)
             .unwrap_or_default()
     }
@@ -1867,18 +1874,16 @@ impl Pipeline {
     /// [`REASON_LABEL_ERROR`] when the `tool_result` append fails, when the chain has no first hop
     /// to name the run, or, for an untrusted result, when the run label or the span index cannot be
     /// written; the caller must then withhold the result.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_result(
         &self,
-        chain: &DelegationChain,
-        call: &ToolCall,
+        call: &ResultCall,
         decision_id: Uuid,
         digest: (String, u64),
         spans: &[Fingerprint],
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<u64, String> {
-        let label = self.output_label(call);
+        let label = self.output_label_of(&call.server, &call.tool);
         let spans = if label == OutputLabel::Untrusted {
             spans
         } else {
@@ -1892,7 +1897,7 @@ impl Pipeline {
             label,
             fingerprints: spans.len() as u64,
         };
-        let record = DecisionRecord::tool_result(now, chain, call, decision_id, info);
+        let record = DecisionRecord::tool_result(now, call, decision_id, info);
         let append_failed = |e: attenuo_audit::AuditError| {
             tracing::error!(error = %e, "tool_result append failed; withholding the result");
             self.metrics.audit_append_error();
@@ -1903,7 +1908,11 @@ impl Pipeline {
             // (one transaction on Postgres). The run's root is held first, as the span index
             // holds it, so that no unit waits for the log's head while holding a run another
             // waits for.
-            let chain_id = chain_id_of(chain).ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
+            let chain_id = call
+                .chain
+                .chain_id
+                .clone()
+                .ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
             let chain_id = LeaseId::new(chain_id);
             let unit = self.recorded.begin_change();
             unit.hold_run(&chain_id).map_err(|e| {

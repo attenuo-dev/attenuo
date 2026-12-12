@@ -22,7 +22,6 @@ use serde_json::Value;
 
 use crate::auth::Authorizer;
 use crate::filter::{list_kinds_by_shape, ListKind};
-use crate::label::ListAnswers;
 
 /// `[proxy] list_filter`: how list answers are filtered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,46 +35,34 @@ pub enum ListFilterMode {
     Policy,
 }
 
-/// Which messages of a body answer a `tools/list`: those answering a list request of this
-/// HTTP request or one of its scope that the body's list filter claimed (SR-87), or on the
-/// listen stream any response shaped like a tools list.
-#[derive(Clone)]
-pub(crate) enum ToolsAnswers {
-    Pending(Arc<ListAnswers>),
-    ByShape,
+/// Does `msg` answer a `tools/list`: is it a response shaped like a tools list, whatever
+/// request it answers? A client may route an answer to another request to a `tools/list`
+/// whose id it reads as the same, so every body is screened by shape: a `POST` body as the
+/// listen stream.
+fn answers_tools(msg: &Value) -> bool {
+    crate::jsonrpc::method_of(msg).is_none()
+        && list_kinds_by_shape(msg)
+            .iter()
+            .any(|(_, k)| *k == ListKind::Tools)
 }
 
-impl ToolsAnswers {
-    fn answers_tools(&self, msg: &Value) -> bool {
-        if crate::jsonrpc::method_of(msg).is_some() {
-            return false;
-        }
-        match self {
-            ToolsAnswers::Pending(lists) => msg.get("id").is_some_and(|id| lists.answers_tools(id)),
-            ToolsAnswers::ByShape => list_kinds_by_shape(msg)
-                .iter()
-                .any(|(_, k)| *k == ListKind::Tools),
-        }
-    }
-
-    /// Does any message of `body` (a message or a batch) answer a `tools/list`?
-    fn any_in(&self, body: &Value) -> bool {
-        match body {
-            Value::Array(items) => items.iter().any(|m| self.answers_tools(m)),
-            other => self.answers_tools(other),
-        }
+/// Does any message of `body` (a message or a batch) answer a `tools/list`?
+fn any_tools_answer(body: &Value) -> bool {
+    match body {
+        Value::Array(items) => items.iter().any(answers_tools),
+        other => answers_tools(other),
     }
 }
 
 /// The `tools` arrays of the messages in `body` that answer a `tools/list`.
-fn tools_arrays<'a>(answers: &ToolsAnswers, body: &'a mut Value) -> Vec<&'a mut Vec<Value>> {
+fn tools_arrays(body: &mut Value) -> Vec<&mut Vec<Value>> {
     let messages: Vec<&mut Value> = match body {
         Value::Array(items) => items.iter_mut().collect(),
         other => vec![other],
     };
     messages
         .into_iter()
-        .filter(|m| answers.answers_tools(m))
+        .filter(|m| answers_tools(m))
         .filter_map(|m| {
             m.get_mut("result")
                 .and_then(|r| r.get_mut("tools"))
@@ -90,11 +77,10 @@ pub(crate) async fn screen_body(
     authorizer: &dyn Authorizer,
     chain: &DelegationChain,
     server: &str,
-    answers: &ToolsAnswers,
     body: &mut Value,
 ) -> usize {
     let mut names: Vec<String> = Vec::new();
-    for tools in tools_arrays(answers, body) {
+    for tools in tools_arrays(body) {
         names.extend(
             tools
                 .iter()
@@ -126,7 +112,7 @@ pub(crate) async fn screen_body(
         return 0;
     }
     let mut removed = 0;
-    for tools in tools_arrays(answers, body) {
+    for tools in tools_arrays(body) {
         let before = tools.len();
         tools.retain(|t| {
             t.get("name")
@@ -144,7 +130,6 @@ pub(crate) struct StreamScreen {
     pub(crate) authorizer: Arc<dyn Authorizer>,
     pub(crate) chain: DelegationChain,
     pub(crate) server: String,
-    pub(crate) answers: ToolsAnswers,
 }
 
 impl StreamScreen {
@@ -153,27 +138,14 @@ impl StreamScreen {
     /// loses entries is written again with its other lines kept; every other event is passed
     /// on byte for byte.
     async fn screen_events(&self, chunk: &[u8]) -> Result<Vec<u8>, io::Error> {
-        // Nothing to screen until a list answer was claimed (the filter before this claims).
-        if let ToolsAnswers::Pending(lists) = &self.answers {
-            if !lists.any_pending() {
-                return Ok(chunk.to_vec());
-            }
-        }
         let mut out = Vec::with_capacity(chunk.len());
         for event in crate::sse::split_events(chunk) {
-            let Some(mut v) = crate::sse::event_json(event).filter(|v| self.answers.any_in(v))
-            else {
+            let Some(mut v) = crate::sse::event_json(event).filter(any_tools_answer) else {
                 out.extend_from_slice(event);
                 continue;
             };
-            let removed = screen_body(
-                self.authorizer.as_ref(),
-                &self.chain,
-                &self.server,
-                &self.answers,
-                &mut v,
-            )
-            .await;
+            let removed =
+                screen_body(self.authorizer.as_ref(), &self.chain, &self.server, &mut v).await;
             if removed == 0 {
                 out.extend_from_slice(event);
                 continue;
@@ -230,14 +202,14 @@ mod tests {
 
     #[test]
     fn only_tools_answers_are_screened() {
-        let pending = ToolsAnswers::Pending(Arc::new(ListAnswers::new(vec![
-            (json!(1), ListKind::Tools),
-            (json!(2), ListKind::Prompts),
-        ])));
-        assert!(pending.answers_tools(&json!({"id": 1.0, "result": {"tools": []}})));
-        assert!(!pending.answers_tools(&json!({"id": 2, "result": {"tools": []}})));
-        assert!(!pending.answers_tools(&json!({"id": 1, "method": "x", "result": {"tools": []}})));
-        assert!(ToolsAnswers::ByShape.answers_tools(&json!({"id": 9, "result": {"tools": []}})));
-        assert!(!ToolsAnswers::ByShape.answers_tools(&json!({"id": 9, "result": {"prompts": []}})));
+        assert!(answers_tools(&json!({"id": 9, "result": {"tools": []}})));
+        assert!(answers_tools(&json!({"id": 1.0, "result": {"tools": []}})));
+        assert!(!answers_tools(&json!({"id": 9, "result": {"prompts": []}})));
+        assert!(!answers_tools(
+            &json!({"id": 1, "method": "x", "result": {"tools": []}})
+        ));
+        assert!(any_tools_answer(
+            &json!([{"id": 2}, {"id": 1, "result": {"tools": []}}])
+        ));
     }
 }

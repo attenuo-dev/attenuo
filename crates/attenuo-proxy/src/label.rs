@@ -1,4 +1,4 @@
-//! Output labelling at the proxy (ADR-0009).
+//! Output labelling at the proxy (ADR-0009), and which upstream responses reach the client.
 //!
 //! Every response the upstream gives to an allowed mediated call (`tools/call`,
 //! `resources/read`, `prompts/get`, `completion/complete`), JSON-RPC errors included, is
@@ -7,56 +7,114 @@
 //! run. When that fails, the response is replaced by a JSON-RPC error with reason
 //! `label_error`: the call ran upstream, but its result never reaches the agent.
 //!
-//! Responses are found the way list results are: a message with no string `method` whose `id`
-//! matches the id of an allowed call of the same HTTP request, in a JSON body (single or
-//! batch) or in the events of an SSE body, event by event. Every matching response is
-//! recorded, so an upstream that answers one id twice gets two records, not one unlabelled
-//! answer.
+//! A client routes a response by its id, whatever body or stream it arrives in, and some
+//! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
+//! response (a message with a `result` or an `error`, or with an `id` and no string `method`,
+//! `response_shaped`) only when `BodyAnswers::admit` lets it: its id is exactly, as a JSON
+//! value, the id of a request awaited in its scope when the message is read, and it takes
+//! that request's entry under one lock (`AwaitedResults::take_any`); an answer in the body of
+//! the `POST` that sent the request takes that `POST`'s own entry and no other
+//! (`AwaitedResults::take_own`). So two answers to one id cannot both pass. Every other
+//! response is dropped, logged and counted ([`Authorizer::observe_dropped_responses`]): a
+//! look-alike id, a second answer, an answer read before its request was remembered, one to a
+//! request the proxy refused, and a message with a string `method` and a `result` or an
+//! `error`. An error with a null id passes; a result with none does not. This holds in every
+//! `POST` body (a JSON body once it is whole, each SSE event as it passes), on the `GET`
+//! listen stream, and in a JSON or SSE answer to a `DELETE` and an error answer to a `GET`,
+//! which answer no request. A `POST` whose client sent no request gets no body: the client
+//! reads none.
 //!
-//! Every `POST` that forwards a request is read for answers for as long as its body is
-//! relayed: each message (a JSON body once it is whole, each SSE event as it passes) is checked
-//! against the calls and list requests awaited in its scope when that message is read, not
-//! against what was awaited when the body's headers arrived, so a call remembered while an
-//! earlier body is still open is labelled in it. A `POST` that forwards only notifications or
-//! responses is not read: clients do not read its body. A body whose media type is neither
-//! `application/json` nor `text/event-stream` cannot be searched, so such a body to a request
-//! is never relayed: an empty one keeps its status, a `404` to a request with a session id
-//! becomes the proxy's own `session_unknown`, an error status with nothing of the request's own
-//! pending keeps its status without the body, and any other fails closed.
+//! What a response claims is recorded or filtered: an answer to an allowed call is labelled
+//! with that call's chain and `decision_id`, and an answer to a list request is filtered as
+//! that list. A body whose media type is neither `application/json` nor `text/event-stream`
+//! cannot be searched, so such a body to a request is never relayed: an empty one keeps its
+//! status, a `404` to a request with a session id becomes the proxy's own `session_unknown`,
+//! an error status with nothing of the request's own pending keeps its status without the
+//! body, and any other fails closed.
 //!
-//! An upstream may also answer on the `GET` listen stream: after answering the `POST` with
-//! `202`, or when the client resumes a `POST` stream that broke off (`Last-Event-ID`). So the
-//! proxy also remembers each allowed call before it forwards it, keyed by upstream,
-//! `Mcp-Session-Id`, run (`chain_id`) and request id. An answer in the `POST`'s own
-//! body strikes the entry; a response on a `GET` stream of the same upstream, session and run
-//! claims it and is recorded (and withheld on failure) exactly like a `POST` answer, with the
-//! chain and `decision_id` of the call. When the map is full, the run holding the most calls
-//! gives up its oldest (SR-86), so one run cannot push out the calls of the others. So does a response in the body of a *later* `POST` of
-//! the same upstream, session and run, or of an earlier one whose body is still open (SR-85):
-//! clients route a response by its id whatever
-//! stream or body it arrives in, so an upstream could otherwise answer call 1 inside its
-//! answer to a `ping`, or to call 2, and get it to the agent unrecorded. The map is bounded ([`MAX_AWAITED_RESULTS`],
-//! [`MAX_AWAITED_RESULTS_PER_SESSION`]) and entries expire after [`AWAITED_RESULT_TTL`]. A
-//! response on the listen stream that claims no entry (an unknown id, one already answered on
-//! the `POST`, or one that expired or was evicted) and every notification or server request
-//! passes through unchanged.
+//! The proxy remembers every request before it screens it and says what it waits for before
+//! it forwards it: an allowed call with its chain and decision, a list request (SR-87) with its
+//! [`ListKind`], any other request by its id. With a session id, the entry is kept by
+//! upstream, `Mcp-Session-Id`, run (`chain_id`) and request id, and holds the agent (the
+//! lease of the chain's last hop) that sent it: the upstream tells requests apart by session
+//! and id only, so one id is awaited once in a session over every agent of the run, and an
+//! agent takes only answers to its own requests. A request whose id, or a number a client may
+//! read as it (`1.0` for `1`), is awaited in its session already is refused before it is
+//! screened or sent, with a null id: whatever answer comes for that id is the awaited
+//! request's, recorded and filtered as that request's. Without a session id the upstream has
+//! only the connection to tie an answer to, so no entry is kept in the map: the `POST` that
+//! sent the request awaits it, only that `POST`'s body takes its answer, several `POST`s may
+//! await one id at once, and the listen stream takes none. Either way a batch's requests past
+//! [`MAX_AWAITED_RESULTS_PER_SESSION`] are refused (counted first, so their ids are not
+//! read), and so are an id longer than [`MAX_REQUEST_ID_BYTES`] as JSON, an id that is
+//! neither a string nor a number, and an id the batch holds twice.
 //!
-//! List requests (`tools/list` and the other three list methods) are remembered in the same
-//! map, under the same scope, bounds and expiry, with their [`ListKind`] instead of a decision
-//! (SR-87): an upstream that answers one with `202` and puts the answer in the body of a later
-//! `POST` gets it filtered there, through `ListAnswers`, like an answer in its own body.
-//! Calls and list requests are kept apart, so neither replaces nor claims the other. An answer
-//! on the listen stream or in the request's own body strikes the entry. A list answer that
-//! claims nothing in a `POST` body (another run's, an expired one, or a second answer to an id
-//! already claimed) is not filtered there; the listen stream filters every list answer by
-//! shape.
+//! An answer in the `POST`'s own body takes its entry. In a session an upstream may answer on
+//! the `GET` listen stream instead (after answering the `POST` with `202`, or when the client
+//! resumes a `POST` stream that broke off with `Last-Event-ID`), or in the body of a later
+//! `POST` of the same scope, or of an earlier one whose body is still open (SR-85): there the
+//! answer takes the entry. A `Hold` keeps a `POST`'s entries. Dropped before the request is
+//! sent (the connection failed, the proxy answered the request itself, the client went away)
+//! it drops them, so the ids may be sent again at once; dropped after (a timeout, `401`/`407`,
+//! two `Content-Type` headers, the proxy's credential in the headers or in an event of an SSE
+//! answer, a body too large or unreadable, the client gone, or the body relayed without the
+//! answer) it marks them left behind, as the upstream may still answer, and their keep time
+//! (`ProxyConfig::awaited_keep`, [`AWAITED_RESULT_TTL`] by default, held between
+//! [`MIN_AWAITED_KEEP`] and [`MAX_AWAITED_KEEP`]) starts. An entry whose `POST` is open never
+//! expires. A new request may replace a left-behind entry of a plain request or a list
+//! request: a late answer is then taken as the new request's, recorded and labelled if it is a
+//! call, filtered by shape if it looks like a list. A left-behind call keeps its id refused
+//! until its answer comes or its keep time ends, so its late result is recorded as that
+//! call's; after that the id is free and a later result is no longer tied to the call. An
+//! entry whose `POST` is still open is never replaced.
+//!
+//! An answer takes its entry in two steps. Read, it leaves the entry spent and open: its id
+//! stays refused and nothing takes it again. Relayed (a JSON body once it is labelled, an SSE
+//! chunk once it passed the credential check and the labeller), the entry is dropped and the
+//! id is free. When the proxy withholds an answer it read (an SSE chunk cut because it holds
+//! the upstream's credential, a body the client stopped reading) or answers a forwarded call
+//! itself with `label_error` (a body it cannot read, a result it could not record), the
+//! upstream may still send or replay the real answer: the entry is spent until its keep time
+//! ends, so that answer is dropped and counted, never relayed, and its id refused meanwhile.
+//! A withheld answer is never recorded, as the labeller comes after the credential check. The
+//! `POST`'s other requests that get no answer are left behind as above: a late answer to one
+//! that waits for no call records nothing.
+//!
+//! Neither an open entry, a left-behind call nor a spent entry is ever dropped to make room.
+//! They are held, and counted against [`MAX_AWAITED_RESULTS_PER_AGENT`] and
+//! [`MAX_AWAITED_RESULTS_PER_SESSION`] in a session, [`MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN`]
+//! and [`MAX_AWAITED_RESULTS_PER_RUN`] over a run, [`MAX_AWAITED_RESULTS_PER_UPSTREAM`] over an
+//! upstream and [`MAX_AWAITED_RESULTS`] over the proxy. A request past one of them is refused
+//! (`IdRefused::Full`). An agent holds at most half a session and half its run, so it never
+//! locks its parent and siblings out; a run (one root lease) at most an eighth of an upstream
+//! (SR-86); an upstream at most a quarter of the proxy, so an upstream that takes requests and
+//! never answers them fills its own share only. A user who starts several runs has a run's
+//! share in each: there is no bound per user. A call that timed out stays held for its keep
+//! time, counted for its agent, run, upstream and the proxy: such an upstream can have its own
+//! session requests refused for that long, and no other upstream's. Only a spare entry (left
+//! behind, waiting for no call) gives up its place, oldest first: in a full session its own, in
+//! a full map the run's own first. An entry keeps no part of a request but its id: a call's
+//! entry keeps an `AwaitedCall`, whose names are bounded (see [`MAX_AWAITED_RESULTS`]), so the
+//! count bounds bound the memory too. A reservation drops two expired entries for each id, in
+//! the order they expire, and, before it would refuse an id, every expired entry, so a request
+//! is refused only for entries still held; each entry is dropped once, so over time the work is
+//! that of the entries made.
+//! An answer that arrives after its entry expired or gave up its place, or after a restart, is
+//! dropped, in the `POST`'s own body too. Only the object elements of an upstream batch pass;
+//! any other element is dropped and counted.
+//!
+//! An entry is reserved before the request is screened and takes no answer until the request
+//! is about to be forwarded. An answer that the upstream writes after that and before it got
+//! the request is taken as the answer: the upstream guessed the id, and the answer is recorded
+//! and filtered as that request's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use attenuo_core::{DelegationChain, ToolCall};
+use attenuo_core::{ChainNames, DelegationChain, ResultCall, ToolCall};
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
@@ -88,192 +146,812 @@ pub(crate) struct PendingResult {
     pub origin: Option<crate::traceparent::TraceParent>,
 }
 
-/// How long an allowed call is remembered for an answer on the `GET` listen stream. An answer
-/// that arrives later passes through unlabelled, like any response with an unknown id.
+/// The keep time: how long a request whose `POST` ended without its answer stays awaited for
+/// an answer in another body or on the `GET` listen stream, from the end of that `POST`. An
+/// answer that arrives later is dropped, like any response with an unknown id. A request whose
+/// `POST` is still open stays awaited for as long as it is open. The default of
+/// [`crate::ProxyConfig::awaited_keep`], which is held between [`MIN_AWAITED_KEEP`] and
+/// [`MAX_AWAITED_KEEP`].
 pub const AWAITED_RESULT_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Most allowed calls remembered for the listen stream, over all sessions. When full, expired
-/// entries are dropped, then the oldest entry of the run (`chain_id`) that holds the most
-/// (SR-86).
-pub const MAX_AWAITED_RESULTS: usize = 10_000;
+/// The shortest keep time the proxy uses: a shorter [`crate::ProxyConfig::awaited_keep`]
+/// (zero, say) is raised to it, so the id of a call that got no answer is never free at once.
+/// One second; one millisecond in a build with the `fuzzing` feature, which is not an API.
+pub const MIN_AWAITED_KEEP: Duration = if cfg!(feature = "fuzzing") {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
 
-/// Most allowed calls remembered for one upstream session and run. One more drops that
-/// session's oldest entry, so one session cannot push out the calls of the others.
+/// The longest keep time the proxy uses: a longer [`crate::ProxyConfig::awaited_keep`] is
+/// lowered to it. One hour.
+pub const MAX_AWAITED_KEEP: Duration = Duration::from_secs(60 * 60);
+
+/// `keep` held between [`MIN_AWAITED_KEEP`] and [`MAX_AWAITED_KEEP`].
+pub(crate) fn clamp_keep(keep: Duration) -> Duration {
+    keep.clamp(MIN_AWAITED_KEEP, MAX_AWAITED_KEEP)
+}
+
+/// Most requests awaited at once over the whole proxy, held or spare (see the module docs).
+/// An entry keeps its id and its session id (at most 256 bytes each), each in a few indexes,
+/// and for a call the names of the call (server and tool, at most 128 bytes each, a session
+/// tag and two digests) and of its chain (at most [`MAX_AWAITED_CHAIN_BYTES`], shared by the
+/// calls of one `POST`): at most about 8 KiB, so the entries take at most about 256 MiB, and
+/// a tenth of that or less with short ids and a short chain. Never the arguments of a call
+/// or any other part of a request. A new request past it is refused; a spare entry gives up
+/// its place first, the run's own first (SR-86).
+pub const MAX_AWAITED_RESULTS: usize = 32_768;
+
+/// Most requests held at once for one upstream, over all its sessions and runs: a quarter of
+/// [`MAX_AWAITED_RESULTS`], so an upstream that takes requests and never answers them fills
+/// its own share and no other upstream's. At the default timings a held call stays about 12
+/// minutes (the 2 minutes of the response timeout, then the 10 of its keep time), so an
+/// upstream reaches it at about 11 calls a second that it never answers.
+pub const MAX_AWAITED_RESULTS_PER_UPSTREAM: usize = MAX_AWAITED_RESULTS / 4;
+
+/// Most requests awaited at once in one upstream session, over all the agents of its run, and
+/// most requests one `POST` may send.
 pub const MAX_AWAITED_RESULTS_PER_SESSION: usize = 256;
 
-/// Where an answer on the listen stream may come from: the upstream, the `Mcp-Session-Id`
-/// (none for a sessionless upstream) and the run (`chain_id`). The proxy binds a session id to
-/// the run's root lease (SR-11), so a `GET` that passed the session gate has the same scope as
-/// the `POST`s of its session.
+/// Most requests one agent may have awaited at once in one session: half the session's, so
+/// one agent never locks its siblings out of a session they share.
+pub const MAX_AWAITED_RESULTS_PER_AGENT: usize = 128;
+
+/// Most requests one run (`chain_id`, the root lease, which a session is bound to) may have
+/// awaited at once over all its sessions and upstreams: four full sessions, an eighth of an
+/// upstream's share.
+pub const MAX_AWAITED_RESULTS_PER_RUN: usize = 1_024;
+
+/// Most requests one agent may have awaited at once over all the sessions and upstreams of its
+/// run: half the run's, so one agent never locks its parent and siblings out of the run.
+pub const MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN: usize = MAX_AWAITED_RESULTS_PER_RUN / 2;
+
+/// Most bytes, as JSON, of the names of a chain ([`ChainNames`]: the run, the user, and the
+/// agent and lease of each hop, with the chain's digest) that a call sent with a session id
+/// may have: the entry of the call keeps them, as the record of its answer names them. A call
+/// whose chain names more is refused before it is decided, with its own code, and is refused
+/// so whenever it is sent with that token. A chain of eight hops with ids of 200 bytes has
+/// about half of it.
+pub const MAX_AWAITED_CHAIN_BYTES: usize = 4096;
+
+/// Do `names` take more than [`MAX_AWAITED_CHAIN_BYTES`] as JSON?
+pub(crate) fn chain_names_too_long(names: &ChainNames) -> bool {
+    json_len(names) > MAX_AWAITED_CHAIN_BYTES
+}
+
+/// Most expired entries one id's reservation drops before it is checked against the bounds:
+/// more than the one entry it adds, so expired entries do not pile up while requests come.
+const EXPIRED_DROPPED: usize = 2;
+
+/// The upstream, the `Mcp-Session-Id` and the run (`chain_id`, the root lease): where the
+/// upstream sees one request per id. The proxy binds a session id to the run's root lease
+/// (SR-11), so every agent of the run shares the session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ResultScope {
+struct SessionKey {
     server: String,
     session: Option<String>,
     run: Option<String>,
 }
 
+/// Where a request was sent from: its [`SessionKey`] and the agent (the lease of the chain's
+/// last hop, which a token renewal keeps and a new token exchange changes). In a session, an
+/// id is awaited once over all the agents of the run, as the upstream keys requests by session
+/// and id, and an answer is taken only on the streams of the agent that sent the request.
+/// Without a session, the upstream has nothing but the connection to key on: a request is
+/// awaited by the `POST` that carried it and no other stream, so several `POST`s may send one
+/// id at once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ResultScope {
+    key: SessionKey,
+    agent: Option<String>,
+}
+
 impl ResultScope {
     pub(crate) fn new(server: &str, session: Option<&str>, chain: &DelegationChain) -> Self {
         Self {
-            server: server.to_owned(),
-            session: session.map(str::to_owned),
-            run: attenuo_core::chain_id_of(chain),
+            key: SessionKey {
+                server: server.to_owned(),
+                session: session.map(str::to_owned),
+                run: attenuo_core::chain_id_of(chain),
+            },
+            agent: chain.hops.last().map(|h| h.lease.0.clone()),
+        }
+    }
+
+    /// Does the scope have a session: are its requests awaited where other streams may take
+    /// their answers?
+    pub(crate) fn shared(&self) -> bool {
+        self.key.session.is_some()
+    }
+}
+
+/// The key of a request id: two ids a client may read as one have one key. A number is keyed
+/// by its value as a double, as a JavaScript or Python client reads it (`1` and `1.0`, `0` and
+/// `-0.0`, two integers past 2^53 that round to one double); a string by its text; any other
+/// id (which JSON-RPC does not allow) shares one key per JSON type. Two ids with one key are
+/// never awaited at once in a session, so a client that reads one number for another (`1.0`
+/// for `1`) gets an answer for the request the proxy took it for. A string and a number are
+/// two keys (`"1"` and `1`): a client that converts between them may still pair an answer with
+/// another of its requests, which the proxy did not take it for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IdKey {
+    Number(u64),
+    Text(String),
+    Other(u8),
+}
+
+fn id_key(id: &Value) -> IdKey {
+    match id {
+        Value::Number(n) => match n.as_f64() {
+            // A float pattern compares as `==` does, so `-0.0` matches here too.
+            Some(0.0) => IdKey::Number(0),
+            Some(x) => IdKey::Number(x.to_bits()),
+            None => IdKey::Other(0),
+        },
+        Value::String(s) => IdKey::Text(s.clone()),
+        Value::Null => IdKey::Other(1),
+        Value::Bool(_) => IdKey::Other(2),
+        Value::Array(_) => IdKey::Other(3),
+        Value::Object(_) => IdKey::Other(4),
+    }
+}
+
+/// An allowed call as the proxy keeps it while its answer is awaited: what the record of
+/// the answer needs ([`ResultCall`]: the names of the call and of its chain, the digest of
+/// its arguments), never the arguments.
+#[derive(Debug, Clone)]
+pub(crate) struct AwaitedCall {
+    /// The JSON-RPC id of the request.
+    pub id: Value,
+    pub call: ResultCall,
+    pub decision_id: Uuid,
+    /// As [`PendingResult::origin`].
+    pub origin: Option<crate::traceparent::TraceParent>,
+}
+
+impl AwaitedCall {
+    /// `p`, made under the chain named `chain`.
+    pub(crate) fn new(p: &PendingResult, chain: &Arc<ChainNames>) -> Self {
+        Self {
+            id: p.id.clone(),
+            call: ResultCall::new(chain.clone(), &p.call),
+            decision_id: p.decision_id,
+            origin: p.origin,
         }
     }
 }
 
 /// What an [`Awaited`] entry waits for an answer to.
 enum Waiting {
+    /// A request held for a `POST` while it is screened: nothing may take it.
+    Reserved { id: Value },
     /// An allowed call, labelled with its own chain and decision when answered.
-    Call {
-        pending: PendingResult,
-        chain: Arc<DelegationChain>,
-    },
+    Call(Box<AwaitedCall>),
     /// A list request (SR-87): its answer is filtered for whoever's body it arrives in.
     List { id: Value, kind: ListKind },
+    /// Any other request the proxy forwarded (`ping`, `initialize`, ...): its answer needs no
+    /// record and no filter, only a request it answers.
+    Request { id: Value },
+    /// A request whose answer the proxy took, or gave itself, and may not relay a second time:
+    /// held, and nothing takes it. While the body that read the answer has not relayed it yet
+    /// it never expires (the answer may still be withheld); spent, it keeps its id from reuse
+    /// until its keep time ends, as the upstream may still send or replay an answer to it.
+    Spent { id: Value },
+}
+
+/// The kind of an [`Awaited`] entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Reserved,
+    Call,
+    List,
+    Request,
+    Spent,
 }
 
 impl Waiting {
     fn id(&self) -> &Value {
         match self {
-            Waiting::Call { pending, .. } => &pending.id,
-            Waiting::List { id, .. } => id,
+            Waiting::Call(call) => &call.id,
+            Waiting::Reserved { id }
+            | Waiting::List { id, .. }
+            | Waiting::Request { id }
+            | Waiting::Spent { id } => id,
         }
     }
 
-    fn is_call(&self) -> bool {
-        matches!(self, Waiting::Call { .. })
+    fn kind(&self) -> Kind {
+        match self {
+            Waiting::Reserved { .. } => Kind::Reserved,
+            Waiting::Call(_) => Kind::Call,
+            Waiting::List { .. } => Kind::List,
+            Waiting::Request { .. } => Kind::Request,
+            Waiting::Spent { .. } => Kind::Spent,
+        }
+    }
+
+    fn taken(self) -> Taken {
+        match self {
+            Waiting::Call(call) => Taken::Call(call),
+            Waiting::List { id, kind } => Taken::List(id, kind),
+            Waiting::Reserved { .. } | Waiting::Request { .. } | Waiting::Spent { .. } => {
+                Taken::Request
+            }
+        }
     }
 }
 
 struct Awaited {
     what: Waiting,
-    expires: Instant,
-    /// Insertion order, for evicting the oldest when the map is full.
+    /// `None` while the `POST` that sent the request is open: such an entry never expires and
+    /// is never dropped to make room. Once the `POST` ended without the answer ([`Hold`]),
+    /// the end of its keep time.
+    expires: Option<Instant>,
+    /// Insertion order, for dropping the oldest spare entry when there is no room.
     seq: u64,
+    /// The `POST` that forwarded the request ([`AwaitedResults::reserve_sized`]).
+    owner: u64,
+    /// The agent that sent it ([`ResultScope`]): only its streams take the answer.
+    agent: Option<String>,
 }
 
+impl Awaited {
+    /// Counted against the bounds, and kept until its answer or the end of its keep time:
+    /// its `POST` is open, it waits for a call, or it is spent. A call's entry stays so its
+    /// late result is never taken for anything else.
+    fn held(&self) -> bool {
+        self.expires.is_none() || matches!(self.what.kind(), Kind::Call | Kind::Spent)
+    }
+
+    /// Not expired at `now`.
+    fn live_at(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|e| e > now)
+    }
+}
+
+/// Where an entry is kept: its session and the key of its id.
+type Place = (SessionKey, IdKey);
+
+/// The entries of one [`SessionKey`], at most one per [`IdKey`], with their counts.
 #[derive(Default)]
+struct Session {
+    entries: HashMap<IdKey, Awaited>,
+    /// How many entries are held ([`Awaited::held`]).
+    held: usize,
+    /// How many entries each agent holds.
+    agents: HashMap<Option<String>, usize>,
+    /// The spare entries (left behind, waiting for no call), oldest first.
+    spare: BTreeMap<u64, IdKey>,
+}
+
+/// How many entries of some scope are held.
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    held: usize,
+}
+
+impl Tally {
+    fn add(&mut self) {
+        self.held += 1;
+    }
+
+    fn sub(&mut self) {
+        self.held -= 1;
+    }
+
+    /// Is there room for one more entry within `max`?
+    fn fits(self, max: usize) -> bool {
+        self.held < max
+    }
+}
+
+/// The counts of one run (`chain_id`), over its sessions and upstreams.
+#[derive(Default)]
+struct Run {
+    tally: Tally,
+    /// What each agent of the run holds, over its sessions and upstreams.
+    agents: HashMap<Option<String>, Tally>,
+    /// The `seq` of its spare entries, oldest first.
+    spare: BTreeSet<u64>,
+}
+
 struct AwaitedInner {
-    scopes: HashMap<ResultScope, Vec<Awaited>>,
+    sessions: HashMap<SessionKey, Session>,
+    runs: HashMap<Option<String>, Run>,
+    /// What each upstream holds, over its sessions and runs.
+    upstreams: HashMap<String, Tally>,
+    /// Every entry kept.
     len: usize,
+    /// What the held entries are charged.
+    tally: Tally,
+    /// Every spare entry, oldest first.
+    spare: BTreeMap<u64, Place>,
+    /// Every entry with an end, by the end of its keep time.
+    expiry: BTreeMap<(Instant, u64), Place>,
     next_seq: u64,
+    /// The keep time of an entry left behind or spent.
+    keep: Duration,
+    /// Entries looked at or changed, so tests can bound the work of one step.
+    #[cfg(test)]
+    work: usize,
 }
 
 impl AwaitedInner {
-    fn drop_expired(&mut self, now: Instant) {
-        let mut len = 0;
-        self.scopes.retain(|_, v| {
-            v.retain(|a| a.expires > now);
-            len += v.len();
-            !v.is_empty()
-        });
-        self.len = len;
-    }
-
-    /// Drop the oldest call of the run that holds the most calls (SR-86). Evicting the oldest
-    /// call overall let one run, with many sessions and calls whose answers never come, push
-    /// out every other run's calls, so a late answer to them passed the listen stream
-    /// unlabelled. A run that fills the map now evicts its own calls first.
-    fn evict_oldest(&mut self) {
-        // Per run: how many calls it holds, and its oldest call's (seq, scope).
-        let mut runs: HashMap<&Option<String>, (usize, u64, &ResultScope)> = HashMap::new();
-        for (k, v) in &self.scopes {
-            let Some(first) = v.first() else { continue };
-            let e = runs.entry(&k.run).or_insert((0, first.seq, k));
-            e.0 += v.len();
-            if first.seq < e.1 {
-                (e.1, e.2) = (first.seq, k);
-            }
-        }
-        let victim = runs
-            .into_values()
-            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-            .map(|(_, _, k)| k.clone());
-        if let Some(key) = victim {
-            self.remove_at(&key, 0);
+    fn new(keep: Duration) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            runs: HashMap::new(),
+            upstreams: HashMap::new(),
+            len: 0,
+            tally: Tally::default(),
+            spare: BTreeMap::new(),
+            expiry: BTreeMap::new(),
+            next_seq: 0,
+            keep,
+            #[cfg(test)]
+            work: 0,
         }
     }
 
-    fn remove_at(&mut self, scope: &ResultScope, index: usize) -> Option<Awaited> {
-        let entries = self.scopes.get_mut(scope)?;
-        let removed = entries.remove(index);
-        if entries.is_empty() {
-            self.scopes.remove(scope);
+    /// The end of a keep time that starts at `now`.
+    fn until(&self, now: Instant) -> Instant {
+        now.checked_add(self.keep)
+            .or_else(|| now.checked_add(MIN_AWAITED_KEEP))
+            .unwrap_or(now)
+    }
+
+    fn insert(&mut self, key: &SessionKey, id: IdKey, a: Awaited) {
+        #[cfg(test)]
+        {
+            self.work += 1;
         }
+        let s = self.sessions.entry(key.clone()).or_default();
+        let run = self.runs.entry(key.run.clone()).or_default();
+        if a.held() {
+            s.held += 1;
+            *s.agents.entry(a.agent.clone()).or_default() += 1;
+            run.tally.add();
+            run.agents.entry(a.agent.clone()).or_default().add();
+            self.upstreams.entry(key.server.clone()).or_default().add();
+            self.tally.add();
+        } else {
+            s.spare.insert(a.seq, id.clone());
+            run.spare.insert(a.seq);
+            self.spare.insert(a.seq, (key.clone(), id.clone()));
+        }
+        if let Some(e) = a.expires {
+            self.expiry.insert((e, a.seq), (key.clone(), id.clone()));
+        }
+        if s.entries.insert(id, a).is_none() {
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &SessionKey, id: &IdKey) -> Option<Awaited> {
+        #[cfg(test)]
+        {
+            self.work += 1;
+        }
+        let s = self.sessions.get_mut(key)?;
+        let a = s.entries.remove(id)?;
         self.len -= 1;
-        Some(removed)
-    }
-
-    /// The unexpired call (`call`) or list request (not `call`) in `scope` that `id`
-    /// answers. Calls and list requests are kept apart, so a list request never replaces or
-    /// claims a call with the same id, nor the other way round.
-    fn position(&self, scope: &ResultScope, id: &Value, call: bool, now: Instant) -> Option<usize> {
-        self.scopes
-            .get(scope)?
-            .iter()
-            .position(|a| a.expires > now && a.what.is_call() == call && same_id(a.what.id(), id))
-    }
-
-    /// Remember `what` in `scope`, replacing an entry of the same kind and id, within the
-    /// bounds of the module docs.
-    fn insert(&mut self, scope: &ResultScope, what: Waiting, now: Instant) {
-        if let Some(i) = self.position(scope, what.id(), what.is_call(), now) {
-            self.remove_at(scope, i);
-        }
-        if let Some(v) = self.scopes.get_mut(scope) {
-            let before = v.len();
-            v.retain(|a| a.expires > now);
-            let dropped = before - v.len();
-            let emptied = v.is_empty();
-            self.len -= dropped;
-            if emptied {
-                self.scopes.remove(scope);
+        let run = self.runs.get_mut(&key.run);
+        if a.held() {
+            s.held -= 1;
+            if let Some(n) = s.agents.get_mut(&a.agent) {
+                *n -= 1;
+                if *n == 0 {
+                    s.agents.remove(&a.agent);
+                }
             }
+            if let Some(r) = run {
+                r.tally.sub();
+                if let Some(t) = r.agents.get_mut(&a.agent) {
+                    t.sub();
+                    if t.held == 0 {
+                        r.agents.remove(&a.agent);
+                    }
+                }
+            }
+            if let Some(t) = self.upstreams.get_mut(&key.server) {
+                t.sub();
+                if t.held == 0 {
+                    self.upstreams.remove(&key.server);
+                }
+            }
+            self.tally.sub();
+        } else {
+            s.spare.remove(&a.seq);
+            if let Some(r) = run {
+                r.spare.remove(&a.seq);
+            }
+            self.spare.remove(&a.seq);
+        }
+        if let Some(e) = a.expires {
+            self.expiry.remove(&(e, a.seq));
+        }
+        if s.entries.is_empty() {
+            self.sessions.remove(key);
         }
         if self
-            .scopes
-            .get(scope)
-            .is_some_and(|v| v.len() >= MAX_AWAITED_RESULTS_PER_SESSION)
+            .runs
+            .get(&key.run)
+            .is_some_and(|r| r.tally.held == 0 && r.spare.is_empty())
         {
-            self.remove_at(scope, 0);
+            self.runs.remove(&key.run);
+        }
+        Some(a)
+    }
+
+    /// Drop at most `max` entries whose keep time ended, in the order they end: each entry
+    /// once, so the work is that of the entries dropped.
+    fn drop_expired(&mut self, now: Instant, max: usize) {
+        for _ in 0..max {
+            let Some(entry) = self.expiry.first_entry() else {
+                return;
+            };
+            if entry.key().0 > now {
+                return;
+            }
+            let (key, id) = entry.remove();
+            self.remove(&key, &id);
+        }
+    }
+
+    /// The ids of the entries `owner` made in `key` (at most a session's bound).
+    fn owned(&self, key: &SessionKey, owner: u64) -> Vec<IdKey> {
+        self.sessions.get(key).map_or_else(Vec::new, |s| {
+            s.entries
+                .iter()
+                .filter(|(_, a)| a.owner == owner)
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+    }
+
+    /// Is a bound of held entries reached for one more entry of `scope`?
+    fn full(&self, scope: &ResultScope) -> bool {
+        let s = self.sessions.get(&scope.key);
+        let session_held = s.map_or(0, |s| s.held);
+        let agent_held = s
+            .and_then(|s| s.agents.get(&scope.agent))
+            .copied()
+            .unwrap_or(0);
+        let run = self.runs.get(&scope.key.run);
+        let run_tally = run.map(|r| r.tally).unwrap_or_default();
+        let agent_in_run = run
+            .and_then(|r| r.agents.get(&scope.agent))
+            .copied()
+            .unwrap_or_default();
+        let upstream = self
+            .upstreams
+            .get(&scope.key.server)
+            .copied()
+            .unwrap_or_default();
+        session_held >= MAX_AWAITED_RESULTS_PER_SESSION
+            || agent_held >= MAX_AWAITED_RESULTS_PER_AGENT
+            || !agent_in_run.fits(MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN)
+            || !run_tally.fits(MAX_AWAITED_RESULTS_PER_RUN)
+            || !upstream.fits(MAX_AWAITED_RESULTS_PER_UPSTREAM)
+            || !self.tally.fits(MAX_AWAITED_RESULTS)
+    }
+
+    /// Reserve `id` (keyed `key`) in `scope` for `owner`. Refused
+    /// [`IdRefused::InUse`] when an unexpired entry with its key is held in the session; a
+    /// spare or expired one gives up its place. Refused [`IdRefused::Full`] when the agent (in
+    /// the session or over the run), the session, the run, the upstream or the map holds its
+    /// bound of held entries: a held entry is never dropped to make room. Otherwise,
+    /// when the session or the map keeps its bound of entries, the oldest spare one is dropped
+    /// (in the map, the run's own first). Two expired entries are dropped first, and every
+    /// expired entry before a refusal: each entry is dropped once, so over time the work is
+    /// that of the entries made, and a reservation that refuses nothing does a few steps per
+    /// id.
+    fn reserve_one(
+        &mut self,
+        scope: &ResultScope,
+        key: IdKey,
+        id: &Value,
+        owner: u64,
+        now: Instant,
+    ) -> Result<(), IdRefused> {
+        #[cfg(test)]
+        {
+            self.work += 1;
+        }
+        match self
+            .sessions
+            .get(&scope.key)
+            .and_then(|s| s.entries.get(&key))
+        {
+            Some(a) if a.held() && a.live_at(now) => return Err(IdRefused::InUse),
+            Some(_) => {
+                self.remove(&scope.key, &key);
+            }
+            None => {}
+        }
+        self.drop_expired(now, EXPIRED_DROPPED);
+        if self.full(scope) {
+            // Expired entries still count until dropped: drop them all before refusing, so a
+            // request is refused only for entries still held.
+            self.drop_expired(now, usize::MAX);
+            if self.full(scope) {
+                return Err(IdRefused::Full);
+            }
+        }
+        // Fewer held than the bound: a full session or map has a spare entry to drop.
+        let session_spare = self
+            .sessions
+            .get(&scope.key)
+            .filter(|s| s.entries.len() >= MAX_AWAITED_RESULTS_PER_SESSION)
+            .and_then(|s| s.spare.first_key_value().map(|(_, k)| k.clone()));
+        if let Some(k) = session_spare {
+            self.remove(&scope.key, &k);
         }
         if self.len >= MAX_AWAITED_RESULTS {
-            self.drop_expired(now);
-            if self.len >= MAX_AWAITED_RESULTS {
-                tracing::warn!("awaited results full; forgetting the oldest entry");
-                self.evict_oldest();
+            let seq = self
+                .runs
+                .get(&scope.key.run)
+                .and_then(|r| r.spare.first().copied())
+                .or_else(|| self.spare.first_key_value().map(|(seq, _)| *seq));
+            if let Some((k, i)) = seq.and_then(|seq| self.spare.get(&seq).cloned()) {
+                tracing::warn!("awaited answers full; forgetting the oldest left behind");
+                self.remove(&k, &i);
             }
         }
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.scopes.entry(scope.clone()).or_default().push(Awaited {
-            what,
-            expires: now + AWAITED_RESULT_TTL,
-            seq,
-        });
-        self.len += 1;
+        self.insert(
+            &scope.key,
+            key,
+            Awaited {
+                what: Waiting::Reserved { id: id.clone() },
+                expires: None,
+                seq,
+                owner,
+                agent: scope.agent.clone(),
+            },
+        );
+        Ok(())
     }
 
-    /// Is an unexpired entry of this kind remembered in `scope`?
-    fn any(&self, scope: &ResultScope, call: bool, now: Instant) -> bool {
-        self.scopes.get(scope).is_some_and(|v| {
-            v.iter()
-                .any(|a| a.expires > now && a.what.is_call() == call)
+    /// Mark the open entries of `owner` in `key` as left behind: their keep time starts now.
+    /// An entry an answer took is not touched: the body that took it commits or spends it.
+    fn leave(&mut self, key: &SessionKey, owner: u64, now: Instant) {
+        let until = self.until(now);
+        for id in self.owned(key, owner) {
+            if let Some(mut a) = self.remove(key, &id) {
+                if a.expires.is_none() && a.what.kind() != Kind::Spent {
+                    a.expires = Some(until);
+                }
+                self.insert(key, id, a);
+            }
+        }
+    }
+
+    /// Spend the open entries of `owner` in `key` that no answer took: their keep time starts
+    /// now, and nothing takes them.
+    fn spend_owned(&mut self, key: &SessionKey, owner: u64, now: Instant) {
+        let until = self.until(now);
+        for id in self.owned(key, owner) {
+            let open = self
+                .sessions
+                .get(key)
+                .and_then(|s| s.entries.get(&id))
+                .is_some_and(|a| a.expires.is_none() && a.what.kind() != Kind::Spent);
+            if !open {
+                continue;
+            }
+            if let Some(mut a) = self.remove(key, &id) {
+                a.what = Waiting::Spent {
+                    id: a.what.id().clone(),
+                };
+                a.expires = Some(until);
+                self.insert(key, id, a);
+            }
+        }
+    }
+
+    /// Take the unexpired entry of `scope`'s agent that `id` answers exactly ([`same_id`]),
+    /// unless it is still reserved or spent, and, with `owner`, unless another `POST` made it.
+    /// It stays in place, spent and open, until the body that read the answer relays it
+    /// ([`commit`](Self::commit)) or withholds it ([`spend`](Self::spend)), so its id is never
+    /// free in between. Returns what it waited for, its key and its `seq`.
+    fn take(
+        &mut self,
+        scope: &ResultScope,
+        id: &Value,
+        owner: Option<u64>,
+        now: Instant,
+    ) -> Option<(Taken, IdKey, u64)> {
+        // No longer id was ever reserved; its key is not worth building.
+        if !scope.shared() || id_too_long(id) {
+            return None;
+        }
+        let key = id_key(id);
+        let a = self.sessions.get(&scope.key)?.entries.get(&key)?;
+        let found = a.live_at(now)
+            && same_id(a.what.id(), id)
+            && a.agent == scope.agent
+            && !matches!(a.what.kind(), Kind::Reserved | Kind::Spent)
+            && owner.is_none_or(|o| o == a.owner);
+        if !found {
+            return None;
+        }
+        let a = self.remove(&scope.key, &key)?;
+        let seq = a.seq;
+        let spent = Awaited {
+            what: Waiting::Spent { id: id.clone() },
+            expires: None,
+            seq,
+            owner: a.owner,
+            agent: a.agent,
+        };
+        self.insert(&scope.key, key.clone(), spent);
+        Some((a.what.taken(), key, seq))
+    }
+
+    /// Drop the entry taken as `seq`: its answer was relayed.
+    fn commit(&mut self, key: &SessionKey, id: &IdKey, seq: u64) {
+        let taken = self
+            .sessions
+            .get(key)
+            .and_then(|s| s.entries.get(id))
+            .is_some_and(|a| a.seq == seq && a.what.kind() == Kind::Spent);
+        if taken {
+            self.remove(key, id);
+        }
+    }
+
+    /// Spend the entry taken as `seq`: its answer was withheld, or the proxy answered it
+    /// itself, and the upstream may still send or replay one. It keeps its id from reuse until
+    /// its keep time, from `now`, ends, and nothing takes it.
+    fn spend(&mut self, key: &SessionKey, id: &IdKey, seq: u64, now: Instant) {
+        let until = self.until(now);
+        let open = self
+            .sessions
+            .get(key)
+            .and_then(|s| s.entries.get(id))
+            .is_some_and(|a| a.seq == seq && a.what.kind() == Kind::Spent);
+        if open {
+            if let Some(mut a) = self.remove(key, id) {
+                a.expires = Some(a.expires.map_or(until, |e| e.max(until)));
+                self.insert(key, id.clone(), a);
+            }
+        }
+    }
+
+    /// Is an unexpired entry of this kind remembered for `scope`'s agent?
+    fn any(&self, scope: &ResultScope, kind: Kind, now: Instant) -> bool {
+        self.sessions.get(&scope.key).is_some_and(|s| {
+            s.entries
+                .values()
+                .any(|a| a.live_at(now) && a.agent == scope.agent && a.what.kind() == kind)
         })
     }
 }
 
-/// Allowed calls and list requests whose answers may still arrive on the `GET` listen stream
-/// or in a later `POST` body. Bounded and expiring; see the module docs.
-#[derive(Default)]
+/// An entry taken from [`AwaitedResults`] by the answer that claims it.
+pub(crate) enum Taken {
+    /// An allowed call: its answer is recorded as this call's.
+    Call(Box<AwaitedCall>),
+    /// A list request: its answer is filtered as this kind.
+    List(Value, ListKind),
+    /// Another request.
+    Request,
+}
+
+/// The requests whose answers may still arrive on the `GET` listen stream or in another
+/// `POST` body of their session: allowed calls, list requests, and every other request
+/// forwarded with a session id. At most one entry per id in a session, so an answer is taken
+/// for the request it answers and no other. Bounded, and expiring once left behind; see the
+/// module docs.
+/// Requests sent without a session id are awaited by their `POST` alone and never enter the
+/// map.
 pub(crate) struct AwaitedResults {
     inner: Mutex<AwaitedInner>,
+    next_owner: AtomicU64,
+}
+
+impl Default for AwaitedResults {
+    fn default() -> Self {
+        Self::with_keep(AWAITED_RESULT_TTL)
+    }
+}
+
+/// Longest request id the proxy forwards, in bytes as JSON. A longer one is refused before it
+/// is sent, and so is an id that is not a string or a number (JSON-RPC allows no other), so
+/// each entry the proxy keeps for an awaited request stays small.
+pub const MAX_REQUEST_ID_BYTES: usize = 256;
+
+/// Why [`AwaitedResults::reserve_sized`] did not reserve an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdRefused {
+    /// The id is awaited already in the session, and the new request may not take its place.
+    InUse,
+    /// The same `POST` asked for it before.
+    Repeated,
+    /// Longer than [`MAX_REQUEST_ID_BYTES`] as JSON.
+    TooLong,
+    /// Neither a string nor a number.
+    NotAnId,
+    /// A call whose chain names more than [`MAX_AWAITED_CHAIN_BYTES`].
+    ChainTooLong,
+    /// Past the first [`MAX_AWAITED_RESULTS_PER_SESSION`] requests of the `POST`.
+    TooMany,
+    /// The agent, the session, the run, the upstream or the proxy awaits as many requests as
+    /// it may ([`MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds): retry once some are
+    /// answered.
+    Full,
+}
+
+/// The requests a `POST` forwards ([`AwaitedResults::settle`]).
+pub(crate) struct Forwarded<'a> {
+    /// Its allowed calls.
+    pub(crate) calls: &'a [AwaitedCall],
+    /// Its list requests.
+    pub(crate) lists: &'a [(Value, ListKind)],
+    /// The ids of its other requests.
+    pub(crate) others: &'a [Value],
+}
+
+/// What [`AwaitedResults::reserve_with`] gives a `POST`.
+pub(crate) struct Reservation {
+    /// The owner of the entries made for this `POST`.
+    pub(crate) owner: u64,
+    /// Per id asked for: reserved, or why not.
+    pub(crate) ids: Vec<Result<(), IdRefused>>,
+}
+
+/// Is `id` longer than [`MAX_REQUEST_ID_BYTES`] as JSON? Counted without building the text.
+fn id_too_long(id: &Value) -> bool {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            if self.0 > MAX_REQUEST_ID_BYTES {
+                return Err(io::Error::other("too long"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut Count(0), id).is_err()
+}
+
+/// The length of `v` as JSON, counted without building the text.
+pub(crate) fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    // Writing to a counter fails only for a value that has no JSON form; it then counts what
+    // it wrote.
+    let _ = serde_json::to_writer(&mut n, v);
+    n.0
 }
 
 impl AwaitedResults {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// With `keep` as the keep time of an entry left behind or spent ([`AWAITED_RESULT_TTL`] by
+    /// default), held between [`MIN_AWAITED_KEEP`] and [`MAX_AWAITED_KEEP`].
+    pub(crate) fn with_keep(keep: Duration) -> Self {
+        Self {
+            inner: Mutex::new(AwaitedInner::new(clamp_keep(keep))),
+            next_owner: AtomicU64::new(0),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, AwaitedInner> {
@@ -281,183 +959,654 @@ impl AwaitedResults {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remember `calls` of `chain` in `scope`, until answered or [`AWAITED_RESULT_TTL`]. A call
-    /// with the id of one already remembered in the scope replaces it.
+    /// [`reserve_with`](Self::reserve_with) with no request refused beforehand.
+    #[cfg(test)]
+    pub(crate) fn reserve(&self, scope: &ResultScope, ids: &[Value], now: Instant) -> Reservation {
+        self.reserve_with(scope, ids, &[], now)
+    }
+
+    /// Reserve the ids of the requests of one `POST` in `scope`, in one step. Past the first
+    /// [`MAX_AWAITED_RESULTS_PER_SESSION`] ids every one is refused unread. Of those, an id is
+    /// refused when it is longer than [`MAX_REQUEST_ID_BYTES`] or neither a string nor a
+    /// number, when `refused[i]` names why the request of `ids[i]` may not be awaited (none
+    /// past the end of `refused`), when the `POST` asked for it (or one a client may read as
+    /// it) before, and, with a session, when it is awaited in the session already by any agent
+    /// of the run and held there ([`Awaited::held`]), and when a bound of held entries is
+    /// reached ([`IdRefused::Full`]). Without a session nothing is remembered here: the `POST`
+    /// awaits its own answers. A reserved entry takes no answer until
+    /// [`settle`](Self::settle) says what it waits for.
+    pub(crate) fn reserve_with(
+        &self,
+        scope: &ResultScope,
+        ids: &[Value],
+        refused: &[Option<IdRefused>],
+        now: Instant,
+    ) -> Reservation {
+        let owner = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        let read = ids.len().min(MAX_AWAITED_RESULTS_PER_SESSION);
+        let mut out = Vec::with_capacity(ids.len());
+        // The keys of the ids read, worked out before the lock is taken.
+        let mut keys = Vec::with_capacity(read);
+        let mut seen = HashSet::with_capacity(read);
+        for (i, id) in ids[..read].iter().enumerate() {
+            let verdict = if !id.is_string() && !id.is_number() {
+                Err(IdRefused::NotAnId)
+            } else if id_too_long(id) {
+                Err(IdRefused::TooLong)
+            } else if let Some(Some(why)) = refused.get(i) {
+                Err(*why)
+            } else {
+                let key = id_key(id);
+                if seen.insert(key.clone()) {
+                    keys.push((out.len(), key));
+                    Ok(())
+                } else {
+                    Err(IdRefused::Repeated)
+                }
+            };
+            out.push(verdict);
+        }
+        out.resize(ids.len(), Err(IdRefused::TooMany));
+        if scope.shared() && !keys.is_empty() {
+            let mut inner = self.lock();
+            for (i, key) in keys {
+                out[i] = inner.reserve_one(scope, key, &ids[i], owner, now);
+            }
+        }
+        Reservation { owner, ids: out }
+    }
+
+    /// Say what the entries `owner` reserved in `scope` wait for, just before the `POST` is
+    /// forwarded ([`Forwarded`]). An entry of a request not forwarded is dropped. An open entry
+    /// is never dropped to make room, so every reserved entry is still there.
+    pub(crate) fn settle(&self, scope: &ResultScope, owner: u64, forwarded: Forwarded<'_>) {
+        if !scope.shared() {
+            return;
+        }
+        let Forwarded {
+            calls,
+            lists,
+            others,
+        } = forwarded;
+        let mut inner = self.lock();
+        for key in inner.owned(&scope.key, owner) {
+            let Some(a) = inner
+                .sessions
+                .get_mut(&scope.key)
+                .and_then(|s| s.entries.get_mut(&key))
+            else {
+                continue;
+            };
+            let id = a.what.id();
+            let what = if let Some(call) = calls.iter().find(|p| same_id(&p.id, id)) {
+                Waiting::Call(Box::new(call.clone()))
+            } else if let Some((l, k)) = lists.iter().find(|(l, _)| same_id(l, id)) {
+                Waiting::List {
+                    id: l.clone(),
+                    kind: *k,
+                }
+            } else if others.iter().any(|o| same_id(o, id)) {
+                Waiting::Request { id: id.clone() }
+            } else {
+                inner.remove(&scope.key, &key);
+                continue;
+            };
+            // Still open, so still held whatever it waits for.
+            a.what = what;
+        }
+    }
+
+    /// Drop the entries `owner` made in `scope`: its request never left. A spent entry stays:
+    /// an answer to it was read (the upstream had the request after all), and the body that
+    /// read it relays or withholds it.
+    pub(crate) fn release(&self, scope: &ResultScope, owner: u64) {
+        if scope.shared() {
+            let mut inner = self.lock();
+            for key in inner.owned(&scope.key, owner) {
+                let spent = inner
+                    .sessions
+                    .get(&scope.key)
+                    .and_then(|s| s.entries.get(&key))
+                    .is_some_and(|a| a.what.kind() == Kind::Spent);
+                if !spent {
+                    inner.remove(&scope.key, &key);
+                }
+            }
+        }
+    }
+
+    /// Spend the entries `owner` made in `scope` that no answer took yet, at `now`: their
+    /// `POST`'s answer was withheld whole, and it may have held an answer to any of them. They
+    /// keep their ids from reuse until their keep time ends, and an answer to them that comes
+    /// later is dropped. An entry another body took is that body's to relay or withhold.
+    pub(crate) fn spend_owned(&self, scope: &ResultScope, owner: u64, now: Instant) {
+        if scope.shared() {
+            self.lock().spend_owned(&scope.key, owner, now);
+        }
+    }
+
+    /// Mark every entry `owner` made in `scope` as left behind at `now`: its `POST` ended
+    /// without their answers, and their keep time starts ([`Awaited::held`]).
+    pub(crate) fn leave(&self, scope: &ResultScope, owner: u64, now: Instant) {
+        if scope.shared() {
+            self.lock().leave(&scope.key, owner, now);
+        }
+    }
+
+    /// Take the unexpired entry of `scope`'s agent in its session that `id` answers, unless it
+    /// is still reserved or spent, and, with `owner`, unless another `POST` made it. One lock:
+    /// two answers to one id cannot both take it. The entry stays, spent and open, until
+    /// [`commit`](Self::commit) or [`spend`](Self::spend). Nothing without a session.
+    fn take_staged(
+        &self,
+        scope: &ResultScope,
+        id: &Value,
+        owner: Option<u64>,
+        now: Instant,
+    ) -> Option<(Taken, IdKey, u64)> {
+        self.lock().take(scope, id, owner, now)
+    }
+
+    /// Drop the entries `taken` (key and `seq`) in `scope`: their answers were relayed.
+    fn commit(&self, scope: &ResultScope, taken: &[(IdKey, u64)]) {
+        if taken.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        for (id, seq) in taken {
+            inner.commit(&scope.key, id, *seq);
+        }
+    }
+
+    /// Spend the entries `taken` (key and `seq`) in `scope` at `now`: their answers were
+    /// withheld, or answered by the proxy itself.
+    fn spend(&self, scope: &ResultScope, taken: &[(IdKey, u64)], now: Instant) {
+        if taken.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        for (id, seq) in taken {
+            inner.spend(&scope.key, id, *seq, now);
+        }
+    }
+
+    /// Remove and return the unexpired entry of `scope`'s agent in its session that `id`
+    /// answers, unless it is still reserved or spent.
+    #[cfg(test)]
+    pub(crate) fn take_any(&self, scope: &ResultScope, id: &Value, now: Instant) -> Option<Taken> {
+        let mut inner = self.lock();
+        let (taken, key, seq) = inner.take(scope, id, None, now)?;
+        inner.commit(&scope.key, &key, seq);
+        Some(taken)
+    }
+
+    /// Remove and return the entry in `scope` that `id` answers when `owner` made it.
+    #[cfg(test)]
+    pub(crate) fn take_own(
+        &self,
+        scope: &ResultScope,
+        id: &Value,
+        owner: u64,
+        now: Instant,
+    ) -> Option<Taken> {
+        let mut inner = self.lock();
+        let (taken, key, seq) = inner.take(scope, id, Some(owner), now)?;
+        inner.commit(&scope.key, &key, seq);
+        Some(taken)
+    }
+
+    /// Is an unexpired list request of `scope`'s agent remembered in its session?
+    pub(crate) fn any_list_in(&self, scope: &ResultScope) -> bool {
+        scope.shared() && self.lock().any(scope, Kind::List, Instant::now())
+    }
+
+    /// Remember `calls` of `chain` in `scope` as one `POST` would, skipping an id in use.
+    #[cfg(test)]
     pub(crate) fn remember(
         &self,
         scope: &ResultScope,
         chain: &DelegationChain,
         calls: &[PendingResult],
         now: Instant,
-    ) {
-        let chain = Arc::new(chain.clone());
-        let mut inner = self.lock();
-        for call in calls {
-            let what = Waiting::Call {
-                pending: call.clone(),
-                chain: chain.clone(),
-            };
-            inner.insert(scope, what, now);
-        }
+    ) -> u64 {
+        let ids: Vec<Value> = calls.iter().map(|c| c.id.clone()).collect();
+        let r = self.reserve(scope, &ids, now);
+        let names = Arc::new(ChainNames::of(chain));
+        let calls: Vec<AwaitedCall> = calls.iter().map(|p| AwaitedCall::new(p, &names)).collect();
+        let forwarded = Forwarded {
+            calls: &calls,
+            lists: &[],
+            others: &[],
+        };
+        self.settle(scope, r.owner, forwarded);
+        r.owner
     }
 
-    /// Remember the list requests `lists` (id and kind) in `scope`, until answered or
-    /// [`AWAITED_RESULT_TTL`], under the same bounds as calls (SR-87). A list request with the
-    /// id of one already remembered in the scope replaces it.
+    /// Remember list requests in `scope` as one `POST` would, skipping an id in use.
+    #[cfg(test)]
     pub(crate) fn remember_lists(
         &self,
         scope: &ResultScope,
         lists: &[(Value, ListKind)],
         now: Instant,
-    ) {
-        let mut inner = self.lock();
-        for (id, kind) in lists {
-            let what = Waiting::List {
-                id: id.clone(),
-                kind: *kind,
-            };
-            inner.insert(scope, what, now);
-        }
+    ) -> u64 {
+        let ids: Vec<Value> = lists.iter().map(|l| l.0.clone()).collect();
+        let r = self.reserve(scope, &ids, now);
+        let forwarded = Forwarded {
+            calls: &[],
+            lists,
+            others: &[],
+        };
+        self.settle(scope, r.owner, forwarded);
+        r.owner
     }
 
-    /// Remove and return the unexpired list request in `scope` that `id` answers.
-    pub(crate) fn take_list(
+    /// Remember other requests in `scope` as one `POST` would, skipping an id in use.
+    #[cfg(test)]
+    pub(crate) fn remember_requests(
         &self,
         scope: &ResultScope,
-        id: &Value,
+        ids: &[Value],
         now: Instant,
-    ) -> Option<(Value, ListKind)> {
-        let mut inner = self.lock();
-        let i = inner.position(scope, id, false, now)?;
-        match inner.remove_at(scope, i)?.what {
-            Waiting::List { id, kind } => Some((id, kind)),
-            Waiting::Call { .. } => None,
-        }
+    ) -> u64 {
+        let r = self.reserve(scope, ids, now);
+        let forwarded = Forwarded {
+            calls: &[],
+            lists: &[],
+            others: ids,
+        };
+        self.settle(scope, r.owner, forwarded);
+        r.owner
     }
 
-    /// Is an unexpired list request remembered in `scope`?
-    pub(crate) fn any_list_in(&self, scope: &ResultScope) -> bool {
-        self.lock().any(scope, false, Instant::now())
-    }
-
-    /// Remove and return the unexpired call in `scope` that `id` answers.
-    pub(crate) fn take(
-        &self,
-        scope: &ResultScope,
-        id: &Value,
-        now: Instant,
-    ) -> Option<(PendingResult, Arc<DelegationChain>)> {
-        let mut inner = self.lock();
-        let i = inner.position(scope, id, true, now)?;
-        match inner.remove_at(scope, i)?.what {
-            Waiting::Call { pending, chain } => Some((pending, chain)),
-            Waiting::List { .. } => None,
-        }
-    }
-
-    /// Is an unexpired call with this `id` remembered in `scope`?
-    pub(crate) fn awaits(&self, scope: &ResultScope, id: &Value, now: Instant) -> bool {
-        self.lock().position(scope, id, true, now).is_some()
-    }
-
-    /// Is an unexpired call remembered in `scope`? Lets the listen stream skip parsing events.
-    pub(crate) fn any_call_in(&self, scope: &ResultScope) -> bool {
-        self.lock().any(scope, true, Instant::now())
-    }
-
-    /// How many calls are remembered, expired ones included until they are dropped.
+    /// How many entries are remembered, expired ones included until they are dropped.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len
     }
+
+    /// Is an unexpired entry of `scope`'s agent answered by `id`?
+    #[cfg(test)]
+    fn awaits(&self, scope: &ResultScope, id: &Value, now: Instant) -> bool {
+        let inner = self.lock();
+        inner
+            .sessions
+            .get(&scope.key)
+            .and_then(|s| s.entries.get(&id_key(id)))
+            .is_some_and(|a| {
+                a.live_at(now)
+                    && same_id(a.what.id(), id)
+                    && a.agent == scope.agent
+                    && a.what.kind() != Kind::Spent
+            })
+    }
+
+    /// Is the id of `id` kept spent in `scope`'s session, until `now` at least?
+    #[cfg(test)]
+    fn spent(&self, scope: &ResultScope, id: &Value, now: Instant) -> bool {
+        self.lock()
+            .sessions
+            .get(&scope.key)
+            .and_then(|s| s.entries.get(&id_key(id)))
+            .is_some_and(|a| a.live_at(now) && a.what.kind() == Kind::Spent)
+    }
+
+    /// Is an unexpired call remembered in `scope`?
+    #[cfg(test)]
+    fn any_call_in(&self, scope: &ResultScope) -> bool {
+        self.lock().any(scope, Kind::Call, Instant::now())
+    }
 }
 
-/// The list requests whose answers the list filter and list screen of one `POST` body apply
-/// to: the `POST`'s own, and those of earlier requests of its scope that the body answers
-/// (SR-87). An upstream may answer a `tools/list` with `202` and put the answer in the body of
-/// a later `POST`; clients route it by id, so it is filtered there as the answer to that list
-/// request. Ids match as in the list filter ([`same_id`]).
-pub(crate) struct ListAnswers {
-    own: Vec<(Value, ListKind)>,
-    awaited: Option<(Arc<AwaitedResults>, ResultScope)>,
-    /// Earlier list requests this body answered, taken from `awaited`.
-    claimed: Mutex<Vec<(Value, ListKind)>>,
+/// The entries of one `POST` in [`AwaitedResults`], from its reservation until it ends:
+/// dropped before the request is sent, the entries are released (the request never left);
+/// dropped after it ([`sending`](Self::sending)), those not answered are left behind
+/// ([`AwaitedResults::leave`]). A [`BodyAnswers`] keeps it for as long as the `POST`'s body
+/// is read, so a `POST` ends when its client has its answer or stops reading.
+pub(crate) struct Hold {
+    awaited: Arc<AwaitedResults>,
+    scope: ResultScope,
+    owner: u64,
+    sent: bool,
 }
 
-impl ListAnswers {
-    /// The list requests of one `POST`.
-    pub(crate) fn new(own: Vec<(Value, ListKind)>) -> Self {
+impl Hold {
+    pub(crate) fn new(awaited: Arc<AwaitedResults>, scope: ResultScope, owner: u64) -> Self {
         Self {
-            own,
-            awaited: None,
-            claimed: Mutex::new(Vec::new()),
+            awaited,
+            scope,
+            owner,
+            sent: false,
         }
     }
 
-    /// Also claim the list requests remembered in `scope`, and strike the `POST`'s own when
-    /// its body answers them.
-    pub(crate) fn claiming(mut self, awaited: Arc<AwaitedResults>, scope: ResultScope) -> Self {
-        self.awaited = Some((awaited, scope));
+    /// The owner of the entries ([`AwaitedResults::reserve`]).
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// From now on the request may reach the upstream.
+    pub(crate) fn sending(&mut self) {
+        self.sent = true;
+    }
+
+    /// Drop the entries now: the request never reached the upstream.
+    pub(crate) fn release(mut self) {
+        self.sent = false;
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.sent {
+            self.awaited.leave(&self.scope, self.owner, Instant::now());
+        } else {
+            self.awaited.release(&self.scope, self.owner);
+        }
+    }
+}
+
+/// Is `msg` shaped like a response, as a client may read it: it has a `result` or an `error`
+/// (whatever its `method`), or an `id` and no string `method` (SR-69).
+pub(crate) fn response_shaped(msg: &Value) -> bool {
+    msg.get("result").is_some()
+        || msg.get("error").is_some()
+        || (msg.get("id").is_some() && jsonrpc::method_of(msg).is_none())
+}
+
+/// What the answers of one body (a `POST` answer or the listen stream) may be: the requests
+/// the `POST` itself forwarded, and, in a session, those of its agent awaited there that a
+/// response in it claims. A client routes a response by its id, whatever body it comes in, so
+/// a response is relayed only when its id is exactly one of those, and each such request is
+/// answered once ([`admit`](Self::admit)); any other is dropped. What each response admitted
+/// took is kept for it, in the order the responses came: the list filter filters a list answer
+/// as the list request it took ([`take_list`](Self::take_list)), and the [`Labeller`] records
+/// a call answer as the call it took. Nothing is looked up again by id among requests a
+/// response did not take, so an answer is never labelled or filtered as another request with
+/// its id, the `POST`'s own included.
+pub(crate) struct BodyAnswers {
+    /// The ids of the requests the `POST` forwarded that are not answered yet.
+    own_ids: Mutex<Vec<Value>>,
+    /// The `POST`'s own allowed calls.
+    own_calls: Vec<AwaitedCall>,
+    /// The `POST`'s own list requests.
+    own_lists: Vec<(Value, ListKind)>,
+    /// Where awaited entries are taken from: a scope with a session.
+    awaited: Option<(Arc<AwaitedResults>, ResultScope)>,
+    /// Whether list requests claimed are kept for [`take_list`](Self::take_list): in a `POST`
+    /// body, not on the listen stream, which filters list answers by shape.
+    keeps_lists: bool,
+    /// The `POST`'s own entries, until the body is dropped.
+    hold: Option<Hold>,
+    claimed: Mutex<Claimed>,
+    /// The entries taken by answers not relayed yet (key and `seq`): spent, never free, until
+    /// [`commit`](Self::commit) or [`spend`](Self::spend).
+    staged: Mutex<Vec<(IdKey, u64)>>,
+}
+
+/// What the responses of one body admitted took, the `POST`'s own requests included, in the
+/// order they were admitted, until used.
+#[derive(Default)]
+struct Claimed {
+    /// Calls, until the [`Labeller`] records their answer.
+    calls: Vec<AwaitedCall>,
+    /// List requests, until the list filter filters their answer.
+    lists: Vec<(Value, ListKind)>,
+}
+
+impl BodyAnswers {
+    /// The answers of a `POST` that forwarded the requests `own_ids`, of which `own_calls` are
+    /// allowed calls and `own_lists` list requests. With nothing awaited to claim (see
+    /// [`held`](Self::held)).
+    pub(crate) fn post(
+        own_ids: Vec<Value>,
+        own_calls: Vec<AwaitedCall>,
+        own_lists: Vec<(Value, ListKind)>,
+    ) -> Self {
+        Self {
+            own_ids: Mutex::new(own_ids),
+            own_calls,
+            own_lists,
+            awaited: None,
+            keeps_lists: true,
+            hold: None,
+            claimed: Mutex::new(Claimed::default()),
+            staged: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The answers of a `GET` listen stream: only what `scope`'s agent awaits in its
+    /// session. Without a session, nothing: a request sent without one is awaited by its own
+    /// `POST` alone.
+    pub(crate) fn listen(awaited: Arc<AwaitedResults>, scope: ResultScope) -> Self {
+        let mut answers = Self::post(Vec::new(), Vec::new(), Vec::new());
+        answers.awaited = scope.shared().then_some((awaited, scope));
+        answers.keeps_lists = false;
+        answers
+    }
+
+    /// The `POST`'s own requests were reserved under `hold`, kept until the body is dropped.
+    /// With a session, an answer to one of them is relayed only when it takes that very
+    /// entry, and a response may also take an entry its agent awaits in the session.
+    pub(crate) fn held(mut self, hold: Hold) -> Self {
+        self.awaited = hold
+            .scope
+            .shared()
+            .then(|| (hold.awaited.clone(), hold.scope.clone()));
+        self.hold = Some(hold);
         self
     }
 
-    /// Could a body hold a list answer: the `POST` has list requests of its own, or earlier
-    /// ones of its scope are awaited?
+    fn lock_claimed(&self) -> std::sync::MutexGuard<'_, Claimed> {
+        self.claimed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// May `msg` reach the client? A request or a notification of the server may. A response
+    /// may when its id is exactly that of one of the `POST`'s own requests not answered yet
+    /// and it takes that request's entry, or of a request awaited in the session now, whose
+    /// entry it takes: a second answer to one id is dropped. What it took is kept for it. An
+    /// error with a null id passes (the proxy's own refusals have one; the stream-end shape is
+    /// disowned elsewhere); a result with none, and a message that is both a request and a
+    /// response, never do.
+    pub(crate) fn admit(&self, msg: &Value) -> bool {
+        if !response_shaped(msg) {
+            return true;
+        }
+        if jsonrpc::method_of(msg).is_some() {
+            return false;
+        }
+        let id = match msg.get("id") {
+            None | Some(Value::Null) => return msg.get("result").is_none(),
+            Some(id) => id,
+        };
+        let now = Instant::now();
+        if let Some(answered) = self.answer_own(id, now, true) {
+            return answered;
+        }
+        let Some((awaited, scope)) = &self.awaited else {
+            return false;
+        };
+        let Some((taken, key, seq)) = awaited.take_staged(scope, id, None, now) else {
+            return false;
+        };
+        self.lock_staged().push((key, seq));
+        match taken {
+            Taken::Call(call) => self.lock_claimed().calls.push(*call),
+            Taken::List(l, k) if self.keeps_lists => self.lock_claimed().lists.push((l, k)),
+            Taken::List(..) | Taken::Request => {}
+        }
+        true
+    }
+
+    fn lock_staged(&self) -> std::sync::MutexGuard<'_, Vec<(IdKey, u64)>> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The answers admitted so far were relayed: drop their entries.
+    pub(crate) fn commit(&self) {
+        let staged = std::mem::take(&mut *self.lock_staged());
+        if let Some((awaited, scope)) = &self.awaited {
+            awaited.commit(scope, &staged);
+        }
+    }
+
+    /// The answers admitted so far were withheld, or `only` (by id) was answered by the proxy
+    /// itself: spend their entries, so their ids stay refused for the keep time and a late or
+    /// replayed answer to them is dropped.
+    pub(crate) fn spend(&self, only: Option<&Value>) {
+        let spent: Vec<(IdKey, u64)> = {
+            let mut staged = self.lock_staged();
+            match only {
+                None => std::mem::take(&mut *staged),
+                Some(id) => {
+                    let key = id_key(id);
+                    let (hit, rest) = staged.drain(..).partition(|(k, _)| *k == key);
+                    *staged = rest;
+                    hit
+                }
+            }
+        };
+        if let Some((awaited, scope)) = &self.awaited {
+            awaited.spend(scope, &spent, Instant::now());
+        }
+    }
+
+    /// An answer to the `POST`'s own request `id`: `None` when `id` is none of its requests
+    /// not answered yet; else whether it takes the request's entry, which the `POST` made
+    /// ([`held`](Self::held)) and nobody took before. Either way the request counts as
+    /// answered in this body. With `claim`, the request it takes is kept for it, as an answer
+    /// taken from the session is ([`admit`](Self::admit)).
+    fn answer_own(&self, id: &Value, now: Instant, claim: bool) -> Option<bool> {
+        let mut own = self.own_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let i = own.iter().position(|o| same_id(o, id))?;
+        let own_id = own.remove(i);
+        drop(own);
+        let taken = match (&self.awaited, &self.hold) {
+            (Some((awaited, scope)), Some(hold)) => {
+                match awaited.take_staged(scope, id, Some(hold.owner), now) {
+                    Some((_, key, seq)) => {
+                        self.lock_staged().push((key, seq));
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => true,
+        };
+        if taken && claim {
+            if let Some(call) = self.own_calls.iter().find(|p| same_id(&p.id, &own_id)) {
+                self.lock_claimed().calls.push(call.clone());
+            } else if let Some(list) = self.own_lists.iter().find(|(l, _)| same_id(l, &own_id)) {
+                if self.keeps_lists {
+                    self.lock_claimed().lists.push(list.clone());
+                }
+            }
+        }
+        Some(taken)
+    }
+
+    /// [`admit`](Self::admit) every message of `body` (a message or a batch): a batch keeps
+    /// the messages admitted, and a body with none left becomes `null`. An element of a batch
+    /// that is no object is no JSON-RPC message, and a client may still find a response in it
+    /// (an inner batch): it is dropped too. Returns how many elements were dropped.
+    pub(crate) fn admit_body(&self, body: &mut Value) -> usize {
+        match body {
+            Value::Array(items) if !items.is_empty() => {
+                let before = items.len();
+                items.retain(|m| m.is_object() && self.admit(m));
+                let dropped = before - items.len();
+                if items.is_empty() {
+                    *body = Value::Null;
+                }
+                dropped
+            }
+            other => {
+                if !other.is_object() || self.admit(other) {
+                    0
+                } else {
+                    *other = Value::Null;
+                    1
+                }
+            }
+        }
+    }
+
+    /// Could a body hold a list answer: the `POST` has list requests of its own, or some are
+    /// awaited for its agent in its session?
     pub(crate) fn may_answer(&self) -> bool {
-        !self.own.is_empty()
+        !self.own_lists.is_empty()
             || self
                 .awaited
                 .as_ref()
                 .is_some_and(|(a, scope)| a.any_list_in(scope))
     }
 
-    /// Take the remembered list requests that the responses in `body` (a message or a batch)
-    /// answer. An answer to one of the `POST`'s own strikes it; an answer to an earlier one
-    /// claims it, so it is filtered here and is not awaited any more. Call it on each body or
-    /// event before [`pending`](Self::pending).
-    pub(crate) fn claim(&self, body: &Value) {
-        let Some((awaited, scope)) = &self.awaited else {
-            return;
-        };
-        let messages: Vec<&Value> = match body {
-            Value::Array(items) => items.iter().collect(),
-            other => vec![other],
-        };
-        let now = Instant::now();
-        for msg in messages {
-            if jsonrpc::method_of(msg).is_some() {
-                continue;
+    /// The list request an admitted response with the id of `msg` took, removed, as its answer
+    /// is filtered now: the first such one, in the order they were admitted. `None` for a
+    /// response that took no list request (it may still be filtered by its shape).
+    pub(crate) fn take_list(&self, msg: &Value) -> Option<(Value, ListKind)> {
+        let id = Labeller::response_id(msg)?;
+        let mut claimed = self.lock_claimed();
+        let i = claimed.lists.iter().position(|(l, _)| same_id(l, id))?;
+        Some(claimed.lists.remove(i))
+    }
+
+    /// The call an admitted response with `id` took, the first in the order they were
+    /// admitted; with `take`, removed, as its answer is recorded.
+    fn claimed_call(&self, id: &Value, take: bool) -> Option<AwaitedCall> {
+        let mut claimed = self.lock_claimed();
+        let i = claimed.calls.iter().position(|p| same_id(&p.id, id))?;
+        Some(if take {
+            claimed.calls.remove(i)
+        } else {
+            claimed.calls[i].clone()
+        })
+    }
+
+    fn any_claimed_call(&self) -> bool {
+        !self.lock_claimed().calls.is_empty()
+    }
+
+    /// Did the `POST` forward an allowed call of its own?
+    fn has_own_calls(&self) -> bool {
+        !self.own_calls.is_empty()
+    }
+
+    /// For a body the proxy withheld whole: the entries its answers took, and those of the
+    /// `POST`'s own requests it may have answered, are spent; the others are left behind.
+    /// With `body` read, the answers in it are found as [`admit`](Self::admit) finds them;
+    /// without, every own request no answer took yet counts as answered in it.
+    fn withhold(&self, body: Option<&Value>) {
+        match body {
+            Some(body) => {
+                let mut body = body.clone();
+                self.admit_body(&mut body);
+                self.spend(None);
+                self.leave_own();
             }
-            let Some(id) = msg.get("id") else { continue };
-            let Some(taken) = awaited.take_list(scope, id, now) else {
-                continue;
-            };
-            if !self.own.iter().any(|(own, _)| same_id(own, id)) {
-                self.lock_claimed().push(taken);
+            None => {
+                self.spend(None);
+                if let Some(hold) = &self.hold {
+                    hold.awaited
+                        .spend_owned(&hold.scope, hold.owner, Instant::now());
+                }
             }
         }
     }
 
-    /// The list requests to filter for: the `POST`'s own and those claimed so far.
-    pub(crate) fn pending(&self) -> Vec<(Value, ListKind)> {
-        let mut all = self.own.clone();
-        all.extend(self.lock_claimed().iter().cloned());
-        all
+    /// Leave the entries of the `POST`'s own requests not answered yet behind now.
+    fn leave_own(&self) {
+        if let Some(hold) = &self.hold {
+            hold.awaited.leave(&hold.scope, hold.owner, Instant::now());
+        }
     }
+}
 
-    /// Is any list request [`pending`](Self::pending)? Cheaper than taking the list.
-    pub(crate) fn any_pending(&self) -> bool {
-        !self.own.is_empty() || !self.lock_claimed().is_empty()
-    }
-
-    /// Does a response with `id` answer a `tools/list` of [`pending`](Self::pending)?
-    pub(crate) fn answers_tools(&self, id: &Value) -> bool {
-        let is = |(pid, k): &(Value, ListKind)| *k == ListKind::Tools && same_id(pid, id);
-        self.own.iter().any(is) || self.lock_claimed().iter().any(is)
-    }
-
-    fn lock_claimed(&self) -> std::sync::MutexGuard<'_, Vec<(Value, ListKind)>> {
-        self.claimed.lock().unwrap_or_else(|e| e.into_inner())
+impl Drop for BodyAnswers {
+    /// Answers admitted and never relayed (the client went away, the stream failed) are not
+    /// known to have reached the client: their entries are spent.
+    fn drop(&mut self) {
+        self.spend(None);
     }
 }
 
@@ -471,69 +1620,22 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
-/// Which calls a [`Labeller`] looks for.
-#[derive(Clone)]
-enum Calls {
-    /// The allowed calls of one `POST`. An answer found is also struck from `awaited`, so it
-    /// is not expected on the listen stream any more; an answer to an earlier call remembered
-    /// in `awaited` claims it, as on the listen stream (SR-85).
-    Request {
-        chain: Arc<DelegationChain>,
-        pending: Arc<Vec<PendingResult>>,
-        awaited: Option<(Arc<AwaitedResults>, ResultScope)>,
-    },
-    /// A `GET` listen stream: answers claim the calls remembered in `scope`.
-    Listen {
-        awaited: Arc<AwaitedResults>,
-        scope: ResultScope,
-    },
-}
-
-/// Labels the responses to allowed calls: those of one HTTP request, or those remembered for
-/// a listen stream.
+/// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
+/// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
+/// listen stream), and no other.
 #[derive(Clone)]
 pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
-    calls: Calls,
+    answers: Arc<BodyAnswers>,
 }
 
 impl Labeller {
-    /// A labeller for the answers to the allowed calls of one `POST`.
-    pub(crate) fn new(
-        authorizer: Arc<dyn Authorizer>,
-        chain: DelegationChain,
-        pending: Vec<PendingResult>,
-    ) -> Self {
+    /// A labeller for the answers `answers` admits: to the `POST`'s own calls, and to the
+    /// calls its body claims (on a `GET` listen stream, those alone).
+    pub(crate) fn new(authorizer: Arc<dyn Authorizer>, answers: Arc<BodyAnswers>) -> Self {
         Self {
             authorizer,
-            calls: Calls::Request {
-                chain: Arc::new(chain),
-                pending: Arc::new(pending),
-                awaited: None,
-            },
-        }
-    }
-
-    /// Strike each call answered in the `POST`'s own body from `awaited` (where the proxy
-    /// remembered it under `scope` before forwarding).
-    pub(crate) fn striking(mut self, awaited: Arc<AwaitedResults>, scope: ResultScope) -> Self {
-        if let Calls::Request { awaited: slot, .. } = &mut self.calls {
-            *slot = Some((awaited, scope));
-        }
-        self
-    }
-
-    /// A labeller for a `GET` listen stream in `scope`, or for the body of a `POST` in
-    /// `scope` that forwarded a request but no allowed call (SR-85): it claims the calls
-    /// awaited when each message is read.
-    pub(crate) fn listen(
-        authorizer: Arc<dyn Authorizer>,
-        awaited: Arc<AwaitedResults>,
-        scope: ResultScope,
-    ) -> Self {
-        Self {
-            authorizer,
-            calls: Calls::Listen { awaited, scope },
+            answers,
         }
     }
 
@@ -546,56 +1648,21 @@ impl Labeller {
         msg.get("id")
     }
 
+    /// The call `msg` was admitted for; with `take`, removed, as its answer is recorded.
+    fn claim(&self, msg: &Value, take: bool) -> Option<AwaitedCall> {
+        let id = Self::response_id(msg)?;
+        self.answers.claimed_call(id, take)
+    }
+
     /// Does `msg` answer a call this labeller looks for?
     fn matches(&self, msg: &Value) -> bool {
-        let Some(id) = Self::response_id(msg) else {
-            return false;
-        };
-        match &self.calls {
-            Calls::Request {
-                pending, awaited, ..
-            } => {
-                pending.iter().any(|p| same_id(&p.id, id))
-                    || awaited
-                        .as_ref()
-                        .is_some_and(|(a, scope)| a.awaits(scope, id, Instant::now()))
-            }
-            Calls::Listen { awaited, scope } => awaited.awaits(scope, id, Instant::now()),
-        }
+        self.claim(msg, false).is_some()
     }
 
-    /// The call `msg` answers and the chain it was decided for. On a listen stream this takes
-    /// the call out of the awaited map, so a second answer to it passes unlabelled.
-    fn claim(&self, msg: &Value) -> Option<(PendingResult, Arc<DelegationChain>)> {
-        let id = Self::response_id(msg)?;
-        match &self.calls {
-            Calls::Request {
-                chain,
-                pending,
-                awaited,
-            } => {
-                let taken = awaited
-                    .as_ref()
-                    .and_then(|(awaited, scope)| awaited.take(scope, id, Instant::now()));
-                match pending.iter().find(|p| same_id(&p.id, id)) {
-                    Some(found) => Some((found.clone(), chain.clone())),
-                    // An answer to an earlier call of the same session and run, in the body
-                    // of this one (SR-85): the client routes it by id, so it is that call's
-                    // answer and is labelled as such.
-                    None => taken,
-                }
-            }
-            Calls::Listen { awaited, scope } => awaited.take(scope, id, Instant::now()),
-        }
-    }
-
-    /// Could any event of this stream answer a call? False on a listen stream with nothing
-    /// remembered for its scope, so its events are relayed without being parsed.
+    /// Could any event of this body answer a call? False while the `POST` has no call of its
+    /// own and the body claimed none, so its events are relayed without being parsed again.
     fn may_answer(&self) -> bool {
-        match &self.calls {
-            Calls::Request { .. } => true,
-            Calls::Listen { awaited, scope } => awaited.any_call_in(scope),
-        }
+        self.answers.has_own_calls() || self.answers.any_claimed_call()
     }
 
     /// Does `body` (a message or a batch) hold a response to a call?
@@ -609,7 +1676,7 @@ impl Labeller {
     /// Record one message if it answers a call; replace it with a `label_error` denial when
     /// that fails. Returns whether it was replaced.
     async fn label_message(&self, msg: &mut Value) -> bool {
-        let Some((pending, chain)) = self.claim(msg) else {
+        let Some(pending) = self.claim(msg, true) else {
             return false;
         };
         let (part, is_error) = result_part(msg);
@@ -630,7 +1697,6 @@ impl Labeller {
         let recorded = self
             .authorizer
             .record_result(
-                &chain,
                 &pending.call,
                 pending.decision_id,
                 part,
@@ -650,7 +1716,11 @@ impl Labeller {
                     reason = ?reason,
                     "result could not be labelled; withheld"
                 );
-                *msg = denied_response(id_of(msg), &reason, pending.decision_id);
+                let id = id_of(msg);
+                // The proxy answered the call itself: the upstream's answer, sent again on a
+                // resumed stream, must not pass for it, nor for a new request with its id.
+                self.answers.spend(Some(&id));
+                *msg = denied_response(id, &reason, pending.decision_id);
                 true
             }
         }
@@ -703,33 +1773,48 @@ impl Labeller {
         out
     }
 
-    /// Strike the `POST`'s own calls from `awaited` without labelling them, for a body the
-    /// proxy withheld whole (ADR-0030): nobody gets that answer, and a later one in the scope
-    /// is not taken for it. Nothing on a listen stream.
-    pub(crate) fn strike_own(&self) {
-        if let Calls::Request {
-            pending,
-            awaited: Some((awaited, scope)),
-            ..
-        } = &self.calls
-        {
-            let now = Instant::now();
-            for p in pending.iter() {
-                let _ = awaited.take(scope, &p.id, now);
-            }
-        }
+    /// For a JSON body the proxy withheld whole (ADR-0030), read as `body` when it parses:
+    /// nobody gets the answers in it, and the upstream may send them again. The entries those
+    /// answers take, and those of the `POST`'s own requests it may answer, are spent; the
+    /// `POST`'s other requests are left behind, as their answers may still come in the
+    /// session. No id of either is free before its keep time ends.
+    pub(crate) fn withhold(&self, body: Option<&Value>) {
+        self.answers.withhold(body);
     }
 
-    /// One `label_error` denial per pending call, for an upstream body the proxy cannot read
-    /// (JSON that does not parse, or a content type that is neither JSON nor SSE).
+    /// For a stream the proxy cut in the chunk just read: the answers that chunk took are
+    /// withheld, and an upstream may send them again on a resumed stream, so their entries are
+    /// spent; the `POST`'s own requests not answered yet are left behind, as their answers may
+    /// come later in the session. No id of either is free before its keep time ends.
+    pub(crate) fn cut(&self) {
+        self.answers.spend(None);
+        self.answers.leave_own();
+    }
+
+    /// Did the `POST` forward an allowed call of its own?
+    pub(crate) fn has_own_calls(&self) -> bool {
+        self.answers.has_own_calls()
+    }
+
+    /// One `label_error` denial per call of the `POST`'s own that nothing answered yet, for
+    /// an upstream body the proxy cannot read (JSON that does not parse, a content type that
+    /// is neither JSON nor SSE) or that answers none of them. Each denial is that call's
+    /// answer, given by the proxy while the upstream may still send the real one: the call's
+    /// entry is spent, so its id stays refused for the keep time and an answer that comes
+    /// later is dropped. A call whose answer passed already (on the listen stream, say) gets
+    /// none. The `POST`'s other requests get no answer here; left behind when the body ends,
+    /// as their late answers record nothing.
     pub(crate) fn failure_replies(&self) -> Vec<Value> {
-        match &self.calls {
-            Calls::Request { pending, .. } => pending
-                .iter()
-                .map(|p| denied_response(p.id.clone(), REASON_LABEL_ERROR, p.decision_id))
-                .collect(),
-            Calls::Listen { .. } => Vec::new(),
-        }
+        let now = Instant::now();
+        let replies = self
+            .answers
+            .own_calls
+            .iter()
+            .filter(|p| self.answers.answer_own(&p.id, now, false) == Some(true))
+            .map(|p| denied_response(p.id.clone(), REASON_LABEL_ERROR, p.decision_id))
+            .collect();
+        self.answers.spend(None);
+        replies
     }
 }
 
@@ -745,7 +1830,12 @@ where
         let labeller = labeller.clone();
         async move {
             match chunk {
-                Ok(bytes) => Ok(Bytes::from(labeller.label_events(&bytes).await)),
+                Ok(bytes) => {
+                    let out = labeller.label_events(&bytes).await;
+                    // The answers this chunk took are relayed now.
+                    labeller.answers.commit();
+                    Ok(Bytes::from(out))
+                }
                 Err(e) => Err(e),
             }
         }
@@ -759,18 +1849,33 @@ mod tests {
     use attenuo_core::Capability;
     use serde_json::json;
 
+    /// `p` as the proxy keeps it, made under `chain`.
+    fn kept(p: &PendingResult, chain: &DelegationChain) -> AwaitedCall {
+        AwaitedCall::new(p, &Arc::new(ChainNames::of(chain)))
+    }
+
     fn labeller(auth: Arc<StaticAuthorizer>) -> Labeller {
         let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
+        let call = PendingResult {
+            id: json!(1),
+            call: ToolCall::new("s", "read", json!({})),
+            decision_id: Uuid::nil(),
+            origin: None,
+        };
         Labeller::new(
             auth,
-            chain,
-            vec![PendingResult {
-                id: json!(1),
-                call: ToolCall::new("s", "read", json!({})),
-                decision_id: Uuid::nil(),
-                origin: None,
-            }],
+            Arc::new(BodyAnswers::post(
+                vec![json!(1)],
+                vec![kept(&call, &chain)],
+                Vec::new(),
+            )),
         )
+    }
+
+    /// `body` as the labeller of `l` gets it: its responses admitted first, as on every path.
+    fn admitted(l: &Labeller, mut body: Value) -> Value {
+        l.answers.admit_body(&mut body);
+        body
     }
 
     #[test]
@@ -787,17 +1892,26 @@ mod tests {
     async fn responses_are_recorded_and_failures_withheld() {
         let auth = Arc::new(StaticAuthorizer::new());
         let l = labeller(auth.clone());
-        // A batch: the response to id 1 (as 1.0), a notification and an unrelated id.
-        let mut body = json!([
-            {"jsonrpc": "2.0", "id": 1.0, "result": {"content": []}},
-            {"jsonrpc": "2.0", "method": "notifications/progress"},
-            {"jsonrpc": "2.0", "id": 9, "result": {}},
-        ]);
+        // A batch: the response to id 1, one to id 1.0 (not the same id), a notification
+        // and an unrelated id.
+        let mut body = admitted(
+            &l,
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "result": {"content": []}},
+                {"jsonrpc": "2.0", "id": 1.0, "result": {"content": []}},
+                {"jsonrpc": "2.0", "method": "notifications/progress"},
+                {"jsonrpc": "2.0", "id": 9, "result": {}},
+            ]),
+        );
         assert_eq!(l.label_value(&mut body).await, 0);
         assert_eq!(auth.recorded_results().len(), 1);
 
         auth.fail_results(true);
-        let mut msg = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x"}});
+        let l = labeller(auth.clone());
+        let mut msg = admitted(
+            &l,
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x"}}),
+        );
         assert_eq!(l.label_value(&mut msg).await, 1);
         assert_eq!(msg["error"]["code"], jsonrpc::CODE_DENIED);
         assert_eq!(msg["error"]["data"]["reason"], REASON_LABEL_ERROR);
@@ -810,12 +1924,19 @@ mod tests {
         // labeller: a client such as the Python MCP SDK still reads it as the response.
         let auth = Arc::new(StaticAuthorizer::new());
         let l = labeller(auth.clone());
-        let mut msg = json!({"jsonrpc": "2.0", "id": 1, "method": null, "result": {"content": []}});
+        let mut msg = admitted(
+            &l,
+            json!({"jsonrpc": "2.0", "id": 1, "method": null, "result": {"content": []}}),
+        );
         l.label_value(&mut msg).await;
         assert_eq!(auth.recorded_results().len(), 1, "recorded and labelled");
 
         auth.fail_results(true);
-        let mut msg = json!({"jsonrpc": "2.0", "id": 1, "method": 7, "result": {"content": []}});
+        let l = labeller(auth.clone());
+        let mut msg = admitted(
+            &l,
+            json!({"jsonrpc": "2.0", "id": 1, "method": 7, "result": {"content": []}}),
+        );
         assert_eq!(
             l.label_value(&mut msg).await,
             1,
@@ -830,11 +1951,15 @@ mod tests {
         let l = labeller(auth.clone());
         let chunk = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
 id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        admitted(&l, answer.clone());
         let out = l.label_events(chunk).await;
         assert_eq!(out, chunk.to_vec(), "recorded events pass byte for byte");
         assert_eq!(auth.recorded_results().len(), 1);
 
         auth.fail_results(true);
+        let l = labeller(auth.clone());
+        admitted(&l, answer);
         let out = String::from_utf8(l.label_events(chunk).await).unwrap();
         assert!(out.starts_with("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\""));
         assert!(out.contains("label_error"), "{out}");
@@ -854,6 +1979,20 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         test_chain("user:a", "agent:a", [Capability::new("s", "*")])
     }
 
+    /// The hold of a `POST` whose request was sent, as the proxy gives its body.
+    fn held(awaited: &Arc<AwaitedResults>, scope: &ResultScope, owner: u64) -> Hold {
+        let mut hold = Hold::new(awaited.clone(), scope.clone(), owner);
+        hold.sending();
+        hold
+    }
+
+    fn taken_call(t: Option<Taken>) -> Option<AwaitedCall> {
+        match t {
+            Some(Taken::Call(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
     #[test]
     fn awaited_calls_are_scoped_claimed_once_and_expire() {
         let awaited = AwaitedResults::new();
@@ -864,87 +2003,1095 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         awaited.remember(&scope, &c, &[pending(json!(1)), pending(json!("b"))], now);
         assert_eq!(awaited.len(), 2);
         assert!(
-            awaited.take(&other, &json!(1), now).is_none(),
+            awaited.take_any(&other, &json!(1), now).is_none(),
             "another session"
         );
+        for drifted in [json!(1.0), json!("1"), json!([1])] {
+            assert!(
+                awaited.take_any(&scope, &drifted, now).is_none(),
+                "{drifted} is not 1"
+            );
+        }
+        assert!(taken_call(awaited.take_any(&scope, &json!(1), now)).is_some());
         assert!(
-            awaited.take(&scope, &json!(1.0), now).is_some(),
-            "1.0 answers 1"
-        );
-        assert!(
-            awaited.take(&scope, &json!(1), now).is_none(),
+            awaited.take_any(&scope, &json!(1), now).is_none(),
             "claimed once"
         );
-        // A new call with the id of a remembered one replaces it.
+        // A new call with the id of an awaited one is not reserved: the first stays.
+        let first = awaited.lock().sessions[&scope.key].entries[&id_key(&json!("b"))].owner;
         let newer = pending(json!("b"));
         awaited.remember(&scope, &c, std::slice::from_ref(&newer), now);
         assert_eq!(awaited.len(), 1);
-        let (got, _) = awaited.take(&scope, &json!("b"), now).unwrap();
-        assert_eq!(got.decision_id, newer.decision_id);
+        let got = taken_call(awaited.take_own(&scope, &json!("b"), first, now)).unwrap();
+        assert_ne!(got.decision_id, newer.decision_id);
         assert!(!awaited.any_call_in(&scope));
-        // Past the TTL it is gone.
-        awaited.remember(&scope, &c, &[pending(json!(2))], now);
+        // While its `POST` is open it never expires; left behind, it is gone past its keep
+        // time, counted from when it was left.
+        let owner = awaited.remember(&scope, &c, &[pending(json!(2))], now);
         let later = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
-        assert!(!awaited.awaits(&scope, &json!(2), later));
-        assert!(awaited.take(&scope, &json!(2), later).is_none());
+        assert!(awaited.awaits(&scope, &json!(2), later));
+        awaited.leave(&scope, owner, later);
+        assert!(awaited.awaits(&scope, &json!(2), later + AWAITED_RESULT_TTL / 2));
+        let past = later + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert!(!awaited.awaits(&scope, &json!(2), past));
+        assert!(awaited.take_any(&scope, &json!(2), past).is_none());
     }
 
+    /// One entry per id in a session, whatever it waits for: an id awaited already, asked
+    /// twice, too long, or past the bound of one `POST` is refused.
     #[test]
-    fn awaited_calls_are_bounded() {
+    fn an_id_is_reserved_once_in_a_session() {
         let awaited = AwaitedResults::new();
         let c = chain();
         let now = Instant::now();
-        let scope = ResultScope::new("s", Some("sess"), &c);
-        let calls: Vec<_> = (0..MAX_AWAITED_RESULTS_PER_SESSION + 5)
-            .map(|i| pending(json!(i)))
-            .collect();
-        awaited.remember(&scope, &c, &calls, now);
-        assert_eq!(awaited.len(), MAX_AWAITED_RESULTS_PER_SESSION);
-        assert!(
-            !awaited.awaits(&scope, &json!(0), now),
-            "oldest of the session dropped"
+        let sess = ResultScope::new("s", Some("sess"), &c);
+        let sess2 = ResultScope::new("s", Some("sess2"), &c);
+        let bare = ResultScope::new("s", None, &c);
+        let other_run = ResultScope::new(
+            "s",
+            Some("sess"),
+            &test_chain("user:b", "agent:b", [Capability::new("s", "*")]),
         );
-        assert!(awaited.awaits(&scope, &json!(MAX_AWAITED_RESULTS_PER_SESSION + 4), now));
-
-        // Over all sessions: at most MAX_AWAITED_RESULTS, the oldest evicted first.
-        let per = MAX_AWAITED_RESULTS_PER_SESSION;
-        for n in 0..(MAX_AWAITED_RESULTS / per + 2) {
-            let s = ResultScope::new("s", Some(&format!("s{n}")), &c);
-            let calls: Vec<_> = (0..per).map(|i| pending(json!(i))).collect();
-            awaited.remember(&s, &c, &calls, now);
+        let other_server = ResultScope::new("t", Some("sess"), &c);
+        // Kinds do not matter: a ping holds id 5 against a call. Nor does the spelling of a
+        // number a client may read as 5; a string is another id.
+        awaited.remember_requests(&sess, &[json!(5)], now);
+        let r = awaited.reserve(&sess, &[json!(5.0), json!(6), json!(6.0), json!("5")], now);
+        assert_eq!(
+            r.ids,
+            vec![
+                Err(IdRefused::InUse),
+                Ok(()),
+                Err(IdRefused::Repeated),
+                Ok(())
+            ]
+        );
+        let big: Value = serde_json::from_str("9007199254740993").unwrap();
+        let rounded: Value = serde_json::from_str("9007199254740992").unwrap();
+        awaited.remember_requests(&sess, &[big], now);
+        assert_eq!(
+            awaited.reserve(&sess, &[rounded], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        assert_eq!(
+            awaited.reserve(&sess, &[json!(-0.0)], now).ids,
+            vec![Ok(())]
+        );
+        assert_eq!(
+            awaited.reserve(&sess, &[json!(0)], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        // Other sessions, runs and upstreams do not share ids.
+        for other in [&sess2, &other_run, &other_server] {
+            assert_eq!(awaited.reserve(other, &[json!(5)], now).ids, vec![Ok(())]);
         }
-        assert_eq!(awaited.len(), MAX_AWAITED_RESULTS);
-        assert!(
-            !awaited.any_call_in(&scope),
-            "the first session's calls were the oldest"
+        // Without a session nothing is remembered here: each `POST` awaits its own answers,
+        // and holds no id against a session.
+        let before = awaited.len();
+        for _ in 0..2 {
+            assert_eq!(awaited.reserve(&bare, &[json!(5)], now).ids, vec![Ok(())]);
+        }
+        awaited.remember_requests(&bare, &[json!("init")], now);
+        assert_eq!(awaited.len(), before);
+        assert_eq!(
+            awaited.reserve(&sess, &[json!("init")], now).ids,
+            vec![Ok(())]
+        );
+        // A reserved entry takes no answer, and is not reserved again.
+        assert!(awaited.take_any(&sess, &json!(6), now).is_none());
+        assert!(awaited.awaits(&sess, &json!(6), now));
+        assert_eq!(
+            awaited.reserve(&sess, &[json!(6)], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        // Long ids: up to MAX_REQUEST_ID_BYTES as JSON, with a session or without.
+        let fits = json!("a".repeat(MAX_REQUEST_ID_BYTES - 2));
+        let long = json!("a".repeat(MAX_REQUEST_ID_BYTES - 1));
+        for scope in [&sess, &bare] {
+            assert_eq!(
+                awaited
+                    .reserve(scope, &[fits.clone(), long.clone()], now)
+                    .ids,
+                vec![Ok(()), Err(IdRefused::TooLong)]
+            );
+        }
+        // One POST sends at most MAX_AWAITED_RESULTS_PER_SESSION requests, and one agent
+        // awaits at most MAX_AWAITED_RESULTS_PER_AGENT in a session: the rest is refused.
+        let many: Vec<_> = (0..=MAX_AWAITED_RESULTS_PER_SESSION)
+            .map(|i| json!(format!("m{i}")))
+            .collect();
+        let r = awaited.reserve(&sess2, &many, now);
+        // The agent awaits 5 there already.
+        let per_agent = MAX_AWAITED_RESULTS_PER_AGENT - 1;
+        assert!(r.ids[..per_agent].iter().all(Result::is_ok));
+        assert!(r.ids[per_agent..MAX_AWAITED_RESULTS_PER_SESSION]
+            .iter()
+            .all(|v| *v == Err(IdRefused::Full)));
+        assert_eq!(
+            r.ids[MAX_AWAITED_RESULTS_PER_SESSION],
+            Err(IdRefused::TooMany)
+        );
+        assert!(awaited.awaits(&sess2, &json!("m0"), now));
+        // Released, the ids are free again.
+        awaited.release(&sess2, r.owner);
+        assert!(!awaited.awaits(&sess2, &json!("m0"), now));
+        assert_eq!(
+            awaited.reserve(&sess2, &[json!("m0")], now).ids,
+            vec![Ok(())]
         );
     }
 
+    /// The ids of a batch past the bound are refused unread: a repeated or too long id
+    /// there is refused as one too many, not looked at, and none of them is remembered.
     #[test]
-    fn a_run_that_fills_the_map_evicts_its_own_calls_sr86() {
+    fn ids_past_the_bound_are_refused_unread() {
+        let awaited = AwaitedResults::new();
+        let c = chain();
+        let now = Instant::now();
+        let per = MAX_AWAITED_RESULTS_PER_SESSION;
+        let long = json!("a".repeat(MAX_REQUEST_ID_BYTES * 4));
+        for scope in [
+            ResultScope::new("s", Some("sess"), &c),
+            ResultScope::new("s", None, &c),
+        ] {
+            let mut ids: Vec<Value> = (0..per).map(|i| json!(format!("{i}"))).collect();
+            ids.extend(std::iter::repeat_n(json!("0"), 50_000));
+            ids.extend(std::iter::repeat_n(long.clone(), 50_000));
+            let r = awaited.reserve(&scope, &ids, now);
+            assert_eq!(r.ids.len(), ids.len());
+            // In a session one agent awaits at most its share; the rest of the first `per`
+            // is refused for that, not as one too many.
+            let ok = if scope.shared() {
+                MAX_AWAITED_RESULTS_PER_AGENT
+            } else {
+                per
+            };
+            assert!(r.ids[..ok].iter().all(Result::is_ok));
+            assert!(r.ids[ok..per].iter().all(|v| *v == Err(IdRefused::Full)));
+            assert!(r.ids[per..].iter().all(|v| *v == Err(IdRefused::TooMany)));
+            awaited.release(&scope, r.owner);
+        }
+        assert_eq!(awaited.len(), 0);
+    }
+
+    /// In a session, an id is awaited once over all the agents of the run (the upstream keys
+    /// requests by session and id), and only the agent that sent a request takes its answer.
+    /// Without a session, any number of `POST`s may await one id: each takes only its own.
+    #[test]
+    fn agents_of_one_run_share_a_sessions_ids() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let root = chain();
+        let child = |name: &str| {
+            root.extend(
+                attenuo_core::AgentId::new(name),
+                root.hops[0].capabilities.clone(),
+                time::OffsetDateTime::now_utc(),
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new(format!("lease-{name}")),
+                8,
+            )
+            .unwrap()
+        };
+        let (a, b) = (child("agent:helper"), child("agent:sibling"));
+        let now = Instant::now();
+        let sa = ResultScope::new("s", Some("sess"), &a);
+        let sb = ResultScope::new("s", Some("sess"), &b);
+        let s_root = ResultScope::new("s", Some("sess"), &root);
+        awaited.remember(&sa, &a, &[pending(json!(1))], now);
+        for other in [&sb, &s_root] {
+            assert_eq!(
+                awaited.reserve(other, &[json!(1)], now).ids,
+                vec![Err(IdRefused::InUse)],
+                "one id once in a session"
+            );
+            assert!(
+                awaited.take_any(other, &json!(1), now).is_none(),
+                "not the sibling's"
+            );
+        }
+        assert!(taken_call(awaited.take_any(&sa, &json!(1), now)).is_some());
+        assert_eq!(awaited.reserve(&sb, &[json!(1)], now).ids, vec![Ok(())]);
+
+        // Without a session: two POSTs of one agent and one of another, one id.
+        let (bare_a, bare_b) = (
+            ResultScope::new("s", None, &a),
+            ResultScope::new("s", None, &b),
+        );
+        let owners: Vec<u64> = [&bare_a, &bare_a, &bare_b]
+            .into_iter()
+            .map(|scope| {
+                let r = awaited.reserve(scope, &[json!(7)], now);
+                assert_eq!(r.ids, vec![Ok(())]);
+                r.owner
+            })
+            .collect();
+        let r = |id: Value| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        let bodies: Vec<BodyAnswers> = owners
+            .iter()
+            .zip([&bare_a, &bare_a, &bare_b])
+            .map(|(o, scope)| {
+                BodyAnswers::post(vec![json!(7)], Vec::new(), Vec::new())
+                    .held(held(&awaited, scope, *o))
+            })
+            .collect();
+        // No listen stream takes their answers, in the scope without a session or with one.
+        for scope in [&bare_a, &sa] {
+            assert!(!BodyAnswers::listen(awaited.clone(), scope.clone()).admit(&r(json!(7))));
+        }
+        // Each body takes its own answer, once.
+        for body in &bodies {
+            assert!(body.admit(&r(json!(7))));
+            assert!(!body.admit(&r(json!(7))), "a second answer");
+        }
+    }
+
+    /// A `POST` that ended without its answers leaves its entries behind: a new request with
+    /// the same id may take the place of a list request or another request left behind, never
+    /// of a call, nor of an entry whose `POST` is still open.
+    #[test]
+    fn a_left_behind_entry_is_replaced_unless_it_waits_for_a_call() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let sibling = c
+            .extend(
+                attenuo_core::AgentId::new("agent:sibling"),
+                c.hops[0].capabilities.clone(),
+                time::OffsetDateTime::now_utc(),
+                time::Duration::hours(1),
+                attenuo_core::LeaseId::new("lease-sibling"),
+                8,
+            )
+            .unwrap();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let other_agent = ResultScope::new("s", Some("sess"), &sibling);
+        let now = Instant::now();
+        let call = awaited.remember(&scope, &c, &[pending(json!(1))], now);
+        let list = awaited.remember_lists(&scope, &[(json!(2), ListKind::Tools)], now);
+        let ping = awaited.remember_requests(&scope, &[json!(3)], now);
+        // Live: none is replaced, by this agent or another of the run.
+        for s in [&scope, &other_agent] {
+            let r = awaited.reserve(s, &[json!(1), json!(2), json!(3)], now);
+            assert!(
+                r.ids.iter().all(|v| *v == Err(IdRefused::InUse)),
+                "{:?}",
+                r.ids
+            );
+        }
+        for owner in [call, list, ping] {
+            drop(held(&awaited, &scope, owner));
+        }
+        // Left behind: still taken by a late answer.
+        assert!(awaited.awaits(&scope, &json!(2), now));
+        // The call keeps its id; the list request and the ping give theirs up.
+        let r = awaited.reserve(&other_agent, &[json!(1), json!(2.0), json!(3)], now);
+        assert_eq!(r.ids, vec![Err(IdRefused::InUse), Ok(()), Ok(())]);
+        assert!(!awaited.awaits(&scope, &json!(2), now));
+        assert!(!awaited.awaits(&scope, &json!(3), now));
+        // The new entries are live: not replaced again until their own POST ends.
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(3)], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        // A late answer with the old id lands on the new entry only when it is the same id.
+        let forwarded = Forwarded {
+            calls: &[],
+            lists: &[],
+            others: &[json!(2.0), json!(3)],
+        };
+        awaited.settle(&other_agent, r.owner, forwarded);
+        assert!(awaited.take_any(&other_agent, &json!(2), now).is_none());
+        assert!(matches!(
+            awaited.take_any(&other_agent, &json!(3), now),
+            Some(Taken::Request)
+        ));
+        // Expired, even a call gives its id up.
+        let later = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], later).ids,
+            vec![Ok(())]
+        );
+    }
+
+    /// The hold of a `POST`: dropped before the request is sent, its entries are released;
+    /// after, those not answered are left behind; `release` drops them at once.
+    #[test]
+    fn a_hold_releases_before_the_send_and_leaves_behind_after() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let reserve = |id: Value| {
+            let r = awaited.reserve(&scope, std::slice::from_ref(&id), now);
+            assert_eq!(r.ids, vec![Ok(())]);
+            Hold::new(awaited.clone(), scope.clone(), r.owner)
+        };
+        drop(reserve(json!(1)));
+        assert_eq!(awaited.len(), 0, "never sent: released");
+        let mut sent = reserve(json!(2));
+        awaited.settle(
+            &scope,
+            sent.owner(),
+            Forwarded {
+                calls: &[kept(&pending(json!(2)), &c)],
+                lists: &[],
+                others: &[],
+            },
+        );
+        sent.sending();
+        drop(sent);
+        assert!(awaited.awaits(&scope, &json!(2), now), "left behind");
+        assert!(
+            awaited.lock().sessions[&scope.key].entries[&id_key(&json!(2))]
+                .expires
+                .is_some()
+        );
+        let mut refused = reserve(json!(3));
+        refused.sending();
+        refused.release();
+        assert!(!awaited.awaits(&scope, &json!(3), now), "released");
+    }
+
+    /// A `POST`'s own answer takes exactly the entry that `POST` made: not one of another
+    /// `POST`, and not one the listen stream took first.
+    #[test]
+    fn own_answers_take_their_own_entry_only() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let r = |id: Value| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        let a = awaited.remember(&scope, &c, &[pending(json!(1))], now);
+        let b = awaited.remember(&scope, &c, &[pending(json!(2))], now);
+        // A body that wrongly lists id 1 as its own, under b, does not take a's entry.
+        let wrong = BodyAnswers::post(vec![json!(1)], Vec::new(), Vec::new())
+            .held(held(&awaited, &scope, b));
+        assert!(!wrong.admit(&r(json!(1))));
+        assert!(awaited.awaits(&scope, &json!(1), now));
+        // The listen stream takes id 2 first: the POST body's answer to it is dropped.
+        let listen = BodyAnswers::listen(awaited.clone(), scope.clone());
+        assert!(listen.admit(&r(json!(2))));
+        let own_b = BodyAnswers::post(vec![json!(2)], Vec::new(), Vec::new())
+            .held(held(&awaited, &scope, b));
+        assert!(!own_b.admit(&r(json!(2))), "two answers to one id");
+        let own_a = BodyAnswers::post(vec![json!(1)], Vec::new(), Vec::new())
+            .held(held(&awaited, &scope, a));
+        assert!(own_a.admit(&r(json!(1))));
+        assert!(!listen.admit(&r(json!(1))), "two answers to one id");
+        // Each relayed what it took.
+        listen.commit();
+        own_a.commit();
+        assert_eq!(awaited.len(), 0);
+    }
+
+    /// Two answers to one id, read at once on two streams: exactly one takes the entry.
+    #[test]
+    fn an_entry_is_taken_by_one_answer_only() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        for round in 0..200 {
+            let id = json!(round);
+            awaited.remember_requests(&scope, std::slice::from_ref(&id), Instant::now());
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let takers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (awaited, scope, id, barrier) =
+                        (awaited.clone(), scope.clone(), id.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let answers = BodyAnswers::listen(awaited, scope);
+                        barrier.wait();
+                        let admitted =
+                            answers.admit(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                        answers.commit();
+                        admitted
+                    })
+                })
+                .collect();
+            let admitted = takers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|a| *a)
+                .count();
+            assert_eq!(admitted, 1, "round {round}");
+        }
+        assert_eq!(awaited.len(), 0);
+    }
+
+    #[test]
+    fn a_body_admits_only_answers_to_awaited_requests() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        // An earlier POST's ping, and this POST's own call 5 (remembered before forwarding).
+        awaited.remember_requests(&scope, &[json!("p")], now);
+        let owner = awaited.remember(&scope, &c, &[pending(json!(5))], now);
+        let answers = BodyAnswers::post(vec![json!(5)], Vec::new(), Vec::new())
+            .held(held(&awaited, &scope, owner));
+        let r = |id: Value| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        // Not responses: pass.
+        assert!(answers.admit(&json!({"jsonrpc": "2.0", "method": "notifications/progress"})));
+        assert!(
+            answers.admit(&json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage"}))
+        );
+        assert!(answers.admit(&json!("text")));
+        // Look-alike ids: dropped, nothing taken.
+        for id in [json!("5"), json!(5.0), json!(" 5"), json!(["p"])] {
+            assert!(!answers.admit(&r(id.clone())), "{id}");
+        }
+        assert!(awaited.awaits(&scope, &json!(5), now));
+        // Its own id: passes once, and takes the entry.
+        assert!(answers.admit(&r(json!(5))));
+        assert!(!awaited.awaits(&scope, &json!(5), now));
+        assert!(!answers.admit(&r(json!(5))), "a second answer");
+        // An awaited id: taken.
+        assert!(answers.admit(&r(json!("p"))));
+        assert!(!answers.admit(&r(json!("p"))), "a second answer");
+        // A request and a response at once.
+        awaited.remember_requests(&scope, &[json!(8)], now);
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "id": 8, "method": "x", "result": {}})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "id": 8, "method": "x", "error": {}})));
+        assert!(
+            awaited.awaits(&scope, &json!(8), now),
+            "not taken by the hybrid"
+        );
+        // A null id: an error passes, a result does not.
+        assert!(answers.admit(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": 1}})));
+        assert!(answers.admit(&json!({"jsonrpc": "2.0", "error": {"code": 1}})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "id": null, "result": {}})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "result": {}})));
+        // An element of a batch that is no object is dropped, a response inside it unread.
+        let mut nested = json!([[r(json!(8))], "x", 5, null]);
+        assert_eq!(answers.admit_body(&mut nested), 4);
+        assert!(nested.is_null());
+        assert!(awaited.awaits(&scope, &json!(8), now));
+        // A batch keeps what it admits; a body with nothing left is null.
+        let mut batch = json!([r(json!(8)), r(json!(9))]);
+        assert_eq!(answers.admit_body(&mut batch), 1);
+        assert_eq!(batch, json!([r(json!(8))]));
+        let mut single = r(json!(9));
+        assert_eq!(answers.admit_body(&mut single), 1);
+        assert!(single.is_null());
+        // Without a scope to claim from, only its own ids.
+        let alone = BodyAnswers::post(vec![json!(1)], Vec::new(), Vec::new());
+        awaited.remember_requests(&scope, &[json!(2)], now);
+        assert!(!alone.admit(&r(json!(2))));
+        assert!(alone.admit(&r(json!(1))));
+    }
+
+    /// The number of upstreams the scopes of [`scope_of`] spread over.
+    const UPSTREAMS: usize = MAX_AWAITED_RESULTS / MAX_AWAITED_RESULTS_PER_UPSTREAM;
+
+    /// A scope at upstream `server` of run `run`, session `session` and agent `agent`.
+    fn scope_at(server: &str, run: usize, session: usize, agent: usize) -> ResultScope {
+        ResultScope {
+            key: SessionKey {
+                server: server.to_owned(),
+                session: Some(format!("s{session}")),
+                run: Some(format!("r{run}")),
+            },
+            agent: Some(format!("a{agent}")),
+        }
+    }
+
+    /// A scope of run `run`, session `session` and agent `agent`, at upstream `run` modulo
+    /// [`UPSTREAMS`], so runs fill the upstreams evenly.
+    fn scope_of(run: usize, session: usize, agent: usize) -> ResultScope {
+        scope_at(&format!("u{}", run % UPSTREAMS), run, session, agent)
+    }
+
+    /// Have runs `runs` each await as many requests as they may: four sessions of two agents
+    /// at their share. The owners, with their scopes.
+    fn fill(
+        awaited: &AwaitedResults,
+        runs: std::ops::Range<usize>,
+        now: Instant,
+    ) -> Vec<(ResultScope, u64)> {
+        let mut owners = Vec::new();
+        for run in runs {
+            for session in 0..4 {
+                for agent in 0..2 {
+                    let scope = scope_of(run, session, agent);
+                    let ids: Vec<Value> = (0..MAX_AWAITED_RESULTS_PER_AGENT)
+                        .map(|i| json!(format!("{agent}-{i}")))
+                        .collect();
+                    owners.push((scope.clone(), awaited.reserve(&scope, &ids, now).owner));
+                }
+            }
+        }
+        owners
+    }
+
+    /// A call whose `POST` is open, or left behind within its keep time, is never dropped to
+    /// make room: a request past a bound is refused instead. One agent awaits at most its
+    /// share of a session, so it cannot lock its siblings out. A spare entry (left behind,
+    /// waiting for no call) gives up its place, oldest first, and its id may be reserved
+    /// again.
+    #[test]
+    fn held_entries_are_never_dropped_to_make_room() {
+        let awaited = AwaitedResults::new();
+        let c = chain();
+        let now = Instant::now();
+        let parent = ResultScope::new("s", Some("sess"), &c);
+        let mut sibling = parent.clone();
+        sibling.agent = Some("lease-sibling".to_owned());
+        // A call in flight, then a flood from the same agent: the flood gets the agent's
+        // share less the call, and the call stays.
+        let call = awaited.remember(&parent, &c, &[pending(json!(7))], now);
+        let flood: Vec<Value> = (0..MAX_AWAITED_RESULTS_PER_SESSION)
+            .map(|i| json!(format!("f{i}")))
+            .collect();
+        let r = awaited.reserve(&parent, &flood, now);
+        let share = MAX_AWAITED_RESULTS_PER_AGENT - 1;
+        assert!(r.ids[..share].iter().all(Result::is_ok));
+        assert!(r.ids[share..].iter().all(|v| *v == Err(IdRefused::Full)));
+        assert!(awaited.awaits(&parent, &json!(7), now));
+        for scope in [&parent, &sibling] {
+            assert_eq!(
+                awaited.reserve(scope, &[json!(7)], now).ids,
+                vec![Err(IdRefused::InUse)]
+            );
+        }
+        // The sibling still has its own share of the session.
+        let theirs: Vec<Value> = (0..MAX_AWAITED_RESULTS_PER_AGENT)
+            .map(|i| json!(format!("s{i}")))
+            .collect();
+        let sib = awaited.reserve(&sibling, &theirs, now);
+        assert!(sib.ids.iter().all(Result::is_ok), "{:?}", sib.ids);
+        assert_eq!(
+            awaited.reserve(&sibling, &[json!("one-more")], now).ids,
+            vec![Err(IdRefused::Full)]
+        );
+        // Left behind, the call is still held until its keep time ends, so the parent is
+        // still at its share; the flood's entries wait for no call and are spare.
+        awaited.leave(&parent, call, now);
+        awaited.leave(&parent, r.owner, now);
+        let soon = now + AWAITED_RESULT_TTL / 2;
+        assert!(awaited.awaits(&parent, &json!(7), soon));
+        assert_eq!(
+            awaited.reserve(&parent, &[json!(7)], soon).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        // The session keeps 256 entries: each new one drops the oldest spare entry. The
+        // sibling's open entries and the call are never among them.
+        let fresh: Vec<Value> = (0..3).map(|i| json!(format!("n{i}"))).collect();
+        let n = awaited.reserve(&parent, &fresh, soon);
+        assert!(n.ids.iter().all(Result::is_ok), "{:?}", n.ids);
+        for gone in ["f0", "f1", "f2"] {
+            assert!(!awaited.awaits(&parent, &json!(gone), soon), "{gone}");
+        }
+        assert!(awaited.awaits(&parent, &json!("f3"), soon));
+        assert!(awaited.awaits(&sibling, &json!("s0"), soon));
+        assert!(awaited.awaits(&parent, &json!(7), soon));
+        // An id dropped to make room may be reserved again, by any agent of the run.
+        awaited.release(&parent, n.owner);
+        assert_eq!(
+            awaited.reserve(&sibling, &[json!("f0")], soon).ids,
+            vec![Err(IdRefused::Full)],
+            "the sibling is at its share"
+        );
+        assert_eq!(
+            awaited.reserve(&parent, &[json!("f0")], soon).ids,
+            vec![Ok(())]
+        );
+        // Past its keep time the call is gone and its id free again.
+        let past = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert!(!awaited.awaits(&parent, &json!(7), past));
+        assert_eq!(
+            awaited.reserve(&parent, &[json!(7)], past).ids,
+            vec![Ok(())]
+        );
+    }
+
+    /// One run awaits at most MAX_AWAITED_RESULTS_PER_RUN over all its sessions, and one
+    /// upstream at most MAX_AWAITED_RESULTS_PER_UPSTREAM over its runs, so every upstream at its
+    /// share is needed to fill the map. A full map refuses a new request rather than drop
+    /// another run's open or call entries (SR-86); only spare entries give up their place, the
+    /// run's own first.
+    #[test]
+    fn a_full_map_refuses_and_drops_only_spare_entries_sr86() {
         let awaited = AwaitedResults::new();
         let now = Instant::now();
-        // The victim's run remembers one call first, so it is the oldest in the map.
         let victim = test_chain("user:v", "agent:v", [Capability::new("s", "*")]);
         let victim_scope = ResultScope::new("s", Some("victim"), &victim);
         awaited.remember(&victim_scope, &victim, &[pending(json!(1))], now);
-        // Another run fills the map over many sessions, with calls that are never answered.
-        let flood = chain();
-        let per = MAX_AWAITED_RESULTS_PER_SESSION;
-        for n in 0..(MAX_AWAITED_RESULTS / per + 2) {
-            let s = ResultScope::new("s", Some(&format!("f{n}")), &flood);
-            let calls: Vec<_> = (0..per).map(|i| pending(json!(i))).collect();
-            awaited.remember(&s, &flood, &calls, now);
+        let ping = awaited.reserve(&victim_scope, &[json!("ping")], now).owner;
+        awaited.leave(&victim_scope, ping, now);
+        // One run alone stops at its bound, over any number of sessions.
+        let flood = fill(&awaited, 0..1, now);
+        assert_eq!(
+            flood.len() * MAX_AWAITED_RESULTS_PER_AGENT,
+            MAX_AWAITED_RESULTS_PER_RUN
+        );
+        assert_eq!(
+            awaited.reserve(&scope_of(0, 9, 2), &[json!("x")], now).ids,
+            vec![Err(IdRefused::Full)]
+        );
+        // Every upstream at its share fills the map; then a request to another upstream is
+        // refused, and the victim keeps its call.
+        let runs = MAX_AWAITED_RESULTS / MAX_AWAITED_RESULTS_PER_RUN;
+        let mut owners = fill(&awaited, 1..runs, now);
+        owners.extend(flood);
+        assert_eq!(awaited.lock().tally.held, MAX_AWAITED_RESULTS);
+        let fresh = scope_at("fresh", 99, 0, 0);
+        assert_eq!(
+            awaited.reserve(&fresh, &[json!("x")], now).ids,
+            vec![Err(IdRefused::Full)]
+        );
+        // The victim's call stayed; its spare ping gave its place to an open entry.
+        assert!(awaited.awaits(&victim_scope, &json!(1), now));
+        assert!(!awaited.awaits(&victim_scope, &json!("ping"), now));
+        // Their requests end without answers: spare now. A new run takes the place of the
+        // oldest spare entry, the flooding run's; a run with spare entries of its own drops its
+        // own oldest instead.
+        for (scope, owner) in &owners {
+            awaited.leave(scope, *owner, now);
         }
+        assert_eq!(
+            awaited.reserve(&fresh, &[json!("x")], now).ids,
+            vec![Ok(())]
+        );
+        assert!(!awaited.awaits(&scope_of(0, 0, 0), &json!("0-0"), now));
+        assert!(awaited.awaits(&scope_of(0, 0, 0), &json!("0-1"), now));
+        // In a session of the last run that is not full, so only the map is.
+        let last = runs - 1;
+        assert_eq!(
+            awaited
+                .reserve(&scope_of(last, 4, 0), &[json!("y")], now)
+                .ids,
+            vec![Ok(())]
+        );
+        assert!(!awaited.awaits(&scope_of(last, 0, 0), &json!("0-0"), now));
+        assert!(awaited.awaits(&scope_of(0, 0, 0), &json!("0-1"), now));
+        assert!(awaited.awaits(&victim_scope, &json!(1), now));
         assert_eq!(awaited.len(), MAX_AWAITED_RESULTS);
-        assert!(
-            awaited.awaits(&victim_scope, &json!(1), now),
-            "the flooding run pushed out another run's call"
+    }
+
+    /// One upstream holds at most MAX_AWAITED_RESULTS_PER_UPSTREAM: an upstream that takes
+    /// requests and never answers them fills its own share, never another upstream's, and
+    /// requests to every other upstream still pass.
+    #[test]
+    fn a_full_upstream_refuses_and_others_still_pass() {
+        let awaited = AwaitedResults::new();
+        let now = Instant::now();
+        // Runs 0, 4, 8, ... all go to upstream `u0`.
+        let per = MAX_AWAITED_RESULTS_PER_UPSTREAM / MAX_AWAITED_RESULTS_PER_RUN;
+        let mut owners = Vec::new();
+        for k in 0..per {
+            owners.extend(fill(&awaited, k * UPSTREAMS..k * UPSTREAMS + 1, now));
+        }
+        assert_eq!(awaited.lock().tally.held, MAX_AWAITED_RESULTS_PER_UPSTREAM);
+        // A new run at that upstream is refused, though it and the map have room.
+        let next = per * UPSTREAMS;
+        assert_eq!(scope_of(next, 0, 0).key.server, "u0");
+        assert_eq!(
+            awaited
+                .reserve(&scope_of(next, 0, 0), &[json!("x")], now)
+                .ids,
+            vec![Err(IdRefused::Full)]
         );
-        assert!(
-            !awaited.awaits(&ResultScope::new("s", Some("f0"), &flood), &json!(0), now),
-            "the flooding run's oldest call went first"
+        // Every other upstream takes requests, from a new run or from one at the full one.
+        for scope in [scope_of(1, 0, 0), scope_of(2, 0, 0), scope_of(3, 0, 0)] {
+            assert_ne!(scope.key.server, "u0");
+            let r = awaited.reserve(&scope, &[json!("x")], now);
+            assert_eq!(r.ids, vec![Ok(())], "{:?}", scope.key);
+            awaited.release(&scope, r.owner);
+        }
+        // Once its requests end without answers (no call among them), the upstream has room.
+        for (scope, owner) in &owners {
+            awaited.leave(scope, *owner, now);
+        }
+        assert_eq!(
+            awaited
+                .reserve(&scope_of(next, 0, 0), &[json!("x")], now)
+                .ids,
+            vec![Ok(())]
         );
+    }
+
+    /// One agent holds at most MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN over all the sessions of
+    /// its run, so its parent and siblings always have room in the run.
+    #[test]
+    fn an_agent_never_locks_its_run_out() {
+        let awaited = AwaitedResults::new();
+        let now = Instant::now();
+        let sessions = MAX_AWAITED_RESULTS_PER_AGENT_IN_RUN / MAX_AWAITED_RESULTS_PER_AGENT;
+        for session in 0..sessions {
+            let ids: Vec<Value> = (0..MAX_AWAITED_RESULTS_PER_AGENT)
+                .map(|i| json!(format!("{session}-{i}")))
+                .collect();
+            let r = awaited.reserve(&scope_of(0, session, 0), &ids, now);
+            assert!(r.ids.iter().all(Result::is_ok));
+        }
+        // One more session: refused for the agent, though the session and the run have room.
+        assert_eq!(
+            awaited
+                .reserve(&scope_of(0, sessions, 0), &[json!("x")], now)
+                .ids,
+            vec![Err(IdRefused::Full)]
+        );
+        // A sibling (or the parent) has the rest of the run, in those sessions or others.
+        for session in 0..sessions {
+            let ids: Vec<Value> = (0..MAX_AWAITED_RESULTS_PER_AGENT)
+                .map(|i| json!(format!("b{session}-{i}")))
+                .collect();
+            let r = awaited.reserve(&scope_of(0, sessions + session, 1), &ids, now);
+            assert!(r.ids.iter().all(Result::is_ok), "{session}");
+        }
+        // Then the run is at its bound.
+        assert_eq!(
+            awaited.reserve(&scope_of(0, 99, 2), &[json!("z")], now).ids,
+            vec![Err(IdRefused::Full)]
+        );
+    }
+
+    /// A request the proxy refuses before it is reserved (a call whose chain names too much
+    /// to keep) gets that refusal and no entry; the others of its `POST` are reserved as ever.
+    #[test]
+    fn a_request_refused_beforehand_takes_no_entry() {
+        let awaited = AwaitedResults::new();
+        let now = Instant::now();
+        let a = scope_of(0, 0, 0);
+        let r = awaited.reserve_with(
+            &a,
+            &[json!(1), json!(2), json!(3)],
+            &[None, Some(IdRefused::ChainTooLong)],
+            now,
+        );
+        assert_eq!(r.ids, vec![Ok(()), Err(IdRefused::ChainTooLong), Ok(())]);
+        assert_eq!(awaited.len(), 2);
+        // Its id is free: the next request with it, not refused beforehand, is reserved.
+        assert_eq!(awaited.reserve(&a, &[json!(2)], now).ids, vec![Ok(())]);
+        // An id that is no id is refused as such first.
+        let r = awaited.reserve_with(&a, &[json!(null)], &[Some(IdRefused::ChainTooLong)], now);
+        assert_eq!(r.ids, vec![Err(IdRefused::NotAnId)]);
+    }
+
+    /// An id that is neither a string nor a number is refused, with a session or without.
+    #[test]
+    fn an_id_is_a_string_or_a_number() {
+        let awaited = AwaitedResults::new();
+        let c = chain();
+        let now = Instant::now();
+        for scope in [
+            ResultScope::new("s", Some("sess"), &c),
+            ResultScope::new("s", None, &c),
+        ] {
+            let r = awaited.reserve(
+                &scope,
+                &[
+                    json!([1]),
+                    json!(true),
+                    json!({"a": 1}),
+                    json!(null),
+                    json!("ok"),
+                    json!(2.5),
+                ],
+                now,
+            );
+            assert_eq!(
+                r.ids,
+                vec![
+                    Err(IdRefused::NotAnId),
+                    Err(IdRefused::NotAnId),
+                    Err(IdRefused::NotAnId),
+                    Err(IdRefused::NotAnId),
+                    Ok(()),
+                    Ok(())
+                ]
+            );
+        }
+    }
+
+    /// An answer a body takes stays held, spent and open, until the body relays it; then its id
+    /// is free. Withheld, its entry is spent: its id is refused and an answer to it (a replay
+    /// on a resumed stream, say) is dropped until its keep time ends. A body dropped before it
+    /// relayed what it took spends it too.
+    #[test]
+    fn a_withheld_answer_spends_its_entry() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let r = |id: Value| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        awaited.remember(&scope, &c, &[pending(json!(1)), pending(json!(2))], now);
+        let listen = BodyAnswers::listen(awaited.clone(), scope.clone());
+        assert!(listen.admit(&r(json!(1))));
+        // Taken, not relayed yet: the id is not free, and nothing takes it again.
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        assert!(!listen.admit(&r(json!(1))));
+        listen.commit();
+        assert!(!awaited.spent(&scope, &json!(1), now));
+        let again = awaited.reserve(&scope, &[json!(1)], now);
+        assert_eq!(again.ids, vec![Ok(())]);
+        awaited.release(&scope, again.owner);
+        // Withheld: spent for the keep time.
+        assert!(listen.admit(&r(json!(2))));
+        listen.spend(None);
+        listen.commit();
+        let soon = Instant::now() + AWAITED_RESULT_TTL / 2;
+        assert!(awaited.spent(&scope, &json!(2), soon));
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(2)], soon).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        assert!(!listen.admit(&r(json!(2))), "a replay is dropped");
+        let past = Instant::now() + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert_eq!(awaited.reserve(&scope, &[json!(2)], past).ids, vec![Ok(())]);
+        // Dropped before it relayed what it took.
+        awaited.remember(&scope, &c, &[pending(json!(3))], now);
+        let body = BodyAnswers::listen(awaited.clone(), scope.clone());
+        assert!(body.admit(&r(json!(3))));
+        drop(body);
+        assert!(awaited.spent(&scope, &json!(3), soon));
+    }
+
+    /// The proxy answers a call itself with `label_error` (a body it cannot read, or a result
+    /// it could not record) while the upstream may still send the real answer: the call's
+    /// entry is spent, so its id stays refused and that answer is dropped when it comes.
+    #[tokio::test]
+    async fn a_label_error_reply_spends_the_call() {
+        let auth = Arc::new(StaticAuthorizer::new());
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let msg = |id: Value| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        // A body the proxy cannot read.
+        let call = pending(json!(1));
+        let owner = awaited.remember(&scope, &c, std::slice::from_ref(&call), now);
+        let answers = Arc::new(
+            BodyAnswers::post(vec![json!(1)], vec![kept(&call, &c)], Vec::new())
+                .held(held(&awaited, &scope, owner)),
+        );
+        let l = Labeller::new(auth.clone(), answers.clone());
+        let replies = l.failure_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["error"]["data"]["reason"], REASON_LABEL_ERROR);
+        drop((l, answers));
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], now).ids,
+            vec![Err(IdRefused::InUse)]
+        );
+        let listen = Arc::new(BodyAnswers::listen(awaited.clone(), scope.clone()));
+        assert!(!listen.admit(&msg(json!(1))), "the real answer, late");
+        // A result that could not be recorded on a stream, replaced by `label_error`.
+        auth.fail_results(true);
+        awaited.remember(&scope, &c, &[pending(json!(2))], now);
+        let stream = Labeller::new(auth.clone(), listen.clone());
+        assert!(listen.admit(&msg(json!(2))));
+        let chunk = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n";
+        let out = String::from_utf8(stream.label_events(chunk).await).unwrap();
+        assert!(out.contains("label_error"), "{out}");
+        listen.commit();
+        assert!(awaited.spent(&scope, &json!(2), now));
+        assert!(!listen.admit(&msg(json!(2))), "the answer, replayed");
+    }
+
+    /// An entry an answer took stays spent whatever its `POST` does: released (the request
+    /// counts as never sent) or withheld unread, the `POST` leaves it to the body that read the
+    /// answer, which relays it or withholds it. Its other entries are released or spent.
+    #[test]
+    fn a_spent_entry_is_never_released() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let answer = |id: i64| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        for withheld in [false, true] {
+            let owner = awaited.remember(&scope, &c, &[pending(json!(1)), pending(json!(2))], now);
+            let listen = BodyAnswers::listen(awaited.clone(), scope.clone());
+            assert!(listen.admit(&answer(1)), "taken on the listen stream");
+            if withheld {
+                let own = BodyAnswers::post(vec![json!(1), json!(2)], Vec::new(), Vec::new())
+                    .held(held(&awaited, &scope, owner));
+                own.withhold(None);
+                assert!(
+                    awaited.spent(&scope, &json!(2), now),
+                    "its own, unanswered: spent"
+                );
+            } else {
+                Hold::new(awaited.clone(), scope.clone(), owner).release();
+                assert!(!awaited.awaits(&scope, &json!(2), now), "its own: released");
+                assert_eq!(awaited.reserve(&scope, &[json!(2)], now).ids, vec![Ok(())]);
+            }
+            assert_eq!(
+                awaited.reserve(&scope, &[json!(1)], now).ids,
+                vec![Err(IdRefused::InUse)],
+                "the entry the listen stream took stays"
+            );
+            listen.commit();
+            assert_eq!(awaited.reserve(&scope, &[json!(1)], now).ids, vec![Ok(())]);
+            // Start the next round on an empty map.
+            let fresh = AwaitedInner::new(AWAITED_RESULT_TTL);
+            *awaited.lock() = fresh;
+        }
+    }
+
+    /// A chain whose names take exactly [`MAX_AWAITED_CHAIN_BYTES`] as JSON may be kept; one
+    /// byte more may not.
+    #[test]
+    fn chain_names_are_kept_up_to_their_bound() {
+        let names = |pad: usize| {
+            let user = format!("user:{}", "u".repeat(pad));
+            ChainNames::of(&test_chain(&user, "agent:a", [Capability::new("s", "*")]))
+        };
+        let base = json_len(&names(0));
+        let at = names(MAX_AWAITED_CHAIN_BYTES - base);
+        assert_eq!(json_len(&at), MAX_AWAITED_CHAIN_BYTES);
+        assert!(!chain_names_too_long(&at));
+        let over = names(MAX_AWAITED_CHAIN_BYTES - base + 1);
+        assert_eq!(json_len(&over), MAX_AWAITED_CHAIN_BYTES + 1);
+        assert!(chain_names_too_long(&over));
+    }
+
+    /// An entry another body took is not left behind with its `POST`: it stays held until
+    /// that body commits or spends it, however long the keep time has run.
+    #[test]
+    fn a_taken_entry_does_not_expire_with_its_post() {
+        let awaited = Arc::new(AwaitedResults::new());
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        let now = Instant::now();
+        let owner = awaited.remember(&scope, &c, &[pending(json!(1))], now);
+        let listen = BodyAnswers::listen(awaited.clone(), scope.clone());
+        assert!(listen.admit(&json!({"jsonrpc": "2.0", "id": 1, "result": {}})));
+        awaited.leave(&scope, owner, now);
+        let later = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], later).ids,
+            vec![Err(IdRefused::InUse)],
+            "held for the body that took it"
+        );
+        listen.commit();
+        assert_eq!(
+            awaited.reserve(&scope, &[json!(1)], later).ids,
+            vec![Ok(())]
+        );
+    }
+
+    /// The keep time is held within its range, so it is never zero and never overflows.
+    #[test]
+    fn the_keep_time_is_held_within_its_range() {
+        let c = chain();
+        let scope = ResultScope::new("s", Some("sess"), &c);
+        for (asked, used) in [
+            (Duration::ZERO, MIN_AWAITED_KEEP),
+            (MAX_AWAITED_KEEP * 2, MAX_AWAITED_KEEP),
+            (Duration::MAX, MAX_AWAITED_KEEP),
+            (AWAITED_RESULT_TTL, AWAITED_RESULT_TTL),
+        ] {
+            assert_eq!(clamp_keep(asked), used);
+            let config = crate::ProxyConfig::new(([127, 0, 0, 1], 0).into(), Vec::new())
+                .with_awaited_keep(asked);
+            assert_eq!(config.awaited_keep, used);
+            let awaited = AwaitedResults::with_keep(asked);
+            assert_eq!(awaited.lock().keep, used);
+            let now = Instant::now();
+            let owner = awaited.remember(&scope, &c, &[pending(json!(1))], now);
+            awaited.leave(&scope, owner, now);
+            assert!(awaited.awaits(&scope, &json!(1), now + used - Duration::from_millis(1)));
+            assert!(!awaited.awaits(&scope, &json!(1), now + used));
+        }
+    }
+
+    /// A call is kept as the record of its answer names it: its names, its flags and the
+    /// digest of its arguments, never the arguments, so its entry is small whatever the call
+    /// sent.
+    #[test]
+    fn a_kept_call_holds_what_its_record_needs_and_no_arguments() {
+        let big = "x".repeat(1 << 20);
+        let args = json!({"f": 0.1, "big": big, "a": [1.5, {"x": null}]});
+        let p = PendingResult {
+            id: json!("id-1"),
+            call: ToolCall::new("s", "t", args)
+                .with_session("tag")
+                .with_dpop_bound(true)
+                .with_upstream_credential(Some("bearer")),
+            decision_id: Uuid::new_v4(),
+            origin: None,
+        };
+        let c = chain();
+        let kept = kept(&p, &c);
+        assert_eq!(kept.call, ResultCall::of(&c, &p.call));
+        assert_eq!(kept.call.arguments_digest, p.call.arguments_digest());
+        assert_eq!(kept.call.session_id.as_deref(), Some("tag"));
+        assert!(kept.call.dpop_bound);
+        assert_eq!((&kept.id, kept.decision_id), (&p.id, p.decision_id));
+        let size = json_len(&*kept.call.chain)
+            + kept.call.server.len()
+            + kept.call.tool.len()
+            + kept.call.arguments_digest.len();
+        assert!(size < 1024, "{size} bytes kept for a call of a MiB");
+    }
+
+    /// A reservation does a few steps per id, not work for the map: no step walks every entry
+    /// or every session. Expired entries are dropped each once, in the order they end: two for
+    /// each id reserved, and all of them before a refusal, so a request is refused only for
+    /// entries still held.
+    #[test]
+    fn a_reservation_does_work_for_its_own_ids_only() {
+        let awaited = AwaitedResults::new();
+        let now = Instant::now();
+        let runs = MAX_AWAITED_RESULTS / MAX_AWAITED_RESULTS_PER_RUN;
+        let owners = fill(&awaited, 0..runs, now);
+        let work = |f: &dyn Fn()| {
+            let before = awaited.lock().work;
+            f();
+            awaited.lock().work - before
+        };
+        let fresh = |run: usize, id: &str, at: Instant| {
+            awaited
+                .reserve(&scope_at("fresh", run, 0, 0), &[json!(id)], at)
+                .ids
+        };
+        // Full of open entries: refused, one step.
+        let refuse = || assert_eq!(fresh(99, "x", now), vec![Err(IdRefused::Full)]);
+        assert!(work(&refuse) <= 1);
+        // Full of spare entries: one dropped, one made.
+        for (scope, owner) in &owners {
+            awaited.leave(scope, *owner, now);
+        }
+        let room = || assert_eq!(fresh(99, "y", now), vec![Ok(())]);
+        assert!(work(&room) <= 3);
+        // Every entry expires at once: the next reservation drops two of them, and makes its
+        // own.
+        let past = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
+        let first = || assert_eq!(fresh(98, "z", past), vec![Ok(())]);
+        assert!(work(&first) <= 4);
+        assert_eq!(awaited.len(), MAX_AWAITED_RESULTS - 1);
+
+        // A run at its bound with calls left behind: once they expire, its next request drops
+        // every expired entry rather than be refused for them, even when the entries that
+        // expired first are another run's.
+        let awaited = AwaitedResults::new();
+        let c = chain();
+        for (run, left) in [(1, now), (0, now + Duration::from_secs(1))] {
+            for session in 0..4 {
+                for agent in 0..2 {
+                    let scope = scope_of(run, session, agent);
+                    let calls: Vec<PendingResult> = (0..MAX_AWAITED_RESULTS_PER_AGENT)
+                        .map(|i| pending(json!(format!("{agent}-{i}"))))
+                        .collect();
+                    let owner = awaited.remember(&scope, &c, &calls, now);
+                    awaited.leave(&scope, owner, left);
+                }
+            }
+        }
+        let past = past + Duration::from_secs(1);
+        let next = scope_of(0, 5, 2);
+        assert_eq!(
+            awaited.reserve(&next, &[json!("x")], now).ids,
+            vec![Err(IdRefused::Full)]
+        );
+        assert_eq!(
+            awaited.reserve(&next, &[json!("x")], past).ids,
+            vec![Ok(())]
+        );
+        assert_eq!(awaited.len(), 1);
     }
 
     #[test]
@@ -959,59 +3106,82 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         );
         let other_server = ResultScope::new("t", Some("sess"), &c);
         let now = Instant::now();
-        // A call and a list request with the same id do not replace or claim each other.
+        // A list request with the id of an awaited call is not remembered next to it.
         awaited.remember(&scope, &c, &[pending(json!(1))], now);
         awaited.remember_lists(&scope, &[(json!(1), ListKind::Tools)], now);
-        assert_eq!(awaited.len(), 2);
-        assert!(awaited.any_call_in(&scope) && awaited.any_list_in(&scope));
-        assert!(awaited.take_list(&other_run, &json!(1), now).is_none());
-        assert!(awaited.take_list(&other_server, &json!(1), now).is_none());
-        assert_eq!(
-            awaited.take_list(&scope, &json!(1.0), now),
-            Some((json!(1), ListKind::Tools))
-        );
-        assert!(awaited.take_list(&scope, &json!(1), now).is_none());
-        assert!(
-            awaited.take(&scope, &json!(1), now).is_some(),
-            "the call stayed"
-        );
+        assert_eq!(awaited.len(), 1);
+        assert!(awaited.any_call_in(&scope) && !awaited.any_list_in(&scope));
+        assert!(taken_call(awaited.take_any(&scope, &json!(1), now)).is_some());
+        // Once the call is answered, the id is free for the list request.
+        awaited.remember_lists(&scope, &[(json!(1), ListKind::Tools)], now);
+        assert!(awaited.any_list_in(&scope));
+        assert!(awaited.take_any(&other_run, &json!(1), now).is_none());
+        assert!(awaited.take_any(&other_server, &json!(1), now).is_none());
+        assert!(matches!(
+            awaited.take_any(&scope, &json!(1), now),
+            Some(Taken::List(_, ListKind::Tools))
+        ));
+        assert!(awaited.take_any(&scope, &json!(1), now).is_none());
         // A list request alone does not make the listen stream parse for calls.
         awaited.remember_lists(&scope, &[(json!(2), ListKind::Prompts)], now);
         assert!(!awaited.any_call_in(&scope));
         let later = now + AWAITED_RESULT_TTL + Duration::from_secs(1);
         assert!(
-            awaited.take_list(&scope, &json!(2), later).is_none(),
-            "expired"
+            awaited.take_any(&scope, &json!(2), later).is_some(),
+            "an entry whose POST is open never expires"
         );
-        assert!(awaited.take_list(&scope, &json!(2), now).is_some());
 
         // A POST's list answers: its own request is struck, an earlier one is claimed.
-        awaited.remember_lists(
-            &scope,
-            &[(json!(3), ListKind::Tools), (json!(4), ListKind::Tools)],
-            now,
-        );
-        let lists = ListAnswers::new(vec![(json!(4), ListKind::Tools)])
-            .claiming(awaited.clone(), scope.clone());
+        awaited.remember_lists(&scope, &[(json!(3), ListKind::Tools)], now);
+        let own = awaited.reserve(&scope, &[json!(4)], now).owner;
+        let lists_4 = [(json!(4), ListKind::Tools)];
+        let forwarded = Forwarded {
+            calls: &[],
+            lists: &lists_4,
+            others: &[],
+        };
+        awaited.settle(&scope, own, forwarded);
+        let lists = BodyAnswers::post(
+            vec![json!(4)],
+            Vec::new(),
+            vec![(json!(4), ListKind::Tools)],
+        )
+        .held(held(&awaited, &scope, own));
         assert!(lists.may_answer());
-        assert!(!lists.answers_tools(&json!(3)));
-        lists.claim(&json!([
+        let answer = |id: u32| json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}});
+        assert_eq!(lists.take_list(&answer(4)), None, "nothing admitted yet");
+        let mut body = json!([
             {"jsonrpc": "2.0", "id": 3, "result": {"tools": []}},
             {"jsonrpc": "2.0", "id": 4, "result": {"tools": []}},
             {"jsonrpc": "2.0", "id": 9, "method": "x", "result": {"tools": []}},
-        ]));
-        assert!(lists.answers_tools(&json!(3)) && lists.answers_tools(&json!(4)));
-        assert_eq!(lists.pending().len(), 2);
+        ]);
+        assert_eq!(lists.admit_body(&mut body), 1);
         assert!(!awaited.any_list_in(&scope));
+        // Each answer is filtered as the list request it took, once.
+        assert_eq!(
+            lists.take_list(&answer(3)),
+            Some((json!(3), ListKind::Tools))
+        );
+        assert_eq!(
+            lists.take_list(&answer(4)),
+            Some((json!(4), ListKind::Tools))
+        );
+        assert_eq!(lists.take_list(&answer(4)), None);
 
         // A body read for answers while nothing is awaited: a list request remembered after
         // its headers is claimed by a message read later.
-        let late = ListAnswers::new(Vec::new()).claiming(awaited.clone(), scope.clone());
-        assert!(!late.may_answer() && !late.any_pending());
+        let nothing = awaited.reserve(&scope, &[], now).owner;
+        let late = BodyAnswers::post(Vec::new(), Vec::new(), Vec::new())
+            .held(held(&awaited, &scope, nothing));
+        assert!(!late.may_answer());
         awaited.remember_lists(&scope, &[(json!(5), ListKind::Tools)], now);
-        assert!(late.may_answer() && !late.any_pending());
-        late.claim(&json!({"jsonrpc": "2.0", "id": 5, "result": {"tools": []}}));
-        assert!(late.any_pending() && late.answers_tools(&json!(5)));
+        assert!(late.may_answer());
+        assert_eq!(late.take_list(&answer(5)), None);
+        assert!(late.admit(&answer(5)));
+        assert_eq!(
+            late.take_list(&answer(5)),
+            Some((json!(5), ListKind::Tools))
+        );
     }
 
     #[tokio::test]
@@ -1020,28 +3190,50 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         let awaited = Arc::new(AwaitedResults::new());
         let c = chain();
         let scope = ResultScope::new("s", Some("sess"), &c);
-        let l = Labeller::listen(auth.clone(), awaited.clone(), scope.clone());
+        let answers = Arc::new(BodyAnswers::listen(awaited.clone(), scope.clone()));
+        let l = Labeller::new(auth.clone(), answers.clone());
+        let msg = json!({"jsonrpc":"2.0","id":1,"result":{}});
         let chunk = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
-        // Nothing remembered: relayed unchanged, nothing recorded.
+        // Nothing remembered: not admitted, nothing recorded.
+        assert!(!answers.admit(&msg));
         assert_eq!(l.label_events(chunk).await, chunk.to_vec());
         assert!(auth.recorded_results().is_empty());
 
         let call = pending(json!(1));
         awaited.remember(&scope, &c, std::slice::from_ref(&call), Instant::now());
+        assert!(answers.admit(&msg));
         assert_eq!(l.label_events(chunk).await, chunk.to_vec());
+        // Relayed, as the stream does after each chunk.
+        answers.commit();
         let recorded = auth.recorded_results();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].decision_id, call.decision_id);
-        // A second answer to the same id is not the call's any more.
+        // Recorded once: the claim is used up, and a second answer is not admitted.
+        assert!(!answers.admit(&msg));
         assert_eq!(l.label_events(chunk).await, chunk.to_vec());
         assert_eq!(auth.recorded_results().len(), 1);
 
-        // A POST answer strikes the remembered call.
-        awaited.remember(&scope, &c, std::slice::from_ref(&call), Instant::now());
-        let post = Labeller::new(auth.clone(), c.clone(), vec![call.clone()])
-            .striking(awaited.clone(), scope.clone());
+        // A POST answer takes the remembered call.
+        let body_of = |owner| {
+            Arc::new(
+                BodyAnswers::post(vec![json!(1)], vec![kept(&call, &c)], Vec::new())
+                    .held(held(&awaited, &scope, owner)),
+            )
+        };
+        let owner = awaited.remember(&scope, &c, std::slice::from_ref(&call), Instant::now());
+        let own = body_of(owner);
+        let post = Labeller::new(auth.clone(), own.clone());
         let mut msg = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        assert_eq!(own.admit_body(&mut msg), 0);
         assert_eq!(post.label_value(&mut msg).await, 0);
+        own.commit();
         assert!(!awaited.any_call_in(&scope));
+        // A body withheld whole, unread: its own calls unanswered are spent, their ids kept.
+        let now = Instant::now();
+        let owner = awaited.remember(&scope, &c, std::slice::from_ref(&call), now);
+        let post = Labeller::new(auth.clone(), body_of(owner));
+        post.withhold(None);
+        assert!(!awaited.any_call_in(&scope));
+        assert!(awaited.spent(&scope, &json!(1), now));
     }
 }

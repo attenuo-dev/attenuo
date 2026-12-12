@@ -224,8 +224,7 @@ fn read_page(p: &Pipeline, c: &DelegationChain, now: OffsetDateTime) -> u64 {
     assert!(d.is_allow(), "{d:?}");
     let result = json!({"content": [{"type": "text", "text": PAGE}]});
     p.record_result(
-        c,
-        &call,
+        &attenuo_core::ResultCall::of(c, &call),
         d.decision_id,
         result_digest(&result).unwrap(),
         &fingerprints(&result),

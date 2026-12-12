@@ -588,16 +588,15 @@ async fn sse_event_split_across_chunks_with_server_request_reusing_the_id() -> a
         Harness::start_router(raw_upstream("text/event-stream", chunks), narrow_chain()).await?;
     let resp = h.post(&req(1, "tools/list", json!({}))).await?;
     let msgs = decode_messages(resp).await?;
-    assert_eq!(msgs.len(), 2, "{msgs:?}");
-    // the server's own request is untouched, its `result` member included
-    assert_eq!(msgs[0]["method"], "sampling/createMessage");
-    assert_eq!(msgs[0]["result"]["tools"][0]["name"], "delete_repo");
+    // the server's request that carries a `result` is dropped: a client may read it as the
+    // response
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
     // the response is filtered, cursor intact
     assert_eq!(
-        names(&msgs[1]["result"], "tools", "name"),
+        names(&msgs[0]["result"], "tools", "name"),
         vec!["read_file"]
     );
-    assert_eq!(msgs[1]["result"]["nextCursor"], "c1");
+    assert_eq!(msgs[0]["result"]["nextCursor"], "c1");
     Ok(())
 }
 
@@ -781,17 +780,23 @@ fn replayed_lists() -> Vec<Value> {
     ]
 }
 
-/// A client whose `POST` stream broke off resumes it with `GET` and `Last-Event-ID`, and the
-/// upstream replays the buffered list answers there. They reach the client filtered exactly
-/// like the answers of the `POST` itself, batches included; a server request that carries a
-/// `result` is left alone.
+/// A client whose `POST` streams broke off before their answers resumes with `GET` and
+/// `Last-Event-ID`, and the upstream replays the buffered list answers there. They reach the
+/// client filtered exactly like the answers of the `POST` itself, batches included; a server
+/// request that carries a `result` is dropped, as a client may read it as a response.
 #[tokio::test]
 async fn list_answers_replayed_on_a_resumed_get_stream_are_filtered() -> anyhow::Result<()> {
-    let h = Harness::start(
-        full_upstream().with_replay(replayed_lists()),
-        narrow_chain(),
-    )
-    .await?;
+    let fake = full_upstream().with_replay(replayed_lists());
+    let lists = [
+        (1, "tools/list"),
+        (2, "resources/list"),
+        (3, "resources/templates/list"),
+        (4, "prompts/list"),
+    ];
+    for (_, method) in lists {
+        fake.set_answer(method, Some(("text/event-stream", "")));
+    }
+    let h = Harness::start(fake, narrow_chain()).await?;
     let init = h
         .post(&req(
             0,
@@ -800,6 +805,19 @@ async fn list_answers_replayed_on_a_resumed_get_stream_are_filtered() -> anyhow:
         ))
         .await?;
     let sid = init.headers()["mcp-session-id"].to_str()?.to_owned();
+    for (id, method) in lists {
+        let resp = h
+            .client
+            .post(h.proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .bearer_auth(TOKEN)
+            .json(&req(id, method, json!({})))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "{method}");
+        assert_eq!(resp.text().await?, "", "{method}");
+    }
     let resp = h
         .client
         .get(h.proxy.url(&format!("/mcp/{SERVER}")))
@@ -810,8 +828,8 @@ async fn list_answers_replayed_on_a_resumed_get_stream_are_filtered() -> anyhow:
         .send()
         .await?;
     assert_eq!(resp.status(), 200);
-    // The listening notification, then the five replayed messages.
-    let msgs = read_messages(resp, 6).await?;
+    // The listening notification, then the four replayed answers (the hybrid is dropped).
+    let msgs = read_messages(resp, 5).await?;
     assert_eq!(h.upstream.last_event_ids(), vec!["0"]);
     assert_eq!(msgs[0]["method"], "notifications/message");
     let responses: Vec<Value> = msgs
@@ -825,9 +843,8 @@ async fn list_answers_replayed_on_a_resumed_get_stream_are_filtered() -> anyhow:
     }
     assert_narrow(&responses);
     assert_eq!(responses[0]["result"]["nextCursor"], "c1");
-    // The server's own request is untouched, its `result` member included.
-    let server_request = msgs.iter().find(|m| m["id"] == 9).unwrap();
-    assert_eq!(server_request["result"]["tools"][0]["name"], "delete_repo");
+    assert_eq!(msgs.len(), 5, "{msgs:?}");
+    assert!(msgs.iter().all(|m| m["id"] != 9), "{msgs:?}");
     Ok(())
 }
 
@@ -897,20 +914,19 @@ async fn a_get_answered_with_405_or_an_error_is_relayed() -> anyhow::Result<()> 
         assert_eq!(resp.status(), status);
         assert_eq!(resp.text().await?, "no");
     }
+    // A list answer to nothing awaited is dropped; the notification after it passes.
     let tools = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
         {"name": "read_file"}, {"name": "delete_repo"}]}});
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
     let up = get_upstream(
         200,
         "text/event-stream; charset=utf-8",
-        format!("event: message\ndata: {tools}\n\n"),
+        format!("event: message\ndata: {tools}\n\nevent: message\ndata: {note}\n\n"),
     );
     let h = Harness::start_router(up, narrow_chain()).await?;
     let resp = get_listen(&h).await?;
     assert_eq!(resp.status(), 200);
     let msgs = read_messages(resp, 1).await?;
-    assert_eq!(
-        names(&msgs[0]["result"], "tools", "name"),
-        vec!["read_file"]
-    );
+    assert_eq!(msgs, vec![note]);
     Ok(())
 }
