@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::auth::Authorizer;
 use crate::filter::{list_kinds_by_shape, ListKind};
-use crate::label::ListAnswers;
+use crate::label::BodyAnswers;
 
 /// `[proxy] list_filter`: how list answers are filtered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ pub enum ListFilterMode {
 /// listen stream any response shaped like a tools list.
 #[derive(Clone)]
 pub(crate) enum ToolsAnswers {
-    Pending(Arc<ListAnswers>),
+    Pending(Arc<BodyAnswers>),
     ByShape,
 }
 
@@ -230,11 +230,12 @@ mod tests {
 
     #[test]
     fn only_tools_answers_are_screened() {
-        let pending = ToolsAnswers::Pending(Arc::new(ListAnswers::new(vec![
-            (json!(1), ListKind::Tools),
-            (json!(2), ListKind::Prompts),
-        ])));
-        assert!(pending.answers_tools(&json!({"id": 1.0, "result": {"tools": []}})));
+        let pending = ToolsAnswers::Pending(Arc::new(BodyAnswers::post(
+            vec![json!(1), json!(2)],
+            vec![(json!(1), ListKind::Tools), (json!(2), ListKind::Prompts)],
+        )));
+        assert!(pending.answers_tools(&json!({"id": 1, "result": {"tools": []}})));
+        assert!(!pending.answers_tools(&json!({"id": 1.0, "result": {"tools": []}})));
         assert!(!pending.answers_tools(&json!({"id": 2, "result": {"tools": []}})));
         assert!(!pending.answers_tools(&json!({"id": 1, "method": "x", "result": {"tools": []}})));
         assert!(ToolsAnswers::ByShape.answers_tools(&json!({"id": 9, "result": {"tools": []}})));

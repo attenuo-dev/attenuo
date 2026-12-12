@@ -230,8 +230,8 @@ pub mod fuzzing {
 
 pub use auth::{
     is_challenge_url, ApprovalTicket, AuthDecision, AuthError, Authenticated, Authorizer,
-    CallContext, ClientCertThumbprint, DeclinedApproval, RequestAuth, META_APPROVAL_KEY,
-    REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
+    CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth,
+    META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
 pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamClient, UpstreamConfig};
 pub use credential::{

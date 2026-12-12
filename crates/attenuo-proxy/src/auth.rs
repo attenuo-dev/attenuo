@@ -726,11 +726,44 @@ pub trait Authorizer: Send + Sync {
         let _ = (tool, reason);
     }
 
+    /// Count `n` upstream responses the proxy dropped because they answer no request it knows
+    /// of ([`crate::label`]; the server's `proxy_responses_dropped_total{stream}`). Called on
+    /// the response path, so it must be cheap. The default discards it.
+    fn observe_dropped_responses(&self, on: DroppedResponsesOn, n: usize) {
+        let _ = (on, n);
+    }
+
     /// Count one upstream answer the proxy withheld because it held the secret the proxy
     /// sends to that upstream (ADR-0030; the server's
     /// `proxy_upstream_credential_echoes_total`). Called on the response path, so it must be
     /// cheap. The default discards it.
     fn observe_upstream_credential_echo(&self) {}
+}
+
+/// Where the proxy dropped upstream responses that answer no request it knows of
+/// ([`Authorizer::observe_dropped_responses`]). The label values are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DroppedResponsesOn {
+    /// The answer to a `POST`.
+    Post,
+    /// The `GET` listen stream.
+    Listen,
+    /// Another body the proxy relays: an error answer to a `GET`, the answer to a `DELETE`.
+    Other,
+}
+
+impl DroppedResponsesOn {
+    /// Every value, in label order.
+    pub const ALL: [Self; 3] = [Self::Post, Self::Listen, Self::Other];
+
+    /// The metric label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "post",
+            Self::Listen => "listen",
+            Self::Other => "other",
+        }
+    }
 }
 
 #[cfg(test)]

@@ -39,10 +39,10 @@ fn refusal(status: StatusCode, content_type: &str) -> Response {
     let body = match content_type {
         "text/event-stream" => format!(
             "event: message\ndata: {}\n\n",
-            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": MARKER}})
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": MARKER}})
         ),
         "application/json" => {
-            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": MARKER}})
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": MARKER}})
                 .to_string()
         }
         _ => format!("{MARKER}: the token you sent has expired"),

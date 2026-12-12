@@ -752,6 +752,10 @@ impl Authorizer for ServerAuthorizer {
     fn observe_upstream_credential_echo(&self) {
         self.pipeline.metrics().upstream_credential_echo();
     }
+
+    fn observe_dropped_responses(&self, on: attenuo_proxy::DroppedResponsesOn, n: usize) {
+        self.pipeline.metrics().responses_dropped(on, n);
+    }
 }
 
 /// What the proxy is told of a pipeline decision.

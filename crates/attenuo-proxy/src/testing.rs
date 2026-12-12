@@ -935,6 +935,8 @@ pub struct StaticAuthorizer {
     hidden: std::collections::HashSet<String>,
     screens: Arc<Mutex<Vec<Vec<String>>>>,
     credential_echoes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Responses dropped on a `POST` answer and on the listen stream.
+    dropped_responses: Arc<Mutex<(usize, usize)>>,
     /// A bearer whose lease is revoked right after the next call of its chain is allowed.
     revoke_after_allow: Arc<Mutex<Option<String>>>,
     /// `recheck_allowed` answers no denial at all for a dead chain.
@@ -1054,6 +1056,12 @@ impl StaticAuthorizer {
     pub fn credential_echoes(&self) -> usize {
         self.credential_echoes
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many responses the proxy dropped for answering no request it knows of, on `POST`
+    /// answers and on the listen stream ([`Authorizer::observe_dropped_responses`]).
+    pub fn dropped_responses(&self) -> (usize, usize) {
+        *self.dropped_responses.lock().expect("dropped mutex")
     }
 
     /// Every decision recorded so far, in order.
@@ -1396,6 +1404,15 @@ impl Authorizer for StaticAuthorizer {
             .lock()
             .expect("suppressed mutex")
             .push((tool.to_owned(), reason));
+    }
+
+    fn observe_dropped_responses(&self, on: crate::auth::DroppedResponsesOn, n: usize) {
+        let mut d = self.dropped_responses.lock().expect("dropped mutex");
+        match on {
+            crate::auth::DroppedResponsesOn::Post => d.0 += n,
+            crate::auth::DroppedResponsesOn::Listen => d.1 += n,
+            crate::auth::DroppedResponsesOn::Other => {}
+        }
     }
 
     fn observe_upstream_credential_echo(&self) {

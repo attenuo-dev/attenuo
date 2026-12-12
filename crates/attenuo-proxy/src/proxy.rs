@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::auth::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, ClientCertThumbprint,
-    RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
+    DroppedResponsesOn, RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
 use crate::config::ProxyConfig;
 use crate::credential::UpstreamCredential;
@@ -36,7 +36,7 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    label_stream, AwaitedResults, Labeller, ListAnswers, PendingResult, ResultScope,
+    label_stream, AwaitedResults, BodyAnswers, Labeller, PendingResult, ResultScope,
     LABELLED_METHODS,
 };
 use crate::listed::ListedTools;
@@ -232,18 +232,17 @@ fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
     json_response(StatusCode::BAD_GATEWAY, &secret_echo_error())
 }
 
-/// Read a body the proxy would otherwise relay unread from an upstream with a credential
-/// (ADR-0030), at most `max_upstream_body_bytes` by `deadline`, and relay it after `prelude`
-/// unless it holds the secret ([`Upstream::echoes_secret_in_body`]); then the `502` of
-/// [`secret_echo_response`], with the request's own calls struck from the awaited ones
-/// ([`Labeller::strike_own`]).
+/// Read the body of a `DELETE` or of an error answer to a `GET` whole, at most
+/// `max_upstream_body_bytes` by `deadline`: a JSON one (to drop the responses in it,
+/// [`answer_free`]), or any from an upstream with a credential, which is searched for the
+/// secret (ADR-0030, [`Upstream::echoes_secret_in_body`]) and replaced by the `502` of
+/// [`secret_echo_response`] when it holds it. JSON that does not parse is dropped, the status
+/// kept; an SSE body is relayed as every SSE body is ([`sse_events`]).
 async fn buffer_scanned(
     state: &AppState,
     upstream: &Upstream,
     server: &str,
     resp: reqwest::Response,
-    prelude: Option<Bytes>,
-    labeller: Option<&Labeller>,
     deadline: tokio::time::Instant,
 ) -> Response {
     let status = resp.status();
@@ -256,31 +255,50 @@ async fn buffer_scanned(
         Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
     };
     if upstream.echoes_secret_in_body(&bytes) {
-        if let Some(l) = labeller {
-            l.strike_own();
-        }
         return secret_echo_response(server, state.authorizer.as_ref());
     }
-    if is_event_stream(&headers) {
-        // Read whole, then relayed as every SSE body is ([`sse_events`]).
-        let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
-        let events = sse_events(
-            futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
-            state.max_upstream_body,
-            None::<fn(&mut Value)>,
-        );
-        return build_response(status, &headers, Body::from_stream(prelude.chain(events)));
-    }
-    let body = match prelude {
-        Some(p) => {
-            let mut out = Vec::with_capacity(p.len() + bytes.len());
-            out.extend_from_slice(&p);
-            out.extend_from_slice(&bytes);
-            Bytes::from(out)
+    match media_of_headers(&headers) {
+        Media::EventStream => {
+            // Read whole, then relayed as every SSE body is ([`sse_events`]).
+            let events = sse_events(
+                futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
+                state.max_upstream_body,
+                Some(answer_free(state.authorizer.clone())),
+            );
+            build_response(status, &headers, Body::from_stream(events))
         }
-        None => bytes,
-    };
-    build_response(status, &headers, Body::from(body))
+        Media::Json if !bytes.is_empty() => {
+            let mut value = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        error = ?e.to_string(),
+                        status = %status,
+                        "upstream JSON body that does not parse dropped"
+                    );
+                    return build_response(status, &headers, Body::empty());
+                }
+            };
+            answer_free(state.authorizer.clone())(&mut value);
+            if value.is_null() {
+                return build_response(status, &headers, Body::empty());
+            }
+            let body = serde_json::to_vec(&value).unwrap_or_default();
+            build_response(status, &headers, Body::from(body))
+        }
+        _ => build_response(status, &headers, Body::from(bytes)),
+    }
+}
+
+/// The filter of a body that answers no request: the answer to a `DELETE`, or an error
+/// answer to a `GET`. Every response in it with a non-null id is dropped and counted
+/// ([`BodyAnswers::admit`]), the stream-end shape disowned.
+fn answer_free(authorizer: Arc<dyn Authorizer>) -> impl FnMut(&mut Value) + Send + 'static {
+    let none = BodyAnswers::post(Vec::new(), Vec::new());
+    move |body: &mut Value| {
+        admit_answers(&none, body, authorizer.as_ref(), DroppedResponsesOn::Other);
+        disown_stream_end(body);
+    }
 }
 
 struct AppState {
@@ -1902,30 +1920,35 @@ async fn passthrough_request(
             Ok(resp) if refuses_proxy_auth(resp.status()) => {
                 return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
-            // A body of an upstream with a credential is read whole and searched (ADR-0030).
-            Ok(resp) if is_delete && upstream.credential.is_some() => {
-                buffer_scanned(&state, &upstream, &server, resp, None, None, deadline).await
+            // A body of an upstream with a credential is read whole and searched (ADR-0030),
+            // and a JSON one read for the responses it may not hold.
+            Ok(resp)
+                if is_delete
+                    && (upstream.credential.is_some()
+                        || media_of_headers(resp.headers()) == Media::Json) =>
+            {
+                buffer_scanned(&state, &upstream, &server, resp, deadline).await
             }
-            Ok(resp) if is_delete => stream_response(resp, None, None, limit, None),
+            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None),
             // The listen stream lives as long as the client keeps it open: re-check it
             // (SR-28), count its end, and bound its `stream.end` records per chain and
             // reason. List answers on it (replayed on a resumed stream) are filtered, and
             // responses to allowed calls labelled, like `POST` answers.
             Ok(resp) if is_event_stream(resp.headers()) => {
-                let labeller = Labeller::listen(
-                    state.authorizer.clone(),
-                    state.awaited.clone(),
-                    ResultScope::new(&server, session_id.as_deref(), &chain),
-                );
+                // A response here passes only when it answers a request awaited in the
+                // session's scope, which it takes. The answer to `initialize`, sent before
+                // the session had an id, is awaited in the scope without one, so a client
+                // that resumes that stream still gets it.
+                let mut scopes = vec![ResultScope::new(&server, session_id.as_deref(), &chain)];
+                if session_id.is_some() {
+                    scopes.push(ResultScope::new(&server, None, &chain));
+                }
+                let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scopes));
+                let labeller = Labeller::listen(state.authorizer.clone(), answers.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone());
-                let filter = listen_list_filter(
-                    &state,
-                    &chain,
-                    &server,
-                    ResultScope::new(&server, session_id.as_deref(), &chain),
-                );
+                let filter = listen_list_filter(&state, &chain, &server, answers);
                 let screen = state.screen_lists.then(|| StreamScreen {
                     authorizer: state.authorizer.clone(),
                     chain: chain.clone(),
@@ -1946,12 +1969,15 @@ async fn passthrough_request(
             // Any other success answer to a `GET` is a protocol violation, and the one body
             // that would pass the list filter by: refused. `405` and errors are relayed.
             Ok(resp) if resp.status().is_success() => return upstream_not_event_stream(&resp),
-            Ok(resp) if upstream.credential.is_some() => {
-                buffer_scanned(&state, &upstream, &server, resp, None, None, deadline).await
+            Ok(resp)
+                if upstream.credential.is_some()
+                    || media_of_headers(resp.headers()) == Media::Json =>
+            {
+                buffer_scanned(&state, &upstream, &server, resp, deadline).await
             }
             Ok(resp) => stream_response(
+                &state,
                 resp,
-                None,
                 Some(state.stream_guard(&who, &server, session_id.as_deref())),
                 limit,
                 state.echo_check(&upstream, &server),
@@ -1990,36 +2016,37 @@ async fn passthrough_request(
     .await
 }
 
-/// The list filter of a `GET` listen stream. The proxy did not see the requests answered
-/// there: an upstream replays the buffered events of a broken `POST` stream when the client
-/// resumes with `Last-Event-ID`, and may answer after a `202`. So every response on the stream
-/// whose `result` holds a list array ([`list_kinds_by_shape`]) is filtered for `chain`, the
-/// holder of the stream, through the same [`ListFilter`] as a `POST` answer, and its tools are
-/// recorded for SR-25 the same way ([`observe_listed`]). A response that answers a list
-/// request remembered in `scope` strikes it (SR-87), so later `POST` bodies of the session
-/// stop being read for it.
+/// The filter of a `GET` listen stream. A response passes only when `answers` admits it: it
+/// answers a request awaited in the stream's scope (an upstream answers there after a `202`,
+/// and replays the events of a broken `POST` stream when the client resumes with
+/// `Last-Event-ID`). Every other response is dropped and counted. Then every response whose
+/// `result` holds a list array ([`list_kinds_by_shape`]) is filtered for `chain`, the holder
+/// of the stream, through the same [`ListFilter`] as a `POST` answer, and its tools are
+/// recorded for SR-25 the same way ([`observe_listed`]).
 fn listen_list_filter(
     state: &AppState,
     chain: &DelegationChain,
     server: &str,
-    scope: ResultScope,
+    answers: Arc<BodyAnswers>,
 ) -> impl FnMut(&mut Value) + Send + 'static {
     let caps = chain.effective_capabilities().cloned().unwrap_or_default();
     let server = server.to_owned();
     let listed = state.listed.clone();
     let authorizer = state.authorizer.clone();
-    let awaited = state.awaited.clone();
     move |body: &mut Value| {
+        if !admit_answers(
+            &answers,
+            body,
+            authorizer.as_ref(),
+            DroppedResponsesOn::Listen,
+        ) {
+            return;
+        }
         let messages: Vec<&mut Value> = match body {
             Value::Array(items) => items.iter_mut().collect(),
             other => vec![other],
         };
         for msg in messages {
-            if crate::jsonrpc::method_of(msg).is_none() {
-                if let Some(id) = msg.get("id") {
-                    awaited.take_list(&scope, id, Instant::now());
-                }
-            }
             let pending = list_kinds_by_shape(msg);
             if pending.is_empty() {
                 continue;
@@ -2032,6 +2059,48 @@ fn listen_list_filter(
             }
         }
     }
+}
+
+/// Filter, for `caps`, every response in `body` (a message or a batch) whose `result` holds a
+/// list array ([`list_kinds_by_shape`]), whatever request it answers. A client may route an
+/// answer to another awaited request (a `ping` with id `1`) to a list request whose id it
+/// reads as the same (`1.0`), so an admitted response is never relayed with entries the chain
+/// could not use. Nothing is added; a non-list result that carries such a member loses entries.
+fn filter_lists_by_shape(body: &mut Value, caps: &CapabilitySet, server: &str) {
+    let messages: Vec<&mut Value> = match body {
+        Value::Array(items) => items.iter_mut().collect(),
+        other => vec![other],
+    };
+    for msg in messages {
+        let kinds = list_kinds_by_shape(msg);
+        if kinds.is_empty() {
+            continue;
+        }
+        let removed = ListFilter::new(&kinds, caps, server).apply_message(msg);
+        if removed > 0 {
+            tracing::debug!(removed, "filtered a list-shaped result");
+        }
+    }
+}
+
+/// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): log
+/// and count them. Returns whether anything is left; a body with nothing left is `null`.
+fn admit_answers(
+    answers: &BodyAnswers,
+    body: &mut Value,
+    authorizer: &dyn Authorizer,
+    on: DroppedResponsesOn,
+) -> bool {
+    let dropped = answers.admit_body(body);
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            on = on.as_str(),
+            "upstream responses that answer no awaited request dropped"
+        );
+        authorizer.observe_dropped_responses(on, dropped);
+    }
+    !body.is_null()
 }
 
 /// `502` for an upstream that answered a `GET` with a success status and a body that is not
@@ -2424,6 +2493,9 @@ async fn handle_post_inner(
         return json_response(StatusCode::BAD_REQUEST, &body);
     }
 
+    // Whether the client sent a request, forwarded or not: only then does it read the body
+    // for answers.
+    let carried_request = messages.iter().any(asks);
     let mut screened = Screened {
         upstream_credential: upstream.credential_kind(),
         ..Screened::default()
@@ -2516,6 +2588,27 @@ async fn handle_post_inner(
             .awaited
             .remember_lists(&scope, &screened.list_requests, Instant::now());
     }
+    // Every other request too (`ping`, `initialize`, ...): a response is relayed only when it
+    // answers a request the proxy forwarded and still awaits.
+    let own_ids: Vec<Value> = screened
+        .forward
+        .iter()
+        .filter(|m| asks(m))
+        .filter_map(|m| m.get("id").cloned())
+        .collect();
+    let other_ids: Vec<Value> = own_ids
+        .iter()
+        .filter(|id| {
+            !screened.results.iter().any(|p| p.id == **id)
+                && !screened.list_requests.iter().any(|(l, _)| l == *id)
+        })
+        .cloned()
+        .collect();
+    if !other_ids.is_empty() {
+        state
+            .awaited
+            .remember_requests(&scope, &other_ids, Instant::now());
+    }
     let up = upstream_span(state, server, &mut req_headers);
     let sent = Instant::now();
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
@@ -2571,44 +2664,36 @@ async fn handle_post_inner(
     // `attenuo.response` span. Results recorded while the body is buffered are its children.
     let response_span = tracing::info_span!(target: OTEL_TARGET, "attenuo.response");
     async {
-        // The list answers this body may hold: those of its own list requests, and (SR-87) those
-        // of earlier list requests of its scope, which clients route by id like call answers.
-        // As for calls, only a `POST` that forwarded a request is read for them.
-        let forwards_request = screened.forward.iter().any(is_request);
-        let mut lists = ListAnswers::new(screened.list_requests.clone());
-        if forwards_request {
-            lists = lists.claiming(state.awaited.clone(), scope.clone());
+        // Clients route a response by its id, whatever body it comes in. So a response in this
+        // body is relayed only when it answers one of this `POST`'s own requests, or a request
+        // of its scope (upstream, session, run) still awaited when the response is read, which
+        // it then takes: an answer to an earlier call is labelled here (SR-85), and one to an
+        // earlier list request filtered (SR-87). Any other response is dropped. A `POST` whose
+        // client sent no request gets no body at all: the client reads none.
+        if !carried_request {
+            let status = resp.status();
+            let upstream_headers = resp.headers().clone();
+            drop(resp);
+            let mut response = build_response(status, &upstream_headers, Body::empty());
+            add_decision_header(&mut response, &screened.decision_ids);
+            return response;
         }
-        let lists = Arc::new(lists);
-        // Clients route a response by its id, whatever body it comes in: an answer in this body
-        // to another call of this session and run is labelled too (SR-85). That call may be
-        // remembered only while this body is relayed, so every `POST` that forwarded a request
-        // is read for such answers, whatever is awaited as its headers arrive: each message is
-        // checked against the calls awaited when it is read. Clients do not read the body of a
-        // `POST` that carried no request, so that one is left alone.
+        let answers = Arc::new(
+            BodyAnswers::post(own_ids, screened.list_requests.clone())
+                .claiming(state.awaited.clone(), scope),
+        );
+        let lists = answers.clone();
         let labeller = if !screened.results.is_empty() {
-            Some(
-                Labeller::new(
-                    state.authorizer.clone(),
-                    chain.clone(),
-                    std::mem::take(&mut screened.results),
-                )
-                .striking(state.awaited.clone(), scope),
-            )
-        } else if forwards_request {
-            Some(Labeller::listen(
+            Labeller::new(
                 state.authorizer.clone(),
-                state.awaited.clone(),
-                scope,
-            ))
+                chain.clone(),
+                std::mem::take(&mut screened.results),
+                answers.clone(),
+            )
         } else {
-            None
+            Labeller::listen(state.authorizer.clone(), answers.clone())
         };
-        // The list answers likewise: with `forwards_request`, `lists` claims the list requests
-        // awaited when each message is read. Every allowed call and list request is a request,
-        // so this covers the `POST`'s own too.
-        let reads_answers = forwards_request;
-        let needs_buffer = reads_answers || !screened.replies.is_empty();
+        let labeller = Some(labeller);
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -2619,7 +2704,7 @@ async fn handle_post_inner(
         let is_json = media == Media::Json;
         let is_sse = media == Media::EventStream;
 
-        let mut response = if needs_buffer && is_json {
+        let mut response = if is_json {
             buffer_and_rewrite(
                 state,
                 upstream,
@@ -2633,32 +2718,34 @@ async fn handle_post_inner(
                 deadline,
             )
             .await
-        } else if reads_answers && is_sse {
+        } else if is_sse {
             // The list response is an event of the stream, alone or inside a batch: filter each
             // event as it passes; label every response to an allowed call the same way. Replies
             // the proxy generated itself lead the stream.
             let prelude = sse_prelude(&screened.replies);
             let guard = state.stream_guard(who, server, session_id);
-            let filter = reads_answers.then(|| {
+            let filter = {
                 let lists = lists.clone();
                 let caps = chain.effective_capabilities().cloned().unwrap_or_default();
                 let server = server.to_owned();
                 let listed = state.listed.clone();
                 let authorizer = state.authorizer.clone();
                 move |msg: &mut Value| {
-                    lists.claim(msg);
-                    let pending = lists.pending();
-                    if pending.is_empty() {
+                    if !admit_answers(&lists, msg, authorizer.as_ref(), DroppedResponsesOn::Post) {
                         return;
                     }
-                    let filter = ListFilter::new(&pending, &caps, &server);
-                    observe_listed(&filter, msg, &server, &listed, authorizer.as_ref());
-                    let removed = filter.apply(msg);
-                    if removed > 0 {
-                        tracing::debug!(removed, "filtered list result in SSE stream");
+                    let pending = lists.pending();
+                    if !pending.is_empty() {
+                        let filter = ListFilter::new(&pending, &caps, &server);
+                        observe_listed(&filter, msg, &server, &listed, authorizer.as_ref());
+                        let removed = filter.apply(msg);
+                        if removed > 0 {
+                            tracing::debug!(removed, "filtered list result in SSE stream");
+                        }
                     }
+                    filter_lists_by_shape(msg, &caps, &server);
                 }
-            });
+            };
             let screen = state.screen_lists.then(|| StreamScreen {
                 authorizer: state.authorizer.clone(),
                 chain: chain.clone(),
@@ -2670,12 +2757,12 @@ async fn handle_post_inner(
                 prelude,
                 guard,
                 state.max_upstream_body,
-                filter,
+                Some(filter),
                 screen,
                 labeller,
                 state.echo_check(upstream, server),
             )
-        } else if reads_answers {
+        } else {
             // Neither JSON nor SSE, whatever the status (a `202` too): the proxy cannot find
             // the results or the lists in it, so it can neither record nor filter them, and an
             // unrecorded result or an unfiltered list must not reach the agent (ADR-0009). Such
@@ -2745,38 +2832,18 @@ async fn handle_post_inner(
                 },
                 Err(UpstreamBodyError::Failed(f)) => upstream_error(f),
             }
-        } else if !screened.replies.is_empty() && !is_sse && resp.status().is_success() {
-            // A body of another type, to a batch the proxy answered in part: a client reads
-            // neither the body nor replies put in front of it, so the replies are the answer.
-            own_replies(&screened, is_batch)
-        } else if upstream.credential.is_some() && !is_sse {
-            // A body of an upstream with a credential is read whole and searched (ADR-0030).
-            let prelude = sse_prelude(&screened.replies);
-            buffer_scanned(
-                state,
-                upstream,
-                server,
-                resp,
-                prelude,
-                labeller.as_ref(),
-                deadline,
-            )
-            .await
-        } else {
-            let prelude = sse_prelude(&screened.replies);
-            stream_response(
-                resp,
-                prelude,
-                Some(state.stream_guard(who, server, session_id)),
-                state.max_upstream_body,
-                state.echo_check(upstream, server),
-            )
         };
         add_decision_header(&mut response, &screened.decision_ids);
         response
     }
     .instrument(response_span)
     .await
+}
+
+/// Is `msg` a request a client expects an answer to: a string `method` and a non-null `id`?
+/// A client's response to a server request has an id but asks nothing.
+fn asks(msg: &Value) -> bool {
+    is_request(msg) && method_of(msg).is_some()
 }
 
 /// Report the proxy's own stages of a `POST` that carried a decided call: to the authorizer
@@ -3281,7 +3348,7 @@ async fn buffer_and_rewrite(
     chain: &DelegationChain,
     server: &str,
     screened: &Screened,
-    lists: &Arc<ListAnswers>,
+    lists: &Arc<BodyAnswers>,
     labeller: Option<&Labeller>,
     is_batch: bool,
     deadline: tokio::time::Instant,
@@ -3356,11 +3423,35 @@ async fn buffer_and_rewrite(
     if upstream.echoes_secret_in_value(&value) {
         return withheld();
     }
+    if !admit_answers(
+        lists,
+        &mut value,
+        state.authorizer.as_ref(),
+        DroppedResponsesOn::Post,
+    ) {
+        // Nothing in the body answers a request awaited here, as if it were empty: the
+        // request's own calls fail closed, the proxy's own replies are the answer, and an
+        // error status stays without the body.
+        return match labeller {
+            Some(l) if !l.failure_replies().is_empty() => label_failure(screened, l, is_batch),
+            _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
+            _ if !status.is_success() => build_response(status, &headers, Body::empty()),
+            _ => {
+                let body = attenuo_error(
+                    Value::Null,
+                    CODE_UPSTREAM,
+                    REASON_UPSTREAM_INVALID_RESPONSE,
+                    "attenuo: upstream answered with no response to a request it was sent",
+                    None,
+                );
+                json_response(StatusCode::BAD_GATEWAY, &body)
+            }
+        };
+    }
 
     // A chain with no hops has no capabilities: list nothing.
     let no_caps = CapabilitySet::new();
     let caps = chain.effective_capabilities().unwrap_or(&no_caps);
-    lists.claim(&value);
     let pending = lists.pending();
     let filter = ListFilter::new(&pending, caps, server);
     observe_listed(
@@ -3374,6 +3465,7 @@ async fn buffer_and_rewrite(
     if removed > 0 {
         tracing::debug!(removed, "filtered list result");
     }
+    filter_lists_by_shape(&mut value, caps, server);
     if state.screen_lists && !pending.is_empty() {
         let answers = ToolsAnswers::Pending(lists.clone());
         let hidden = screen_body(
@@ -3495,46 +3587,38 @@ fn media_of_headers(headers: &HeaderMap) -> Media {
         .map_or(Media::Other, |v| media_of(v.as_bytes()))
 }
 
-/// Stream an upstream response back without buffering (SSE passthrough). With a `guard`, the
-/// stream is re-checked and ended when the check fails (SR-28); an SSE body is then relayed
-/// event by event ([`crate::sse::frame_stream`]), so the proxy's final event never lands
-/// inside a partial upstream event, and an upstream event in the shape of that final event is
-/// rewritten ([`crate::guard::disown_stream_end`]).
+/// Stream the body of a `DELETE` or of an error answer to a `GET` back without buffering.
+/// With a `guard`, the stream is re-checked and ended when the check fails (SR-28). An SSE
+/// body is relayed event by event ([`sse_events`]), so the proxy's final event never lands
+/// inside a partial upstream event, with the responses in it dropped ([`answer_free`]). Any
+/// other (not JSON, which [`buffer_scanned`] reads) is relayed as it comes.
 /// `limit` bounds one buffered SSE event (`max_upstream_body_bytes`).
 fn stream_response(
+    state: &AppState,
     resp: reqwest::Response,
-    prelude: Option<Bytes>,
     guard: Option<StreamGuard>,
     limit: usize,
     echo: Option<EchoCheck>,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
-    let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
-    let body = match guard {
-        // Unguarded (the answer to a `DELETE`): an SSE body is still relayed as every other
-        // is ([`sse_events`]), so no client reads an event the proxy did not.
-        None if is_event_stream(&headers) => Body::from_stream(prelude.chain(sse_events(
+    let body = if is_event_stream(&headers) {
+        let framed = sse_events(
             resp.bytes_stream(),
             limit,
-            None::<fn(&mut Value)>,
-        ))),
-        None => {
-            let raw = resp
-                .bytes_stream()
-                .map(|r| r.map_err(std::io::Error::other));
-            Body::from_stream(prelude.chain(raw))
+            Some(answer_free(state.authorizer.clone())),
+        );
+        match guard {
+            Some(guard) => Body::from_stream(guard_stream(scan_events(framed, echo), guard, true)),
+            None => Body::from_stream(framed),
         }
-        Some(guard) if is_event_stream(&headers) => {
-            let framed = sse_events(resp.bytes_stream(), limit, None::<fn(&mut Value)>);
-            let framed = scan_events(framed, echo);
-            Body::from_stream(guard_stream(prelude.chain(framed), guard, true))
-        }
-        Some(guard) => {
-            let raw = resp
-                .bytes_stream()
-                .map(|r| r.map_err(std::io::Error::other));
-            Body::from_stream(guard_stream(prelude.chain(raw), guard, false))
+    } else {
+        let raw = resp
+            .bytes_stream()
+            .map(|r| r.map_err(std::io::Error::other));
+        match guard {
+            Some(guard) => Body::from_stream(guard_stream(raw, guard, false)),
+            None => Body::from_stream(raw),
         }
     };
     build_response(status, &headers, body)

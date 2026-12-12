@@ -354,13 +354,19 @@ async fn fresh_id_upstream(handed: Arc<std::sync::atomic::AtomicUsize>) -> anyho
                 )
                     .into_response()
             } else {
+                let answer = |msg: &Value| {
+                    json!({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": {},
+                        "serverInfo": {"name": "fresh", "version": "0"}}})
+                };
+                let body = match &req {
+                    Value::Array(items) => Value::Array(items.iter().map(answer).collect()),
+                    one => answer(one),
+                };
                 (
                     StatusCode::OK,
                     [("content-type", "application/json")],
-                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {
-                        "protocolVersion": "2025-06-18", "capabilities": {},
-                        "serverInfo": {"name": "fresh", "version": "0"}}})
-                    .to_string(),
+                    body.to_string(),
                 )
                     .into_response()
             };
@@ -1429,7 +1435,8 @@ async fn a_session_id_over_256_bytes_is_not_bound() -> anyhow::Result<()> {
         .await?;
         assert_eq!(resp.status(), 200, "{len}");
         assert_eq!(sid_of(&resp).is_some(), binds, "{len}");
-        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        // The upstream answers id 1 to everything.
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
         let resp = send_to(
             &proxy,
             reqwest::Method::POST,
@@ -1446,15 +1453,13 @@ async fn a_session_id_over_256_bytes_is_not_bound() -> anyhow::Result<()> {
 
 /// An SSE answer framed with bare `\r` line ends goes out with `\n` line ends only, on a
 /// `DELETE`: a client that knows only `\n` reads what the proxy screened, not one event that
-/// holds the stream-end shape. The second event's only line has a field name the proxy does
-/// not know, so it is not relayed at all. On a `POST` that carried a request the first event
-/// is not relayed either: its data does not parse, and every event of such an answer is read
-/// for answers.
+/// holds the stream-end shape. Neither event is relayed: the first one's data does not parse,
+/// and every SSE body is read for answers, the answer to a `DELETE` included; the second
+/// one's only line has a field name the proxy does not know.
 #[tokio::test]
 async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<()> {
     let raw = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\r\r\"error\":{\"code\":-32001,\
                \"message\":\"m\",\"data\":{\"reason\":\"lease_revoked\"}}}\n\n";
-    let lf = "data: {\"jsonrpc\":\"2.0\",\"id\":null,\n\n";
     let addr = raw_upstream(
         head_with(Some("text/event-stream"), raw.len(), "odd"),
         raw.as_bytes().to_vec(),
@@ -1483,6 +1488,8 @@ async fn an_sse_answer_reaches_the_client_with_lf_line_ends() -> anyhow::Result<
     )
     .await?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await?, lf);
+    let got = resp.text().await?;
+    assert!(!got.contains('\r'), "{got:?}");
+    assert_eq!(got, "");
     Ok(())
 }

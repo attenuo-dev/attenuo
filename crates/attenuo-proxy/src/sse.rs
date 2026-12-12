@@ -299,7 +299,8 @@ fn data_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
 
 /// Run `f` over the JSON `data` of one whole `event` and write the event to `out`: re-encoded
 /// (other fields kept) when the data is JSON, as it came (line ends written `\n`) when it has
-/// no data, and not at all when its data does not parse (SR-80).
+/// no data, and not at all when its data does not parse (SR-80). When `f` sets the message to
+/// `null` (it dropped every message in it), only the event's `id` lines are written.
 pub(crate) fn rewrite_event(
     event: &[u8],
     f: &mut impl FnMut(&mut Value),
@@ -325,6 +326,25 @@ pub(crate) fn rewrite_event(
         return Ok(());
     };
     f(&mut message);
+    if message.is_null() {
+        // `f` dropped every message of the event. Its `id` still moves the client's
+        // `Last-Event-ID` on, but an event with no data is never dispatched.
+        let ids: Vec<&&str> = lines
+            .iter()
+            .filter(|l| {
+                l.strip_prefix("id")
+                    .is_some_and(|r| r.is_empty() || r.starts_with(':'))
+            })
+            .collect();
+        for line in &ids {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+        if !ids.is_empty() {
+            out.push(b'\n');
+        }
+        return Ok(());
+    }
     let encoded = serde_json::to_string(&message)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut wrote_data = false;

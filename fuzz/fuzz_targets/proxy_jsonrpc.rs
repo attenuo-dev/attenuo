@@ -11,9 +11,13 @@
 //! - nothing reaches the upstream that the chain's capabilities do not permit, judged on the
 //!   bytes the upstream actually received;
 //! - an oversized body is refused with 413, a malformed `Mcp-Session-Id` with 400;
-//! - a `tools/list` answer never reaches the client with a tool the chain cannot call.
+//! - a `tools/list` answer never reaches the client with a tool the chain cannot call;
+//! - a response (a `result` or an `error`, or an `id` and no string `method`) with an id
+//!   reaches the client only when that id is exactly one a client sent with a request, and
+//!   never with a string `method` beside it.
 #![no_main]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -525,8 +529,41 @@ impl<'a> Arbitrary<'a> for Input {
     }
 }
 
-/// Every `tools/list`-shaped result in a client response: JSON (one or a batch) or SSE.
-fn tool_names_in(body: &[u8]) -> Vec<String> {
+/// How many request ids [`sent_ids`] keeps; past it the response check stops, since an id
+/// left out could still be awaited from an earlier run.
+const SENT_IDS_CAP: usize = 1 << 16;
+
+/// The ids (string or number, keyed by [`id_key`]) of every request a client sent in this
+/// process: responses may answer one sent earlier, which the proxy still awaits.
+fn sent_ids() -> &'static Mutex<HashSet<String>> {
+    static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The key of a string or number id: its JSON text, with `-0.0` and `0.0` one key, as they
+/// are one JSON value to `serde_json`. Other ids have none.
+fn id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => Some("0.0".into()),
+        Value::Number(_) | Value::String(_) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// Every JSON-RPC message in a client response: JSON (one or a batch) or SSE.
+fn messages_in(body: &[u8]) -> Vec<Value> {
+    let mut msgs = Vec::new();
+    for d in docs_in(body) {
+        match d {
+            Value::Array(a) => msgs.extend(a),
+            v => msgs.push(v),
+        }
+    }
+    msgs
+}
+
+/// Every JSON document in a client response: the body, or the data of each SSE event.
+fn docs_in(body: &[u8]) -> Vec<Value> {
     let mut docs: Vec<Value> = Vec::new();
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         docs.push(v);
@@ -539,24 +576,23 @@ fn tool_names_in(body: &[u8]) -> Vec<String> {
             }
         }
     }
+    docs
+}
+
+/// Every `tools/list`-shaped result in a client response: JSON (one or a batch) or SSE.
+fn tool_names_in(body: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
-    for d in docs {
-        let msgs = match d {
-            Value::Array(a) => a,
-            v => vec![v],
-        };
-        for m in msgs {
-            if m.get("method").is_some() {
-                continue;
-            }
-            if let Some(tools) = m.pointer("/result/tools").and_then(Value::as_array) {
-                names.extend(
-                    tools
-                        .iter()
-                        .filter_map(|t| t.get("name").and_then(Value::as_str))
-                        .map(str::to_owned),
-                );
-            }
+    for m in messages_in(body) {
+        if m.get("method").is_some() {
+            continue;
+        }
+        if let Some(tools) = m.pointer("/result/tools").and_then(Value::as_array) {
+            names.extend(
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
         }
     }
     names
@@ -606,6 +642,26 @@ fuzz_target!(|input: Input| {
         .as_deref()
         .and_then(|a| HeaderValue::from_str(a).ok().map(|_| a))
         .is_some_and(|a| a == format!("Bearer {TOKEN}") || a == format!("DPoP {TOKEN}"));
+    // The ids of the requests in this body, as the proxy reads them.
+    let checks_ids = {
+        let mut sent = sent_ids().lock().unwrap();
+        if let Ok(v) = serde_json::from_slice::<Value>(&input.body) {
+            let msgs = match v {
+                Value::Array(a) => a,
+                v => vec![v],
+            };
+            for m in &msgs {
+                if m.get("method").is_some_and(Value::is_string) {
+                    if let Some(k) = m.get("id").and_then(id_key) {
+                        if sent.len() < SENT_IDS_CAP {
+                            sent.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+        sent.len() < SENT_IDS_CAP
+    };
     let req = req.body(Body::from(input.body.clone())).unwrap();
     let router = w.routers[input.router].clone();
     let (status, body) = w.rt.block_on(async move {
@@ -640,6 +696,30 @@ fuzz_target!(|input: Input| {
         }
     } else {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    if checks_ids {
+        let sent = sent_ids().lock().unwrap();
+        for m in messages_in(&body) {
+            let shaped = m.get("result").is_some()
+                || m.get("error").is_some()
+                || (m.get("id").is_some() && !m.get("method").is_some_and(Value::is_string));
+            let Some(id) = m.get("id").filter(|i| !i.is_null()) else {
+                continue;
+            };
+            if !shaped {
+                continue;
+            }
+            assert!(
+                !m.get("method").is_some_and(Value::is_string),
+                "a message that is both a request and a response was relayed: {m}"
+            );
+            if let Some(k) = id_key(id) {
+                assert!(
+                    sent.contains(&k),
+                    "a response to an id no client sent was relayed: {m}"
+                );
+            }
+        }
     }
     if matches!(input.upstream, Upstream::Echo { .. }) {
         for name in tool_names_in(&body) {
