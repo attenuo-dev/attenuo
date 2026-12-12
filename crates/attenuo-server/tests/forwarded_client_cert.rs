@@ -1332,6 +1332,9 @@ async fn without_the_section_the_headers_are_ignored() {
 /// helps an untrusted peer nor hurts a trusted one.
 #[tokio::test]
 async fn an_untrusted_peer_is_refused() {
+    if !attenuo_proxy::testing::second_loopback_available([127, 0, 0, 2].into()) {
+        return;
+    }
     let h = Harness::start(Opts::default()).await;
     let c = &h.certs;
     let other: IpAddr = "127.0.0.2".parse().unwrap();

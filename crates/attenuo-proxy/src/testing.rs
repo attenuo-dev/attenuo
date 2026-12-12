@@ -24,6 +24,30 @@ use time::{Duration, OffsetDateTime};
 use crate::auth::{AuthDecision, AuthError, Authorizer};
 use crate::jsonrpc::{error_response, id_of, is_request, method_of, CODE_INVALID_REQUEST};
 
+/// Whether `ip`, a loopback address other than `127.0.0.1`, can be bound here.
+///
+/// Linux answers every address of `127.0.0.0/8`; macOS answers only `127.0.0.1`, so a test
+/// that needs a second local address cannot run there. Where the system says the address is
+/// not available and this is not Linux, one line says why and `false` comes back, and the
+/// test returns. On Linux, and for any other failure, this panics: a missing address there
+/// is a broken machine, never a reason to skip.
+pub fn second_loopback_available(ip: std::net::IpAddr) -> bool {
+    match std::net::TcpListener::bind(SocketAddr::new(ip, 0)) {
+        Ok(_) => true,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrNotAvailable && !cfg!(target_os = "linux") =>
+        {
+            let test = std::thread::current();
+            eprintln!(
+                "{}: needs a second loopback address; this platform has only 127.0.0.1",
+                test.name().unwrap_or("test")
+            );
+            false
+        }
+        Err(e) => panic!("cannot bind the loopback address {ip}: {e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Spawning
 // ---------------------------------------------------------------------------------------------
